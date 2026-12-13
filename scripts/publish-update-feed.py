@@ -54,6 +54,8 @@ PLATFORM_ASSET_MANIFESTS: tuple[tuple[str, str], ...] = (
     ("windows", "vela-update-windows.json"),
     ("android", "vela-update-android.json"),
 )
+ALL_PLATFORMS: tuple[str, ...] = tuple(platform for platform, _ in PLATFORM_ASSET_MANIFESTS)
+PLATFORM_ASSET_MAP: dict[str, str] = dict(PLATFORM_ASSET_MANIFESTS)
 ASSET_MANIFESTS: tuple[str, ...] = tuple(asset for _, asset in PLATFORM_ASSET_MANIFESTS)
 MANAGED_FEED_JSONS: tuple[str, ...] = (
     "macos-stable.json",
@@ -66,10 +68,36 @@ MANAGED_FEED_JSONS: tuple[str, ...] = (
 )
 
 _SEMVER_RE = re.compile(
-    r"^v?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
+    r"^[vV]?(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)"
     r"(?:-(?P<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
-    r"(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+    r"(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$",
+    re.ASCII,
 )
+_RFC1123_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
+_U64_MAX = (1 << 64) - 1
+
+
+def parse_platforms(raw: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    if raw is None:
+        return ALL_PLATFORMS
+    if isinstance(raw, str):
+        tokens = [item.strip().lower() for item in raw.split(",") if item.strip()]
+    else:
+        tokens = [str(item).strip().lower() for item in raw if str(item).strip()]
+    if not tokens:
+        raise ValueError("At least one platform must be specified (macos, windows, android)")
+    unknown = [p for p in tokens if p not in PLATFORM_ASSET_MAP]
+    if unknown:
+        raise ValueError(
+            f"Unknown platform(s): {', '.join(unknown)}. "
+            f"Supported platforms: {', '.join(ALL_PLATFORMS)}"
+        )
+    selected = set(tokens)
+    return tuple(p for p in ALL_PLATFORMS if p in selected)
+
+
+def _is_ascii_digits(text: str) -> bool:
+    return bool(text) and text.isascii() and text.isdigit()
 
 _OPENSSL_BIN_CACHE: str | None = None
 
@@ -166,8 +194,8 @@ class SemVer:
         for a_id, b_id in zip(self.prerelease, other.prerelease):
             if a_id == b_id:
                 continue
-            a_num = a_id.isdigit()
-            b_num = b_id.isdigit()
+            a_num = _is_ascii_digits(a_id)
+            b_num = _is_ascii_digits(b_id)
             if a_num and b_num:
                 ai, bi = int(a_id), int(b_id)
                 if ai != bi:
@@ -211,20 +239,30 @@ def parse_semver(value: str) -> SemVer:
     match = _SEMVER_RE.fullmatch(text)
     if not match:
         raise ValueError(f"Invalid semantic version: {value!r}")
+    major = int(match.group("major"))
+    minor = int(match.group("minor"))
+    patch = int(match.group("patch"))
+    if major > _U64_MAX or minor > _U64_MAX or patch > _U64_MAX:
+        raise ValueError(f"SemVer numeric component exceeds u64 range: {value!r}")
     pre_raw = match.group("pre")
     pre_parts: tuple[str, ...] = ()
     if pre_raw:
         parts = tuple(pre_raw.split("."))
         for ident in parts:
-            if ident.isdigit() and len(ident) > 1 and ident.startswith("0"):
-                raise ValueError(
-                    f"Numeric SemVer prerelease identifier has leading zero: {value!r}"
-                )
+            if _is_ascii_digits(ident):
+                if len(ident) > 1 and ident.startswith("0"):
+                    raise ValueError(
+                        f"Numeric SemVer prerelease identifier has leading zero: {value!r}"
+                    )
+                if int(ident) > _U64_MAX:
+                    raise ValueError(
+                        f"Numeric SemVer prerelease identifier exceeds u64 range: {value!r}"
+                    )
         pre_parts = parts
     return SemVer(
-        major=int(match.group("major")),
-        minor=int(match.group("minor")),
-        patch=int(match.group("patch")),
+        major=major,
+        minor=minor,
+        patch=patch,
         prerelease=pre_parts,
         raw=text,
     )
@@ -360,32 +398,81 @@ def read_manifest_version(data: bytes, label: str) -> SemVer:
     return parse_semver(ver_val)
 
 
+def _is_ipv4_numeric_label(label: str) -> bool:
+    if not label:
+        return False
+    if label.startswith(("0x", "0X")):
+        hex_part = label[2:]
+        return bool(hex_part) and all(ch in "0123456789abcdefABCDEF" for ch in hex_part)
+    return _is_ascii_digits(label)
+
+
 def validate_mirror_prefix(raw: str, label: str) -> str:
-    if not isinstance(raw, str) or not raw.startswith("https://"):
-        raise ValueError(f"{label} must start with https://, got {raw!r}")
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"{label} must be a non-empty https:// URL string, got {raw!r}")
     if any(ord(c) <= 0x20 or ord(c) == 0x7F or c == "\\" for c in raw):
         raise ValueError(f"{label} contains illegal whitespace/control characters: {raw!r}")
-    parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise ValueError(f"{label} has invalid HTTPS host: {raw!r}")
-    if parsed.username or parsed.password:
-        raise ValueError(f"{label} must not contain userinfo credentials: {raw!r}")
-    if parsed.port not in (None, 443):
-        raise ValueError(f"{label} must not specify a custom port: {raw!r}")
-    if parsed.query or parsed.fragment:
+    if not raw.startswith("https://"):
+        raise ValueError(f"{label} must start with https://, got {raw!r}")
+    rest = raw[len("https://") :]
+    if "?" in rest or "#" in rest:
         raise ValueError(f"{label} must not include query or fragment: {raw!r}")
-    host = parsed.hostname.lower()
-    if host == "localhost" or "." not in host:
-        raise ValueError(f"{label} host must be a public domain: {raw!r}")
+    if "/" in rest:
+        authority, path_rest = rest.split("/", 1)
+        path = "/" + path_rest
+    else:
+        authority, path = rest, "/"
+    if not authority or "@" in authority or "%" in authority:
+        raise ValueError(f"{label} authority must not contain userinfo or '%': {raw!r}")
+    if "%" in path:
+        raise ValueError(f"{label} path must not contain percent-encoded characters: {raw!r}")
+    if "[" in authority or "]" in authority:
+        raise ValueError(f"{label} must not use a raw IP literal: {raw!r}")
+    if ":" in authority:
+        host_raw, port_raw = authority.split(":", 1)
+        if port_raw != "443":
+            raise ValueError(f"{label} must not specify a custom port: {raw!r}")
+    else:
+        host_raw = authority
+
+    host = host_raw.lower()
+    if (
+        not host
+        or len(host) > 253
+        or host.startswith(".")
+        or host.endswith(".")
+        or ".." in host
+        or host == "localhost"
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+        or "." not in host
+    ):
+        raise ValueError(f"{label} host must be a public domain without trailing dot: {raw!r}")
+
     try:
         ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
         raise ValueError(f"{label} must not use a raw IP literal: {raw!r}")
-    except ValueError as exc:
-        if "must not use a raw IP literal" in str(exc):
-            raise
-    if ".." in parsed.path.split("/"):
-        raise ValueError(f"{label} must not contain '..' path segments: {raw!r}")
-    return raw if raw.endswith("/") else f"{raw}/"
+
+    labels = host.split(".")
+    if len(labels) < 2:
+        raise ValueError(f"{label} host must contain at least two DNS labels: {raw!r}")
+    for part in labels:
+        if not _RFC1123_LABEL_RE.fullmatch(part):
+            raise ValueError(f"{label} contains invalid RFC 1123 hostname label {part!r}: {raw!r}")
+    if len(labels) <= 4 and all(_is_ipv4_numeric_label(part) for part in labels):
+        raise ValueError(f"{label} must not use a numeric/shorthand IPv4 literal: {raw!r}")
+    if _is_ipv4_numeric_label(labels[-1]):
+        raise ValueError(f"{label} host must not use a numeric TLD: {raw!r}")
+
+    if any(seg in (".", "..") for seg in path.split("/")):
+        raise ValueError(f"{label} must not contain '.' or '..' path segments: {raw!r}")
+
+    normalized = f"https://{host}{path}"
+    return normalized if normalized.endswith("/") else f"{normalized}/"
 
 
 def validate_mirrors_bytes(data: bytes, label: str) -> None:
@@ -428,14 +515,19 @@ def _try_reuse_sig(
 
 
 def sign_assets(
-    assets_dir: Path, key_file: Path, expected_pubkey_hex: str | None = None
+    assets_dir: Path,
+    key_file: Path,
+    expected_pubkey_hex: str | None = None,
+    platforms: str | list[str] | tuple[str, ...] | None = None,
 ) -> list[Path]:
     _, pubkey_pem = derive_ed25519_pubkey(key_file, expected_pubkey_hex=expected_pubkey_hex)
     if not assets_dir.is_dir():
         raise FileNotFoundError(f"Assets directory not found: {assets_dir}")
 
+    active_platforms = parse_platforms(platforms)
     signed_paths: list[Path] = []
-    for name in ASSET_MANIFESTS:
+    for platform in active_platforms:
+        name = PLATFORM_ASSET_MAP[platform]
         manifest_path = assets_dir / name
         if not manifest_path.is_file():
             raise FileNotFoundError(f"Required release manifest missing: {manifest_path}")
@@ -458,12 +550,15 @@ def build_feed(
     existing_feed_dir: Path | None = None,
     mirrors_json: Path | None = None,
     expected_pubkey_hex: str | None = None,
+    platforms: str | list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
     _, pubkey_pem = derive_ed25519_pubkey(key_file, expected_pubkey_hex=expected_pubkey_hex)
     new_ver = parse_semver(version)
+    active_platforms = parse_platforms(platforms)
 
     platform_sources: dict[str, bytes] = {}
-    for platform, asset_name in PLATFORM_ASSET_MANIFESTS:
+    for platform in active_platforms:
+        asset_name = PLATFORM_ASSET_MAP[platform]
         asset_path = assets_dir / asset_name
         if not asset_path.is_file():
             raise FileNotFoundError(f"Required release manifest missing: {asset_path}")
@@ -478,7 +573,29 @@ def build_feed(
 
     planned: dict[str, tuple[bytes, str]] = {}
 
-    for platform, new_bytes in platform_sources.items():
+    for platform in ALL_PLATFORMS:
+        if platform not in platform_sources:
+            # Preserve omitted platform's existing signed feeds when available.
+            if existing_feed_dir is not None:
+                for channel in ("stable", "prerelease"):
+                    feed_name = f"{platform}-{channel}.json"
+                    existing_path = existing_feed_dir / feed_name
+                    if existing_path.is_file():
+                        prev_bytes = existing_path.read_bytes()
+                        prev_ver = read_manifest_version(prev_bytes, str(existing_path))
+                        sig_text = _try_reuse_sig(
+                            existing_feed_dir, feed_name, prev_bytes, pubkey_pem
+                        )
+                        if sig_text is None:
+                            sig_text = sign_bytes(prev_bytes, key_file, pubkey_pem)
+                        planned[feed_name] = (prev_bytes, sig_text)
+                        print(
+                            f"Preserved {feed_name} (v{prev_ver.normalized}; "
+                            f"platform '{platform}' omitted from --platforms)"
+                        )
+            continue
+
+        new_bytes = platform_sources[platform]
         # 1. Stable channel
         stable_name = f"{platform}-stable.json"
         existing_stable_path = (
@@ -641,55 +758,62 @@ def purge_cdn(
             )
 
 
-def _write_test_assets(assets_dir: Path, version: str) -> None:
+def _write_test_assets(
+    assets_dir: Path,
+    version: str,
+    platforms: tuple[str, ...] = ALL_PLATFORMS,
+) -> None:
     assets_dir.mkdir(parents=True, exist_ok=True)
     sha = "a" * 64
-    (assets_dir / "vela-update-macos.json").write_text(
-        json.dumps(
-            {
-                "version": version,
-                "build": "5",
-                "url": f"https://github.com/Surfire/Vela/releases/download/v{version}/Vela-macos-arm64.zip",
-                "sha256": sha,
-                "notes": f"macOS {version}",
-                "min_macos": "15.0",
-            },
-            indent=2,
+    if "macos" in platforms:
+        (assets_dir / "vela-update-macos.json").write_text(
+            json.dumps(
+                {
+                    "version": version,
+                    "build": "8",
+                    "url": f"https://github.com/Surfire/Vela/releases/download/v{version}/Vela-macos-arm64.zip",
+                    "sha256": sha,
+                    "notes": f"macOS {version}",
+                    "min_macos": "15.0",
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
         )
-        + "\n",
-        encoding="utf-8",
-    )
-    (assets_dir / "vela-update-windows.json").write_text(
-        json.dumps(
-            {
-                "version": version,
-                "build": "5",
-                "url": f"https://github.com/Surfire/Vela/releases/download/v{version}/Vela-{version}-win64-setup.exe",
-                "sha256": sha,
-                "size": 123456,
-                "notes": f"Windows {version}",
-                "min_windows": "10.0.19041",
-            },
-            indent=2,
+    if "windows" in platforms:
+        (assets_dir / "vela-update-windows.json").write_text(
+            json.dumps(
+                {
+                    "version": version,
+                    "build": "8",
+                    "url": f"https://github.com/Surfire/Vela/releases/download/v{version}/Vela-{version}-win64-setup.exe",
+                    "sha256": sha,
+                    "size": 123456,
+                    "notes": f"Windows {version}",
+                    "min_windows": "10.0.19041",
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
         )
-        + "\n",
-        encoding="utf-8",
-    )
-    (assets_dir / "vela-update-android.json").write_text(
-        json.dumps(
-            {
-                "version": version,
-                "version_code": 6,
-                "url": f"https://github.com/Surfire/Vela/releases/download/v{version}/Vela-android-arm64.apk",
-                "sha256": sha,
-                "notes": f"Android {version}",
-                "min_sdk": 29,
-            },
-            indent=2,
+    if "android" in platforms:
+        (assets_dir / "vela-update-android.json").write_text(
+            json.dumps(
+                {
+                    "version": version,
+                    "version_code": 8,
+                    "url": f"https://github.com/Surfire/Vela/releases/download/v{version}/Vela-android-arm64.apk",
+                    "sha256": sha,
+                    "notes": f"Android {version}",
+                    "min_sdk": 29,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
         )
-        + "\n",
-        encoding="utf-8",
-    )
 
 
 def _assert_feed_verified(feed_dir: Path, expected_jsons: list[str], pubkey_pem: str) -> None:
@@ -710,11 +834,76 @@ def run_self_test() -> None:
     assert len(contract_raw) == 32
     assert raw_ed25519_to_spki_pem(contract_raw).startswith("-----BEGIN PUBLIC KEY-----\n")
 
-    # 2. SemVer ordering checks.
+    # 2. SemVer ordering & strict validation checks.
     assert parse_semver("0.5.0-rc.1") < parse_semver("0.5.0-rc.2")
     assert parse_semver("0.5.0-rc.2") < parse_semver("0.5.0")
     assert parse_semver("0.5.0") < parse_semver("0.5.1")
     assert parse_semver("0.5.1") < parse_semver("0.6.0-rc.1")
+    assert parse_semver("V0.6.1") == parse_semver(" v0.6.1 ")
+    assert parse_semver("0.6.1-0") < parse_semver("0.6.1--1")
+    assert parse_semver("0.6.1+build.1") == parse_semver("0.6.1+build.2")
+    for bad_ver in ("", "0.6", "01.0.0", "vv0.6.1", "0.6.1-01", "0.6.1+..", "0.6.1-"):
+        try:
+            parse_semver(bad_ver)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for invalid SemVer: {bad_ver!r}")
+
+    # 2b. Mirror prefix validation parity checks.
+    assert validate_mirror_prefix("https://gh-proxy.org", "m") == "https://gh-proxy.org/"
+    assert validate_mirror_prefix("https://ghfast.top/", "m") == "https://ghfast.top/"
+    assert validate_mirror_prefix("https://hk.gh-proxy.com:443/proxy", "m") == "https://hk.gh-proxy.com/proxy/"
+    for bad_mirror in (
+        "http://gh-proxy.org/",
+        "https://user:pass@gh-proxy.org/",
+        "https://gh-proxy.org:8443/",
+        "https://gh-proxy.org/?q=1",
+        "https://gh-proxy.org/#frag",
+        "https://gh-proxy.org./",
+        "https://gh-proxy.org../",
+        "https://.gh-proxy.org/",
+        "https://gh..proxy.org/",
+        "https://-bad.example.com/",
+        "https://bad-.example.com/",
+        "https://bad_host.example.com/",
+        "https://localhost/",
+        "https://sub.localhost/",
+        "https://mirror.local/",
+        "https://mirror.internal/",
+        "https://127.0.0.1/",
+        "https://127.1/",
+        "https://127.0.1/",
+        "https://0177.0.0.1/",
+        "https://0x7f.0.0.1/",
+        "https://2130706433/",
+        "https://[::1]/",
+        "https://[fe80::1]/",
+        "https://evil.123/",
+        "https://evil.0x12/",
+        "https://gh-proxy.org/%2e%2e/",
+        "https://gh-proxy.org/proxy%2f/",
+        "https://gh-proxy.org/./",
+        "https://gh-proxy.org/../",
+        "https://gh%2dproxy.org/",
+    ):
+        try:
+            validate_mirror_prefix(bad_mirror, "mirror")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for unsafe mirror prefix: {bad_mirror!r}")
+
+    # 2c. Platform filter parsing checks.
+    assert parse_platforms("macos,android") == ("macos", "android")
+    assert parse_platforms("android, macos, android") == ("macos", "android")
+    for bad_plats in ("", "linux", "macos,bsd"):
+        try:
+            parse_platforms(bad_plats)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for invalid platforms: {bad_plats!r}")
 
     with tempfile.TemporaryDirectory(prefix="vela-feed-selftest-") as tmp:
         root = Path(tmp)
@@ -847,8 +1036,68 @@ def run_self_test() -> None:
         else:
             raise AssertionError("Expected verification failure after 1-bit signature tamper")
 
+        # 9. Partial-platform release (--platforms macos,android without Windows):
+        #    sign-assets signs only macOS+Android, and build-feed preserves existing Windows feeds.
+        assets_partial = root / "assets-061-partial"
+        _write_test_assets(assets_partial, "0.6.1", platforms=("macos", "android"))
+        try:
+            sign_assets(assets_partial, key_file, expected_pubkey_hex=ephemeral_hex)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("Expected FileNotFoundError when windows manifest missing under default platforms")
+
+        partial_sigs = sign_assets(
+            assets_partial,
+            key_file,
+            expected_pubkey_hex=ephemeral_hex,
+            platforms="macos,android",
+        )
+        assert sorted(p.name for p in partial_sigs) == [
+            "vela-update-android.json.sig",
+            "vela-update-macos.json.sig",
+        ]
+        assert not (assets_partial / "vela-update-windows.json.sig").exists()
+
+        feed_partial = root / "feed-061-partial"
+        build_feed(
+            assets_dir=assets_partial,
+            output_dir=feed_partial,
+            key_file=key_file,
+            version="0.6.1",
+            existing_feed_dir=feed_051,
+            expected_pubkey_hex=ephemeral_hex,
+            platforms="macos,android",
+        )
+        _assert_feed_verified(feed_partial, all_seven, pubkey_pem)
+        for p in ("macos", "android"):
+            assert read_manifest_version((feed_partial / f"{p}-stable.json").read_bytes(), p).normalized == "0.6.1"
+            assert read_manifest_version((feed_partial / f"{p}-prerelease.json").read_bytes(), p).normalized == "0.6.1"
+        assert read_manifest_version((feed_partial / "windows-stable.json").read_bytes(), "windows").normalized == "0.5.1"
+        assert read_manifest_version((feed_partial / "windows-prerelease.json").read_bytes(), "windows").normalized == "0.6.0-rc.1"
+
+        # 10. Partial-platform prerelease preserves all existing stable feeds & omitted Windows prerelease.
+        assets_partial_rc = root / "assets-070rc1-partial"
+        _write_test_assets(assets_partial_rc, "0.7.0-rc.1", platforms=("macos", "android"))
+        feed_partial_rc = root / "feed-070rc1-partial"
+        build_feed(
+            assets_dir=assets_partial_rc,
+            output_dir=feed_partial_rc,
+            key_file=key_file,
+            version="0.7.0-rc.1",
+            existing_feed_dir=feed_partial,
+            expected_pubkey_hex=ephemeral_hex,
+            platforms="macos,android",
+        )
+        _assert_feed_verified(feed_partial_rc, all_seven, pubkey_pem)
+        for p in ("macos", "android"):
+            assert read_manifest_version((feed_partial_rc / f"{p}-stable.json").read_bytes(), p).normalized == "0.6.1"
+            assert read_manifest_version((feed_partial_rc / f"{p}-prerelease.json").read_bytes(), p).normalized == "0.7.0-rc.1"
+        assert read_manifest_version((feed_partial_rc / "windows-stable.json").read_bytes(), "windows").normalized == "0.5.1"
+        assert read_manifest_version((feed_partial_rc / "windows-prerelease.json").read_bytes(), "windows").normalized == "0.6.0-rc.1"
+
     print(
-        "self-test OK: all Ed25519 signing, verification, 3-platform SemVer channel transitions, and tamper checks passed."
+        "self-test OK: all Ed25519 signing, verification, partial-platform & 3-platform SemVer transitions, mirror parity, and tamper checks passed."
     )
 
 
@@ -865,15 +1114,20 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_sign = sub.add_parser(
         "sign-assets",
-        help="Sign vela-update-{macos,windows,android}.json inside --assets-dir.",
+        help="Sign active platform vela-update-*.json manifests inside --assets-dir.",
     )
     p_sign.add_argument("--assets-dir", type=Path, required=True)
     p_sign.add_argument("--key-file", type=Path, required=True)
     p_sign.add_argument("--expected-pubkey-hex", default=None)
+    p_sign.add_argument(
+        "--platforms",
+        default=",".join(ALL_PLATFORMS),
+        help="Comma-separated platforms to sign (default: macos,windows,android).",
+    )
 
     p_feed = sub.add_parser(
         "build-feed",
-        help="Build signed update-feed directory with 3-platform SemVer channel preservation.",
+        help="Build signed update-feed directory with SemVer channel & omitted-platform preservation.",
     )
     p_feed.add_argument("--assets-dir", type=Path, required=True)
     p_feed.add_argument("--output-dir", type=Path, required=True)
@@ -882,6 +1136,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_feed.add_argument("--existing-feed-dir", type=Path, default=None)
     p_feed.add_argument("--mirrors-json", type=Path, default=None)
     p_feed.add_argument("--expected-pubkey-hex", default=None)
+    p_feed.add_argument(
+        "--platforms",
+        default=",".join(ALL_PLATFORMS),
+        help="Comma-separated platforms updated in this release (default: macos,windows,android).",
+    )
 
     p_purge = sub.add_parser(
         "purge-cdn",
@@ -911,6 +1170,7 @@ def main(argv: list[str] | None = None) -> int:
             args.assets_dir,
             args.key_file,
             expected_pubkey_hex=args.expected_pubkey_hex,
+            platforms=args.platforms,
         )
         return 0
     if args.command == "build-feed":
@@ -922,6 +1182,7 @@ def main(argv: list[str] | None = None) -> int:
             existing_feed_dir=args.existing_feed_dir,
             mirrors_json=args.mirrors_json,
             expected_pubkey_hex=args.expected_pubkey_hex,
+            platforms=args.platforms,
         )
         return 0
     if args.command == "purge-cdn":

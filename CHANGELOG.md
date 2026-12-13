@@ -5,6 +5,26 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2-rc.4] - 2026-12-13
+
+> **三轮全方位多维度安全、实时性能、跨端协议一致性与供应链深度升级（预发布候选版）**——整合 PR #11 全栈三轮红队审计与 MIT Axiomatic 收敛成果：根治内核/FFI/JNI/Windows/Android 高危并发与内存隐患，显著提升弱网视频稳帧、全端蓝牙热插拔音频、全端防卡键/防误执行与多主机体验，补齐全 43 个控制消息黄金契约与 fail-closed 发布门禁。
+
+### Fixed & Upgraded
+
+- **内核传输、零信任安全与 FFI/JNI 边界加固（Core · FFI · RFB）**：
+  - 修复弱网下大 IDR 误触发 200ms 超时引发 `RESET_STREAM(1)` 与 ABR 崩塌死循环（改用尺寸/RTT 自适应 `[600ms, 1800ms]` 预算）；修复 `VideoReorderBuffer` 未来 GOP 隔离、`VelaServer::accept` 24 许可并发预认证防 25s DoS、`<1 KiB` 热路径单向流解复用、iroh 切换单调拥塞计数与 60Hz USB 45 Mbps 上限保留。
+  - 引入统一无死锁 `CallbackBarrier`、按 Runtime ID 停机的 `SafeRuntime::shutdown`、可空 C 回调 `Option<extern "C" fn>`、守护线程附着 + `with_local_frame(16)` 消除 JNI 本地引用泄漏，以及 `surface_op_lock` + `shutdown_and_join()` 串行化 Android NDK `AMediaCodec` 生命周期与致命 HAL 故障自动回落 Java。
+  - 加固 `vela-rfb`（`>=1024-bit` 奇模数、64 KiB 流式 Zlib 解压、握手总超时、可即时中止解锁与 `CloseOnDrop`）；三端自动更新器在保留国内 CDN 竞速与镜像测速的同时全面落实 Tier-1/2/3 fail-closed Ed25519 验签与严格路径/镜像钉扎（Windows 追加 Authenticode 叶子证书指纹常量时间校验）。
+- **实时音视频、防卡键与多主机体验升级（macOS · Windows · Android）**：
+  - **Windows Host & Viewer**：根除 60–120Hz `LocalSystem` 输入循环内核 `HDESK` 句柄泄漏；收紧 LocalSystem 环境变量、ProgramData Owner-SID 与 `service-state.json` DACL 边界；`Winlogon` 解锁可随时取消并逐键校验安全桌面与前台 HKL 键盘布局；采集错误恢复单调保持 GOP/StillFrame、升级异步 MFT FIFO 与 COM 排他缓冲池、缩略图切换原生 WIC JPEG（体积缩减 5–15x）；桌面端新增 WASAPI 蓝牙/设备热插拔自动恢复与切机 flush、切槽前向原主机释放键鼠、打通真 HDR10 PQ 与锁屏 StillFrame 可见性、HiDPI 动态缩放远程光标。
+  - **macOS Host & Viewer**：`HostSessionController` 强引用 `CallbackBox` 与安全 `deinit`、`VirtualDisplayManager` 单调 `teardownGeneration`、`CapturePipeline` 热暂停/ABR 保留与零额外拷贝发送、`InputAndAXEngine` 补发 key-up / 多鼠标键 / 边界修正 / IDE 终端安全粘贴 / 异步 Mode-A AX；桌面端 `VelaViewerAudioPlayer` 双代际蓝牙路由变更恢复、`SlotRouteHandle` 防串槽与切槽释放原主机键鼠、离主线程剪贴板 PNG 编码。
+  - **Android Client**：根除 `VelaNativeClient.disconnect()` ABBA 死锁与 `onDestroy` 建连泄漏；锁屏态断连/401 自动让出重连入口、可取消 `BiometricPrompt` 绑定 `(targetHostId, locked)` 防密码重放、未认证 mDNS 仅作临时拨号提示（mTLS 后持久化）；消除 `VelaAudioPlayer.release()` 锁序 UI ANR 与 `AaudioPcmSink` 永久静音竞态、AAudio 32 帧削峰淡变与整帧满环保护、离 UI 停机 `VelaMicCapture`（含安全 AEC 且保持蓝牙 `USAGE_MEDIA` A2DP 高音质）；补齐严格 IPPP 连续性、32 槽剪贴板环、多主机文件传输预检 512 MiB 与分片实时进度。
+- **全 43 变体协议冻结、单源域名契约与 CI/发布防线**：
+  - `decode_control` 恢复非破坏性旧版 Postcard 回退解码，`golden_control_vectors.json` 升级 `0.6.0`（54 条向量覆盖 43/43 `ControlMessage` + 8/8 `InputEvent`），新增跨四端 `golden_domain_vectors.json` 并统一 macOS/Android 原生文件名净化、双格式配对码与 `--print-pairing-once` 脱敏。
+  - 发布流水线强制校验 `VELA_UPDATE_SIGNING_KEY_PEM`、支持 `--platforms` 部分平台签名源发布、清除废弃 `.cms` 路径并固化四端 Design Tokens / `vela_ffi.h` / Swift `-warnings-as-errors` / Android NDK clippy / Windows `ISCC.exe` 门禁。
+
+---
+
 ## [0.6.2-rc.1] - 2026-12-12
 
 > **Android 平板竖屏适配与方向控制增强（预发布候选版）**——解决国产安卓平板在系统关闭自动旋转、连接磁吸键盘或强制横屏/平行视界模式下无法切换竖屏的问题，补齐应用内一键「转竖屏 / 转横屏」、真正的 Android 方向锁定联动与握手期旋转补同步。

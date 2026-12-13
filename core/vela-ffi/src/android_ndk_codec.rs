@@ -17,10 +17,13 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use vela_protocol::{VideoCodec, VideoFrameHeader};
+
+use crate::CallbackBarrier;
 
 /// Minimum input buffer size requested from `AMediaCodec` (2 MiB) so large complex desktop IDRs
 /// never exceed the codec's default input buffer capacity and trigger keyframe loops.
@@ -438,16 +441,236 @@ impl FeederQueue {
         self.closed
     }
 
+    /// Returns `true` when the queue has been shut down OR a newer IDR keyframe supersedes
+    /// `current`, allowing bounded input-buffer retry loops on `vela-ndk-feeder` to abort early.
+    pub(crate) fn should_abort_retry(&self, current: VideoFrameHeader) -> bool {
+        if self.closed {
+            return true;
+        }
+        self.frames.iter().any(|(h, _)| {
+            h.is_keyframe()
+                && (h.gop_id > current.gop_id
+                    || (h.gop_id == current.gop_id && h.frame_id > current.frame_id))
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.frames.len()
     }
 }
 
-#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubmitOutcome {
+    /// Frame was enqueued to the dedicated native feeder thread (non-blocking).
+    Submitted,
+    /// Queue dropped a reference frame or decoder awaits an IDR; caller should request a keyframe.
+    NeedsKeyframe,
+    /// Disposable frame or throttled frame dropped while awaiting IDR.
+    DroppedAwaitingKeyframe,
+    /// NDK codec permanently faulted; caller should detach and fall back to Kotlin MediaCodec.
+    FallbackToJava,
+}
+
+/// Joins the thread handle stored in `slot` while holding the mutex (so concurrent callers wait
+/// until teardown completes), skipping the join without losing the handle if invoked from the
+/// target thread itself.
+pub(crate) fn join_thread_if_not_self(slot: &Mutex<Option<std::thread::JoinHandle<()>>>) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let can_join = guard
+        .as_ref()
+        .is_some_and(|jh| jh.thread().id() != std::thread::current().id());
+    if can_join && let Some(jh) = guard.take() {
+        let _ = jh.join();
+    }
+}
+
+/// Abstract surface-bound hardware decoder interface implemented by `NdkVideoDecoder` on Android
+/// and exercised directly in host concurrency tests via `NdkDecoderSlot`.
+pub(crate) trait ManagedVideoDecoder: Send + Sync + 'static {
+    fn set_config(&self, cfg: NdkVideoConfig);
+    fn record_skipped_disposable(&self, ids: &[(u32, u32)]);
+    fn submit_frame(&self, header: VideoFrameHeader, payload: Bytes) -> SubmitOutcome;
+    fn request_shutdown(&self);
+    fn shutdown_and_join(&self);
+}
+
+/// Serializes `nativeAttachVideoSurface`, `nativeDetachVideoSurface`, and `nativeDisconnect`
+/// NDK teardown via `surface_op_lock` (NEVER acquired on the Tokio media reader hot path) while
+/// allowing `FallbackToJava` to run `shutdown_and_join()` on Tokio's blocking pool before Java
+/// frame fallback without racing concurrent surface attach/detach/disconnect transitions.
+pub(crate) struct NdkDecoderSlot<D: ManagedVideoDecoder> {
+    surface_op_lock: Mutex<()>,
+    attach_in_progress: AtomicBool,
+    decoder: Mutex<Option<Arc<D>>>,
+}
+
+impl<D: ManagedVideoDecoder> Default for NdkDecoderSlot<D> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct ResetBoolOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ResetBoolOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl<D: ManagedVideoDecoder> NdkDecoderSlot<D> {
+    pub(crate) fn new() -> Self {
+        Self {
+            surface_op_lock: Mutex::new(()),
+            attach_in_progress: AtomicBool::new(false),
+            decoder: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn set_config(&self, cfg: NdkVideoConfig) {
+        let dec = self
+            .decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(dec) = dec {
+            dec.set_config(cfg);
+        }
+    }
+
+    /// Serializes surface attach against concurrent detach/attach/disconnect transitions.
+    /// Re-checks `barrier.is_stopped()` both before creating and before storing the new decoder
+    /// so a late attach racing disconnect can never install a stale decoder / `ANativeWindow`.
+    pub(crate) fn attach_with<F>(&self, barrier: &CallbackBarrier, build: F) -> bool
+    where
+        F: FnOnce() -> Option<D>,
+    {
+        let _surface_op = self
+            .surface_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if barrier.is_stopped() {
+            return false;
+        }
+        self.attach_in_progress.store(true, Ordering::Release);
+        let _reset_attaching = ResetBoolOnDrop(&self.attach_in_progress);
+        let prev = self
+            .decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(old) = prev {
+            old.shutdown_and_join();
+        }
+        let Some(dec) = build() else {
+            return false;
+        };
+        if barrier.is_stopped() {
+            dec.shutdown_and_join();
+            return false;
+        }
+        let replaced = self
+            .decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(Arc::new(dec));
+        if let Some(old) = replaced {
+            old.shutdown_and_join();
+        }
+        true
+    }
+
+    /// Serializes surface detach / disconnect NDK teardown and synchronously joins the feeder
+    /// thread so `AMediaCodec_stop`/`delete` and `ANativeWindow_release` complete before return.
+    pub(crate) fn detach_and_join(&self) {
+        let _surface_op = self
+            .surface_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = self
+            .decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(old) = prev {
+            old.shutdown_and_join();
+        }
+    }
+
+    /// Hot-path video submission for the Tokio media reader (NEVER locks `surface_op_lock`).
+    /// On `SubmitOutcome::FallbackToJava`, releases `self.decoder`, awaits
+    /// `tokio::task::spawn_blocking(move || dec.shutdown_and_join())`, and clears the failed
+    /// decoder BEFORE returning `FallbackToJava` so Java `MediaCodec.configure(surface)` never
+    /// races the old `ANativeWindow` producer (`-EBUSY`).
+    pub(crate) async fn submit_frame_or_fallback(
+        &self,
+        skipped: &[(u32, u32)],
+        header: VideoFrameHeader,
+        payload: &Bytes,
+    ) -> Option<SubmitOutcome> {
+        for attempt in 0..2 {
+            let dec = self
+                .decoder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()?;
+            if attempt == 0 && !skipped.is_empty() {
+                dec.record_skipped_disposable(skipped);
+            }
+            let res = dec.submit_frame(header, payload.clone());
+            if res != SubmitOutcome::FallbackToJava {
+                return Some(res);
+            }
+
+            dec.request_shutdown();
+            let dec_for_join = dec.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                dec_for_join.shutdown_and_join();
+            })
+            .await;
+
+            let (replaced_with_fresh, attaching_now) = {
+                let mut guard = self.decoder.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &dec)) {
+                    *guard = None;
+                    (false, false)
+                } else {
+                    (
+                        guard.is_some(),
+                        self.attach_in_progress.load(Ordering::Acquire),
+                    )
+                }
+            };
+            if replaced_with_fresh {
+                continue;
+            }
+            if attaching_now {
+                // A concurrent `attach_with` already took ownership of the old decoder and is
+                // mid-transition installing a fresh Surface decoder; request a keyframe instead
+                // of emitting a spurious Java fallback frame that would tear down the new Surface.
+                return Some(SubmitOutcome::NeedsKeyframe);
+            }
+            return Some(SubmitOutcome::FallbackToJava);
+        }
+        Some(SubmitOutcome::FallbackToJava)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
 mod imp {
     use std::collections::BTreeSet;
-    use std::ffi::{c_char, c_int, c_long, c_void};
+    #[cfg(target_os = "android")]
+    use std::ffi::c_int;
+    use std::ffi::{c_char, c_long, c_void};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -458,18 +681,31 @@ mod imp {
     use vela_protocol::{VideoCodec, VideoFrameHeader};
 
     use super::{
-        DecoderConfigKey, FaultTracker, FeederQueue, NdkFormatSpec, NdkTelemetry, NdkVideoConfig,
-        QueuePushOutcome, is_frame_continuous_with_disposable_skips,
+        DecoderConfigKey, FaultTracker, FeederQueue, ManagedVideoDecoder, NdkFormatSpec,
+        NdkTelemetry, NdkVideoConfig, QueuePushOutcome, SubmitOutcome,
+        is_frame_continuous_with_disposable_skips, join_thread_if_not_self,
     };
 
+    #[cfg(target_os = "android")]
     const RTLD_NOW: c_int = 2;
+    #[cfg(target_os = "android")]
     const CLOCK_MONOTONIC: c_int = 1;
-    const AMEDIA_OK: i32 = 0;
-    const AMEDIACODEC_BUFFER_FLAG_KEY_FRAME: u32 = 1;
-    const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
-    const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
-    const AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
+    pub(super) const AMEDIA_OK: i32 = 0;
+    pub(super) const AMEDIACODEC_BUFFER_FLAG_KEY_FRAME: u32 = 1;
+    pub(super) const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
+    pub(super) const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
+    pub(super) const AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 
+    /// Bounded dequeueInputBuffer retry counts on `AMEDIACODEC_INFO_TRY_AGAIN_LATER (-1)`:
+    /// - IDR keyframes retry up to 12 x 8ms (~96ms max) so transient HAL/SurfaceFlinger
+    ///   contention never drops IDRs or causes keyframe storms.
+    /// - Non-disposable reference P-frames retry up to 4 x 8ms (~32ms max).
+    /// - Disposable frames try once and drop cleanly without breaking references.
+    pub(super) const IDR_DEQUEUE_MAX_ATTEMPTS: usize = 12;
+    pub(super) const REF_DEQUEUE_MAX_ATTEMPTS: usize = 4;
+    const DEQUEUE_INPUT_TIMEOUT_US: i64 = 8_000;
+
+    #[cfg(target_os = "android")]
     #[repr(C)]
     struct Timespec {
         tv_sec: c_long,
@@ -477,35 +713,37 @@ mod imp {
     }
 
     #[repr(C)]
-    struct ANativeWindow {
+    pub(super) struct ANativeWindow {
         _private: [u8; 0],
     }
 
     #[repr(C)]
-    struct AMediaCodec {
+    pub(super) struct AMediaCodec {
         _private: [u8; 0],
     }
 
     #[repr(C)]
-    struct AMediaFormat {
+    pub(super) struct AMediaFormat {
         _private: [u8; 0],
     }
 
     #[repr(C)]
     #[derive(Default)]
-    struct AMediaCodecBufferInfo {
-        offset: i32,
-        size: i32,
-        presentation_time_us: i64,
-        flags: u32,
+    pub(super) struct AMediaCodecBufferInfo {
+        pub(super) offset: i32,
+        pub(super) size: i32,
+        pub(super) presentation_time_us: i64,
+        pub(super) flags: u32,
     }
 
+    #[cfg(target_os = "android")]
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
     }
 
+    #[cfg(target_os = "android")]
     fn now_monotonic_ns() -> i64 {
         let mut ts = Timespec {
             tv_sec: 0,
@@ -521,31 +759,42 @@ mod imp {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn now_monotonic_ns() -> i64 {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH
+            .get_or_init(Instant::now)
+            .elapsed()
+            .as_nanos()
+            .min(i64::MAX as u128) as i64
+    }
+
     fn now_monotonic_us() -> u64 {
         let ns = now_monotonic_ns();
         if ns > 0 { (ns / 1_000) as u64 } else { 0 }
     }
 
-    type FnNativeWindowFromSurface =
+    pub(super) type FnNativeWindowFromSurface =
         unsafe extern "C" fn(env: *mut c_void, surface: *mut c_void) -> *mut ANativeWindow;
-    type FnNativeWindowRelease = unsafe extern "C" fn(window: *mut ANativeWindow);
+    pub(super) type FnNativeWindowRelease = unsafe extern "C" fn(window: *mut ANativeWindow);
 
-    type FnCodecCreateDecoderByType = unsafe extern "C" fn(mime: *const c_char) -> *mut AMediaCodec;
-    type FnCodecConfigure = unsafe extern "C" fn(
+    pub(super) type FnCodecCreateDecoderByType =
+        unsafe extern "C" fn(mime: *const c_char) -> *mut AMediaCodec;
+    pub(super) type FnCodecConfigure = unsafe extern "C" fn(
         codec: *mut AMediaCodec,
         format: *const AMediaFormat,
         surface: *mut ANativeWindow,
         crypto: *mut c_void,
         flags: u32,
     ) -> i32;
-    type FnCodecStart = unsafe extern "C" fn(codec: *mut AMediaCodec) -> i32;
-    type FnCodecStop = unsafe extern "C" fn(codec: *mut AMediaCodec) -> i32;
-    type FnCodecDelete = unsafe extern "C" fn(codec: *mut AMediaCodec) -> i32;
-    type FnCodecDequeueInputBuffer =
+    pub(super) type FnCodecStart = unsafe extern "C" fn(codec: *mut AMediaCodec) -> i32;
+    pub(super) type FnCodecStop = unsafe extern "C" fn(codec: *mut AMediaCodec) -> i32;
+    pub(super) type FnCodecDelete = unsafe extern "C" fn(codec: *mut AMediaCodec) -> i32;
+    pub(super) type FnCodecDequeueInputBuffer =
         unsafe extern "C" fn(codec: *mut AMediaCodec, timeout_us: i64) -> isize;
-    type FnCodecGetInputBuffer =
+    pub(super) type FnCodecGetInputBuffer =
         unsafe extern "C" fn(codec: *mut AMediaCodec, idx: usize, out_size: *mut usize) -> *mut u8;
-    type FnCodecQueueInputBuffer = unsafe extern "C" fn(
+    pub(super) type FnCodecQueueInputBuffer = unsafe extern "C" fn(
         codec: *mut AMediaCodec,
         idx: usize,
         offset: c_long,
@@ -553,47 +802,50 @@ mod imp {
         time_us: u64,
         flags: u32,
     ) -> i32;
-    type FnCodecDequeueOutputBuffer = unsafe extern "C" fn(
+    pub(super) type FnCodecDequeueOutputBuffer = unsafe extern "C" fn(
         codec: *mut AMediaCodec,
         info: *mut AMediaCodecBufferInfo,
         timeout_us: i64,
     ) -> isize;
-    type FnCodecReleaseOutputBuffer =
+    pub(super) type FnCodecReleaseOutputBuffer =
         unsafe extern "C" fn(codec: *mut AMediaCodec, idx: usize, render: bool) -> i32;
-    type FnCodecReleaseOutputBufferAtTime =
+    pub(super) type FnCodecReleaseOutputBufferAtTime =
         unsafe extern "C" fn(codec: *mut AMediaCodec, idx: usize, timestamp_ns: i64) -> i32;
 
-    type FnFormatNew = unsafe extern "C" fn() -> *mut AMediaFormat;
-    type FnFormatDelete = unsafe extern "C" fn(format: *mut AMediaFormat) -> i32;
-    type FnFormatSetString =
+    pub(super) type FnFormatNew = unsafe extern "C" fn() -> *mut AMediaFormat;
+    pub(super) type FnFormatDelete = unsafe extern "C" fn(format: *mut AMediaFormat) -> i32;
+    pub(super) type FnFormatSetString =
         unsafe extern "C" fn(format: *mut AMediaFormat, name: *const c_char, value: *const c_char);
-    type FnFormatSetInt32 =
+    pub(super) type FnFormatSetInt32 =
         unsafe extern "C" fn(format: *mut AMediaFormat, name: *const c_char, value: i32);
 
     #[derive(Clone, Copy)]
-    struct NdkSymbols {
-        window_from_surface: FnNativeWindowFromSurface,
-        window_release: FnNativeWindowRelease,
-        codec_create_decoder_by_type: FnCodecCreateDecoderByType,
-        codec_configure: FnCodecConfigure,
-        codec_start: FnCodecStart,
-        codec_stop: FnCodecStop,
-        codec_delete: FnCodecDelete,
-        codec_dequeue_input_buffer: FnCodecDequeueInputBuffer,
-        codec_get_input_buffer: FnCodecGetInputBuffer,
-        codec_queue_input_buffer: FnCodecQueueInputBuffer,
-        codec_dequeue_output_buffer: FnCodecDequeueOutputBuffer,
-        codec_release_output_buffer: FnCodecReleaseOutputBuffer,
-        codec_release_output_buffer_at_time: Option<FnCodecReleaseOutputBufferAtTime>,
-        format_new: FnFormatNew,
-        format_delete: FnFormatDelete,
-        format_set_string: FnFormatSetString,
-        format_set_int32: FnFormatSetInt32,
+    pub(super) struct NdkSymbols {
+        pub(super) window_from_surface: FnNativeWindowFromSurface,
+        pub(super) window_release: FnNativeWindowRelease,
+        pub(super) codec_create_decoder_by_type: FnCodecCreateDecoderByType,
+        pub(super) codec_configure: FnCodecConfigure,
+        pub(super) codec_start: FnCodecStart,
+        pub(super) codec_stop: FnCodecStop,
+        pub(super) codec_delete: FnCodecDelete,
+        pub(super) codec_dequeue_input_buffer: FnCodecDequeueInputBuffer,
+        pub(super) codec_get_input_buffer: FnCodecGetInputBuffer,
+        pub(super) codec_queue_input_buffer: FnCodecQueueInputBuffer,
+        pub(super) codec_dequeue_output_buffer: FnCodecDequeueOutputBuffer,
+        pub(super) codec_release_output_buffer: FnCodecReleaseOutputBuffer,
+        pub(super) codec_release_output_buffer_at_time: Option<FnCodecReleaseOutputBufferAtTime>,
+        pub(super) format_new: FnFormatNew,
+        pub(super) format_delete: FnFormatDelete,
+        pub(super) format_set_string: FnFormatSetString,
+        pub(super) format_set_int32: FnFormatSetInt32,
     }
 
+    #[cfg(target_os = "android")]
     static NDK_SYMBOLS: OnceLock<Option<NdkSymbols>> = OnceLock::new();
+    #[cfg(target_os = "android")]
     static NDK_DECODER_PROBED: OnceLock<bool> = OnceLock::new();
 
+    #[cfg(target_os = "android")]
     unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
         let ptr = unsafe { dlsym(handle, name.as_ptr().cast::<c_char>()) };
         if ptr.is_null() {
@@ -602,6 +854,7 @@ mod imp {
         Some(unsafe { std::mem::transmute_copy(&ptr) })
     }
 
+    #[cfg(target_os = "android")]
     impl NdkSymbols {
         fn get() -> Option<&'static Self> {
             NDK_SYMBOLS
@@ -672,24 +925,13 @@ mod imp {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum SubmitOutcome {
-        /// Frame was enqueued to the dedicated native feeder thread (non-blocking).
-        Submitted,
-        /// Queue dropped a reference frame or decoder awaits an IDR; caller should request a keyframe.
-        NeedsKeyframe,
-        /// Disposable frame or throttled frame dropped while awaiting IDR.
-        DroppedAwaitingKeyframe,
-        /// NDK codec permanently faulted; caller should detach and fall back to Kotlin MediaCodec.
-        FallbackToJava,
-    }
-
     pub struct NdkCallbacks {
         pub on_needs_keyframe: Arc<dyn Fn() + Send + Sync>,
         pub on_first_frame: Arc<dyn Fn(u32, u32) + Send + Sync>,
     }
 
-    struct ActiveCodec {
+    pub(super) struct ActiveCodec {
+        syms: &'static NdkSymbols,
         codec: *mut AMediaCodec,
         config: DecoderConfigKey,
         drain_stop: Arc<AtomicBool>,
@@ -698,33 +940,65 @@ mod imp {
         drain_thread: Option<JoinHandle<()>>,
     }
 
-    impl ActiveCodec {
-        fn shutdown(mut self, syms: &NdkSymbols) {
+    impl Drop for ActiveCodec {
+        fn drop(&mut self) {
             self.drain_stop.store(true, Ordering::Release);
-            if let Some(handle) = self.drain_thread.take() {
+            if let Some(handle) = self.drain_thread.take()
+                && handle.thread().id() != std::thread::current().id()
+            {
                 let _ = handle.join();
             }
-            unsafe {
-                let _ = (syms.codec_stop)(self.codec);
-                let _ = (syms.codec_delete)(self.codec);
+            if !self.codec.is_null() {
+                unsafe {
+                    let _ = (self.syms.codec_stop)(self.codec);
+                    let _ = (self.syms.codec_delete)(self.codec);
+                }
+                self.codec = ptr::null_mut();
             }
         }
     }
 
-    struct FeederWorker {
-        syms: &'static NdkSymbols,
-        window: *mut ANativeWindow,
-        telemetry: Arc<NdkTelemetry>,
-        callbacks: NdkCallbacks,
-        active: Option<ActiveCodec>,
-        last_submitted: Option<(u32, u32)>,
-        skipped_disposable: BTreeSet<(u32, u32)>,
-        awaiting_keyframe: bool,
-        last_keyframe_req: Option<Instant>,
-        faults: FaultTracker,
+    pub(super) struct FeederWorker {
+        pub(super) syms: &'static NdkSymbols,
+        pub(super) window: *mut ANativeWindow,
+        pub(super) queue: Arc<(Mutex<FeederQueue>, Condvar)>,
+        pub(super) telemetry: Arc<NdkTelemetry>,
+        pub(super) callbacks: NdkCallbacks,
+        pub(super) active: Option<ActiveCodec>,
+        pub(super) last_submitted: Option<(u32, u32)>,
+        pub(super) skipped_disposable: BTreeSet<(u32, u32)>,
+        pub(super) awaiting_keyframe: bool,
+        pub(super) last_keyframe_req: Option<Instant>,
+        pub(super) faults: FaultTracker,
     }
 
     impl FeederWorker {
+        fn should_abort_retry(&self, current: VideoFrameHeader) -> bool {
+            self.queue
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .should_abort_retry(current)
+        }
+
+        /// Handles a fatal input-side HAL error (`dequeue < -1`, null/undersized input buffer,
+        /// `queue != AMEDIA_OK`, or mid-retry drain fault). Tears down the faulted codec,
+        /// advances `FaultTracker`, and returns `false` (`FallbackToJava`) once threshold is hit.
+        fn handle_input_fault(&mut self) -> bool {
+            self.active = None;
+            self.last_submitted = None;
+            self.skipped_disposable.clear();
+            self.awaiting_keyframe = true;
+            if self.faults.on_fault() {
+                self.telemetry
+                    .fallback_triggered
+                    .store(true, Ordering::Release);
+                return false;
+            }
+            self.request_keyframe_throttled();
+            true
+        }
+
         fn request_keyframe_throttled(&mut self) {
             let now = Instant::now();
             let should = match self.last_keyframe_req {
@@ -738,9 +1012,7 @@ mod imp {
         }
 
         fn configure_codec(&mut self, cfg: DecoderConfigKey) -> bool {
-            if let Some(prev) = self.active.take() {
-                prev.shutdown(self.syms);
-            }
+            self.active = None;
 
             let mime = match cfg.codec {
                 VideoCodec::Hevc => c"video/hevc",
@@ -835,6 +1107,7 @@ mod imp {
             }
 
             self.active = Some(ActiveCodec {
+                syms: self.syms,
                 codec,
                 config: cfg,
                 drain_stop,
@@ -905,7 +1178,7 @@ mod imp {
         }
 
         /// Returns `false` if the decoder permanently faulted and must fall back to Java MediaCodec.
-        fn feed_one(
+        pub(super) fn feed_one(
             &mut self,
             header: VideoFrameHeader,
             payload: &[u8],
@@ -921,9 +1194,7 @@ mod imp {
                     self.faults.on_output_produced();
                 }
                 if act.drain_faulted.load(Ordering::Acquire) {
-                    if let Some(dead) = self.active.take() {
-                        dead.shutdown(self.syms);
-                    }
+                    self.active = None;
                     self.last_submitted = None;
                     self.skipped_disposable.clear();
                     self.awaiting_keyframe = true;
@@ -971,35 +1242,78 @@ mod imp {
                 }
             }
 
-            let Some(active) = self.active.as_ref() else {
-                self.telemetry
-                    .fallback_triggered
-                    .store(true, Ordering::Release);
-                return false;
+            let (codec_ptr, drain_faulted) = match self.active.as_ref() {
+                Some(active) => (active.codec, active.drain_faulted.clone()),
+                None => {
+                    self.telemetry
+                        .fallback_triggered
+                        .store(true, Ordering::Release);
+                    return false;
+                }
             };
 
-            let in_idx = unsafe { (self.syms.codec_dequeue_input_buffer)(active.codec, 8_000) };
-            if in_idx < 0 {
+            let max_attempts = if header.is_keyframe() {
+                IDR_DEQUEUE_MAX_ATTEMPTS
+            } else if header.is_disposable() {
+                1
+            } else {
+                REF_DEQUEUE_MAX_ATTEMPTS
+            };
+
+            let mut in_idx: isize = AMEDIACODEC_INFO_TRY_AGAIN_LATER;
+            let mut aborted_by_queue = false;
+            for attempt in 0..max_attempts {
+                if attempt > 0 {
+                    if drain_faulted.load(Ordering::Acquire) {
+                        return self.handle_input_fault();
+                    }
+                    if self.should_abort_retry(header) {
+                        aborted_by_queue = true;
+                        break;
+                    }
+                }
+                in_idx = unsafe {
+                    (self.syms.codec_dequeue_input_buffer)(codec_ptr, DEQUEUE_INPUT_TIMEOUT_US)
+                };
+                if in_idx != AMEDIACODEC_INFO_TRY_AGAIN_LATER {
+                    break;
+                }
+                if drain_faulted.load(Ordering::Acquire) {
+                    return self.handle_input_fault();
+                }
+                if self.should_abort_retry(header) {
+                    aborted_by_queue = true;
+                    break;
+                }
+            }
+
+            if aborted_by_queue {
+                return true;
+            }
+            if in_idx < AMEDIACODEC_INFO_TRY_AGAIN_LATER {
+                return self.handle_input_fault();
+            }
+            if in_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER {
                 if header.is_disposable() {
                     // Dropping a disposable frame on input backpressure NEVER breaks reference chain!
                     self.skipped_disposable
                         .insert((header.gop_id, header.frame_id));
                     return true;
                 }
-                // Re-arm keyframe recovery on ANY dropped reference frame OR dropped IDR keyframe!
+                // Exhausted bounded retry budget on transient backpressure; request keyframe
+                // recovery without falsely counting transient -1 as a fatal HAL fault.
                 self.awaiting_keyframe = true;
                 self.request_keyframe_throttled();
                 return true;
             }
 
             let mut cap: usize = 0;
-            let dst = unsafe {
-                (self.syms.codec_get_input_buffer)(active.codec, in_idx as usize, &mut cap)
-            };
+            let dst =
+                unsafe { (self.syms.codec_get_input_buffer)(codec_ptr, in_idx as usize, &mut cap) };
             if dst.is_null() || payload.len() > cap {
                 unsafe {
                     let _ = (self.syms.codec_queue_input_buffer)(
-                        active.codec,
+                        codec_ptr,
                         in_idx as usize,
                         0,
                         0,
@@ -1007,9 +1321,7 @@ mod imp {
                         0,
                     );
                 }
-                self.awaiting_keyframe = true;
-                self.request_keyframe_throttled();
-                return true;
+                return self.handle_input_fault();
             }
 
             unsafe {
@@ -1022,7 +1334,7 @@ mod imp {
             };
             let status = unsafe {
                 (self.syms.codec_queue_input_buffer)(
-                    active.codec,
+                    codec_ptr,
                     in_idx as usize,
                     0,
                     payload.len(),
@@ -1031,14 +1343,7 @@ mod imp {
                 )
             };
             if status != AMEDIA_OK {
-                if header.is_disposable() {
-                    self.skipped_disposable
-                        .insert((header.gop_id, header.frame_id));
-                    return true;
-                }
-                self.awaiting_keyframe = true;
-                self.request_keyframe_throttled();
-                return true;
+                return self.handle_input_fault();
             }
 
             if header.is_keyframe() {
@@ -1049,11 +1354,13 @@ mod imp {
             self.telemetry.record_submitted(header);
             true
         }
+    }
 
-        fn shutdown(mut self) {
-            if let Some(prev) = self.active.take() {
-                prev.shutdown(self.syms);
-            }
+    impl Drop for FeederWorker {
+        fn drop(&mut self) {
+            // Stop/join `vela-ndk-drain` and stop/delete `AMediaCodec` strictly BEFORE releasing
+            // `ANativeWindow` so BufferQueue producer ownership tears down cleanly even on unwind.
+            self.active = None;
             if !self.window.is_null() {
                 unsafe {
                     (self.syms.window_release)(self.window);
@@ -1076,6 +1383,7 @@ mod imp {
         ///
         /// # Safety
         /// `jni_env` and `surface` must be valid JNI pointers for the current JNI call.
+        #[cfg(target_os = "android")]
         pub unsafe fn attach(
             jni_env: *mut c_void,
             surface: *mut c_void,
@@ -1108,6 +1416,7 @@ mod imp {
                     let mut worker = FeederWorker {
                         syms,
                         window: window_addr as *mut ANativeWindow,
+                        queue: worker_queue.clone(),
                         telemetry: worker_telemetry,
                         callbacks,
                         active: None,
@@ -1144,7 +1453,7 @@ mod imp {
                         }
                     }
 
-                    worker.shutdown();
+                    drop(worker);
                 });
 
             let Ok(join_handle) = spawned else {
@@ -1218,28 +1527,45 @@ mod imp {
 
         /// Signals shutdown and synchronously joins the feeder thread so `AMediaCodec_stop`/`delete`
         /// and `ANativeWindow_release` complete before another decoder attaches to the same `Surface`.
+        /// Holds `feeder_join` across `join()` so concurrent callers also wait until teardown finishes,
+        /// and safely skips joining if invoked on the feeder thread itself.
         pub fn shutdown_and_join(&self) {
             self.request_shutdown();
-            let handle = self
-                .feeder_join
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(jh) = handle {
-                let _ = jh.join();
-            }
+            join_thread_if_not_self(&self.feeder_join);
+        }
+    }
+
+    impl ManagedVideoDecoder for NdkVideoDecoder {
+        fn set_config(&self, cfg: NdkVideoConfig) {
+            NdkVideoDecoder::set_config(self, cfg);
+        }
+
+        fn record_skipped_disposable(&self, ids: &[(u32, u32)]) {
+            NdkVideoDecoder::record_skipped_disposable(self, ids);
+        }
+
+        fn submit_frame(&self, header: VideoFrameHeader, payload: Bytes) -> SubmitOutcome {
+            NdkVideoDecoder::submit_frame(self, header, payload)
+        }
+
+        fn request_shutdown(&self) {
+            NdkVideoDecoder::request_shutdown(self);
+        }
+
+        fn shutdown_and_join(&self) {
+            NdkVideoDecoder::shutdown_and_join(self);
         }
     }
 
     impl Drop for NdkVideoDecoder {
         fn drop(&mut self) {
-            self.request_shutdown();
+            self.shutdown_and_join();
         }
     }
 }
 
 #[cfg(target_os = "android")]
-pub use imp::{NdkCallbacks, NdkVideoDecoder, SubmitOutcome};
+pub use imp::{NdkCallbacks, NdkVideoDecoder};
 
 #[cfg(test)]
 mod tests {
@@ -1433,5 +1759,792 @@ mod tests {
             ),
             (4, 99, 2800, 1752)
         );
+    }
+
+    struct SurfaceTracker {
+        active_owners: AtomicU32,
+        max_concurrent_owners: AtomicU32,
+        total_attached: AtomicU32,
+        total_released: AtomicU32,
+    }
+
+    impl Default for SurfaceTracker {
+        fn default() -> Self {
+            Self {
+                active_owners: AtomicU32::new(0),
+                max_concurrent_owners: AtomicU32::new(0),
+                total_attached: AtomicU32::new(0),
+                total_released: AtomicU32::new(0),
+            }
+        }
+    }
+
+    impl SurfaceTracker {
+        fn acquire(&self) {
+            self.total_attached.fetch_add(1, Ordering::SeqCst);
+            let now = self.active_owners.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut prev_max = self.max_concurrent_owners.load(Ordering::Acquire);
+            while now > prev_max {
+                match self.max_concurrent_owners.compare_exchange_weak(
+                    prev_max,
+                    now,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(cur) => prev_max = cur,
+                }
+            }
+        }
+
+        fn release(&self) {
+            self.active_owners.fetch_sub(1, Ordering::SeqCst);
+            self.total_released.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Host-runnable decoder fixture mirroring `NdkVideoDecoder`'s exact feeder-thread + Drop-join
+    /// + `ANativeWindow_release` teardown semantics for deterministic concurrency testing.
+    struct TestFeederDecoder {
+        queue: Arc<(Mutex<FeederQueue>, std::sync::Condvar)>,
+        feeder_join: Mutex<Option<std::thread::JoinHandle<()>>>,
+        force_fallback: AtomicBool,
+        codec_stopped_before_window_release: Arc<AtomicBool>,
+        window_released: Arc<AtomicBool>,
+    }
+
+    impl TestFeederDecoder {
+        fn spawn(
+            surface: Arc<SurfaceTracker>,
+            teardown_delay: Duration,
+            force_fallback: bool,
+        ) -> Self {
+            surface.acquire();
+            let queue = Arc::new((
+                Mutex::new(FeederQueue::new(NdkVideoConfig::default())),
+                std::sync::Condvar::new(),
+            ));
+            let codec_stopped_before_window_release = Arc::new(AtomicBool::new(false));
+            let window_released = Arc::new(AtomicBool::new(false));
+
+            let q_bg = queue.clone();
+            let codec_stopped_bg = codec_stopped_before_window_release.clone();
+            let win_rel_bg = window_released.clone();
+
+            let jh = std::thread::Builder::new()
+                .name("test-ndk-feeder".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*q_bg;
+                    loop {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_closed() {
+                            break;
+                        }
+                        if guard.pop_next().is_some() {
+                            continue;
+                        }
+                        drop(cvar.wait(guard).unwrap_or_else(|e| e.into_inner()));
+                    }
+                    // Simulate HAL AMediaCodec_stop/delete latency before ANativeWindow_release.
+                    if !teardown_delay.is_zero() {
+                        std::thread::sleep(teardown_delay);
+                    }
+                    // ActiveCodec drops strictly BEFORE ANativeWindow_release.
+                    codec_stopped_bg.store(true, Ordering::Release);
+                    surface.release();
+                    win_rel_bg.store(true, Ordering::Release);
+                })
+                .unwrap();
+
+            Self {
+                queue,
+                feeder_join: Mutex::new(Some(jh)),
+                force_fallback: AtomicBool::new(force_fallback),
+                codec_stopped_before_window_release,
+                window_released,
+            }
+        }
+    }
+
+    impl ManagedVideoDecoder for TestFeederDecoder {
+        fn set_config(&self, cfg: NdkVideoConfig) {
+            self.queue
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_config(cfg);
+        }
+
+        fn record_skipped_disposable(&self, ids: &[(u32, u32)]) {
+            let mut q = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            for &(gop, fid) in ids {
+                q.record_skipped_disposable(gop, fid);
+            }
+        }
+
+        fn submit_frame(&self, header: VideoFrameHeader, payload: Bytes) -> SubmitOutcome {
+            if self.force_fallback.load(Ordering::Acquire) {
+                return SubmitOutcome::FallbackToJava;
+            }
+            let (lock, cvar) = &*self.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            match q.push_frame(header, payload) {
+                QueuePushOutcome::Enqueued => {
+                    cvar.notify_one();
+                    SubmitOutcome::Submitted
+                }
+                QueuePushOutcome::DroppedDisposable => SubmitOutcome::DroppedAwaitingKeyframe,
+                QueuePushOutcome::DroppedNeedsKeyframe => SubmitOutcome::NeedsKeyframe,
+                QueuePushOutcome::Closed => SubmitOutcome::FallbackToJava,
+            }
+        }
+
+        fn request_shutdown(&self) {
+            let (lock, cvar) = &*self.queue;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).close();
+            cvar.notify_all();
+        }
+
+        fn shutdown_and_join(&self) {
+            self.request_shutdown();
+            join_thread_if_not_self(&self.feeder_join);
+        }
+    }
+
+    impl Drop for TestFeederDecoder {
+        fn drop(&mut self) {
+            self.shutdown_and_join();
+        }
+    }
+
+    #[test]
+    fn ndk_slot_fallback_to_java_joins_feeder_strictly_before_java_video_emit_and_drop_joins() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let barrier = CallbackBarrier::new();
+        let surface = Arc::new(SurfaceTracker::default());
+        let slot = Arc::new(NdkDecoderSlot::<TestFeederDecoder>::new());
+
+        let win_released_cell = Arc::new(Mutex::new(None::<Arc<AtomicBool>>));
+        let codec_before_win_cell = Arc::new(Mutex::new(None::<Arc<AtomicBool>>));
+        assert!(slot.attach_with(&barrier, || {
+            let dec = TestFeederDecoder::spawn(surface.clone(), Duration::from_millis(35), true);
+            *win_released_cell.lock().unwrap() = Some(dec.window_released.clone());
+            *codec_before_win_cell.lock().unwrap() =
+                Some(dec.codec_stopped_before_window_release.clone());
+            Some(dec)
+        }));
+        let win_released = win_released_cell.lock().unwrap().clone().unwrap();
+        let codec_before_win = codec_before_win_cell.lock().unwrap().clone().unwrap();
+
+        let hdr = VideoFrameHeader {
+            gop_id: 1,
+            frame_id: 0,
+            pts_us: 1_000,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags: VIDEO_FLAG_KEYFRAME,
+        };
+        let payload = Bytes::from_static(b"\x00\x00\x00\x01\x40\x01");
+
+        // Trigger FallbackToJava on Tokio worker; `submit_frame_or_fallback` must synchronously
+        // join the feeder thread via `spawn_blocking` BEFORE returning `FallbackToJava` to emit_video.
+        let outcome = rt.block_on(slot.submit_frame_or_fallback(&[], hdr, &payload));
+        assert_eq!(outcome, Some(SubmitOutcome::FallbackToJava));
+        assert!(
+            win_released.load(Ordering::Acquire),
+            "ANativeWindow_release must complete BEFORE FallbackToJava emits Java video frame"
+        );
+        assert!(codec_before_win.load(Ordering::Acquire));
+        assert!(slot.is_empty());
+        assert_eq!(surface.active_owners.load(Ordering::SeqCst), 0);
+        assert_eq!(surface.max_concurrent_owners.load(Ordering::SeqCst), 1);
+
+        // Verify Drop alone joins feeder thread cleanly without leaking ANativeWindow.
+        let dec_drop = TestFeederDecoder::spawn(surface.clone(), Duration::from_millis(25), false);
+        let drop_released = dec_drop.window_released.clone();
+        drop(dec_drop);
+        assert!(
+            drop_released.load(Ordering::Acquire),
+            "Drop must join feeder thread and release ANativeWindow before returning"
+        );
+        assert_eq!(surface.active_owners.load(Ordering::SeqCst), 0);
+
+        // Verify `join_thread_if_not_self` skips self-join without panic/deadlock and preserves
+        // the JoinHandle for external joining.
+        let slot_self = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
+        let ready = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let self_checked = Arc::new(AtomicBool::new(false));
+        {
+            let slot_bg = slot_self.clone();
+            let ready_bg = ready.clone();
+            let checked_bg = self_checked.clone();
+            let jh = std::thread::spawn(move || {
+                let (lock, cvar) = &*ready_bg;
+                let mut g = lock.lock().unwrap();
+                while !*g {
+                    g = cvar.wait(g).unwrap();
+                }
+                drop(g);
+                join_thread_if_not_self(&slot_bg);
+                checked_bg.store(true, Ordering::Release);
+            });
+            *slot_self.lock().unwrap() = Some(jh);
+            let (lock, cvar) = &*ready;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        for _ in 0..200 {
+            if self_checked.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(self_checked.load(Ordering::Acquire));
+        assert!(
+            slot_self.lock().unwrap().is_some(),
+            "self-thread call must preserve JoinHandle for external join"
+        );
+        join_thread_if_not_self(&slot_self);
+        assert!(slot_self.lock().unwrap().is_none());
+
+        rt.shutdown_timeout(Duration::from_millis(250));
+    }
+
+    #[test]
+    fn ndk_slot_serializes_concurrent_attach_detach_disconnect_and_blocks_late_attach() {
+        // 1. Race attach (25ms build window) against detach_and_join:
+        //    detach must wait on surface_op_lock and never return leaving a stale decoder attached.
+        let surface = Arc::new(SurfaceTracker::default());
+        let barrier = Arc::new(CallbackBarrier::new());
+        let slot = Arc::new(NdkDecoderSlot::<TestFeederDecoder>::new());
+
+        let build_entered = Arc::new(AtomicBool::new(false));
+        let slot_a = slot.clone();
+        let barrier_a = barrier.clone();
+        let surface_a = surface.clone();
+        let entered_a = build_entered.clone();
+        let attach_thread = std::thread::spawn(move || {
+            slot_a.attach_with(&barrier_a, || {
+                entered_a.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(25));
+                Some(TestFeederDecoder::spawn(
+                    surface_a,
+                    Duration::from_millis(15),
+                    false,
+                ))
+            })
+        });
+
+        for _ in 0..200 {
+            if build_entered.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(build_entered.load(Ordering::Acquire));
+
+        // Detach arrives mid-attach: MUST serialize after attach, take the new decoder, and join it!
+        slot.detach_and_join();
+        assert!(
+            slot.is_empty(),
+            "detach_and_join must never leave a racing attach's decoder installed"
+        );
+        assert_eq!(
+            surface.active_owners.load(Ordering::SeqCst),
+            0,
+            "ANativeWindow_release must complete before detach_and_join returns"
+        );
+        assert!(attach_thread.join().unwrap());
+        assert_eq!(surface.max_concurrent_owners.load(Ordering::SeqCst), 1);
+
+        // 2. Race attach against disconnect (`mark_stopped` mid-build):
+        //    attach must re-check `stopped` before storing, tear down immediately, and return false.
+        let build_entered2 = Arc::new(AtomicBool::new(false));
+        let slot_b = slot.clone();
+        let barrier_b = barrier.clone();
+        let surface_b = surface.clone();
+        let entered_b = build_entered2.clone();
+        let attach_thread2 = std::thread::spawn(move || {
+            slot_b.attach_with(&barrier_b, || {
+                entered_b.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(25));
+                Some(TestFeederDecoder::spawn(
+                    surface_b,
+                    Duration::from_millis(15),
+                    false,
+                ))
+            })
+        });
+
+        for _ in 0..200 {
+            if build_entered2.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(build_entered2.load(Ordering::Acquire));
+
+        // Exact nativeDisconnect sequence: mark_stopped BEFORE detach_and_join.
+        barrier.mark_stopped();
+        slot.detach_and_join();
+        assert!(!attach_thread2.join().unwrap());
+        assert!(slot.is_empty());
+        assert_eq!(surface.active_owners.load(Ordering::SeqCst), 0);
+
+        // 3. Late attach after disconnect MUST be rejected without even invoking build().
+        let late_build_called = Arc::new(AtomicBool::new(false));
+        let called_ref = late_build_called.clone();
+        assert!(!slot.attach_with(&barrier, || {
+            called_ref.store(true, Ordering::SeqCst);
+            None
+        }));
+        assert!(!late_build_called.load(Ordering::SeqCst));
+        assert!(slot.is_empty());
+
+        // 4. FallbackToJava racing concurrent detach_and_join: detach MUST wait until
+        //    ANativeWindow_release finishes, and concurrent re-attach is never clobbered.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let barrier2 = Arc::new(CallbackBarrier::new());
+        let surface2 = Arc::new(SurfaceTracker::default());
+        let slot2 = Arc::new(NdkDecoderSlot::<TestFeederDecoder>::new());
+        assert!(slot2.attach_with(&barrier2, || {
+            Some(TestFeederDecoder::spawn(
+                surface2.clone(),
+                Duration::from_millis(40),
+                true,
+            ))
+        }));
+
+        let slot2_bg = slot2.clone();
+        let hdr = VideoFrameHeader {
+            gop_id: 2,
+            frame_id: 0,
+            pts_us: 2_000,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags: VIDEO_FLAG_KEYFRAME,
+        };
+        let payload = Bytes::from_static(b"\x00\x00\x00\x01\x40\x01");
+        let payload1 = payload.clone();
+        let fb_task =
+            rt.spawn(async move { slot2_bg.submit_frame_or_fallback(&[], hdr, &payload1).await });
+        std::thread::sleep(Duration::from_millis(5));
+        // Concurrent detach during FallbackToJava join MUST NOT return before surface release!
+        slot2.detach_and_join();
+        assert_eq!(
+            surface2.active_owners.load(Ordering::SeqCst),
+            0,
+            "detach racing FallbackToJava must wait for ANativeWindow_release"
+        );
+        let fb_outcome = rt.block_on(fb_task).unwrap();
+        assert_eq!(fb_outcome, Some(SubmitOutcome::FallbackToJava));
+        assert_eq!(surface2.max_concurrent_owners.load(Ordering::SeqCst), 1);
+
+        // Concurrent re-attach while old decoder is falling back must NOT be clobbered!
+        assert!(slot2.attach_with(&barrier2, || {
+            Some(TestFeederDecoder::spawn(
+                surface2.clone(),
+                Duration::from_millis(40),
+                true,
+            ))
+        }));
+        let slot2_bg2 = slot2.clone();
+        let fb_task2 =
+            rt.spawn(async move { slot2_bg2.submit_frame_or_fallback(&[], hdr, &payload).await });
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(slot2.attach_with(&barrier2, || {
+            Some(TestFeederDecoder::spawn(
+                surface2.clone(),
+                Duration::from_millis(10),
+                false,
+            ))
+        }));
+        let fb_outcome2 = rt.block_on(fb_task2).unwrap();
+        assert!(
+            matches!(
+                fb_outcome2,
+                Some(SubmitOutcome::Submitted | SubmitOutcome::NeedsKeyframe)
+            ),
+            "concurrent attach during FallbackToJava must never trigger spurious Java fallback (got {fb_outcome2:?})"
+        );
+        assert!(!slot2.is_empty());
+        assert_eq!(
+            surface2.max_concurrent_owners.load(Ordering::SeqCst),
+            1,
+            "Surface BufferQueue must never have >1 concurrent owner (-EBUSY)"
+        );
+
+        slot2.detach_and_join();
+        assert_eq!(surface2.active_owners.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            surface2.total_attached.load(Ordering::SeqCst),
+            surface2.total_released.load(Ordering::SeqCst)
+        );
+        rt.shutdown_timeout(Duration::from_millis(250));
+    }
+
+    #[test]
+    fn feeder_worker_retries_try_again_later_for_idrs_and_falls_back_on_fatal_input_faults() {
+        use std::cell::RefCell;
+        use std::ffi::{c_char, c_long, c_void};
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicUsize;
+
+        type TryAgainHook = Box<dyn FnMut(usize) + Send>;
+
+        struct MockHalController {
+            dequeue_results: Mutex<VecDeque<isize>>,
+            queue_results: Mutex<VecDeque<i32>>,
+            dequeue_calls: AtomicUsize,
+            queue_calls: AtomicUsize,
+            empty_release_calls: AtomicUsize,
+            return_null_buffer: AtomicBool,
+            reported_cap: AtomicUsize,
+            on_try_again: Mutex<Option<TryAgainHook>>,
+        }
+
+        impl Default for MockHalController {
+            fn default() -> Self {
+                Self {
+                    dequeue_results: Mutex::new(VecDeque::new()),
+                    queue_results: Mutex::new(VecDeque::new()),
+                    dequeue_calls: AtomicUsize::new(0),
+                    queue_calls: AtomicUsize::new(0),
+                    empty_release_calls: AtomicUsize::new(0),
+                    return_null_buffer: AtomicBool::new(false),
+                    reported_cap: AtomicUsize::new(4096),
+                    on_try_again: Mutex::new(None),
+                }
+            }
+        }
+
+        struct MockCodecInstance {
+            ctrl: Arc<MockHalController>,
+            input_buf: Box<[u8; 4096]>,
+        }
+
+        thread_local! {
+            static CURRENT_MOCK_HAL: RefCell<Option<Arc<MockHalController>>> = const { RefCell::new(None) };
+        }
+
+        unsafe extern "C" fn mock_window_from_surface(
+            _env: *mut c_void,
+            _surface: *mut c_void,
+        ) -> *mut imp::ANativeWindow {
+            std::ptr::dangling_mut::<imp::ANativeWindow>()
+        }
+        unsafe extern "C" fn mock_window_release(_window: *mut imp::ANativeWindow) {}
+        unsafe extern "C" fn mock_codec_create(_mime: *const c_char) -> *mut imp::AMediaCodec {
+            let ctrl = CURRENT_MOCK_HAL.with(|cell| {
+                cell.borrow()
+                    .clone()
+                    .expect("mock HAL controller installed")
+            });
+            let inst = Box::new(MockCodecInstance {
+                ctrl,
+                input_buf: Box::new([0u8; 4096]),
+            });
+            Box::into_raw(inst).cast::<imp::AMediaCodec>()
+        }
+        unsafe extern "C" fn mock_codec_configure(
+            _codec: *mut imp::AMediaCodec,
+            _fmt: *const imp::AMediaFormat,
+            _surface: *mut imp::ANativeWindow,
+            _crypto: *mut c_void,
+            _flags: u32,
+        ) -> i32 {
+            imp::AMEDIA_OK
+        }
+        unsafe extern "C" fn mock_codec_start(_codec: *mut imp::AMediaCodec) -> i32 {
+            imp::AMEDIA_OK
+        }
+        unsafe extern "C" fn mock_codec_stop(_codec: *mut imp::AMediaCodec) -> i32 {
+            imp::AMEDIA_OK
+        }
+        unsafe extern "C" fn mock_codec_delete(codec: *mut imp::AMediaCodec) -> i32 {
+            if !codec.is_null() {
+                unsafe {
+                    drop(Box::from_raw(codec.cast::<MockCodecInstance>()));
+                }
+            }
+            imp::AMEDIA_OK
+        }
+        unsafe extern "C" fn mock_codec_dequeue_input(
+            codec: *mut imp::AMediaCodec,
+            _timeout_us: i64,
+        ) -> isize {
+            let inst = unsafe { &*(codec.cast::<MockCodecInstance>()) };
+            let call_num = inst.ctrl.dequeue_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let res = inst
+                .ctrl
+                .dequeue_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(0);
+            if res == imp::AMEDIACODEC_INFO_TRY_AGAIN_LATER
+                && let Some(cb) = inst.ctrl.on_try_again.lock().unwrap().as_mut()
+            {
+                cb(call_num);
+            }
+            res
+        }
+        unsafe extern "C" fn mock_codec_get_input_buffer(
+            codec: *mut imp::AMediaCodec,
+            _idx: usize,
+            out_size: *mut usize,
+        ) -> *mut u8 {
+            let inst = unsafe { &mut *(codec.cast::<MockCodecInstance>()) };
+            if inst.ctrl.return_null_buffer.load(Ordering::Acquire) {
+                unsafe {
+                    *out_size = 0;
+                }
+                return std::ptr::null_mut();
+            }
+            let cap = inst.ctrl.reported_cap.load(Ordering::Acquire).min(4096);
+            unsafe {
+                *out_size = cap;
+            }
+            inst.input_buf.as_mut_ptr()
+        }
+        unsafe extern "C" fn mock_codec_queue_input(
+            codec: *mut imp::AMediaCodec,
+            _idx: usize,
+            _offset: c_long,
+            size: usize,
+            _time_us: u64,
+            _flags: u32,
+        ) -> i32 {
+            let inst = unsafe { &*(codec.cast::<MockCodecInstance>()) };
+            if size == 0 {
+                inst.ctrl.empty_release_calls.fetch_add(1, Ordering::SeqCst);
+                return imp::AMEDIA_OK;
+            }
+            inst.ctrl.queue_calls.fetch_add(1, Ordering::SeqCst);
+            inst.ctrl
+                .queue_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(imp::AMEDIA_OK)
+        }
+        unsafe extern "C" fn mock_codec_dequeue_output(
+            _codec: *mut imp::AMediaCodec,
+            _info: *mut imp::AMediaCodecBufferInfo,
+            _timeout_us: i64,
+        ) -> isize {
+            std::thread::sleep(Duration::from_millis(1));
+            imp::AMEDIACODEC_INFO_TRY_AGAIN_LATER
+        }
+        unsafe extern "C" fn mock_codec_release_output(
+            _codec: *mut imp::AMediaCodec,
+            _idx: usize,
+            _render: bool,
+        ) -> i32 {
+            imp::AMEDIA_OK
+        }
+        unsafe extern "C" fn mock_format_new() -> *mut imp::AMediaFormat {
+            std::ptr::dangling_mut::<imp::AMediaFormat>()
+        }
+        unsafe extern "C" fn mock_format_delete(_fmt: *mut imp::AMediaFormat) -> i32 {
+            imp::AMEDIA_OK
+        }
+        unsafe extern "C" fn mock_format_set_string(
+            _fmt: *mut imp::AMediaFormat,
+            _name: *const c_char,
+            _value: *const c_char,
+        ) {
+        }
+        unsafe extern "C" fn mock_format_set_int32(
+            _fmt: *mut imp::AMediaFormat,
+            _name: *const c_char,
+            _value: i32,
+        ) {
+        }
+
+        static MOCK_SYMS: imp::NdkSymbols = imp::NdkSymbols {
+            window_from_surface: mock_window_from_surface,
+            window_release: mock_window_release,
+            codec_create_decoder_by_type: mock_codec_create,
+            codec_configure: mock_codec_configure,
+            codec_start: mock_codec_start,
+            codec_stop: mock_codec_stop,
+            codec_delete: mock_codec_delete,
+            codec_dequeue_input_buffer: mock_codec_dequeue_input,
+            codec_get_input_buffer: mock_codec_get_input_buffer,
+            codec_queue_input_buffer: mock_codec_queue_input,
+            codec_dequeue_output_buffer: mock_codec_dequeue_output,
+            codec_release_output_buffer: mock_codec_release_output,
+            codec_release_output_buffer_at_time: None,
+            format_new: mock_format_new,
+            format_delete: mock_format_delete,
+            format_set_string: mock_format_set_string,
+            format_set_int32: mock_format_set_int32,
+        };
+
+        let make_hdr = |gop_id: u32, frame_id: u32, flags: u8| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: u64::from(frame_id) * 16_666,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags,
+        };
+        let cfg = NdkVideoConfig::default();
+        let make_worker = |ctrl: Arc<MockHalController>| {
+            CURRENT_MOCK_HAL.with(|cell| *cell.borrow_mut() = Some(ctrl));
+            let kf_reqs = Arc::new(AtomicUsize::new(0));
+            let kf_reqs_cb = kf_reqs.clone();
+            let telemetry = Arc::new(NdkTelemetry::default());
+            let queue = Arc::new((Mutex::new(FeederQueue::new(cfg)), Condvar::new()));
+            let worker = imp::FeederWorker {
+                syms: &MOCK_SYMS,
+                window: std::ptr::null_mut(),
+                queue: queue.clone(),
+                telemetry: telemetry.clone(),
+                callbacks: imp::NdkCallbacks {
+                    on_needs_keyframe: Arc::new(move || {
+                        kf_reqs_cb.fetch_add(1, Ordering::SeqCst);
+                    }),
+                    on_first_frame: Arc::new(|_, _| {}),
+                },
+                active: None,
+                last_submitted: None,
+                skipped_disposable: BTreeSet::new(),
+                awaiting_keyframe: true,
+                last_keyframe_req: None,
+                faults: FaultTracker::default(),
+            };
+            (worker, queue, telemetry, kf_reqs)
+        };
+
+        // 1. Transient -1 (AMEDIACODEC_INFO_TRY_AGAIN_LATER) retries boundedly for IDR & P-frame
+        //    without dropping the IDR, requesting a keyframe, or advancing FaultTracker.
+        {
+            let ctrl = Arc::new(MockHalController::default());
+            ctrl.dequeue_results.lock().unwrap().extend([
+                imp::AMEDIACODEC_INFO_TRY_AGAIN_LATER,
+                imp::AMEDIACODEC_INFO_TRY_AGAIN_LATER,
+                imp::AMEDIACODEC_INFO_TRY_AGAIN_LATER,
+                0, // IDR succeeds on 4th attempt
+                imp::AMEDIACODEC_INFO_TRY_AGAIN_LATER,
+                imp::AMEDIACODEC_INFO_TRY_AGAIN_LATER,
+                1, // P-frame succeeds on 3rd attempt
+            ]);
+            let (mut worker, _q, tel, kf_reqs) = make_worker(ctrl.clone());
+            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-bytes", cfg));
+            assert_eq!(ctrl.dequeue_calls.load(Ordering::SeqCst), 4);
+            assert_eq!(ctrl.queue_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(kf_reqs.load(Ordering::SeqCst), 0);
+            assert_eq!(worker.faults.count(), 0);
+            assert!(!tel.snapshot().fallback_triggered);
+            assert_eq!(tel.snapshot().latest_gop_id, 1);
+
+            assert!(worker.feed_one(make_hdr(1, 1, 0), b"p1-bytes", cfg));
+            assert_eq!(ctrl.dequeue_calls.load(Ordering::SeqCst), 7);
+            assert_eq!(ctrl.queue_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(kf_reqs.load(Ordering::SeqCst), 0);
+            assert_eq!(worker.faults.count(), 0);
+        }
+
+        // 2. Bounded -1 retry aborts immediately when a newer IDR arrives in FeederQueue.
+        {
+            let ctrl = Arc::new(MockHalController::default());
+            ctrl.dequeue_results
+                .lock()
+                .unwrap()
+                .extend([imp::AMEDIACODEC_INFO_TRY_AGAIN_LATER; 16]);
+            let (mut worker, queue, tel, kf_reqs) = make_worker(ctrl.clone());
+            let q_hook = queue.clone();
+            *ctrl.on_try_again.lock().unwrap() = Some(Box::new(move |attempt| {
+                if attempt == 2 {
+                    q_hook.0.lock().unwrap().push_frame(
+                        make_hdr(2, 0, VIDEO_FLAG_KEYFRAME),
+                        Bytes::from_static(b"newer-idr"),
+                    );
+                }
+            }));
+            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"old-idr", cfg));
+            assert_eq!(
+                ctrl.dequeue_calls.load(Ordering::SeqCst),
+                2,
+                "retry loop must abort early once newer GOP 2 IDR arrives"
+            );
+            assert_eq!(kf_reqs.load(Ordering::SeqCst), 0);
+            assert_eq!(worker.faults.count(), 0);
+            assert!(!tel.snapshot().fallback_triggered);
+        }
+
+        // 3. Fatal dequeueInputBuffer (< -1) advances FaultTracker and returns false (FallbackToJava).
+        {
+            let ctrl = Arc::new(MockHalController::default());
+            ctrl.dequeue_results
+                .lock()
+                .unwrap()
+                .extend([-10_000, -10_000]);
+            let (mut worker, _q, tel, kf_reqs) = make_worker(ctrl.clone());
+            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-1", cfg));
+            assert_eq!(worker.faults.count(), 1);
+            assert!(!tel.snapshot().fallback_triggered);
+            assert_eq!(kf_reqs.load(Ordering::SeqCst), 1);
+
+            assert!(!worker.feed_one(make_hdr(2, 0, VIDEO_FLAG_KEYFRAME), b"idr-2", cfg));
+            assert_eq!(worker.faults.count(), 2);
+            assert!(tel.snapshot().fallback_triggered);
+        }
+
+        // 4. Null input buffer advances FaultTracker and returns false (FallbackToJava).
+        {
+            let ctrl = Arc::new(MockHalController::default());
+            ctrl.return_null_buffer.store(true, Ordering::Release);
+            let (mut worker, _q, tel, _kf) = make_worker(ctrl.clone());
+            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-1", cfg));
+            assert_eq!(worker.faults.count(), 1);
+            assert_eq!(ctrl.empty_release_calls.load(Ordering::SeqCst), 1);
+            assert!(!worker.feed_one(make_hdr(2, 0, VIDEO_FLAG_KEYFRAME), b"idr-2", cfg));
+            assert_eq!(worker.faults.count(), 2);
+            assert_eq!(ctrl.empty_release_calls.load(Ordering::SeqCst), 2);
+            assert!(tel.snapshot().fallback_triggered);
+        }
+
+        // 5. Undersized input buffer (payload > cap) advances FaultTracker and returns false.
+        {
+            let ctrl = Arc::new(MockHalController::default());
+            ctrl.reported_cap.store(4, Ordering::Release);
+            let (mut worker, _q, tel, _kf) = make_worker(ctrl.clone());
+            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"oversized-idr", cfg));
+            assert_eq!(worker.faults.count(), 1);
+            assert!(!worker.feed_one(make_hdr(2, 0, VIDEO_FLAG_KEYFRAME), b"oversized-idr", cfg));
+            assert_eq!(worker.faults.count(), 2);
+            assert!(tel.snapshot().fallback_triggered);
+        }
+
+        // 6. queueInputBuffer != AMEDIA_OK advances FaultTracker and returns false (FallbackToJava).
+        {
+            let ctrl = Arc::new(MockHalController::default());
+            ctrl.queue_results
+                .lock()
+                .unwrap()
+                .extend([-10_000, -10_000]);
+            let (mut worker, _q, tel, _kf) = make_worker(ctrl.clone());
+            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-1", cfg));
+            assert_eq!(worker.faults.count(), 1);
+            assert!(!worker.feed_one(make_hdr(2, 0, VIDEO_FLAG_KEYFRAME), b"idr-2", cfg));
+            assert_eq!(worker.faults.count(), 2);
+            assert!(tel.snapshot().fallback_triggered);
+        }
+
+        CURRENT_MOCK_HAL.with(|cell| *cell.borrow_mut() = None);
     }
 }

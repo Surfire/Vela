@@ -27,11 +27,11 @@ struct VelaPalette {
 
     private var isDark: Bool { scheme == .dark }
 
-    // Surfaces
+    // Surfaces (synced 1:1 with docs/brand/design-tokens.json v2.0.0)
     var sidebarBg: Color { isDark ? Color(hex: 0x161618) : Color(hex: 0xF5F2ED) }
     var canvasBg: Color { isDark ? Color(hex: 0x1C1C1F) : Color(hex: 0xFAF8F5) }
     var cardBg: Color { isDark ? Color(hex: 0x232327) : Color(hex: 0xFFFFFF) }
-    var wellBg: Color { isDark ? Color(hex: 0x2A2A2F) : Color(hex: 0xF1EEE8) }
+    var wellBg: Color { isDark ? Color(hex: 0x2B2B31) : Color(hex: 0xF1EEE8) }
 
     // Borders & Hairlines
     var cardBorder: Color { isDark ? Color.white.opacity(0.085) : Color(hex: 0x1C1917, opacity: 0.085) }
@@ -85,11 +85,11 @@ enum VelaTheme {
         }
     }
 
-    // Surfaces
+    // Surfaces (synced 1:1 with docs/brand/design-tokens.json v2.0.0)
     static let sidebarBg = dynamic(light: 0xF5F2ED, dark: 0x161618)
     static let canvasBg = dynamic(light: 0xFAF8F5, dark: 0x1C1C1F)
     static let cardBg = dynamic(light: 0xFFFFFF, dark: 0x232327)
-    static let wellBg = dynamic(light: 0xF1EEE8, dark: 0x2A2A2F)
+    static let wellBg = dynamic(light: 0xF1EEE8, dark: 0x2B2B31)
     static let cardBorder = dynamic(light: 0x1C1917, lightAlpha: 0.085, dark: 0xFFFFFF, darkAlpha: 0.085)
     static let wellBorder = dynamic(light: 0x1C1917, lightAlpha: 0.065, dark: 0xFFFFFF, darkAlpha: 0.07)
     static let hairline = dynamic(light: 0x1C1917, lightAlpha: 0.075, dark: 0xFFFFFF, darkAlpha: 0.08)
@@ -115,10 +115,10 @@ enum VelaTheme {
     static var sidebarNSColor: NSColor { dynamicNSColor(light: 0xF5F2ED, dark: 0x161618) }
     static var canvasNSColor: NSColor { dynamicNSColor(light: 0xFAF8F5, dark: 0x1C1C1F) }
 
-    // Geometry & Motion
-    static let cornerSM: CGFloat = 6
-    static let cornerMD: CGFloat = 9
-    static let cornerLG: CGFloat = 12
+    // Geometry & Motion (synced with docs/brand/design-tokens.json radii sm/md/lg)
+    static let cornerSM: CGFloat = 8
+    static let cornerMD: CGFloat = 12
+    static let cornerLG: CGFloat = 16
     static let springSnappy: Animation = .spring(response: 0.24, dampingFraction: 0.84)
     static let springSmooth: Animation = .spring(response: 0.30, dampingFraction: 0.86)
 }

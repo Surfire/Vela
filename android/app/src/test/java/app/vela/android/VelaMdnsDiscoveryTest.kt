@@ -140,5 +140,71 @@ class VelaMdnsDiscoveryTest {
             discoveredHosts = listOf(sameHostNewIp)
         )
         assertNull(unchanged)
+
+        // Prefix-only mDNS advertisement (16-hex fp without full 64-hex fullfp) MUST be rejected
+        val prefixOnlySpoof = sameHostNewIp.copy(
+            lanIp = "192.168.1.250",
+            fullFingerprint = ""
+        )
+        assertNull(
+            "detectLanIpRefresh must reject 16-hex prefix-only mDNS advertisements",
+            detectLanIpRefresh(
+                savedFingerprint = fullFp,
+                currentLanIp = "192.168.1.10",
+                discoveredHosts = listOf(prefixOnlySpoof)
+            )
+        )
+    }
+
+    @Test
+    fun ephemeralMdnsLanHintsNeverMutateSavedHostAndParticipateOnlyInDialEndpoints() {
+        val fullFp = "fedcba9876543210".repeat(4)
+        val spoofedWithFullFp = DiscoveredVelaHost(
+            serviceName = "Desk Mac",
+            hostName = "Desk Mac",
+            lanIp = "192.168.1.99",
+            tailscaleIp = "",
+            port = 47890,
+            fingerprintPrefix = fullFp.take(16),
+            fullFingerprint = fullFp,
+            hostOs = "windows"
+        )
+        val saved = app.vela.android.prefs.SavedVelaHost(
+            id = "mac-1",
+            name = "Desk Mac",
+            lanIp = "192.168.1.10",
+            remoteIp = "100.64.0.8",
+            port = 47890,
+            fingerprint = fullFp,
+            hostOs = "macos"
+        )
+
+        val hints = resolveEphemeralMdnsLanHints(
+            savedFingerprint = saved.fingerprint,
+            currentLanIp = saved.lanIp,
+            port = saved.port,
+            discoveredHosts = listOf(spoofedWithFullFp)
+        )
+        assertEquals(listOf("192.168.1.99:47890"), hints)
+        // Saved host metadata remains untouched by unauthenticated mDNS (even with fullfp)
+        assertEquals("192.168.1.10", saved.lanIp)
+        assertEquals("macos", saved.hostOs)
+
+        val spec = app.vela.android.session.HostSessionSpec.fromSavedHost(saved)
+            .copy(ephemeralLanHints = hints)
+        assertEquals(
+            listOf("192.168.1.10:47890", "192.168.1.99:47890", "100.64.0.8:47890"),
+            spec.connectEndpoints
+        )
+
+        // Post-mTLS LAN persistence accepts ONLY LAN_DIRECT verified peers
+        assertEquals(
+            "192.168.1.99",
+            app.vela.android.extractVerifiedLanIpForPersistence("192.168.1.99:47890", "192.168.1.10")
+        )
+        assertNull(app.vela.android.extractVerifiedLanIpForPersistence("192.168.1.10:47890", "192.168.1.10"))
+        assertNull(app.vela.android.extractVerifiedLanIpForPersistence("100.64.0.8:47890", "192.168.1.10"))
+        assertNull(app.vela.android.extractVerifiedLanIpForPersistence("127.0.0.1:47890", "192.168.1.10"))
+        assertNull(app.vela.android.extractVerifiedLanIpForPersistence("p2p:direct:node-xyz", "192.168.1.10"))
     }
 }

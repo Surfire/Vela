@@ -174,6 +174,8 @@ public final class VelaClientBridge: @unchecked Sendable {
     private var handle: OpaquePointer?
     private var callbackBoxPtr: UnsafeMutableRawPointer?
     private var closed: Bool = false
+    private var isDialing: Bool = false
+    private var pendingPreCommitEvents: [VelaClientEvent] = []
     private var permanentlyCancelled: Bool = false
     private let onEvent: @Sendable (VelaClientEvent) -> Void
 
@@ -237,6 +239,8 @@ public final class VelaClientBridge: @unchecked Sendable {
                 return true
             }
             closed = false
+            isDialing = true
+            pendingPreCommitEvents.removeAll()
             return false
         }
         if abortedBeforeDial {
@@ -253,11 +257,17 @@ public final class VelaClientBridge: @unchecked Sendable {
             }
         }
         guard let rawHandle else {
+            handleLock.withLock {
+                isDialing = false
+                pendingPreCommitEvents.removeAll()
+            }
             Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
             return false
         }
         let cancelledDuringDial: Bool = handleLock.withLock {
             if closed || permanentlyCancelled {
+                isDialing = false
+                pendingPreCommitEvents.removeAll()
                 return true
             }
             handle = rawHandle
@@ -269,6 +279,7 @@ public final class VelaClientBridge: @unchecked Sendable {
             Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
             return false
         }
+        flushPreCommitEvents(expectedHandle: rawHandle)
         return true
     }
 
@@ -276,6 +287,8 @@ public final class VelaClientBridge: @unchecked Sendable {
     public func disconnect() {
         let (toClose, toRelease): (OpaquePointer?, UnsafeMutableRawPointer?) = handleLock.withLock {
             closed = true
+            isDialing = false
+            pendingPreCommitEvents.removeAll()
             let h = handle
             let p = callbackBoxPtr
             handle = nil
@@ -352,7 +365,7 @@ public final class VelaClientBridge: @unchecked Sendable {
         return vela_client_rebind_network(h)
     }
 
-    fileprivate func dispatchEvent(kind: UInt32, data: Data) {
+    private static func decodeEvent(kind: UInt32, data: Data) -> VelaClientEvent? {
         switch kind {
         case UInt32(VELA_CLIENT_EVENT_CONNECTED):
             var remote = ""
@@ -361,39 +374,105 @@ public final class VelaClientBridge: @unchecked Sendable {
                 remote = (obj["remote"] as? String) ?? ""
                 fp = (obj["fingerprint"] as? String) ?? ""
             }
-            onEvent(.connected(remote: remote, fingerprint: fp))
+            return .connected(remote: remote, fingerprint: fp)
 
         case UInt32(VELA_CLIENT_EVENT_DISCONNECTED):
             let reason = String(data: data, encoding: .utf8) ?? ""
-            onEvent(.disconnected(reason: reason))
+            return .disconnected(reason: reason)
 
         case UInt32(VELA_CLIENT_EVENT_CONTROL_JSON):
-            onEvent(.controlJSON(data))
+            return .controlJSON(data)
 
         case UInt32(VELA_CLIENT_EVENT_VIDEO_FRAME):
-            if let frame = VelaDecodedVideoFrame.decode(data) {
-                onEvent(.videoFrame(frame))
-            }
+            return VelaDecodedVideoFrame.decode(data).map { .videoFrame($0) }
 
         case UInt32(VELA_CLIENT_EVENT_STILL_FRAME):
-            if let still = VelaDecodedStillFrame.decode(data) {
-                onEvent(.stillFrame(still))
-            }
+            return VelaDecodedStillFrame.decode(data).map { .stillFrame($0) }
 
         case UInt32(VELA_CLIENT_EVENT_AUDIO_FRAME):
-            if let audio = VelaDecodedAudioFrame.decode(data) {
-                onEvent(.audioFrame(audio))
-            }
+            return VelaDecodedAudioFrame.decode(data).map { .audioFrame($0) }
 
         case UInt32(VELA_CLIENT_EVENT_CURSOR_UPDATE):
-            onEvent(.cursorUpdate(data))
+            return .cursorUpdate(data)
 
         case UInt32(VELA_CLIENT_EVENT_BINARY_ASSET):
-            onEvent(.binaryAsset(data))
+            return .binaryAsset(data)
 
         default:
-            break
+            return nil
         }
+    }
+
+    /// Drains all events buffered while `isDialing == true` strictly in order (`.connected` first),
+    /// keeping `isDialing = true` until `pendingPreCommitEvents` is atomically empty under `handleLock`
+    /// so concurrent Tokio callbacks can never overtake `.connected` or be dropped mid-drain.
+    private func flushPreCommitEvents(expectedHandle: OpaquePointer?) {
+        while true {
+            let nextEvent: VelaClientEvent? = handleLock.withLock {
+                if closed || permanentlyCancelled || (expectedHandle != nil && handle != expectedHandle) {
+                    isDialing = false
+                    pendingPreCommitEvents.removeAll()
+                    return nil
+                }
+                if let connectedIdx = pendingPreCommitEvents.firstIndex(where: {
+                    if case .connected = $0 { return true }
+                    return false
+                }) {
+                    return pendingPreCommitEvents.remove(at: connectedIdx)
+                }
+                if !pendingPreCommitEvents.isEmpty {
+                    return pendingPreCommitEvents.removeFirst()
+                }
+                isDialing = false
+                return nil
+            }
+            guard let ev = nextEvent else { break }
+            onEvent(ev)
+        }
+    }
+
+    fileprivate func dispatchEvent(kind: UInt32, data: Data) {
+        guard let event = Self.decodeEvent(kind: kind, data: data) else { return }
+        let shouldEmitNow: Bool = handleLock.withLock {
+            if closed || permanentlyCancelled {
+                return false
+            }
+            if isDialing {
+                pendingPreCommitEvents.append(event)
+                return false
+            }
+            return true
+        }
+        guard shouldEmitNow else { return }
+        onEvent(event)
+    }
+
+    // MARK: - Internal Test Hooks
+
+    internal func testBeginDialing() {
+        handleLock.withLock {
+            closed = false
+            isDialing = true
+            pendingPreCommitEvents.removeAll()
+        }
+    }
+
+    internal func testDispatchRawEvent(kind: UInt32, data: Data) {
+        dispatchEvent(kind: kind, data: data)
+    }
+
+    internal func testCompleteDialingCommit() -> Bool {
+        let cancelled: Bool = handleLock.withLock {
+            if closed || permanentlyCancelled {
+                isDialing = false
+                pendingPreCommitEvents.removeAll()
+                return true
+            }
+            return false
+        }
+        guard !cancelled else { return false }
+        flushPreCommitEvents(expectedHandle: nil)
+        return true
     }
 }
 

@@ -41,9 +41,9 @@ import java.util.concurrent.atomic.AtomicReference
  * such as `"0.3"` or leading-zero identifiers like `"01.0.0"`.
  */
 data class VelaSemVer(
-    val major: Int,
-    val minor: Int,
-    val patch: Int,
+    val major: Long,
+    val minor: Long,
+    val patch: Long,
     val prerelease: List<String> = emptyList()
 ) : Comparable<VelaSemVer> {
 
@@ -65,12 +65,12 @@ data class VelaSemVer(
             val a = prerelease[i]
             val b = other.prerelease[i]
             if (a == b) continue
-            val aNum = a.toLongOrNull()
-            val bNum = b.toLongOrNull()
+            val aIsNum = isAsciiDigitsOnly(a)
+            val bIsNum = isAsciiDigitsOnly(b)
             return when {
-                aNum != null && bNum != null -> aNum.compareTo(bNum)
-                aNum != null -> -1 // Numeric identifiers have lower precedence than non-numeric
-                bNum != null -> 1
+                aIsNum && bIsNum -> a.toLong().compareTo(b.toLong())
+                aIsNum -> -1 // SemVer §11.4.3: numeric identifiers have lower precedence than non-numeric
+                bIsNum -> 1
                 else -> a.compareTo(b)
             }
         }
@@ -83,34 +83,38 @@ data class VelaSemVer(
     }
 
     companion object {
-        private fun parseStrictNonNegativeInt(token: String): Int? {
-            if (token.isEmpty()) return null
+        private fun isAsciiDigitsOnly(token: String): Boolean =
+            token.isNotEmpty() && token.all { it in '0'..'9' }
+
+        private fun isValidIdentChars(token: String): Boolean =
+            token.isNotEmpty() && token.all { it in '0'..'9' || it in 'A'..'Z' || it in 'a'..'z' || it == '-' }
+
+        private fun parseStrictNonNegativeLong(token: String): Long? {
+            if (!isAsciiDigitsOnly(token)) return null
             if (token.length > 1 && token[0] == '0') return null
-            if (!token.all { it in '0'..'9' }) return null
-            return token.toIntOrNull()?.takeIf { it >= 0 }
+            return token.toLongOrNull()?.takeIf { it >= 0L }
         }
 
         private fun isValidPrereleaseIdentifier(token: String): Boolean {
-            if (token.isEmpty()) return false
-            if (!token.all { it in '0'..'9' || it in 'A'..'Z' || it in 'a'..'z' || it == '-' }) {
-                return false
-            }
-            val isNumericOnly = token.all { it in '0'..'9' }
-            if (isNumericOnly && token.length > 1 && token[0] == '0') {
-                return false
+            if (!isValidIdentChars(token)) return false
+            if (isAsciiDigitsOnly(token)) {
+                return parseStrictNonNegativeLong(token) != null
             }
             return true
         }
 
         fun parse(raw: String): VelaSemVer? {
             var s = raw.trim()
+            if (s.isEmpty()) return null
             if (s.startsWith("v", ignoreCase = true)) {
                 s = s.substring(1)
             }
             val plusIdx = s.indexOf('+')
             if (plusIdx >= 0) {
                 val buildMeta = s.substring(plusIdx + 1)
-                if (buildMeta.isEmpty()) return null
+                if (buildMeta.isEmpty() || !buildMeta.split('.').all(::isValidIdentChars)) {
+                    return null
+                }
                 s = s.substring(0, plusIdx)
             }
             if (s.isEmpty()) return null
@@ -121,9 +125,9 @@ data class VelaSemVer(
 
             val nums = corePart.split('.')
             if (nums.size != 3) return null
-            val major = parseStrictNonNegativeInt(nums[0]) ?: return null
-            val minor = parseStrictNonNegativeInt(nums[1]) ?: return null
-            val patch = parseStrictNonNegativeInt(nums[2]) ?: return null
+            val major = parseStrictNonNegativeLong(nums[0]) ?: return null
+            val minor = parseStrictNonNegativeLong(nums[1]) ?: return null
+            val patch = parseStrictNonNegativeLong(nums[2]) ?: return null
 
             val prerelease = if (dashIdx >= 0) {
                 if (prePart.isEmpty()) return null
@@ -156,8 +160,7 @@ data class VelaAndroidRelease(
     val url: String,
     val sha256: String,
     val notes: String,
-    val minSdk: Int,
-    val signature: String = ""
+    val minSdk: Int
 )
 
 enum class ManifestSignatureResult {
@@ -332,19 +335,21 @@ object VelaUpdateChecker {
     internal val ALLOWED_METADATA_HOSTS: Set<String> = ALLOWED_DOWNLOAD_HOSTS + "api.github.com"
 
     /**
-     * Pinned 32-byte Ed25519 release manifest public key (hex or base64).
-     * Defaults to Vela's embedded release signing public key; strictly enforced (fail-closed)
-     * for all CDN/mirror feeds and whenever a detached/embedded signature is present.
+     * Immutable pinned 32-byte Ed25519 release manifest public key (lowercase hex).
+     * Strictly enforced (fail-closed) for all Tier 1/2/3 detached `.sig` verifications.
      */
-    @Volatile
-    var pinnedManifestPublicKey: String = EMBEDDED_MANIFEST_PUBLIC_KEY_HEX
+    const val pinnedManifestPublicKey: String = EMBEDDED_MANIFEST_PUBLIC_KEY_HEX
 
     internal fun resolveValidatedRedirectUrl(
         currentUrl: String,
         locationHeader: String,
         allowedHosts: Set<String>
     ): String? = resolveValidatedRedirectUrl(currentUrl, locationHeader) { url ->
-        isAllowedHostUrl(url, allowedHosts)
+        when (allowedHosts) {
+            ALLOWED_DOWNLOAD_HOSTS -> isAllowedDownloadUrl(url)
+            ALLOWED_METADATA_HOSTS -> isAllowedMetadataUrl(url)
+            else -> isAllowedHostUrl(url, allowedHosts)
+        }
     }
 
     internal fun resolveValidatedRedirectUrl(
@@ -437,22 +442,66 @@ object VelaUpdateChecker {
 
     /**
      * Pure JVM-testable allowlist check pinning release downloads strictly to HTTPS on
-     * `github.com`, `objects.githubusercontent.com`, or `release-assets.githubusercontent.com`.
+     * `github.com/Surfire/Vela/releases/...`, `objects.githubusercontent.com`, or
+     * `release-assets.githubusercontent.com`, rejecting percent-encoded path traversal.
      */
-    fun isAllowedDownloadUrl(rawUrl: String): Boolean =
-        isAllowedHostUrl(rawUrl, ALLOWED_DOWNLOAD_HOSTS)
+    fun isAllowedDownloadUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!isAllowedHostUrl(trimmed, ALLOWED_DOWNLOAD_HOSTS)) return false
+        return try {
+            val uri = URI(trimmed)
+            val host = uri.host?.lowercase() ?: return false
+            val rawPath = uri.rawPath ?: return false
+            when (host) {
+                "github.com" -> isOfficialGitHubReleaseUrl(trimmed)
+                "objects.githubusercontent.com", "release-assets.githubusercontent.com" -> rawPath.length > 1
+                else -> false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     /**
-     * Returns `true` when `rawUrl` points strictly to Vela's official `Surfire/Vela/releases/` path.
+     * Validates that a metadata/API request or redirect hop uses HTTPS without credentials or
+     * unsafe path syntax and stays strictly pinned to:
+     * - `api.github.com/repos/Surfire/Vela/...`
+     * - `github.com/Surfire/Vela/releases/...`
+     * - `objects.githubusercontent.com/...` or `release-assets.githubusercontent.com/...`
+     */
+    fun isAllowedMetadataUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!isAllowedHostUrl(trimmed, ALLOWED_METADATA_HOSTS)) return false
+        return try {
+            val uri = URI(trimmed)
+            val host = uri.host?.lowercase() ?: return false
+            val rawPath = uri.rawPath ?: return false
+            when (host) {
+                "api.github.com" -> rawPath.lowercase().startsWith("/repos/surfire/vela/")
+                "github.com" -> isOfficialGitHubReleaseUrl(trimmed)
+                "objects.githubusercontent.com", "release-assets.githubusercontent.com" -> rawPath.length > 1
+                else -> false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Returns `true` when `rawUrl` points strictly to Vela's official `Surfire/Vela/releases/` path,
+     * rejecting `..` segments and any `%`-encoded traversal sequences.
      */
     fun isOfficialGitHubReleaseUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
-        if (!isAllowedDownloadUrl(trimmed)) return false
+        if (!isAllowedHostUrl(trimmed, ALLOWED_DOWNLOAD_HOSTS)) return false
         return try {
             val uri = URI(trimmed)
+            val rawPath = uri.rawPath ?: return false
+            val prefix = "/surfire/vela/releases/"
             "github.com".equals(uri.host, ignoreCase = true) &&
-                (uri.rawPath ?: "").lowercase().startsWith("/surfire/vela/releases/") &&
-                !(uri.rawPath ?: "").split('/').any { it == ".." }
+                !hasUnsafePathSyntax(rawPath) &&
+                rawPath.lowercase().startsWith(prefix) &&
+                rawPath.length > prefix.length
         } catch (_: Throwable) {
             false
         }
@@ -467,8 +516,10 @@ object VelaUpdateChecker {
         if (!isAllowedHostUrl(trimmed, setOf("raw.githubusercontent.com"))) return false
         return try {
             val path = URI(trimmed).rawPath ?: return false
-            !path.split('/').any { it == ".." } &&
-                path.lowercase().startsWith("/surfire/vela/update-feed/")
+            val prefix = "/surfire/vela/update-feed/"
+            !hasUnsafePathSyntax(path) &&
+                path.lowercase().startsWith(prefix) &&
+                path.length > prefix.length
         } catch (_: Throwable) {
             false
         }
@@ -488,8 +539,9 @@ object VelaUpdateChecker {
         if (!isAllowedHostUrl(trimmed, ALLOWED_CDN_HOSTS)) return false
         return try {
             val path = URI(trimmed).rawPath ?: return false
-            if (path.split('/').any { it == ".." }) return false
-            path.lowercase().startsWith("/gh/surfire/vela@update-feed/")
+            val prefix = "/gh/surfire/vela@update-feed/"
+            if (hasUnsafePathSyntax(path)) return false
+            path.lowercase().startsWith(prefix) && path.length > prefix.length
         } catch (_: Throwable) {
             false
         }
@@ -497,25 +549,27 @@ object VelaUpdateChecker {
 
     /**
      * Validates and normalizes an HTTPS GitHub mirror prefix (e.g. `https://gh-proxy.org/`).
-     * Rejects HTTP, credentials, custom ports, raw IPs, localhost, query/fragment, and `..`.
+     * Rejects HTTP, credentials, custom ports, raw/non-canonical IPs, localhost/.localhost,
+     * trailing-dot hostnames, numeric TLDs, non-RFC 1123 labels, percent-encoding (`%`),
+     * query/fragment, and `..`.
      */
     fun validateMirrorPrefix(raw: String): String? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
-        if (trimmed.any { it.code <= 0x20 || it.code == 0x7F || it == '\\' }) return null
+        if (trimmed.any { it.code <= 0x20 || it.code == 0x7F || it == '\\' || it == '%' }) return null
         return try {
             val uri = URI(trimmed)
             if (!"https".equals(uri.scheme, ignoreCase = true)) return null
             if (!uri.rawUserInfo.isNullOrEmpty()) return null
             if (uri.port != -1 && uri.port != 443) return null
             if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) return null
-            val host = uri.host?.lowercase() ?: return null
-            if (host.isEmpty() || host == "localhost" || !host.contains('.') || isIpAddressLiteral(host)) {
+            val rawHost = uri.host?.lowercase() ?: return null
+            if (!isValidPublicMirrorHost(rawHost)) {
                 return null
             }
             val path = (uri.rawPath ?: "").ifEmpty { "/" }
-            if (path.split('/').any { it == ".." }) return null
-            val normalized = "https://$host$path"
+            if (hasUnsafePathSyntax(path)) return null
+            val normalized = "https://$rawHost$path"
             if (normalized.endsWith("/")) normalized else "$normalized/"
         } catch (_: Throwable) {
             null
@@ -556,38 +610,143 @@ object VelaUpdateChecker {
     }
 
     /**
-     * Validates a mirror download/redirect URL: allows ONLY the active mirror host or pinned
-     * GitHub release download hosts.
+     * Validates a mirror download/redirect URL: allows ONLY the active public mirror host (with
+     * any embedded upstream URL pinned to official GitHub releases) or pinned official GitHub
+     * release download hosts/paths.
      */
-    fun isAllowedMirrorUrl(rawUrl: String, mirrorHost: String): Boolean {
+    fun isAllowedMirrorUrl(rawUrl: String, mirrorHost: String): Boolean =
+        isAllowedMirrorRequestUrl(rawUrl, mirrorHost, allowRawFeed = false)
+
+    /**
+     * Validates a Tier-3 mirror feed request/redirect hop: allows ONLY the active public mirror
+     * host (with any embedded upstream URL pinned to official GitHub releases or update-feed),
+     * pinned official GitHub release paths, or pinned `raw.githubusercontent.com/Surfire/Vela/update-feed/`.
+     */
+    internal fun isAllowedMirrorFeedUrl(rawUrl: String, mirrorHost: String): Boolean =
+        isAllowedMirrorRequestUrl(rawUrl, mirrorHost, allowRawFeed = true)
+
+    private fun isAllowedMirrorRequestUrl(
+        rawUrl: String,
+        mirrorHost: String,
+        allowRawFeed: Boolean
+    ): Boolean {
         val cleanMirror = mirrorHost.trim().lowercase()
-        if (cleanMirror.isEmpty()) return false
-        return isAllowedHostUrl(rawUrl, ALLOWED_DOWNLOAD_HOSTS + cleanMirror)
+        if (!isValidPublicMirrorHost(cleanMirror)) return false
+        val trimmed = rawUrl.trim()
+        val allowedHosts = if (allowRawFeed) {
+            ALLOWED_DOWNLOAD_HOSTS + "raw.githubusercontent.com" + cleanMirror
+        } else {
+            ALLOWED_DOWNLOAD_HOSTS + cleanMirror
+        }
+        if (!isAllowedHostUrl(trimmed, allowedHosts)) return false
+        return try {
+            val uri = URI(trimmed)
+            val host = uri.host?.lowercase() ?: return false
+            val rawPath = uri.rawPath ?: return false
+            when (host) {
+                cleanMirror -> {
+                    if (rawPath.length <= 1) return false
+                    val pathLower = rawPath.lowercase()
+                    if (pathLower.contains("://")) {
+                        val pos = pathLower.indexOf("https://")
+                        if (pos < 0 || pathLower.substring(0, pos).contains("://")) return false
+                        val embedded = buildString {
+                            append(rawPath.substring(pos))
+                            if (!uri.rawQuery.isNullOrEmpty()) {
+                                append('?').append(uri.rawQuery)
+                            }
+                        }
+                        isOfficialGitHubReleaseUrl(embedded) ||
+                            (allowRawFeed && isOfficialGitHubRawFeedUrl(embedded))
+                    } else {
+                        true
+                    }
+                }
+                "github.com" -> isOfficialGitHubReleaseUrl(trimmed)
+                "raw.githubusercontent.com" -> allowRawFeed && isOfficialGitHubRawFeedUrl(trimmed)
+                "objects.githubusercontent.com", "release-assets.githubusercontent.com" -> rawPath.length > 1
+                else -> false
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
-    private fun isAllowedMirrorFeedUrl(rawUrl: String, mirrorHost: String): Boolean {
-        val cleanMirror = mirrorHost.trim().lowercase()
-        if (cleanMirror.isEmpty()) return false
-        return isAllowedHostUrl(rawUrl, ALLOWED_DOWNLOAD_HOSTS + "raw.githubusercontent.com" + cleanMirror)
+    private fun isValidPublicMirrorHost(host: String): Boolean {
+        if (host.isEmpty() ||
+            host.length > 253 ||
+            host.startsWith('.') ||
+            host.endsWith('.') ||
+            host.contains("..") ||
+            host.contains(':') ||
+            host == "localhost" ||
+            host.endsWith(".localhost") ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal") ||
+            !host.contains('.')
+        ) {
+            return false
+        }
+        if (isIpAddressLiteral(host)) return false
+        val labels = host.split('.')
+        if (labels.size < 2) return false
+        for (label in labels) {
+            if (label.isEmpty() ||
+                label.length > 63 ||
+                label.startsWith('-') ||
+                label.endsWith('-') ||
+                !label.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }
+            ) {
+                return false
+            }
+        }
+        if (labels.size <= 4 && labels.all { isNumericIpv4Label(it) }) {
+            return false
+        }
+        if (isNumericIpv4Label(labels.last())) {
+            return false
+        }
+        return true
+    }
+
+    private fun hasUnsafePathSyntax(rawPath: String): Boolean {
+        if (rawPath.contains('%') || rawPath.contains('\\')) return true
+        return rawPath.split('/').any { it == ".." || it == "." }
+    }
+
+    private fun isNumericIpv4Label(label: String): Boolean {
+        if (label.isEmpty()) return false
+        if (label.startsWith("0x", ignoreCase = true)) {
+            val hex = label.substring(2)
+            return hex.isNotEmpty() && hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        }
+        return label.all { it in '0'..'9' }
     }
 
     private fun isIpAddressLiteral(host: String): Boolean {
-        val s = host.removePrefix("[").removeSuffix("]")
+        val s = host.trimEnd('.').removePrefix("[").removeSuffix("]")
+        if (s.isEmpty()) return true
         if (s.contains(':')) return true // IPv6 literal
         val parts = s.split('.')
-        return parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
+        // Reject canonical dotted-quad AND shorthand/hex/octal IPv4 forms (`127.1`, `0x7f.0.0.1`,
+        // `0177.0.0.1`, `2130706433`) which `inet_aton`/OS resolvers interpret as IPv4 literals.
+        return parts.size in 1..4 && parts.all { isNumericIpv4Label(it) }
     }
 
     private fun isAllowedHostUrl(rawUrl: String, allowedHosts: Set<String>): Boolean {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return false
+        if (trimmed.any { it.code <= 0x20 || it.code == 0x7F || it == '\\' }) return false
         return try {
             val uri = URI(trimmed)
             if (!"https".equals(uri.scheme, ignoreCase = true)) return false
             if (!uri.rawUserInfo.isNullOrEmpty()) return false
+            if (uri.rawAuthority?.contains('%') == true) return false
             if (uri.port != -1 && uri.port != 443) return false
             val host = uri.host?.lowercase() ?: return false
-            host in allowedHosts
+            if (host !in allowedHosts) return false
+            val rawPath = uri.rawPath.orEmpty()
+            !hasUnsafePathSyntax(rawPath)
         } catch (_: Throwable) {
             false
         }
@@ -611,17 +770,19 @@ object VelaUpdateChecker {
 
             val notes = obj.optString("notes", "").trim()
             val minSdk = obj.optInt("min_sdk", 29).coerceAtLeast(1)
-            val signature = obj.optString("signature", "").trim()
-                .ifEmpty { obj.optString("ed25519_signature", "").trim() }
+            val normalizedVersion = if (version.startsWith("v", ignoreCase = true)) {
+                version.substring(1)
+            } else {
+                version
+            }
 
             VelaAndroidRelease(
-                version = version.removePrefix("v").removePrefix("V"),
+                version = normalizedVersion,
                 versionCode = versionCode,
                 url = url,
                 sha256 = sha256,
                 notes = notes,
-                minSdk = minSdk,
-                signature = signature
+                minSdk = minSdk
             )
         } catch (_: Throwable) {
             null
@@ -715,23 +876,6 @@ object VelaUpdateChecker {
     }
 
     /**
-     * Deterministic canonical signing payload for embedded Ed25519 manifest signatures.
-     * Deliberately excludes the `"signature"` field itself so signing and verification operate
-     * over the exact same canonical bytes.
-     */
-    fun canonicalManifestSigningPayload(release: VelaAndroidRelease): ByteArray {
-        val canonical = buildString {
-            append("vela-android-manifest:v1\n")
-            append(release.version.trim()).append('\n')
-            append(release.versionCode).append('\n')
-            append(release.url.trim()).append('\n')
-            append(release.sha256.trim().lowercase()).append('\n')
-            append(release.minSdk).append('\n')
-        }
-        return canonical.toByteArray(Charsets.UTF_8)
-    }
-
-    /**
      * Fail-closed policy gate: whenever a pinned Ed25519 public key is configured, ONLY
      * [ManifestSignatureResult.VERIFIED] is allowed (rejecting `INVALID`, `MISSING_SIGNATURE`,
      * and `SKIPPED_NATIVE_UNAVAILABLE`).
@@ -781,6 +925,64 @@ object VelaUpdateChecker {
             true -> ManifestSignatureResult.VERIFIED
             false -> ManifestSignatureResult.INVALID
             null -> ManifestSignatureResult.SKIPPED_NATIVE_UNAVAILABLE
+        }
+    }
+
+    internal fun interface UpdateHttpBytesFetcher {
+        fun getBytes(
+            url: String,
+            userAgent: String,
+            accept: String,
+            allowNotFoundAsNull: Boolean,
+            maxBytes: Int,
+            urlValidator: (String) -> Boolean
+        ): ByteArray?
+    }
+
+    private val defaultHttpBytesFetcher = UpdateHttpBytesFetcher { url, userAgent, accept, allowNotFoundAsNull, maxBytes, urlValidator ->
+        httpGetBytes(
+            url = url,
+            userAgent = userAgent,
+            accept = accept,
+            allowNotFoundAsNull = allowNotFoundAsNull,
+            maxBytes = maxBytes,
+            urlValidator = urlValidator
+        )
+    }
+
+    private fun fetchBytes(
+        fetcher: UpdateHttpBytesFetcher,
+        url: String,
+        userAgent: String,
+        accept: String,
+        allowNotFoundAsNull: Boolean,
+        maxBytes: Int,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        onConnectionOpened: ((HttpURLConnection) -> Unit)?,
+        urlValidator: (String) -> Boolean
+    ): ByteArray? {
+        return if (fetcher === defaultHttpBytesFetcher) {
+            httpGetBytes(
+                url = url,
+                userAgent = userAgent,
+                accept = accept,
+                allowNotFoundAsNull = allowNotFoundAsNull,
+                maxBytes = maxBytes,
+                connectTimeoutMs = connectTimeoutMs,
+                readTimeoutMs = readTimeoutMs,
+                onConnectionOpened = onConnectionOpened,
+                urlValidator = urlValidator
+            )
+        } else {
+            fetcher.getBytes(
+                url = url,
+                userAgent = userAgent,
+                accept = accept,
+                allowNotFoundAsNull = allowNotFoundAsNull,
+                maxBytes = maxBytes,
+                urlValidator = urlValidator
+            )
         }
     }
 
@@ -869,22 +1071,58 @@ object VelaUpdateChecker {
         currentVersion: String,
         currentVersionCode: Int,
         deviceSdk: Int = Build.VERSION.SDK_INT
+    ): Result<VelaAndroidRelease?> = checkForUpdateInternal(
+        channel = channel,
+        currentVersion = currentVersion,
+        currentVersionCode = currentVersionCode,
+        deviceSdk = deviceSdk,
+        fetcher = defaultHttpBytesFetcher,
+        nativeVerifier = { pk, msg, sig -> VelaNativeClient.verifyManifestEd25519(pk, msg, sig) },
+        preferCdnRace = isChinaNetworkHint() || lastDirectCheckSucceeded == false
+    )
+
+    internal suspend fun checkForUpdateInternal(
+        channel: VelaUpdateChannel,
+        currentVersion: String,
+        currentVersionCode: Int,
+        deviceSdk: Int = Build.VERSION.SDK_INT,
+        fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
+            VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
+        },
+        publicKeyUtf8: String = pinnedManifestPublicKey,
+        preferCdnRace: Boolean = false
     ): Result<VelaAndroidRelease?> = withContext(Dispatchers.IO) {
         val ua = "Vela-Android/$currentVersion"
         try {
-            val preferCdnRace = isChinaNetworkHint() || lastDirectCheckSucceeded == false
             val outcome: ManifestFetchOutcome? = if (preferCdnRace) {
                 // Race Direct GitHub AND all allowlisted jsDelivr CDN nodes concurrently.
                 // First cryptographically verified response wins; SecurityException fails closed.
                 val tasks = buildList<suspend ((HttpURLConnection) -> Unit) -> ManifestFetchOutcome?> {
                     add { onConn ->
-                        fetchDirectGitHubRelease(channel, ua, onConn)?.let {
-                            ManifestFetchOutcome(it, viaDirect = true)
-                        }
+                        ManifestFetchOutcome(
+                            release = fetchDirectGitHubRelease(
+                                channel = channel,
+                                userAgent = ua,
+                                fetcher = fetcher,
+                                nativeVerifier = nativeVerifier,
+                                publicKeyUtf8 = publicKeyUtf8,
+                                onConnectionOpened = onConn
+                            ),
+                            viaDirect = true
+                        )
                     }
                     for (base in UPDATE_FEED_CDN_BASES) {
                         add { onConn ->
-                            fetchSignedCdnReleaseFromBase(base, channel, ua, onConn)?.let {
+                            fetchSignedCdnReleaseFromBase(
+                                base = base,
+                                channel = channel,
+                                userAgent = ua,
+                                fetcher = fetcher,
+                                nativeVerifier = nativeVerifier,
+                                publicKeyUtf8 = publicKeyUtf8,
+                                onConnectionOpened = onConn
+                            )?.let {
                                 ManifestFetchOutcome(it, viaDirect = false)
                             }
                         }
@@ -894,44 +1132,69 @@ object VelaUpdateChecker {
                     raceFirstVerified(tasks)
                 } catch (sec: SecurityException) {
                     throw sec
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (raceErr: Throwable) {
-                    fetchSignedMirrorRelease(channel, ua)?.let {
+                    fetchSignedMirrorRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)?.let {
                         ManifestFetchOutcome(it, viaDirect = false)
                     } ?: throw raceErr
                 }
-                raced ?: fetchSignedMirrorRelease(channel, ua)?.let {
+                raced ?: fetchSignedMirrorRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)?.let {
                     ManifestFetchOutcome(it, viaDirect = false)
                 }
             } else {
-                // Non-CN / healthy direct route: try Direct GitHub first with tight timeouts.
+                // Non-CN / healthy direct route: try Direct GitHub first with tight timeouts,
+                // never bypassing a SecurityException via CDN/mirrors.
                 try {
-                    fetchDirectGitHubRelease(channel, ua, null)?.let {
-                        ManifestFetchOutcome(it, viaDirect = true)
-                    }
+                    ManifestFetchOutcome(
+                        release = fetchDirectGitHubRelease(
+                            channel = channel,
+                            userAgent = ua,
+                            fetcher = fetcher,
+                            nativeVerifier = nativeVerifier,
+                            publicKeyUtf8 = publicKeyUtf8,
+                            onConnectionOpened = null
+                        ),
+                        viaDirect = true
+                    )
                 } catch (directErr: Throwable) {
                     if (directErr is SecurityException) throw directErr
                     if (directErr is CancellationException) throw directErr
-                    val cdnOutcome = runCatching {
+                    val cdnOutcome = try {
                         val cdnTasks = buildList<suspend ((HttpURLConnection) -> Unit) -> ManifestFetchOutcome?> {
                             for (base in UPDATE_FEED_CDN_BASES) {
                                 add { onConn ->
-                                    fetchSignedCdnReleaseFromBase(base, channel, ua, onConn)?.let {
+                                    fetchSignedCdnReleaseFromBase(
+                                        base = base,
+                                        channel = channel,
+                                        userAgent = ua,
+                                        fetcher = fetcher,
+                                        nativeVerifier = nativeVerifier,
+                                        publicKeyUtf8 = publicKeyUtf8,
+                                        onConnectionOpened = onConn
+                                    )?.let {
                                         ManifestFetchOutcome(it, viaDirect = false)
                                     }
                                 }
                             }
                         }
                         raceFirstVerified(cdnTasks)
-                    }.getOrNull()
+                    } catch (sec: SecurityException) {
+                        throw sec
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
                     cdnOutcome
-                        ?: fetchSignedMirrorRelease(channel, ua)?.let {
+                        ?: fetchSignedMirrorRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)?.let {
                             ManifestFetchOutcome(it, viaDirect = false)
                         }
                         ?: throw directErr
                 }
             }
 
-            if (outcome != null) {
+            if (outcome != null && fetcher === defaultHttpBytesFetcher) {
                 lastDirectCheckSucceeded = outcome.viaDirect
             }
             val release = outcome?.release
@@ -958,32 +1221,41 @@ object VelaUpdateChecker {
         }
     }
 
-    private fun fetchDirectGitHubRelease(
+    internal fun fetchDirectGitHubRelease(
         channel: VelaUpdateChannel,
         userAgent: String,
+        fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
+            VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
+        },
+        publicKeyUtf8: String = pinnedManifestPublicKey,
         onConnectionOpened: ((HttpURLConnection) -> Unit)? = null
-    ): VelaAndroidRelease? {
+    ): VelaAndroidRelease {
         val manifestUrl = when (channel) {
             VelaUpdateChannel.STABLE -> STABLE_MANIFEST_URL
             VelaUpdateChannel.PRERELEASE -> {
-                val releasesBody = httpGetText(
+                val releasesBytes = fetchBytes(
+                    fetcher = fetcher,
                     url = RELEASES_API_URL,
                     userAgent = userAgent,
                     accept = "application/vnd.github+json",
                     allowNotFoundAsNull = true,
+                    maxBytes = 1024 * 1024,
                     connectTimeoutMs = DIRECT_CONNECT_TIMEOUT_MS,
                     readTimeoutMs = DIRECT_READ_TIMEOUT_MS,
                     onConnectionOpened = onConnectionOpened,
-                    urlValidator = { isAllowedHostUrl(it, ALLOWED_METADATA_HOSTS) }
-                ) ?: return null
+                    urlValidator = ::isAllowedMetadataUrl
+                ) ?: throw IOException("直连 GitHub Releases API 返回 404")
+                val releasesBody = String(releasesBytes, Charsets.UTF_8)
                 findLatestManifestUrlFromGitHubReleases(
                     releasesJson = releasesBody,
                     includePrerelease = true
-                ) ?: return null
+                ) ?: throw IOException("直连 GitHub Releases 未找到可用的 Android 抢先版更新清单")
             }
         }
 
-        val manifestBytes = httpGetBytes(
+        val manifestBytes = fetchBytes(
+            fetcher = fetcher,
             url = manifestUrl,
             userAgent = userAgent,
             accept = "application/json",
@@ -992,44 +1264,53 @@ object VelaUpdateChecker {
             connectTimeoutMs = DIRECT_CONNECT_TIMEOUT_MS,
             readTimeoutMs = DIRECT_READ_TIMEOUT_MS,
             onConnectionOpened = onConnectionOpened,
-            urlValidator = { isAllowedHostUrl(it, ALLOWED_DOWNLOAD_HOSTS) }
-        ) ?: return null
+            urlValidator = ::isAllowedDownloadUrl
+        ) ?: throw IOException("直连 GitHub 更新清单返回 404")
 
         val release = parseReleaseManifest(String(manifestBytes, Charsets.UTF_8))
             ?: throw IOException("更新清单格式无效")
 
-        val pinnedKey = pinnedManifestPublicKey.trim()
-        val detachedSigBytes = runCatching {
-            httpGetBytes(
-                url = "$manifestUrl.sig",
-                userAgent = userAgent,
-                accept = "text/plain",
-                allowNotFoundAsNull = true,
-                maxBytes = MAX_SIG_BYTES,
-                connectTimeoutMs = DIRECT_CONNECT_TIMEOUT_MS,
-                readTimeoutMs = DIRECT_READ_TIMEOUT_MS,
-                onConnectionOpened = onConnectionOpened,
-                urlValidator = { isAllowedHostUrl(it, ALLOWED_DOWNLOAD_HOSTS) }
-            )
-        }.getOrNull()
+        if (!isOfficialGitHubReleaseUrl(release.url)) {
+            throw SecurityException("更新包下载地址非官方 GitHub Releases 路径")
+        }
 
-        if (detachedSigBytes != null && pinnedKey.isNotEmpty()) {
-            val sigResult = verifyReleaseManifestSignature(
-                manifestBytes = manifestBytes,
-                signatureUtf8 = String(detachedSigBytes, Charsets.UTF_8),
-                publicKeyUtf8 = pinnedKey
-            )
-            if (!isManifestSignatureAccepted(sigResult, pinnedKey)) {
-                throw SecurityException("更新清单 Ed25519 签名验证失败 ($sigResult)")
+        val pinnedKey = publicKeyUtf8.trim()
+        if (pinnedKey.isNotEmpty()) {
+            var detachedSigBytes: ByteArray? = null
+            var sigFetchError: Throwable? = null
+            try {
+                detachedSigBytes = fetchBytes(
+                    fetcher = fetcher,
+                    url = "$manifestUrl.sig",
+                    userAgent = userAgent,
+                    accept = "text/plain",
+                    allowNotFoundAsNull = true,
+                    maxBytes = MAX_SIG_BYTES,
+                    connectTimeoutMs = DIRECT_CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = DIRECT_READ_TIMEOUT_MS,
+                    onConnectionOpened = onConnectionOpened,
+                    urlValidator = ::isAllowedDownloadUrl
+                )
+            } catch (se: SecurityException) {
+                throw se
+            } catch (t: Throwable) {
+                sigFetchError = t
             }
-        } else if (release.signature.isNotEmpty() && pinnedKey.isNotEmpty()) {
-            val sigResult = verifyReleaseManifestSignature(
-                manifestBytes = canonicalManifestSigningPayload(release),
-                signatureUtf8 = release.signature,
-                publicKeyUtf8 = pinnedKey
-            )
-            if (!isManifestSignatureAccepted(sigResult, pinnedKey)) {
-                throw SecurityException("更新清单 Ed25519 签名验证失败 ($sigResult)")
+
+            if (detachedSigBytes != null) {
+                val sigResult = verifyReleaseManifestSignature(
+                    manifestBytes = manifestBytes,
+                    signatureUtf8 = String(detachedSigBytes, Charsets.UTF_8),
+                    publicKeyUtf8 = pinnedKey,
+                    nativeVerifier = nativeVerifier
+                )
+                if (!isManifestSignatureAccepted(sigResult, pinnedKey)) {
+                    throw SecurityException("更新清单 Ed25519 签名验证失败 ($sigResult)")
+                }
+            } else {
+                // Fail-closed: never accept an unsigned manifest when a pinned Ed25519 key is active.
+                // Propagate IOException so checkForUpdate fails over to signed Tier 2 CDN / Tier 3 mirrors.
+                throw IOException("直连 GitHub 更新清单缺少可验证的 Ed25519 签名", sigFetchError)
             }
         }
         return release
@@ -1039,13 +1320,19 @@ object VelaUpdateChecker {
         base: String,
         channel: VelaUpdateChannel,
         userAgent: String,
+        fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
+            VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
+        },
+        publicKeyUtf8: String = pinnedManifestPublicKey,
         onConnectionOpened: ((HttpURLConnection) -> Unit)? = null
     ): VelaAndroidRelease? {
-        val pinnedKey = pinnedManifestPublicKey.trim()
+        val pinnedKey = publicKeyUtf8.trim()
         if (pinnedKey.isEmpty()) return null
         val fileName = "android-${channel.key}.json"
         val manifestBytes = runCatching {
-            httpGetBytes(
+            fetchBytes(
+                fetcher = fetcher,
                 url = "$base$fileName",
                 userAgent = userAgent,
                 accept = "application/json",
@@ -1058,7 +1345,8 @@ object VelaUpdateChecker {
             )
         }.getOrNull() ?: return null
         val sigBytes = runCatching {
-            httpGetBytes(
+            fetchBytes(
+                fetcher = fetcher,
                 url = "$base$fileName.sig",
                 userAgent = userAgent,
                 accept = "text/plain",
@@ -1074,7 +1362,8 @@ object VelaUpdateChecker {
         val sigResult = verifyReleaseManifestSignature(
             manifestBytes = manifestBytes,
             signatureUtf8 = String(sigBytes, Charsets.UTF_8),
-            publicKeyUtf8 = pinnedKey
+            publicKeyUtf8 = pinnedKey,
+            nativeVerifier = nativeVerifier
         )
         if (!isManifestSignatureAccepted(sigResult, pinnedKey)) return null
         val release = parseReleaseManifest(String(manifestBytes, Charsets.UTF_8)) ?: return null
@@ -1082,20 +1371,31 @@ object VelaUpdateChecker {
         return release
     }
 
-    private suspend fun resolveGitHubMirrors(userAgent: String): List<String> {
+    private suspend fun resolveGitHubMirrors(
+        userAgent: String,
+        fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
+            VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
+        },
+        publicKeyUtf8: String = pinnedManifestPublicKey
+    ): List<String> {
+        val useCache = fetcher === defaultHttpBytesFetcher
         val now = System.currentTimeMillis()
-        val cached = cachedMirrors
-        if (cached != null && now - cachedMirrorsAtMs < MIRROR_CACHE_TTL_MS) {
-            return cached
+        if (useCache) {
+            val cached = cachedMirrors
+            if (cached != null && now - cachedMirrorsAtMs < MIRROR_CACHE_TTL_MS) {
+                return cached
+            }
         }
-        val pinnedKey = pinnedManifestPublicKey.trim()
+        val pinnedKey = publicKeyUtf8.trim()
         if (pinnedKey.isNotEmpty()) {
             val fetched = runCatching {
                 val mirrorTasks = buildList<suspend ((HttpURLConnection) -> Unit) -> List<String>?> {
                     for (base in UPDATE_FEED_CDN_BASES) {
                         add { onConn ->
                             val data = runCatching {
-                                httpGetBytes(
+                                fetchBytes(
+                                    fetcher = fetcher,
                                     url = "${base}mirrors.json",
                                     userAgent = userAgent,
                                     accept = "application/json",
@@ -1109,7 +1409,8 @@ object VelaUpdateChecker {
                             }.getOrNull()
                             val sig = if (data != null) {
                                 runCatching {
-                                    httpGetBytes(
+                                    fetchBytes(
+                                        fetcher = fetcher,
                                         url = "${base}mirrors.json.sig",
                                         userAgent = userAgent,
                                         accept = "text/plain",
@@ -1128,7 +1429,8 @@ object VelaUpdateChecker {
                                 val sigResult = verifyReleaseManifestSignature(
                                     manifestBytes = data,
                                     signatureUtf8 = String(sig, Charsets.UTF_8),
-                                    publicKeyUtf8 = pinnedKey
+                                    publicKeyUtf8 = pinnedKey,
+                                    nativeVerifier = nativeVerifier
                                 )
                                 if (isManifestSignatureAccepted(sigResult, pinnedKey)) {
                                     parseMirrorsManifest(String(data, Charsets.UTF_8))
@@ -1144,8 +1446,10 @@ object VelaUpdateChecker {
                 raceFirstVerified(mirrorTasks)
             }.getOrNull()
             if (!fetched.isNullOrEmpty()) {
-                cachedMirrors = fetched
-                cachedMirrorsAtMs = now
+                if (useCache) {
+                    cachedMirrors = fetched
+                    cachedMirrorsAtMs = now
+                }
                 return fetched
             }
         }
@@ -1154,12 +1458,17 @@ object VelaUpdateChecker {
 
     private suspend fun fetchSignedMirrorRelease(
         channel: VelaUpdateChannel,
-        userAgent: String
+        userAgent: String,
+        fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
+            VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
+        },
+        publicKeyUtf8: String = pinnedManifestPublicKey
     ): VelaAndroidRelease? {
-        val pinnedKey = pinnedManifestPublicKey.trim()
+        val pinnedKey = publicKeyUtf8.trim()
         if (pinnedKey.isEmpty()) return null
         val targetManifestUrl = mirrorManifestUrlForChannel(channel)
-        val mirrors = resolveGitHubMirrors(userAgent)
+        val mirrors = resolveGitHubMirrors(userAgent, fetcher, nativeVerifier, pinnedKey)
         return runCatching {
             val tasks = buildList<suspend ((HttpURLConnection) -> Unit) -> VelaAndroidRelease?> {
                 for (prefix in mirrors.take(4)) {
@@ -1169,7 +1478,8 @@ object VelaUpdateChecker {
                     val validator: (String) -> Boolean = { isAllowedMirrorFeedUrl(it, mirrorHost) }
                     add { onConn ->
                         val manifestBytes = runCatching {
-                            httpGetBytes(
+                            fetchBytes(
+                                fetcher = fetcher,
                                 url = mirroredManifest,
                                 userAgent = userAgent,
                                 accept = "application/json",
@@ -1183,7 +1493,8 @@ object VelaUpdateChecker {
                         }.getOrNull()
                         val sigBytes = if (manifestBytes != null) {
                             runCatching {
-                                httpGetBytes(
+                                fetchBytes(
+                                    fetcher = fetcher,
                                     url = mirroredSig,
                                     userAgent = userAgent,
                                     accept = "text/plain",
@@ -1202,7 +1513,8 @@ object VelaUpdateChecker {
                             val sigResult = verifyReleaseManifestSignature(
                                 manifestBytes = manifestBytes,
                                 signatureUtf8 = String(sigBytes, Charsets.UTF_8),
-                                publicKeyUtf8 = pinnedKey
+                                publicKeyUtf8 = pinnedKey,
+                                nativeVerifier = nativeVerifier
                             )
                             val release = if (isManifestSignatureAccepted(sigResult, pinnedKey)) {
                                 parseReleaseManifest(String(manifestBytes, Charsets.UTF_8))
@@ -1233,7 +1545,7 @@ object VelaUpdateChecker {
             url = releaseUrl,
             isDirect = true,
             mirrorPrefix = null,
-            urlValidator = { isAllowedHostUrl(it, ALLOWED_DOWNLOAD_HOSTS) }
+            urlValidator = ::isAllowedDownloadUrl
         )
         val mirrorCandidates = if (isOfficialGitHubReleaseUrl(releaseUrl)) {
             mirrors.mapNotNull { prefix ->
@@ -1765,30 +2077,6 @@ object VelaUpdateChecker {
         } finally {
             conn.disconnect()
         }
-    }
-
-    private fun httpGetText(
-        url: String,
-        userAgent: String,
-        accept: String,
-        allowNotFoundAsNull: Boolean,
-        connectTimeoutMs: Int = DIRECT_CONNECT_TIMEOUT_MS,
-        readTimeoutMs: Int = DIRECT_READ_TIMEOUT_MS,
-        onConnectionOpened: ((HttpURLConnection) -> Unit)? = null,
-        urlValidator: (String) -> Boolean
-    ): String? {
-        val bytes = httpGetBytes(
-            url = url,
-            userAgent = userAgent,
-            accept = accept,
-            allowNotFoundAsNull = allowNotFoundAsNull,
-            maxBytes = 1024 * 1024,
-            connectTimeoutMs = connectTimeoutMs,
-            readTimeoutMs = readTimeoutMs,
-            onConnectionOpened = onConnectionOpened,
-            urlValidator = urlValidator
-        ) ?: return null
-        return String(bytes, Charsets.UTF_8)
     }
 
     private fun isValidSha256Hex(value: String): Boolean {

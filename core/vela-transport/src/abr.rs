@@ -38,6 +38,7 @@ pub const BASELINE_RTT_WINDOW: Duration = Duration::from_secs(20);
 pub struct AbrController {
     min_kbps: u32,
     max_kbps: u32,
+    ultra_low_rtt_floor_kbps: u32,
     max_fps: u8,
     current_kbps: u32,
     current_fps: u8,
@@ -61,6 +62,7 @@ impl AbrController {
         Self {
             min_kbps: ABR_MIN_KBPS,
             max_kbps: clamped_max_kbps,
+            ultra_low_rtt_floor_kbps: 0,
             max_fps: clamped_max_fps,
             current_kbps: clamped,
             current_fps: clamped_max_fps.min(ABR_DEFAULT_MAX_FPS),
@@ -77,6 +79,10 @@ impl AbrController {
         self.max_kbps
     }
 
+    pub fn ultra_low_rtt_floor_kbps(&self) -> u32 {
+        self.ultra_low_rtt_floor_kbps
+    }
+
     pub fn max_fps(&self) -> u8 {
         self.max_fps
     }
@@ -85,10 +91,31 @@ impl AbrController {
         self.baseline_rtt_ms
     }
 
-    /// Updates the bitrate and frame-rate ceiling dynamically (up to 50_000 kbps / 120 fps).
+    /// Records an active ultra-low-RTT / USB-C bitrate ceiling floor (e.g. `45_000` kbps) so
+    /// subsequent lower `set_caps(25_000, 60)` calls from 60Hz `ClientCapabilities` or
+    /// `RefreshRateControl` preserve the boosted ceiling instead of clobbering it.
+    /// Congestion backoff (`current_kbps`) still steps down freely to `ABR_MIN_KBPS`.
+    pub fn set_ultra_low_rtt_floor_kbps(&mut self, floor_kbps: u32) {
+        let clamped_floor = if floor_kbps == 0 {
+            0
+        } else {
+            floor_kbps.clamp(self.min_kbps, ABR_HARD_MAX_KBPS)
+        };
+        self.ultra_low_rtt_floor_kbps = clamped_floor;
+        if clamped_floor > self.max_kbps {
+            let max_fps = self.max_fps;
+            self.set_caps(clamped_floor, max_fps);
+        }
+    }
+
+    /// Updates the bitrate and frame-rate ceiling dynamically (up to 50_000 kbps / 120 fps),
+    /// preserving any active `ultra_low_rtt_floor_kbps` ceiling boost.
     pub fn set_caps(&mut self, max_kbps: u32, max_fps: u8) {
-        let raised_kbps = max_kbps > self.max_kbps;
-        self.max_kbps = max_kbps.clamp(self.min_kbps, ABR_HARD_MAX_KBPS);
+        let effective_max_kbps = max_kbps
+            .max(self.ultra_low_rtt_floor_kbps)
+            .clamp(self.min_kbps, ABR_HARD_MAX_KBPS);
+        let raised_kbps = effective_max_kbps > self.max_kbps;
+        self.max_kbps = effective_max_kbps;
         self.max_fps = max_fps.clamp(ABR_MIN_FPS, ABR_HARD_MAX_FPS);
         self.current_kbps = self.current_kbps.min(self.max_kbps);
         if raised_kbps && !self.last_had_loss {
@@ -425,5 +452,71 @@ mod tests {
             false,
         );
         assert_eq!(after_loss.target_bitrate_kbps, 35_000);
+    }
+
+    #[test]
+    fn abr_ultra_low_rtt_floor_preserves_45mbps_across_late_60hz_cap_and_allows_backoff() {
+        let mut abr = AbrController::new(20_000);
+        abr.set_ultra_low_rtt_floor_kbps(45_000);
+        assert_eq!(abr.ultra_low_rtt_floor_kbps(), 45_000);
+        assert_eq!(abr.max_kbps(), 45_000);
+
+        // Late 60Hz / 25 Mbps cap from ClientCapabilities or RefreshRateControl MUST preserve
+        // the active 45 Mbps ultra-low-RTT ceiling while applying the 60 fps cap.
+        abr.set_caps(25_000, 60);
+        assert_eq!(abr.max_kbps(), 45_000);
+        assert_eq!(abr.max_fps(), 60);
+
+        let mut t = Instant::now();
+        let mut latest = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(1),
+                sent_packets_delta: 200,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+            },
+            false,
+        );
+        for _ in 0..20 {
+            t += Duration::from_millis(250);
+            latest = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(1),
+                    sent_packets_delta: 200,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                },
+                false,
+            );
+        }
+        assert_eq!(latest.target_bitrate_kbps, 45_000);
+        assert_eq!(latest.target_fps, 60);
+
+        // Raising cap to 120Hz / 50 Mbps still reaches 50 Mbps; dropping back to 60Hz / 25 Mbps
+        // preserves the 45 Mbps floor.
+        abr.set_caps(50_000, 120);
+        assert_eq!(abr.max_kbps(), 50_000);
+        assert_eq!(abr.max_fps(), 120);
+        abr.set_caps(25_000, 60);
+        assert_eq!(abr.max_kbps(), 45_000);
+        assert_eq!(abr.max_fps(), 60);
+
+        // Congestion backoff still drops current_kbps all the way to ABR_MIN_KBPS (2 Mbps).
+        for _ in 0..16 {
+            t += Duration::from_millis(250);
+            latest = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(120),
+                    sent_packets_delta: 100,
+                    lost_packets_delta: 10,
+                    congestion_events_delta: 2,
+                },
+                true,
+            );
+        }
+        assert_eq!(latest.target_bitrate_kbps, ABR_MIN_KBPS);
     }
 }

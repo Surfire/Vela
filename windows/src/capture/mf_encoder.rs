@@ -6,7 +6,11 @@
 //! is a single canonical implementation of DXGI Device Manager wiring, MFT configuration, Async
 //! event waiting, and `ProcessOutput` draining.
 
-use super::gpu_yuv::CaptureColorProfile;
+use super::gpu_yuv::{CaptureColorProfile, YUV_RING_SLOTS};
+use anyhow::Result;
+use bytes::Bytes;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use vela_protocol::{
     VIDEO_FLAG_CHROMA_444, VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_TEN_BIT, VideoCodec, VideoFrameHeader,
 };
@@ -127,9 +131,460 @@ pub fn make_video_header(
     }
 }
 
+/// Short bounded post-submit wait (ms) for an Async MFT that just accepted input and has not
+/// yet signalled either `METransformHaveOutput` or another `METransformNeedInput`. Kept strictly
+/// below 10ms (and below an 8.33ms 120Hz budget) so pipelined hardware MFTs never stall 80ms/frame.
+pub const ASYNC_MFT_POST_SUBMIT_WAIT_MS: u32 = 4;
+
+/// Maximum bounded number of persistent CPU-side input `(IMFSample, IMFMediaBuffer)` slots
+/// retained in the pool. Exclusively-owned idle slots are reused `O(1)` while in-flight slots
+/// still referenced by a pipelined Async MFT are never overwritten.
+pub const MAX_INPUT_SAMPLE_POOL_SLOTS: usize = 16;
+
+/// Maximum number of persistent DXGI zero-copy input samples cached (matches `YUV_RING_SLOTS`).
+pub const DXGI_INPUT_SAMPLE_CACHE_SLOTS: usize = YUV_RING_SLOTS;
+
+/// Maximum bounded number of persistent output `(IMFSample, IMFMediaBuffer)` slots retained for
+/// `!mft_provides_output_samples` encoders (steady-state uses 1 slot).
+pub const MAX_OUTPUT_SAMPLE_POOL_SLOTS: usize = 4;
+
+/// Maximum immediate (`timeout = 0`) Async MFT events drained per pass to guarantee bounded work.
+const MAX_IMMEDIATE_ASYNC_EVENTS_PER_DRAIN: usize = 32;
+
+/// Maximum outputs drained from a Sync MFT per submission to guard against buggy drivers.
+const MAX_SYNC_OUTPUTS_PER_SUBMIT: usize = 16;
+
+/// Event class surfaced by an Async Media Foundation Transform (`IMFMediaEventGenerator`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncMftEventKind {
+    NeedInput,
+    HaveOutput,
+    Other(u32),
+}
+
+/// Abstract Media Foundation encoder backend shared between the real Win32 COM implementation and
+/// cross-platform unit tests verifying Async MFT pipelining, PTS correlation, and buffer reuse.
+pub trait MftPipelineBackend {
+    type Sample;
+
+    fn is_async(&self) -> bool;
+    fn process_input(&mut self, sample: &Self::Sample) -> Result<()>;
+    /// Drains at most ONE encoded access unit and its optional sample timestamp in microseconds.
+    fn drain_output(&mut self) -> Result<Option<(Bytes, Option<u64>)>>;
+    /// Polls the next Async MFT event, waiting up to `timeout_ms` (`0` = non-blocking check).
+    fn next_event(&mut self, timeout_ms: u32) -> Result<Option<AsyncMftEventKind>>;
+}
+
+/// FIFO Async/Sync MFT pipelining coordinator.
+///
+/// Maintains a strict 1:1 input->output PTS queue and a FIFO `VecDeque<(Bytes, u64)>` output
+/// buffer so multiple `METransformHaveOutput` events never overwrite earlier encoded frames,
+/// pipelined MFTs requesting multiple inputs before emitting output return immediately without
+/// 80ms deadline stalls, and every drained access unit carries its exact original capture PTS.
+#[derive(Debug, Default)]
+pub struct AsyncMftPipelineState {
+    pending_need_input: u32,
+    in_flight_pts: VecDeque<u64>,
+    output_queue: VecDeque<(Bytes, u64)>,
+}
+
+impl AsyncMftPipelineState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.pending_need_input = 0;
+        self.in_flight_pts.clear();
+        self.output_queue.clear();
+    }
+
+    pub fn has_queued_output(&self) -> bool {
+        !self.output_queue.is_empty()
+    }
+
+    pub fn pop_queued_output(&mut self) -> Option<(Bytes, u64)> {
+        self.output_queue.pop_front()
+    }
+
+    pub fn pending_need_input(&self) -> u32 {
+        self.pending_need_input
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight_pts.len()
+    }
+
+    fn resolve_output_pts(&mut self, sample_time_us: Option<u64>, fallback_pts_us: u64) -> u64 {
+        if let Some(ts) = sample_time_us
+            && let Some(pos) = self
+                .in_flight_pts
+                .iter()
+                .position(|&queued| queued.abs_diff(ts) <= 1)
+        {
+            return self.in_flight_pts.remove(pos).unwrap_or(ts);
+        }
+        if let Some(queued_pts) = self.in_flight_pts.pop_front() {
+            return queued_pts;
+        }
+        sample_time_us.unwrap_or(fallback_pts_us)
+    }
+
+    fn record_drained_output(
+        &mut self,
+        drained: Option<(Bytes, Option<u64>)>,
+        fallback_pts_us: u64,
+    ) -> bool {
+        let Some((payload, sample_time_us)) = drained else {
+            return false;
+        };
+        let resolved_pts = self.resolve_output_pts(sample_time_us, fallback_pts_us);
+        if payload.is_empty() {
+            return false;
+        }
+        self.output_queue.push_back((payload, resolved_pts));
+        true
+    }
+
+    /// Drains all immediately available events (`timeout_ms = 0`) on Async MFTs or all ready
+    /// outputs on Sync MFTs without blocking the capture thread.
+    pub fn drain_ready_events<B: MftPipelineBackend>(
+        &mut self,
+        backend: &mut B,
+        fallback_pts_us: u64,
+    ) -> Result<()> {
+        if !backend.is_async() {
+            for _ in 0..MAX_SYNC_OUTPUTS_PER_SUBMIT {
+                let Some(item) = backend.drain_output()? else {
+                    break;
+                };
+                self.record_drained_output(Some(item), fallback_pts_us);
+            }
+            return Ok(());
+        }
+
+        for _ in 0..MAX_IMMEDIATE_ASYNC_EVENTS_PER_DRAIN {
+            let Some(ev) = backend.next_event(0)? else {
+                break;
+            };
+            match ev {
+                AsyncMftEventKind::NeedInput => {
+                    self.pending_need_input = self.pending_need_input.saturating_add(1);
+                }
+                AsyncMftEventKind::HaveOutput => {
+                    // Media Foundation spec: invoke ProcessOutput strictly once per METransformHaveOutput.
+                    let drained = backend.drain_output()?;
+                    self.record_drained_output(drained, fallback_pts_us);
+                }
+                AsyncMftEventKind::Other(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-blockingly drains any ready MFT outputs and pops the oldest `(payload, pts_us)` frame.
+    pub fn poll_ready_output<B: MftPipelineBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<Option<(Bytes, u64)>> {
+        self.drain_ready_events(backend, 0)?;
+        Ok(self.output_queue.pop_front())
+    }
+
+    /// Submits `sample` (tagged with `input_pts_us`), drains ALL ready outputs into the FIFO queue
+    /// without overwriting earlier outputs or stalling 80ms on pipelined Async MFTs, and returns
+    /// the oldest ready `(payload, pts_us)` if available.
+    pub fn submit_and_poll<B: MftPipelineBackend>(
+        &mut self,
+        backend: &mut B,
+        sample: &B::Sample,
+        input_pts_us: u64,
+        async_timeout_ms: u32,
+    ) -> Result<Option<(Bytes, u64)>> {
+        if !backend.is_async() {
+            backend.process_input(sample)?;
+            self.in_flight_pts.push_back(input_pts_us);
+            self.drain_ready_events(backend, input_pts_us)?;
+            return Ok(self.output_queue.pop_front());
+        }
+
+        // 1. Consume all already-pending events non-blockingly so queued outputs & NeedInput tokens
+        //    are harvested before deciding whether we need to wait at all.
+        self.drain_ready_events(backend, input_pts_us)?;
+
+        let mut submitted = false;
+        if self.pending_need_input > 0 {
+            self.pending_need_input -= 1;
+            backend.process_input(sample)?;
+            self.in_flight_pts.push_back(input_pts_us);
+            submitted = true;
+        }
+
+        // 2. If the MFT has not yet requested input, wait up to `async_timeout_ms` for
+        //    `METransformNeedInput`, draining EVERY `METransformHaveOutput` into `output_queue`.
+        if !submitted {
+            let timeout_ms = async_timeout_ms.max(20);
+            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remain_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, u128::from(timeout_ms)) as u32;
+                let Some(ev) = backend.next_event(remain_ms)? else {
+                    continue;
+                };
+                match ev {
+                    AsyncMftEventKind::NeedInput => {
+                        backend.process_input(sample)?;
+                        self.in_flight_pts.push_back(input_pts_us);
+                        submitted = true;
+                        break;
+                    }
+                    AsyncMftEventKind::HaveOutput => {
+                        let drained = backend.drain_output()?;
+                        self.record_drained_output(drained, input_pts_us);
+                    }
+                    AsyncMftEventKind::Other(_) => {}
+                }
+            }
+        }
+
+        // 3. Once input is submitted, harvest any immediately available events first. Only wait a
+        //    tiny bounded window (<= ASYNC_MFT_POST_SUBMIT_WAIT_MS) when BOTH output_queue is
+        //    empty AND the MFT has not already requested another pipelined input frame.
+        if submitted {
+            self.drain_ready_events(backend, input_pts_us)?;
+            if self.output_queue.is_empty() && self.pending_need_input == 0 {
+                let post_wait_ms = async_timeout_ms.min(ASYNC_MFT_POST_SUBMIT_WAIT_MS);
+                if post_wait_ms > 0
+                    && let Some(ev) = backend.next_event(post_wait_ms)?
+                {
+                    match ev {
+                        AsyncMftEventKind::NeedInput => {
+                            self.pending_need_input = self.pending_need_input.saturating_add(1);
+                        }
+                        AsyncMftEventKind::HaveOutput => {
+                            let drained = backend.drain_output()?;
+                            self.record_drained_output(drained, input_pts_us);
+                        }
+                        AsyncMftEventKind::Other(_) => {}
+                    }
+                    self.drain_ready_events(backend, input_pts_us)?;
+                }
+            }
+        }
+
+        Ok(self.output_queue.pop_front())
+    }
+}
+
+/// Bounded pool of persistent CPU input `(Sample, Buffer)` pairs guaranteeing `O(1)` steady-state
+/// allocations while NEVER overwriting an in-flight buffer still retained by a pipelined MFT.
+#[derive(Debug)]
+pub struct PersistentInputRing<S, B> {
+    slots: Vec<(S, B, usize)>,
+    max_slots: usize,
+    alloc_count: usize,
+}
+
+impl<S, B> Default for PersistentInputRing<S, B> {
+    fn default() -> Self {
+        Self::new(MAX_INPUT_SAMPLE_POOL_SLOTS)
+    }
+}
+
+impl<S, B> PersistentInputRing<S, B> {
+    pub fn new(max_slots: usize) -> Self {
+        let cap = max_slots.max(1);
+        Self {
+            slots: Vec::with_capacity(cap.min(4)),
+            max_slots: cap,
+            alloc_count: 0,
+        }
+    }
+
+    pub fn alloc_count(&self) -> usize {
+        self.alloc_count
+    }
+
+    pub fn acquire_or_create<E, F>(
+        &mut self,
+        required_len: usize,
+        is_exclusive: E,
+        create: F,
+    ) -> Result<(S, B)>
+    where
+        S: Clone,
+        B: Clone,
+        E: Fn(&S, &B) -> bool,
+        F: FnOnce(usize) -> Result<(S, B)>,
+    {
+        // 1. Reuse the first exclusively-owned idle slot whose capacity already fits.
+        if let Some((sample, buf, _)) = self
+            .slots
+            .iter()
+            .find(|(s, b, cap)| *cap >= required_len && is_exclusive(s, b))
+        {
+            return Ok((sample.clone(), buf.clone()));
+        }
+        // 2. Grow an exclusively-owned undersized slot in place rather than leaking extra slots.
+        if let Some(pos) = self.slots.iter().position(|(s, b, _)| is_exclusive(s, b)) {
+            let (sample, buf) = create(required_len)?;
+            self.alloc_count += 1;
+            self.slots[pos] = (sample.clone(), buf.clone(), required_len);
+            return Ok((sample, buf));
+        }
+        // 3. All pooled slots are currently retained in-flight by the MFT: allocate a fresh slot
+        //    so we NEVER overwrite an in-flight frame's YUV bytes.
+        let (sample, buf) = create(required_len)?;
+        self.alloc_count += 1;
+        if self.slots.len() < self.max_slots {
+            self.slots.push((sample.clone(), buf.clone(), required_len));
+        }
+        Ok((sample, buf))
+    }
+}
+
+/// Small bounded cache mapping each D3D11 YUV ring texture pointer to a persistent DXGI-backed
+/// `(IMFSample, IMFMediaBuffer)` pair so GPU zero-copy encoding performs `O(1)` COM allocations
+/// while never mutating timestamps on a sample still retained by the MFT.
+#[derive(Debug)]
+pub struct PersistentDxgiSampleCache<S, B> {
+    entries: Vec<(usize, S, B)>,
+    max_entries: usize,
+    alloc_count: usize,
+}
+
+impl<S, B> Default for PersistentDxgiSampleCache<S, B> {
+    fn default() -> Self {
+        Self::new(DXGI_INPUT_SAMPLE_CACHE_SLOTS)
+    }
+}
+
+impl<S, B> PersistentDxgiSampleCache<S, B> {
+    pub fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            entries: Vec::with_capacity(cap),
+            max_entries: cap,
+            alloc_count: 0,
+        }
+    }
+
+    pub fn alloc_count(&self) -> usize {
+        self.alloc_count
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn get_or_create<E, F>(
+        &mut self,
+        tex_key: usize,
+        is_exclusive: E,
+        create: F,
+    ) -> Result<(S, B)>
+    where
+        S: Clone,
+        B: Clone,
+        E: Fn(&S, &B) -> bool,
+        F: FnOnce() -> Result<(S, B)>,
+    {
+        if let Some((_, sample, buf)) = self
+            .entries
+            .iter()
+            .find(|(k, s, b)| *k == tex_key && is_exclusive(s, b))
+        {
+            return Ok((sample.clone(), buf.clone()));
+        }
+        let (sample, buf) = create()?;
+        self.alloc_count += 1;
+        if !self.entries.iter().any(|(k, _, _)| *k == tex_key) {
+            if self.entries.len() >= self.max_entries {
+                self.entries.clear();
+            }
+            self.entries.push((tex_key, sample.clone(), buf.clone()));
+        }
+        Ok((sample, buf))
+    }
+}
+
+/// Bounded persistent output `(IMFSample, IMFMediaBuffer)` pool reused across all `!mft_provides`
+/// `ProcessOutput` calls (1 allocation in steady state; grows only on stream-change size increase
+/// or if a driver unexpectedly retains a prior output sample).
+#[derive(Debug)]
+pub struct PersistentOutputSampleCache<S, B> {
+    slots: Vec<(S, B, u32)>,
+    max_slots: usize,
+    alloc_count: usize,
+}
+
+impl<S, B> Default for PersistentOutputSampleCache<S, B> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S, B> PersistentOutputSampleCache<S, B> {
+    pub fn new() -> Self {
+        Self {
+            slots: Vec::with_capacity(MAX_OUTPUT_SAMPLE_POOL_SLOTS),
+            max_slots: MAX_OUTPUT_SAMPLE_POOL_SLOTS,
+            alloc_count: 0,
+        }
+    }
+
+    pub fn alloc_count(&self) -> usize {
+        self.alloc_count
+    }
+
+    pub fn acquire_or_create<E, F>(
+        &mut self,
+        required_bytes: u32,
+        is_exclusive: E,
+        create: F,
+    ) -> Result<(S, B)>
+    where
+        S: Clone,
+        B: Clone,
+        E: Fn(&S, &B) -> bool,
+        F: FnOnce(u32) -> Result<(S, B)>,
+    {
+        if let Some((sample, buf, _)) = self
+            .slots
+            .iter()
+            .find(|(s, b, cap)| *cap >= required_bytes && is_exclusive(s, b))
+        {
+            return Ok((sample.clone(), buf.clone()));
+        }
+        if let Some(pos) = self.slots.iter().position(|(s, b, _)| is_exclusive(s, b)) {
+            let (sample, buf) = create(required_bytes)?;
+            self.alloc_count += 1;
+            self.slots[pos] = (sample.clone(), buf.clone(), required_bytes);
+            return Ok((sample, buf));
+        }
+        let (sample, buf) = create(required_bytes)?;
+        self.alloc_count += 1;
+        if self.slots.len() < self.max_slots {
+            self.slots
+                .push((sample.clone(), buf.clone(), required_bytes));
+        }
+        Ok((sample, buf))
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
-    use super::{make_video_header, vui_descriptor_for_profile};
+    use super::{
+        AsyncMftEventKind, AsyncMftPipelineState, MftPipelineBackend, PersistentDxgiSampleCache,
+        PersistentInputRing, PersistentOutputSampleCache, make_video_header,
+        vui_descriptor_for_profile,
+    };
     use crate::capture::gpu_yuv::win32::{GpuYuvConverter, create_d3d11_device};
     use crate::capture::gpu_yuv::{CaptureColorProfile, resolve_capture_color_profile};
     use crate::capture::{CaptureBackendStatus, VideoColorMode};
@@ -155,18 +610,19 @@ pub(crate) mod win32 {
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFActivate,
         IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
-        IMFDXGIDeviceManager, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample,
-        IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT,
-        MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-        MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-        MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-        MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateAttributes, MFCreateDXGIDeviceManager,
-        MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-        MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_NOSOCKET,
-        MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
-        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType,
+        IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
+        MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateAttributes,
+        MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
+        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255,
+        MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
+        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
+        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+        MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute,
         MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
@@ -181,7 +637,24 @@ pub(crate) mod win32 {
     use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
     use windows::Win32::System::Variant::VARIANT;
     use windows::core::{GUID, Interface, PCWSTR};
-    use windows_core::{Ref, implement};
+    use windows_core::{IUnknown, Ref, implement};
+
+    #[inline]
+    fn com_refcount<T: Interface>(obj: &T) -> u32 {
+        unsafe {
+            let vtbl = obj.assume_vtable::<IUnknown>();
+            let raw = obj.as_raw();
+            let _ = (vtbl.AddRef)(raw);
+            (vtbl.Release)(raw)
+        }
+    }
+
+    /// Returns `true` when our sample pool is the sole external owner of `(sample, buf)`
+    /// (`sample` refcount == 1 held by pool, `buf` refcount == 2 held by pool + `sample.AddBuffer`).
+    #[inline]
+    fn is_mf_sample_pair_exclusive(sample: &IMFSample, buf: &IMFMediaBuffer) -> bool {
+        com_refcount(sample) == 1 && com_refcount(buf) == 2
+    }
 
     #[inline]
     fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
@@ -310,16 +783,36 @@ pub(crate) mod win32 {
                     .context("IMFMediaEventGenerator::EndGetEvent failed")?;
                 return Ok(Some(ev));
             }
-            let wait = unsafe { WaitForSingleObject(self.signal.handle(), timeout_ms) };
-            if wait == WAIT_OBJECT_0
-                && let Some(res) = self.signal.take_pending()
-            {
-                self.in_flight = false;
-                let ev = unsafe { self.ev_gen.EndGetEvent(&res) }
-                    .context("IMFMediaEventGenerator::EndGetEvent failed")?;
-                return Ok(Some(ev));
+            if timeout_ms == 0 {
+                let wait = unsafe { WaitForSingleObject(self.signal.handle(), 0) };
+                if wait == WAIT_OBJECT_0
+                    && let Some(res) = self.signal.take_pending()
+                {
+                    self.in_flight = false;
+                    let ev = unsafe { self.ev_gen.EndGetEvent(&res) }
+                        .context("IMFMediaEventGenerator::EndGetEvent failed")?;
+                    return Ok(Some(ev));
+                }
+                return Ok(None);
             }
-            Ok(None)
+
+            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            loop {
+                let remain_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u128::from(timeout_ms)) as u32;
+                let wait = unsafe { WaitForSingleObject(self.signal.handle(), remain_ms) };
+                if let Some(res) = self.signal.take_pending() {
+                    self.in_flight = false;
+                    let ev = unsafe { self.ev_gen.EndGetEvent(&res) }
+                        .context("IMFMediaEventGenerator::EndGetEvent failed")?;
+                    return Ok(Some(ev));
+                }
+                if wait != WAIT_OBJECT_0 || Instant::now() >= deadline {
+                    return Ok(None);
+                }
+            }
         }
     }
 
@@ -606,61 +1099,142 @@ pub(crate) mod win32 {
         Ok((is_async, dxgi_zero_copy))
     }
 
-    pub(crate) fn drain_mft_output(mft: &IMFTransform) -> Result<Option<Bytes>> {
-        let out_info = unsafe { mft.GetOutputStreamInfo(0) }?;
-        let mft_provides = (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
-        let out_sample = if mft_provides {
-            None
-        } else {
-            let s = unsafe { MFCreateSample() }?;
-            let b = unsafe { MFCreateMemoryBuffer(out_info.cbSize.max(512 * 1024)) }?;
-            unsafe { s.AddBuffer(&b)? };
-            Some(s)
-        };
+    const MIN_OUTPUT_BUFFER_BYTES: u32 = 512 * 1024;
 
-        let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
-            dwStreamID: 0,
-            pSample: ManuallyDrop::new(out_sample),
-            dwStatus: 0,
-            pEvents: ManuallyDrop::new(None),
-        }];
-        let mut status: u32 = 0;
-        let out_res = unsafe { mft.ProcessOutput(0, &mut out_buf, &mut status) };
-        let produced = unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
-        let _events = unsafe { ManuallyDrop::take(&mut out_buf[0].pEvents) };
-        if let Err(err) = out_res {
-            if err.code() == MF_E_TRANSFORM_STREAM_CHANGE {
-                if let Ok(new_type) = unsafe { mft.GetOutputAvailableType(0, 0) } {
-                    let _ = unsafe { mft.SetOutputType(0, &new_type, 0) };
-                }
-                return Ok(None);
-            }
-            if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
-                return Ok(None);
-            }
-            return Err(err).context("IMFTransform::ProcessOutput failed");
+    pub(crate) struct Win32MftBackend {
+        event_waiter: Option<AsyncMftEventWaiter>,
+        mft: IMFTransform,
+        is_async_mft: bool,
+        mft_provides_output_samples: bool,
+        output_buffer_min_bytes: u32,
+        output_sample_cache: PersistentOutputSampleCache<IMFSample, IMFMediaBuffer>,
+    }
+
+    impl Win32MftBackend {
+        fn new(
+            mft: IMFTransform,
+            event_waiter: Option<AsyncMftEventWaiter>,
+            is_async_mft: bool,
+        ) -> Result<Self> {
+            let mut backend = Self {
+                event_waiter,
+                mft,
+                is_async_mft,
+                mft_provides_output_samples: false,
+                output_buffer_min_bytes: MIN_OUTPUT_BUFFER_BYTES,
+                output_sample_cache: PersistentOutputSampleCache::new(),
+            };
+            backend.refresh_output_stream_info();
+            Ok(backend)
         }
-        let Some(encoded_sample) = produced else {
-            return Ok(None);
-        };
-        let contiguous = unsafe { encoded_sample.ConvertToContiguousBuffer() }?;
-        let mut raw_ptr: *mut u8 = std::ptr::null_mut();
-        let mut cur_len: u32 = 0;
-        let payload = unsafe {
-            contiguous.Lock(&mut raw_ptr, None, Some(&mut cur_len))?;
-            let bytes =
-                Bytes::copy_from_slice(std::slice::from_raw_parts(raw_ptr, cur_len as usize));
-            let _ = contiguous.Unlock();
-            bytes
-        };
-        Ok(Some(payload))
+
+        fn refresh_output_stream_info(&mut self) {
+            if let Ok(out_info) = unsafe { self.mft.GetOutputStreamInfo(0) } {
+                self.mft_provides_output_samples =
+                    (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+                self.output_buffer_min_bytes = out_info.cbSize.max(MIN_OUTPUT_BUFFER_BYTES);
+            }
+        }
+    }
+
+    impl MftPipelineBackend for Win32MftBackend {
+        type Sample = IMFSample;
+
+        fn is_async(&self) -> bool {
+            self.is_async_mft && self.event_waiter.is_some()
+        }
+
+        fn process_input(&mut self, sample: &Self::Sample) -> Result<()> {
+            unsafe { self.mft.ProcessInput(0, sample, 0) }
+                .context("IMFTransform::ProcessInput failed")
+        }
+
+        fn drain_output(&mut self) -> Result<Option<(Bytes, Option<u64>)>> {
+            let out_sample = if self.mft_provides_output_samples {
+                None
+            } else {
+                let (sample, buf) = self.output_sample_cache.acquire_or_create(
+                    self.output_buffer_min_bytes,
+                    is_mf_sample_pair_exclusive,
+                    |cap| {
+                        let s = unsafe { MFCreateSample() }?;
+                        let b = unsafe { MFCreateMemoryBuffer(cap) }?;
+                        unsafe { s.AddBuffer(&b)? };
+                        Ok((s, b))
+                    },
+                )?;
+                unsafe { buf.SetCurrentLength(0)? };
+                Some(sample)
+            };
+
+            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(out_sample),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }];
+            let mut status: u32 = 0;
+            let out_res = unsafe { self.mft.ProcessOutput(0, &mut out_buf, &mut status) };
+            let produced = unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
+            let _events = unsafe { ManuallyDrop::take(&mut out_buf[0].pEvents) };
+            if let Err(err) = out_res {
+                if err.code() == MF_E_TRANSFORM_STREAM_CHANGE {
+                    if let Ok(new_type) = unsafe { self.mft.GetOutputAvailableType(0, 0) } {
+                        let _ = unsafe { self.mft.SetOutputType(0, &new_type, 0) };
+                    }
+                    self.refresh_output_stream_info();
+                    return Ok(None);
+                }
+                if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                    return Ok(None);
+                }
+                return Err(err).context("IMFTransform::ProcessOutput failed");
+            }
+            let Some(encoded_sample) = produced else {
+                return Ok(None);
+            };
+            let sample_time_us = unsafe { encoded_sample.GetSampleTime() }
+                .ok()
+                .and_then(|t| (t >= 0).then_some((t as u64) / 10));
+            let contiguous = unsafe { encoded_sample.ConvertToContiguousBuffer() }?;
+            let mut raw_ptr: *mut u8 = std::ptr::null_mut();
+            let mut cur_len: u32 = 0;
+            let payload = unsafe {
+                contiguous.Lock(&mut raw_ptr, None, Some(&mut cur_len))?;
+                let bytes =
+                    Bytes::copy_from_slice(std::slice::from_raw_parts(raw_ptr, cur_len as usize));
+                let _ = contiguous.Unlock();
+                bytes
+            };
+            Ok(Some((payload, sample_time_us)))
+        }
+
+        fn next_event(&mut self, timeout_ms: u32) -> Result<Option<AsyncMftEventKind>> {
+            let waiter = self
+                .event_waiter
+                .as_mut()
+                .ok_or_else(|| anyhow!("AsyncMftEventWaiter missing"))?;
+            let Some(ev) = waiter.next_event(timeout_ms)? else {
+                return Ok(None);
+            };
+            let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+            if ev_type == METransformNeedInput.0 as u32 {
+                Ok(Some(AsyncMftEventKind::NeedInput))
+            } else if ev_type == METransformHaveOutput.0 as u32 {
+                Ok(Some(AsyncMftEventKind::HaveOutput))
+            } else {
+                Ok(Some(AsyncMftEventKind::Other(ev_type)))
+            }
+        }
     }
 
     /// Unified Media Foundation encoder + GPU 3-slot converter session shared by BOTH
     /// `WgcMfPipeline` and `probe_gpu_encoder_win32`.
     pub(crate) struct MfEncoderSession {
-        pub(crate) event_waiter: Option<AsyncMftEventWaiter>,
-        pub(crate) mft: IMFTransform,
+        backend: Win32MftBackend,
+        pipeline: AsyncMftPipelineState,
+        dxgi_input_cache: PersistentDxgiSampleCache<IMFSample, IMFMediaBuffer>,
+        cpu_input_ring: PersistentInputRing<IMFSample, IMFMediaBuffer>,
         pub(crate) gpu_conv: Option<GpuYuvConverter>,
         pub(crate) _dxgi_manager: Option<IMFDXGIDeviceManager>,
         pub(crate) codec: VideoCodec,
@@ -671,7 +1245,6 @@ pub(crate) mod win32 {
         pub(crate) enc_width: u16,
         pub(crate) enc_height: u16,
         pub(crate) fps: u32,
-        pending_need_input: u32,
     }
 
     impl MfEncoderSession {
@@ -856,9 +1429,12 @@ pub(crate) mod win32 {
             };
 
             let dxgi_zero_copy = zc_raw && gpu_conv.is_some();
+            let backend = Win32MftBackend::new(mft, event_waiter, is_async_mft)?;
             Ok(Self {
-                event_waiter,
-                mft,
+                backend,
+                pipeline: AsyncMftPipelineState::new(),
+                dxgi_input_cache: PersistentDxgiSampleCache::default(),
+                cpu_input_ring: PersistentInputRing::default(),
                 gpu_conv,
                 _dxgi_manager: dxgi_manager,
                 codec: active_codec,
@@ -869,12 +1445,11 @@ pub(crate) mod win32 {
                 enc_width,
                 enc_height,
                 fps,
-                pending_need_input: 0,
             })
         }
 
         pub(crate) fn set_bitrate_kbps(&self, kbps: u32) {
-            if let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
+            if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
                 let bps = kbps.saturating_mul(1000).clamp(500_000, 60_000_000);
                 let v = VARIANT::from(bps);
                 unsafe {
@@ -884,7 +1459,7 @@ pub(crate) mod win32 {
         }
 
         pub(crate) fn force_keyframe(&self) {
-            if let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
+            if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
                 let v = VARIANT::from(1u32);
                 unsafe {
                     let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
@@ -892,36 +1467,57 @@ pub(crate) mod win32 {
             }
         }
 
-        pub(crate) fn flush(&self) {
-            let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+        pub(crate) fn flush(&mut self) {
+            let _ = unsafe {
+                self.backend
+                    .mft
+                    .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
+            };
+            self.pipeline.reset();
+        }
+
+        pub(crate) fn invalidate_dxgi_input_cache(&mut self) {
+            self.dxgi_input_cache.clear();
+        }
+
+        pub(crate) fn pop_queued_output(&mut self) -> Option<(Bytes, u64)> {
+            self.pipeline.pop_queued_output()
+        }
+
+        pub(crate) fn poll_ready_output(&mut self) -> Result<Option<(Bytes, u64)>> {
+            self.pipeline.poll_ready_output(&mut self.backend)
         }
 
         pub(crate) fn build_input_sample(
-            &self,
+            &mut self,
             pts_us: u64,
             cpu_yuv_buf: &[u8],
         ) -> Result<IMFSample> {
-            let sample = unsafe { MFCreateSample() }?;
             let duration_100ns = (10_000_000i64 / i64::from(self.fps.max(15))).max(83_333);
             if self.dxgi_zero_copy
                 && let Some(conv) = &self.gpu_conv
             {
-                let buf = unsafe {
-                    MFCreateDXGISurfaceBuffer(
-                        &ID3D11Texture2D::IID,
-                        conv.current_output_tex(),
-                        0,
-                        false,
-                    )
-                }?;
+                let tex = conv.current_output_tex();
+                let tex_key = tex.as_raw() as usize;
                 let yuv_len = if conv.is_p010() {
                     u32::from(self.enc_width) * u32::from(self.enc_height) * 3
                 } else {
                     u32::from(self.enc_width) * u32::from(self.enc_height) * 3 / 2
                 };
+                let (sample, buf) = self.dxgi_input_cache.get_or_create(
+                    tex_key,
+                    is_mf_sample_pair_exclusive,
+                    || {
+                        let sample = unsafe { MFCreateSample() }?;
+                        let buf = unsafe {
+                            MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false)
+                        }?;
+                        unsafe { sample.AddBuffer(&buf)? };
+                        Ok((sample, buf))
+                    },
+                )?;
                 unsafe {
                     let _ = buf.SetCurrentLength(yuv_len);
-                    sample.AddBuffer(&buf)?;
                     sample.SetSampleTime((pts_us * 10) as i64)?;
                     sample.SetSampleDuration(duration_100ns)?;
                 }
@@ -931,79 +1527,36 @@ pub(crate) mod win32 {
             if cpu_yuv_buf.is_empty() {
                 anyhow::bail!("YUV staging buffer is empty");
             }
-            let buf = unsafe { MFCreateMemoryBuffer(cpu_yuv_buf.len() as u32) }?;
+            let (sample, buf) = self.cpu_input_ring.acquire_or_create(
+                cpu_yuv_buf.len(),
+                is_mf_sample_pair_exclusive,
+                |cap| {
+                    let sample = unsafe { MFCreateSample() }?;
+                    let buf = unsafe { MFCreateMemoryBuffer(cap as u32) }?;
+                    unsafe { sample.AddBuffer(&buf)? };
+                    Ok((sample, buf))
+                },
+            )?;
             let mut dst_ptr: *mut u8 = std::ptr::null_mut();
             unsafe {
                 buf.Lock(&mut dst_ptr, None, None)?;
                 std::ptr::copy_nonoverlapping(cpu_yuv_buf.as_ptr(), dst_ptr, cpu_yuv_buf.len());
                 buf.Unlock()?;
                 buf.SetCurrentLength(cpu_yuv_buf.len() as u32)?;
-                sample.AddBuffer(&buf)?;
                 sample.SetSampleTime((pts_us * 10) as i64)?;
                 sample.SetSampleDuration(duration_100ns)?;
             }
             Ok(sample)
         }
 
-        pub(crate) fn encode_sample(
+        pub(crate) fn encode_sample_with_pts(
             &mut self,
             sample: &IMFSample,
+            input_pts_us: u64,
             async_timeout_ms: u32,
-        ) -> Result<Option<Bytes>> {
-            if !self.is_async_mft || self.event_waiter.is_none() {
-                unsafe { self.mft.ProcessInput(0, sample, 0) }?;
-                return drain_mft_output(&self.mft);
-            }
-
-            let timeout_ms = async_timeout_ms.max(20);
-            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
-            let mut submitted = false;
-            let mut latest_output: Option<Bytes> = None;
-
-            if self.pending_need_input > 0 {
-                self.pending_need_input -= 1;
-                unsafe { self.mft.ProcessInput(0, sample, 0) }?;
-                submitted = true;
-            }
-
-            loop {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let remain_ms = deadline
-                    .saturating_duration_since(now)
-                    .as_millis()
-                    .clamp(1, u128::from(timeout_ms)) as u32;
-                let next_ev = self
-                    .event_waiter
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("AsyncMftEventWaiter missing"))?
-                    .next_event(remain_ms)?;
-                let Some(ev) = next_ev else {
-                    if submitted && latest_output.is_some() {
-                        break;
-                    }
-                    continue;
-                };
-                let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
-                if ev_type == METransformNeedInput.0 as u32 {
-                    if !submitted {
-                        unsafe { self.mft.ProcessInput(0, sample, 0) }?;
-                        submitted = true;
-                    } else {
-                        self.pending_need_input = self.pending_need_input.saturating_add(1);
-                    }
-                } else if ev_type == METransformHaveOutput.0 as u32
-                    && let Some(bytes) = drain_mft_output(&self.mft)?
-                {
-                    latest_output = Some(bytes);
-                    if submitted {
-                        break;
-                    }
-                }
-            }
-            Ok(latest_output)
+        ) -> Result<Option<(Bytes, u64)>> {
+            self.pipeline
+                .submit_and_poll(&mut self.backend, sample, input_pts_us, async_timeout_ms)
         }
     }
 
@@ -1210,11 +1763,12 @@ pub(crate) mod win32 {
                 if i == 0 || i == frame_count / 2 {
                     encoder.force_keyframe();
                 }
-                if let Some(payload) = encoder.encode_sample(&sample, 200)? {
+                let mut ready = encoder.encode_sample_with_pts(&sample, pts_us, 200)?;
+                while let Some((payload, out_pts_us)) = ready {
                     let hdr = make_video_header(
                         &mut gop_id,
                         &mut frame_id,
-                        pts_us,
+                        out_pts_us,
                         w,
                         h,
                         encoder.codec,
@@ -1225,6 +1779,29 @@ pub(crate) mod win32 {
                         keyframes += 1;
                     }
                     total_bytes += payload.len();
+                    ready = encoder.pop_queued_output();
+                }
+            }
+            // Drain any remaining pipelined outputs after the final submission.
+            let drain_deadline = Instant::now() + Duration::from_millis(80);
+            while produced < frame_count.max(1) && Instant::now() < drain_deadline {
+                if let Some((payload, out_pts_us)) = encoder.poll_ready_output()? {
+                    let hdr = make_video_header(
+                        &mut gop_id,
+                        &mut frame_id,
+                        out_pts_us,
+                        w,
+                        h,
+                        encoder.codec,
+                        &payload,
+                    );
+                    produced += 1;
+                    if hdr.is_keyframe() {
+                        keyframes += 1;
+                    }
+                    total_bytes += payload.len();
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
 
@@ -1361,5 +1938,226 @@ mod tests {
         assert!(hdr.is_keyframe());
         assert!(hdr.is_ten_bit());
         assert!(hdr.is_chroma_444());
+    }
+
+    #[test]
+    fn async_mft_pipeline_queues_fifo_outputs_maps_pts_1to1_without_80ms_stall_and_reuses_buffers()
+    {
+        struct MockAsyncMft {
+            events: VecDeque<AsyncMftEventKind>,
+            encoded_outputs: VecDeque<(Bytes, Option<u64>)>,
+            submitted_samples: Vec<u64>,
+            output_cache: PersistentOutputSampleCache<u32, u32>,
+            next_handle_id: u32,
+            event_wait_calls: Vec<u32>,
+        }
+
+        impl MockAsyncMft {
+            fn new() -> Self {
+                // Deliver METransformNeedInput twice up-front (2-frame pipelined async MFT),
+                // then release two METransformHaveOutput events once 2 inputs have been submitted.
+                let mut events = VecDeque::new();
+                events.push_back(AsyncMftEventKind::NeedInput);
+                events.push_back(AsyncMftEventKind::NeedInput);
+                Self {
+                    events,
+                    encoded_outputs: VecDeque::new(),
+                    submitted_samples: Vec::new(),
+                    output_cache: PersistentOutputSampleCache::new(),
+                    next_handle_id: 1,
+                    event_wait_calls: Vec::new(),
+                }
+            }
+        }
+
+        impl MftPipelineBackend for MockAsyncMft {
+            type Sample = u64;
+
+            fn is_async(&self) -> bool {
+                true
+            }
+
+            fn process_input(&mut self, sample: &Self::Sample) -> Result<()> {
+                self.submitted_samples.push(*sample);
+                if self.submitted_samples.len() == 2 {
+                    // Simulate a pipelined hardware encoder that buffers frame 1 and emits BOTH
+                    // frame 1 and frame 2 outputs when frame 2 arrives, omitting GetSampleTime on
+                    // one output to prove FIFO input->output PTS correlation works even when driver
+                    // timestamps are missing.
+                    self.encoded_outputs
+                        .push_back((Bytes::from_static(b"\x00\x00\x00\x01\x65idr-1"), None));
+                    self.encoded_outputs
+                        .push_back((Bytes::from_static(b"\x00\x00\x00\x01\x41p-2"), Some(26_666)));
+                    self.events.push_back(AsyncMftEventKind::HaveOutput);
+                    self.events.push_back(AsyncMftEventKind::HaveOutput);
+                    self.events.push_back(AsyncMftEventKind::NeedInput);
+                } else if self.submitted_samples.len() >= 3 {
+                    let idx = self.submitted_samples.len();
+                    self.encoded_outputs.push_back((
+                        Bytes::from(format!("\x00\x00\x00\x01\x41p-{idx}")),
+                        Some(*sample),
+                    ));
+                    self.events.push_back(AsyncMftEventKind::HaveOutput);
+                    self.events.push_back(AsyncMftEventKind::NeedInput);
+                }
+                Ok(())
+            }
+
+            fn drain_output(&mut self) -> Result<Option<(Bytes, Option<u64>)>> {
+                // Exercise persistent output sample reuse on every ProcessOutput call.
+                let next_id = &mut self.next_handle_id;
+                let _ = self.output_cache.acquire_or_create(
+                    512 * 1024,
+                    |_, _| true,
+                    |_cap| {
+                        let id = *next_id;
+                        *next_id += 1;
+                        Ok((id, id))
+                    },
+                )?;
+                Ok(self.encoded_outputs.pop_front())
+            }
+
+            fn next_event(&mut self, timeout_ms: u32) -> Result<Option<AsyncMftEventKind>> {
+                self.event_wait_calls.push(timeout_ms);
+                if let Some(ev) = self.events.pop_front() {
+                    return Ok(Some(ev));
+                }
+                // Even if the caller asks to wait, sleep only the requested timeout so an accidental
+                // 80ms stall fails the <10ms tick assertion immediately.
+                if timeout_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+                }
+                Ok(None)
+            }
+        }
+
+        let mut mft = MockAsyncMft::new();
+        let mut pipeline = AsyncMftPipelineState::new();
+        let mut cpu_ring: PersistentInputRing<u32, u32> = PersistentInputRing::default();
+        let mut dxgi_cache: PersistentDxgiSampleCache<u32, u32> =
+            PersistentDxgiSampleCache::default();
+        let mut next_in_id = 100u32;
+
+        // Tick 1: submits frame 1 (pts=10_000). MFT already queued a 2nd NeedInput and buffers
+        // output -> MUST return None in < 10ms (NOT 80ms!).
+        let t1 = Instant::now();
+        let out1 = pipeline
+            .submit_and_poll(&mut mft, &10_000, 10_000, 80)
+            .unwrap();
+        let elapsed1 = t1.elapsed();
+        assert!(out1.is_none());
+        assert!(
+            elapsed1 < Duration::from_millis(10),
+            "pipelined Tick 1 must return in <10ms, took {elapsed1:?}"
+        );
+        assert_eq!(pipeline.pending_need_input(), 1);
+        assert_eq!(pipeline.in_flight_count(), 1);
+
+        // Tick 2: submits frame 2 (pts=26_666). MFT emits TWO METransformHaveOutput events!
+        // Both MUST be preserved in FIFO order with exact 1:1 PTS mapping (zero overwrites).
+        let t2 = Instant::now();
+        let first = pipeline
+            .submit_and_poll(&mut mft, &26_666, 26_666, 80)
+            .unwrap()
+            .expect("first pipelined output must arrive on Tick 2");
+        let elapsed2 = t2.elapsed();
+        assert!(
+            elapsed2 < Duration::from_millis(10),
+            "Tick 2 must return in <10ms, took {elapsed2:?}"
+        );
+        assert_eq!(first.0.as_ref(), b"\x00\x00\x00\x01\x65idr-1");
+        assert_eq!(first.1, 10_000, "first output must carry frame 1 PTS");
+
+        assert!(pipeline.has_queued_output());
+        let second = pipeline
+            .pop_queued_output()
+            .expect("second output must remain queued without being overwritten");
+        assert_eq!(second.0.as_ref(), b"\x00\x00\x00\x01\x41p-2");
+        assert_eq!(second.1, 26_666, "second output must carry frame 2 PTS");
+        assert!(!pipeline.has_queued_output());
+        assert_eq!(pipeline.in_flight_count(), 0);
+
+        // Verify steady-state O(1) persistent buffer reuse across 300 frames for CPU input pool,
+        // DXGI 3-slot input cache, and output sample cache — AND verify in-flight samples
+        // (is_exclusive == false) are NEVER overwritten!
+        let mut in_flight_cpu_id: Option<u32> = None;
+        let tex_ptrs = [0x1000usize, 0x2000usize, 0x3000usize];
+        for i in 0..300u64 {
+            let pts = 40_000 + i * 8_333;
+            let (cpu_s, _) = cpu_ring
+                .acquire_or_create(
+                    1920 * 1080 * 3 / 2,
+                    |s, _| Some(*s) != in_flight_cpu_id,
+                    |_cap| {
+                        let id = next_in_id;
+                        next_in_id += 1;
+                        Ok((id, id))
+                    },
+                )
+                .unwrap();
+            assert_ne!(
+                Some(cpu_s),
+                in_flight_cpu_id,
+                "pool must NEVER hand out an in-flight buffer still held by the MFT"
+            );
+            in_flight_cpu_id = Some(cpu_s);
+
+            let _ = dxgi_cache
+                .get_or_create(
+                    tex_ptrs[(i as usize) % YUV_RING_SLOTS],
+                    |_, _| true,
+                    || {
+                        let id = next_in_id;
+                        next_in_id += 1;
+                        Ok((id, id))
+                    },
+                )
+                .unwrap();
+            let got = pipeline.submit_and_poll(&mut mft, &pts, pts, 80).unwrap();
+            assert_eq!(got.map(|(_, out_pts)| out_pts), Some(pts));
+        }
+        assert_eq!(
+            cpu_ring.alloc_count(),
+            2,
+            "1-frame-in-flight CPU input pool must stabilize at O(1) = 2 allocations across 300 frames"
+        );
+        assert_eq!(
+            dxgi_cache.alloc_count(),
+            DXGI_INPUT_SAMPLE_CACHE_SLOTS,
+            "DXGI input cache must allocate O(1) slots"
+        );
+        assert_eq!(
+            mft.output_cache.alloc_count(),
+            1,
+            "output sample cache must allocate exactly 1 persistent buffer"
+        );
+        let (dxgi_busy, _) = dxgi_cache
+            .get_or_create(
+                tex_ptrs[0],
+                |_, _| false,
+                || {
+                    let id = next_in_id;
+                    next_in_id += 1;
+                    Ok((id, id))
+                },
+            )
+            .unwrap();
+        let (dxgi_idle, _) = dxgi_cache
+            .get_or_create(
+                tex_ptrs[0],
+                |_, _| true,
+                || panic!("released DXGI slot must be reused without allocating"),
+            )
+            .unwrap();
+        assert_ne!(dxgi_busy, dxgi_idle);
+        // Ensure zero 80ms wait calls were ever made during steady-state pipelining.
+        assert!(
+            mft.event_wait_calls
+                .iter()
+                .all(|&w| w <= ASYNC_MFT_POST_SUBMIT_WAIT_MS),
+            "pipelined async ticks must never wait 80ms: {:?}",
+            mft.event_wait_calls
+        );
     }
 }

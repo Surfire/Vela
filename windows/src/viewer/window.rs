@@ -5,9 +5,765 @@
 
 use crate::viewer::input_map::{ViewerShortcut, match_viewer_shortcut};
 use crate::viewer::saved_hosts::{SavedHost, SavedHostsStore};
-use crate::viewer::session_pool::{ViewerSessionPool, ViewerSlotCommand};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use crate::viewer::session_pool::{ViewerHostSlotState, ViewerSessionPool, ViewerSlotCommand};
+use bytes::Bytes;
+use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(any(windows, test))]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
+use std::time::{Duration, Instant};
+use vela_protocol::{
+    ControlMessage, InputEvent, MouseButton, StillFrameHeader, VideoCodec, VideoFrameHeader,
+};
+
+/// Maximum queued video/still frames held by [`ViewerMediaQueue`] before non-blocking backpressure
+/// drops stale/excess frames rather than blocking Tokio network worker threads.
+pub const VIEWER_MEDIA_QUEUE_CAPACITY: usize = 32;
+
+/// Outcome of pushing a [`VideoFrameHeader`] into [`ViewerMediaQueue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaPushOutcome {
+    Queued,
+    DroppedDisposable,
+    DroppedNeedsKeyframe,
+    Closed,
+}
+
+/// Command consumed by the dedicated Viewer D3D11/MF media worker thread.
+#[derive(Debug)]
+pub enum ViewerMediaCmd {
+    VideoFrame {
+        conn_gen: u64,
+        header: VideoFrameHeader,
+        payload: Bytes,
+    },
+    StillFrame {
+        conn_gen: u64,
+        header: StillFrameHeader,
+        payload: Bytes,
+    },
+    SetColorSpace {
+        is_hdr_pq: bool,
+    },
+    Resize(u32, u32),
+    Reset,
+    Shutdown,
+}
+
+enum QueuedMediaItem {
+    Video {
+        conn_gen: u64,
+        header: VideoFrameHeader,
+        payload: Bytes,
+    },
+    Still {
+        conn_gen: u64,
+        header: StillFrameHeader,
+        payload: Bytes,
+    },
+}
+
+#[derive(Default)]
+struct MediaQueueState {
+    frames: VecDeque<QueuedMediaItem>,
+    pending_resize: Option<(u32, u32)>,
+    pending_color_space: Option<bool>,
+    pending_reset: bool,
+    shutdown: bool,
+    shutdown_delivered: bool,
+}
+
+/// Bounded, strictly non-blocking media handoff queue from Tokio network tasks to the dedicated
+/// D3D11/Media Foundation decode thread.
+///
+/// Producers (`push_video` / `push_still` / `send_resize` / `send_reset` / `send_shutdown`) NEVER
+/// wait on the consumer thread: if the 32-frame queue saturates, fresh keyframes evict stale queued
+/// frames, non-disposable frames evict disposable/still items or signal
+/// [`MediaPushOutcome::DroppedNeedsKeyframe`] for IDR recovery, and Tokio worker threads remain
+/// 100% responsive even if GPU decoding or SwapChain Present stalls.
+#[derive(Clone)]
+pub struct ViewerMediaQueue {
+    inner: Arc<(Mutex<MediaQueueState>, Condvar)>,
+}
+
+impl Default for ViewerMediaQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewerMediaQueue {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(MediaQueueState::default()), Condvar::new())),
+        }
+    }
+
+    pub fn push_video(&self, header: VideoFrameHeader, payload: Bytes) -> MediaPushOutcome {
+        self.push_video_for_gen(0, header, payload)
+    }
+
+    pub fn push_video_for_gen(
+        &self,
+        conn_gen: u64,
+        header: VideoFrameHeader,
+        payload: Bytes,
+    ) -> MediaPushOutcome {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.shutdown {
+            return MediaPushOutcome::Closed;
+        }
+        if header.is_keyframe() {
+            // Fresh IDR supersedes all older queued frames; evict backlog to minimize latency.
+            g.frames.clear();
+            g.frames.push_back(QueuedMediaItem::Video {
+                conn_gen,
+                header,
+                payload,
+            });
+            cvar.notify_one();
+            return MediaPushOutcome::Queued;
+        }
+        if g.frames.len() < VIEWER_MEDIA_QUEUE_CAPACITY {
+            g.frames.push_back(QueuedMediaItem::Video {
+                conn_gen,
+                header,
+                payload,
+            });
+            cvar.notify_one();
+            return MediaPushOutcome::Queued;
+        }
+        if header.is_disposable() {
+            return MediaPushOutcome::DroppedDisposable;
+        }
+        // Try evicting the oldest still or disposable video frame before dropping a reference frame.
+        if let Some(evict_idx) = g.frames.iter().position(|item| match item {
+            QueuedMediaItem::Still { .. } => true,
+            QueuedMediaItem::Video { header: h, .. } => h.is_disposable() && !h.is_keyframe(),
+        }) {
+            g.frames.remove(evict_idx);
+            g.frames.push_back(QueuedMediaItem::Video {
+                conn_gen,
+                header,
+                payload,
+            });
+            cvar.notify_one();
+            return MediaPushOutcome::Queued;
+        }
+        MediaPushOutcome::DroppedNeedsKeyframe
+    }
+
+    pub fn push_still(&self, header: StillFrameHeader, payload: Bytes) -> bool {
+        self.push_still_for_gen(0, header, payload)
+    }
+
+    pub fn push_still_for_gen(
+        &self,
+        conn_gen: u64,
+        header: StillFrameHeader,
+        payload: Bytes,
+    ) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.shutdown || g.frames.len() >= VIEWER_MEDIA_QUEUE_CAPACITY {
+            return false;
+        }
+        g.frames.push_back(QueuedMediaItem::Still {
+            conn_gen,
+            header,
+            payload,
+        });
+        cvar.notify_one();
+        true
+    }
+
+    pub fn send_resize(&self, width: u32, height: u32) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.shutdown {
+            g.pending_resize = Some((width, height));
+            cvar.notify_one();
+        }
+    }
+
+    pub fn send_color_space(&self, is_hdr_pq: bool) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.shutdown {
+            g.pending_color_space = Some(is_hdr_pq);
+            cvar.notify_one();
+        }
+    }
+
+    pub fn send_reset(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.shutdown {
+            g.frames.clear();
+            g.pending_color_space = None;
+            g.pending_reset = true;
+            cvar.notify_one();
+        }
+    }
+
+    pub fn send_shutdown(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.shutdown = true;
+        g.frames.clear();
+        cvar.notify_all();
+    }
+
+    pub fn queued_len(&self) -> usize {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frames
+            .len()
+    }
+
+    pub fn recv(&self) -> Option<ViewerMediaCmd> {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if g.shutdown {
+                if g.shutdown_delivered {
+                    return None;
+                }
+                g.shutdown_delivered = true;
+                return Some(ViewerMediaCmd::Shutdown);
+            }
+            if g.pending_reset {
+                g.pending_reset = false;
+                return Some(ViewerMediaCmd::Reset);
+            }
+            if let Some((w, h)) = g.pending_resize.take() {
+                return Some(ViewerMediaCmd::Resize(w, h));
+            }
+            if let Some(is_hdr_pq) = g.pending_color_space.take() {
+                return Some(ViewerMediaCmd::SetColorSpace { is_hdr_pq });
+            }
+            if let Some(item) = g.frames.pop_front() {
+                return Some(match item {
+                    QueuedMediaItem::Video {
+                        conn_gen,
+                        header,
+                        payload,
+                    } => ViewerMediaCmd::VideoFrame {
+                        conn_gen,
+                        header,
+                        payload,
+                    },
+                    QueuedMediaItem::Still {
+                        conn_gen,
+                        header,
+                        payload,
+                    } => ViewerMediaCmd::StillFrame {
+                        conn_gen,
+                        header,
+                        payload,
+                    },
+                });
+            }
+            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Telemetry emitted from the media worker to the GUI thread via `WM_VIEWER_MEDIA_STATS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct MediaStatsMsg {
+    conn_gen: u64,
+    fps: u32,
+    width: u32,
+    height: u32,
+    codec_label: &'static str,
+    hw_accel: bool,
+}
+
+/// Pure-Rust state tracked by the media worker thread (negotiated HDR PQ flag, anchor fencing,
+/// and first-frame reporting for both live VideoFrames and lock-screen StillFrames).
+#[cfg_attr(not(windows), allow(dead_code))]
+struct MediaWorkerState {
+    is_hdr_pq: bool,
+    frame_count: u32,
+    first_frame_reported: bool,
+    last_stats: Instant,
+    latest_anchor: (u32, u32),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl MediaWorkerState {
+    fn new(now: Instant) -> Self {
+        Self {
+            is_hdr_pq: false,
+            frame_count: 0,
+            first_frame_reported: false,
+            last_stats: now,
+            latest_anchor: (0, 0),
+        }
+    }
+
+    fn on_reset(&mut self, now: Instant) {
+        self.is_hdr_pq = false;
+        self.frame_count = 0;
+        self.first_frame_reported = false;
+        self.last_stats = now;
+        self.latest_anchor = (0, 0);
+    }
+
+    fn on_set_color_space(&mut self, is_hdr_pq: bool) {
+        self.is_hdr_pq = is_hdr_pq;
+    }
+
+    fn is_hdr_pq(&self) -> bool {
+        self.is_hdr_pq
+    }
+
+    fn should_accept_still(&self, gop_id: u32, frame_id: u32) -> bool {
+        !(self.latest_anchor.0 > gop_id
+            || (self.latest_anchor.0 == gop_id && self.latest_anchor.1 > frame_id))
+    }
+
+    fn on_still_presented(
+        &mut self,
+        conn_gen: u64,
+        width: u32,
+        height: u32,
+        now: Instant,
+    ) -> Option<MediaStatsMsg> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.last_stats);
+        if !self.first_frame_reported || elapsed >= Duration::from_millis(500) {
+            self.first_frame_reported = true;
+            self.last_stats = now;
+            return Some(MediaStatsMsg {
+                conn_gen,
+                fps: self.frame_count,
+                width,
+                height,
+                codec_label: "Still",
+                hw_accel: false,
+            });
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_video_presented(
+        &mut self,
+        conn_gen: u64,
+        gop_id: u32,
+        frame_id: u32,
+        width: u32,
+        height: u32,
+        codec: VideoCodec,
+        hw_accel: bool,
+        now: Instant,
+    ) -> Option<MediaStatsMsg> {
+        self.latest_anchor = (gop_id, frame_id);
+        self.frame_count += 1;
+        let elapsed = now.saturating_duration_since(self.last_stats);
+        if !self.first_frame_reported || elapsed >= Duration::from_millis(500) {
+            let fps = if !self.first_frame_reported {
+                self.first_frame_reported = true;
+                self.frame_count.max(1)
+            } else {
+                let secs = elapsed.as_secs_f64().max(0.001);
+                ((f64::from(self.frame_count) / secs).round() as u32).clamp(1, 240)
+            };
+            self.frame_count = 0;
+            self.last_stats = now;
+            let codec_label = match codec {
+                VideoCodec::Hevc => "HEVC",
+                VideoCodec::H264 => "H.264",
+            };
+            return Some(MediaStatsMsg {
+                conn_gen,
+                fps,
+                width,
+                height,
+                codec_label,
+                hw_accel,
+            });
+        }
+        None
+    }
+}
+
+/// Predicate governing whether `canvas_hwnd` is visible (`SW_SHOW`) vs hidden behind status UI.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_show_viewer_canvas(slot: Option<&ViewerHostSlotState>) -> bool {
+    slot.is_some_and(|s| s.is_connected && s.has_received_first_frame)
+}
+
+/// Tracks locally held remote keys and mouse buttons for the currently active host slot, ensuring
+/// `ReleaseCapture` runs ONLY when zero buttons remain held and every held key/button can be
+/// flushed strictly to the outgoing slot handle BEFORE active-slot mutations.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct HeldRemoteInputState {
+    keys: HashSet<u16>,
+    buttons: [bool; 3],
+    capture_active: bool,
+    last_pointer_norm: (f32, f32),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Default for HeldRemoteInputState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl HeldRemoteInputState {
+    fn new() -> Self {
+        Self {
+            keys: HashSet::new(),
+            buttons: [false; 3],
+            capture_active: false,
+            last_pointer_norm: (0.5, 0.5),
+        }
+    }
+
+    fn button_index(button: MouseButton) -> usize {
+        match button {
+            MouseButton::Left => 0,
+            MouseButton::Right => 1,
+            MouseButton::Middle => 2,
+        }
+    }
+
+    fn index_button(idx: usize) -> MouseButton {
+        match idx {
+            0 => MouseButton::Left,
+            1 => MouseButton::Right,
+            _ => MouseButton::Middle,
+        }
+    }
+
+    fn is_modifier_mac_keycode(code: u16) -> bool {
+        matches!(code, 54..=63)
+    }
+
+    fn on_pointer_move(&mut self, x_norm: f32, y_norm: f32) {
+        self.last_pointer_norm = (x_norm, y_norm);
+    }
+
+    fn on_key_down(&mut self, mac_keycode: u16) {
+        self.keys.insert(mac_keycode);
+    }
+
+    fn on_key_up(&mut self, mac_keycode: u16) {
+        self.keys.remove(&mac_keycode);
+    }
+
+    fn on_button_down(&mut self, button: MouseButton, x_norm: f32, y_norm: f32) {
+        self.last_pointer_norm = (x_norm, y_norm);
+        self.buttons[Self::button_index(button)] = true;
+        self.capture_active = true;
+    }
+
+    /// Records a mouse button release and returns `true` ONLY when mouse capture was active and
+    /// zero mouse buttons remain held (so `ReleaseCapture` is never called while another button is
+    /// still pressed).
+    fn on_button_up(&mut self, button: MouseButton, x_norm: f32, y_norm: f32) -> bool {
+        self.last_pointer_norm = (x_norm, y_norm);
+        self.buttons[Self::button_index(button)] = false;
+        if self.capture_active && !self.any_button_held() {
+            self.capture_active = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn any_button_held(&self) -> bool {
+        self.buttons.iter().any(|&b| b)
+    }
+
+    fn clear_without_emitting(&mut self) {
+        self.keys.clear();
+        self.buttons = [false; 3];
+        self.capture_active = false;
+    }
+
+    /// Drains all held mouse buttons and keys into synthetic release events (mouse buttons first,
+    /// then non-modifier keys, then modifier keys) and returns `(events, had_capture)`.
+    fn drain_release_events(&mut self) -> (Vec<InputEvent>, bool) {
+        let mut events = Vec::new();
+        let (x_norm, y_norm) = self.last_pointer_norm;
+        for (idx, held) in self.buttons.iter_mut().enumerate() {
+            if *held {
+                *held = false;
+                events.push(InputEvent::PointerButton {
+                    x_norm,
+                    y_norm,
+                    button: Self::index_button(idx),
+                    down: false,
+                    use_current_pos: true,
+                });
+            }
+        }
+        let mut regular = Vec::new();
+        let mut modifiers = Vec::new();
+        for code in self.keys.drain() {
+            if Self::is_modifier_mac_keycode(code) {
+                modifiers.push(code);
+            } else {
+                regular.push(code);
+            }
+        }
+        regular.sort_unstable();
+        modifiers.sort_unstable();
+        for mac_keycode in regular.into_iter().chain(modifiers) {
+            events.push(InputEvent::Key {
+                mac_keycode,
+                modifiers: 0,
+                down: false,
+            });
+        }
+        let had_capture = self.capture_active;
+        self.capture_active = false;
+        (events, had_capture)
+    }
+}
+
+/// Flushes held input strictly to the outgoing slot handle BEFORE any pool active-slot mutation.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn flush_held_input_to_outgoing_slot<F>(
+    held: &mut HeldRemoteInputState,
+    outgoing_slot_id: Option<&str>,
+    mut send_to_slot: F,
+) -> bool
+where
+    F: FnMut(&str, InputEvent),
+{
+    let (events, had_capture) = held.drain_release_events();
+    if let Some(slot_id) = outgoing_slot_id {
+        for ev in events {
+            send_to_slot(slot_id, ev);
+        }
+    }
+    had_capture
+}
+
+/// Returns `true` ONLY when Windows Desktop Viewer can genuinely unlock a locked remote host by
+/// typing directly into the live remote session (`host_os == "windows"` with LocalSystem Winlogon
+/// `LockGdiPump` / `screen_sharing_available == true`).
+///
+/// Locked macOS Hosts pause `CapturePipeline` and rely on Apple Screen Sharing RFB (`:5900`),
+/// which Desktop Viewers do not run; returning `false` keeps the lock prompt honest.
+pub fn is_remote_lock_live_unlock_available(host_os: &str, screen_sharing_available: bool) -> bool {
+    host_os.trim().eq_ignore_ascii_case("windows") && screen_sharing_available
+}
+
+/// Formats the honest lock-screen status text shown in the Desktop Viewer toolbar/overlay.
+pub fn format_remote_lock_banner_text(
+    host_os: &str,
+    screen_sharing_available: bool,
+    zh: bool,
+) -> String {
+    if is_remote_lock_live_unlock_available(host_os, screen_sharing_available) {
+        if zh {
+            "远程已锁屏 · 可直接输密码".to_string()
+        } else {
+            "Locked · Type to unlock".to_string()
+        }
+    } else if host_os.trim().eq_ignore_ascii_case("macos") {
+        if zh {
+            "远程 Mac 已锁屏 · 请在 Mac 本机或屏幕共享解锁".to_string()
+        } else {
+            "Mac locked · Unlock on Mac or via Screen Sharing".to_string()
+        }
+    } else if zh {
+        "远程已锁屏 · 请在宿主机本地解锁".to_string()
+    } else {
+        "Remote locked · Unlock on host".to_string()
+    }
+}
+
+/// Per-slot lock-screen UI state tracked in `ViewerState` and tested host-side.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewerLockUiState {
+    pub locked: bool,
+    pub screen_sharing_available: bool,
+    pub remote_lock_unlock_available: bool,
+}
+
+impl ViewerLockUiState {
+    pub fn apply_screen_lock(
+        &mut self,
+        host_os: &str,
+        locked: bool,
+        screen_sharing_available: bool,
+    ) {
+        self.locked = locked;
+        self.screen_sharing_available = locked && screen_sharing_available;
+        self.remote_lock_unlock_available =
+            locked && is_remote_lock_live_unlock_available(host_os, screen_sharing_available);
+    }
+
+    pub fn refresh_host_os(&mut self, host_os: &str) {
+        self.remote_lock_unlock_available = self.locked
+            && is_remote_lock_live_unlock_available(host_os, self.screen_sharing_available);
+    }
+
+    pub fn status_banner(&self, host_os: &str, zh: bool) -> Option<String> {
+        self.locked
+            .then(|| format_remote_lock_banner_text(host_os, self.screen_sharing_available, zh))
+    }
+}
+
+/// Builds the honest rejection [`ControlMessage::FileResponse`] sent when a Host sends
+/// [`ControlMessage::FileOffer`] to Windows Desktop Viewer so Hosts immediately clear
+/// `outgoingFiles` instead of stranding pending transfers.
+pub fn reject_incoming_file_offer(transfer_id: u64) -> ControlMessage {
+    ControlMessage::FileResponse {
+        transfer_id,
+        accepted: false,
+        reason: "Windows Desktop Viewer does not support receiving files yet".to_string(),
+    }
+}
+
+/// Pure policy handler for `ScreenLockState` and `FileOffer` control messages shared between
+/// `win32::ViewerState::handle_host_control` and cross-platform unit tests.
+pub fn handle_viewer_lock_or_file_control(
+    host_os: &str,
+    lock_state: &mut ViewerLockUiState,
+    msg: &ControlMessage,
+) -> Option<ControlMessage> {
+    match msg {
+        ControlMessage::ScreenLockState {
+            locked,
+            screen_sharing_available,
+            ..
+        } => {
+            lock_state.apply_screen_lock(host_os, *locked, *screen_sharing_available);
+            None
+        }
+        ControlMessage::FileOffer { transfer_id, .. } => {
+            Some(reject_incoming_file_offer(*transfer_id))
+        }
+        _ => None,
+    }
+}
+
+/// Generation-fenced coordinator tracking the active Viewer GUI thread so a timed-out or exiting
+/// earlier thread can NEVER wipe a respawned thread's `tx` / `viewer_hwnd` or leak thread handles.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct GuiThreadCoordinator<M> {
+    next_generation: u64,
+    active_generation: u64,
+    tx: Option<std::sync::mpsc::Sender<M>>,
+    viewer_hwnd: isize,
+    gui_thread: Option<std::thread::JoinHandle<()>>,
+    retired_threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<M> Default for GuiThreadCoordinator<M> {
+    fn default() -> Self {
+        Self {
+            next_generation: 0,
+            active_generation: 0,
+            tx: None,
+            viewer_hwnd: 0,
+            gui_thread: None,
+            retired_threads: Vec::new(),
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<M> GuiThreadCoordinator<M> {
+    fn is_ready(&self) -> bool {
+        self.tx.is_some() && self.viewer_hwnd != 0
+    }
+
+    fn reap_finished_retired(&mut self) {
+        let mut still_running = Vec::new();
+        for handle in self.retired_threads.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                still_running.push(handle);
+            }
+        }
+        self.retired_threads = still_running;
+    }
+
+    fn allocate_generation(&mut self) -> u64 {
+        self.reap_finished_retired();
+        if let Some(prev) = self.gui_thread.take() {
+            if prev.is_finished() {
+                let _ = prev.join();
+            } else {
+                self.retired_threads.push(prev);
+            }
+        }
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation
+    }
+
+    fn commit_ready(
+        &mut self,
+        generation: u64,
+        tx: std::sync::mpsc::Sender<M>,
+        viewer_hwnd: isize,
+        handle: Option<std::thread::JoinHandle<()>>,
+    ) {
+        self.active_generation = generation;
+        self.tx = Some(tx);
+        self.viewer_hwnd = viewer_hwnd;
+        self.gui_thread = handle;
+    }
+
+    fn retire_timed_out(&mut self, handle: Option<std::thread::JoinHandle<()>>) {
+        if let Some(h) = handle {
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                self.retired_threads.push(h);
+            }
+        }
+    }
+
+    /// Clears `tx`/`viewer_hwnd` ONLY if `exiting_generation` matches the currently active GUI thread.
+    fn on_thread_exit(&mut self, exiting_generation: u64) -> bool {
+        if self.active_generation == exiting_generation {
+            self.tx = None;
+            self.viewer_hwnd = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_for_shutdown(
+        &mut self,
+    ) -> (
+        Option<std::sync::mpsc::Sender<M>>,
+        isize,
+        Vec<std::thread::JoinHandle<()>>,
+    ) {
+        let tx = self.tx.take();
+        let hwnd = self.viewer_hwnd;
+        self.viewer_hwnd = 0;
+        self.active_generation = 0;
+        let mut handles = std::mem::take(&mut self.retired_threads);
+        if let Some(h) = self.gui_thread.take() {
+            handles.push(h);
+        }
+        (tx, hwnd, handles)
+    }
+}
 
 /// Summary of an active Viewer session slot surfaced back to the main WebView2 hub UI.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -51,15 +807,11 @@ struct ViewerControllerInner {
     rt_handle: tokio::runtime::Handle,
     saved_store: Arc<SavedHostsStore>,
     custom_relay_url: Arc<std::sync::RwLock<String>>,
-    is_zh: Arc<std::sync::atomic::AtomicBool>,
+    is_zh: Arc<AtomicBool>,
     on_request_add_host: Arc<dyn Fn() + Send + Sync>,
     on_slots_changed: Arc<dyn Fn(Vec<ViewerActiveSlotSummary>) + Send + Sync>,
     #[cfg(windows)]
-    tx: Option<std::sync::mpsc::Sender<ViewerControlMsg>>,
-    #[cfg(windows)]
-    viewer_hwnd: isize,
-    #[cfg(windows)]
-    gui_thread: Option<std::thread::JoinHandle<()>>,
+    gui: GuiThreadCoordinator<ViewerControlMsg>,
 }
 
 impl ViewerWindowController {
@@ -67,7 +819,7 @@ impl ViewerWindowController {
         rt_handle: tokio::runtime::Handle,
         saved_store: Arc<SavedHostsStore>,
         custom_relay_url: Arc<std::sync::RwLock<String>>,
-        is_zh: Arc<std::sync::atomic::AtomicBool>,
+        is_zh: Arc<AtomicBool>,
         on_request_add_host: Arc<dyn Fn() + Send + Sync>,
         on_slots_changed: Arc<dyn Fn(Vec<ViewerActiveSlotSummary>) + Send + Sync>,
     ) -> Self {
@@ -80,11 +832,7 @@ impl ViewerWindowController {
                 on_request_add_host,
                 on_slots_changed,
                 #[cfg(windows)]
-                tx: None,
-                #[cfg(windows)]
-                viewer_hwnd: 0,
-                #[cfg(windows)]
-                gui_thread: None,
+                gui: GuiThreadCoordinator::default(),
             })),
         }
     }
@@ -116,16 +864,17 @@ impl ViewerWindowController {
     pub fn shutdown(&self) {
         #[cfg(windows)]
         {
-            let handle = {
+            let handles = {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ref tx) = g.tx {
+                let (tx, hwnd, handles) = g.gui.take_for_shutdown();
+                if let Some(ref tx) = tx {
                     let _ = tx.send(ViewerControlMsg::Shutdown);
                 }
-                if g.viewer_hwnd != 0 {
+                if hwnd != 0 {
                     unsafe {
                         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                             Some(windows::Win32::Foundation::HWND(
-                                g.viewer_hwnd as *mut core::ffi::c_void,
+                                hwnd as *mut core::ffi::c_void,
                             )),
                             win32::WM_VIEWER_CMD,
                             windows::Win32::Foundation::WPARAM(0),
@@ -133,11 +882,9 @@ impl ViewerWindowController {
                         );
                     }
                 }
-                g.tx = None;
-                g.viewer_hwnd = 0;
-                g.gui_thread.take()
+                handles
             };
-            if let Some(h) = handle {
+            for h in handles {
                 let _ = h.join();
             }
         }
@@ -147,13 +894,13 @@ impl ViewerWindowController {
         #[cfg(windows)]
         {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref tx) = g.tx {
+            if let Some(ref tx) = g.gui.tx {
                 let _ = tx.send(msg);
-                if g.viewer_hwnd != 0 {
+                if g.gui.viewer_hwnd != 0 {
                     unsafe {
                         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                             Some(windows::Win32::Foundation::HWND(
-                                g.viewer_hwnd as *mut core::ffi::c_void,
+                                g.gui.viewer_hwnd as *mut core::ffi::c_void,
                             )),
                             win32::WM_VIEWER_CMD,
                             windows::Win32::Foundation::WPARAM(0),
@@ -173,9 +920,16 @@ impl ViewerWindowController {
         #[cfg(windows)]
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.tx.is_none() || g.viewer_hwnd == 0 {
+            if !g.gui.is_ready() {
+                let my_gen = g.gui.allocate_generation();
                 let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<ViewerControlMsg>();
-                let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<isize>(1);
+                // Rendezvous channel (cap=0): `ready_tx.send(hwnd)` returns `Ok(())` IFF
+                // `ready_rx.recv_timeout(...)` actually receives `hwnd`. On timeout we explicitly
+                // `drop(ready_rx)` so a late GUI thread's `send` is guaranteed to return `Err` and
+                // skip `GetMessageW`, preventing orphaned windows and `shutdown()` join deadlocks.
+                let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<isize>(0);
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancelled_bg = Arc::clone(&cancelled);
                 let rt_handle = g.rt_handle.clone();
                 let saved_store = Arc::clone(&g.saved_store);
                 let relay = Arc::clone(&g.custom_relay_url);
@@ -185,7 +939,7 @@ impl ViewerWindowController {
                 let inner_weak = Arc::downgrade(&self.inner);
 
                 let thread = std::thread::Builder::new()
-                    .name("vela-viewer-gui".to_string())
+                    .name(format!("vela-viewer-gui-{my_gen}"))
                     .spawn(move || {
                         win32::run_viewer_gui_thread(
                             rt_handle,
@@ -196,32 +950,35 @@ impl ViewerWindowController {
                             on_slots,
                             cmd_rx,
                             ready_tx,
+                            cancelled_bg,
                         );
                         if let Some(strong) = inner_weak.upgrade()
                             && let Ok(mut guard) = strong.lock()
                         {
-                            guard.tx = None;
-                            guard.viewer_hwnd = 0;
+                            let _ = guard.gui.on_thread_exit(my_gen);
                         }
                     })
                     .ok();
-                g.gui_thread = thread;
                 let hwnd_raw = ready_rx
                     .recv_timeout(std::time::Duration::from_secs(3))
                     .unwrap_or(0);
+                drop(ready_rx);
                 if hwnd_raw != 0 {
-                    g.viewer_hwnd = hwnd_raw;
-                    g.tx = Some(cmd_tx);
+                    g.gui.commit_ready(my_gen, cmd_tx, hwnd_raw, thread);
+                } else {
+                    cancelled.store(true, Ordering::SeqCst);
+                    let _ = cmd_tx.send(ViewerControlMsg::Shutdown);
+                    g.gui.retire_timed_out(thread);
                 }
             }
 
-            if let Some(ref tx) = g.tx {
+            if let Some(ref tx) = g.gui.tx {
                 let _ = tx.send(msg);
-                if g.viewer_hwnd != 0 {
+                if g.gui.viewer_hwnd != 0 {
                     unsafe {
                         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                             Some(windows::Win32::Foundation::HWND(
-                                g.viewer_hwnd as *mut core::ffi::c_void,
+                                g.gui.viewer_hwnd as *mut core::ffi::c_void,
                             )),
                             win32::WM_VIEWER_CMD,
                             windows::Win32::Foundation::WPARAM(0),
@@ -433,7 +1190,11 @@ impl ViewerSessionCoordinator {
 #[cfg(windows)]
 mod win32 {
     use super::{
-        ShortcutDispatch, ViewerActiveSlotSummary, ViewerControlMsg, ViewerSessionCoordinator,
+        HeldRemoteInputState, MediaPushOutcome, MediaStatsMsg, MediaWorkerState, ShortcutDispatch,
+        ViewerActiveSlotSummary, ViewerControlMsg, ViewerLockUiState, ViewerMediaCmd,
+        ViewerMediaQueue, ViewerSessionCoordinator, flush_held_input_to_outgoing_slot,
+        format_remote_lock_banner_text, handle_viewer_lock_or_file_control,
+        is_remote_lock_live_unlock_available, should_show_viewer_canvas,
     };
     use crate::clipboard;
     use crate::viewer::audio_player::ViewerAudioPlayer;
@@ -448,6 +1209,7 @@ mod win32 {
         PointerCoalescer, VideoDestRect, ViewerShortcut, build_vela_modifiers,
         normalize_wheel_delta, vk_to_mac_keycode,
     };
+    use crate::viewer::renderer::is_hdr_pq_color_space;
     use crate::viewer::renderer::win32::{
         D3d11ViewerRenderer, RemoteCursorCache, decode_image_to_bgra,
     };
@@ -457,19 +1219,18 @@ mod win32 {
     };
     use crate::viewer::video_decoder::win32::{DecodeOutcome, MfVideoDecoder};
     use bytes::Bytes;
-    use std::cell::RefCell;
-    use std::collections::{HashMap, HashSet};
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
     use std::rc::Rc;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, SyncSender, TrySendError},
+        mpsc::{Receiver, SyncSender},
     };
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use vela_domain::ClipboardDedupRing;
     use vela_protocol::{
         ControlMessage, CursorUpdateHeader, FastInputOp, FastInputPacket, InputEvent, MouseButton,
-        StillFrameHeader, VideoFrameHeader,
     };
     use windows::Win32::Foundation::{
         COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -501,12 +1262,12 @@ mod win32 {
         SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
         SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN,
         TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
-        WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLIPBOARDUPDATE, WM_CLOSE,
+        WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -581,32 +1342,6 @@ mod win32 {
         action: ToolbarHitAction,
     }
 
-    enum MediaWorkerCmd {
-        VideoFrame {
-            conn_gen: u64,
-            header: VideoFrameHeader,
-            payload: Bytes,
-        },
-        StillFrame {
-            conn_gen: u64,
-            header: StillFrameHeader,
-            payload: Bytes,
-        },
-        Resize(u32, u32),
-        Reset,
-        Shutdown,
-    }
-
-    #[derive(Clone, Debug)]
-    struct MediaStatsMsg {
-        conn_gen: u64,
-        fps: u32,
-        width: u32,
-        height: u32,
-        codec_label: &'static str,
-        hw_accel: bool,
-    }
-
     struct PendingCursorMsg {
         slot_id: String,
         conn_gen: u64,
@@ -636,7 +1371,7 @@ mod win32 {
 
     /// Dedicated D3D11 + Media Foundation video decode/present worker thread.
     struct MediaWorkerHandle {
-        tx: SyncSender<MediaWorkerCmd>,
+        queue: ViewerMediaQueue,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -648,7 +1383,8 @@ mod win32 {
             active_conn_gen: Arc<AtomicU64>,
             on_request_keyframe: Arc<dyn Fn() + Send + Sync>,
         ) -> Self {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<MediaWorkerCmd>(32);
+            let queue = ViewerMediaQueue::new();
+            let queue_rx = queue.clone();
             let canvas_raw = canvas_hwnd.0 as isize;
             let root_raw = root_hwnd.0 as isize;
             let thread = std::thread::Builder::new()
@@ -686,27 +1422,24 @@ mod win32 {
                         };
 
                     renderer.clear_black();
-                    let mut frame_count = 0u32;
-                    let mut first_frame_reported = false;
-                    let mut last_stats = Instant::now();
+                    let mut worker_state = MediaWorkerState::new(Instant::now());
                     let mut last_kf_req = Instant::now() - Duration::from_secs(5);
-                    let mut latest_anchor = (0u32, 0u32);
 
-                    while let Ok(cmd) = rx.recv() {
+                    while let Some(cmd) = queue_rx.recv() {
                         match cmd {
-                            MediaWorkerCmd::Shutdown => break,
-                            MediaWorkerCmd::Resize(w, h) => {
+                            ViewerMediaCmd::Shutdown => break,
+                            ViewerMediaCmd::Resize(w, h) => {
                                 renderer.resize(w, h);
                             }
-                            MediaWorkerCmd::Reset => {
+                            ViewerMediaCmd::SetColorSpace { is_hdr_pq } => {
+                                worker_state.on_set_color_space(is_hdr_pq);
+                            }
+                            ViewerMediaCmd::Reset => {
                                 decoder.hard_reset();
-                                latest_anchor = (0, 0);
-                                frame_count = 0;
-                                first_frame_reported = false;
-                                last_stats = Instant::now();
+                                worker_state.on_reset(Instant::now());
                                 renderer.clear_black();
                             }
-                            MediaWorkerCmd::StillFrame {
+                            ViewerMediaCmd::StillFrame {
                                 conn_gen,
                                 header,
                                 payload,
@@ -714,17 +1447,35 @@ mod win32 {
                                 if active_conn_gen.load(Ordering::Acquire) != conn_gen {
                                     continue;
                                 }
-                                if latest_anchor.0 > header.gop_id
-                                    || (latest_anchor.0 == header.gop_id
-                                        && latest_anchor.1 > header.frame_id)
+                                if !worker_state.should_accept_still(header.gop_id, header.frame_id)
                                 {
                                     continue;
                                 }
-                                if let Ok((w, h, bgra)) = decode_image_to_bgra(&payload) {
-                                    let _ = renderer.present_still_bgra(w, h, &bgra);
+                                if let Ok((w, h, bgra)) = decode_image_to_bgra(&payload)
+                                    && active_conn_gen.load(Ordering::Acquire) == conn_gen
+                                    && renderer.present_still_bgra(w, h, &bgra).is_ok()
+                                    && let Some(msg) = worker_state.on_still_presented(
+                                        conn_gen,
+                                        w,
+                                        h,
+                                        Instant::now(),
+                                    )
+                                {
+                                    if let Ok(mut slot) = stats_out.lock() {
+                                        *slot = Some(msg);
+                                    }
+                                    let target = HWND(root_raw as *mut core::ffi::c_void);
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(target),
+                                            WM_VIEWER_MEDIA_STATS,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
                                 }
                             }
-                            MediaWorkerCmd::VideoFrame {
+                            ViewerMediaCmd::VideoFrame {
                                 conn_gen,
                                 header,
                                 payload,
@@ -743,37 +1494,20 @@ mod win32 {
                                             frame.width,
                                             frame.height,
                                             frame.is_p010,
-                                            false,
+                                            worker_state.is_hdr_pq(),
                                         );
-                                        latest_anchor = (header.gop_id, header.frame_id);
-                                        frame_count += 1;
-                                        let elapsed = last_stats.elapsed();
-                                        if !first_frame_reported
-                                            || elapsed >= Duration::from_millis(500)
-                                        {
-                                            let fps = if !first_frame_reported {
-                                                first_frame_reported = true;
-                                                frame_count.max(1)
-                                            } else {
-                                                let secs = elapsed.as_secs_f64().max(0.001);
-                                                ((f64::from(frame_count) / secs).round() as u32)
-                                                    .clamp(1, 240)
-                                            };
-                                            frame_count = 0;
-                                            last_stats = Instant::now();
-                                            let codec_label = match header.codec {
-                                                vela_protocol::VideoCodec::Hevc => "HEVC",
-                                                vela_protocol::VideoCodec::H264 => "H.264",
-                                            };
+                                        if let Some(msg) = worker_state.on_video_presented(
+                                            conn_gen,
+                                            header.gop_id,
+                                            header.frame_id,
+                                            frame.width,
+                                            frame.height,
+                                            header.codec,
+                                            frame.is_hw_gpu,
+                                            Instant::now(),
+                                        ) {
                                             if let Ok(mut slot) = stats_out.lock() {
-                                                *slot = Some(MediaStatsMsg {
-                                                    conn_gen,
-                                                    fps,
-                                                    width: frame.width,
-                                                    height: frame.height,
-                                                    codec_label,
-                                                    hw_accel: frame.is_hw_gpu,
-                                                });
+                                                *slot = Some(msg);
                                             }
                                             let target = HWND(root_raw as *mut core::ffi::c_void);
                                             unsafe {
@@ -812,19 +1546,23 @@ mod win32 {
                     }
                 })
                 .ok();
-            Self { tx, thread }
+            Self { queue, thread }
         }
 
         fn resize(&self, w: u32, h: u32) {
-            let _ = self.tx.try_send(MediaWorkerCmd::Resize(w, h));
+            self.queue.send_resize(w, h);
+        }
+
+        fn set_color_space(&self, is_hdr_pq: bool) {
+            self.queue.send_color_space(is_hdr_pq);
         }
 
         fn reset(&self) {
-            let _ = self.tx.send(MediaWorkerCmd::Reset);
+            self.queue.send_reset();
         }
 
         fn shutdown(&mut self) {
-            let _ = self.tx.send(MediaWorkerCmd::Shutdown);
+            self.queue.send_shutdown();
             if let Some(h) = self.thread.take() {
                 let _ = h.join();
             }
@@ -857,12 +1595,14 @@ mod win32 {
         slots: RefCell<HashMap<String, ViewerSlotHandle>>,
         coordinator: RefCell<ViewerSessionCoordinator>,
         active_conn_gen: Arc<AtomicU64>,
+        slot_lock_states: RefCell<HashMap<String, ViewerLockUiState>>,
         active_kf_slot: Arc<Mutex<Option<ViewerSlotHandle>>>,
         media: RefCell<Option<MediaWorkerHandle>>,
         audio: Arc<ViewerAudioPlayer>,
         cursor_cache: RefCell<RemoteCursorCache>,
         coalescer: RefCell<PointerCoalescer>,
-        held_remote_keys: RefCell<HashSet<u16>>,
+        held_input: RefCell<HeldRemoteInputState>,
+        releasing_capture_internally: Cell<bool>,
 
         clipboard_sync_enabled: RefCell<bool>,
         clipboard_dedup: RefCell<ClipboardDedupRing>,
@@ -953,14 +1693,34 @@ mod win32 {
             (self.on_slots_changed)(list);
         }
 
-        /// Shows the D3D11 video canvas only when the active slot has both completed `HelloAck`
-        /// handshake AND rendered its first video frame; otherwise keeps `canvas_hwnd` hidden so
-        /// `root_hwnd` paints a clean status / pairing-rejected / reconnect overlay card.
-        fn sync_canvas_visibility(&self) {
-            let show_video = self
-                .pool
+        fn active_remote_scale(&self) -> u8 {
+            self.pool
                 .active_slot()
-                .is_some_and(|s| s.is_connected && s.has_received_first_frame);
+                .map(|s| s.remote_resolved_scale.max(1))
+                .unwrap_or(1)
+        }
+
+        fn reapply_active_cursor_for_dpi(&self, dpi: u32) {
+            let remote_scale = self.active_remote_scale();
+            let cur = self
+                .cursor_cache
+                .borrow_mut()
+                .reapply_for_scale(dpi.max(96), remote_scale);
+            unsafe {
+                SetCursor(cur);
+            }
+        }
+
+        fn reapply_active_cursor_for_scale(&self) {
+            self.reapply_active_cursor_for_dpi(self.dpi());
+        }
+
+        /// Shows the D3D11 video canvas only when the active slot has both completed `HelloAck`
+        /// handshake AND rendered its first video/still frame; otherwise keeps `canvas_hwnd` hidden
+        /// so `root_hwnd` paints a clean status / pairing-rejected / reconnect overlay card.
+        fn sync_canvas_visibility(&self) {
+            let active = self.pool.active_slot();
+            let show_video = should_show_viewer_canvas(active.as_ref());
             unsafe {
                 let _ = ShowWindow(self.canvas_hwnd, if show_video { SW_SHOW } else { SW_HIDE });
             }
@@ -1036,6 +1796,38 @@ mod win32 {
             self.restore_focus_for_active_tab();
         }
 
+        fn release_capture_safe(&self) {
+            self.releasing_capture_internally.set(true);
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.releasing_capture_internally.set(false);
+        }
+
+        /// Flushes held remote keys and mouse buttons strictly to `slot_id` (BEFORE any active
+        /// slot mutation or disconnect so outgoing-host releases never leak onto an incoming host).
+        fn release_held_input_to_slot(&self, slot_id: Option<&str>, allow_release_capture: bool) {
+            let slots = self.slots.borrow();
+            let had_capture = flush_held_input_to_outgoing_slot(
+                &mut self.held_input.borrow_mut(),
+                slot_id,
+                |id, ev| {
+                    if let Some(h) = slots.get(id) {
+                        h.send_control(ControlMessage::Input(ev));
+                    }
+                },
+            );
+            drop(slots);
+            if allow_release_capture && had_capture {
+                self.release_capture_safe();
+            }
+        }
+
+        fn release_held_input_to_active_slot(&self, allow_release_capture: bool) {
+            let active_id = self.pool.active_slot_id();
+            self.release_held_input_to_slot(active_id.as_deref(), allow_release_capture);
+        }
+
         fn reset_shared_pipeline(&self) {
             if let Ok(mut q) = self.cursor_queue.lock() {
                 q.clear();
@@ -1046,25 +1838,12 @@ mod win32 {
             if let Some(ref media) = *self.media.borrow() {
                 media.reset();
             }
+            self.audio.reset_stream();
             self.cursor_cache.borrow_mut().reset();
             self.coalescer.borrow_mut().clear();
-            self.release_locally_held_keys();
-        }
-
-        fn release_locally_held_keys(&self) {
-            let held: Vec<u16> = self.held_remote_keys.borrow_mut().drain().collect();
-            if held.is_empty() {
-                return;
-            }
-            if let Some(h) = self.active_handle() {
-                for mac_code in held {
-                    h.send_control(ControlMessage::Input(InputEvent::Key {
-                        mac_keycode: mac_code,
-                        modifiers: 0,
-                        down: false,
-                    }));
-                }
-            }
+            // Any outgoing-slot releases were already flushed prior to pool mutation; clear any
+            // residual local state without emitting orphan ups to the incoming slot.
+            self.held_input.borrow_mut().clear_without_emitting();
         }
 
         fn apply_local_audio_state(&self) {
@@ -1159,6 +1938,8 @@ mod win32 {
 
         fn connect_host(&self, host: SavedHost) {
             self.bring_to_front();
+            // Flush held keys + mouse buttons to the outgoing active slot BEFORE pool mutation!
+            self.release_held_input_to_active_slot(true);
             let open = self.pool.open_slot(host.clone());
             if open.at_capacity {
                 self.repaint_toolbar();
@@ -1195,6 +1976,7 @@ mod win32 {
             else {
                 return;
             };
+            self.slot_lock_states.borrow_mut().remove(slot_id);
             self.sync_active_conn_gen();
             if let Some(prev) = self.slots.borrow_mut().remove(slot_id) {
                 prev.disconnect();
@@ -1214,6 +1996,9 @@ mod win32 {
         }
 
         fn reconnect_slot(&self, slot_id: &str) {
+            if self.pool.is_slot_active(slot_id) {
+                self.release_held_input_to_slot(Some(slot_id), true);
+            }
             if let Some(prev) = self.slots.borrow_mut().remove(slot_id) {
                 prev.disconnect();
             }
@@ -1234,6 +2019,7 @@ mod win32 {
         }
 
         fn spawn_slot_connection_with_gen(&self, slot_id: String, host: SavedHost, conn_gen: u64) {
+            self.slot_lock_states.borrow_mut().remove(&slot_id);
             self.sync_active_conn_gen();
 
             let initial_target = self.plan_target_for(host.display_mode, &host.host_os, false);
@@ -1254,7 +2040,9 @@ mod win32 {
             let pool_cb = Arc::clone(&self.pool);
             let active_conn_gen_cb = Arc::clone(&self.active_conn_gen);
             let audio_cb = Arc::clone(&self.audio);
-            let media_tx_opt = self.media.borrow().as_ref().map(|m| m.tx.clone());
+            let media_queue_opt = self.media.borrow().as_ref().map(|m| m.queue.clone());
+            let kf_slot_cb = Arc::clone(&self.active_kf_slot);
+            let last_kf_drop_ms = Arc::new(AtomicU64::new(0));
             let cursor_q_cb = Arc::clone(&self.cursor_queue);
             let net_tx_cb = self.net_tx.clone();
             let root_raw = self.root_hwnd.0 as isize;
@@ -1277,23 +2065,26 @@ mod win32 {
                         {
                             return;
                         }
-                        if let Some(ref tx) = media_tx_opt
-                            && let Err(TrySendError::Full(MediaWorkerCmd::VideoFrame {
-                                conn_gen,
-                                header,
-                                payload,
-                            })) = tx.try_send(MediaWorkerCmd::VideoFrame {
-                                conn_gen,
-                                header,
-                                payload,
-                            })
-                            && !(header.is_disposable() && !header.is_keyframe())
+                        if let Some(ref queue) = media_queue_opt
+                            && queue.push_video_for_gen(conn_gen, header, payload)
+                                == MediaPushOutcome::DroppedNeedsKeyframe
                         {
-                            let _ = tx.send(MediaWorkerCmd::VideoFrame {
-                                conn_gen,
-                                header,
-                                payload,
-                            });
+                            let now_ms = now_unix_us() / 1_000;
+                            let prev = last_kf_drop_ms.load(Ordering::Relaxed);
+                            if now_ms.saturating_sub(prev) >= 280
+                                && last_kf_drop_ms
+                                    .compare_exchange(
+                                        prev,
+                                        now_ms,
+                                        Ordering::SeqCst,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                                && let Ok(g) = kf_slot_cb.lock()
+                                && let Some(ref h) = *g
+                            {
+                                h.send_control(ControlMessage::RequestKeyframe);
+                            }
                         }
                     }
                     ClientSlotEvent::StillFrame {
@@ -1306,12 +2097,8 @@ mod win32 {
                         {
                             return;
                         }
-                        if let Some(ref tx) = media_tx_opt {
-                            let _ = tx.try_send(MediaWorkerCmd::StillFrame {
-                                conn_gen,
-                                header,
-                                payload,
-                            });
+                        if let Some(ref queue) = media_queue_opt {
+                            let _ = queue.push_still_for_gen(conn_gen, header, payload);
                         }
                     }
                     ClientSlotEvent::AudioFrame {
@@ -1427,9 +2214,15 @@ mod win32 {
         fn activate_switched_slot(&self, cmds: &[ViewerSlotCommand]) {
             self.active_conn_gen.store(0, Ordering::Release);
             self.reset_shared_pipeline();
+            if let Some(slot) = self.pool.active_slot()
+                && let Some(ref media) = *self.media.borrow()
+            {
+                media.set_color_space(slot.color_is_hdr_pq);
+            }
             self.execute_slot_commands(cmds);
             self.sync_active_kf_handle();
             self.apply_local_audio_state();
+            self.apply_display_target_to_remote(false);
             self.sync_canvas_visibility();
             self.repaint_toolbar();
             self.notify_slots_changed();
@@ -1437,15 +2230,44 @@ mod win32 {
         }
 
         fn switch_slot(&self, target_id: &str) {
+            if self.pool.active_slot_id().as_deref() != Some(target_id)
+                && self.pool.slot(target_id).is_some()
+            {
+                self.release_held_input_to_active_slot(true);
+            }
             let sw = self.pool.switch_to_slot(target_id);
             if sw.switched {
                 self.activate_switched_slot(&sw.commands);
             }
         }
 
-        fn disconnect_slot(&self, slot_id: &str) {
+        fn cycle_slot(&self, forward: bool) {
+            if self.pool.slot_order().len() > 1 {
+                self.release_held_input_to_active_slot(true);
+            }
+            let sw = self.pool.cycle_slot(forward);
+            if sw.switched {
+                self.activate_switched_slot(&sw.commands);
+            }
+        }
+
+        fn disconnect_slot(&self, id_or_saved_host_id: &str) {
+            let mut targets = self.pool.find_slot_ids_matching(id_or_saved_host_id);
+            if targets.is_empty() {
+                targets.push(id_or_saved_host_id.to_string());
+            }
+            for target_id in targets {
+                self.disconnect_runtime_slot(&target_id);
+            }
+        }
+
+        fn disconnect_runtime_slot(&self, slot_id: &str) {
+            if self.pool.is_slot_active(slot_id) {
+                self.release_held_input_to_slot(Some(slot_id), true);
+            }
             let closing_host = self.pool.slot(slot_id).map(|s| s.saved_host);
             self.coordinator.borrow_mut().invalidate_slot(slot_id);
+            self.slot_lock_states.borrow_mut().remove(slot_id);
             if let Some(h) = self.slots.borrow_mut().remove(slot_id) {
                 h.disconnect();
             }
@@ -1473,8 +2295,10 @@ mod win32 {
         }
 
         fn disconnect_all(&self) {
+            self.release_held_input_to_active_slot(true);
             let ids = self.pool.clear_all();
             self.coordinator.borrow_mut().clear_all_generations();
+            self.slot_lock_states.borrow_mut().clear();
             let mut slots = self.slots.borrow_mut();
             for id in ids {
                 if let Some(h) = slots.remove(&id) {
@@ -1549,10 +2373,18 @@ mod win32 {
                         if !self.coordinator.borrow().accepts_event(&slot_id, conn_gen) {
                             continue;
                         }
+                        if self.pool.is_slot_active(&slot_id) {
+                            let (_, had_capture) =
+                                self.held_input.borrow_mut().drain_release_events();
+                            if had_capture {
+                                self.release_capture_safe();
+                            }
+                        }
                         self.coordinator.borrow_mut().invalidate_slot(&slot_id);
                         if let Some(h) = self.slots.borrow_mut().remove(&slot_id) {
                             h.disconnect();
                         }
+                        self.slot_lock_states.borrow_mut().remove(&slot_id);
                         if kind == DisconnectKind::UserRequested {
                             // Explicit local disconnect already removed the slot in disconnect_slot.
                             if self.pool.slot(&slot_id).is_some() {
@@ -1640,8 +2472,17 @@ mod win32 {
             let saved = self.saved_store.upsert(draft);
             let (final_id, dup_id) = self.pool.reconcile_persisted_host(slot_id, saved);
             if final_id != slot_id {
-                if let Some(moved) = self.slots.borrow_mut().remove(slot_id) {
-                    self.slots.borrow_mut().insert(final_id.clone(), moved);
+                {
+                    let mut slots = self.slots.borrow_mut();
+                    if let Some(moved) = slots.remove(slot_id) {
+                        slots.insert(final_id.clone(), moved);
+                    }
+                }
+                {
+                    let mut lock_states = self.slot_lock_states.borrow_mut();
+                    if let Some(moved_lock) = lock_states.remove(slot_id) {
+                        lock_states.insert(final_id.clone(), moved_lock);
+                    }
                 }
                 self.coordinator
                     .borrow_mut()
@@ -1651,6 +2492,7 @@ mod win32 {
                 && dup != final_id
             {
                 self.coordinator.borrow_mut().invalidate_slot(&dup);
+                self.slot_lock_states.borrow_mut().remove(&dup);
                 if let Some(h) = self.slots.borrow_mut().remove(&dup) {
                     h.disconnect();
                 }
@@ -1720,9 +2562,11 @@ mod win32 {
                 } => {
                     let mut saved_update = None;
                     let mut should_replan = false;
+                    let mut normalized_host_os = String::new();
                     self.pool.update_slot(slot_id, |s| {
                         let prev_os = s.host_os.clone();
                         s.host_os = host_os.to_ascii_lowercase();
+                        normalized_host_os = s.host_os.clone();
                         s.host_audio_supported = audio_supported;
                         s.saved_host.host_os = s.host_os.clone();
                         if !p2p_endpoint_id.trim().is_empty() {
@@ -1733,6 +2577,9 @@ mod win32 {
                             && s.host_os != "unknown"
                             && s.display_mode == ViewerDisplayMode::Auto;
                     });
+                    if let Some(lock_state) = self.slot_lock_states.borrow_mut().get_mut(slot_id) {
+                        lock_state.refresh_host_os(&normalized_host_os);
+                    }
                     if let Some(su) = saved_update {
                         let _ = self.saved_store.upsert(su);
                     }
@@ -1765,10 +2612,19 @@ mod win32 {
                     width,
                     height,
                     scale,
+                    color_primaries,
+                    color_transfer,
                     ..
                 } => {
+                    let is_hdr_pq = is_hdr_pq_color_space(
+                        color_primaries.as_deref(),
+                        color_transfer.as_deref(),
+                    );
+                    let mut scale_changed = false;
                     self.pool.update_slot(slot_id, |s| {
+                        scale_changed = s.remote_resolved_scale != scale;
                         s.remote_resolved_scale = scale;
+                        s.color_is_hdr_pq = is_hdr_pq;
                         if width > 0 && height > 0 {
                             s.remote_video_size = (u32::from(width), u32::from(height));
                             s.remote_resolution_text = format!("{width}x{height}");
@@ -1776,6 +2632,12 @@ mod win32 {
                     });
                     self.maybe_auto_correct_dpi(slot_id, width, height, scale);
                     if is_active {
+                        if let Some(ref media) = *self.media.borrow() {
+                            media.set_color_space(is_hdr_pq);
+                        }
+                        if scale_changed {
+                            self.reapply_active_cursor_for_scale();
+                        }
                         self.repaint_toolbar();
                     }
                 }
@@ -1850,12 +2712,36 @@ mod win32 {
                         self.repaint_toolbar();
                     }
                 }
-                ControlMessage::ScreenLockState { locked, .. } => {
+                msg @ ControlMessage::ScreenLockState { .. } => {
+                    let host_os = self
+                        .pool
+                        .slot(slot_id)
+                        .map(|s| s.host_os)
+                        .unwrap_or_default();
+                    let locked = {
+                        let mut states = self.slot_lock_states.borrow_mut();
+                        let entry = states.entry(slot_id.to_string()).or_default();
+                        let _ = handle_viewer_lock_or_file_control(&host_os, entry, &msg);
+                        let locked = entry.locked;
+                        if !locked {
+                            states.remove(slot_id);
+                        }
+                        locked
+                    };
                     self.pool.update_slot(slot_id, |s| {
                         s.remote_screen_locked = locked;
                     });
                     if is_active {
                         self.repaint_toolbar();
+                    }
+                }
+                msg @ ControlMessage::FileOffer { .. } => {
+                    let mut unused_lock = ViewerLockUiState::default();
+                    if let Some(reply) =
+                        handle_viewer_lock_or_file_control("", &mut unused_lock, &msg)
+                        && let Some(h) = self.slots.borrow().get(slot_id)
+                    {
+                        h.send_control(reply);
                     }
                 }
                 _ => {}
@@ -1899,15 +2785,9 @@ mod win32 {
             let Some(slot) = self.pool.active_slot() else {
                 return;
             };
-            if !slot.is_connected {
-                return;
-            }
-            if slot.supports_display_target_and_pause && slot.active_display_id != "virtual" {
-                return;
-            }
             let target =
                 self.plan_target_for(slot.display_mode, &slot.host_os, slot.is_likely_wan_route);
-            if !force && slot.last_requested_target == Some(target) {
+            if !slot.should_apply_display_target(target, force) {
                 return;
             }
             self.pool.update_slot(&slot.id, |s| {
@@ -2021,7 +2901,7 @@ mod win32 {
                 ShortcutDispatch::NotHandled => false,
                 ShortcutDispatch::ConsumedNoOp => true,
                 ShortcutDispatch::Execute(shortcut) => {
-                    self.release_locally_held_keys();
+                    self.release_held_input_to_active_slot(true);
                     match shortcut {
                         ViewerShortcut::ToggleFullScreen => {
                             let next = !self.is_fullscreen();
@@ -2033,10 +2913,7 @@ mod win32 {
                             }
                         }
                         ViewerShortcut::CycleHostTab { forward } => {
-                            let sw = self.pool.cycle_slot(forward);
-                            if sw.switched {
-                                self.activate_switched_slot(&sw.commands);
-                            }
+                            self.cycle_slot(forward);
                         }
                     }
                     true
@@ -2662,6 +3539,16 @@ mod win32 {
                     unsafe {
                         SelectObject(hdc, HGDIOBJ(font_small.0));
                     }
+                    let slot_lock_state = self
+                        .slot_lock_states
+                        .borrow()
+                        .get(&slot.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let remote_lock_unlock_available = is_remote_lock_live_unlock_available(
+                        &slot.host_os,
+                        slot_lock_state.screen_sharing_available,
+                    );
                     let mut parts: Vec<String> = Vec::new();
                     if slot.is_disconnected {
                         parts.push(slot.status_text.clone());
@@ -2671,6 +3558,12 @@ mod win32 {
                         } else {
                             "Handshaking…".into()
                         });
+                    } else if slot.remote_screen_locked {
+                        parts.push(format_remote_lock_banner_text(
+                            &slot.host_os,
+                            slot_lock_state.screen_sharing_available,
+                            zh,
+                        ));
                     } else if !slot.has_received_first_frame {
                         parts.push(if zh {
                             "已连接 · 等待首帧…".into()
@@ -2682,12 +3575,6 @@ mod win32 {
                             "点击接管焦点".into()
                         } else {
                             "Click to borrow".into()
-                        });
-                    } else if slot.remote_screen_locked {
-                        parts.push(if zh {
-                            "远程已锁屏 · 可直接输密码".into()
-                        } else {
-                            "Locked · Type to unlock".into()
                         });
                     } else {
                         if slot.live_fps > 0 {
@@ -2710,7 +3597,10 @@ mod win32 {
                         };
                         let color = if slot.is_disconnected {
                             rgb(0xFF, 0x8A, 0x80)
-                        } else if slot.is_connecting || slot.focus_notice_text.is_some() {
+                        } else if slot.is_connecting
+                            || slot.focus_notice_text.is_some()
+                            || (slot.remote_screen_locked && !remote_lock_unlock_available)
+                        {
                             rgb(0xFB, 0xBF, 0x24)
                         } else {
                             rgb(0x7A, 0xF0, 0xFA)
@@ -2863,6 +3753,48 @@ mod win32 {
                             ToolbarHitAction::CancelConnectingSlot(slot.id.clone()),
                         )),
                     ),
+                    Some(ref slot) if slot.remote_screen_locked => {
+                        let lock_state = self
+                            .slot_lock_states
+                            .borrow()
+                            .get(&slot.id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let can_live_unlock = is_remote_lock_live_unlock_available(
+                            &slot.host_os,
+                            lock_state.screen_sharing_available,
+                        );
+                        let detail = if can_live_unlock {
+                            if zh {
+                                "正在接收 Windows 锁屏画面，可直接键入密码解锁。".to_string()
+                            } else {
+                                "Receiving Windows lock screen; type your password to unlock."
+                                    .to_string()
+                            }
+                        } else if slot.host_os.eq_ignore_ascii_case("macos") {
+                            if zh {
+                                "macOS 锁屏后系统暂停画面采集，桌面端暂不支持 RFB 解锁；请在 Mac 本机或通过屏幕共享解锁后自动恢复。".to_string()
+                            } else {
+                                "macOS pauses screen capture while locked and Desktop Viewer does not support RFB unlock; unlock on the Mac or via Screen Sharing to resume.".to_string()
+                            }
+                        } else if zh {
+                            "当前宿主机未启用后台解锁服务，请在远程电脑本地解锁后自动恢复画面。"
+                                .to_string()
+                        } else {
+                            "Host unlock service is unavailable; unlock the remote PC locally to resume."
+                                .to_string()
+                        };
+                        (
+                            format_remote_lock_banner_text(
+                                &slot.host_os,
+                                lock_state.screen_sharing_available,
+                                zh,
+                            ),
+                            detail,
+                            rgb(0xF5, 0x9E, 0x0B),
+                            None,
+                        )
+                    }
                     Some(ref slot) => (
                         if zh {
                             format!("已与 {} 握手成功", slot.host_name)
@@ -3148,6 +4080,7 @@ mod win32 {
         on_slots_changed: Arc<dyn Fn(Vec<ViewerActiveSlotSummary>) + Send + Sync>,
         cmd_rx: Receiver<ViewerControlMsg>,
         ready_tx: SyncSender<isize>,
+        cancelled: Arc<AtomicBool>,
     ) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -3283,12 +4216,14 @@ mod win32 {
             slots: RefCell::new(HashMap::new()),
             coordinator: RefCell::new(ViewerSessionCoordinator::new()),
             active_conn_gen,
+            slot_lock_states: RefCell::new(HashMap::new()),
             active_kf_slot,
             media: RefCell::new(Some(media)),
             audio: Arc::new(ViewerAudioPlayer::new()),
             cursor_cache: RefCell::new(RemoteCursorCache::new()),
             coalescer: RefCell::new(PointerCoalescer::new(Duration::from_millis(8))),
-            held_remote_keys: RefCell::new(HashSet::new()),
+            held_input: RefCell::new(HeldRemoteInputState::new()),
+            releasing_capture_internally: Cell::new(false),
             clipboard_sync_enabled: RefCell::new(true),
             clipboard_dedup: RefCell::new(ClipboardDedupRing::new(16)),
             saved_window_style: RefCell::new(0),
@@ -3306,13 +4241,20 @@ mod win32 {
             let _ = SetTimer(Some(root_hwnd), TIMER_POINTER_FLUSH, 8, None);
         }
         state.layout_children();
-        let _ = ready_tx.send(root_hwnd.0 as isize);
+        let handoff_accepted = ready_tx.send(root_hwnd.0 as isize).is_ok();
 
-        let mut msg = MSG::default();
-        while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        if handoff_accepted && !cancelled.load(Ordering::SeqCst) {
+            let mut msg = MSG::default();
+            while !cancelled.load(Ordering::SeqCst)
+                && unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() }
+            {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
             }
         }
 
@@ -3402,6 +4344,8 @@ mod win32 {
                     .map(|mut q| std::mem::take(&mut *q))
                     .unwrap_or_default();
                 let active_id = state.pool.active_slot_id();
+                let viewer_dpi = state.dpi();
+                let remote_scale = state.active_remote_scale();
                 let expected_gen = state.active_conn_gen.load(Ordering::Acquire);
                 let mut updated = false;
                 for item in batch {
@@ -3416,6 +4360,8 @@ mod win32 {
                         item.header.hot_x,
                         item.header.hot_y,
                         &item.png,
+                        viewer_dpi,
+                        remote_scale,
                     );
                     updated = true;
                 }
@@ -3441,6 +4387,15 @@ mod win32 {
                 LRESULT(0)
             }
             WM_SIZE | WM_DPICHANGED => {
+                if msg == WM_DPICHANGED {
+                    let wparam_dpi = (wparam.0 & 0xFFFF) as u32;
+                    let new_dpi = if wparam_dpi >= 96 {
+                        wparam_dpi
+                    } else {
+                        state.dpi()
+                    };
+                    state.reapply_active_cursor_for_dpi(new_dpi);
+                }
                 state.layout_children();
                 unsafe {
                     let _ = SetTimer(Some(hwnd), TIMER_RESIZE_DEBOUNCE, 420, None);
@@ -3580,6 +4535,10 @@ mod win32 {
                 }
                 let dest = state.canvas_dest_rect();
                 let (nx, ny) = dest.normalize_point(px, py);
+                state
+                    .held_input
+                    .borrow_mut()
+                    .on_pointer_move(nx as f32, ny as f32);
                 if let Some((fx, fy)) =
                     state
                         .coalescer
@@ -3608,20 +4567,30 @@ mod win32 {
                     WM_RBUTTONDOWN | WM_RBUTTONUP => MouseButton::Right,
                     _ => MouseButton::Middle,
                 };
+                state.flush_pending_pointer();
+                let px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (x_norm, y_norm) = state.canvas_dest_rect().normalize_point(px, py);
                 if down {
+                    state.held_input.borrow_mut().on_button_down(
+                        button,
+                        x_norm as f32,
+                        y_norm as f32,
+                    );
                     unsafe {
                         let _ = SetFocus(Some(hwnd));
                         let _ = SetCapture(hwnd);
                     }
                 } else {
-                    unsafe {
-                        let _ = ReleaseCapture();
+                    let should_release_capture = state.held_input.borrow_mut().on_button_up(
+                        button,
+                        x_norm as f32,
+                        y_norm as f32,
+                    );
+                    if should_release_capture {
+                        state.release_capture_safe();
                     }
                 }
-                state.flush_pending_pointer();
-                let px = (lparam.0 & 0xFFFF) as i16 as i32;
-                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let (x_norm, y_norm) = state.canvas_dest_rect().normalize_point(px, py);
                 if let Some(h) = state.active_handle() {
                     h.send_control(ControlMessage::Input(InputEvent::PointerButton {
                         x_norm: x_norm as f32,
@@ -3674,9 +4643,9 @@ mod win32 {
                 if let Some(mac_code) = vk_to_mac_keycode(vk_code, is_extended) {
                     let mods = build_vela_modifiers(shift, ctrl, alt, win);
                     if down {
-                        state.held_remote_keys.borrow_mut().insert(mac_code);
+                        state.held_input.borrow_mut().on_key_down(mac_code);
                     } else {
-                        state.held_remote_keys.borrow_mut().remove(&mac_code);
+                        state.held_input.borrow_mut().on_key_up(mac_code);
                     }
                     if let Some(h) = state.active_handle() {
                         h.send_control(ControlMessage::Input(InputEvent::Key {
@@ -3689,7 +4658,13 @@ mod win32 {
                 LRESULT(0)
             }
             WM_KILLFOCUS => {
-                state.release_locally_held_keys();
+                state.release_held_input_to_active_slot(true);
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                if !state.releasing_capture_internally.get() {
+                    state.release_held_input_to_active_slot(false);
+                }
                 LRESULT(0)
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -3865,6 +4840,7 @@ mod tests {
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .gui
             .viewer_hwnd;
         assert_ne!(raw_hwnd, 0, "{label}: viewer HWND should be created");
         let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
@@ -4530,5 +5506,538 @@ mod tests {
         srv_task.abort();
         server.close();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use std::time::Duration;
+    use vela_protocol::{VIDEO_FLAG_DISPOSABLE, VIDEO_FLAG_KEYFRAME, VideoCodec};
+
+    fn make_video_hdr(gop: u32, frame: u32, flags: u8) -> VideoFrameHeader {
+        VideoFrameHeader {
+            gop_id: gop,
+            frame_id: frame,
+            pts_us: u64::from(frame) * 16_666,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags,
+        }
+    }
+
+    #[test]
+    fn viewer_media_queue_handles_stall_nonblocking_and_prioritizes_idr() {
+        let q = ViewerMediaQueue::new();
+
+        // Fill all 32 slots with non-disposable frames while consumer is completely stalled.
+        for i in 0..VIEWER_MEDIA_QUEUE_CAPACITY as u32 {
+            assert_eq!(
+                q.push_video(make_video_hdr(1, i, 0), Bytes::from_static(b"p")),
+                MediaPushOutcome::Queued
+            );
+        }
+        assert_eq!(q.queued_len(), VIEWER_MEDIA_QUEUE_CAPACITY);
+
+        // Next non-disposable frame must NOT block; signals DroppedNeedsKeyframe immediately.
+        assert_eq!(
+            q.push_video(make_video_hdr(1, 32, 0), Bytes::from_static(b"p32")),
+            MediaPushOutcome::DroppedNeedsKeyframe
+        );
+        // Disposable frame drops cleanly without requesting keyframe.
+        assert_eq!(
+            q.push_video(
+                make_video_hdr(1, 33, VIDEO_FLAG_DISPOSABLE),
+                Bytes::from_static(b"d")
+            ),
+            MediaPushOutcome::DroppedDisposable
+        );
+
+        // Fresh keyframe evicts stale backlog so latency stays minimal.
+        assert_eq!(
+            q.push_video(
+                make_video_hdr(2, 0, VIDEO_FLAG_KEYFRAME),
+                Bytes::from_static(b"idr")
+            ),
+            MediaPushOutcome::Queued
+        );
+        assert_eq!(q.queued_len(), 1);
+        match q.recv() {
+            Some(ViewerMediaCmd::VideoFrame { header, .. }) => {
+                assert_eq!(header.gop_id, 2);
+                assert!(header.is_keyframe());
+            }
+            other => panic!("expected fresh IDR frame, got {other:?}"),
+        }
+
+        // Shutdown unblocks cleanly and rejects future frames.
+        q.send_shutdown();
+        assert_eq!(
+            q.push_video(make_video_hdr(2, 1, 0), Bytes::from_static(b"after")),
+            MediaPushOutcome::Closed
+        );
+        assert!(matches!(q.recv(), Some(ViewerMediaCmd::Shutdown)));
+        assert!(q.recv().is_none());
+    }
+
+    #[test]
+    fn gui_thread_coordinator_timeout_and_respawn_never_clobbers_new_thread() {
+        let coord = Arc::new(Mutex::new(
+            GuiThreadCoordinator::<ViewerControlMsg>::default(),
+        ));
+
+        // Thread #1 simulates slow startup exceeding the ready timeout, then attempts rendezvous
+        // handoff AFTER timeout. Using capacity-0 rendezvous + `drop(ready_rx)` guarantees Thread #1
+        // observes `send().is_err()` and NEVER enters the message loop even if `cancelled1` races!
+        let (release_t1_tx, release_t1_rx) = std::sync::mpsc::channel::<()>();
+        let gen1 = coord.lock().unwrap().allocate_generation();
+        let (tx1, _rx1) = std::sync::mpsc::channel::<ViewerControlMsg>();
+        let (ready_tx1, ready_rx1) = std::sync::mpsc::sync_channel::<isize>(0);
+        let cancelled1 = Arc::new(AtomicBool::new(false));
+        let cancelled1_bg = Arc::clone(&cancelled1);
+        let t1_entered_loop = Arc::new(AtomicBool::new(false));
+        let t1_entered_loop_bg = Arc::clone(&t1_entered_loop);
+        let coord_t1 = Arc::clone(&coord);
+        let h1 = std::thread::spawn(move || {
+            let _ = release_t1_rx.recv();
+            let handoff_accepted = ready_tx1.send(0x1111).is_ok();
+            if handoff_accepted && !cancelled1_bg.load(Ordering::SeqCst) {
+                t1_entered_loop_bg.store(true, Ordering::SeqCst);
+                // Would hang forever in GetMessageW without rendezvous rejection!
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+            // Even if thread #1 runs its exit cleanup after thread #2 is active, it MUST NOT wipe #2!
+            let _ = coord_t1.lock().unwrap().on_thread_exit(gen1);
+        });
+
+        // Simulate startup timeout on thread #1: explicitly drop `ready_rx1` before retiring.
+        assert!(ready_rx1.recv_timeout(Duration::from_millis(30)).is_err());
+        drop(ready_rx1);
+        // Leave `cancelled1` false until after T1 wakes to prove rendezvous rejection alone stops
+        // T1 from entering the message loop even in the narrow window before `cancelled1` flips.
+        let _ = tx1.send(ViewerControlMsg::Shutdown);
+        coord.lock().unwrap().retire_timed_out(Some(h1));
+        assert!(!coord.lock().unwrap().is_ready());
+
+        // Spawn Thread #2 cleanly using rendezvous sync_channel(0); succeeds immediately.
+        let gen2 = coord.lock().unwrap().allocate_generation();
+        let (tx2, rx2) = std::sync::mpsc::channel::<ViewerControlMsg>();
+        let (ready_tx2, ready_rx2) = std::sync::mpsc::sync_channel::<isize>(0);
+        let coord_t2 = Arc::clone(&coord);
+        let h2 = std::thread::spawn(move || {
+            if ready_tx2.send(0x2222).is_ok() {
+                while let Ok(msg) = rx2.recv() {
+                    if matches!(msg, ViewerControlMsg::Shutdown) {
+                        break;
+                    }
+                }
+            }
+            let _ = coord_t2.lock().unwrap().on_thread_exit(gen2);
+        });
+        let hwnd2 = ready_rx2.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(ready_rx2);
+        coord
+            .lock()
+            .unwrap()
+            .commit_ready(gen2, tx2, hwnd2, Some(h2));
+        assert!(coord.lock().unwrap().is_ready());
+        assert_eq!(coord.lock().unwrap().viewer_hwnd, 0x2222);
+
+        // Now let timed-out Thread #1 attempt its late ready_tx1.send(0x1111) BEFORE cancelled1 is
+        // even flipped: rendezvous MUST reject it so Thread #1 never enters GetMessageW and never
+        // deadlocks shutdown() join or clobbers Thread #2!
+        let _ = release_t1_tx.send(());
+        std::thread::sleep(Duration::from_millis(60));
+        cancelled1.store(true, Ordering::SeqCst);
+        assert!(
+            !t1_entered_loop.load(Ordering::SeqCst),
+            "post-timeout rendezvous MUST reject late GUI thread before GetMessageW"
+        );
+
+        // Thread #2's tx and viewer_hwnd MUST STILL BE INTACT!
+        {
+            let g = coord.lock().unwrap();
+            assert!(g.is_ready(), "exiting timed-out thread #1 wiped thread #2!");
+            assert_eq!(g.viewer_hwnd, 0x2222);
+            assert_eq!(g.active_generation, gen2);
+            assert!(
+                g.tx.as_ref()
+                    .unwrap()
+                    .send(ViewerControlMsg::BringToFront)
+                    .is_ok()
+            );
+        }
+
+        // Shutdown joins BOTH active thread #2 and retired thread #1 cleanly!
+        let (tx_sd, _, handles) = coord.lock().unwrap().take_for_shutdown();
+        if let Some(tx) = tx_sd {
+            let _ = tx.send(ViewerControlMsg::Shutdown);
+        }
+        assert_eq!(handles.len(), 2);
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn outgoing_slot_receives_held_key_and_button_releases_and_release_capture_waits_for_zero_buttons()
+     {
+        use crate::viewer::display_planner::ViewerDisplayMode;
+        use crate::viewer::session_pool::ViewerSessionPool;
+        use std::collections::HashMap;
+
+        fn mk_host(id: &str, fp: &str) -> SavedHost {
+            SavedHost {
+                id: id.into(),
+                name: id.into(),
+                host_os: "macos".into(),
+                lan_ip: "192.168.1.20".into(),
+                tailscale_ip: String::new(),
+                port: 47890,
+                fingerprint: fp.into(),
+                p2p_endpoint_id: String::new(),
+                pairing_token: String::new(),
+                display_mode: ViewerDisplayMode::Auto,
+                preferred_refresh_hz: 60,
+                audio_enabled: true,
+                preferred_display_target: None,
+                last_connected_at: 1,
+            }
+        }
+
+        let pool = ViewerSessionPool::new();
+        let _ = pool.open_slot(mk_host("host-a", &"aa".repeat(32)));
+        let _ = pool.open_slot(mk_host("host-b", &"bb".repeat(32)));
+        let _ = pool.switch_to_slot("host-a");
+        assert_eq!(pool.active_slot_id().as_deref(), Some("host-a"));
+
+        let mut held = HeldRemoteInputState::new();
+        let mut sent: HashMap<String, Vec<InputEvent>> = HashMap::new();
+
+        // 1. Multi-button capture safety: ReleaseCapture fires ONLY when zero buttons remain held.
+        held.on_button_down(MouseButton::Left, 0.25, 0.5);
+        held.on_button_down(MouseButton::Right, 0.25, 0.5);
+        assert!(
+            !held.on_button_up(MouseButton::Left, 0.25, 0.5),
+            "must NOT release capture while Right button is still held"
+        );
+        assert!(
+            held.on_button_up(MouseButton::Right, 0.25, 0.5),
+            "must release capture once last held button goes up"
+        );
+        assert!(
+            !held.on_button_up(MouseButton::Middle, 0.25, 0.5),
+            "no spurious capture release when no capture is active"
+        );
+
+        // Helper simulating Ctrl (59) + Alt (58) + LeftMouse held on current active slot.
+        let press_chord = |h: &mut HeldRemoteInputState| {
+            h.on_key_down(59);
+            h.on_key_down(58);
+            h.on_button_down(MouseButton::Left, 0.4, 0.6);
+        };
+
+        // 2. switch_slot: releases flush exclusively to Host A before switching to Host B.
+        press_chord(&mut held);
+        let outgoing = pool.active_slot_id();
+        let had_cap =
+            flush_held_input_to_outgoing_slot(&mut held, outgoing.as_deref(), |id, ev| {
+                sent.entry(id.to_string()).or_default().push(ev);
+            });
+        assert!(had_cap);
+        assert!(pool.switch_to_slot("host-b").switched);
+        assert_eq!(sent.get("host-a").map(Vec::len), Some(3));
+        assert!(
+            !sent.contains_key("host-b"),
+            "zero orphan releases may reach Host B on switch_slot"
+        );
+
+        // 3. cycle_slot: releases flush exclusively to Host B before cycling back to Host A.
+        sent.clear();
+        press_chord(&mut held);
+        let outgoing = pool.active_slot_id();
+        let _ = flush_held_input_to_outgoing_slot(&mut held, outgoing.as_deref(), |id, ev| {
+            sent.entry(id.to_string()).or_default().push(ev);
+        });
+        assert!(pool.cycle_slot(true).switched);
+        assert_eq!(pool.active_slot_id().as_deref(), Some("host-a"));
+        assert_eq!(sent.get("host-b").map(Vec::len), Some(3));
+        assert!(!sent.contains_key("host-a"));
+
+        // 4. disconnect_runtime_slot: releases flush to Host A BEFORE remove_slot activates Host B.
+        sent.clear();
+        press_chord(&mut held);
+        let outgoing = pool.active_slot_id();
+        let _ = flush_held_input_to_outgoing_slot(&mut held, outgoing.as_deref(), |id, ev| {
+            sent.entry(id.to_string()).or_default().push(ev);
+        });
+        let rem = pool.remove_slot("host-a");
+        assert_eq!(rem.next_active_slot_id.as_deref(), Some("host-b"));
+        assert_eq!(sent.get("host-a").map(Vec::len), Some(3));
+        assert!(!sent.contains_key("host-b"));
+
+        // 5. WM_KILLFOCUS & WM_CAPTURECHANGED flush both held keys and held mouse buttons.
+        for _event_kind in ["WM_KILLFOCUS", "WM_CAPTURECHANGED"] {
+            sent.clear();
+            press_chord(&mut held);
+            let outgoing = pool.active_slot_id();
+            let had_cap =
+                flush_held_input_to_outgoing_slot(&mut held, outgoing.as_deref(), |id, ev| {
+                    sent.entry(id.to_string()).or_default().push(ev);
+                });
+            assert!(had_cap);
+            let evs = sent.get("host-b").expect("releases for active slot");
+            assert!(evs.iter().any(|e| matches!(
+                e,
+                InputEvent::PointerButton {
+                    button: MouseButton::Left,
+                    down: false,
+                    ..
+                }
+            )));
+            assert!(evs.iter().any(|e| matches!(
+                e,
+                InputEvent::Key {
+                    mac_keycode: 59,
+                    down: false,
+                    ..
+                }
+            )));
+            assert!(evs.iter().any(|e| matches!(
+                e,
+                InputEvent::Key {
+                    mac_keycode: 58,
+                    down: false,
+                    ..
+                }
+            )));
+            assert!(!held.any_button_held());
+        }
+    }
+
+    #[test]
+    fn hdr_pq_color_space_plumbing_and_lock_screen_still_frame_show_canvas() {
+        use crate::viewer::display_planner::ViewerDisplayMode;
+        use crate::viewer::renderer::{is_hdr_pq_color_space, select_video_input_is_hdr_pq};
+        use crate::viewer::session_pool::ViewerSessionPool;
+
+        // 1. DisplayChanged(bt2020, pq) -> ViewerMediaQueue -> MediaWorkerState passes is_hdr_pq=true.
+        let q = ViewerMediaQueue::new();
+        let negotiated_hdr = is_hdr_pq_color_space(Some("bt2020"), Some("pq"));
+        assert!(negotiated_hdr);
+        q.send_color_space(negotiated_hdr);
+        assert_eq!(
+            q.push_video(
+                make_video_hdr(1, 1, VIDEO_FLAG_KEYFRAME),
+                Bytes::from_static(b"idr")
+            ),
+            MediaPushOutcome::Queued
+        );
+
+        let t0 = Instant::now();
+        let mut worker = MediaWorkerState::new(t0);
+        match q.recv().unwrap() {
+            ViewerMediaCmd::SetColorSpace { is_hdr_pq } => worker.on_set_color_space(is_hdr_pq),
+            other => panic!("expected SetColorSpace first, got {other:?}"),
+        }
+        assert!(worker.is_hdr_pq());
+        assert!(select_video_input_is_hdr_pq(true, worker.is_hdr_pq()));
+        assert!(matches!(q.recv(), Some(ViewerMediaCmd::VideoFrame { .. })));
+
+        // Reset clears HDR flag and first_frame_reported.
+        q.send_reset();
+        assert!(matches!(q.recv(), Some(ViewerMediaCmd::Reset)));
+        worker.on_reset(t0);
+        assert!(!worker.is_hdr_pq());
+
+        // 2. Lock-screen StillFrame-only sequence emits MediaStatsMsg so canvas_hwnd shows!
+        let pool = ViewerSessionPool::new();
+        let host = SavedHost {
+            id: "locked-win".into(),
+            name: "Locked PC".into(),
+            host_os: "windows".into(),
+            lan_ip: "192.168.1.99".into(),
+            tailscale_ip: String::new(),
+            port: 47890,
+            fingerprint: "ee".repeat(32),
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: true,
+            preferred_display_target: None,
+            last_connected_at: 1,
+        };
+        let _ = pool.open_slot(host);
+        let _ = pool.mark_slot_connected("locked-win", "192.168.1.99:47890", false);
+        assert!(
+            !should_show_viewer_canvas(pool.active_slot().as_ref()),
+            "canvas stays hidden before first video or still frame"
+        );
+
+        assert!(worker.should_accept_still(0, 1));
+        let stats = worker
+            .on_still_presented(1, 1920, 1080, t0)
+            .expect("first StillFrame must emit WM_VIEWER_MEDIA_STATS payload");
+        assert_eq!(stats.conn_gen, 1);
+        assert_eq!(stats.width, 1920);
+        assert_eq!(stats.height, 1080);
+        assert_eq!(stats.codec_label, "Still");
+
+        pool.mark_slot_media_stats(
+            "locked-win",
+            stats.fps,
+            stats.width,
+            stats.height,
+            stats.codec_label,
+            stats.hw_accel,
+        );
+        let slot = pool.active_slot().unwrap();
+        assert!(slot.has_received_first_frame);
+        assert!(
+            should_show_viewer_canvas(Some(&slot)),
+            "canvas_hwnd must become SW_SHOW after lock-screen StillFrame renders"
+        );
+    }
+
+    #[test]
+    fn screen_lock_state_gates_live_password_prompt_and_file_offer_returns_rejection() {
+        // 1. Windows Host with screen_sharing_available=true -> live-typing unlock enabled!
+        let mut win_lock = ViewerLockUiState::default();
+        let reply = handle_viewer_lock_or_file_control(
+            "windows",
+            &mut win_lock,
+            &ControlMessage::ScreenLockState {
+                locked: true,
+                screen_sharing_available: true,
+                suggested_username: "Alice".into(),
+            },
+        );
+        assert!(reply.is_none());
+        assert!(win_lock.locked);
+        assert!(win_lock.remote_lock_unlock_available);
+        assert_eq!(
+            win_lock.status_banner("windows", true).as_deref(),
+            Some("远程已锁屏 · 可直接输密码")
+        );
+        assert_eq!(
+            win_lock.status_banner("windows", false).as_deref(),
+            Some("Locked · Type to unlock")
+        );
+
+        // 2. Windows Host with screen_sharing_available=false (non-SYSTEM) -> NO live password prompt!
+        let mut win_no_svc = ViewerLockUiState::default();
+        let _ = handle_viewer_lock_or_file_control(
+            "windows",
+            &mut win_no_svc,
+            &ControlMessage::ScreenLockState {
+                locked: true,
+                screen_sharing_available: false,
+                suggested_username: "Alice".into(),
+            },
+        );
+        assert!(win_no_svc.locked);
+        assert!(!win_no_svc.remote_lock_unlock_available);
+        assert!(
+            !win_no_svc
+                .status_banner("windows", true)
+                .unwrap()
+                .contains("输密码")
+        );
+        assert!(
+            !win_no_svc
+                .status_banner("windows", false)
+                .unwrap()
+                .contains("Type to unlock")
+        );
+
+        // 3. Locked macOS Host (EVEN with screen_sharing_available=true for RFB :5900) ->
+        //    Desktop Viewer lacks RFB unlock and MUST show honest Mac unlock notice instead of
+        //    a broken live-typing password prompt!
+        for screen_sharing in [false, true] {
+            let mut mac_lock = ViewerLockUiState::default();
+            let _ = handle_viewer_lock_or_file_control(
+                "macos",
+                &mut mac_lock,
+                &ControlMessage::ScreenLockState {
+                    locked: true,
+                    screen_sharing_available: screen_sharing,
+                    suggested_username: "macuser".into(),
+                },
+            );
+            assert!(mac_lock.locked);
+            assert!(
+                !mac_lock.remote_lock_unlock_available,
+                "locked macOS Host must never advertise live-typing unlock in Desktop Viewer"
+            );
+            let zh_banner = mac_lock.status_banner("macos", true).unwrap();
+            let en_banner = mac_lock.status_banner("macos", false).unwrap();
+            assert!(!zh_banner.contains("输密码"), "got: {zh_banner}");
+            assert!(zh_banner.contains("Mac"), "got: {zh_banner}");
+            assert!(!en_banner.contains("Type to unlock"), "got: {en_banner}");
+            assert!(en_banner.contains("Mac"), "got: {en_banner}");
+        }
+
+        // 4. Ordering resilience: ScreenLockState arriving before HostCapabilities resolves once
+        //    HostCapabilities sets host_os="windows".
+        let mut deferred = ViewerLockUiState::default();
+        let _ = handle_viewer_lock_or_file_control(
+            "unknown",
+            &mut deferred,
+            &ControlMessage::ScreenLockState {
+                locked: true,
+                screen_sharing_available: true,
+                suggested_username: String::new(),
+            },
+        );
+        assert!(!deferred.remote_lock_unlock_available);
+        deferred.refresh_host_os("windows");
+        assert!(deferred.remote_lock_unlock_available);
+        deferred.refresh_host_os("macos");
+        assert!(!deferred.remote_lock_unlock_available);
+
+        // Unlock clears lock state.
+        let _ = handle_viewer_lock_or_file_control(
+            "windows",
+            &mut win_lock,
+            &ControlMessage::ScreenLockState {
+                locked: false,
+                screen_sharing_available: false,
+                suggested_username: String::new(),
+            },
+        );
+        assert!(!win_lock.locked);
+        assert!(!win_lock.remote_lock_unlock_available);
+        assert_eq!(win_lock.status_banner("windows", false), None);
+
+        // 5. Incoming ControlMessage::FileOffer MUST immediately emit FileResponse(accepted=false)
+        //    with matching transfer_id and non-empty reason so Hosts clear outgoingFiles cleanly.
+        let mut lock_dummy = ViewerLockUiState::default();
+        let response = handle_viewer_lock_or_file_control(
+            "macos",
+            &mut lock_dummy,
+            &ControlMessage::FileOffer {
+                transfer_id: 7742,
+                filename: "deck.pdf".into(),
+                size_bytes: 123_456,
+                sha256_hex: "aa".repeat(32),
+            },
+        )
+        .expect("FileOffer must emit immediate FileResponse rejection");
+        match response {
+            ControlMessage::FileResponse {
+                transfer_id,
+                accepted,
+                reason,
+            } => {
+                assert_eq!(transfer_id, 7742);
+                assert!(!accepted);
+                assert!(!reason.trim().is_empty());
+            }
+            other => panic!("expected FileResponse, got {other:?}"),
+        }
     }
 }

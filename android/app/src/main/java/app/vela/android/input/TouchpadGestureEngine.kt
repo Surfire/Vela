@@ -309,6 +309,46 @@ internal class TwoFingerPinchOrScrollClassifier(private val density: Float = 1f)
 }
 
 /**
+ * Internal scheduler abstraction decoupling `Handler` / `Choreographer` from pure JVM tests
+ * of [TouchpadGestureEngine] momentum termination and active drag cancellation.
+ */
+internal interface TouchpadGestureScheduler {
+    fun postDelayed(runnable: Runnable, delayMs: Long)
+    fun removeCallbacks(runnable: Runnable)
+    fun postMomentumFrame(callback: (frameTimeNanos: Long) -> Unit)
+    fun removeMomentumFrame()
+}
+
+internal class AndroidTouchpadGestureScheduler : TouchpadGestureScheduler {
+    private val handler by lazy { Handler(Looper.getMainLooper()) }
+    private var activeFrameCallback: Choreographer.FrameCallback? = null
+
+    override fun postDelayed(runnable: Runnable, delayMs: Long) {
+        handler.postDelayed(runnable, delayMs)
+    }
+
+    override fun removeCallbacks(runnable: Runnable) {
+        handler.removeCallbacks(runnable)
+    }
+
+    override fun postMomentumFrame(callback: (frameTimeNanos: Long) -> Unit) {
+        val choreographer = Choreographer.getInstance()
+        activeFrameCallback?.let { choreographer.removeFrameCallback(it) }
+        val cb = Choreographer.FrameCallback { frameTimeNanos ->
+            callback(frameTimeNanos)
+        }
+        activeFrameCallback = cb
+        choreographer.postFrameCallback(cb)
+    }
+
+    override fun removeMomentumFrame() {
+        val cb = activeFrameCallback ?: return
+        activeFrameCallback = null
+        Choreographer.getInstance().removeFrameCallback(cb)
+    }
+}
+
+/**
  * Silky mobile touchpad, stylus & direct-touch gesture engine:
  * - DPI + `dt` normalized smooth S-curve pointer acceleration & slop thresholds.
  * - True 120Hz `Choreographer`-driven scroll momentum (frame-rate independent decay).
@@ -316,7 +356,7 @@ internal class TwoFingerPinchOrScrollClassifier(private val density: Float = 1f)
  * - Full-pointer stylus/eraser scanning + 150ms palm-rejection window + `FLAG_CANCELED` hygiene.
  * - Zero conflict with Android 10+ edge back gestures or Chinese ROM 3-finger screenshot gestures.
  */
-class TouchpadGestureEngine(
+class TouchpadGestureEngine internal constructor(
     private val isDirectMode: () -> Boolean,
     private val getViewportRect: () -> VideoViewportRect,
     private val onMoveDelta: (dx: Float, dy: Float) -> Unit,
@@ -335,9 +375,44 @@ class TouchpadGestureEngine(
         tiltY: Float,
         flags: Int,
         immediate: Boolean
-    ) -> Unit)? = null
+    ) -> Unit)? = null,
+    private val scheduler: TouchpadGestureScheduler = AndroidTouchpadGestureScheduler()
 ) {
-    private val handler = Handler(Looper.getMainLooper())
+    constructor(
+        isDirectMode: () -> Boolean,
+        getViewportRect: () -> VideoViewportRect,
+        onMoveDelta: (dx: Float, dy: Float) -> Unit,
+        onMoveAbsolute: (xNorm: Float, yNorm: Float) -> Unit,
+        onButton: (xNorm: Float, yNorm: Float, button: String, down: Boolean, useCurrentPos: Boolean) -> Unit,
+        onScroll: (xNorm: Float, yNorm: Float, dx: Float, dy: Float, phase: String) -> Unit,
+        onHapticFeedback: () -> Unit = {},
+        density: Float = 1f,
+        onSwitchSpace: (direction: Int) -> Unit = {},
+        onPinchZoom: (scaleDelta: Float, xNorm: Float, yNorm: Float) -> Unit = { _, _, _ -> },
+        onStylus: ((
+            xNorm: Float,
+            yNorm: Float,
+            pressure: Float,
+            tiltX: Float,
+            tiltY: Float,
+            flags: Int,
+            immediate: Boolean
+        ) -> Unit)? = null
+    ) : this(
+        isDirectMode = isDirectMode,
+        getViewportRect = getViewportRect,
+        onMoveDelta = onMoveDelta,
+        onMoveAbsolute = onMoveAbsolute,
+        onButton = onButton,
+        onScroll = onScroll,
+        onHapticFeedback = onHapticFeedback,
+        density = density,
+        onSwitchSpace = onSwitchSpace,
+        onPinchZoom = onPinchZoom,
+        onStylus = onStylus,
+        scheduler = AndroidTouchpadGestureScheduler()
+    )
+
     private val safeDensity = TouchpadPhysics.safeDensity(density)
     private val threeFingerSwipe = ThreeFingerSpaceSwipeClassifier(safeDensity)
     private val twoFingerClassifier = TwoFingerPinchOrScrollClassifier(safeDensity)
@@ -376,35 +451,34 @@ class TouchpadGestureEngine(
     private var lastMomentumFrameNanos = 0L
     private var longPressRunnable: Runnable? = null
 
-    private val momentumFrameCallback = object : Choreographer.FrameCallback {
-        override fun doFrame(frameTimeNanos: Long) {
-            if (!momentumActive) return
-            val dtMs = if (lastMomentumFrameNanos > 0L) {
-                ((frameTimeNanos - lastMomentumFrameNanos) / 1_000_000f).coerceIn(1f, 40f)
-            } else {
-                8.333f
-            }
-            lastMomentumFrameNanos = frameTimeNanos
+    private fun onMomentumFrame(frameTimeNanos: Long) {
+        if (!momentumActive) return
+        val dtMs = if (lastMomentumFrameNanos > 0L) {
+            ((frameTimeNanos - lastMomentumFrameNanos) / 1_000_000f).coerceIn(1f, 40f)
+        } else {
+            8.333f
+        }
+        lastMomentumFrameNanos = frameTimeNanos
 
-            val decay = TouchpadPhysics.computeMomentumDecay(dtMs)
-            scrollVelX *= decay
-            scrollVelY *= decay
+        val decay = TouchpadPhysics.computeMomentumDecay(dtMs)
+        scrollVelX *= decay
+        scrollVelY *= decay
 
-            val stopThreshold = 0.45f * (safeDensity / TouchpadPhysics.REFERENCE_DENSITY)
-            if (abs(scrollVelX) < stopThreshold && abs(scrollVelY) < stopThreshold) {
-                momentumActive = false
-                onScroll(momentumNx, momentumNy, 0f, 0f, "Ended")
-                return
-            }
+        val stopThreshold = 0.45f * (safeDensity / TouchpadPhysics.REFERENCE_DENSITY)
+        if (abs(scrollVelX) < stopThreshold && abs(scrollVelY) < stopThreshold) {
+            momentumActive = false
+            onScroll(momentumNx, momentumNy, 0f, 0f, "Ended")
+            return
+        }
 
-            // Velocity is stored in px per 16.667ms reference tick; scale emitted step by frame dt.
-            val frameScale = dtMs / 16.667f
-            onScroll(momentumNx, momentumNy, scrollVelX * frameScale, scrollVelY * frameScale, "Momentum")
-            try {
-                Choreographer.getInstance().postFrameCallback(this)
-            } catch (_: Throwable) {
-                momentumActive = false
-            }
+        // Velocity is stored in px per 16.667ms reference tick; scale emitted step by frame dt.
+        val frameScale = dtMs / 16.667f
+        onScroll(momentumNx, momentumNy, scrollVelX * frameScale, scrollVelY * frameScale, "Momentum")
+        try {
+            scheduler.postMomentumFrame(::onMomentumFrame)
+        } catch (_: Throwable) {
+            momentumActive = false
+            onScroll(momentumNx, momentumNy, 0f, 0f, "Ended")
         }
     }
 
@@ -495,7 +569,7 @@ class TouchpadGestureEngine(
                         }
                     }
                 }
-                handler.postDelayed(longPressRunnable!!, holdDelayMs)
+                scheduler.postDelayed(longPressRunnable!!, holdDelayMs)
                 return true
             }
 
@@ -857,21 +931,22 @@ class TouchpadGestureEngine(
         momentumActive = true
         lastMomentumFrameNanos = 0L
         try {
-            Choreographer.getInstance().removeFrameCallback(momentumFrameCallback)
-            Choreographer.getInstance().postFrameCallback(momentumFrameCallback)
+            scheduler.postMomentumFrame(::onMomentumFrame)
         } catch (_: Throwable) {
             momentumActive = false
             onScroll(nx, ny, 0f, 0f, "Ended")
         }
     }
 
-    private fun stopMomentum() {
-        if (momentumActive) {
+    internal fun stopMomentum() {
+        val wasActive = momentumActive
+        if (wasActive) {
             momentumActive = false
             try {
-                Choreographer.getInstance().removeFrameCallback(momentumFrameCallback)
+                scheduler.removeMomentumFrame()
             } catch (_: Throwable) {
             }
+            onScroll(momentumNx, momentumNy, 0f, 0f, "Ended")
         }
         scrollVelX = 0f
         scrollVelY = 0f
@@ -879,14 +954,69 @@ class TouchpadGestureEngine(
     }
 
     private fun cancelLongPress() {
-        longPressRunnable?.let { handler.removeCallbacks(it) }
+        longPressRunnable?.let { scheduler.removeCallbacks(it) }
         longPressRunnable = null
     }
 
-    fun release() {
+    /**
+     * Cleanly terminates any in-progress momentum scroll, active 2-finger scroll phase, or held
+     * touchpad/direct-touch Left-button drag so switching hosts, losing window focus, or stopping
+     * the Activity never strands a stuck drag or unended macOS momentum phase on the remote host.
+     */
+    fun cancelActiveGestures() {
         stopMomentum()
         cancelLongPress()
+        tapDragArmed = false
+        longPressConsumed = false
+        palmSuppressedGesture = false
+        threeFingerTriggeredInGesture = false
+        threeFingerSwipe.reset()
+        twoFingerClassifier.reset()
+        val viewport = getViewportRect()
+        if (isDragging) {
+            isDragging = false
+            val (nx, ny) = if (viewport.isValid) {
+                viewport.mapTouchToNormalized(lastX, lastY)
+            } else {
+                downNx to downNy
+            }
+            onButton(nx, ny, "Left", false, dragUseCurrentPos)
+        }
+        if (scrollGestureBegun) {
+            scrollGestureBegun = false
+            val (nx, ny) = if (viewport.isValid) {
+                viewport.mapTouchToNormalized(lastX, lastY)
+            } else {
+                momentumNx to momentumNy
+            }
+            onScroll(nx, ny, 0f, 0f, "Ended")
+        }
+    }
+
+    fun release() {
+        cancelActiveGestures()
         palmGuard.reset()
+    }
+
+    internal fun armMomentumForTest(nx: Float, ny: Float, vx: Float, vy: Float) {
+        scrollVelX = vx
+        scrollVelY = vy
+        startScrollMomentum(nx, ny)
+    }
+
+    internal fun armActiveDragForTest(nx: Float, ny: Float, useCurrentPos: Boolean = true) {
+        downNx = nx
+        downNy = ny
+        isDragging = true
+        dragUseCurrentPos = useCurrentPos
+        onButton(nx, ny, "Left", true, useCurrentPos)
+    }
+
+    internal fun armActiveScrollForTest(nx: Float, ny: Float) {
+        momentumNx = nx
+        momentumNy = ny
+        scrollGestureBegun = true
+        onScroll(nx, ny, 0f, 10f, "Began")
     }
 
     companion object {

@@ -139,4 +139,83 @@ class VelaPairingPayloadTest {
         // Whitespace inside pairing token must be rejected
         assertNull(VelaPairingPayload.parse("""{"v":1,"lan":"192.168.1.42","pairing_token":"bad token"}"""))
     }
+
+    @Test
+    fun parsesCanonicalVelaDomainHostAndIpsPayload() {
+        val canonical = """
+            {
+              "host": "MacBook-Pro.local",
+              "port": 47890,
+              "fp": "$validFpUpper",
+              "os": "macOS",
+              "ips": ["192.168.1.86", "100.97.36.39"],
+              "p2p": "node-id-xyz",
+              "pairing_token": "0123456789abcdef0123456789abcdef"
+            }
+        """.trimIndent()
+        val parsed = VelaPairingPayload.parse(canonical)
+        assertNotNull(parsed)
+        assertEquals("MacBook-Pro.local", parsed!!.name)
+        assertEquals("192.168.1.86", parsed.lanIp)
+        assertEquals("100.97.36.39", parsed.tailscaleIp)
+        assertEquals(listOf("192.168.1.86", "100.97.36.39"), parsed.ips)
+        assertEquals(47890, parsed.port)
+        assertEquals(validFpLower, parsed.fingerprint)
+        assertEquals("macos", parsed.hostOs)
+        assertEquals("node-id-xyz", parsed.p2pEndpointId)
+        assertEquals("0123456789abcdef0123456789abcdef", parsed.pairingToken)
+
+        // Canonical Tailscale-only ips array
+        val tsOnly = """{"host":"Mac mini","port":47890,"fp":"","ips":["100.64.12.34"]}"""
+        val parsedTs = VelaPairingPayload.parse(tsOnly)
+        assertNotNull(parsedTs)
+        assertEquals("Mac mini", parsedTs!!.name)
+        assertEquals("", parsedTs.lanIp)
+        assertEquals("100.64.12.34", parsedTs.tailscaleIp)
+        assertEquals(listOf("100.64.12.34"), parsedTs.ips)
+
+        // Canonical P2P-only payload without ips
+        val p2pOnly = """{"host":"Remote Mac","port":47890,"fp":"$validFpLower","p2p":"node-only-xyz"}"""
+        val parsedP2p = VelaPairingPayload.parse(p2pOnly)
+        assertNotNull(parsedP2p)
+        assertEquals("Remote Mac", parsedP2p!!.name)
+        assertEquals("node-only-xyz", parsedP2p.p2pEndpointId)
+
+        // Hybrid Windows payload carrying both legacy lan/ts and canonical ips + v=1
+        val hybridWin = """{"v":1,"name":"DESKTOP-WIN","os":"windows","lan":"192.168.1.62","ts":"100.88.1.2","ips":["192.168.1.62","100.88.1.2"],"port":47890,"fp":"$validFpLower"}"""
+        val parsedWin = VelaPairingPayload.parse(hybridWin)
+        assertNotNull(parsedWin)
+        assertEquals("DESKTOP-WIN", parsedWin!!.name)
+        assertEquals("windows", parsedWin.hostOs)
+        assertEquals("192.168.1.62", parsedWin.lanIp)
+        assertEquals("100.88.1.2", parsedWin.tailscaleIp)
+        assertEquals(listOf("192.168.1.62", "100.88.1.2"), parsedWin.ips)
+    }
+
+    @Test
+    fun rejectsMalformedCanonicalIpsWhitespaceEmptyHostAndBadVersion() {
+        // Unsupported versions
+        assertNull(VelaPairingPayload.parse("""{"v":0,"host":"Mac","port":47890,"ips":["192.168.1.10"]}"""))
+        assertNull(VelaPairingPayload.parse("""{"v":2,"host":"Mac","port":47890,"ips":["192.168.1.10"]}"""))
+        assertNull(VelaPairingPayload.parse("""{"v":"1","host":"Mac","port":47890,"ips":["192.168.1.10"]}"""))
+
+        // Explicit blank host without name
+        assertNull(VelaPairingPayload.parse("""{"host":"   ","port":47890,"ips":["192.168.1.10"]}"""))
+        assertNull(VelaPairingPayload.parse("""{"host":123,"port":47890,"ips":["192.168.1.10"]}"""))
+
+        // Whitespace or non-string entries in ips / non-array ips
+        assertNull(VelaPairingPayload.parse("""{"host":"Mac","port":47890,"ips":["192.168.1.1 0"]}"""))
+        assertNull(VelaPairingPayload.parse("""{"host":"Mac","port":47890,"ips":["192.168.1.10","100.64.0.1\t2"]}"""))
+        assertNull(VelaPairingPayload.parse("""{"host":"Mac","port":47890,"ips":[12345]}"""))
+        assertNull(VelaPairingPayload.parse("""{"host":"Mac","port":47890,"ips":"192.168.1.10"}"""))
+
+        // Invalid fp in canonical payload (non-64-hex or embedded whitespace/colons)
+        assertNull(VelaPairingPayload.parse("""{"host":"Mac","port":47890,"fp":"zzzz","ips":["192.168.1.10"]}"""))
+        assertNull(VelaPairingPayload.parse("""{"host":"Mac","port":47890,"fp":"${validFpLower.take(32)} ${validFpLower.drop(32)}","ips":["192.168.1.10"]}"""))
+
+        // Whitespace in lan, p2p, and pairing_token (including trailing newline)
+        assertNull(VelaPairingPayload.parse("""{"v":1,"name":"Mac","lan":"192.168.1.10\n","port":47890,"fp":""}"""))
+        assertNull(VelaPairingPayload.parse("""{"host":"Mac","port":47890,"ips":["192.168.1.10"],"p2p":"bad id"}"""))
+        assertNull(VelaPairingPayload.parse("""{"host":"Mac","port":47890,"ips":["192.168.1.10"],"pairing_token":"bad tok"}"""))
+    }
 }

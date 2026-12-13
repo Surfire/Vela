@@ -32,8 +32,12 @@ public typealias EncodedVideoBufferHandler = @Sendable (
 ) -> Void
 
 public struct EncodedVideoCallback: Sendable {
+    public typealias DataVideoHandler = EncodedVideoHandler
+    public typealias BorrowedVideoHandler = EncodedVideoBufferHandler
+
     public let onVideo: EncodedVideoHandler?
     public let onVideoBuffer: EncodedVideoBufferHandler?
+    public var onVideoBorrowed: BorrowedVideoHandler? { onVideoBuffer }
     public let onStill: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void
     public let onAudio: EncodedAudioHandler?
 
@@ -60,6 +64,14 @@ public struct EncodedVideoCallback: Sendable {
         self.onVideoBuffer = onVideoBuffer
         self.onStill = onStill
         self.onAudio = onAudio
+    }
+
+    public init(
+        onVideoBorrowed: @escaping BorrowedVideoHandler,
+        onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
+        onAudio: EncodedAudioHandler? = nil
+    ) {
+        self.init(onVideoBuffer: onVideoBorrowed, onStill: onStill, onAudio: onAudio)
     }
 }
 
@@ -160,6 +172,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
     }
 
+    fileprivate final class EncoderCallbackBox: @unchecked Sendable {
+        weak var owner: CapturePipeline?
+        init(_ owner: CapturePipeline) { self.owner = owner }
+    }
+
     private static let annexBStartCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
     private let callbacks: EncodedVideoCallback
@@ -168,6 +185,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private let audioQueue = DispatchQueue(label: "app.vela.audio", qos: .userInteractive)
     private let audioEncoder: AudioCaptureEncoder
     private let stateLock = NSLock()
+    /// Serializes `configureEncoder` and `teardownEncoder` across `enqueueStart`,
+    /// `stopActiveResources`, `recoverCompressionSession`, and `deinit`.
+    /// Never acquired from `vtOutputCallback` (which only uses `stateLock`/`annexBLock` and
+    /// dispatches recovery asynchronously onto `captureQueue`), so `VTCompressionSessionInvalidate`
+    /// can never deadlock.
+    private let encoderConfigLock = NSLock()
     private let warmPausedLock = OSAllocatedUnfairLock(initialState: false)
     private let annexBLock = NSLock()
     private var reusableAnnexB: [UInt8] = {
@@ -176,12 +199,27 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return buf
     }()
 
+    private struct CaptureConfigSignature: Equatable {
+        let displayID: CGDirectDisplayID
+        let width: UInt16
+        let height: UInt16
+        let codec: VelaVideoCodec
+        let targetFps: Int
+        let colorMode: VelaVideoColorMode
+        let hideCursor: Bool
+    }
+
     private var stream: SCStream?
     private var activeFilter: SCContentFilter?
     private var activeDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
+    private var pendingOrActiveConfig: CaptureConfigSignature?
     private var cachedDisplays: [CGDirectDisplayID: SCDisplay] = [:]
     private var switchingInFlight: Bool = false
     private var compressionSession: VTCompressionSession?
+    private var compressionCallbackBoxPtr: UnsafeMutableRawPointer?
+    private var compressionSessionGeneration: UInt64 = 0
+    private var compressionSessionDimensions: (width: Int32, height: Int32) = (0, 0)
+    internal var onEncoderInvalidatedForTest: (@Sendable () -> Void)?
     private var lifecycleGeneration: UInt64 = 0
     private var lifecycleTailTask: Task<Void, Never>?
     private var codec: VelaVideoCodec = .hevc
@@ -189,6 +227,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var height: UInt16 = 2800
     private var bitrateKbps: UInt32 = CapturePipeline.initialBitrateKbps
     private var explicitMaxBitrateKbps: UInt32 = CapturePipeline.maxBitrateKbps
+    private var cachedAbrTarget: (kbps: UInt32, fps: Int)?
     private var targetFps: Int = 60
     private var activeColorModeStorage: VelaVideoColorMode = .sdr8Bit420
     private var hideCursorStorage: Bool = false
@@ -263,6 +302,43 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
     }
 
+    /// Clears any session-cached ABR `(bitrate, fps)` target (invoked on client connect/disconnect).
+    public func resetAbrTarget() {
+        stateLock.withLock {
+            cachedAbrTarget = nil
+            bitrateKbps = Self.initialBitrateKbps
+            targetFps = 60
+        }
+    }
+
+    /// Computes startup `(bitrateKbps, targetFps)` preserving the last ABR target across capture restarts.
+    internal func resolvedStartupAbrTargetLocked(requestedFps: Int) -> (bitrateKbps: UInt32, targetFps: Int) {
+        let clampedRequested = max(30, min(120, requestedFps))
+        if let abr = cachedAbrTarget {
+            let effectiveBitrate = Self.clampBitrateKbps(abr.kbps, maxKbps: Self.maxHighRefreshBitrateKbps)
+            let effectiveFps = min(clampedRequested, max(15, abr.fps))
+            return (effectiveBitrate, effectiveFps)
+        }
+        return (Self.initialBitrateKbps, clampedRequested)
+    }
+
+    internal func applyStartupAbrTargetForTesting(requestedFps: Int) -> (bitrateKbps: UInt32, targetFps: Int) {
+        stateLock.withLock {
+            let resolved = resolvedStartupAbrTargetLocked(requestedFps: requestedFps)
+            self.bitrateKbps = resolved.bitrateKbps
+            self.targetFps = resolved.targetFps
+            return resolved
+        }
+    }
+
+    internal var hasPendingKeyframeRequestForTest: Bool {
+        stateLock.withLock { forceNextKeyframe }
+    }
+
+    internal func clearPendingKeyframeRequestForTest() {
+        stateLock.withLock { forceNextKeyframe = false }
+    }
+
     /// Returns whether the pipeline currently holds an active `SCStream` + `VTCompressionSession`
     /// matching the requested display target, resolution, and codec.
     public func isActivelyCapturing(
@@ -278,6 +354,32 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 && self.width == width
                 && self.height == height
                 && self.codec == codec
+        }
+    }
+
+    /// Returns true if an identical effective capture configuration is already active or starting.
+    public func hasActiveOrPendingCapture(
+        displayID: CGDirectDisplayID,
+        width: UInt16,
+        height: UInt16,
+        codec: VelaVideoCodec,
+        targetFps: Int,
+        colorMode: VelaVideoColorMode,
+        hideCursor: Bool
+    ) -> Bool {
+        let clampedFps = max(30, min(120, targetFps))
+        let requestedMode: VelaVideoColorMode = (codec == .hevc && colorMode != .auto) ? colorMode : .sdr8Bit420
+        let sig = CaptureConfigSignature(
+            displayID: displayID,
+            width: width,
+            height: height,
+            codec: codec,
+            targetFps: clampedFps,
+            colorMode: requestedMode,
+            hideCursor: hideCursor
+        )
+        return stateLock.withLock {
+            pendingOrActiveConfig == sig
         }
     }
 
@@ -309,6 +411,40 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         super.init()
     }
 
+    deinit {
+        idleStillWorkItem?.cancel()
+        idleStillTask?.cancel()
+        encoderConfigLock.lock()
+        let (session, boxPtr, onInvalidated): (VTCompressionSession?, UnsafeMutableRawPointer?, (@Sendable () -> Void)?) = stateLock.withLock {
+            let s = compressionSession
+            let p = compressionCallbackBoxPtr
+            let cb = onEncoderInvalidatedForTest
+            compressionSession = nil
+            compressionCallbackBoxPtr = nil
+            compressionSessionGeneration = 0
+            compressionSessionDimensions = (0, 0)
+            return (s, p, cb)
+        }
+        if let session {
+            VTCompressionSessionInvalidate(session)
+            onInvalidated?()
+        }
+        if let boxPtr {
+            Unmanaged<EncoderCallbackBox>.fromOpaque(boxPtr).release()
+        }
+        encoderConfigLock.unlock()
+    }
+
+    internal var currentLifecycleGeneration: UInt64 {
+        stateLock.withLock { lifecycleGeneration }
+    }
+
+    internal var activeEncoderSnapshot: (hasSession: Bool, generation: UInt64, width: Int32, height: Int32) {
+        stateLock.withLock {
+            (compressionSession != nil, compressionSessionGeneration, compressionSessionDimensions.width, compressionSessionDimensions.height)
+        }
+    }
+
     private func isGenerationCurrent(_ gen: UInt64) -> Bool {
         stateLock.withLock { lifecycleGeneration == gen }
     }
@@ -331,9 +467,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     /// Stops any currently installed `SCStream` and invalidates the active `VTCompressionSession`
-    /// without advancing `lifecycleGeneration`. Called strictly inside serialized lifecycle tasks.
+    /// without advancing `lifecycleGeneration` or clobbering the caller's latest desired `warmPaused` state.
+    /// Called strictly inside serialized lifecycle tasks.
     private func stopActiveResources() async {
-        setWarmPaused(false)
         let oldStream: SCStream? = stateLock.withLock {
             let s = stream
             stream = nil
@@ -361,6 +497,22 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         startResource: @escaping @Sendable (Resource) async throws -> Void,
         cleanup: @escaping @Sendable (Resource) async -> Void
     ) -> Task<Bool, Error> {
+        enqueueSerializedLifecycleStartWithGeneration(
+            prepare: { _, isCurrent in
+                try await prepare(isCurrent)
+            },
+            activate: activate,
+            startResource: startResource,
+            cleanup: cleanup
+        )
+    }
+
+    internal func enqueueSerializedLifecycleStartWithGeneration<Resource: Sendable>(
+        prepare: @escaping @Sendable (_ generation: UInt64, _ isCurrent: @escaping @Sendable () -> Bool) async throws -> Resource?,
+        activate: @escaping @Sendable (Resource) -> Void,
+        startResource: @escaping @Sendable (Resource) async throws -> Void,
+        cleanup: @escaping @Sendable (Resource) async -> Void
+    ) -> Task<Bool, Error> {
         stateLock.withLock {
             lifecycleGeneration &+= 1
             let myGen = lifecycleGeneration
@@ -372,17 +524,33 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 }
 
                 await self.stopActiveResources()
-                guard self.isGenerationCurrent(myGen) else {
+                guard self.isGenerationCurrent(myGen), !self.isWarmPaused else {
+                    self.stateLock.withLock {
+                        if self.lifecycleGeneration == myGen {
+                            self.pendingOrActiveConfig = nil
+                        }
+                    }
                     return false
                 }
 
-                guard let resource = try await prepare({ [weak self] in
-                    self?.isGenerationCurrent(myGen) ?? false
+                guard let resource = try await prepare(myGen, { [weak self] in
+                    guard let self else { return false }
+                    return self.isGenerationCurrent(myGen) && !self.isWarmPaused
                 }) else {
+                    self.stateLock.withLock {
+                        if self.lifecycleGeneration == myGen {
+                            self.pendingOrActiveConfig = nil
+                        }
+                    }
                     return false
                 }
-                guard self.isGenerationCurrent(myGen) else {
+                guard self.isGenerationCurrent(myGen), !self.isWarmPaused else {
                     await cleanup(resource)
+                    self.stateLock.withLock {
+                        if self.lifecycleGeneration == myGen {
+                            self.pendingOrActiveConfig = nil
+                        }
+                    }
                     return false
                 }
 
@@ -391,6 +559,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     try await startResource(resource)
                 } catch {
                     await cleanup(resource)
+                    self.stateLock.withLock {
+                        if self.lifecycleGeneration == myGen {
+                            self.pendingOrActiveConfig = nil
+                        }
+                    }
                     throw error
                 }
 
@@ -497,10 +670,20 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     ) -> Task<Bool, Error> {
         let clampedFps = max(30, min(120, targetFps))
         let requestedMode: VelaVideoColorMode = (codec == .hevc && colorMode != .auto) ? colorMode : .sdr8Bit420
+        let switchSig = CaptureConfigSignature(
+            displayID: displayID,
+            width: width,
+            height: height,
+            codec: codec,
+            targetFps: clampedFps,
+            colorMode: requestedMode,
+            hideCursor: hideCursor
+        )
         setWarmPaused(false)
 
         return stateLock.withLock {
             lifecycleGeneration &+= 1
+            pendingOrActiveConfig = switchSig
             let myGen = lifecycleGeneration
             let prevTask = lifecycleTailTask
             let runner = Task<Bool, Error> { [weak self] in
@@ -521,6 +704,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                             allowCache: true,
                             isCurrent: { [weak self] in self?.isGenerationCurrent(myGen) ?? false }
                         ) else {
+                            self.stateLock.withLock {
+                                if self.lifecycleGeneration == myGen {
+                                    self.pendingOrActiveConfig = nil
+                                }
+                            }
                             return false
                         }
                         guard self.isGenerationCurrent(myGen) else { return false }
@@ -538,12 +726,22 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
                         let resolvedMode: VelaVideoColorMode
                         if encoderNeedsRebuild {
-                            resolvedMode = try self.configureEncoder(
+                            guard let configuredMode = try self.configureEncoder(
                                 width: Int32(width),
                                 height: Int32(height),
                                 codec: codec,
-                                colorMode: requestedMode
-                            )
+                                colorMode: requestedMode,
+                                expectedGen: myGen
+                            ) else {
+                                self.stateLock.withLock {
+                                    self.switchingInFlight = false
+                                    if self.lifecycleGeneration == myGen {
+                                        self.pendingOrActiveConfig = nil
+                                    }
+                                }
+                                return false
+                            }
+                            resolvedMode = configuredMode
                         } else {
                             resolvedMode = live.colorMode
                         }
@@ -571,12 +769,13 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                         }
 
                         self.stateLock.withLock {
+                            let resolvedAbr = self.resolvedStartupAbrTargetLocked(requestedFps: clampedFps)
                             self.activeFilter = filter
                             self.activeDisplayID = displayID
                             self.codec = codec
                             self.width = width
                             self.height = height
-                            self.targetFps = clampedFps
+                            self.targetFps = resolvedAbr.targetFps
                             self.hideCursorStorage = hideCursor
                             self.activeColorModeStorage = resolvedMode
                             self.gopId &+= 1
@@ -608,15 +807,21 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     allowCache: false,
                     isCurrent: { [weak self] in self?.isGenerationCurrent(myGen) ?? false }
                 ) else {
+                    self.stateLock.withLock {
+                        if self.lifecycleGeneration == myGen {
+                            self.pendingOrActiveConfig = nil
+                        }
+                    }
                     return false
                 }
 
                 self.stateLock.withLock {
+                    let resolvedAbr = self.resolvedStartupAbrTargetLocked(requestedFps: clampedFps)
                     self.codec = codec
                     self.width = width
                     self.height = height
-                    self.bitrateKbps = Self.initialBitrateKbps
-                    self.targetFps = clampedFps
+                    self.bitrateKbps = resolvedAbr.bitrateKbps
+                    self.targetFps = resolvedAbr.targetFps
                     self.hideCursorStorage = hideCursor
                     self.gopId &+= 1
                     self.frameId = 0
@@ -625,12 +830,20 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     self.lastEncodedFrameNs = 0
                 }
 
-                let resolvedMode = try self.configureEncoder(
+                guard let resolvedMode = try self.configureEncoder(
                     width: Int32(width),
                     height: Int32(height),
                     codec: codec,
-                    colorMode: requestedMode
-                )
+                    colorMode: requestedMode,
+                    expectedGen: myGen
+                ) else {
+                    self.stateLock.withLock {
+                        if self.lifecycleGeneration == myGen {
+                            self.pendingOrActiveConfig = nil
+                        }
+                    }
+                    return false
+                }
                 let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
                 let config = self.buildStreamConfiguration(
                     width: width,
@@ -668,6 +881,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                             self.activeFilter = nil
                             self.activeDisplayID = kCGNullDirectDisplay
                         }
+                        if self.lifecycleGeneration == myGen {
+                            self.pendingOrActiveConfig = nil
+                        }
                     }
                     try? await scStream.stopCapture()
                     self.audioEncoder.reset()
@@ -702,7 +918,18 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     ) -> Task<Bool, Error> {
         let clampedFps = max(30, min(120, targetFps))
         let requestedMode: VelaVideoColorMode = (codec == .hevc && colorMode != .auto) ? colorMode : .sdr8Bit420
-        setWarmPaused(false)
+        let startSig = CaptureConfigSignature(
+            displayID: displayID,
+            width: width,
+            height: height,
+            codec: codec,
+            targetFps: clampedFps,
+            colorMode: requestedMode,
+            hideCursor: hideCursor
+        )
+        stateLock.withLock {
+            pendingOrActiveConfig = startSig
+        }
 
         struct PreparedCapture: @unchecked Sendable {
             let stream: SCStream
@@ -710,8 +937,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             let resolvedMode: VelaVideoColorMode
         }
 
-        return enqueueSerializedLifecycleStart(
-            prepare: { [weak self] isCurrent -> PreparedCapture? in
+        return enqueueSerializedLifecycleStartWithGeneration(
+            prepare: { [weak self] myGen, isCurrent -> PreparedCapture? in
                 guard let self, isCurrent() else { return nil }
                 guard let scDisplay = try await self.resolveSCDisplay(
                     displayID: displayID,
@@ -722,28 +949,32 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     throw NSError(domain: "VelaCapture", code: -1, userInfo: [NSLocalizedDescriptionKey: "Display \(displayID) not found in SCShareableContent"])
                 }
 
-                self.stateLock.withLock {
+                let stillCurrent: Bool = self.stateLock.withLock {
+                    guard self.lifecycleGeneration == myGen, !self.isWarmPaused else { return false }
                     self.codec = codec
                     self.width = width
                     self.height = height
-                    self.bitrateKbps = Self.initialBitrateKbps
-                    self.targetFps = clampedFps
+                    let resolvedAbr = self.resolvedStartupAbrTargetLocked(requestedFps: clampedFps)
+                    self.bitrateKbps = resolvedAbr.bitrateKbps
+                    self.targetFps = resolvedAbr.targetFps
                     self.hideCursorStorage = hideCursor
                     self.gopId &+= 1
                     self.frameId = 0
                     self.forceNextKeyframe = true
                     self.loggedFirstKeyframe = false
                     self.lastEncodedFrameNs = 0
+                    return true
                 }
+                guard stillCurrent else { return nil }
 
-                let resolvedMode = try self.configureEncoder(
+                guard let resolvedMode = try self.configureEncoder(
                     width: Int32(width),
                     height: Int32(height),
                     codec: codec,
-                    colorMode: requestedMode
-                )
-                self.stateLock.withLock {
-                    self.activeColorModeStorage = resolvedMode
+                    colorMode: requestedMode,
+                    expectedGen: myGen
+                ) else {
+                    return nil
                 }
 
                 let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
@@ -817,6 +1048,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         setWarmPaused(false)
         return stateLock.withLock {
             lifecycleGeneration &+= 1
+            pendingOrActiveConfig = nil
             let prevTask = lifecycleTailTask
             let runner = Task<Void, Never> { [weak self] in
                 await prevTask?.value
@@ -841,15 +1073,15 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public func updateBitrate(kbps: UInt32, fps: UInt8) -> Bool {
         let clampedFps = Int(max(15, min(120, fps)))
         stateLock.lock()
-        let effectiveMaxKbps = max(
-            explicitMaxBitrateKbps,
-            clampedFps > 60 ? Self.maxHighRefreshBitrateKbps : Self.maxBitrateKbps
-        )
+        // Honor ABR-provided bitrates up to `maxHighRefreshBitrateKbps` (50 Mbps) even at <=60Hz
+        // so ultra-low-RTT USB 45 Mbps ABR boosts from `vela-ffi` are never clamped away.
+        let effectiveMaxKbps = max(explicitMaxBitrateKbps, Self.maxHighRefreshBitrateKbps)
         let clampedKbps = Self.clampBitrateKbps(kbps, maxKbps: effectiveMaxKbps)
         let bitrateChanged = (clampedKbps != self.bitrateKbps)
         let fpsChanged = (clampedFps != self.targetFps)
         self.bitrateKbps = clampedKbps
         self.targetFps = clampedFps
+        self.cachedAbrTarget = (kbps: clampedKbps, fps: clampedFps)
         let session = self.compressionSession
         stateLock.unlock()
 
@@ -933,7 +1165,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         height: Int32,
         codec: VelaVideoCodec,
         colorMode: VelaVideoColorMode
-    ) throws -> VTCompressionSession {
+    ) throws -> (session: VTCompressionSession, boxPtr: UnsafeMutableRawPointer) {
         let codecType: CMVideoCodecType = (codec == .hevc) ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         let encoderSpec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
@@ -944,6 +1176,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             kCVPixelBufferPixelFormatTypeKey: pixelFmt,
         ]
 
+        let box = EncoderCallbackBox(self)
+        let boxPtr = Unmanaged.passRetained(box).toOpaque()
         var sessionOut: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
@@ -954,10 +1188,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             imageBufferAttributes: imageBufferAttrs as CFDictionary,
             compressedDataAllocator: nil,
             outputCallback: vtOutputCallback,
-            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            refcon: boxPtr,
             compressionSessionOut: &sessionOut
         )
         guard status == noErr, let session = sessionOut else {
+            Unmanaged<EncoderCallbackBox>.fromOpaque(boxPtr).release()
             throw NSError(domain: "VelaCapture", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionCreate failed: \(status)"])
         }
 
@@ -990,51 +1225,90 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
         if colorMode != .sdr8Bit420 && profileStatus != noErr {
             VTCompressionSessionInvalidate(session)
+            Unmanaged<EncoderCallbackBox>.fromOpaque(boxPtr).release()
             throw NSError(domain: "VelaCapture", code: Int(profileStatus), userInfo: [NSLocalizedDescriptionKey: "HEVC \(colorMode.rawValue) profile unsupported: \(profileStatus)"])
         }
 
         let prepStatus = VTCompressionSessionPrepareToEncodeFrames(session)
         if prepStatus != noErr {
             VTCompressionSessionInvalidate(session)
+            Unmanaged<EncoderCallbackBox>.fromOpaque(boxPtr).release()
             throw NSError(domain: "VelaCapture", code: Int(prepStatus), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionPrepareToEncodeFrames failed for \(codec.rawValue)/\(colorMode.rawValue): \(prepStatus)"])
         }
 
-        return session
+        return (session, boxPtr)
     }
 
-    private func configureEncoder(
+    @discardableResult
+    internal func configureEncoder(
         width: Int32,
         height: Int32,
         codec: VelaVideoCodec,
-        colorMode: VelaVideoColorMode
-    ) throws -> VelaVideoColorMode {
-        teardownEncoder()
+        colorMode: VelaVideoColorMode,
+        expectedGen: UInt64
+    ) throws -> VelaVideoColorMode? {
+        encoderConfigLock.lock()
+        defer { encoderConfigLock.unlock() }
+
+        guard isGenerationCurrent(expectedGen) else { return nil }
+        teardownEncoderLocked()
+        guard isGenerationCurrent(expectedGen) else { return nil }
 
         let resolvedMode: VelaVideoColorMode
-        let session: VTCompressionSession
+        let created: (session: VTCompressionSession, boxPtr: UnsafeMutableRawPointer)
         if codec == .hevc && (colorMode == .hdr10Bit420 || colorMode == .chroma444) {
             do {
-                session = try createCompressionSession(width: width, height: height, codec: codec, colorMode: colorMode)
+                created = try createCompressionSession(width: width, height: height, codec: codec, colorMode: colorMode)
                 resolvedMode = colorMode
             } catch {
                 print("[vela-capture] \(colorMode.rawValue) unavailable (\(error.localizedDescription)); falling back to 8-bit 4:2:0")
                 VelaDiagnosticLog.log("capture", level: "WARN", "Encoder \(codec.rawValue)/\(colorMode.rawValue) unavailable; falling back to sdr8Bit420: \(error.localizedDescription)")
-                session = try createCompressionSession(width: width, height: height, codec: codec, colorMode: .sdr8Bit420)
+                created = try createCompressionSession(width: width, height: height, codec: codec, colorMode: .sdr8Bit420)
                 resolvedMode = .sdr8Bit420
             }
         } else {
-            session = try createCompressionSession(width: width, height: height, codec: codec, colorMode: .sdr8Bit420)
+            created = try createCompressionSession(width: width, height: height, codec: codec, colorMode: .sdr8Bit420)
             resolvedMode = .sdr8Bit420
         }
 
-        stateLock.lock()
-        self.compressionSession = session
-        stateLock.unlock()
+        let installResult: (installed: Bool, displacedSession: VTCompressionSession?, displacedBoxPtr: UnsafeMutableRawPointer?, onInvalidated: (@Sendable () -> Void)?) = stateLock.withLock {
+            guard self.lifecycleGeneration == expectedGen else {
+                return (false, nil, nil, nil)
+            }
+            let oldSession = self.compressionSession
+            let oldBoxPtr = self.compressionCallbackBoxPtr
+            let cb = self.onEncoderInvalidatedForTest
+            self.compressionSession = created.session
+            self.compressionCallbackBoxPtr = created.boxPtr
+            self.compressionSessionGeneration = expectedGen
+            self.compressionSessionDimensions = (width, height)
+            self.activeColorModeStorage = resolvedMode
+            return (true, oldSession, oldBoxPtr, cb)
+        }
+
+        if !installResult.installed {
+            VTCompressionSessionInvalidate(created.session)
+            Unmanaged<EncoderCallbackBox>.fromOpaque(created.boxPtr).release()
+            return nil
+        }
+        if let displacedSession = installResult.displacedSession {
+            VTCompressionSessionInvalidate(displacedSession)
+            installResult.onInvalidated?()
+        }
+        if let displacedBoxPtr = installResult.displacedBoxPtr {
+            Unmanaged<EncoderCallbackBox>.fromOpaque(displacedBoxPtr).release()
+        }
         VelaDiagnosticLog.log("capture", "Configured encoder \(width)x\(height) codec=\(codec.rawValue) mode=\(resolvedMode.rawValue)")
         return resolvedMode
     }
 
     private func teardownEncoder() {
+        encoderConfigLock.lock()
+        defer { encoderConfigLock.unlock() }
+        teardownEncoderLocked()
+    }
+
+    private func teardownEncoderLocked() {
         captureQueue.async { [weak self] in
             self?.idleStillWorkItem?.cancel()
             self?.idleStillWorkItem = nil
@@ -1042,13 +1316,23 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             self?.idleStillTask = nil
         }
 
-        stateLock.lock()
-        let session = compressionSession
-        compressionSession = nil
-        stateLock.unlock()
+        let (session, boxPtr, onInvalidated): (VTCompressionSession?, UnsafeMutableRawPointer?, (@Sendable () -> Void)?) = stateLock.withLock {
+            let s = compressionSession
+            let p = compressionCallbackBoxPtr
+            let cb = onEncoderInvalidatedForTest
+            compressionSession = nil
+            compressionCallbackBoxPtr = nil
+            compressionSessionGeneration = 0
+            compressionSessionDimensions = (0, 0)
+            return (s, p, cb)
+        }
 
         if let session {
             VTCompressionSessionInvalidate(session)
+            onInvalidated?()
+        }
+        if let boxPtr {
+            Unmanaged<EncoderCallbackBox>.fromOpaque(boxPtr).release()
         }
     }
 
@@ -1062,27 +1346,58 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
         print("[vela-capture] \(reason) failed (status=\(status)); recreating VideoToolbox session + forcing IDR")
         VelaDiagnosticLog.log("capture", level: "WARN", "Encoder recovery triggered reason=\(reason) OSStatus=\(status); recreating VideoToolbox session")
+        enqueueCompressionRecovery(
+            width: params.width,
+            height: params.height,
+            codec: params.codec,
+            colorMode: params.colorMode,
+            expectedGen: params.gen
+        )
+    }
+
+    internal func enqueueCompressionRecovery(
+        width: Int32,
+        height: Int32,
+        codec: VelaVideoCodec,
+        colorMode: VelaVideoColorMode,
+        expectedGen: UInt64,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
         captureQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                completion?(false)
+                return
+            }
             defer {
                 self.stateLock.withLock { self.encoderRecoveryInFlight = false }
             }
-            guard self.isGenerationCurrent(params.gen) else { return }
+            guard self.isGenerationCurrent(expectedGen) else {
+                completion?(false)
+                return
+            }
             do {
-                let resolvedMode = try self.configureEncoder(
-                    width: params.width,
-                    height: params.height,
-                    codec: params.codec,
-                    colorMode: params.colorMode
-                )
-                self.stateLock.withLock {
+                guard let resolvedMode = try self.configureEncoder(
+                    width: width,
+                    height: height,
+                    codec: codec,
+                    colorMode: colorMode,
+                    expectedGen: expectedGen
+                ) else {
+                    completion?(false)
+                    return
+                }
+                let updated: Bool = self.stateLock.withLock {
+                    guard self.lifecycleGeneration == expectedGen else { return false }
                     self.activeColorModeStorage = resolvedMode
                     self.gopId &+= 1
                     self.forceNextKeyframe = true
+                    return true
                 }
+                completion?(updated)
             } catch {
                 print("[vela-capture] VideoToolbox session recovery failed: \(error.localizedDescription)")
                 VelaDiagnosticLog.log("capture", level: "ERROR", "VideoToolbox session recovery failed: \(error.localizedDescription)")
+                completion?(false)
             }
         }
     }
@@ -1489,7 +1804,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return payloadCount
     }
 
-    fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, sourceFrameRefcon: UnsafeMutableRawPointer?) {
+    internal func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, sourceFrameRefcon: UnsafeMutableRawPointer?) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer)
         else { return }
@@ -1591,6 +1906,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 self.stream = nil
                 self.activeFilter = nil
                 self.activeDisplayID = kCGNullDirectDisplay
+                self.pendingOrActiveConfig = nil
             }
         }
         print("[vela-capture] SCStream stopped with error: \(error)")
@@ -1607,7 +1923,8 @@ private func vtOutputCallback(
     sampleBuffer: CMSampleBuffer?
 ) {
     guard let refcon = outputCallbackRefCon else { return }
-    let pipeline = Unmanaged<CapturePipeline>.fromOpaque(refcon).takeUnretainedValue()
+    let box = Unmanaged<CapturePipeline.EncoderCallbackBox>.fromOpaque(refcon).takeUnretainedValue()
+    guard let pipeline = box.owner else { return }
     if status != noErr {
         pipeline.telemetry?.recordEncodeError()
         pipeline.telemetry?.recordDroppedFrame()

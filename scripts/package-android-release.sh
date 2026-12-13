@@ -9,6 +9,9 @@ if [ "$#" -ne 2 ]; then
 fi
 
 ALLOW_UNSIGNED="${VELA_ALLOW_UNSIGNED:-0}"
+if [ "$ALLOW_UNSIGNED" = "1" ]; then
+    unset VELA_KEYSTORE_PATH VELA_KEYSTORE_PASSWORD VELA_KEY_ALIAS VELA_KEY_PASSWORD
+fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$1"
 OUT_DIR="$(cd "$1" && pwd -P)"
@@ -24,6 +27,14 @@ if [ ! -f "$JNI_LIB" ]; then
     "$ROOT/scripts/build-rust-android.sh"
 fi
 
+APK_RELEASE_DIR="$ROOT/android/app/build/outputs/apk/release"
+APK_SIGNED_GRADLE="$APK_RELEASE_DIR/app-release.apk"
+APK_UNSIGNED_GRADLE="$APK_RELEASE_DIR/app-release-unsigned.apk"
+TARGET_APK="$WORK/Vela-android-arm64.apk"
+
+# Remove any stale release APKs from previous runs so they can never be packaged by mistake.
+rm -f "$APK_RELEASE_DIR"/*.apk
+
 echo "[vela] Building Android release APK..."
 (
     cd "$ROOT/android"
@@ -31,11 +42,6 @@ echo "[vela] Building Android release APK..."
     VELA_VERSION_CODE="${VELA_VERSION_CODE:-}" \
     ./gradlew :app:assembleRelease
 )
-
-APK_RELEASE_DIR="$ROOT/android/app/build/outputs/apk/release"
-APK_SIGNED_GRADLE="$APK_RELEASE_DIR/app-release.apk"
-APK_UNSIGNED_GRADLE="$APK_RELEASE_DIR/app-release-unsigned.apk"
-TARGET_APK="$WORK/Vela-android-arm64.apk"
 
 find_apksigner() {
     if command -v apksigner >/dev/null 2>&1; then
@@ -56,7 +62,14 @@ find_apksigner() {
 }
 
 SIGN_MODE="unsigned"
-if [ "$ALLOW_UNSIGNED" != "1" ] && [ -n "${VELA_KEYSTORE_PATH:-}" ]; then
+if [ "$ALLOW_UNSIGNED" = "1" ]; then
+    if [ ! -f "$APK_UNSIGNED_GRADLE" ]; then
+        echo "[vela] ERROR: Unsigned release APK not found at $APK_UNSIGNED_GRADLE" >&2
+        exit 1
+    fi
+    cp "$APK_UNSIGNED_GRADLE" "$TARGET_APK"
+    SIGN_MODE="unsigned"
+elif [ -n "${VELA_KEYSTORE_PATH:-}" ]; then
     : "${VELA_KEYSTORE_PASSWORD:?Set VELA_KEYSTORE_PASSWORD when VELA_KEYSTORE_PATH is set}"
     : "${VELA_KEY_ALIAS:?Set VELA_KEY_ALIAS when VELA_KEYSTORE_PATH is set}"
     : "${VELA_KEY_PASSWORD:?Set VELA_KEY_PASSWORD when VELA_KEYSTORE_PATH is set}"
@@ -82,11 +95,14 @@ if [ "$ALLOW_UNSIGNED" != "1" ] && [ -n "${VELA_KEYSTORE_PATH:-}" ]; then
     "$APKSIGNER" verify --verbose "$TARGET_APK" >/dev/null
     SIGN_MODE="signed"
 elif [ -f "$APK_SIGNED_GRADLE" ]; then
+    APKSIGNER="$(find_apksigner || true)"
+    if [ -z "$APKSIGNER" ]; then
+        echo "[vela] ERROR: apksigner not found in PATH or Android SDK build-tools to verify Gradle-signed APK" >&2
+        exit 1
+    fi
     cp "$APK_SIGNED_GRADLE" "$TARGET_APK"
+    "$APKSIGNER" verify --verbose "$TARGET_APK" >/dev/null
     SIGN_MODE="signed"
-elif [ "$ALLOW_UNSIGNED" = "1" ] && [ -f "$APK_UNSIGNED_GRADLE" ]; then
-    cp "$APK_UNSIGNED_GRADLE" "$TARGET_APK"
-    SIGN_MODE="unsigned"
 else
     echo "[vela] ERROR: No signed APK found. Set VELA_KEYSTORE_PATH/VELA_KEYSTORE_PASSWORD/VELA_KEY_ALIAS/VELA_KEY_PASSWORD or VELA_ALLOW_UNSIGNED=1." >&2
     exit 1
@@ -109,7 +125,7 @@ min_sdk_match = re.search(r'\bminSdk\s*=\s*(\d+)', gradle_text)
 
 version = os.environ.get('VELA_VERSION') or (ver_match.group(1) if ver_match else '0.1.0')
 version_code = int(os.environ.get('VELA_VERSION_CODE') or (code_match.group(1) if code_match else '1'))
-min_sdk = int(min_sdk_match.group(1)) if min_sdk_match else 30
+min_sdk = int(min_sdk_match.group(1)) if min_sdk_match else 29
 
 apk_path = work / 'Vela-android-arm64.apk'
 digest = hashlib.sha256()

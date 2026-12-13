@@ -41,6 +41,27 @@ impl PairingPayload {
                 "fp must be empty or 64 hex chars".into(),
             ));
         }
+        for ip in &self.ips {
+            if ip.is_empty() || ip.chars().any(char::is_whitespace) {
+                return Err(DomainError::InvalidPairingPayload(
+                    "ips entries must be non-empty and contain no whitespace".into(),
+                ));
+            }
+        }
+        if let Some(p2p) = &self.p2p
+            && (p2p.is_empty() || p2p.chars().any(char::is_whitespace))
+        {
+            return Err(DomainError::InvalidPairingPayload(
+                "p2p must be non-empty and contain no whitespace".into(),
+            ));
+        }
+        if let Some(token) = &self.pairing_token
+            && (token.is_empty() || token.chars().any(char::is_whitespace))
+        {
+            return Err(DomainError::InvalidPairingPayload(
+                "pairing_token must be non-empty and contain no whitespace".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -52,6 +73,8 @@ impl PairingPayload {
     pub fn from_json(raw: &str) -> Result<Self, DomainError> {
         #[derive(Deserialize)]
         struct RawPairingPayload {
+            #[serde(default)]
+            v: Option<u32>,
             #[serde(alias = "name")]
             host: String,
             port: u16,
@@ -74,20 +97,61 @@ impl PairingPayload {
         let trimmed = raw.trim();
         let raw_parsed: RawPairingPayload = serde_json::from_str(trimmed)
             .map_err(|e| DomainError::InvalidPairingPayload(e.to_string()))?;
-        let mut ips: Vec<String> = raw_parsed
-            .ips
-            .into_iter()
-            .map(|ip| ip.trim().to_string())
-            .filter(|ip| !ip.is_empty())
-            .collect();
-        if ips.is_empty() {
-            for candidate in [raw_parsed.lan, raw_parsed.ts].into_iter().flatten() {
-                let ip = candidate.trim();
-                if !ip.is_empty() && !ips.iter().any(|existing| existing == ip) {
-                    ips.push(ip.to_string());
-                }
+        if let Some(version) = raw_parsed.v
+            && version != 1
+        {
+            return Err(DomainError::InvalidPairingPayload(format!(
+                "unsupported pairing payload version: {version}"
+            )));
+        }
+
+        let mut ips: Vec<String> = Vec::new();
+        for raw_ip in raw_parsed.ips {
+            if raw_ip.is_empty() {
+                continue;
+            }
+            if raw_ip.chars().any(char::is_whitespace) {
+                return Err(DomainError::InvalidPairingPayload(
+                    "ips entries must not contain whitespace".into(),
+                ));
+            }
+            if !ips.iter().any(|existing| existing == &raw_ip) {
+                ips.push(raw_ip);
             }
         }
+        for candidate in [raw_parsed.lan, raw_parsed.ts].into_iter().flatten() {
+            let trimmed_cand = candidate.trim();
+            if trimmed_cand.is_empty() {
+                continue;
+            }
+            if candidate.chars().any(char::is_whitespace) {
+                return Err(DomainError::InvalidPairingPayload(
+                    "lan/ts entries must not contain whitespace".into(),
+                ));
+            }
+            if !ips.iter().any(|existing| existing == trimmed_cand) {
+                ips.push(trimmed_cand.to_string());
+            }
+        }
+
+        let parse_no_ws_opt =
+            |field: &str, opt: Option<String>| -> Result<Option<String>, DomainError> {
+                match opt {
+                    None => Ok(None),
+                    Some(s) => {
+                        if s.trim().is_empty() {
+                            Ok(None)
+                        } else if s.chars().any(char::is_whitespace) {
+                            Err(DomainError::InvalidPairingPayload(format!(
+                                "{field} must not contain whitespace"
+                            )))
+                        } else {
+                            Ok(Some(s))
+                        }
+                    }
+                }
+            };
+
         let parsed = Self {
             host: raw_parsed.host.trim().to_string(),
             port: raw_parsed.port,
@@ -102,14 +166,8 @@ impl PairingPayload {
                 (!t.is_empty()).then(|| t.to_string())
             }),
             ips,
-            p2p: raw_parsed.p2p.and_then(|s| {
-                let t = s.trim();
-                (!t.is_empty()).then(|| t.to_string())
-            }),
-            pairing_token: raw_parsed.pairing_token.and_then(|s| {
-                let t = s.trim();
-                (!t.is_empty()).then(|| t.to_string())
-            }),
+            p2p: parse_no_ws_opt("p2p", raw_parsed.p2p)?,
+            pairing_token: parse_no_ws_opt("pairing_token", raw_parsed.pairing_token)?,
         };
         parsed.validate()?;
         Ok(parsed)
@@ -144,17 +202,47 @@ mod tests {
         assert_eq!(parsed_legacy.fp, "ab".repeat(32));
         assert!(parsed_legacy.pairing_token.is_none());
 
-        // Live macOS/Windows QR JSON uses `name`, `lan`, `ts` instead of `host`/`ips`
+        // Live macOS/Windows QR JSON uses `v:1`, `name`, `lan`, `ts` instead of `host`/`ips`
         let live_qr = format!(
-            r#"{{"name":"MacBook Pro","lan":"192.168.1.86","ts":"100.97.36.39","port":47890,"fp":"{}","os":"macos"}}"#,
+            r#"{{"v":1,"name":"MacBook Pro","lan":"192.168.1.86","ts":"100.97.36.39","port":47890,"fp":"{}","os":"macos"}}"#,
             "CD".repeat(32)
         );
         let parsed_live = PairingPayload::from_json(&live_qr).unwrap();
         assert_eq!(parsed_live.host, "MacBook Pro");
         assert_eq!(parsed_live.ips, vec!["192.168.1.86", "100.97.36.39"]);
 
-        // Reject invalid port / bad fp
+        // Reject invalid version, invalid port, bad fp, and whitespace in ips/p2p/pairing_token
+        assert!(
+            PairingPayload::from_json(r#"{"v":2,"name":"mac","lan":"192.168.1.10","port":47890}"#)
+                .is_err()
+        );
+        assert!(
+            PairingPayload::from_json(r#"{"v":0,"name":"mac","lan":"192.168.1.10","port":47890}"#)
+                .is_err()
+        );
         assert!(PairingPayload::from_json(r#"{"host":"mac","port":0,"fp":""}"#).is_err());
         assert!(PairingPayload::from_json(r#"{"host":"mac","port":47890,"fp":"zzzz"}"#).is_err());
+        assert!(
+            PairingPayload::from_json(
+                r#"{"host":"mac","port":47890,"fp":"","ips":["192.168.1.10 10.0.0.1"]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            PairingPayload::from_json(
+                r#"{"v":1,"name":"mac","lan":"192.168.1.10\n","port":47890,"fp":""}"#
+            )
+            .is_err()
+        );
+        assert!(
+            PairingPayload::from_json(r#"{"host":"mac","port":47890,"fp":"","p2p":"bad id"}"#)
+                .is_err()
+        );
+        assert!(
+            PairingPayload::from_json(
+                r#"{"host":"mac","port":47890,"fp":"","pairing_token":"bad token"}"#
+            )
+            .is_err()
+        );
     }
 }

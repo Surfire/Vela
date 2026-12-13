@@ -939,6 +939,27 @@ pub fn compute_relative_dpi_scale_step(
     desired_rel.clamp(min_scale_rel, max_scale_rel)
 }
 
+/// Builds the truthful applied [`VirtualDisplaySpec`] from the live OS [`MonitorDescriptor`]
+/// readback after applying mode + DPI changes, NEVER substituting the requested `norm.scale`
+/// when Windows CCD clamped or ignored the DPI step.
+pub fn build_applied_display_spec(
+    final_monitor: &MonitorDescriptor,
+    placement: DisplayPlacement,
+) -> VirtualDisplaySpec {
+    VirtualDisplaySpec {
+        width: final_monitor.width,
+        height: final_monitor.height,
+        refresh_hz: final_monitor.refresh_hz,
+        scale: final_monitor.scale.clamp(1, 3),
+        orientation: if final_monitor.height > final_monitor.width {
+            Orientation::Portrait
+        } else {
+            Orientation::Landscape
+        },
+        placement,
+    }
+}
+
 /// Selects the best matching `DisplayModeCandidate` for `(target_width, target_height, target_refresh_hz)`.
 ///
 /// Scoring hierarchy:
@@ -1074,8 +1095,14 @@ struct ManagerState {
 }
 
 /// Thread-safe Windows Virtual Display controller with automatic RAII restoration on `Drop`.
+///
+/// Uses a dedicated `op_lock` to serialize all Win32 display/DPI/snapshot transitions end-to-end
+/// across `ChangeDisplaySettingsExW` and `DisplayConfigSetDeviceInfo` calls so concurrent
+/// `ensure_display`, `set_placement`, and `restore_and_release` calls can never interleave or
+/// strand mutated display geometry.
 pub struct VirtualDisplayManager {
     allow_physical_resize: bool,
+    op_lock: Mutex<()>,
     auto_detach_virtual_display: AtomicBool,
     state: Mutex<ManagerState>,
     recovery_in_progress: AtomicBool,
@@ -1098,6 +1125,7 @@ impl VirtualDisplayManager {
     pub fn with_allow_physical_resize(allow_physical_resize: bool) -> Self {
         Self {
             allow_physical_resize,
+            op_lock: Mutex::new(()),
             auto_detach_virtual_display: AtomicBool::new(true),
             state: Mutex::new(ManagerState::default()),
             recovery_in_progress: AtomicBool::new(false),
@@ -1165,28 +1193,32 @@ impl VirtualDisplayManager {
     /// If no virtual display monitor is active and `allow_physical_resize == false`, leaves the
     /// user's physical display untouched and returns `VirtualDisplayResult::FallbackPhysical`.
     pub fn ensure_display(&self, spec: VirtualDisplaySpec) -> VirtualDisplayResult {
-        let norm = spec.normalized();
+        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_display_locked(spec.normalized())
+    }
 
+    fn ensure_display_locked(&self, norm: VirtualDisplaySpec) -> VirtualDisplayResult {
         #[cfg(windows)]
         {
-            self.ensure_display_win32(norm)
+            self.ensure_display_win32_locked(norm)
         }
         #[cfg(not(windows))]
         {
             let monitors = enumerate_monitors();
-            self.ensure_display_simulated(norm, &monitors, &[])
+            self.ensure_display_simulated_locked(norm, &monitors, &[], || {})
         }
     }
 
     /// Updates the placement (`Corner`, `Right`, `Left`) of an already active managed display.
     pub fn set_placement(&self, placement: DisplayPlacement) -> Option<VirtualDisplayResult> {
+        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let next_spec = {
             let guard = self.state.lock().ok()?;
             let mut spec = guard.active_spec?;
             spec.placement = placement;
             spec
         };
-        Some(self.ensure_display(next_spec))
+        Some(self.ensure_display_locked(next_spec.normalized()))
     }
 
     /// Pure-Rust simulation of `ensure_display` using caller-supplied monitors and modes.
@@ -1199,7 +1231,34 @@ impl VirtualDisplayManager {
         monitors: &[MonitorDescriptor],
         available_modes: &[DisplayModeCandidate],
     ) -> VirtualDisplayResult {
-        let norm = spec.normalized();
+        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_display_simulated_locked(spec.normalized(), monitors, available_modes, || {})
+    }
+
+    #[cfg(test)]
+    fn ensure_display_simulated_with_hook<F: FnOnce()>(
+        &self,
+        spec: VirtualDisplaySpec,
+        monitors: &[MonitorDescriptor],
+        available_modes: &[DisplayModeCandidate],
+        on_win32_apply: F,
+    ) -> VirtualDisplayResult {
+        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_display_simulated_locked(
+            spec.normalized(),
+            monitors,
+            available_modes,
+            on_win32_apply,
+        )
+    }
+
+    fn ensure_display_simulated_locked<F: FnOnce()>(
+        &self,
+        norm: VirtualDisplaySpec,
+        monitors: &[MonitorDescriptor],
+        available_modes: &[DisplayModeCandidate],
+        on_win32_apply: F,
+    ) -> VirtualDisplayResult {
         let driver = detect_driver_kind_from_monitors(monitors);
         let primary = find_primary_monitor(monitors);
         let virtual_mon = monitors.iter().find(|m| m.is_virtual).cloned();
@@ -1271,6 +1330,8 @@ impl VirtualDisplayManager {
             },
             placement: norm.placement,
         };
+
+        on_win32_apply();
 
         if let Ok(mut guard) = self.state.lock() {
             let dev_key = normalize_device_key(&target.device_name);
@@ -1347,6 +1408,7 @@ impl VirtualDisplayManager {
         &self,
         recovery_path: &Path,
     ) -> Option<SnapshotRestoreStatus> {
+        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(mut guard) = self.state.lock() else {
             return None;
         };
@@ -1619,6 +1681,7 @@ impl VirtualDisplayManager {
         FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
         FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
     {
+        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(mut guard) = self.state.lock() else {
             return None;
         };
@@ -1687,7 +1750,7 @@ impl VirtualDisplayManager {
     }
 
     #[cfg(windows)]
-    fn ensure_display_win32(&self, norm: VirtualDisplaySpec) -> VirtualDisplayResult {
+    fn ensure_display_win32_locked(&self, norm: VirtualDisplaySpec) -> VirtualDisplayResult {
         let mut monitors = enumerate_monitors();
         let driver = detect_installed_vdd_driver();
         let mut primary = find_primary_monitor(&monitors);
@@ -1965,27 +2028,13 @@ impl VirtualDisplayManager {
                 top: pos_y,
                 width: req_w,
                 height: req_h,
-                scale: norm.scale,
                 refresh_hz: req_hz,
                 ..target
             });
 
-        let applied_spec = VirtualDisplaySpec {
-            width: final_monitor.width,
-            height: final_monitor.height,
-            refresh_hz: final_monitor.refresh_hz,
-            scale: if dpi_applied {
-                norm.scale
-            } else {
-                final_monitor.scale
-            },
-            orientation: if final_monitor.height > final_monitor.width {
-                Orientation::Portrait
-            } else {
-                Orientation::Landscape
-            },
-            placement: norm.placement,
-        };
+        // Always report the actual OS monitor DPI readback (`final_monitor.scale`), never lying
+        // with `norm.scale` when CCD clamped `desired_rel` to `max_scale_rel`.
+        let applied_spec = build_applied_display_spec(&final_monitor, norm.placement);
 
         if let Ok(mut guard) = self.state.lock() {
             guard.active_device = Some(final_monitor.device_name.clone());
@@ -3715,6 +3764,164 @@ mod tests {
         println!("[vdd-live] normal exit restore + primary protection PASS!");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_ensure_display_and_restore_are_strictly_serialized_with_intact_snapshots() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vela-vdd-concurrent-serialize-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("vdd-recovery-snapshot.json");
+
+        let mgr = Arc::new(VirtualDisplayManager::new());
+        let monitors = Arc::new(vec![
+            MonitorDescriptor {
+                device_name: r"\\.\DISPLAY1".into(),
+                adapter_string: "Primary GPU".into(),
+                is_primary: true,
+                is_virtual: false,
+                left: 0,
+                top: 0,
+                width: 2560,
+                height: 1440,
+                scale: 1,
+                refresh_hz: 60,
+            },
+            MonitorDescriptor {
+                device_name: r"\\.\DISPLAY2".into(),
+                adapter_string: "SudoVDA Virtual Display".into(),
+                is_primary: false,
+                is_virtual: true,
+                left: 2560,
+                top: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                refresh_hz: 60,
+            },
+        ]);
+        let modes = Arc::new(vec![DisplayModeCandidate {
+            width: 2560,
+            height: 1600,
+            refresh_hz: 120,
+            orientation_raw: DMDO_DEFAULT_RAW,
+        }]);
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_overlap = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for i in 0..8usize {
+            let mgr_t = Arc::clone(&mgr);
+            let mons_t = Arc::clone(&monitors);
+            let modes_t = Arc::clone(&modes);
+            let snap_t = snap_path.clone();
+            let in_f = Arc::clone(&in_flight);
+            let max_o = Arc::clone(&max_overlap);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..6usize {
+                    if (i + iter).is_multiple_of(2) {
+                        let res = mgr_t.ensure_display_simulated_with_hook(
+                            VirtualDisplaySpec {
+                                width: 2560,
+                                height: 1600,
+                                refresh_hz: 120,
+                                scale: 2,
+                                orientation: Orientation::Landscape,
+                                placement: DisplayPlacement::Corner,
+                            },
+                            &mons_t,
+                            &modes_t,
+                            || {
+                                let cur = in_f.fetch_add(1, Ordering::SeqCst) + 1;
+                                max_o.fetch_max(cur, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(4));
+                                in_f.fetch_sub(1, Ordering::SeqCst);
+                            },
+                        );
+                        assert!(res.is_virtual());
+                    } else {
+                        let _ = mgr_t.restore_and_release_with_ops(
+                            &snap_t,
+                            |snap| {
+                                let cur = in_f.fetch_add(1, Ordering::SeqCst) + 1;
+                                max_o.fetch_max(cur, Ordering::SeqCst);
+                                assert_eq!(snap.device_name, r"\\.\DISPLAY2");
+                                assert_eq!((snap.width, snap.height), (1920, 1080));
+                                std::thread::sleep(Duration::from_millis(4));
+                                in_f.fetch_sub(1, Ordering::SeqCst);
+                                Ok(())
+                            },
+                            |_, _| true,
+                        );
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            max_overlap.load(Ordering::SeqCst),
+            1,
+            "op_lock must strictly serialize all ensure_display and restore_and_release Win32 operations"
+        );
+
+        // Final restore leaves clean state and never strands a snapshot.
+        let _ = mgr.restore_and_release_detailed_at(&snap_path);
+        assert!(mgr.active_snapshot().is_none());
+        assert!(mgr.active_device_name().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamped_ccd_dpi_scale_step_reports_real_final_monitor_scale_not_requested_scale() {
+        // Simulate a 1080p virtual display whose CCD recommended DPI is 100% (min_rel=0) and max
+        // supported DPI step is 125% (max_rel=1). Requesting scale=2 (200%) clamps to step +1
+        // (125% -> protocol scale 1), so even when CCD returns success (`dpi_applied == true`),
+        // `build_applied_display_spec` MUST report `final_monitor.scale` (1), NEVER requested 2!
+        let requested = VirtualDisplaySpec {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            placement: DisplayPlacement::Corner,
+        };
+        let clamped_rel = compute_relative_dpi_scale_step(requested.scale, 0, 1);
+        assert_eq!(clamped_rel, 1);
+        let actual_pct = ccd_relative_dpi_to_percent(0, clamped_rel);
+        assert_eq!(actual_pct, 125);
+        let actual_scale = crate::display::dpi_percent_to_scale(actual_pct);
+        assert_eq!(actual_scale, 1);
+
+        let final_monitor = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY2".into(),
+            adapter_string: "SudoMaker Virtual Display Adapter".into(),
+            is_primary: false,
+            is_virtual: true,
+            left: 3840,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: actual_scale,
+            refresh_hz: 60,
+        };
+        let applied = build_applied_display_spec(&final_monitor, requested.placement);
+        assert_eq!(
+            applied.scale, 1,
+            "applied_spec.scale must report real OS final_monitor.scale (1), not requested norm.scale (2)"
+        );
+        assert_eq!((applied.width, applied.height), (1920, 1080));
+        assert_eq!(applied.orientation, Orientation::Landscape);
     }
 
     #[test]

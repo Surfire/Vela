@@ -4,19 +4,82 @@ import android.view.Surface
 import app.vela.android.session.SessionControlParser
 import app.vela.android.session.SessionStateStore
 import org.json.JSONObject
+import org.json.JSONTokener
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 
 /**
  * Cross-language protocol lockstep test verifying Android Kotlin (`VelaNativeClient` &
- * `SessionControlParser`) stays 100% aligned with Rust's frozen 34 control vectors in
- * `core/vela-protocol/tests/golden_control_vectors.json`.
+ * `SessionControlParser`) stays 100% aligned with Rust's frozen control vectors in
+ * `core/vela-protocol/tests/golden_control_vectors.json` across all 43 `ControlMessage`
+ * discriminants (`0..42`) and all 8 `InputEvent` variants.
  */
 class GoldenControlVectorsTest {
+
+    companion object {
+        private val EXPECTED_DISCRIMINANTS: Map<String, Int> = mapOf(
+            "Hello" to 0,
+            "HelloAck" to 1,
+            "SetOrientation" to 2,
+            "DisplayChanged" to 3,
+            "Input" to 4,
+            "FocusRequiredNotice" to 5,
+            "ActiveAppChanged" to 6,
+            "RequestKeyframe" to 7,
+            "WindowListRequest" to 8,
+            "WindowListResponse" to 9,
+            "PullWindow" to 10,
+            "ReturnWindow" to 11,
+            "AxInspectRequest" to 12,
+            "AxInspectResponse" to 13,
+            "ClipboardPush" to 14,
+            "Ping" to 15,
+            "Pong" to 16,
+            "Disconnect" to 17,
+            "ReturnAllWindows" to 18,
+            "FocusWindow" to 19,
+            "AppIconsResponse" to 20,
+            "TextInputFocus" to 21,
+            "WindowThumbnailsRequest" to 22,
+            "WindowThumbnailsResponse" to 23,
+            "ScreenLockState" to 24,
+            "HostCapabilities" to 25,
+            "SwitchSpace" to 26,
+            "PinchZoom" to 27,
+            "AudioControl" to 28,
+            "ClipboardImage" to 29,
+            "FileOffer" to 30,
+            "FileResponse" to 31,
+            "FileProgress" to 32,
+            "ClientCapabilities" to 33,
+            "DisplayPlacementControl" to 34,
+            "RefreshRateControl" to 35,
+            "VideoQualityControl" to 36,
+            "AudioMicControl" to 37,
+            "HostDisplaysUpdate" to 38,
+            "DisplayTargetControl" to 39,
+            "VideoStreamControl" to 40,
+            "DisplayThumbnailsRequest" to 41,
+            "DisplayThumbnailsResponse" to 42
+        )
+
+        private val ALL_8_INPUT_VARIANTS: Set<String> = setOf(
+            "PointerMove",
+            "PointerDelta",
+            "PointerButton",
+            "Scroll",
+            "Key",
+            "TextCommit",
+            "SemanticTap",
+            "ConfirmFocusBorrow"
+        )
+    }
 
     private class CapturingBridge : VelaNativeBridge {
         var lastJson: String = ""
@@ -75,12 +138,546 @@ class GoldenControlVectorsTest {
         return JSONObject(file.readText(Charsets.UTF_8))
     }
 
+    private fun JSONObject.optNullableString(key: String): String? =
+        if (has(key) && !isNull(key)) optString(key) else null
+
+    private fun verifyControlVector(
+        name: String,
+        canonicalRaw: String,
+        legacyRaw: String?,
+        expectedDiscriminant: Int?,
+        client: VelaNativeClient,
+        bridge: CapturingBridge,
+        store: SessionStateStore,
+        seenDiscriminants: MutableSet<Int>,
+        seenInputVariants: MutableSet<String>
+    ) {
+        val parsedTop = JSONTokener(canonicalRaw).nextValue()
+        val variantName: String
+        val payloadObj: JSONObject?
+        when (parsedTop) {
+            is String -> {
+                variantName = parsedTop
+                payloadObj = null
+            }
+            is JSONObject -> {
+                val keys = parsedTop.keys().asSequence().toList()
+                assertEquals("Vector '$name' must have a single top-level variant key", 1, keys.size)
+                variantName = keys.single()
+                payloadObj = parsedTop.optJSONObject(variantName)
+            }
+            else -> {
+                fail("Vector '$name' has unsupported top-level JSON type: $parsedTop")
+                return
+            }
+        }
+
+        val frozenDiscriminant: Int = EXPECTED_DISCRIMINANTS[variantName]
+            ?: throw AssertionError("Unknown ControlMessage variant '$variantName' in vector '$name'")
+        if (expectedDiscriminant != null) {
+            assertEquals("Discriminant mismatch for '$name' ($variantName)", frozenDiscriminant, expectedDiscriminant)
+        }
+        seenDiscriminants.add(frozenDiscriminant)
+
+        when (variantName) {
+            "Hello" -> {
+                val exp = payloadObj!!
+                val pairingToken = exp.optNullableString("pairing_token")
+                val clientId = exp.optNullableString("client_id")
+                assertTrue(
+                    client.sendHello(
+                        clientName = exp.getString("client_name"),
+                        width = exp.getInt("width"),
+                        height = exp.getInt("height"),
+                        scale = exp.getInt("scale"),
+                        portrait = exp.getString("orientation") == "Portrait",
+                        hevc = exp.getString("prefer_codec") == "Hevc",
+                        pairingToken = pairingToken,
+                        clientId = clientId
+                    )
+                )
+                val actual = JSONObject(bridge.lastJson).getJSONObject("Hello")
+                assertEquals(exp.getInt("protocol_version"), actual.getInt("protocol_version"))
+                assertEquals(exp.getString("client_name"), actual.getString("client_name"))
+                assertEquals(exp.getInt("width"), actual.getInt("width"))
+                assertEquals(exp.getInt("height"), actual.getInt("height"))
+                assertEquals(exp.getInt("scale"), actual.getInt("scale"))
+                assertEquals(exp.getString("orientation"), actual.getString("orientation"))
+                assertEquals(exp.getString("prefer_codec"), actual.getString("prefer_codec"))
+                if (pairingToken != null) {
+                    assertEquals(pairingToken, actual.getString("pairing_token"))
+                } else {
+                    assertFalse(actual.has("pairing_token"))
+                }
+                if (clientId != null) {
+                    assertEquals(clientId, actual.getString("client_id"))
+                } else {
+                    assertFalse(actual.has("client_id"))
+                }
+                if (legacyRaw != null) {
+                    val legacy = JSONObject(legacyRaw).getJSONObject("Hello")
+                    assertEquals(legacy.getString("client_name"), actual.getString("client_name"))
+                }
+            }
+            "HelloAck" -> {
+                val o = payloadObj!!
+                assertTrue(o.getInt("protocol_version") >= 1)
+                assertTrue(o.getString("host_name").isNotEmpty())
+                assertTrue(o.getInt("display_width") > 0)
+                assertTrue(o.getInt("display_height") > 0)
+                assertTrue(o.getInt("scale") >= 1)
+                assertTrue(o.getString("orientation") in setOf("Portrait", "Landscape"))
+                assertTrue(o.getString("active_codec") in setOf("Hevc", "H264"))
+            }
+            "SetOrientation" -> {
+                val exp = payloadObj!!
+                assertTrue(
+                    client.sendOrientation(
+                        portrait = exp.getString("orientation") == "Portrait",
+                        width = exp.getInt("width"),
+                        height = exp.getInt("height"),
+                        scale = exp.getInt("scale")
+                    )
+                )
+                val actual = JSONObject(bridge.lastJson).getJSONObject("SetOrientation")
+                assertEquals(exp.getString("orientation"), actual.getString("orientation"))
+                assertEquals(exp.getInt("width"), actual.getInt("width"))
+                assertEquals(exp.getInt("height"), actual.getInt("height"))
+                assertEquals(exp.getInt("scale"), actual.getInt("scale"))
+            }
+            "DisplayChanged" -> {
+                val exp = payloadObj!!
+                val parsedCanonical = SessionControlParser.parseDisplayChanged(exp)
+                assertEquals(exp.getInt("width"), parsedCanonical.width)
+                assertEquals(exp.getInt("height"), parsedCanonical.height)
+                assertEquals(exp.getInt("scale"), parsedCanonical.scale)
+                assertEquals(exp.getString("orientation"), parsedCanonical.orientation)
+                assertEquals(exp.optNullableString("color_primaries"), parsedCanonical.colorPrimaries)
+                assertEquals(exp.optNullableString("color_transfer"), parsedCanonical.colorTransfer)
+                if (legacyRaw != null) {
+                    val parsedLegacy = SessionControlParser.parseDisplayChanged(JSONObject(legacyRaw).getJSONObject("DisplayChanged"))
+                    assertEquals(parsedCanonical, parsedLegacy)
+                }
+                store.onDisplayColorSpaceChanged(parsedCanonical.colorPrimaries, parsedCanonical.colorTransfer)
+                assertEquals(parsedCanonical.colorPrimaries, store.current.negotiatedColorPrimaries)
+                assertEquals(parsedCanonical.colorTransfer, store.current.negotiatedColorTransfer)
+            }
+            "Input" -> {
+                val inputObj = payloadObj!!
+                val inputKeys = inputObj.keys().asSequence().toList()
+                assertEquals("Input vector '$name' must have a single variant key", 1, inputKeys.size)
+                val inputVariant = inputKeys.single()
+                val body = inputObj.getJSONObject(inputVariant)
+                seenInputVariants.add(inputVariant)
+                when (inputVariant) {
+                    "PointerMove" -> {
+                        client.sendPointerMove(body.getDouble("x_norm").toFloat(), body.getDouble("y_norm").toFloat())
+                        val act = JSONObject(bridge.lastJson).getJSONObject("Input").getJSONObject("PointerMove")
+                        assertEquals(body.getDouble("x_norm"), act.getDouble("x_norm"), 0.001)
+                        assertEquals(body.getDouble("y_norm"), act.getDouble("y_norm"), 0.001)
+                    }
+                    "PointerDelta" -> {
+                        client.sendPointerDelta(body.getDouble("dx").toFloat(), body.getDouble("dy").toFloat())
+                        val act = JSONObject(bridge.lastJson).getJSONObject("Input").getJSONObject("PointerDelta")
+                        assertEquals(body.getDouble("dx"), act.getDouble("dx"), 0.001)
+                        assertEquals(body.getDouble("dy"), act.getDouble("dy"), 0.001)
+                    }
+                    "PointerButton" -> {
+                        client.sendPointerButton(
+                            xNorm = body.getDouble("x_norm").toFloat(),
+                            yNorm = body.getDouble("y_norm").toFloat(),
+                            button = body.getString("button"),
+                            down = body.getBoolean("down"),
+                            useCurrentPos = body.getBoolean("use_current_pos")
+                        )
+                        val act = JSONObject(bridge.lastJson).getJSONObject("Input").getJSONObject("PointerButton")
+                        assertEquals(body.getDouble("x_norm"), act.getDouble("x_norm"), 0.001)
+                        assertEquals(body.getDouble("y_norm"), act.getDouble("y_norm"), 0.001)
+                        assertEquals(body.getString("button"), act.getString("button"))
+                        assertEquals(body.getBoolean("down"), act.getBoolean("down"))
+                        assertEquals(body.getBoolean("use_current_pos"), act.getBoolean("use_current_pos"))
+                    }
+                    "Scroll" -> {
+                        client.sendScroll(
+                            xNorm = body.getDouble("x_norm").toFloat(),
+                            yNorm = body.getDouble("y_norm").toFloat(),
+                            dx = body.getDouble("dx").toFloat(),
+                            dy = body.getDouble("dy").toFloat(),
+                            phase = body.getString("phase")
+                        )
+                        val act = JSONObject(bridge.lastJson).getJSONObject("Input").getJSONObject("Scroll")
+                        assertEquals(body.getDouble("x_norm"), act.getDouble("x_norm"), 0.001)
+                        assertEquals(body.getDouble("y_norm"), act.getDouble("y_norm"), 0.001)
+                        assertEquals(body.getDouble("dx"), act.getDouble("dx"), 0.001)
+                        assertEquals(body.getDouble("dy"), act.getDouble("dy"), 0.001)
+                        assertEquals(body.getString("phase"), act.getString("phase"))
+                    }
+                    "Key" -> {
+                        client.sendKey(
+                            macKeycode = body.getInt("mac_keycode"),
+                            modifiers = body.getInt("modifiers"),
+                            down = body.getBoolean("down")
+                        )
+                        val act = JSONObject(bridge.lastJson).getJSONObject("Input").getJSONObject("Key")
+                        assertEquals(body.getInt("mac_keycode"), act.getInt("mac_keycode"))
+                        assertEquals(body.getInt("modifiers"), act.getInt("modifiers"))
+                        assertEquals(body.getBoolean("down"), act.getBoolean("down"))
+                    }
+                    "TextCommit" -> {
+                        client.sendTextCommit(
+                            text = body.getString("text"),
+                            bracketedPasteIfMultiline = body.getBoolean("bracketed_paste_if_multiline")
+                        )
+                        val act = JSONObject(bridge.lastJson).getJSONObject("Input").getJSONObject("TextCommit")
+                        assertEquals(body.getString("text"), act.getString("text"))
+                        assertEquals(body.getBoolean("bracketed_paste_if_multiline"), act.getBoolean("bracketed_paste_if_multiline"))
+                    }
+                    "SemanticTap" -> {
+                        client.sendSemanticTap(body.getDouble("x_norm").toFloat(), body.getDouble("y_norm").toFloat())
+                        val act = JSONObject(bridge.lastJson).getJSONObject("Input").getJSONObject("SemanticTap")
+                        assertEquals(body.getDouble("x_norm"), act.getDouble("x_norm"), 0.001)
+                        assertEquals(body.getDouble("y_norm"), act.getDouble("y_norm"), 0.001)
+                    }
+                    "ConfirmFocusBorrow" -> {
+                        client.sendConfirmFocusBorrow(
+                            xNorm = body.getDouble("x_norm").toFloat(),
+                            yNorm = body.getDouble("y_norm").toFloat(),
+                            button = body.getString("button")
+                        )
+                        val act = JSONObject(bridge.lastJson).getJSONObject("Input").getJSONObject("ConfirmFocusBorrow")
+                        assertEquals(body.getDouble("x_norm"), act.getDouble("x_norm"), 0.001)
+                        assertEquals(body.getDouble("y_norm"), act.getDouble("y_norm"), 0.001)
+                        assertEquals(body.getString("button"), act.getString("button"))
+                    }
+                    else -> fail("Unhandled InputEvent variant '$inputVariant' in vector '$name'")
+                }
+            }
+            "FocusRequiredNotice" -> {
+                val o = payloadObj!!
+                assertTrue(o.getString("reason").isNotEmpty())
+                assertTrue(o.has("x_norm") && o.has("y_norm"))
+            }
+            "ActiveAppChanged" -> {
+                val o = payloadObj!!
+                store.onActiveAppChanged(o.getString("bundle_id"), o.getString("app_name"), o.getBoolean("is_terminal"))
+                assertEquals(o.getString("bundle_id"), store.current.activeAppBundleId)
+                assertEquals(o.getString("app_name"), store.current.activeAppName)
+                assertEquals(o.getBoolean("is_terminal"), store.current.activeAppIsTerminal)
+            }
+            "RequestKeyframe" -> {
+                assertTrue(client.requestKeyframe())
+                assertEquals(canonicalRaw, bridge.lastJson)
+            }
+            "WindowListRequest" -> {
+                assertTrue(client.requestWindows())
+                assertEquals(canonicalRaw, bridge.lastJson)
+            }
+            "WindowListResponse" -> {
+                val arr = payloadObj!!.getJSONArray("windows")
+                assertTrue(arr.length() >= 1)
+                val first = arr.getJSONObject(0)
+                assertTrue(first.has("window_id") && first.has("app_name") && first.has("bundle_id") && first.has("title"))
+            }
+            "PullWindow" -> {
+                val exp = payloadObj!!
+                assertTrue(client.pullWindow(exp.getInt("window_id")))
+                assertEquals(exp.getInt("window_id"), JSONObject(bridge.lastJson).getJSONObject("PullWindow").getInt("window_id"))
+            }
+            "ReturnWindow" -> {
+                val exp = payloadObj!!
+                assertTrue(client.returnWindow(exp.getInt("window_id")))
+                assertEquals(exp.getInt("window_id"), JSONObject(bridge.lastJson).getJSONObject("ReturnWindow").getInt("window_id"))
+            }
+            "AxInspectRequest" -> {
+                val exp = payloadObj!!
+                assertTrue(client.inspectAx(exp.getDouble("x_norm").toFloat(), exp.getDouble("y_norm").toFloat()))
+                val act = JSONObject(bridge.lastJson).getJSONObject("AxInspectRequest")
+                assertEquals(exp.getDouble("x_norm"), act.getDouble("x_norm"), 0.001)
+                assertEquals(exp.getDouble("y_norm"), act.getDouble("y_norm"), 0.001)
+            }
+            "AxInspectResponse" -> {
+                val exp = payloadObj!!
+                val snap = SessionControlParser.parseAxInspectResponse(exp)
+                assertTrue(snap.hasContent)
+                assertEquals(exp.getString("role"), snap.role)
+                assertEquals(exp.getString("title"), snap.title)
+                assertEquals(exp.getString("text"), snap.text)
+                assertEquals(exp.getJSONArray("actions").length(), snap.actions.size)
+            }
+            "ClipboardPush" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendClipboardPush(exp.getString("text")))
+                assertEquals(exp.getString("text"), JSONObject(bridge.lastJson).getJSONObject("ClipboardPush").getString("text"))
+            }
+            "Ping" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendPing(exp.getLong("ts_us")))
+                assertEquals(exp.getLong("ts_us"), JSONObject(bridge.lastJson).getJSONObject("Ping").getLong("ts_us"))
+            }
+            "Pong" -> {
+                val exp = payloadObj!!
+                val sample = SessionControlParser.parsePong(exp)
+                assertEquals(exp.getLong("ts_us"), sample.tsUs)
+                assertEquals(exp.getLong("rtt_us"), sample.hostRttUs)
+                assertEquals(exp.getInt("fps"), sample.hostFps)
+                assertEquals(exp.getInt("bitrate_kbps"), sample.bitrateKbps)
+                store.onPongReceived(sample, nowUs = sample.tsUs + sample.hostRttUs)
+                assertEquals(sample.hostRttUs / 1000f, store.current.telemetry.rttMs, 0.01f)
+            }
+            "Disconnect" -> {
+                assertTrue(client.sendDisconnect())
+                assertEquals(canonicalRaw, bridge.lastJson)
+            }
+            "ReturnAllWindows" -> {
+                assertTrue(client.returnAllWindows())
+                assertEquals(canonicalRaw, bridge.lastJson)
+            }
+            "FocusWindow" -> {
+                val exp = payloadObj!!
+                assertTrue(client.focusWindow(exp.getInt("window_id")))
+                assertEquals(exp.getInt("window_id"), JSONObject(bridge.lastJson).getJSONObject("FocusWindow").getInt("window_id"))
+            }
+            "AppIconsResponse" -> {
+                val arr = payloadObj!!.getJSONArray("icons")
+                assertNotNull(arr)
+                if (arr.length() > 0) {
+                    val icon = arr.getJSONObject(0)
+                    assertTrue(icon.getString("bundle_id").isNotEmpty())
+                    assertTrue(icon.has("png_base64"))
+                }
+            }
+            "TextInputFocus" -> {
+                val o = payloadObj!!
+                assertTrue(o.has("active") && o.has("y_norm"))
+            }
+            "WindowThumbnailsRequest" -> {
+                val exp = payloadObj!!
+                assertTrue(client.requestWindowThumbnails(exp.getInt("max_width"), exp.getInt("max_height")))
+                val act = JSONObject(bridge.lastJson).getJSONObject("WindowThumbnailsRequest")
+                assertEquals(exp.getInt("max_width"), act.getInt("max_width"))
+                assertEquals(exp.getInt("max_height"), act.getInt("max_height"))
+            }
+            "WindowThumbnailsResponse" -> {
+                val arr = payloadObj!!.getJSONArray("thumbnails")
+                assertNotNull(arr)
+                if (arr.length() > 0) {
+                    val entry = arr.getJSONObject(0)
+                    assertTrue(entry.getInt("window_id") > 0)
+                    assertTrue(entry.getInt("width") > 0 && entry.getInt("height") > 0)
+                    assertTrue(entry.has("jpeg_base64"))
+                }
+            }
+            "ScreenLockState" -> {
+                val o = payloadObj!!
+                assertTrue(o.has("locked") && o.has("screen_sharing_available") && o.has("suggested_username"))
+            }
+            "HostCapabilities" -> {
+                val o = payloadObj!!
+                store.onHostCapabilities(
+                    hostOs = o.getString("host_os"),
+                    audioSupported = o.getBoolean("audio_supported"),
+                    p2pEndpointId = o.getString("p2p_endpoint_id"),
+                    fileTransferSupported = o.getBoolean("file_transfer_supported")
+                )
+                assertEquals(o.getString("host_os"), store.current.hostOs)
+                assertEquals(o.getBoolean("audio_supported"), store.current.hostAudioSupported)
+                assertEquals(o.getBoolean("file_transfer_supported"), store.current.hostFileTransferSupported)
+            }
+            "SwitchSpace" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendSwitchSpace(exp.getInt("direction")))
+                assertEquals(exp.getInt("direction"), JSONObject(bridge.lastJson).getJSONObject("SwitchSpace").getInt("direction"))
+            }
+            "PinchZoom" -> {
+                val exp = payloadObj!!
+                assertTrue(
+                    client.sendPinchZoom(
+                        exp.getDouble("scale_delta").toFloat(),
+                        exp.getDouble("x_norm").toFloat(),
+                        exp.getDouble("y_norm").toFloat()
+                    )
+                )
+                val act = JSONObject(bridge.lastJson).getJSONObject("PinchZoom")
+                assertEquals(exp.getDouble("scale_delta"), act.getDouble("scale_delta"), 0.001)
+                assertEquals(exp.getDouble("x_norm"), act.getDouble("x_norm"), 0.001)
+                assertEquals(exp.getDouble("y_norm"), act.getDouble("y_norm"), 0.001)
+            }
+            "AudioControl" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendAudioControl(exp.getBoolean("enabled")))
+                assertEquals(exp.getBoolean("enabled"), JSONObject(bridge.lastJson).getJSONObject("AudioControl").getBoolean("enabled"))
+            }
+            "ClipboardImage" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendClipboardImage(exp.getString("mime"), exp.getString("data_base64"), exp.getString("content_hash")))
+                val act = JSONObject(bridge.lastJson).getJSONObject("ClipboardImage")
+                assertEquals(exp.getString("mime"), act.getString("mime"))
+                assertEquals(exp.getString("data_base64"), act.getString("data_base64"))
+                assertEquals(exp.getString("content_hash"), act.getString("content_hash"))
+            }
+            "FileOffer" -> {
+                val exp = payloadObj!!
+                assertTrue(
+                    client.sendFileOffer(
+                        exp.getLong("transfer_id"),
+                        exp.getString("filename"),
+                        exp.getLong("size_bytes"),
+                        exp.getString("sha256_hex")
+                    )
+                )
+                val act = JSONObject(bridge.lastJson).getJSONObject("FileOffer")
+                assertEquals(exp.getLong("transfer_id"), act.getLong("transfer_id"))
+                assertEquals(exp.getString("filename"), act.getString("filename"))
+                assertEquals(exp.getLong("size_bytes"), act.getLong("size_bytes"))
+                assertEquals(exp.getString("sha256_hex"), act.getString("sha256_hex"))
+            }
+            "FileResponse" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendFileResponse(exp.getLong("transfer_id"), exp.getBoolean("accepted"), exp.getString("reason")))
+                val act = JSONObject(bridge.lastJson).getJSONObject("FileResponse")
+                assertEquals(exp.getLong("transfer_id"), act.getLong("transfer_id"))
+                assertEquals(exp.getBoolean("accepted"), act.getBoolean("accepted"))
+                assertEquals(exp.getString("reason"), act.getString("reason"))
+            }
+            "FileProgress" -> {
+                val exp = payloadObj!!
+                assertTrue(
+                    client.sendFileProgress(
+                        transferId = exp.getLong("transfer_id"),
+                        bytesDone = exp.getLong("bytes_done"),
+                        totalBytes = exp.getLong("total_bytes"),
+                        done = exp.getBoolean("done"),
+                        error = exp.getString("error")
+                    )
+                )
+                val act = JSONObject(bridge.lastJson).getJSONObject("FileProgress")
+                assertEquals(exp.getLong("transfer_id"), act.getLong("transfer_id"))
+                assertEquals(exp.getLong("bytes_done"), act.getLong("bytes_done"))
+                assertEquals(exp.getLong("total_bytes"), act.getLong("total_bytes"))
+                assertEquals(exp.getBoolean("done"), act.getBoolean("done"))
+                assertEquals(exp.getString("error"), act.getString("error"))
+            }
+            "ClientCapabilities" -> {
+                val exp = payloadObj!!
+                val primaries = exp.optNullableString("color_primaries")
+                val transfer = exp.optNullableString("color_transfer")
+                assertTrue(
+                    client.sendClientCapabilities(
+                        maxRefreshHz = exp.getInt("max_refresh_hz"),
+                        formFactor = exp.getString("form_factor"),
+                        displayPlacement = exp.getString("display_placement"),
+                        supportsHevc10Bit = exp.getBoolean("supports_hevc_10bit"),
+                        supportsHevc444 = exp.getBoolean("supports_hevc_444"),
+                        supportsClientCursor = exp.getBoolean("supports_client_cursor"),
+                        supportsStylus = exp.getBoolean("supports_stylus"),
+                        supportsClientMic = exp.optBoolean("supports_client_mic", false),
+                        colorPrimaries = primaries,
+                        colorTransfer = transfer
+                    )
+                )
+                val act = JSONObject(bridge.lastJson).getJSONObject("ClientCapabilities")
+                assertEquals(exp.getInt("max_refresh_hz"), act.getInt("max_refresh_hz"))
+                assertEquals(exp.getString("form_factor"), act.getString("form_factor"))
+                assertEquals(exp.getString("display_placement"), act.getString("display_placement"))
+                assertEquals(exp.getBoolean("supports_hevc_10bit"), act.getBoolean("supports_hevc_10bit"))
+                assertEquals(exp.getBoolean("supports_hevc_444"), act.getBoolean("supports_hevc_444"))
+                assertEquals(exp.getBoolean("supports_client_cursor"), act.getBoolean("supports_client_cursor"))
+                assertEquals(exp.getBoolean("supports_stylus"), act.getBoolean("supports_stylus"))
+                assertEquals(exp.optBoolean("supports_client_mic", false), act.getBoolean("supports_client_mic"))
+                if (primaries != null) {
+                    assertEquals(primaries, act.getString("color_primaries"))
+                } else {
+                    assertFalse(act.has("color_primaries"))
+                }
+                if (transfer != null) {
+                    assertEquals(transfer, act.getString("color_transfer"))
+                } else {
+                    assertFalse(act.has("color_transfer"))
+                }
+            }
+            "DisplayPlacementControl" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendDisplayPlacement(exp.getString("placement")))
+                assertEquals(exp.getString("placement"), JSONObject(bridge.lastJson).getJSONObject("DisplayPlacementControl").getString("placement"))
+            }
+            "RefreshRateControl" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendRefreshRate(exp.getInt("target_hz")))
+                assertEquals(exp.getInt("target_hz"), JSONObject(bridge.lastJson).getJSONObject("RefreshRateControl").getInt("target_hz"))
+            }
+            "VideoQualityControl" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendVideoQuality(exp.getString("color_mode")))
+                assertEquals(exp.getString("color_mode"), JSONObject(bridge.lastJson).getJSONObject("VideoQualityControl").getString("color_mode"))
+            }
+            "AudioMicControl" -> {
+                val exp = payloadObj!!
+                if (legacyRaw != null) {
+                    val legacy = JSONObject(legacyRaw).getJSONObject("AudioMicControl")
+                    assertFalse(legacy.optBoolean("mic_enabled", false))
+                }
+                assertTrue(client.sendAudioMicControl(exp.getBoolean("mic_enabled")))
+                assertEquals(exp.getBoolean("mic_enabled"), JSONObject(bridge.lastJson).getJSONObject("AudioMicControl").getBoolean("mic_enabled"))
+            }
+            "HostDisplaysUpdate" -> {
+                val exp = payloadObj!!
+                val parsed = SessionControlParser.parseHostDisplaysUpdate(exp)
+                assertEquals(exp.getJSONArray("displays").length(), parsed.displays.size)
+                assertEquals(exp.getString("active_display_id"), parsed.activeDisplayId)
+                assertEquals(exp.getBoolean("virtual_supported"), parsed.virtualSupported)
+                store.onHostDisplaysUpdate(parsed.displays, parsed.activeDisplayId, parsed.virtualSupported)
+                assertTrue(store.current.hostSupportsDisplaySwitch)
+                assertEquals(parsed.activeDisplayId, store.current.activeDisplayId)
+                assertEquals(parsed.displays.size, store.current.hostDisplays.size)
+            }
+            "DisplayTargetControl" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendDisplayTarget(exp.getString("target")))
+                assertEquals(exp.getString("target"), JSONObject(bridge.lastJson).getJSONObject("DisplayTargetControl").getString("target"))
+            }
+            "VideoStreamControl" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendVideoStreamControl(exp.getBoolean("paused")))
+                assertEquals(exp.getBoolean("paused"), JSONObject(bridge.lastJson).getJSONObject("VideoStreamControl").getBoolean("paused"))
+            }
+            "DisplayThumbnailsRequest" -> {
+                val exp = payloadObj!!
+                assertTrue(
+                    client.requestDisplayThumbnails(
+                        maxWidth = exp.getInt("max_width"),
+                        maxHeight = exp.getInt("max_height")
+                    )
+                )
+                val act = JSONObject(bridge.lastJson).getJSONObject("DisplayThumbnailsRequest")
+                assertEquals(exp.getInt("max_width"), act.getInt("max_width"))
+                assertEquals(exp.getInt("max_height"), act.getInt("max_height"))
+            }
+            "DisplayThumbnailsResponse" -> {
+                val exp = payloadObj!!
+                val parsed = SessionControlParser.parseDisplayThumbnails(exp)
+                assertEquals(exp.getJSONArray("thumbnails").length(), parsed.size)
+                if (parsed.isNotEmpty()) {
+                    val first = exp.getJSONArray("thumbnails").getJSONObject(0)
+                    assertEquals(first.getString("display_id"), parsed[0].displayId)
+                    assertEquals(first.getInt("width"), parsed[0].width)
+                    assertEquals(first.getInt("height"), parsed[0].height)
+                    assertEquals(first.getString("jpeg_base64"), parsed[0].jpegBase64)
+                }
+            }
+            else -> fail("Unhandled ControlMessage variant '$variantName' in vector '$name'")
+        }
+    }
+
     @Test
-    fun all39GoldenVectorsParseAndMatchKotlinClientAndHostSchemas() {
+    fun allGoldenControlVectorsDynamicallyMatchKotlinClientAndHostSchemas() {
         val doc = loadGoldenJson()
-        assertEquals("0.5.0", doc.getString("schema_version"))
+        val schemaVersion = doc.getString("schema_version")
+        assertTrue(
+            "Expected golden schema_version 0.5.0 or 0.6.0, got $schemaVersion",
+            schemaVersion == "0.5.0" || schemaVersion == "0.6.0"
+        )
         val vectors = doc.getJSONArray("vectors")
-        assertEquals(39, vectors.length())
+        assertTrue("Expected at least 39 golden vectors, got ${vectors.length()}", vectors.length() >= 39)
 
         val bridge = CapturingBridge()
         val client = VelaNativeClient(bridge)
@@ -89,352 +686,105 @@ class GoldenControlVectorsTest {
         val store = SessionStateStore()
         store.onConnected("127.0.0.1:47890", "已连接")
 
-        var checkedClientVectors = 0
-        var checkedHostVectors = 0
+        val seenDiscriminants = HashSet<Int>()
+        val seenInputVariants = HashSet<String>()
 
         for (i in 0 until vectors.length()) {
             val v = vectors.getJSONObject(i)
             val name = v.getString("name")
             val canonicalRaw = v.getString("canonical_json")
             val legacyRaw = if (v.has("legacy_json") && !v.isNull("legacy_json")) v.getString("legacy_json") else null
-
-            when (name) {
-                "hello_legacy_without_optional_auth_fields" -> {
-                    val expected = JSONObject(legacyRaw!!).getJSONObject("Hello")
-                    client.sendHello("Pixel 9", 1280, 2856, 2, portrait = true, hevc = true)
-                    val actual = JSONObject(bridge.lastJson).getJSONObject("Hello")
-                    assertEquals(expected.getInt("protocol_version"), actual.getInt("protocol_version"))
-                    assertEquals(expected.getString("client_name"), actual.getString("client_name"))
-                    assertEquals(expected.getInt("width"), actual.getInt("width"))
-                    assertEquals(expected.getInt("height"), actual.getInt("height"))
-                    assertEquals(expected.getString("orientation"), actual.getString("orientation"))
-                    assertEquals(expected.getString("prefer_codec"), actual.getString("prefer_codec"))
-                    checkedClientVectors++
-                }
-                "hello_with_pairing_token_and_client_id" -> {
-                    val expected = JSONObject(canonicalRaw).getJSONObject("Hello")
-                    client.sendHello(
-                        clientName = "Pixel 9 Pro",
-                        width = 1280,
-                        height = 2856,
-                        scale = 2,
-                        portrait = true,
-                        hevc = true,
-                        pairingToken = "vela-pair-9f3a",
-                        clientId = "android-pixel9"
-                    )
-                    val actual = JSONObject(bridge.lastJson).getJSONObject("Hello")
-                    assertEquals(expected.getString("pairing_token"), actual.getString("pairing_token"))
-                    assertEquals(expected.getString("client_id"), actual.getString("client_id"))
-                    checkedClientVectors++
-                }
-                "hello_ack" -> {
-                    val o = JSONObject(canonicalRaw).getJSONObject("HelloAck")
-                    assertEquals(2800, o.getInt("display_width"))
-                    assertEquals(1752, o.getInt("display_height"))
-                    checkedHostVectors++
-                }
-                "set_orientation" -> {
-                    val expected = JSONObject(canonicalRaw).getJSONObject("SetOrientation")
-                    client.sendOrientation(portrait = false, width = 2800, height = 1260, scale = 2)
-                    val actual = JSONObject(bridge.lastJson).getJSONObject("SetOrientation")
-                    assertEquals(expected.getString("orientation"), actual.getString("orientation"))
-                    assertEquals(expected.getInt("width"), actual.getInt("width"))
-                    assertEquals(expected.getInt("height"), actual.getInt("height"))
-                    assertEquals(expected.getInt("scale"), actual.getInt("scale"))
-                    checkedClientVectors++
-                }
-                "display_changed_legacy_without_color_space" -> {
-                    val parsedLegacy = SessionControlParser.parseDisplayChanged(JSONObject(legacyRaw!!).getJSONObject("DisplayChanged"))
-                    val parsedCanonical = SessionControlParser.parseDisplayChanged(JSONObject(canonicalRaw).getJSONObject("DisplayChanged"))
-                    assertEquals(2800, parsedLegacy.width)
-                    assertEquals(1752, parsedLegacy.height)
-                    assertNull(parsedLegacy.colorPrimaries)
-                    assertNull(parsedLegacy.colorTransfer)
-                    assertEquals(parsedLegacy, parsedCanonical)
-                    checkedHostVectors++
-                }
-                "display_changed_with_hdr_p3" -> {
-                    val parsed = SessionControlParser.parseDisplayChanged(JSONObject(canonicalRaw).getJSONObject("DisplayChanged"))
-                    assertEquals(2800, parsed.width)
-                    assertEquals("display_p3", parsed.colorPrimaries)
-                    assertEquals("pq", parsed.colorTransfer)
-                    store.onDisplayColorSpaceChanged(parsed.colorPrimaries, parsed.colorTransfer)
-                    assertEquals("display_p3", store.current.negotiatedColorPrimaries)
-                    assertEquals("pq", store.current.negotiatedColorTransfer)
-                    checkedHostVectors++
-                }
-                "input_text_commit_unicode_bracketed_paste" -> {
-                    val expected = JSONObject(canonicalRaw).getJSONObject("Input").getJSONObject("TextCommit")
-                    client.sendTextCommit(expected.getString("text"), bracketedPasteIfMultiline = true)
-                    val actual = JSONObject(bridge.lastJson).getJSONObject("Input").getJSONObject("TextCommit")
-                    assertEquals(expected.getString("text"), actual.getString("text"))
-                    assertEquals(true, actual.getBoolean("bracketed_paste_if_multiline"))
-                    checkedClientVectors++
-                }
-                "input_pointer_button" -> {
-                    val expected = JSONObject(canonicalRaw).getJSONObject("Input").getJSONObject("PointerButton")
-                    client.sendPointerButton(0.5f, 0.25f, "Left", down = true, useCurrentPos = false)
-                    val actual = JSONObject(bridge.lastJson).getJSONObject("Input").getJSONObject("PointerButton")
-                    assertEquals(expected.getString("button"), actual.getString("button"))
-                    assertEquals(expected.getBoolean("down"), actual.getBoolean("down"))
-                    assertEquals(expected.getBoolean("use_current_pos"), actual.getBoolean("use_current_pos"))
-                    checkedClientVectors++
-                }
-                "focus_required_notice" -> {
-                    val o = JSONObject(canonicalRaw).getJSONObject("FocusRequiredNotice")
-                    assertEquals("Mac keyboard active", o.getString("reason"))
-                    checkedHostVectors++
-                }
-                "active_app_changed" -> {
-                    val o = JSONObject(canonicalRaw).getJSONObject("ActiveAppChanged")
-                    store.onActiveAppChanged(o.getString("bundle_id"), o.getString("app_name"), o.getBoolean("is_terminal"))
-                    assertEquals("com.apple.Terminal", store.current.activeAppBundleId)
-                    assertTrue(store.current.activeAppIsTerminal)
-                    checkedHostVectors++
-                }
-                "request_keyframe" -> {
-                    client.requestKeyframe()
-                    assertEquals(canonicalRaw, bridge.lastJson)
-                    checkedClientVectors++
-                }
-                "window_list_request" -> {
-                    client.requestWindows()
-                    assertEquals(canonicalRaw, bridge.lastJson)
-                    checkedClientVectors++
-                }
-                "window_list_response" -> {
-                    val arr = JSONObject(canonicalRaw).getJSONObject("WindowListResponse").getJSONArray("windows")
-                    assertEquals(1, arr.length())
-                    assertEquals(42, arr.getJSONObject(0).getInt("window_id"))
-                    checkedHostVectors++
-                }
-                "ax_inspect_response" -> {
-                    val snap = SessionControlParser.parseAxInspectResponse(JSONObject(canonicalRaw).getJSONObject("AxInspectResponse"))
-                    assertTrue(snap.hasContent)
-                    assertEquals("AXButton", snap.role)
-                    assertEquals("Run", snap.title)
-                    assertEquals("Run tests", snap.text)
-                    assertEquals(listOf("AXPress"), snap.actions)
-                    checkedHostVectors++
-                }
-                "clipboard_push" -> {
-                    val expected = JSONObject(canonicalRaw).getJSONObject("ClipboardPush")
-                    client.sendClipboardPush(expected.getString("text"))
-                    assertEquals(expected.getString("text"), JSONObject(bridge.lastJson).getJSONObject("ClipboardPush").getString("text"))
-                    checkedClientVectors++
-                }
-                "ping" -> {
-                    val expected = JSONObject(canonicalRaw).getJSONObject("Ping")
-                    client.sendPing(expected.getLong("ts_us"))
-                    assertEquals(expected.getLong("ts_us"), JSONObject(bridge.lastJson).getJSONObject("Ping").getLong("ts_us"))
-                    checkedClientVectors++
-                }
-                "pong" -> {
-                    val sample = SessionControlParser.parsePong(JSONObject(canonicalRaw).getJSONObject("Pong"))
-                    assertEquals(1700000000123456L, sample.tsUs)
-                    assertEquals(2400L, sample.hostRttUs)
-                    assertEquals(120, sample.hostFps)
-                    assertEquals(38000, sample.bitrateKbps)
-                    store.onPongReceived(sample, nowUs = sample.tsUs + 2400L)
-                    assertEquals(2.4f, store.current.telemetry.rttMs, 0.01f)
-                    checkedHostVectors++
-                }
-                "disconnect" -> {
-                    client.sendDisconnect()
-                    assertEquals(canonicalRaw, bridge.lastJson)
-                    checkedClientVectors++
-                }
-                "screen_lock_state" -> {
-                    val o = JSONObject(canonicalRaw).getJSONObject("ScreenLockState")
-                    assertTrue(o.getBoolean("locked"))
-                    assertEquals("alice", o.getString("suggested_username"))
-                    checkedHostVectors++
-                }
-                "host_capabilities" -> {
-                    val o = JSONObject(canonicalRaw).getJSONObject("HostCapabilities")
-                    store.onHostCapabilities(
-                        hostOs = o.getString("host_os"),
-                        audioSupported = o.getBoolean("audio_supported"),
-                        p2pEndpointId = o.getString("p2p_endpoint_id"),
-                        fileTransferSupported = o.getBoolean("file_transfer_supported")
-                    )
-                    assertEquals("macos", store.current.hostOs)
-                    assertTrue(store.current.hostAudioSupported)
-                    assertTrue(store.current.hostFileTransferSupported)
-                    checkedHostVectors++
-                }
-                "switch_space" -> {
-                    client.sendSwitchSpace(-1)
-                    assertEquals(-1, JSONObject(bridge.lastJson).getJSONObject("SwitchSpace").getInt("direction"))
-                    checkedClientVectors++
-                }
-                "pinch_zoom" -> {
-                    client.sendPinchZoom(0.25f, 0.5f, 0.5f)
-                    val o = JSONObject(bridge.lastJson).getJSONObject("PinchZoom")
-                    assertEquals(0.25, o.getDouble("scale_delta"), 0.001)
-                    checkedClientVectors++
-                }
-                "audio_control" -> {
-                    client.sendAudioControl(true)
-                    assertEquals(true, JSONObject(bridge.lastJson).getJSONObject("AudioControl").getBoolean("enabled"))
-                    checkedClientVectors++
-                }
-                "clipboard_image" -> {
-                    val exp = JSONObject(canonicalRaw).getJSONObject("ClipboardImage")
-                    client.sendClipboardImage(exp.getString("mime"), exp.getString("data_base64"), exp.getString("content_hash"))
-                    val act = JSONObject(bridge.lastJson).getJSONObject("ClipboardImage")
-                    assertEquals(exp.getString("mime"), act.getString("mime"))
-                    assertEquals(exp.getString("content_hash"), act.getString("content_hash"))
-                    checkedClientVectors++
-                }
-                "file_offer" -> {
-                    val exp = JSONObject(canonicalRaw).getJSONObject("FileOffer")
-                    client.sendFileOffer(exp.getLong("transfer_id"), exp.getString("filename"), exp.getLong("size_bytes"), exp.getString("sha256_hex"))
-                    val act = JSONObject(bridge.lastJson).getJSONObject("FileOffer")
-                    assertEquals(9001L, act.getLong("transfer_id"))
-                    assertEquals("report.pdf", act.getString("filename"))
-                    checkedClientVectors++
-                }
-                "file_response" -> {
-                    val exp = JSONObject(canonicalRaw).getJSONObject("FileResponse")
-                    client.sendFileResponse(exp.getLong("transfer_id"), exp.getBoolean("accepted"), exp.getString("reason"))
-                    val act = JSONObject(bridge.lastJson).getJSONObject("FileResponse")
-                    assertEquals(9001L, act.getLong("transfer_id"))
-                    assertTrue(act.getBoolean("accepted"))
-                    checkedClientVectors++
-                }
-                "file_progress" -> {
-                    val o = JSONObject(canonicalRaw).getJSONObject("FileProgress")
-                    assertEquals(524288L, o.getLong("bytes_done"))
-                    assertEquals(1048576L, o.getLong("total_bytes"))
-                    checkedHostVectors++
-                }
-                "client_capabilities_legacy_v03" -> {
-                    val exp = JSONObject(canonicalRaw).getJSONObject("ClientCapabilities")
-                    client.sendClientCapabilities(120, "tablet", "right", true, false, true, true)
-                    val act = JSONObject(bridge.lastJson).getJSONObject("ClientCapabilities")
-                    assertEquals(exp.getInt("max_refresh_hz"), act.getInt("max_refresh_hz"))
-                    assertEquals(false, act.getBoolean("supports_client_mic"))
-                    checkedClientVectors++
-                }
-                "client_capabilities_v05_hdr_and_mic" -> {
-                    val exp = JSONObject(canonicalRaw).getJSONObject("ClientCapabilities")
-                    client.sendClientCapabilities(
-                        maxRefreshHz = 120,
-                        formFactor = "tablet",
-                        displayPlacement = "right",
-                        supportsHevc10Bit = true,
-                        supportsHevc444 = true,
-                        supportsClientCursor = true,
-                        supportsStylus = true,
-                        supportsClientMic = true,
-                        colorPrimaries = "display_p3",
-                        colorTransfer = "pq"
-                    )
-                    val act = JSONObject(bridge.lastJson).getJSONObject("ClientCapabilities")
-                    assertEquals(true, act.getBoolean("supports_client_mic"))
-                    assertEquals(exp.getString("color_primaries"), act.getString("color_primaries"))
-                    assertEquals(exp.getString("color_transfer"), act.getString("color_transfer"))
-                    checkedClientVectors++
-                }
-                "display_placement_control" -> {
-                    client.sendDisplayPlacement("left")
-                    assertEquals("left", JSONObject(bridge.lastJson).getJSONObject("DisplayPlacementControl").getString("placement"))
-                    checkedClientVectors++
-                }
-                "refresh_rate_control" -> {
-                    client.sendRefreshRate(120)
-                    assertEquals(120, JSONObject(bridge.lastJson).getJSONObject("RefreshRateControl").getInt("target_hz"))
-                    checkedClientVectors++
-                }
-                "video_quality_control" -> {
-                    client.sendVideoQuality("10bit_420")
-                    assertEquals("10bit_420", JSONObject(bridge.lastJson).getJSONObject("VideoQualityControl").getString("color_mode"))
-                    checkedClientVectors++
-                }
-                "audio_mic_control_default_false" -> {
-                    client.sendAudioMicControl(false)
-                    assertEquals(false, JSONObject(bridge.lastJson).getJSONObject("AudioMicControl").getBoolean("mic_enabled"))
-                    checkedClientVectors++
-                }
-                "audio_mic_control_enabled" -> {
-                    client.sendAudioMicControl(true)
-                    assertEquals(true, JSONObject(bridge.lastJson).getJSONObject("AudioMicControl").getBoolean("mic_enabled"))
-                    checkedClientVectors++
-                }
-                "host_displays_update" -> {
-                    val parsed = SessionControlParser.parseHostDisplaysUpdate(
-                        JSONObject(canonicalRaw).getJSONObject("HostDisplaysUpdate")
-                    )
-                    assertEquals(2, parsed.displays.size)
-                    assertEquals("virtual", parsed.displays[0].id)
-                    assertEquals("虚拟副屏", parsed.displays[0].name)
-                    assertTrue(parsed.displays[0].isVirtual)
-                    assertEquals("primary", parsed.displays[1].id)
-                    assertTrue(parsed.displays[1].isPrimary)
-                    assertEquals("primary", parsed.activeDisplayId)
-                    assertTrue(parsed.virtualSupported)
-                    store.onHostDisplaysUpdate(parsed.displays, parsed.activeDisplayId, parsed.virtualSupported)
-                    assertTrue(store.current.hostSupportsDisplaySwitch)
-                    assertEquals("primary", store.current.activeDisplayId)
-                    assertEquals(2, store.current.hostDisplays.size)
-                    checkedHostVectors++
-                }
-                "display_target_control" -> {
-                    val exp = JSONObject(canonicalRaw).getJSONObject("DisplayTargetControl")
-                    assertTrue(client.sendDisplayTarget(exp.getString("target")))
-                    assertEquals(
-                        exp.getString("target"),
-                        JSONObject(bridge.lastJson).getJSONObject("DisplayTargetControl").getString("target")
-                    )
-                    checkedClientVectors++
-                }
-                "video_stream_control_paused" -> {
-                    val exp = JSONObject(canonicalRaw).getJSONObject("VideoStreamControl")
-                    assertTrue(client.sendVideoStreamControl(exp.getBoolean("paused")))
-                    assertEquals(
-                        exp.getBoolean("paused"),
-                        JSONObject(bridge.lastJson).getJSONObject("VideoStreamControl").getBoolean("paused")
-                    )
-                    assertTrue(client.sendVideoStreamControl(false))
-                    assertEquals(
-                        false,
-                        JSONObject(bridge.lastJson).getJSONObject("VideoStreamControl").getBoolean("paused")
-                    )
-                    checkedClientVectors++
-                }
-                "display_thumbnails_request" -> {
-                    val exp = JSONObject(canonicalRaw).getJSONObject("DisplayThumbnailsRequest")
-                    assertTrue(
-                        client.requestDisplayThumbnails(
-                            maxWidth = exp.getInt("max_width"),
-                            maxHeight = exp.getInt("max_height")
-                        )
-                    )
-                    val act = JSONObject(bridge.lastJson).getJSONObject("DisplayThumbnailsRequest")
-                    assertEquals(exp.getInt("max_width"), act.getInt("max_width"))
-                    assertEquals(exp.getInt("max_height"), act.getInt("max_height"))
-                    checkedClientVectors++
-                }
-                "display_thumbnails_response" -> {
-                    val parsed = SessionControlParser.parseDisplayThumbnails(
-                        JSONObject(canonicalRaw).getJSONObject("DisplayThumbnailsResponse")
-                    )
-                    assertEquals(1, parsed.size)
-                    assertEquals("primary", parsed[0].displayId)
-                    assertEquals(384, parsed[0].width)
-                    assertEquals(216, parsed[0].height)
-                    assertEquals("/9j/4AAQ", parsed[0].jpegBase64)
-                    checkedHostVectors++
-                }
-                else -> {
-                    assertNotNull("Unexpected golden vector $name must still parse cleanly", canonicalRaw)
-                }
+            val expectedDiscriminant = if (v.has("expected_discriminant") && !v.isNull("expected_discriminant")) {
+                v.getInt("expected_discriminant")
+            } else {
+                null
             }
+            verifyControlVector(
+                name = name,
+                canonicalRaw = canonicalRaw,
+                legacyRaw = legacyRaw,
+                expectedDiscriminant = expectedDiscriminant,
+                client = client,
+                bridge = bridge,
+                store = store,
+                seenDiscriminants = seenDiscriminants,
+                seenInputVariants = seenInputVariants
+            )
+        }
+
+        // When upgraded to schema_version 0.6.0, assert 100% coverage of all 43 discriminants & all 8 InputEvents
+        if (schemaVersion == "0.6.0") {
+            assertEquals("0.6.0 golden file must cover all 43 ControlMessage discriminants (0..42)", (0..42).toSet(), seenDiscriminants)
+            assertEquals("0.6.0 golden file must cover all 8 InputEvent variants", ALL_8_INPUT_VARIANTS, seenInputVariants)
         }
 
         client.disconnect()
-        assertEquals(39, checkedClientVectors + checkedHostVectors)
+    }
+
+    @Test
+    fun all43ControlDiscriminantsAnd8InputEventsVerifiedAgainstKotlinClientAndParsers() {
+        val doc = loadGoldenJson()
+        val vectors = doc.getJSONArray("vectors")
+        val bridge = CapturingBridge()
+        val client = VelaNativeClient(bridge)
+        assertTrue(client.connect(listOf("127.0.0.1:47890"), "", noopCallback))
+
+        val store = SessionStateStore()
+        store.onConnected("127.0.0.1:47890", "已连接")
+
+        val seenDiscriminants = HashSet<Int>()
+        val seenInputVariants = HashSet<String>()
+
+        for (i in 0 until vectors.length()) {
+            val v = vectors.getJSONObject(i)
+            verifyControlVector(
+                name = v.getString("name"),
+                canonicalRaw = v.getString("canonical_json"),
+                legacyRaw = if (v.has("legacy_json") && !v.isNull("legacy_json")) v.getString("legacy_json") else null,
+                expectedDiscriminant = if (v.has("expected_discriminant") && !v.isNull("expected_discriminant")) v.getInt("expected_discriminant") else null,
+                client = client,
+                bridge = bridge,
+                store = store,
+                seenDiscriminants = seenDiscriminants,
+                seenInputVariants = seenInputVariants
+            )
+        }
+
+        // Supplemental coverage for the 9 ControlMessage discriminants & 6 InputEvent variants
+        // so Kotlin's full 43-discriminant + 8-InputEvent contract is enforced both pre-merge & post-merge.
+        val supplemental = listOf(
+            Triple("pull_window", """{"PullWindow":{"window_id":42}}""", 10),
+            Triple("return_window", """{"ReturnWindow":{"window_id":42}}""", 11),
+            Triple("ax_inspect_request", """{"AxInspectRequest":{"x_norm":0.35,"y_norm":0.65}}""", 12),
+            Triple("return_all_windows", "\"ReturnAllWindows\"", 18),
+            Triple("focus_window", """{"FocusWindow":{"window_id":42}}""", 19),
+            Triple("app_icons_response", """{"AppIconsResponse":{"icons":[{"bundle_id":"com.apple.Terminal","png_base64":"iVBORw0KGgo="}]}}""", 20),
+            Triple("text_input_focus", """{"TextInputFocus":{"active":true,"y_norm":0.42}}""", 21),
+            Triple("window_thumbnails_request", """{"WindowThumbnailsRequest":{"max_width":360,"max_height":260}}""", 22),
+            Triple("window_thumbnails_response", """{"WindowThumbnailsResponse":{"thumbnails":[{"window_id":42,"width":320,"height":200,"jpeg_base64":"/9j/4AAQ"}]}}""", 23),
+            Triple("input_pointer_move", """{"Input":{"PointerMove":{"x_norm":0.25,"y_norm":0.75}}}""", 4),
+            Triple("input_pointer_delta", """{"Input":{"PointerDelta":{"dx":12.5,"dy":-4.25}}}""", 4),
+            Triple("input_scroll", """{"Input":{"Scroll":{"x_norm":0.5,"y_norm":0.5,"dx":0.0,"dy":-18.0,"phase":"Changed"}}}""", 4),
+            Triple("input_key", """{"Input":{"Key":{"mac_keycode":36,"modifiers":1048576,"down":true}}}""", 4),
+            Triple("input_semantic_tap", """{"Input":{"SemanticTap":{"x_norm":0.4,"y_norm":0.6}}}""", 4),
+            Triple("input_confirm_focus_borrow", """{"Input":{"ConfirmFocusBorrow":{"x_norm":0.4,"y_norm":0.6,"button":"Left"}}}""", 4)
+        )
+        for ((name, raw, disc) in supplemental) {
+            verifyControlVector(
+                name = name,
+                canonicalRaw = raw,
+                legacyRaw = null,
+                expectedDiscriminant = disc,
+                client = client,
+                bridge = bridge,
+                store = store,
+                seenDiscriminants = seenDiscriminants,
+                seenInputVariants = seenInputVariants
+            )
+        }
+
+        assertEquals("All 43 ControlMessage discriminants (0..42) must be verified", (0..42).toSet(), seenDiscriminants)
+        assertEquals("All 8 InputEvent variants must be verified", ALL_8_INPUT_VARIANTS, seenInputVariants)
+        client.disconnect()
     }
 }

@@ -98,4 +98,113 @@ class VideoDecodeFallbackTest {
         assertEquals(2, attachCalls)
         assertSame(surface2, route.activeSurface)
     }
+
+    @Test
+    fun configureAndStartCodecWithCleanupReleasesMediaCodecOnConfigureOrStartFailure() {
+        var releasedOnConfigureFail = 0
+        val failedConfigure = configureAndStartCodecWithCleanup(
+            create = { "fake-codec-1" },
+            attemptCount = 3,
+            configureAttempt = { _, _ -> throw IllegalStateException("configure failed") },
+            start = { error("start must not be called") },
+            release = { releasedOnConfigureFail++ }
+        )
+        assertNull(failedConfigure)
+        assertEquals("Failed configure() must release local MediaCodec instance", 1, releasedOnConfigureFail)
+
+        var releasedOnStartFail = 0
+        val failedStart = configureAndStartCodecWithCleanup(
+            create = { "fake-codec-2" },
+            attemptCount = 3,
+            configureAttempt = { _, attempt -> attempt == 1 },
+            start = { throw IllegalStateException("start failed") },
+            release = { releasedOnStartFail++ }
+        )
+        assertNull(failedStart)
+        assertEquals("Failed start() must release local MediaCodec instance", 1, releasedOnStartFail)
+
+        var releasedOnSuccess = 0
+        val succeeded = configureAndStartCodecWithCleanup(
+            create = { "fake-codec-3" },
+            attemptCount = 3,
+            configureAttempt = { _, _ -> true },
+            start = {},
+            release = { releasedOnSuccess++ }
+        )
+        assertEquals("fake-codec-3", succeeded)
+        assertEquals(0, releasedOnSuccess)
+    }
+
+    @Test
+    fun synchronousDrainExecutorGuaranteesCodecNullBeforeReturningAndAvoidsSelfDeadlock() {
+        val workerThread = java.util.concurrent.atomic.AtomicReference<Thread?>(null)
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "test-decode-thread").also { workerThread.set(it) }
+        }
+        try {
+            val drain = SynchronousDrainExecutor(
+                isOnWorkerThread = { Thread.currentThread() === workerThread.get() },
+                postWork = { r -> executor.submit(r); true }
+            )
+            val fakeCodec = java.util.concurrent.atomic.AtomicReference<String?>("active-mediacodec")
+            val drained = drain.runSync(timeoutMs = 1000L) {
+                Thread.sleep(60L)
+                fakeCodec.set(null)
+            }
+            assertTrue("Synchronous drain must complete within timeout", drained)
+            assertNull("codec MUST be null before detachSurface returns to surfaceDestroyed", fakeCodec.get())
+
+            // Re-entrant call from the worker thread itself MUST run inline without deadlocking
+            val reentrantOk = java.util.concurrent.atomic.AtomicBoolean(false)
+            val done = java.util.concurrent.CountDownLatch(1)
+            executor.execute {
+                val ok = drain.runSync(timeoutMs = 500L) {
+                    reentrantOk.set(true)
+                }
+                assertTrue(ok)
+                done.countDown()
+            }
+            assertTrue(done.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(reentrantOk.get())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun hostSwitchTransitionKeepsNdkActiveAtomicAgainstConcurrentKotlinVideoFrame() {
+        val route = VideoDecodeRouteState<FakeSurface>()
+        val surface = FakeSurface(id = 9, valid = true)
+        assertTrue(route.onSurfaceAvailable(surface, tryAttachNdk = true) { true })
+
+        val enteredSwitch = java.util.concurrent.CountDownLatch(1)
+        val allowFinishSwitch = java.util.concurrent.CountDownLatch(1)
+        val fallbackObserved = java.util.concurrent.atomic.AtomicReference<VideoFallbackAction<FakeSurface>>()
+
+        val switcher = Thread {
+            val outcome = route.withHostSwitchTransition(surface, { it.valid }) {
+                enteredSwitch.countDown()
+                allowFinishSwitch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                "switched" to true
+            }
+            assertEquals("switched", outcome)
+        }
+        switcher.start()
+        assertTrue(enteredSwitch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+        // Concurrent Tokio onKotlinVideoFrame blocks until host switch finishes atomically
+        val tokio = Thread {
+            fallbackObserved.set(route.onKotlinVideoFrame { it.valid })
+        }
+        tokio.start()
+        Thread.sleep(30L)
+        // Before switch finishes, tokio has not raced past the lock
+        assertNull(fallbackObserved.get())
+        allowFinishSwitch.countDown()
+        switcher.join(2000L)
+        tokio.join(2000L)
+
+        // After switch completed with attachedNdk=true, tokio sees ndkActive=true -> cleanly transitions fallback
+        assertTrue(fallbackObserved.get()!!.shouldDetachNdk)
+    }
 }

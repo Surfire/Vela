@@ -696,6 +696,13 @@ pub enum ControlMode {
     DirectOrBorrow,
 }
 
+/// Input events encoded inside `ControlMessage::Input` (`discriminant = 4`).
+///
+/// # WIRE-FREEZE GUARDRAIL (Postcard Stream 0)
+/// `InputEvent` is serialized with **non-self-describing** `postcard` on Stream 0.
+/// - NEVER add, remove, reorder, or change the type of any field on an existing variant.
+/// - NEVER reorder or insert variants ahead of existing variants.
+/// - Any future input schema extension MUST append a new trailing variant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {
     /// Absolute normalized coordinates `[0.0, 1.0]` inside the streamed virtual display.
@@ -790,8 +797,23 @@ pub struct DisplayThumbnailEntry {
     pub jpeg_base64: String,
 }
 
+/// Reliable Stream 0 control-plane messages exchanged between Vela Host and Client.
+///
+/// # WIRE-FREEZE GUARDRAIL (Postcard Stream 0)
+/// `ControlMessage` is serialized on Stream 0 with **non-self-describing** `postcard` framing.
+/// `#[serde(default)]` ONLY applies to JSON bridges (`serde_json`) and has NO effect on postcard!
+/// - **NEVER** add, remove, reorder, or change the type of any field on an existing variant
+///   (including `Hello`, `DisplayChanged`, `HostCapabilities`, `ClientCapabilities`, etc.).
+/// - **NEVER** reorder, delete, or insert variants before existing discriminants (`0..=42`).
+/// - **ALL** future wire schema extensions MUST append a new trailing enum variant (e.g.
+///   `HostCapabilitiesV2`, `ClientCapabilitiesV2`) at the end of this enum.
+///
+/// Legacy wire-recovery exception: `decode_control` preserves narrow fallback decoders strictly
+/// for the three historically mutated variants (`Hello` 7-field v0.1, `DisplayChanged` 4-field
+/// v0.1, `ClientCapabilities` 7-field v0.3) and rejects any trailing garbage bytes fail-closed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
+    /// Discriminant 0 — WIRE-FROZEN (do NOT add/remove/reorder fields; append a new variant instead).
     Hello {
         protocol_version: u16,
         client_name: String,
@@ -824,6 +846,7 @@ pub enum ControlMessage {
         height: u16,
         scale: u8,
     },
+    /// Discriminant 3 — WIRE-FROZEN (do NOT add/remove/reorder fields; append a new variant instead).
     DisplayChanged {
         width: u16,
         height: u16,
@@ -915,6 +938,7 @@ pub enum ControlMessage {
         suggested_username: String,
     },
     // --- v0.2 trailing variants (MUST stay appended at tail for v0.1 postcard wire compatibility) ---
+    /// Discriminant 25 — WIRE-FROZEN (do NOT add/remove/reorder fields; append a trailing `HostCapabilitiesV2` variant instead).
     /// Host -> Client: advertised OS and v0.2 capability flags.
     HostCapabilities {
         host_os: String,
@@ -964,6 +988,7 @@ pub enum ControlMessage {
         error: String,
     },
     // --- v0.3 trailing variants (MUST stay appended at tail for v0.1/v0.2 postcard compatibility) ---
+    /// Discriminant 33 — WIRE-FROZEN (do NOT add/remove/reorder fields; append a trailing variant instead).
     /// Client -> Host: advertised display refresh, form factor, codec, cursor, stylus, mic, and HDR capabilities.
     ClientCapabilities {
         max_refresh_hz: u16,
@@ -1048,11 +1073,112 @@ pub fn encode_control(msg: &ControlMessage) -> Result<Bytes, ProtocolError> {
     Ok(buf.freeze())
 }
 
+/// Fallback postcard decoder strictly for historically shipped v0.1/v0.3 wire frames whose
+/// enum variants later gained trailing `#[serde(default)]` fields (`Hello`, `DisplayChanged`,
+/// `ClientCapabilities`). Asserts `remaining.is_empty()` so truncated v0.6 frames or trailing
+/// garbage ALWAYS fail closed.
+fn decode_legacy_control(payload: &[u8]) -> Option<ControlMessage> {
+    let (discriminant, body) = postcard::take_from_bytes::<u32>(payload).ok()?;
+    match discriminant {
+        // Discriminant 0: v0.1 7-field Hello (prior to pairing_token & client_id).
+        0 => {
+            #[derive(Deserialize)]
+            struct LegacyHelloV01 {
+                protocol_version: u16,
+                client_name: String,
+                width: u16,
+                height: u16,
+                scale: u8,
+                orientation: Orientation,
+                prefer_codec: VideoCodec,
+            }
+            let (legacy, remaining) = postcard::take_from_bytes::<LegacyHelloV01>(body).ok()?;
+            if !remaining.is_empty() {
+                return None;
+            }
+            Some(ControlMessage::Hello {
+                protocol_version: legacy.protocol_version,
+                client_name: legacy.client_name,
+                width: legacy.width,
+                height: legacy.height,
+                scale: legacy.scale,
+                orientation: legacy.orientation,
+                prefer_codec: legacy.prefer_codec,
+                pairing_token: None,
+                client_id: None,
+            })
+        }
+        // Discriminant 3: v0.1 4-field DisplayChanged (prior to color_primaries & color_transfer).
+        3 => {
+            #[derive(Deserialize)]
+            struct LegacyDisplayChangedV01 {
+                width: u16,
+                height: u16,
+                scale: u8,
+                orientation: Orientation,
+            }
+            let (legacy, remaining) =
+                postcard::take_from_bytes::<LegacyDisplayChangedV01>(body).ok()?;
+            if !remaining.is_empty() {
+                return None;
+            }
+            Some(ControlMessage::DisplayChanged {
+                width: legacy.width,
+                height: legacy.height,
+                scale: legacy.scale,
+                orientation: legacy.orientation,
+                color_primaries: None,
+                color_transfer: None,
+            })
+        }
+        // Discriminant 33: v0.3 7-field ClientCapabilities (prior to v0.5 mic/color fields).
+        33 => {
+            #[derive(Deserialize)]
+            struct LegacyClientCapabilitiesV03 {
+                max_refresh_hz: u16,
+                form_factor: String,
+                display_placement: String,
+                supports_hevc_10bit: bool,
+                supports_hevc_444: bool,
+                supports_client_cursor: bool,
+                supports_stylus: bool,
+            }
+            let (legacy, remaining) =
+                postcard::take_from_bytes::<LegacyClientCapabilitiesV03>(body).ok()?;
+            if !remaining.is_empty() {
+                return None;
+            }
+            Some(ControlMessage::ClientCapabilities {
+                max_refresh_hz: legacy.max_refresh_hz,
+                form_factor: legacy.form_factor,
+                display_placement: legacy.display_placement,
+                supports_hevc_10bit: legacy.supports_hevc_10bit,
+                supports_hevc_444: legacy.supports_hevc_444,
+                supports_client_cursor: legacy.supports_client_cursor,
+                supports_stylus: legacy.supports_stylus,
+                supports_client_mic: false,
+                color_primaries: None,
+                color_transfer: None,
+            })
+        }
+        _ => None,
+    }
+}
+
 pub fn decode_control(payload: &[u8]) -> Result<ControlMessage, ProtocolError> {
     if payload.len() > MAX_CONTROL_MSG_BYTES {
         return Err(ProtocolError::MessageTooLarge(payload.len()));
     }
-    Ok(postcard::from_bytes(payload)?)
+    match postcard::take_from_bytes(payload) {
+        Ok((msg, [])) => Ok(msg),
+        Ok(_) => Err(ProtocolError::Postcard(
+            postcard::Error::DeserializeBadEncoding,
+        )),
+        Err(postcard::Error::DeserializeUnexpectedEnd) => decode_legacy_control(payload).ok_or(
+            ProtocolError::Postcard(postcard::Error::DeserializeUnexpectedEnd),
+        ),
+        Err(err) => Err(ProtocolError::Postcard(err)),
+    }
 }
 
 #[cfg(test)]
@@ -1325,6 +1451,139 @@ mod tests {
         })
         .unwrap();
         assert_eq!(prog_wire[4], 32);
+    }
+
+    #[test]
+    fn legacy_v01_and_v03_postcard_recovery_and_trailing_garbage_rejection() {
+        #[derive(Serialize)]
+        struct LegacyHelloV01<'a> {
+            protocol_version: u16,
+            client_name: &'a str,
+            width: u16,
+            height: u16,
+            scale: u8,
+            orientation: Orientation,
+            prefer_codec: VideoCodec,
+        }
+        #[derive(Serialize)]
+        struct LegacyDisplayChangedV01 {
+            width: u16,
+            height: u16,
+            scale: u8,
+            orientation: Orientation,
+        }
+        #[derive(Serialize)]
+        struct LegacyClientCapabilitiesV03<'a> {
+            max_refresh_hz: u16,
+            form_factor: &'a str,
+            display_placement: &'a str,
+            supports_hevc_10bit: bool,
+            supports_hevc_444: bool,
+            supports_client_cursor: bool,
+            supports_stylus: bool,
+        }
+
+        // 1. Legacy v0.1 7-field Hello (discriminant 0)
+        let mut legacy_hello = vec![0u8];
+        legacy_hello.extend_from_slice(
+            &postcard::to_allocvec(&LegacyHelloV01 {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Pixel 9",
+                width: 1280,
+                height: 2856,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                prefer_codec: VideoCodec::Hevc,
+            })
+            .unwrap(),
+        );
+        let expected_hello = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "Pixel 9".into(),
+            width: 1280,
+            height: 2856,
+            scale: 2,
+            orientation: Orientation::Portrait,
+            prefer_codec: VideoCodec::Hevc,
+            pairing_token: None,
+            client_id: None,
+        };
+        assert_eq!(decode_control(&legacy_hello).unwrap(), expected_hello);
+
+        // 2. Legacy v0.1 4-field DisplayChanged (discriminant 3)
+        let mut legacy_dc = vec![3u8];
+        legacy_dc.extend_from_slice(
+            &postcard::to_allocvec(&LegacyDisplayChangedV01 {
+                width: 2800,
+                height: 1752,
+                scale: 2,
+                orientation: Orientation::Landscape,
+            })
+            .unwrap(),
+        );
+        let expected_dc = ControlMessage::DisplayChanged {
+            width: 2800,
+            height: 1752,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            color_primaries: None,
+            color_transfer: None,
+        };
+        assert_eq!(decode_control(&legacy_dc).unwrap(), expected_dc);
+
+        // 3. Legacy v0.3 7-field ClientCapabilities (discriminant 33)
+        let mut legacy_caps = vec![33u8];
+        legacy_caps.extend_from_slice(
+            &postcard::to_allocvec(&LegacyClientCapabilitiesV03 {
+                max_refresh_hz: 120,
+                form_factor: "tablet",
+                display_placement: "right",
+                supports_hevc_10bit: true,
+                supports_hevc_444: false,
+                supports_client_cursor: true,
+                supports_stylus: true,
+            })
+            .unwrap(),
+        );
+        let expected_caps = ControlMessage::ClientCapabilities {
+            max_refresh_hz: 120,
+            form_factor: "tablet".into(),
+            display_placement: "right".into(),
+            supports_hevc_10bit: true,
+            supports_hevc_444: false,
+            supports_client_cursor: true,
+            supports_stylus: true,
+            supports_client_mic: false,
+            color_primaries: None,
+            color_transfer: None,
+        };
+        assert_eq!(decode_control(&legacy_caps).unwrap(), expected_caps);
+
+        // 4. Trailing garbage & partial v0.6 frames MUST fail closed
+        for base in [&legacy_hello, &legacy_dc, &legacy_caps] {
+            for suffix in [
+                &[0x00u8][..],
+                &[0x01][..],
+                &[0xFF][..],
+                &[0xDE, 0xAD][..],
+                &[0x00, 0x00, 0x00, 0xFF][..],
+            ] {
+                let mut mutated = base.clone();
+                mutated.extend_from_slice(suffix);
+                assert!(
+                    decode_control(&mutated).is_err(),
+                    "trailing garbage {suffix:02x?} must fail closed on discriminant {}",
+                    base[0]
+                );
+            }
+            // Truncated legacy payload must also fail closed
+            assert!(decode_control(&base[..base.len() - 1]).is_err());
+        }
+
+        // 5. Current v0.6 frame with trailing garbage must also fail closed
+        let mut current_with_garbage = encode_control(&expected_hello).unwrap()[4..].to_vec();
+        current_with_garbage.push(0xAA);
+        assert!(decode_control(&current_with_garbage).is_err());
     }
 
     #[test]

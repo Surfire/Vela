@@ -11,7 +11,16 @@ use crate::png_util;
 use base64::Engine as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::Duration;
 use vela_protocol::{DisplayThumbnailEntry, WindowInfo, WindowThumbnailEntry};
+
+/// Maximum wall-clock budget for batch window return during disconnect/service shutdown
+/// (well below `SESSION_AGENT_GRACEFUL_SHUTDOWN_MS = 3_000ms`).
+pub const WINDOW_RETURN_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1_200);
+
+/// Win32 `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS` bitmask used when returning pulled
+/// windows so a hung third-party process never blocks cross-process `SetWindowPos`.
+pub const RESTORE_WINDOW_POS_FLAGS_BITS: u32 = 0x0004 | 0x0010 | 0x4000;
 
 /// Normalized edge dimension (pixels) for pushed Windows app icons (32x32 RGBA PNG).
 pub const APP_ICON_SIZE: u16 = 32;
@@ -91,7 +100,9 @@ impl WindowManager {
         }
     }
 
-    /// Returns all previously pulled windows back to their original positions.
+    /// Returns all previously pulled windows back to their original positions using non-blocking
+    /// `ShowWindowAsync` + `SetWindowPos(..., SWP_ASYNCWINDOWPOS)` bounded within
+    /// [`WINDOW_RETURN_SHUTDOWN_BUDGET`] so a hung external process can never stall teardown.
     pub fn return_all_windows(&self) {
         let entries: Vec<(u32, SavedWindowRect)> = self
             .saved_rects
@@ -99,9 +110,16 @@ impl WindowManager {
             .ok()
             .map(|mut map| map.drain().collect())
             .unwrap_or_default();
+        if entries.is_empty() {
+            return;
+        }
         #[cfg(windows)]
-        for (wid, rect) in entries {
-            windows_impl::restore_window_rect(wid, rect);
+        {
+            let _ = return_windows_bounded(
+                entries,
+                WINDOW_RETURN_SHUTDOWN_BUDGET,
+                windows_impl::restore_window_rect,
+            );
         }
         #[cfg(not(windows))]
         {
@@ -180,6 +198,42 @@ impl WindowManager {
             Vec::new()
         }
     }
+}
+
+/// Executes window restoration over `entries` on a short-lived helper thread bounded by `budget`
+/// so a misbehaving or hung external process can never stall service shutdown past SCM's 3s cap.
+/// Returns `(completed_count, finished_within_budget)`.
+pub fn return_windows_bounded<F>(
+    entries: Vec<(u32, SavedWindowRect)>,
+    budget: Duration,
+    mut restorer: F,
+) -> (usize, bool)
+where
+    F: FnMut(u32, SavedWindowRect) + Send + 'static,
+{
+    if entries.is_empty() {
+        return (0, true);
+    }
+    let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let completed_bg = std::sync::Arc::clone(&completed);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let spawned = std::thread::Builder::new()
+        .name("vela-win-return-bounded".to_string())
+        .spawn(move || {
+            for (wid, rect) in entries {
+                restorer(wid, rect);
+                completed_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = done_tx.send(());
+        });
+    if spawned.is_err() {
+        return (0, false);
+    }
+    let finished = done_rx.recv_timeout(budget).is_ok();
+    (
+        completed.load(std::sync::atomic::Ordering::SeqCst),
+        finished,
+    )
 }
 
 /// Extracts a 32x32 RGBA PNG (base64-encoded) for the given window/process.
@@ -548,20 +602,64 @@ pub fn encode_rgba_png_base64(rgba: &[u8], width: u16, height: u16) -> Option<St
     Some(base64::engine::general_purpose::STANDARD.encode(png))
 }
 
+/// Encodes a top-down BGRA8 thumbnail buffer as compact native Windows WIC JPEG (quality in
+/// `[0.1, 1.0]`, e.g. `0.82` for displays / `0.72` for windows), falling back cleanly to opaque
+/// compressed PNG on non-Windows test builds or WIC failure, and returns standard base64.
+pub fn encode_bgra_thumbnail_base64(
+    bgra: &[u8],
+    width: u16,
+    height: u16,
+    jpeg_quality: f32,
+) -> Option<String> {
+    let stride = usize::from(width).checked_mul(4)?;
+    let (bytes, _) = png_util::encode_bgra_thumbnail(
+        bgra,
+        u32::from(width),
+        u32::from(height),
+        stride,
+        jpeg_quality,
+    )
+    .ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 /// Pure-Rust monitor thumbnail builder shared by Win32 GDI desktop capture and cross-platform tests.
 ///
 /// Maps each active monitor to its canonical protocol `display_id` (`"virtual"`, `"primary"`, or
-/// `"physical:<device_name>"`), clamps target dimensions to `<= max_width.min(512) x max_height.min(320)`
-/// preserving aspect ratio without upscaling, converts BGRA -> opaque RGBA (`force_opaque = true`),
-/// and encodes compressed PNG base64.
+/// `"physical:<device_name>"`), clamps target dimensions to `<= max_width.min(960) x max_height.min(960)`
+/// preserving aspect ratio without upscaling, and encodes compact WIC JPEG (`Q82`, PNG fallback
+/// on non-Windows tests or WIC failure) base64 directly from BGRA pixels.
 pub fn capture_display_thumbnails_with<F>(
     monitors: &[MonitorDescriptor],
     max_width: u16,
     max_height: u16,
-    mut grabber: F,
+    grabber: F,
 ) -> Vec<DisplayThumbnailEntry>
 where
     F: FnMut(&MonitorDescriptor, u16, u16) -> Option<Vec<u8>>,
+{
+    capture_display_thumbnails_with_encoder(
+        monitors,
+        max_width,
+        max_height,
+        grabber,
+        |bgra, w, h| {
+            encode_bgra_thumbnail_base64(bgra, w, h, png_util::DISPLAY_THUMBNAIL_JPEG_QUALITY)
+        },
+    )
+}
+
+/// Testable monitor thumbnail builder accepting a custom BGRA -> base64 encoder hook.
+pub fn capture_display_thumbnails_with_encoder<F, E>(
+    monitors: &[MonitorDescriptor],
+    max_width: u16,
+    max_height: u16,
+    mut grabber: F,
+    mut encoder: E,
+) -> Vec<DisplayThumbnailEntry>
+where
+    F: FnMut(&MonitorDescriptor, u16, u16) -> Option<Vec<u8>>,
+    E: FnMut(&[u8], u16, u16) -> Option<String>,
 {
     if monitors.is_empty() || max_width == 0 || max_height == 0 {
         return Vec::new();
@@ -590,15 +688,14 @@ where
         if bgra.len() < expected_bytes {
             continue;
         }
-        let rgba = bgra_to_rgba(&bgra[..expected_bytes], None, true);
-        let Some(png_b64) = encode_rgba_png_base64(&rgba, dst_w, dst_h) else {
+        let Some(encoded_b64) = encoder(&bgra[..expected_bytes], dst_w, dst_h) else {
             continue;
         };
         out.push(DisplayThumbnailEntry {
             display_id,
             width: dst_w,
             height: dst_h,
-            jpeg_base64: png_b64,
+            jpeg_base64: encoded_b64,
         });
     }
     out
@@ -607,8 +704,9 @@ where
 /// Captures downscaled preview thumbnails (`DisplayThumbnailEntry`) for all active host monitors.
 ///
 /// On Windows, blits each monitor's desktop rectangle `(left, top, width, height)` via
-/// `GetDC(None)` + `StretchBlt(HALFTONE)` into `dst_w x dst_h` (`<= 512x320`), forces opaque alpha,
-/// and encodes compressed PNG base64 (decoded natively by Android `BitmapFactory` and macOS `NSImage`).
+/// `GetDC(None)` + `StretchBlt(HALFTONE)` into `dst_w x dst_h` (`<= 512x320`), encodes compact
+/// native WIC JPEG base64 (falling back cleanly to lossless opaque PNG on non-Windows tests or
+/// WIC failure; decoded natively by Android `BitmapFactory` and macOS `NSImage`).
 pub fn capture_display_thumbnails(
     monitors: &[MonitorDescriptor],
     max_width: u16,
@@ -633,9 +731,10 @@ mod windows_impl {
     use super::{
         APP_ICON_SIZE, MAX_WINDOW_THUMBNAILS, MonitorDescriptor, SavedWindowRect, bgra_to_rgba,
         capture_display_thumbnails_with, compute_evacuated_rect, compute_pulled_rect,
-        compute_thumbnail_dimensions, encode_rgba_png_base64, is_auto_follow_window_size,
-        is_center_in_monitor, scale_rgba_bilinear,
+        compute_thumbnail_dimensions, encode_bgra_thumbnail_base64, encode_rgba_png_base64,
+        is_auto_follow_window_size, is_center_in_monitor, scale_rgba_bilinear,
     };
+    use crate::png_util;
     use std::ffi::c_void;
     use std::path::Path;
     use vela_protocol::{DisplayThumbnailEntry, WindowInfo, WindowThumbnailEntry};
@@ -659,9 +758,9 @@ mod windows_impl {
         GetShellWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic,
         IsWindow, IsWindowVisible, IsZoomed, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SW_MAXIMIZE,
-        SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
-        SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_GETICON, WS_CHILD, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW,
+        SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW,
+        SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT,
+        WM_GETICON, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     use windows_core::{BOOL, PCWSTR, PWSTR};
 
@@ -975,12 +1074,12 @@ mod windows_impl {
             return;
         }
         unsafe {
-            // Must exit maximized/minimized state before SetWindowPos can move back across monitors.
+            // Use asynchronous cross-process window APIs (`ShowWindowAsync` + `SWP_ASYNCWINDOWPOS`)
+            // so a hung third-party UI thread can NEVER stall teardown or SCM service stop!
             if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             }
-            // Apply twice so Per-Monitor-V2 DPI apps finish WM_DPICHANGED on the target monitor
-            // during the first call and then snap to exact original coordinates on the second.
+            let async_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -988,7 +1087,7 @@ mod windows_impl {
                 rect.top,
                 rect.width,
                 rect.height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                async_flags,
             );
             let _ = SetWindowPos(
                 hwnd,
@@ -997,10 +1096,10 @@ mod windows_impl {
                 rect.top,
                 rect.width,
                 rect.height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                async_flags,
             );
             if rect.was_maximized {
-                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
             }
         }
     }
@@ -1055,31 +1154,18 @@ mod windows_impl {
             let (new_l, new_t, new_w, new_h) = compute_evacuated_rect(win_rect, primary_work_area);
 
             unsafe {
+                // Use asynchronous cross-process window APIs (`ShowWindowAsync` + `SWP_ASYNCWINDOWPOS`)
+                // so a hung third-party UI thread can NEVER stall VDD teardown or SCM service stop!
                 if was_maximized {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
                 }
+                let async_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
                 // Apply twice so Per-Monitor-V2 DPI apps settle WM_DPICHANGED cleanly onto the
                 // primary monitor's work area.
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    new_l,
-                    new_t,
-                    new_w,
-                    new_h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    new_l,
-                    new_t,
-                    new_w,
-                    new_h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                let _ = SetWindowPos(hwnd, None, new_l, new_t, new_w, new_h, async_flags);
+                let _ = SetWindowPos(hwnd, None, new_l, new_t, new_w, new_h, async_flags);
                 if was_maximized {
-                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
                 }
             }
             tracing::info!(
@@ -1452,13 +1538,17 @@ mod windows_impl {
 
         let bgra =
             stretch_blt_to_top_down_bgra(screen_dc, src_dc, 0, 0, src_w, src_h, dst_w, dst_h)?;
-        let rgba = bgra_to_rgba(&bgra, None, true);
-        let png_b64 = encode_rgba_png_base64(&rgba, dst_w, dst_h)?;
+        let thumb_b64 = encode_bgra_thumbnail_base64(
+            &bgra,
+            dst_w,
+            dst_h,
+            png_util::WINDOW_THUMBNAIL_JPEG_QUALITY,
+        )?;
         Some(WindowThumbnailEntry {
             window_id: (hwnd.0 as usize & 0xFFFF_FFFF) as u32,
             width: dst_w,
             height: dst_h,
-            jpeg_base64: png_b64,
+            jpeg_base64: thumb_b64,
         })
     }
 
@@ -1876,21 +1966,33 @@ mod tests {
         assert_eq!(entries[1].display_id, "primary");
         assert_eq!((entries[1].width, entries[1].height), (960, 540));
 
-        // Decode PNG and verify valid PNG signature + opaque RGBA pixel values.
-        let png = base64::engine::general_purpose::STANDARD
+        // Decode thumbnail bytes: compact JPEG (Q82) on Windows WIC, lossless opaque PNG fallback
+        // on non-Windows CI/test builds.
+        let decoded = base64::engine::general_purpose::STANDARD
             .decode(&entries[0].jpeg_base64)
             .expect("valid base64");
-        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-        let idat_offset = 8 + 4 + 4 + 13 + 4;
-        let idat_len =
-            u32::from_be_bytes(png[idat_offset..idat_offset + 4].try_into().unwrap()) as usize;
-        let mut raw = Vec::new();
-        ZlibDecoder::new(&png[idat_offset + 8..idat_offset + 8 + idat_len])
-            .read_to_end(&mut raw)
-            .unwrap();
-        assert_eq!(raw.len(), 600 * (1 + 960 * 4));
-        // Filter byte 0 (None) followed by RGBA [0x30, 0x20, 0x10, 0xFF].
-        assert_eq!(&raw[1..5], &[0x30, 0x20, 0x10, 0xFF]);
+        #[cfg(windows)]
+        {
+            assert!(
+                png_util::is_valid_jpeg_bytes(&decoded),
+                "Windows WIC display thumbnail must be compact JPEG"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(&decoded[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+            let idat_offset = 8 + 4 + 4 + 13 + 4;
+            let idat_len =
+                u32::from_be_bytes(decoded[idat_offset..idat_offset + 4].try_into().unwrap())
+                    as usize;
+            let mut raw = Vec::new();
+            ZlibDecoder::new(&decoded[idat_offset + 8..idat_offset + 8 + idat_len])
+                .read_to_end(&mut raw)
+                .unwrap();
+            assert_eq!(raw.len(), 600 * (1 + 960 * 4));
+            // Filter byte 1 (Sub) followed by first pixel RGBA [0x30, 0x20, 0x10, 0xFF].
+            assert_eq!(&raw[1..5], &[0x30, 0x20, 0x10, 0xFF]);
+        }
 
         // Also verify secondary physical ID mapping when all monitors succeed at 384x240.
         let all_three = capture_display_thumbnails_with(&monitors, 384, 240, |_mon, dw, dh| {
@@ -1905,6 +2007,129 @@ mod tests {
         assert_eq!((all_three[2].width, all_three[2].height), (384, 216));
 
         assert!(capture_display_thumbnails_with(&monitors, 0, 240, |_, _, _| None).is_empty());
+    }
+
+    #[test]
+    fn return_windows_bounded_completes_under_budget_even_with_hung_external_window() {
+        use std::time::Instant;
+
+        // Verify SWP_ASYNCWINDOWPOS bit (0x4000) is always enabled for window restore.
+        assert_ne!(RESTORE_WINDOW_POS_FLAGS_BITS & 0x4000, 0);
+
+        let rect = SavedWindowRect {
+            left: 100,
+            top: 100,
+            width: 800,
+            height: 600,
+            was_maximized: false,
+        };
+        let entries = vec![(1, rect), (2, rect)];
+
+        // Simulate a completely hung external process blocking window #2 for 5 seconds.
+        let t0 = Instant::now();
+        let (done_count, finished_in_time) =
+            return_windows_bounded(entries, Duration::from_millis(120), |wid, _| {
+                if wid == 2 {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            });
+        let elapsed = t0.elapsed();
+        assert!(!finished_in_time);
+        assert_eq!(done_count, 1);
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "bounded window return must abort wait well below 3s SCM shutdown cap (took {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn display_thumbnails_prefer_compact_jpeg_and_fall_back_cleanly_to_png() {
+        let primary = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY1".into(),
+            adapter_string: "Primary".into(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            refresh_hz: 60,
+        };
+        let monitors = [primary];
+
+        // Build noisy high-entropy BGRA pixels where lossless PNG is large (>15 KB at 160x90)
+        // whereas compact JPEG is tiny (~1-2 KB).
+        let make_noisy_bgra = |dw: u16, dh: u16| -> Vec<u8> {
+            let mut bgra = vec![0u8; usize::from(dw) * usize::from(dh) * 4];
+            let mut state = 0x1234_5678u32;
+            for px in bgra.as_chunks_mut::<4>().0 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                px[0] = (state >> 24) as u8;
+                px[1] = (state >> 16) as u8;
+                px[2] = (state >> 8) as u8;
+                px[3] = 0;
+            }
+            bgra
+        };
+
+        // 1. Compact JPEG encoder path produces valid JPEG SOI/EOI and dramatically smaller base64
+        //    than lossless PNG fallback.
+        let fake_compact_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9];
+        let jpeg_entries = capture_display_thumbnails_with_encoder(
+            &monitors,
+            160,
+            90,
+            |_, dw, dh| Some(make_noisy_bgra(dw, dh)),
+            |bgra, dw, dh| {
+                let (bytes, fmt) = png_util::encode_bgra_thumbnail_with(
+                    bgra,
+                    u32::from(dw),
+                    u32::from(dh),
+                    usize::from(dw) * 4,
+                    png_util::DISPLAY_THUMBNAIL_JPEG_QUALITY,
+                    |_, _, _, _, _| Ok(fake_compact_jpeg.clone()),
+                )
+                .ok()?;
+                assert_eq!(fmt, png_util::ThumbnailImageFormat::Jpeg);
+                Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+            },
+        );
+        assert_eq!(jpeg_entries.len(), 1);
+        let decoded_jpeg = base64::engine::general_purpose::STANDARD
+            .decode(&jpeg_entries[0].jpeg_base64)
+            .unwrap();
+        assert!(png_util::is_valid_jpeg_bytes(&decoded_jpeg));
+
+        // 2. WIC failure falls back cleanly to lossless PNG (strictly larger than compact JPEG).
+        let fallback_entries = capture_display_thumbnails_with_encoder(
+            &monitors,
+            160,
+            90,
+            |_, dw, dh| Some(make_noisy_bgra(dw, dh)),
+            |bgra, dw, dh| {
+                let (bytes, fmt) = png_util::encode_bgra_thumbnail_with(
+                    bgra,
+                    u32::from(dw),
+                    u32::from(dh),
+                    usize::from(dw) * 4,
+                    png_util::WINDOW_THUMBNAIL_JPEG_QUALITY,
+                    |_, _, _, _, _| anyhow::bail!("WIC unavailable"),
+                )
+                .ok()?;
+                assert_eq!(fmt, png_util::ThumbnailImageFormat::PngFallback);
+                Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+            },
+        );
+        assert_eq!(fallback_entries.len(), 1);
+        let decoded_png = base64::engine::general_purpose::STANDARD
+            .decode(&fallback_entries[0].jpeg_base64)
+            .unwrap();
+        assert_eq!(&decoded_png[..8], &png_util::PNG_SIGNATURE);
+        assert!(
+            jpeg_entries[0].jpeg_base64.len() * 5 < fallback_entries[0].jpeg_base64.len(),
+            "compact JPEG base64 must stay 5x+ smaller than lossless PNG"
+        );
     }
 
     #[test]

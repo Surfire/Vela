@@ -31,6 +31,7 @@ struct VelaHostMain {
         } ?? 47890
         let selfTest = args.contains("--self-test")
         let cliMode = args.contains("--cli")
+        let printPairingOnce = args.contains("--print-pairing-once")
         let menubarMode = args.contains("--menubar")
         let launchedFromAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
         let shouldRunMenuBar = !selfTest && !cliMode && (menubarMode || launchedFromAppBundle)
@@ -118,8 +119,13 @@ struct VelaHostMain {
             return
         }
 
-        // CLI headless mode: also publish Bonjour `_vela._udp.` on the main RunLoop
-        print("  Pairing Token (single-use): \(controller.pairingToken)")
+        // CLI headless mode: also publish Bonjour `_vela._udp.` on the main RunLoop.
+        // Never leak the single-use pairing token to stdout logs unless explicitly requested via `--print-pairing-once`.
+        if printPairingOnce {
+            print("  Pairing Token (single-use): \(controller.pairingToken)")
+        } else {
+            print("  Pairing Token: [redacted] (pass --print-pairing-once to print once to stdout)")
+        }
         fflush(stdout)
         let cliBonjour: VelaBonjourAdvertiser = MainActor.assumeIsolated {
             let advertiser = VelaBonjourAdvertiser()

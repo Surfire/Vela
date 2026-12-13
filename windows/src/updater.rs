@@ -6,10 +6,8 @@ use crate::config::UpdateChannel;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
-use std::io::Read;
-#[cfg(windows)]
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -42,6 +40,44 @@ pub const TRUSTED_GITHUB_API_PATH_PREFIX: &str = "/repos/Surfire/Vela/";
 
 /// Asset filename published in GitHub Releases for Windows update checks.
 pub const WINDOWS_MANIFEST_ASSET_NAME: &str = "vela-update-windows.json";
+
+/// Pinned GitHub Raw update-feed prefix serving Ed25519-signed channel manifests.
+pub const GITHUB_RAW_UPDATE_FEED_PREFIX: &str =
+    "https://raw.githubusercontent.com/Surfire/Vela/update-feed/";
+
+/// Direct GitHub Raw URL for the Windows prerelease signed manifest feed (mirrored in Tier 3).
+pub const PRERELEASE_UPDATE_FEED_RAW_URL: &str =
+    "https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json";
+
+/// Typed security/origin-policy violation returned by URL, redirect, or signature validation.
+///
+/// Checked via `err.downcast_ref::<SecurityPolicyError>()` (alongside
+/// `err.downcast_ref::<vela_domain::DomainError>()`) so policy rejections always fail closed
+/// without invoking Tier-2/3 fallback fetchers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecurityPolicyError(pub String);
+
+impl std::fmt::Display for SecurityPolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SecurityPolicyError {}
+
+fn security_policy_err(msg: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(SecurityPolicyError(msg.into()))
+}
+
+/// Returns `true` when `err` (or any cause in its chain) represents a typed
+/// [`SecurityPolicyError`] or [`vela_domain::DomainError`] security/policy violation.
+pub fn is_security_policy_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<SecurityPolicyError>().is_some()
+        || err.downcast_ref::<vela_domain::DomainError>().is_some()
+        || err.chain().any(|cause| {
+            cause.is::<SecurityPolicyError>() || cause.is::<vela_domain::DomainError>()
+        })
+}
 
 /// Maximum accepted manifest JSON size (256 KiB).
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -407,46 +443,53 @@ pub fn is_pinned_release_origin(host: &str, path_and_query: &str) -> bool {
 /// custom ports, and untrusted download hosts.
 pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<ValidatedDownloadUrl> {
     let trimmed = raw.trim();
-    ensure!(
-        !trimmed.is_empty() && !trimmed.chars().any(char::is_whitespace),
-        "download URL must be non-empty without whitespace"
-    );
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(security_policy_err(
+            "download URL must be non-empty without whitespace",
+        ));
+    }
     let (is_https, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r, 443u16)
     } else if allow_loopback_http && let Some(r) = trimmed.strip_prefix("http://") {
         (false, r, 80u16)
     } else {
-        anyhow::bail!("download URL must use https://");
+        return Err(security_policy_err("download URL must use https://"));
     };
 
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
-    ensure!(
-        !authority.contains('@'),
-        "download URL cannot include userinfo credentials"
-    );
+    if authority.contains('@') || authority.contains('%') {
+        return Err(security_policy_err(
+            "download URL cannot include userinfo credentials or percent-encoding",
+        ));
+    }
     let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        let parsed_port: u16 = p.parse().context("invalid port in download URL")?;
+        let parsed_port: u16 = p
+            .parse()
+            .map_err(|_| security_policy_err("invalid port in download URL"))?;
         (h.to_string(), parsed_port)
     } else {
         (authority.to_string(), default_port)
     };
-    ensure!(!host.is_empty(), "download URL missing host");
+    if host.is_empty() {
+        return Err(security_policy_err("download URL missing host"));
+    }
     let loopback = is_loopback_host(&host);
     if !is_https {
-        ensure!(
-            loopback,
-            "plain HTTP is only permitted for loopback in tests"
-        );
+        if !loopback {
+            return Err(security_policy_err(
+                "plain HTTP is only permitted for loopback in tests",
+            ));
+        }
     } else if !(allow_loopback_http && loopback) {
         let kind = if host.eq_ignore_ascii_case("api.github.com") {
             ReleaseUrlKind::Api
         } else {
             ReleaseUrlKind::Download
         };
-        validate_release_url(trimmed, kind).map_err(|err| anyhow::anyhow!("{err}"))?;
+        validate_release_url(trimmed, kind)?;
     }
 
     Ok(ValidatedDownloadUrl {
@@ -457,6 +500,54 @@ pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<Val
     })
 }
 
+/// Returns `true` when `url` is strictly HTTPS on `raw.githubusercontent.com` under Vela's
+/// pinned `/Surfire/Vela/update-feed/` branch with no userinfo, custom port, percent-encoding,
+/// or `.`/`..` path traversal segments.
+pub fn is_pinned_raw_update_feed_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
+    {
+        return false;
+    }
+    let Ok(parts) = parse_https_parts(trimmed) else {
+        return false;
+    };
+    if !parts.host.eq_ignore_ascii_case("raw.githubusercontent.com") {
+        return false;
+    }
+    let path_only = parts
+        .path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&parts.path_and_query);
+    if path_only.contains('%') || path_only.split('/').any(|seg| seg == "." || seg == "..") {
+        return false;
+    }
+    let lower = path_only.to_ascii_lowercase();
+    let prefix = "/surfire/vela/update-feed/";
+    lower.starts_with(prefix) && lower.len() > prefix.len()
+}
+
+/// Rewrites an official `https://github.com/Surfire/Vela/releases/...` URL or a pinned
+/// `https://raw.githubusercontent.com/Surfire/Vela/update-feed/...` URL through a validated
+/// HTTPS mirror prefix.
+pub fn apply_mirror_prefix_for_update_url(mirror_prefix: &str, target_url: &str) -> Result<String> {
+    let prefix = validate_mirror_prefix(mirror_prefix)?;
+    let trimmed = target_url.trim();
+    if is_official_github_release_url(trimmed) {
+        return Ok(apply_github_mirror_prefix(&prefix, trimmed)?);
+    }
+    if is_pinned_raw_update_feed_url(trimmed) {
+        return Ok(format!("{prefix}{trimmed}"));
+    }
+    Err(security_policy_err(
+        "only official GitHub Releases or pinned raw update-feed URLs may be mirrored",
+    ))
+}
+
 /// Validates `raw` against an explicit [`FetchOriginPolicy`] (enforced on both the initial
 /// request and every manual HTTP `Location` redirect hop in WinHTTP).
 pub fn validate_url_for_policy(
@@ -464,48 +555,84 @@ pub fn validate_url_for_policy(
     policy: &FetchOriginPolicy,
 ) -> Result<ValidatedDownloadUrl> {
     let trimmed = raw.trim();
-    ensure!(
-        !trimmed.is_empty()
-            && !trimmed
-                .bytes()
-                .any(|b| b <= 0x20 || b == 0x7F || b == b'\\'),
-        "URL must be non-empty without whitespace, control, or backslash characters"
-    );
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
+    {
+        return Err(security_policy_err(
+            "URL must be non-empty without whitespace, control, or backslash characters",
+        ));
+    }
 
     match policy {
         FetchOriginPolicy::DirectApi => {
-            validate_release_url(trimmed, ReleaseUrlKind::Api)
-                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            validate_release_url(trimmed, ReleaseUrlKind::Api)?;
             parse_https_parts(trimmed)
         }
         FetchOriginPolicy::DirectDownload => {
-            validate_release_url(trimmed, ReleaseUrlKind::Download)
-                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            validate_release_url(trimmed, ReleaseUrlKind::Download)?;
             parse_https_parts(trimmed)
         }
         FetchOriginPolicy::CdnFeed => {
-            validate_cdn_feed_url(trimmed).map_err(|err| anyhow::anyhow!("{err}"))?;
-            parse_https_parts(trimmed)
-        }
-        FetchOriginPolicy::Mirror { host: allowed_host } => {
+            validate_cdn_feed_url(trimmed)?;
             let parts = parse_https_parts(trimmed)?;
-            let is_mirror_host = parts.host.eq_ignore_ascii_case(allowed_host);
-            let is_direct_release = validate_release_url(trimmed, ReleaseUrlKind::Download).is_ok();
-            ensure!(
-                is_mirror_host || is_direct_release,
-                "redirected mirror URL host '{}' is neither mirror '{}' nor pinned GitHub release origin",
-                parts.host,
-                allowed_host
-            );
             let path_only = parts
                 .path_and_query
                 .split(['?', '#'])
                 .next()
                 .unwrap_or(&parts.path_and_query);
-            ensure!(
-                !path_only.split('/').any(|seg| seg == ".."),
-                "mirror URL must not contain '..' traversal segments"
-            );
+            let prefix = "/gh/surfire/vela@update-feed/";
+            if path_only.to_ascii_lowercase().len() <= prefix.len() {
+                return Err(security_policy_err(
+                    "CDN feed URL must include a manifest filename under /gh/Surfire/Vela@update-feed/",
+                ));
+            }
+            Ok(parts)
+        }
+        FetchOriginPolicy::Mirror { host: allowed_host } => {
+            let parts = parse_https_parts(trimmed)?;
+            let is_mirror_host = parts.host.eq_ignore_ascii_case(allowed_host);
+            let is_direct_release = validate_release_url(trimmed, ReleaseUrlKind::Download).is_ok();
+            let is_pinned_raw_feed = is_pinned_raw_update_feed_url(trimmed);
+            if !(is_mirror_host || is_direct_release || is_pinned_raw_feed) {
+                return Err(security_policy_err(format!(
+                    "redirected mirror URL host '{}' is neither mirror '{}' nor pinned GitHub release/update-feed origin",
+                    parts.host, allowed_host
+                )));
+            }
+            let path_only = parts
+                .path_and_query
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&parts.path_and_query);
+            if path_only.len() <= 1
+                || path_only.contains('%')
+                || path_only.split('/').any(|seg| seg == ".." || seg == ".")
+            {
+                return Err(security_policy_err(
+                    "mirror URL must contain a non-empty path without percent-encoding or '.'/'..' traversal segments",
+                ));
+            }
+            if is_mirror_host && let Some(scheme_sep) = parts.path_and_query.find("://") {
+                let prefix_before = &parts.path_and_query[..scheme_sep];
+                let scheme_start = prefix_before.rfind('/').map(|i| i + 1).unwrap_or(0);
+                let embedded_url = &parts.path_and_query[scheme_start..];
+                if !embedded_url.starts_with("https://")
+                    || embedded_url["https://".len()..].contains("://")
+                {
+                    return Err(security_policy_err(
+                        "mirror embedded upstream URL must use a single https:// scheme",
+                    ));
+                }
+                if !(is_official_github_release_url(embedded_url)
+                    || is_pinned_raw_update_feed_url(embedded_url))
+                {
+                    return Err(security_policy_err(
+                        "mirror embedded upstream URL is not in pinned Vela GitHub release or update-feed allowlist",
+                    ));
+                }
+            }
             Ok(parts)
         }
         FetchOriginPolicy::LoopbackTest => validate_download_url(trimmed, true),
@@ -515,21 +642,24 @@ pub fn validate_url_for_policy(
 fn parse_https_parts(trimmed: &str) -> Result<ValidatedDownloadUrl> {
     let rest = trimmed
         .strip_prefix("https://")
-        .context("URL must use https://")?;
+        .ok_or_else(|| security_policy_err("URL must use https://"))?;
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
-    ensure!(
-        !authority.is_empty() && !authority.contains('@'),
-        "URL authority must be non-empty and must not contain userinfo"
-    );
+    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
+        return Err(security_policy_err(
+            "URL authority must be non-empty and must not contain userinfo or percent-encoding",
+        ));
+    }
     let (host, port) = match authority.split_once(':') {
         Some((h, "443")) => (h.to_string(), 443u16),
-        Some(_) => bail!("custom ports are not permitted"),
+        Some(_) => return Err(security_policy_err("custom ports are not permitted")),
         None => (authority.to_string(), 443u16),
     };
-    ensure!(!host.is_empty(), "URL missing host");
+    if host.is_empty() {
+        return Err(security_policy_err("URL missing host"));
+    }
     Ok(ValidatedDownloadUrl {
         is_https: true,
         host,
@@ -546,7 +676,9 @@ pub fn resolve_redirect_url(
     policy: &FetchOriginPolicy,
 ) -> Result<String> {
     let loc = location.trim();
-    ensure!(!loc.is_empty(), "empty redirect Location header");
+    if loc.is_empty() {
+        return Err(security_policy_err("empty redirect Location header"));
+    }
     let resolved = if loc.starts_with("https://") || loc.starts_with("http://") {
         loc.to_string()
     } else if loc.starts_with('/') {
@@ -558,7 +690,9 @@ pub fn resolve_redirect_url(
             format!("{scheme}://{}:{}{loc}", cur.host, cur.port)
         }
     } else {
-        bail!("unsupported relative redirect Location '{loc}'");
+        return Err(security_policy_err(format!(
+            "unsupported relative redirect Location '{loc}'"
+        )));
     };
     validate_url_for_policy(&resolved, policy)?;
     Ok(resolved)
@@ -583,6 +717,32 @@ pub fn normalize_sha256_hex(raw: &str) -> Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
+/// Validates and normalizes an Authenticode leaf certificate SHA-256 thumbprint
+/// (allowing optional `:` separators or whitespace, requiring 64 hex characters).
+pub fn normalize_signer_thumbprint(raw: &str) -> Result<String> {
+    let compact: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != ':')
+        .collect();
+    ensure!(
+        compact.len() == 64 && compact.bytes().all(|b| b.is_ascii_hexdigit()),
+        "signer_thumbprint must be 64 hexadecimal SHA-256 characters"
+    );
+    Ok(compact.to_ascii_lowercase())
+}
+
+/// Constant-time byte-slice equality comparison for cryptographic digests and certificate thumbprints.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Computes lowercase SHA-256 hex of an in-memory buffer via shared `vela-domain`.
 pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
     vela_domain::sha256_hex(bytes)
@@ -595,8 +755,8 @@ pub fn verify_manifest_ed25519_signature(
     manifest_bytes: &[u8],
     signature_encoded: &str,
 ) -> Result<()> {
-    verify_manifest_ed25519_encoded(public_key_encoded, manifest_bytes, signature_encoded)
-        .map_err(|err| anyhow::anyhow!("{err}"))
+    verify_manifest_ed25519_encoded(public_key_encoded, manifest_bytes, signature_encoded)?;
+    Ok(())
 }
 
 /// Verifies a raw 64-byte Ed25519 detached update manifest signature using a 32-byte public key.
@@ -605,8 +765,8 @@ pub fn verify_manifest_ed25519_raw(
     manifest_bytes: &[u8],
     signature_64: &[u8],
 ) -> Result<()> {
-    verify_manifest_ed25519(public_key_32, manifest_bytes, signature_64)
-        .map_err(|err| anyhow::anyhow!("{err}"))
+    verify_manifest_ed25519(public_key_32, manifest_bytes, signature_64)?;
+    Ok(())
 }
 
 /// Computes lowercase SHA-256 hex by streaming a file from disk (never buffers large installers).
@@ -654,23 +814,101 @@ pub fn verify_file_sha256(
     Ok(())
 }
 
-/// Verifies a PE file's Windows Authenticode signature via Win32 `WinVerifyTrust`.
-///
-/// Always frees `hWVTStateData` via `WTD_STATEACTION_CLOSE` regardless of verification result.
-pub fn verify_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus> {
+/// Verifies a PE file's Windows Authenticode signature via Win32 `WinVerifyTrust` and, when valid,
+/// extracts the verified leaf signer certificate's lowercase SHA-256 thumbprint BEFORE releasing
+/// `hWVTStateData` via `WTD_STATEACTION_CLOSE` (zero TOCTOU between verification and cert read).
+pub fn verify_authenticode_signature_with_thumbprint(
+    path: &Path,
+) -> Result<(AuthenticodeStatus, Option<String>)> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Foundation::{GetLastError, HANDLE, HWND, TRUST_E_NOSIGNATURE};
-        use windows::Win32::Security::WinTrust::{
-            WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-            WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
-            WTD_UI_NONE, WinVerifyTrust,
+        use windows::Win32::Foundation::{
+            FreeLibrary, GetLastError, HANDLE, HMODULE, HWND, TRUST_E_NOSIGNATURE,
         };
-        use windows_core::PCWSTR;
+        use windows::Win32::Security::WinTrust::{
+            CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+            WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE,
+            WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvCertFromChain, WinVerifyTrust,
+        };
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        use windows::core::{BOOL, PCWSTR, s, w};
 
         const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001_u32 as i32;
         const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003_u32 as i32;
+
+        struct WinTrustLibGuard(HMODULE);
+        impl Drop for WinTrustLibGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = FreeLibrary(self.0);
+                    }
+                }
+            }
+        }
+
+        // `WTHelperProvDataFromStateData` and `WTHelperGetProvSignerFromChain` are resolved
+        // dynamically from System32 `wintrust.dll` so we extract the verified leaf signer cert
+        // directly from `hWVTStateData` (zero TOCTOU) without requiring extra `windows` crate
+        // Catalog/Sip features.
+        fn extract_leaf_signer_sha256_win32(state_data: HANDLE) -> Option<String> {
+            if state_data.is_invalid() {
+                return None;
+            }
+            let module =
+                unsafe { LoadLibraryExW(w!("wintrust.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                    .ok()?;
+            let _lib_guard = WinTrustLibGuard(module);
+            let prov_data_proc =
+                unsafe { GetProcAddress(module, s!("WTHelperProvDataFromStateData")) }?;
+            let prov_signer_proc =
+                unsafe { GetProcAddress(module, s!("WTHelperGetProvSignerFromChain")) }?;
+
+            type ProvDataFn = unsafe extern "system" fn(HANDLE) -> *mut core::ffi::c_void;
+            type ProvSignerFn = unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                u32,
+                BOOL,
+                u32,
+            ) -> *mut CRYPT_PROVIDER_SGNR;
+            let prov_data_fn: ProvDataFn = unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, ProvDataFn>(
+                    prov_data_proc,
+                )
+            };
+            let prov_signer_fn: ProvSignerFn = unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, ProvSignerFn>(
+                    prov_signer_proc,
+                )
+            };
+
+            let prov_data = unsafe { prov_data_fn(state_data) };
+            if prov_data.is_null() {
+                return None;
+            }
+            let signer = unsafe { prov_signer_fn(prov_data, 0, BOOL(0), 0) };
+            if signer.is_null() {
+                return None;
+            }
+            let prov_cert = unsafe { WTHelperGetProvCertFromChain(signer, 0) };
+            if prov_cert.is_null() {
+                return None;
+            }
+            let cert_ctx = unsafe { (*prov_cert).pCert };
+            if cert_ctx.is_null() {
+                return None;
+            }
+            let pb = unsafe { (*cert_ctx).pbCertEncoded };
+            let cb = unsafe { (*cert_ctx).cbCertEncoded } as usize;
+            if pb.is_null() || cb == 0 || cb > 256 * 1024 {
+                return None;
+            }
+            let der = unsafe { std::slice::from_raw_parts(pb, cb) };
+            Some(sha256_hex_bytes(der))
+        }
 
         ensure!(
             path.is_file(),
@@ -705,6 +943,11 @@ pub fn verify_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus> 
         let status =
             unsafe { WinVerifyTrust(invalid_hwnd, &mut action_guid, (&raw mut trust_data).cast()) };
         let last_err = unsafe { GetLastError().0 as i32 };
+        let leaf_thumbprint = if status == 0 {
+            extract_leaf_signer_sha256_win32(trust_data.hWVTStateData)
+        } else {
+            None
+        };
 
         // Always release WinTrust state data before returning.
         trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
@@ -712,21 +955,21 @@ pub fn verify_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus> 
             unsafe { WinVerifyTrust(invalid_hwnd, &mut action_guid, (&raw mut trust_data).cast()) };
 
         if status == 0 {
-            Ok(AuthenticodeStatus::Valid)
+            Ok((AuthenticodeStatus::Valid, leaf_thumbprint))
         } else if status == TRUST_E_NOSIGNATURE.0
             && (last_err == 0
                 || last_err == TRUST_E_NOSIGNATURE.0
                 || last_err == TRUST_E_SUBJECT_FORM_UNKNOWN
                 || last_err == TRUST_E_PROVIDER_UNKNOWN)
         {
-            Ok(AuthenticodeStatus::Unsigned)
+            Ok((AuthenticodeStatus::Unsigned, None))
         } else {
             let code = if status == TRUST_E_NOSIGNATURE.0 && last_err != 0 {
                 last_err
             } else {
                 status
             };
-            Ok(AuthenticodeStatus::Invalid { status_code: code })
+            Ok((AuthenticodeStatus::Invalid { status_code: code }, None))
         }
     }
     #[cfg(not(windows))]
@@ -736,12 +979,20 @@ pub fn verify_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus> 
             "Authenticode target file does not exist: {}",
             path.display()
         );
-        Ok(AuthenticodeStatus::Unsupported)
+        Ok((AuthenticodeStatus::Unsupported, None))
     }
 }
 
+/// Verifies a PE file's Windows Authenticode signature via Win32 `WinVerifyTrust`.
+///
+/// Always frees `hWVTStateData` via `WTD_STATEACTION_CLOSE` regardless of verification result.
+pub fn verify_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus> {
+    verify_authenticode_signature_with_thumbprint(path).map(|(status, _)| status)
+}
+
 /// Verifies a downloaded installer binary against `manifest` (SHA-256 + expected size) and
-/// Win32 Authenticode (`WinVerifyTrust`).
+/// Win32 Authenticode (`WinVerifyTrust`), enforcing constant-time leaf certificate SHA-256
+/// thumbprint equality whenever `manifest.signer_thumbprint` is populated.
 ///
 /// Always rejects corrupted/untrusted Authenticode signatures; when `require_authenticode` is
 /// `true` or `manifest.signer_thumbprint` is populated, unsigned binaries are also rejected.
@@ -750,13 +1001,50 @@ pub fn verify_downloaded_installer(
     manifest: &WindowsReleaseManifest,
     require_authenticode: bool,
 ) -> Result<AuthenticodeStatus> {
+    verify_downloaded_installer_with_auth_probe(
+        path,
+        manifest,
+        require_authenticode,
+        verify_authenticode_signature_with_thumbprint,
+    )
+}
+
+/// Injectable core of [`verify_downloaded_installer`] allowing host-side unit tests to verify
+/// constant-time Authenticode leaf thumbprint pinning across all platforms.
+pub fn verify_downloaded_installer_with_auth_probe<F>(
+    path: &Path,
+    manifest: &WindowsReleaseManifest,
+    require_authenticode: bool,
+    auth_probe: F,
+) -> Result<AuthenticodeStatus>
+where
+    F: FnOnce(&Path) -> Result<(AuthenticodeStatus, Option<String>)>,
+{
     let expected_size = (manifest.size > 0).then_some(manifest.size);
     verify_file_sha256(path, &manifest.sha256, expected_size)?;
 
-    let must_be_signed = require_authenticode || manifest.signer_thumbprint.is_some();
-    let auth = verify_authenticode_signature(path)?;
+    let pinned_thumbprint = match manifest.signer_thumbprint.as_deref() {
+        Some(raw) => Some(normalize_signer_thumbprint(raw)?),
+        None => None,
+    };
+    let must_be_signed = require_authenticode || pinned_thumbprint.is_some();
+    let (auth, actual_thumbprint) = auth_probe(path)?;
     match auth {
-        AuthenticodeStatus::Valid => Ok(AuthenticodeStatus::Valid),
+        AuthenticodeStatus::Valid => {
+            if let Some(expected_tp) = pinned_thumbprint {
+                let actual_raw = actual_thumbprint.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Authenticode verification succeeded but leaf signer certificate thumbprint could not be extracted"
+                    )
+                })?;
+                let actual_tp = normalize_signer_thumbprint(&actual_raw)?;
+                ensure!(
+                    constant_time_eq(actual_tp.as_bytes(), expected_tp.as_bytes()),
+                    "installer Authenticode signer thumbprint mismatch"
+                );
+            }
+            Ok(AuthenticodeStatus::Valid)
+        }
         AuthenticodeStatus::Invalid { status_code } => {
             bail!(
                 "installer Authenticode verification failed with status 0x{:08x}",
@@ -921,15 +1209,25 @@ pub fn parse_and_verify_manifest(
     Ok(manifest)
 }
 
+enum DirectCheckFailure {
+    /// Transport/HTTP availability error (e.g. timeout, network failure, missing `.sig` 404,
+    /// or empty prerelease Releases API): MUST reject Tier 1 (never accept unsigned) and allow
+    /// failover to strictly signed CDN/mirrors.
+    Transport(anyhow::Error),
+    /// Cryptographic verification failure or URL/redirect policy violation: fail closed immediately.
+    Security(anyhow::Error),
+}
+
 fn check_for_updates_inner(
     current_version: &str,
     channel: UpdateChannel,
 ) -> Result<UpdateCheckOutcome> {
     // Concurrent Happy-Eyeballs race: Direct GitHub (4.5s/6s) vs Ed25519-signed jsDelivr CDN nodes.
-    // Whichever returns a valid verified outcome first wins immediately; any Ed25519 signature
-    // failure from Direct GitHub fails closed and is never bypassed.
+    // Whichever returns a valid cryptographically verified outcome first wins immediately; any
+    // typed security/policy or Ed25519 signature failure from Direct GitHub fails closed immediately
+    // and is never bypassed by Tier-2/3 fallback.
     enum RaceMsg {
-        Direct(Result<UpdateCheckOutcome>),
+        Direct(std::result::Result<UpdateCheckOutcome, DirectCheckFailure>),
         Cdn(Result<UpdateCheckOutcome>),
     }
 
@@ -966,11 +1264,10 @@ fn check_for_updates_inner(
                 }
                 return Ok(outcome);
             }
-            RaceMsg::Direct(Err(err)) => {
-                let lower = err.to_string().to_ascii_lowercase();
-                if lower.contains("signature") || lower.contains("ed25519") {
-                    return Err(err);
-                }
+            RaceMsg::Direct(Err(DirectCheckFailure::Security(sec_err))) => {
+                return Err(sec_err);
+            }
+            RaceMsg::Direct(Err(DirectCheckFailure::Transport(err))) => {
                 direct_err = Some(err);
             }
             RaceMsg::Cdn(Ok(outcome)) => {
@@ -985,8 +1282,9 @@ fn check_for_updates_inner(
         }
     }
 
-    // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519).
-    if let Ok(outcome) = check_signed_mirrors(current_version) {
+    // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519,
+    // channel-aware for both Stable and Prerelease `windows-prerelease.json`).
+    if let Ok(outcome) = check_signed_mirrors(current_version, channel) {
         if let Ok(mut guard) = route_state().lock() {
             guard.last_direct_succeeded = Some(false);
         }
@@ -997,47 +1295,141 @@ fn check_for_updates_inner(
         .unwrap_or_else(|| anyhow::anyhow!("update check timed out across GitHub and CDN feeds")))
 }
 
+#[cfg(test)]
+fn check_for_updates_with_fetcher<F>(
+    current_version: &str,
+    channel: UpdateChannel,
+    public_key_hex: &str,
+    mut fetch_bytes: F,
+) -> Result<UpdateCheckOutcome>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
+    // Tier 1: Direct GitHub Releases (strictly fail-closed Ed25519; zero silent unsigned fallback).
+    match check_direct_github_with_fetcher(
+        current_version,
+        channel,
+        public_key_hex,
+        &mut fetch_bytes,
+    ) {
+        Ok(outcome) => Ok(outcome),
+        Err(DirectCheckFailure::Security(sec_err)) => Err(sec_err),
+        Err(DirectCheckFailure::Transport(direct_err)) => {
+            // Tier 2: jsDelivr CDN signed `update-feed` branch (strictly fail-closed Ed25519).
+            if let Ok(outcome) = check_signed_cdn_feed_with_fetcher(
+                current_version,
+                channel,
+                public_key_hex,
+                &mut fetch_bytes,
+            ) {
+                return Ok(outcome);
+            }
+            // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519).
+            if let Ok(outcome) = check_signed_mirrors_with_fetcher(
+                current_version,
+                channel,
+                public_key_hex,
+                &mut fetch_bytes,
+            ) {
+                return Ok(outcome);
+            }
+            Err(direct_err)
+        }
+    }
+}
+
 fn check_direct_github(
     current_version: &str,
     channel: UpdateChannel,
-) -> Result<UpdateCheckOutcome> {
+) -> std::result::Result<UpdateCheckOutcome, DirectCheckFailure> {
+    let mut fetcher = |url: &str, max_bytes: usize, policy: &FetchOriginPolicy| {
+        http_get_bytes_with_policy(url, max_bytes, policy, DIRECT_PROBE_TIMEOUTS)
+    };
+    check_direct_github_with_fetcher(
+        current_version,
+        channel,
+        VELA_UPDATE_SIGNING_PUBKEY_HEX,
+        &mut fetcher,
+    )
+}
+
+fn check_direct_github_with_fetcher<F>(
+    current_version: &str,
+    channel: UpdateChannel,
+    public_key_hex: &str,
+    fetch_bytes: &mut F,
+) -> std::result::Result<UpdateCheckOutcome, DirectCheckFailure>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
     let manifest_url = match channel {
         UpdateChannel::Stable => DEFAULT_UPDATE_FEED_URL.to_string(),
         UpdateChannel::Prerelease => {
-            let api_bytes = http_get_bytes_with_policy(
+            let api_bytes = fetch_bytes(
                 DEFAULT_RELEASES_API_URL,
                 1024 * 1024,
                 &FetchOriginPolicy::DirectApi,
-                DIRECT_PROBE_TIMEOUTS,
-            )?;
-            match select_manifest_url_from_github_releases(&api_bytes, channel)? {
+            )
+            .map_err(|err| {
+                if is_security_policy_error(&err) {
+                    DirectCheckFailure::Security(err)
+                } else {
+                    DirectCheckFailure::Transport(err)
+                }
+            })?;
+            match select_manifest_url_from_github_releases(&api_bytes, channel)
+                .map_err(DirectCheckFailure::Security)?
+            {
                 Some(url) => url,
-                None => DEFAULT_UPDATE_FEED_URL.to_string(),
+                None => {
+                    return Err(DirectCheckFailure::Transport(anyhow::anyhow!(
+                        "GitHub Releases API returned no matching Windows manifest asset for prerelease channel"
+                    )));
+                }
             }
         }
     };
-    let manifest_bytes = http_get_bytes_with_policy(
+    let manifest_bytes = fetch_bytes(
         &manifest_url,
         MAX_MANIFEST_BYTES,
         &FetchOriginPolicy::DirectDownload,
-        DIRECT_PROBE_TIMEOUTS,
-    )?;
-    let sig_url = format!("{manifest_url}.sig");
-    let detached_sig = http_get_bytes_with_policy(
-        &sig_url,
-        MAX_SIGNATURE_BYTES,
-        &FetchOriginPolicy::DirectDownload,
-        DIRECT_PROBE_TIMEOUTS,
     )
-    .ok();
-    let require_sig = detached_sig.is_some();
+    .map_err(|err| {
+        if is_security_policy_error(&err) {
+            DirectCheckFailure::Security(err)
+        } else {
+            DirectCheckFailure::Transport(err)
+        }
+    })?;
+    let sig_url = format!("{manifest_url}.sig");
+    let detached_sig =
+        fetch_bytes(
+            &sig_url,
+            MAX_SIGNATURE_BYTES,
+            &FetchOriginPolicy::DirectDownload,
+        )
+        .map_err(|err| {
+            if is_security_policy_error(&err) {
+                DirectCheckFailure::Security(err)
+            } else {
+                DirectCheckFailure::Transport(err.context(
+                    "direct GitHub detached .sig fetch failed (refusing unsigned manifest)",
+                ))
+            }
+        })?;
     let manifest = parse_and_verify_manifest(
         &manifest_bytes,
-        detached_sig.as_deref(),
-        VELA_UPDATE_SIGNING_PUBKEY_HEX,
-        require_sig,
+        Some(&detached_sig),
+        public_key_hex,
+        true,
         false,
-    )?;
+    )
+    .map_err(DirectCheckFailure::Security)?;
+    if !is_official_github_release_url(&manifest.url) {
+        return Err(DirectCheckFailure::Security(security_policy_err(
+            "direct GitHub manifest download URL is not official GitHub release origin",
+        )));
+    }
     Ok(evaluate_manifest(current_version, manifest))
 }
 
@@ -1068,11 +1460,86 @@ fn check_signed_cdn_feed_from_base(
         true,
         false,
     )?;
-    ensure!(
-        is_official_github_release_url(&manifest.url),
-        "CDN manifest download URL is not official GitHub"
-    );
+    if !is_official_github_release_url(&manifest.url) {
+        return Err(security_policy_err(
+            "CDN manifest download URL is not official GitHub",
+        ));
+    }
     Ok(evaluate_manifest(current_version, manifest))
+}
+
+#[cfg(test)]
+fn check_signed_cdn_feed_with_fetcher<F>(
+    current_version: &str,
+    channel: UpdateChannel,
+    public_key_hex: &str,
+    fetch_bytes: &mut F,
+) -> Result<UpdateCheckOutcome>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
+    let file_name = format!("windows-{}.json", channel.as_str());
+    let mut last_err = anyhow::anyhow!("no jsDelivr CDN feed succeeded");
+    for base in UPDATE_FEED_CDN_BASES {
+        let manifest_url = format!("{base}{file_name}");
+        let sig_url = format!("{base}{file_name}.sig");
+        let Ok(manifest_bytes) = fetch_bytes(
+            &manifest_url,
+            MAX_MANIFEST_BYTES,
+            &FetchOriginPolicy::CdnFeed,
+        ) else {
+            continue;
+        };
+        let Ok(sig_bytes) = fetch_bytes(&sig_url, MAX_SIGNATURE_BYTES, &FetchOriginPolicy::CdnFeed)
+        else {
+            continue;
+        };
+        match parse_and_verify_manifest(
+            &manifest_bytes,
+            Some(&sig_bytes),
+            public_key_hex,
+            true,
+            false,
+        ) {
+            Ok(manifest) if is_official_github_release_url(&manifest.url) => {
+                return Ok(evaluate_manifest(current_version, manifest));
+            }
+            Ok(_) => {
+                last_err = security_policy_err("CDN manifest download URL is not official GitHub");
+            }
+            Err(err) => {
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(test)]
+fn resolve_github_mirrors_with_fetcher<F>(public_key_hex: &str, fetch_bytes: &mut F) -> Vec<String>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
+    for base in UPDATE_FEED_CDN_BASES {
+        let mirrors_url = format!("{base}mirrors.json");
+        let sig_url = format!("{base}mirrors.json.sig");
+        if let Ok(data) = fetch_bytes(
+            &mirrors_url,
+            MAX_MIRRORS_JSON_BYTES,
+            &FetchOriginPolicy::CdnFeed,
+        ) && let Ok(sig_bytes) =
+            fetch_bytes(&sig_url, MAX_SIGNATURE_BYTES, &FetchOriginPolicy::CdnFeed)
+            && let Ok(sig_text) = std::str::from_utf8(&sig_bytes)
+            && verify_manifest_ed25519_signature(public_key_hex, &data, sig_text).is_ok()
+            && let Ok(parsed) = parse_mirrors_manifest(&data)
+        {
+            return parsed;
+        }
+    }
+    DEFAULT_GITHUB_MIRROR_PREFIXES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 /// Resolves validated HTTPS GitHub mirrors: prefers Ed25519-signed `mirrors.json` via concurrent
@@ -1131,44 +1598,84 @@ pub fn resolve_github_mirrors() -> Vec<String> {
         .collect()
 }
 
-fn check_signed_mirrors(current_version: &str) -> Result<UpdateCheckOutcome> {
+fn check_signed_mirrors(
+    current_version: &str,
+    channel: UpdateChannel,
+) -> Result<UpdateCheckOutcome> {
     let mirrors = resolve_github_mirrors();
-    let direct_sig_url = format!("{DEFAULT_UPDATE_FEED_URL}.sig");
+    let mut fetcher = |url: &str, max_bytes: usize, policy: &FetchOriginPolicy| {
+        http_get_bytes_with_policy(url, max_bytes, policy, CDN_PROBE_TIMEOUTS)
+    };
+    check_signed_mirrors_with_mirrors_and_fetcher(
+        current_version,
+        channel,
+        VELA_UPDATE_SIGNING_PUBKEY_HEX,
+        &mirrors,
+        &mut fetcher,
+    )
+}
+
+#[cfg(test)]
+fn check_signed_mirrors_with_fetcher<F>(
+    current_version: &str,
+    channel: UpdateChannel,
+    public_key_hex: &str,
+    fetch_bytes: &mut F,
+) -> Result<UpdateCheckOutcome>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
+    let mirrors = resolve_github_mirrors_with_fetcher(public_key_hex, fetch_bytes);
+    check_signed_mirrors_with_mirrors_and_fetcher(
+        current_version,
+        channel,
+        public_key_hex,
+        &mirrors,
+        fetch_bytes,
+    )
+}
+
+fn check_signed_mirrors_with_mirrors_and_fetcher<F>(
+    current_version: &str,
+    channel: UpdateChannel,
+    public_key_hex: &str,
+    mirrors: &[String],
+    fetch_bytes: &mut F,
+) -> Result<UpdateCheckOutcome>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
+    let target_feed_url = match channel {
+        UpdateChannel::Stable => DEFAULT_UPDATE_FEED_URL,
+        UpdateChannel::Prerelease => PRERELEASE_UPDATE_FEED_RAW_URL,
+    };
+    let target_sig_url = format!("{target_feed_url}.sig");
     let mut last_err = anyhow::anyhow!("all mirror sources failed verification");
     for prefix in mirrors {
-        let Ok(mirrored_manifest) = apply_github_mirror_prefix(&prefix, DEFAULT_UPDATE_FEED_URL)
+        let Ok(mirrored_manifest) = apply_mirror_prefix_for_update_url(prefix, target_feed_url)
         else {
             continue;
         };
-        let Ok(mirrored_sig) = apply_github_mirror_prefix(&prefix, &direct_sig_url) else {
+        let Ok(mirrored_sig) = apply_mirror_prefix_for_update_url(prefix, &target_sig_url) else {
             continue;
         };
-        let Ok(parsed_prefix) = parse_https_parts(&prefix) else {
+        let Ok(parsed_prefix) = parse_https_parts(prefix) else {
             continue;
         };
         let policy = FetchOriginPolicy::Mirror {
             host: parsed_prefix.host,
         };
-        let Ok(manifest_bytes) = http_get_bytes_with_policy(
-            &mirrored_manifest,
-            MAX_MANIFEST_BYTES,
-            &policy,
-            CDN_PROBE_TIMEOUTS,
-        ) else {
+        let Ok(manifest_bytes) = fetch_bytes(&mirrored_manifest, MAX_MANIFEST_BYTES, &policy)
+        else {
             continue;
         };
-        let Ok(sig_bytes) = http_get_bytes_with_policy(
-            &mirrored_sig,
-            MAX_SIGNATURE_BYTES,
-            &policy,
-            CDN_PROBE_TIMEOUTS,
-        ) else {
+        let Ok(sig_bytes) = fetch_bytes(&mirrored_sig, MAX_SIGNATURE_BYTES, &policy) else {
             continue;
         };
         match parse_and_verify_manifest(
             &manifest_bytes,
             Some(&sig_bytes),
-            VELA_UPDATE_SIGNING_PUBKEY_HEX,
+            public_key_hex,
             true,
             false,
         ) {
@@ -1176,7 +1683,7 @@ fn check_signed_mirrors(current_version: &str) -> Result<UpdateCheckOutcome> {
                 return Ok(evaluate_manifest(current_version, manifest));
             }
             Ok(_) => {
-                last_err = anyhow::anyhow!("mirror manifest URL is not official GitHub");
+                last_err = security_policy_err("mirror manifest URL is not official GitHub");
             }
             Err(err) => {
                 last_err = err;
@@ -1184,6 +1691,37 @@ fn check_signed_mirrors(current_version: &str) -> Result<UpdateCheckOutcome> {
         }
     }
     Err(last_err)
+}
+
+/// Allocates an unpredictable exclusive staging file alongside `final_path` using
+/// `config::generate_hardened_temp_path`, `create_new(true)`, and `FILE_FLAG_OPEN_REPARSE_POINT`
+/// on Windows (preventing symlink/junction pre-creation hijacks).
+pub fn create_hardened_staging_file(final_path: &Path) -> Result<(File, PathBuf)> {
+    crate::config::reject_if_reparse_point(final_path)?;
+    for _ in 0..16 {
+        let candidate = crate::config::generate_hardened_temp_path(final_path);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to create hardened installer staging file {}",
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!("failed to allocate unique installer staging file after 16 attempts")
 }
 
 fn rank_candidates_by_live_probe(candidates: Vec<DownloadCandidate>) -> Vec<DownloadCandidate> {
@@ -1249,18 +1787,87 @@ fn rank_candidates_by_live_probe(candidates: Vec<DownloadCandidate>) -> Vec<Down
 }
 
 /// Downloads the Windows installer with route-aware live mirror probing, streaming throughput/stall
-/// watchdog failover, and strict SHA-256 (+ size + Win32 Authenticode) verification before moving
-/// atomically into `dest_dir`.
+/// watchdog failover, hardened exclusive temp staging (`create_new` + `FILE_FLAG_OPEN_REPARSE_POINT`),
+/// strict SHA-256 (+ size + Win32 Authenticode + pinned `signer_thumbprint`) verification, and
+/// atomic finalization (`replace_file_atomic`) into `dest_dir`.
 pub fn download_and_verify_installer(
     manifest: &WindowsReleaseManifest,
     dest_dir: &Path,
 ) -> Result<(PathBuf, AuthenticodeStatus)> {
+    let (prefer_mirrors, last_fastest) = route_state()
+        .lock()
+        .map(|g| {
+            (
+                g.last_direct_succeeded == Some(false),
+                g.last_fastest_mirror.clone(),
+            )
+        })
+        .unwrap_or((false, None));
+    download_and_verify_installer_inner(
+        manifest,
+        dest_dir,
+        prefer_mirrors,
+        last_fastest.as_deref(),
+        true,
+        http_download_into_file_with_policy,
+        resolve_github_mirrors,
+        rank_candidates_by_live_probe,
+        |path, m| verify_downloaded_installer(path, m, false),
+    )
+}
+
+#[cfg(test)]
+fn download_and_verify_installer_with_ops<D, M, V>(
+    manifest: &WindowsReleaseManifest,
+    dest_dir: &Path,
+    mut downloader: D,
+    mirror_resolver: M,
+    verifier: V,
+) -> Result<(PathBuf, AuthenticodeStatus)>
+where
+    D: FnMut(&str, &mut File, u64, &FetchOriginPolicy) -> Result<()>,
+    M: FnMut() -> Vec<String>,
+    V: FnMut(&Path, &WindowsReleaseManifest) -> Result<AuthenticodeStatus>,
+{
+    download_and_verify_installer_inner(
+        manifest,
+        dest_dir,
+        false,
+        None,
+        false,
+        |url, file, max_bytes, policy, _enforce_min_throughput| {
+            downloader(url, file, max_bytes, policy)
+        },
+        mirror_resolver,
+        |candidates| candidates,
+        verifier,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_and_verify_installer_inner<D, M, P, V>(
+    manifest: &WindowsReleaseManifest,
+    dest_dir: &Path,
+    prefer_mirrors: bool,
+    last_fastest_mirror: Option<&str>,
+    update_route_cache: bool,
+    mut downloader: D,
+    mut mirror_resolver: M,
+    mut probe_ranker: P,
+    mut verifier: V,
+) -> Result<(PathBuf, AuthenticodeStatus)>
+where
+    D: FnMut(&str, &mut File, u64, &FetchOriginPolicy, bool) -> Result<()>,
+    M: FnMut() -> Vec<String>,
+    P: FnMut(Vec<DownloadCandidate>) -> Vec<DownloadCandidate>,
+    V: FnMut(&Path, &WindowsReleaseManifest) -> Result<AuthenticodeStatus>,
+{
     ensure!(
         validate_download_url(&manifest.url, false).is_ok(),
         "refusing untrusted installer URL"
     );
-    fs::create_dir_all(dest_dir)
-        .with_context(|| format!("failed to create updates dir {}", dest_dir.display()))?;
+    crate::config::ensure_safe_directory_no_reparse(dest_dir)
+        .with_context(|| format!("unsafe updates directory {}", dest_dir.display()))?;
 
     let safe_ver: String = manifest
         .version
@@ -1274,34 +1881,17 @@ pub fn download_and_verify_installer(
         })
         .collect();
     let final_path = dest_dir.join(format!("Vela-{safe_ver}-win64-setup.exe"));
-    let part_path = dest_dir.join(format!(
-        "Vela-{safe_ver}-win64-setup.{}.part",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&part_path);
+    crate::config::reject_if_reparse_point(&final_path)?;
 
-    let (prefer_mirrors, last_fastest) = route_state()
-        .lock()
-        .map(|g| {
-            (
-                g.last_direct_succeeded == Some(false),
-                g.last_fastest_mirror.clone(),
-            )
-        })
-        .unwrap_or((false, None));
     let mirrors = if is_official_github_release_url(&manifest.url) {
-        resolve_github_mirrors()
+        mirror_resolver()
     } else {
         Vec::new()
     };
-    let initial_candidates = build_download_candidates(
-        &manifest.url,
-        &mirrors,
-        prefer_mirrors,
-        last_fastest.as_deref(),
-    );
+    let initial_candidates =
+        build_download_candidates(&manifest.url, &mirrors, prefer_mirrors, last_fastest_mirror);
     let candidates = if prefer_mirrors && initial_candidates.len() > 1 {
-        rank_candidates_by_live_probe(initial_candidates)
+        probe_ranker(initial_candidates)
     } else {
         initial_candidates
     };
@@ -1309,24 +1899,34 @@ pub fn download_and_verify_installer(
     let mut last_err: Option<anyhow::Error> = None;
     for (idx, cand) in candidates.iter().enumerate() {
         let has_more = idx + 1 < candidates.len();
-        let _ = fs::remove_file(&part_path);
-        if let Err(err) = http_download_file_with_policy(
-            &cand.url,
-            &part_path,
-            MAX_INSTALLER_BYTES,
-            &cand.policy,
-            has_more,
-        ) {
+        let (mut staged_file, part_path) = create_hardened_staging_file(&final_path)?;
+        let dl_res = (|| -> Result<()> {
+            downloader(
+                &cand.url,
+                &mut staged_file,
+                MAX_INSTALLER_BYTES,
+                &cand.policy,
+                has_more,
+            )?;
+            staged_file.flush()?;
+            staged_file.sync_all()?;
+            Ok(())
+        })();
+        drop(staged_file);
+        if let Err(err) = dl_res {
             let _ = fs::remove_file(&part_path);
             last_err = Some(err);
             continue;
         }
-        match verify_downloaded_installer(&part_path, manifest, false) {
+        match verifier(&part_path, manifest) {
             Ok(status) => {
-                let _ = fs::remove_file(&final_path);
-                fs::rename(&part_path, &final_path)
-                    .context("failed to finalize verified installer")?;
-                if let Ok(mut guard) = route_state().lock() {
+                if let Err(err) = crate::config::replace_file_atomic(&part_path, &final_path)
+                    .context("failed to atomically finalize verified installer")
+                {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(err);
+                }
+                if update_route_cache && let Ok(mut guard) = route_state().lock() {
                     guard.last_direct_succeeded = Some(cand.is_direct);
                     if let Some(prefix) = &cand.mirror_prefix {
                         guard.last_fastest_mirror = Some(prefix.clone());
@@ -1464,7 +2064,9 @@ where
         .context("WinHttpQueryHeaders(STATUS_CODE)")?;
 
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            ensure!(hop < MAX_REDIRECT_HOPS, "too many HTTP redirects");
+            if hop >= MAX_REDIRECT_HOPS {
+                return Err(security_policy_err("too many HTTP redirects"));
+            }
             let mut loc_bytes: u32 = 0;
             let mut loc_idx: u32 = 0;
             let _ = unsafe {
@@ -1477,10 +2079,11 @@ where
                     &mut loc_idx,
                 )
             };
-            ensure!(
-                loc_bytes > 0 && loc_bytes <= 8192,
-                "redirect missing valid Location header"
-            );
+            if loc_bytes == 0 || loc_bytes > 8192 {
+                return Err(security_policy_err(
+                    "redirect missing valid Location header",
+                ));
+            }
             let mut wide = vec![0u16; (loc_bytes as usize / 2) + 1];
             loc_idx = 0;
             unsafe {
@@ -1535,7 +2138,7 @@ where
         }
         return Ok(());
     }
-    bail!("too many HTTP redirects")
+    Err(security_policy_err("too many HTTP redirects"))
 }
 
 #[cfg(windows)]
@@ -1573,15 +2176,13 @@ fn http_probe_sample_with_policy(
 }
 
 #[cfg(windows)]
-fn http_download_file_with_policy(
+fn http_download_into_file_with_policy(
     url: &str,
-    dest_path: &Path,
+    file: &mut File,
     max_bytes: u64,
     policy: &FetchOriginPolicy,
     enforce_min_throughput: bool,
 ) -> Result<()> {
-    let mut file = File::create(dest_path)
-        .with_context(|| format!("failed to create download file {}", dest_path.display()))?;
     let mut total = 0u64;
     let started = Instant::now();
     let mut watchdog = DownloadSpeedWatchdog::new(0, enforce_min_throughput);
@@ -1598,7 +2199,6 @@ fn http_download_file_with_policy(
         }
         Ok(true)
     })?;
-    file.sync_all()?;
     Ok(())
 }
 
@@ -1623,9 +2223,9 @@ fn http_probe_sample_with_policy(
 }
 
 #[cfg(not(windows))]
-fn http_download_file_with_policy(
+fn http_download_into_file_with_policy(
     _url: &str,
-    _dest_path: &Path,
+    _file: &mut File,
     _max_bytes: u64,
     _policy: &FetchOriginPolicy,
     _enforce_min_throughput: bool,
@@ -1911,6 +2511,399 @@ mod tests {
         assert!(
             parse_and_verify_manifest(&tampered, Some(sig.as_bytes()), &pub_hex, true, false)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn verify_downloaded_installer_enforces_constant_time_signer_thumbprint() {
+        let dir = std::env::temp_dir().join(format!("vela-upd-thumbprint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("Vela-0.7.0-win64-setup.exe");
+        let body = b"signed-pe-payload";
+        fs::write(&file_path, body).unwrap();
+        let sha = sha256_hex_bytes(body);
+        let expected_tp = "11".repeat(32);
+        let wrong_tp = "22".repeat(32);
+
+        let manifest = WindowsReleaseManifest {
+            version: "0.7.0".to_string(),
+            build: "1".to_string(),
+            url: "https://github.com/Surfire/Vela/releases/download/v0.7.0/Vela-0.7.0-win64-setup.exe"
+                .to_string(),
+            sha256: sha,
+            size: body.len() as u64,
+            notes: String::new(),
+            min_windows: None,
+            signature: None,
+            signer_thumbprint: Some(expected_tp.to_ascii_uppercase()),
+        };
+
+        // Trusted-CA valid Authenticode signature with MISMATCHED leaf thumbprint MUST fail!
+        let mismatch =
+            verify_downloaded_installer_with_auth_probe(&file_path, &manifest, false, |_| {
+                Ok((AuthenticodeStatus::Valid, Some(wrong_tp.clone())))
+            });
+        assert!(mismatch.is_err());
+
+        // Missing extracted thumbprint when manifest pins signer_thumbprint MUST fail!
+        let missing_tp =
+            verify_downloaded_installer_with_auth_probe(&file_path, &manifest, false, |_| {
+                Ok((AuthenticodeStatus::Valid, None))
+            });
+        assert!(missing_tp.is_err());
+
+        // Matching leaf thumbprint (case/colon-normalized, constant-time compared) succeeds!
+        let matched =
+            verify_downloaded_installer_with_auth_probe(&file_path, &manifest, false, |_| {
+                Ok((AuthenticodeStatus::Valid, Some(expected_tp.clone())))
+            })
+            .unwrap();
+        assert_eq!(matched, AuthenticodeStatus::Valid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_direct_github_fails_closed_on_missing_sig_and_fails_over_to_signed_cdn() {
+        let (signer, _) = vela_domain::Ed25519SigningKey::generate().unwrap();
+        let pub_hex = signer.public_key_hex();
+        let manifest_bytes = br#"{"version":"0.9.0","url":"https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-0.9.0-win64-setup.exe","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}"#;
+        let valid_sig = signer.sign_base64(manifest_bytes).into_bytes();
+        let mut bad_sig = valid_sig.clone();
+        bad_sig[0] = if bad_sig[0] == b'A' { b'B' } else { b'A' };
+
+        // 1. Direct GitHub `.sig` returns 404 AND CDN/mirrors unavailable -> MUST return Err
+        //    (NEVER silently accept unsigned manifest!).
+        let err_404 = check_for_updates_with_fetcher(
+            "0.6.1",
+            UpdateChannel::Stable,
+            &pub_hex,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(manifest_bytes.to_vec())
+                } else {
+                    bail!("update endpoint returned HTTP 404")
+                }
+            },
+        );
+        assert!(err_404.is_err());
+
+        // 2. Direct GitHub `.sig` returns 404 -> fails over cleanly to signed Tier 2 CDN!
+        let cdn_url = format!("{}windows-stable.json", UPDATE_FEED_CDN_BASES[0]);
+        let cdn_sig_url = format!("{cdn_url}.sig");
+        let failover = check_for_updates_with_fetcher(
+            "0.6.1",
+            UpdateChannel::Stable,
+            &pub_hex,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(manifest_bytes.to_vec())
+                } else if url == format!("{DEFAULT_UPDATE_FEED_URL}.sig") {
+                    bail!("update endpoint returned HTTP 404")
+                } else if url == cdn_url {
+                    Ok(manifest_bytes.to_vec())
+                } else if url == cdn_sig_url {
+                    Ok(valid_sig.clone())
+                } else {
+                    bail!("unexpected url {url}")
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            failover,
+            UpdateCheckOutcome::Available { manifest } if manifest.version == "0.9.0"
+        ));
+
+        // 3. Direct GitHub `.sig` is tampered/invalid -> fails closed immediately (no CDN bypass!).
+        let mut cdn_called = false;
+        let tampered_res = check_for_updates_with_fetcher(
+            "0.6.1",
+            UpdateChannel::Stable,
+            &pub_hex,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(manifest_bytes.to_vec())
+                } else if url == format!("{DEFAULT_UPDATE_FEED_URL}.sig") {
+                    Ok(bad_sig.clone())
+                } else {
+                    cdn_called = true;
+                    Ok(manifest_bytes.to_vec())
+                }
+            },
+        );
+        assert!(tampered_res.is_err());
+        assert!(
+            !cdn_called,
+            "Invalid cryptographic signature must fail closed without falling back"
+        );
+    }
+
+    #[test]
+    fn download_and_verify_stages_atomically_with_hardened_temp_file() {
+        let dir = std::env::temp_dir().join(format!("vela-upd-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"new-verified-installer-bytes";
+        let sha = sha256_hex_bytes(payload);
+        let manifest = WindowsReleaseManifest {
+            version: "0.9.1".to_string(),
+            build: "1".to_string(),
+            url: "https://github.com/Surfire/Vela/releases/download/v0.9.1/Vela-0.9.1-win64-setup.exe"
+                .to_string(),
+            sha256: sha,
+            size: payload.len() as u64,
+            notes: String::new(),
+            min_windows: None,
+            signature: None,
+            signer_thumbprint: None,
+        };
+
+        // Pre-populate old final_path to verify failed verification preserves it & leaves no temp files.
+        let expected_final = dir.join("Vela-0.9.1-win64-setup.exe");
+        fs::write(&expected_final, b"existing-good").unwrap();
+
+        let bad_res = download_and_verify_installer_with_ops(
+            &manifest,
+            &dir,
+            |_, file, _, _| {
+                file.write_all(b"tampered-bytes")?;
+                Ok(())
+            },
+            Vec::new,
+            |p, m| {
+                verify_downloaded_installer_with_auth_probe(p, m, false, |_| {
+                    Ok((AuthenticodeStatus::Valid, None))
+                })
+            },
+        );
+        assert!(bad_res.is_err());
+        assert_eq!(fs::read(&expected_final).unwrap(), b"existing-good");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Successful download stages in unpredictable non-PID temp file and atomically replaces final_path.
+        let mut saw_staged_path = PathBuf::new();
+        let (final_path, status) = download_and_verify_installer_with_ops(
+            &manifest,
+            &dir,
+            |_, file, _, _| {
+                file.write_all(payload)?;
+                Ok(())
+            },
+            Vec::new,
+            |p, m| {
+                saw_staged_path = p.to_path_buf();
+                verify_downloaded_installer_with_auth_probe(p, m, false, |_| {
+                    Ok((AuthenticodeStatus::Valid, None))
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(final_path, expected_final);
+        assert_eq!(status, AuthenticodeStatus::Valid);
+        assert_eq!(fs::read(&final_path).unwrap(), payload);
+        let staged_name = saw_staged_path.file_name().unwrap().to_string_lossy();
+        assert!(staged_name.ends_with(".tmp"));
+        assert!(!staged_name.contains(&format!(".{}.part", std::process::id())));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_security_policy_errors_fail_closed_without_tier2_or_tier3_fallback() {
+        let (signer, _) = vela_domain::Ed25519SigningKey::generate().unwrap();
+        let pub_hex = signer.public_key_hex();
+
+        let bad_redirects: &[(&str, &str, FetchOriginPolicy)] = &[
+            (
+                DEFAULT_RELEASES_API_URL,
+                "https://api.github.com:8443/repos/Surfire/Vela/releases?per_page=10",
+                FetchOriginPolicy::DirectApi,
+            ),
+            (
+                DEFAULT_UPDATE_FEED_URL,
+                "https://github.com/Surfire/Vela/releases/%2e%2e/%2e%2e/EvilOrg/Repo/releases/download/v1/vela-update-windows.json",
+                FetchOriginPolicy::DirectDownload,
+            ),
+            (
+                DEFAULT_UPDATE_FEED_URL,
+                "https://evil.example.com/Surfire/Vela/releases/latest/download/vela-update-windows.json",
+                FetchOriginPolicy::DirectDownload,
+            ),
+        ];
+
+        for (origin_url, bad_target, policy) in bad_redirects {
+            let err = resolve_redirect_url(origin_url, bad_target, policy).unwrap_err();
+            assert!(
+                is_security_policy_error(&err),
+                "rejection for {bad_target} must be typed SecurityPolicyError or DomainError, got: {err:#}"
+            );
+
+            let mut fallback_invoked = false;
+            let channel = if *policy == FetchOriginPolicy::DirectApi {
+                UpdateChannel::Prerelease
+            } else {
+                UpdateChannel::Stable
+            };
+            let res =
+                check_for_updates_with_fetcher("0.6.1", channel, &pub_hex, |url, _, req_policy| {
+                    if *req_policy == FetchOriginPolicy::DirectApi
+                        || *req_policy == FetchOriginPolicy::DirectDownload
+                    {
+                        resolve_redirect_url(url, bad_target, req_policy)?;
+                        unreachable!()
+                    } else {
+                        fallback_invoked = true;
+                        bail!("fallback must never execute after typed security policy failure")
+                    }
+                });
+            assert!(
+                res.is_err(),
+                "security rejection for {bad_target} must fail closed"
+            );
+            assert!(
+                !fallback_invoked,
+                "Tier-2/3 fallback must NEVER run after typed security policy failure for {bad_target}"
+            );
+        }
+
+        // Also verify direct custom-port error via parse_https_parts / Mirror policy is typed.
+        let mirror_policy = FetchOriginPolicy::Mirror {
+            host: "gh-proxy.org".into(),
+        };
+        let mirror_port_err = validate_url_for_policy(
+            "https://gh-proxy.org:8443/https://github.com/Surfire/Vela/releases/latest/download/vela-update-windows.json",
+            &mirror_policy,
+        )
+        .unwrap_err();
+        assert!(is_security_policy_error(&mirror_port_err));
+
+        // Pinned raw update-feed redirects are allowed under Mirror policy; foreign raw repos fail closed.
+        assert!(
+            resolve_redirect_url(
+                "https://gh-proxy.org/https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json",
+                PRERELEASE_UPDATE_FEED_RAW_URL,
+                &mirror_policy,
+            )
+            .is_ok()
+        );
+        let evil_raw_err = resolve_redirect_url(
+            "https://gh-proxy.org/https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json",
+            "https://raw.githubusercontent.com/EvilOrg/Repo/update-feed/windows-prerelease.json",
+            &mirror_policy,
+        )
+        .unwrap_err();
+        assert!(is_security_policy_error(&evil_raw_err));
+
+        // Mirror host with spoofed embedded upstream URL or bare CDN prefix must fail closed.
+        for bad_mirror_url in [
+            "https://gh-proxy.org/https://github.com/EvilOrg/Vela/releases/download/v1/x.exe",
+            "https://gh-proxy.org/http://127.0.0.1/secret",
+            "https://gh-proxy.org/",
+        ] {
+            let err = validate_url_for_policy(bad_mirror_url, &mirror_policy).unwrap_err();
+            assert!(
+                is_security_policy_error(&err),
+                "spoofed mirror URL {bad_mirror_url} must fail with SecurityPolicyError"
+            );
+        }
+        let bare_cdn_err = validate_url_for_policy(
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/",
+            &FetchOriginPolicy::CdnFeed,
+        )
+        .unwrap_err();
+        assert!(is_security_policy_error(&bare_cdn_err));
+    }
+
+    #[test]
+    fn prerelease_empty_api_and_tier3_mirrors_route_to_windows_prerelease_json() {
+        let (signer, _) = vela_domain::Ed25519SigningKey::generate().unwrap();
+        let pub_hex = signer.public_key_hex();
+        let rc_manifest = br#"{"version":"0.7.0-rc.1","build":"9","url":"https://github.com/Surfire/Vela/releases/download/v0.7.0-rc.1/Vela-0.7.0-rc.1-win64-setup.exe","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}"#;
+        let rc_sig = signer.sign_base64(rc_manifest).into_bytes();
+
+        // 1. Tier-1 Prerelease Releases API has no matching Windows asset -> MUST NOT downgrade to
+        //    Stable DEFAULT_UPDATE_FEED_URL; MUST fail over to Tier-2 signed CDN windows-prerelease.json!
+        let cdn_pre_url = format!("{}windows-prerelease.json", UPDATE_FEED_CDN_BASES[0]);
+        let cdn_pre_sig = format!("{cdn_pre_url}.sig");
+        let mut requested_urls_cdn = Vec::new();
+        let cdn_outcome = check_for_updates_with_fetcher(
+            "0.6.1",
+            UpdateChannel::Prerelease,
+            &pub_hex,
+            |url, _, _| {
+                requested_urls_cdn.push(url.to_string());
+                if url == DEFAULT_RELEASES_API_URL {
+                    // Valid JSON release without Windows asset -> select_manifest_url returns Ok(None)
+                    Ok(br#"[{"tag_name":"v0.7.0-rc.1","draft":false,"prerelease":true,"assets":[]}]"#.to_vec())
+                } else if url == cdn_pre_url {
+                    Ok(rc_manifest.to_vec())
+                } else if url == cdn_pre_sig {
+                    Ok(rc_sig.clone())
+                } else {
+                    bail!("unexpected or unavailable url: {url}")
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            cdn_outcome,
+            UpdateCheckOutcome::Available { manifest } if manifest.version == "0.7.0-rc.1"
+        ));
+        assert!(
+            !requested_urls_cdn
+                .iter()
+                .any(|u| u.contains("vela-update-windows.json")),
+            "Prerelease empty API must NOT silently downgrade to Stable DEFAULT_UPDATE_FEED_URL"
+        );
+
+        // 2. Both Tier-1 (empty API) AND Tier-2 CDN fail -> Tier-3 signed mirrors MUST fetch
+        //    <mirror>https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json!
+        let expected_mirror_manifest = apply_mirror_prefix_for_update_url(
+            DEFAULT_GITHUB_MIRROR_PREFIXES[0],
+            PRERELEASE_UPDATE_FEED_RAW_URL,
+        )
+        .unwrap();
+        let expected_mirror_sig = format!("{expected_mirror_manifest}.sig");
+        assert!(expected_mirror_manifest.ends_with(PRERELEASE_UPDATE_FEED_RAW_URL));
+
+        let mut requested_urls_mirror = Vec::new();
+        let mirror_outcome = check_for_updates_with_fetcher(
+            "0.6.1",
+            UpdateChannel::Prerelease,
+            &pub_hex,
+            |url, _, policy| {
+                requested_urls_mirror.push(url.to_string());
+                if url == DEFAULT_RELEASES_API_URL {
+                    Ok(b"[]".to_vec())
+                } else if url == expected_mirror_manifest {
+                    validate_url_for_policy(url, policy)?;
+                    Ok(rc_manifest.to_vec())
+                } else if url == expected_mirror_sig {
+                    validate_url_for_policy(url, policy)?;
+                    Ok(rc_sig.clone())
+                } else {
+                    bail!("transport unavailable: {url}")
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            mirror_outcome,
+            UpdateCheckOutcome::Available { manifest } if manifest.version == "0.7.0-rc.1"
+        ));
+        assert!(
+            requested_urls_mirror.contains(&expected_mirror_manifest),
+            "Tier-3 Prerelease mirror must query windows-prerelease.json"
+        );
+        assert!(
+            !requested_urls_mirror
+                .iter()
+                .any(|u| u.contains("vela-update-windows.json")),
+            "Tier-3 Prerelease mirror must NEVER query Stable vela-update-windows.json"
         );
     }
 

@@ -86,6 +86,176 @@ impl PairingPayload {
         self
     }
 
+    /// Converts this Windows QR payload into the canonical [`vela_domain::PairingPayload`].
+    pub fn to_domain(&self) -> vela_domain::PairingPayload {
+        let mut ips = self.ips.clone();
+        if ips.is_empty() {
+            for candidate in [&self.lan, &self.ts] {
+                let trimmed = candidate.trim();
+                if !trimmed.is_empty() && !ips.iter().any(|existing| existing == trimmed) {
+                    ips.push(trimmed.to_string());
+                }
+            }
+        }
+        vela_domain::PairingPayload {
+            host: self.name.trim().to_string(),
+            port: self.port,
+            fp: self.fp.clone(),
+            os: (!self.os.trim().is_empty()).then(|| self.os.trim().to_string()),
+            ips,
+            p2p: (!self.p2p.trim().is_empty()).then(|| self.p2p.trim().to_string()),
+            pairing_token: self.pairing_token.clone(),
+        }
+    }
+
+    /// Validates this payload against canonical `vela_domain::PairingPayload` rules plus
+    /// strict QR schema invariants (`v == 1`, valid empty-or-64-hex `fp`, non-zero `port`,
+    /// non-empty `name`, and no whitespace/control chars in `fp`/`lan`/`ts`/`ips`/`p2p`/`pairing_token`).
+    pub fn validate(&self) -> Result<()> {
+        let has_ws_or_ctrl = |s: &str| s.chars().any(|c| c.is_whitespace() || c.is_control());
+        if self.v != 1 {
+            anyhow::bail!(
+                "unsupported pairing payload version {} (expected 1)",
+                self.v
+            );
+        }
+        if has_ws_or_ctrl(&self.fp) {
+            anyhow::bail!("pairing payload fp must not contain whitespace or control chars");
+        }
+        if has_ws_or_ctrl(&self.lan) {
+            anyhow::bail!("pairing payload lan must not contain whitespace or control chars");
+        }
+        if has_ws_or_ctrl(&self.ts) {
+            anyhow::bail!("pairing payload ts must not contain whitespace or control chars");
+        }
+        for ip in &self.ips {
+            if ip.is_empty() || has_ws_or_ctrl(ip) {
+                anyhow::bail!(
+                    "pairing payload ips entry must be non-empty without whitespace or control chars"
+                );
+            }
+        }
+        if has_ws_or_ctrl(&self.p2p) {
+            anyhow::bail!("pairing payload p2p must not contain whitespace or control chars");
+        }
+        if let Some(ref token) = self.pairing_token
+            && (token.is_empty() || has_ws_or_ctrl(token))
+        {
+            anyhow::bail!(
+                "pairing payload pairing_token must be non-empty without whitespace or control chars"
+            );
+        }
+        self.to_domain()
+            .validate()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        Ok(())
+    }
+
+    /// Parses and validates either a Windows/macOS QR payload (`{v:1, name, lan, ts, ...}`)
+    /// or a canonical `vela_domain::PairingPayload` (`{host, ips, ...}`), rejecting bad `v`,
+    /// invalid `fp`, zero `port`, and whitespace/control chars in network/auth fields.
+    pub fn from_json(raw: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct RawPairingJson {
+            #[serde(default)]
+            v: Option<u8>,
+            #[serde(default)]
+            fp: String,
+            #[serde(default)]
+            lan: Option<String>,
+            #[serde(default)]
+            ts: Option<String>,
+            #[serde(default)]
+            ips: Vec<String>,
+            #[serde(default)]
+            p2p: Option<String>,
+            #[serde(default)]
+            pairing_token: Option<String>,
+        }
+
+        let has_ws_or_ctrl = |s: &str| s.chars().any(|c| c.is_whitespace() || c.is_control());
+        let check_optional_field = |val: &Option<String>, field: &str| -> Result<String> {
+            match val {
+                None => Ok(String::new()),
+                Some(raw_val) if raw_val.trim().is_empty() => Ok(String::new()),
+                Some(raw_val) if has_ws_or_ctrl(raw_val) => {
+                    anyhow::bail!(
+                        "pairing payload {field} must not contain whitespace or control chars"
+                    );
+                }
+                Some(raw_val) => Ok(raw_val.clone()),
+            }
+        };
+
+        let trimmed = raw.trim();
+        let raw_meta: RawPairingJson =
+            serde_json::from_str(trimmed).context("invalid pairing payload JSON")?;
+        if let Some(version) = raw_meta.v
+            && version != 1
+        {
+            anyhow::bail!("unsupported pairing payload version {version} (expected 1)");
+        }
+        if has_ws_or_ctrl(&raw_meta.fp) {
+            anyhow::bail!("pairing payload fp must not contain whitespace or control chars");
+        }
+        let mut lan = check_optional_field(&raw_meta.lan, "lan")?;
+        let mut ts = check_optional_field(&raw_meta.ts, "ts")?;
+        let _ = check_optional_field(&raw_meta.p2p, "p2p")?;
+        let _ = check_optional_field(&raw_meta.pairing_token, "pairing_token")?;
+        for ip in &raw_meta.ips {
+            if ip.is_empty() || has_ws_or_ctrl(ip) {
+                anyhow::bail!(
+                    "pairing payload ips entry must be non-empty without whitespace or control chars"
+                );
+            }
+        }
+
+        let domain =
+            vela_domain::PairingPayload::from_json(trimmed).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        if lan.is_empty() || ts.is_empty() {
+            for ip in &domain.ips {
+                if let Ok(v4) = ip.parse::<Ipv4Addr>() {
+                    match classify_ipv4(v4, "") {
+                        Ipv4Kind::Tailscale => {
+                            if ts.is_empty() {
+                                ts = ip.clone();
+                            }
+                        }
+                        _ => {
+                            if lan.is_empty() {
+                                lan = ip.clone();
+                            }
+                        }
+                    }
+                } else if lan.is_empty() {
+                    lan = ip.clone();
+                }
+            }
+        }
+
+        let payload = Self {
+            v: raw_meta.v.unwrap_or(1),
+            name: domain.host,
+            os: domain.os.unwrap_or_default(),
+            lan,
+            ts,
+            port: domain.port,
+            fp: domain.fp,
+            ips: domain.ips,
+            p2p: domain.p2p.unwrap_or_default(),
+            pairing_token: domain.pairing_token,
+        };
+        payload.validate()?;
+        Ok(payload)
+    }
+
+    /// Serializes to compact single-line JSON after verifying all canonical pairing invariants.
+    pub fn to_validated_json(&self) -> Result<String> {
+        self.validate()?;
+        serde_json::to_string(self).context("serialize pairing payload")
+    }
+
     /// Serializes to compact single-line JSON for QR encoding and clipboard sharing.
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| {
@@ -96,8 +266,10 @@ impl PairingPayload {
         })
     }
 
-    /// Renders a crisp, dark-on-light SVG QR code using the pure-Rust `qrcode` crate.
+    /// Renders a crisp, dark-on-light SVG QR code using the pure-Rust `qrcode` crate
+    /// after validating the payload against canonical `vela_domain` rules.
     pub fn to_qr_svg(&self) -> Result<String> {
+        self.validate()?;
         render_qr_svg(&self.to_json())
     }
 }
@@ -458,5 +630,110 @@ mod tests {
         assert_eq!(roundtrip, with_token);
         let svg = with_token.to_qr_svg().unwrap();
         assert!(svg.contains("<svg") && svg.contains("</svg>"));
+    }
+
+    #[test]
+    fn pairing_payload_validates_against_vela_domain_and_rejects_bad_fp_whitespace_and_version() {
+        let valid_fp = "ab".repeat(32);
+        let payload = PairingPayload::new(
+            "WIN-STUDIO",
+            "192.168.1.42",
+            "100.88.1.2",
+            47890,
+            &valid_fp,
+            "node-xyz",
+        )
+        .with_pairing_token(Some("tok-123".into()));
+        payload.validate().unwrap();
+        let validated_json = payload.to_validated_json().unwrap();
+        assert_eq!(PairingPayload::from_json(&validated_json).unwrap(), payload);
+
+        // Canonical vela_domain `{host, ips}` JSON parses cleanly with `v` defaulting to 1.
+        let canonical_json = format!(
+            r#"{{"host":"MacBook-Pro","port":47890,"fp":"{}","os":"macos","ips":["192.168.1.86","100.97.36.39"],"p2p":"peer-1"}}"#,
+            "CD".repeat(32)
+        );
+        let from_canonical = PairingPayload::from_json(&canonical_json).unwrap();
+        assert_eq!(from_canonical.v, 1);
+        assert_eq!(from_canonical.name, "MacBook-Pro");
+        assert_eq!(from_canonical.os, "macos");
+        assert_eq!(from_canonical.lan, "192.168.1.86");
+        assert_eq!(from_canonical.ts, "100.97.36.39");
+        assert_eq!(from_canonical.fp, "cd".repeat(32));
+
+        // Reject bad `v` (version != 1).
+        let mut bad_v = payload.clone();
+        bad_v.v = 2;
+        assert!(bad_v.validate().is_err());
+        assert!(bad_v.to_qr_svg().is_err());
+        assert!(
+            PairingPayload::from_json(&format!(
+                r#"{{"v":2,"name":"WIN","port":47890,"fp":"{valid_fp}"}}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            PairingPayload::from_json(&format!(
+                r#"{{"v":0,"name":"WIN","port":47890,"fp":"{valid_fp}"}}"#
+            ))
+            .is_err()
+        );
+
+        // Reject invalid `fp` (non-hex, wrong length, or embedded whitespace).
+        let mut bad_fp = payload.clone();
+        bad_fp.fp = "zzzz".into();
+        assert!(bad_fp.validate().is_err());
+        assert!(
+            PairingPayload::from_json(r#"{"v":1,"name":"WIN","port":47890,"fp":"not-hex"}"#)
+                .is_err()
+        );
+        assert!(
+            PairingPayload::from_json(&format!(
+                r#"{{"v":1,"name":"WIN","port":47890,"fp":"{} {}"}}"#,
+                "aa".repeat(16),
+                "bb".repeat(16)
+            ))
+            .is_err()
+        );
+
+        // Reject whitespace in `ips`, `lan`, `ts`, `p2p`, and `pairing_token`.
+        assert!(
+            PairingPayload::from_json(&format!(
+                r#"{{"v":1,"name":"WIN","port":47890,"fp":"{valid_fp}","ips":["192.168.1.1 evil"]}}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            PairingPayload::from_json(&format!(
+                r#"{{"v":1,"name":"WIN","port":47890,"fp":"{valid_fp}","lan":"192.168.1.1\t"}}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            PairingPayload::from_json(&format!(
+                r#"{{"v":1,"name":"WIN","port":47890,"fp":"{valid_fp}","p2p":"node id"}}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            PairingPayload::from_json(&format!(
+                r#"{{"v":1,"name":"WIN","port":47890,"fp":"{valid_fp}","pairing_token":"tok 123"}}"#
+            ))
+            .is_err()
+        );
+
+        // Reject zero port or empty host name.
+        assert!(
+            PairingPayload::from_json(&format!(
+                r#"{{"v":1,"name":"WIN","port":0,"fp":"{valid_fp}"}}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            PairingPayload::from_json(&format!(
+                r#"{{"v":1,"name":"  ","port":47890,"fp":"{valid_fp}"}}"#
+            ))
+            .is_err()
+        );
     }
 }
