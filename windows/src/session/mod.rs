@@ -6211,8 +6211,12 @@ mod tests {
         let raw = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let golden: GoldenFile = serde_json::from_str(&raw).expect("valid golden JSON");
-        assert_eq!(golden.schema_version, "0.5.0");
-        assert_eq!(golden.vectors.len(), 39);
+        assert_eq!(golden.schema_version, "0.6.0");
+        assert!(
+            golden.vectors.len() >= 54,
+            "expected >=54 golden vectors covering 43 ControlMessage discriminants + 8 InputEvents, got {}",
+            golden.vectors.len()
+        );
 
         let mut dedup = ClipboardDedup::default();
         let mic = ClientMicReceiver::new();
