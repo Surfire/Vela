@@ -414,7 +414,19 @@ enum class CollapsedHandleGestureMode {
     PRESSING,
     DRAGGING_REPOSITION,
     SPACE_SWIPED,
-    SCRUBBING_SWITCHER
+    SCRUBBING_SWITCHER,
+    MISSION_CONTROL_TRIGGERED
+}
+
+/**
+ * Inward swipe behavior for the collapsed handle and expanded dock bar:
+ * - [QUICK_SWITCHER]: opens the 1:1 Mission Control CoverFlow Quick Switcher scrub (with optional
+ *   single-target Mission Control fallback when `allowMissionControlFallback = true`).
+ * - [MISSION_CONTROL_QUICK_SWIPE]: inward swipe immediately triggers Mission Control / Task View.
+ */
+enum class CollapsedHandleInwardActionMode {
+    QUICK_SWITCHER,
+    MISSION_CONTROL_QUICK_SWIPE
 }
 
 /**
@@ -430,7 +442,9 @@ data class CollapsedHandleGestureThresholds(
     val scrubStepPortraitPx: Float = SCRUB_STEP_PORTRAIT_DP,
     val scrubStepLandscapePx: Float = SCRUB_STEP_LANDSCAPE_DP,
     val scrubEdgeMarginPx: Float = SCRUB_EDGE_MARGIN_DP,
-    val scrubMinStepPx: Float = SCRUB_MIN_STEP_DP
+    val scrubMinStepPx: Float = SCRUB_MIN_STEP_DP,
+    val missionControlQuickFlickPx: Float = MISSION_CONTROL_QUICK_FLICK_DP,
+    val quickFlickMaxDurationMs: Long = QUICK_FLICK_MAX_DURATION_MS
 ) {
     fun scrubStepPx(isLandscape: Boolean): Float =
         if (isLandscape) scrubStepLandscapePx else scrubStepPortraitPx
@@ -446,6 +460,8 @@ data class CollapsedHandleGestureThresholds(
         const val SCRUB_STEP_LANDSCAPE_DP = 68f
         const val SCRUB_EDGE_MARGIN_DP = 32f
         const val SCRUB_MIN_STEP_DP = 18f
+        const val MISSION_CONTROL_QUICK_FLICK_DP = 72f
+        const val QUICK_FLICK_MAX_DURATION_MS = 220L
         const val AUTO_DIM_DELAY_MS = 3_000L
         const val DIMMED_ALPHA = 0.26f
         const val ACTIVE_ALPHA = 1.0f
@@ -462,7 +478,9 @@ data class CollapsedHandleGestureThresholds(
                 scrubStepPortraitPx = SCRUB_STEP_PORTRAIT_DP * d,
                 scrubStepLandscapePx = SCRUB_STEP_LANDSCAPE_DP * d,
                 scrubEdgeMarginPx = SCRUB_EDGE_MARGIN_DP * d,
-                scrubMinStepPx = SCRUB_MIN_STEP_DP * d
+                scrubMinStepPx = SCRUB_MIN_STEP_DP * d,
+                missionControlQuickFlickPx = MISSION_CONTROL_QUICK_FLICK_DP * d,
+                quickFlickMaxDurationMs = QUICK_FLICK_MAX_DURATION_MS
             )
         }
     }
@@ -475,6 +493,7 @@ sealed class CollapsedHandleGestureEvent {
     data class RepositionCommitted(val anchor: DockHandleAnchor) : CollapsedHandleGestureEvent()
     data object TapExpandDock : CollapsedHandleGestureEvent()
     data class SwitchSpace(val direction: Int) : CollapsedHandleGestureEvent()
+    data object TriggerMissionControl : CollapsedHandleGestureEvent()
     data class SwitcherScrubUpdated(
         val continuousIndex: Float,
         val selectedIndex: Int?,
@@ -493,9 +512,17 @@ sealed class CollapsedHandleGestureEvent {
  * 4. Inward swipe (`> 28dp` & dominant inward axis) -> open full-screen Mission Control carousel
  *    anchored at `initialIndex` (active screen), scrub 1:1 horizontally with thumb delta, and
  *    release to switch (or drag back to edge cancel zone `< 16dp` to cancel cleanly).
+ *    When [inwardActionMode] is [CollapsedHandleInwardActionMode.MISSION_CONTROL_QUICK_SWIPE],
+ *    or when [allowMissionControlFallback] is enabled and `itemCount <= 1`, inward swipe emits
+ *    [CollapsedHandleGestureEvent.TriggerMissionControl]. When [quickFlickMissionControlEnabled]
+ *    is enabled with `itemCount > 1`, a fast straight deep inward flick without scrubbing to
+ *    another card also emits [CollapsedHandleGestureEvent.TriggerMissionControl] on release.
  */
 class CollapsedHandleGestureStateMachine(
-    private val thresholds: CollapsedHandleGestureThresholds
+    private val thresholds: CollapsedHandleGestureThresholds,
+    private val inwardActionMode: CollapsedHandleInwardActionMode = CollapsedHandleInwardActionMode.QUICK_SWITCHER,
+    private val allowMissionControlFallback: Boolean = false,
+    private val quickFlickMissionControlEnabled: Boolean = false
 ) {
     var mode: CollapsedHandleGestureMode = CollapsedHandleGestureMode.IDLE
         private set
@@ -514,6 +541,8 @@ class CollapsedHandleGestureStateMachine(
     private var downTimeMs: Long = 0L
     private var scrubOriginAxis: Float = 0f
     private var scrubInitialIndex: Int = 0
+    private var maxAlongFromScrubOriginPx: Float = 0f
+    private var lastInwardPx: Float = 0f
 
     fun onPointerDown(x: Float, y: Float, timeMs: Long, edge: DockHandleEdge) {
         mode = CollapsedHandleGestureMode.PRESSING
@@ -525,6 +554,8 @@ class CollapsedHandleGestureStateMachine(
         downTimeMs = timeMs
         scrubOriginAxis = if (edge.isHorizontalEdge) x else y
         scrubInitialIndex = 0
+        maxAlongFromScrubOriginPx = 0f
+        lastInwardPx = 0f
         continuousScrubIndex = 0f
         selectedScrubIndex = null
     }
@@ -560,46 +591,65 @@ class CollapsedHandleGestureStateMachine(
 
         return when (mode) {
             CollapsedHandleGestureMode.IDLE,
-            CollapsedHandleGestureMode.SPACE_SWIPED -> CollapsedHandleGestureEvent.None
+            CollapsedHandleGestureMode.SPACE_SWIPED,
+            CollapsedHandleGestureMode.MISSION_CONTROL_TRIGGERED -> CollapsedHandleGestureEvent.None
 
             CollapsedHandleGestureMode.DRAGGING_REPOSITION -> {
                 CollapsedHandleGestureEvent.DragMoved(x, y)
             }
 
             CollapsedHandleGestureMode.PRESSING -> {
-                if (itemCount > 0 && inwardPx >= thresholds.inwardOpenPx && inwardPx > abs(alongPx)) {
-                    mode = CollapsedHandleGestureMode.SCRUBBING_SWITCHER
-                    scrubOriginAxis = scrubPointerAxis
-                    scrubInitialIndex = initialIndex.coerceIn(0, itemCount - 1)
-                    val state = computeRelativeScrubState(
-                        pointerAxisPx = scrubPointerAxis,
-                        anchorAxisPx = scrubOriginAxis,
-                        initialIndex = scrubInitialIndex,
-                        stepPx = stepPx,
-                        inwardDepthPx = inwardPx,
-                        cancelThresholdPx = thresholds.inwardCancelPx,
-                        itemCount = itemCount,
-                        containerAxisSpanPx = containerAxisSpan,
-                        edgeMarginPx = thresholds.scrubEdgeMarginPx,
-                        minStepPx = thresholds.scrubMinStepPx
-                    )
-                    continuousScrubIndex = state.continuousIndex
-                    selectedScrubIndex = state.selectedIndex
-                    CollapsedHandleGestureEvent.SwitcherScrubUpdated(
-                        continuousIndex = state.continuousIndex,
-                        selectedIndex = state.selectedIndex,
-                        inCancelZone = state.inCancelZone
-                    )
-                } else if (abs(alongPx) >= thresholds.alongEdgeSwipePx && abs(alongPx) > abs(inwardPx)) {
-                    mode = CollapsedHandleGestureMode.SPACE_SWIPED
-                    val direction = if (alongPx < 0f) +1 else -1
-                    CollapsedHandleGestureEvent.SwitchSpace(direction)
-                } else {
-                    CollapsedHandleGestureEvent.None
+                val isInwardSwipe = inwardPx >= thresholds.inwardOpenPx && inwardPx > abs(alongPx)
+                val isAlongSwipe = abs(alongPx) >= thresholds.alongEdgeSwipePx && abs(alongPx) > abs(inwardPx)
+                when {
+                    isInwardSwipe && (
+                        inwardActionMode == CollapsedHandleInwardActionMode.MISSION_CONTROL_QUICK_SWIPE ||
+                            (allowMissionControlFallback && itemCount <= 1)
+                        ) -> {
+                        mode = CollapsedHandleGestureMode.MISSION_CONTROL_TRIGGERED
+                        CollapsedHandleGestureEvent.TriggerMissionControl
+                    }
+                    isInwardSwipe && itemCount > 0 -> {
+                        mode = CollapsedHandleGestureMode.SCRUBBING_SWITCHER
+                        scrubOriginAxis = scrubPointerAxis
+                        scrubInitialIndex = initialIndex.coerceIn(0, itemCount - 1)
+                        maxAlongFromScrubOriginPx = 0f
+                        lastInwardPx = inwardPx
+                        val state = computeRelativeScrubState(
+                            pointerAxisPx = scrubPointerAxis,
+                            anchorAxisPx = scrubOriginAxis,
+                            initialIndex = scrubInitialIndex,
+                            stepPx = stepPx,
+                            inwardDepthPx = inwardPx,
+                            cancelThresholdPx = thresholds.inwardCancelPx,
+                            itemCount = itemCount,
+                            containerAxisSpanPx = containerAxisSpan,
+                            edgeMarginPx = thresholds.scrubEdgeMarginPx,
+                            minStepPx = thresholds.scrubMinStepPx
+                        )
+                        continuousScrubIndex = state.continuousIndex
+                        selectedScrubIndex = state.selectedIndex
+                        CollapsedHandleGestureEvent.SwitcherScrubUpdated(
+                            continuousIndex = state.continuousIndex,
+                            selectedIndex = state.selectedIndex,
+                            inCancelZone = state.inCancelZone
+                        )
+                    }
+                    isAlongSwipe -> {
+                        mode = CollapsedHandleGestureMode.SPACE_SWIPED
+                        val direction = if (alongPx < 0f) +1 else -1
+                        CollapsedHandleGestureEvent.SwitchSpace(direction)
+                    }
+                    else -> CollapsedHandleGestureEvent.None
                 }
             }
 
             CollapsedHandleGestureMode.SCRUBBING_SWITCHER -> {
+                lastInwardPx = inwardPx
+                val alongFromOrigin = abs(scrubPointerAxis - scrubOriginAxis)
+                if (alongFromOrigin > maxAlongFromScrubOriginPx) {
+                    maxAlongFromScrubOriginPx = alongFromOrigin
+                }
                 val state = computeRelativeScrubState(
                     pointerAxisPx = scrubPointerAxis,
                     anchorAxisPx = scrubOriginAxis,
@@ -654,15 +704,28 @@ class CollapsedHandleGestureStateMachine(
             }
 
             CollapsedHandleGestureMode.SCRUBBING_SWITCHER -> {
+                val (inwardUpPx, _) = decomposeAxisDeltas(activeEdge, x - downX, y - downY)
+                val upAxis = if (activeEdge.isHorizontalEdge) x else y
+                val peakAlong = maxOf(maxAlongFromScrubOriginPx, abs(upAxis - scrubOriginAxis))
+                val peakInward = maxOf(lastInwardPx, inwardUpPx)
+                val duration = timeMs - downTimeMs
                 val idx = selectedScrubIndex
-                if (idx != null) {
-                    CollapsedHandleGestureEvent.SwitcherCommitted(idx)
-                } else {
-                    CollapsedHandleGestureEvent.SwitcherCancelled
+                val isQuickFlickMissionControl = quickFlickMissionControlEnabled &&
+                    idx != null &&
+                    idx == scrubInitialIndex &&
+                    inwardUpPx >= thresholds.inwardCancelPx &&
+                    peakInward >= thresholds.missionControlQuickFlickPx &&
+                    peakAlong < thresholds.tapSlopPx * 2f &&
+                    duration in 1L..thresholds.quickFlickMaxDurationMs
+                when {
+                    isQuickFlickMissionControl -> CollapsedHandleGestureEvent.TriggerMissionControl
+                    idx != null -> CollapsedHandleGestureEvent.SwitcherCommitted(idx)
+                    else -> CollapsedHandleGestureEvent.SwitcherCancelled
                 }
             }
 
             CollapsedHandleGestureMode.SPACE_SWIPED,
+            CollapsedHandleGestureMode.MISSION_CONTROL_TRIGGERED,
             CollapsedHandleGestureMode.IDLE -> CollapsedHandleGestureEvent.None
         }
         reset()
@@ -683,6 +746,8 @@ class CollapsedHandleGestureStateMachine(
         mode = CollapsedHandleGestureMode.IDLE
         selectedScrubIndex = null
         continuousScrubIndex = 0f
+        maxAlongFromScrubOriginPx = 0f
+        lastInwardPx = 0f
     }
 
     companion object {
@@ -718,7 +783,10 @@ data class QuickSwitcherScrubUiState(
  */
 class ExpandedDockGestureStateMachine(
     private val thresholds: CollapsedHandleGestureThresholds,
-    private val horizontalSpaceSwipePx: Float = thresholds.alongEdgeSwipePx * (48f / CollapsedHandleGestureThresholds.ALONG_EDGE_SWIPE_DP)
+    private val horizontalSpaceSwipePx: Float = thresholds.alongEdgeSwipePx * (48f / CollapsedHandleGestureThresholds.ALONG_EDGE_SWIPE_DP),
+    private val inwardActionMode: CollapsedHandleInwardActionMode = CollapsedHandleInwardActionMode.QUICK_SWITCHER,
+    private val allowMissionControlFallback: Boolean = false,
+    private val quickFlickMissionControlEnabled: Boolean = false
 ) {
     var mode: CollapsedHandleGestureMode = CollapsedHandleGestureMode.IDLE
         private set
@@ -731,19 +799,26 @@ class ExpandedDockGestureStateMachine(
 
     val isGestureLatched: Boolean
         get() = mode == CollapsedHandleGestureMode.SCRUBBING_SWITCHER ||
-            mode == CollapsedHandleGestureMode.SPACE_SWIPED
+            mode == CollapsedHandleGestureMode.SPACE_SWIPED ||
+            mode == CollapsedHandleGestureMode.MISSION_CONTROL_TRIGGERED
 
     private var downX: Float = 0f
     private var downY: Float = 0f
+    private var downTimeMs: Long = 0L
     private var scrubOriginX: Float = 0f
     private var scrubInitialIndex: Int = 0
+    private var maxAlongFromScrubOriginPx: Float = 0f
+    private var lastInwardUpPx: Float = 0f
 
-    fun onPointerDown(x: Float, y: Float) {
+    fun onPointerDown(x: Float, y: Float, timeMs: Long = 0L) {
         mode = CollapsedHandleGestureMode.PRESSING
         downX = x
         downY = y
+        downTimeMs = timeMs
         scrubOriginX = x
         scrubInitialIndex = 0
+        maxAlongFromScrubOriginPx = 0f
+        lastInwardUpPx = 0f
         continuousScrubIndex = 0f
         selectedScrubIndex = null
     }
@@ -763,42 +838,61 @@ class ExpandedDockGestureStateMachine(
         return when (mode) {
             CollapsedHandleGestureMode.IDLE,
             CollapsedHandleGestureMode.DRAGGING_REPOSITION,
-            CollapsedHandleGestureMode.SPACE_SWIPED -> CollapsedHandleGestureEvent.None
+            CollapsedHandleGestureMode.SPACE_SWIPED,
+            CollapsedHandleGestureMode.MISSION_CONTROL_TRIGGERED -> CollapsedHandleGestureEvent.None
 
             CollapsedHandleGestureMode.PRESSING -> {
-                if (itemCount > 0 && inwardUpPx >= thresholds.inwardOpenPx && inwardUpPx > abs(dx)) {
-                    mode = CollapsedHandleGestureMode.SCRUBBING_SWITCHER
-                    scrubOriginX = x
-                    scrubInitialIndex = initialIndex.coerceIn(0, itemCount - 1)
-                    val state = computeRelativeScrubState(
-                        pointerAxisPx = x,
-                        anchorAxisPx = scrubOriginX,
-                        initialIndex = scrubInitialIndex,
-                        stepPx = stepPx,
-                        inwardDepthPx = inwardUpPx,
-                        cancelThresholdPx = thresholds.inwardCancelPx,
-                        itemCount = itemCount,
-                        containerAxisSpanPx = containerWidth,
-                        edgeMarginPx = thresholds.scrubEdgeMarginPx,
-                        minStepPx = thresholds.scrubMinStepPx
-                    )
-                    continuousScrubIndex = state.continuousIndex
-                    selectedScrubIndex = state.selectedIndex
-                    CollapsedHandleGestureEvent.SwitcherScrubUpdated(
-                        continuousIndex = state.continuousIndex,
-                        selectedIndex = state.selectedIndex,
-                        inCancelZone = state.inCancelZone
-                    )
-                } else if (abs(dx) >= horizontalSpaceSwipePx && abs(dx) > abs(dy)) {
-                    mode = CollapsedHandleGestureMode.SPACE_SWIPED
-                    val direction = if (dx < 0f) +1 else -1
-                    CollapsedHandleGestureEvent.SwitchSpace(direction)
-                } else {
-                    CollapsedHandleGestureEvent.None
+                val isInwardSwipe = inwardUpPx >= thresholds.inwardOpenPx && inwardUpPx > abs(dx)
+                val isAlongSwipe = abs(dx) >= horizontalSpaceSwipePx && abs(dx) > abs(dy)
+                when {
+                    isInwardSwipe && (
+                        inwardActionMode == CollapsedHandleInwardActionMode.MISSION_CONTROL_QUICK_SWIPE ||
+                            (allowMissionControlFallback && itemCount <= 1)
+                        ) -> {
+                        mode = CollapsedHandleGestureMode.MISSION_CONTROL_TRIGGERED
+                        CollapsedHandleGestureEvent.TriggerMissionControl
+                    }
+                    isInwardSwipe && itemCount > 0 -> {
+                        mode = CollapsedHandleGestureMode.SCRUBBING_SWITCHER
+                        scrubOriginX = x
+                        scrubInitialIndex = initialIndex.coerceIn(0, itemCount - 1)
+                        maxAlongFromScrubOriginPx = 0f
+                        lastInwardUpPx = inwardUpPx
+                        val state = computeRelativeScrubState(
+                            pointerAxisPx = x,
+                            anchorAxisPx = scrubOriginX,
+                            initialIndex = scrubInitialIndex,
+                            stepPx = stepPx,
+                            inwardDepthPx = inwardUpPx,
+                            cancelThresholdPx = thresholds.inwardCancelPx,
+                            itemCount = itemCount,
+                            containerAxisSpanPx = containerWidth,
+                            edgeMarginPx = thresholds.scrubEdgeMarginPx,
+                            minStepPx = thresholds.scrubMinStepPx
+                        )
+                        continuousScrubIndex = state.continuousIndex
+                        selectedScrubIndex = state.selectedIndex
+                        CollapsedHandleGestureEvent.SwitcherScrubUpdated(
+                            continuousIndex = state.continuousIndex,
+                            selectedIndex = state.selectedIndex,
+                            inCancelZone = state.inCancelZone
+                        )
+                    }
+                    isAlongSwipe -> {
+                        mode = CollapsedHandleGestureMode.SPACE_SWIPED
+                        val direction = if (dx < 0f) +1 else -1
+                        CollapsedHandleGestureEvent.SwitchSpace(direction)
+                    }
+                    else -> CollapsedHandleGestureEvent.None
                 }
             }
 
             CollapsedHandleGestureMode.SCRUBBING_SWITCHER -> {
+                lastInwardUpPx = inwardUpPx
+                val alongFromOrigin = abs(x - scrubOriginX)
+                if (alongFromOrigin > maxAlongFromScrubOriginPx) {
+                    maxAlongFromScrubOriginPx = alongFromOrigin
+                }
                 val state = computeRelativeScrubState(
                     pointerAxisPx = x,
                     anchorAxisPx = scrubOriginX,
@@ -822,14 +916,21 @@ class ExpandedDockGestureStateMachine(
         }
     }
 
-    fun onPointerUp(): CollapsedHandleGestureEvent {
+    fun onPointerUp(timeMs: Long = 0L): CollapsedHandleGestureEvent {
         val event = when (mode) {
             CollapsedHandleGestureMode.SCRUBBING_SWITCHER -> {
                 val idx = selectedScrubIndex
-                if (idx != null) {
-                    CollapsedHandleGestureEvent.SwitcherCommitted(idx)
-                } else {
-                    CollapsedHandleGestureEvent.SwitcherCancelled
+                val duration = timeMs - downTimeMs
+                val isQuickFlickMissionControl = quickFlickMissionControlEnabled &&
+                    idx != null &&
+                    idx == scrubInitialIndex &&
+                    lastInwardUpPx >= thresholds.missionControlQuickFlickPx &&
+                    maxAlongFromScrubOriginPx < thresholds.tapSlopPx * 2f &&
+                    duration in 1L..thresholds.quickFlickMaxDurationMs
+                when {
+                    isQuickFlickMissionControl -> CollapsedHandleGestureEvent.TriggerMissionControl
+                    idx != null -> CollapsedHandleGestureEvent.SwitcherCommitted(idx)
+                    else -> CollapsedHandleGestureEvent.SwitcherCancelled
                 }
             }
             else -> CollapsedHandleGestureEvent.None
@@ -852,5 +953,7 @@ class ExpandedDockGestureStateMachine(
         mode = CollapsedHandleGestureMode.IDLE
         selectedScrubIndex = null
         continuousScrubIndex = 0f
+        maxAlongFromScrubOriginPx = 0f
+        lastInwardUpPx = 0f
     }
 }

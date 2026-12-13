@@ -79,22 +79,15 @@ object DockBarLayoutPolicy {
             isNarrow -> {
                 // Narrow screens (< 380dp): strictly cap to 4 side-by-side 48dp targets inside the
                 // pill (+ 48dp collapse = 240dp + safe edge margins <= 320dp) so targets never crowd
-                // or intrude into Android 10+ edge-back zones.
-                if (hasMultipleSwitcherTargets) {
-                    listOf(
-                        DockActionSlot.DIRECT_TOUCH,
-                        DockActionSlot.KEYBOARD,
-                        DockActionSlot.SCREEN_SWITCHER,
-                        DockActionSlot.MORE
-                    )
-                } else {
-                    listOf(
-                        DockActionSlot.DIRECT_TOUCH,
-                        DockActionSlot.KEYBOARD,
-                        DockActionSlot.WINDOWS_OVERVIEW,
-                        DockActionSlot.MORE
-                    )
-                }
+                // or intrude into Android 10+ edge-back zones. Always keep WINDOWS_OVERVIEW directly
+                // on the primary dock (users switch displays via swipe-up Quick Switcher or More
+                // sheet, while picking remote windows in portrait requires 1-tap dock access).
+                listOf(
+                    DockActionSlot.DIRECT_TOUCH,
+                    DockActionSlot.KEYBOARD,
+                    DockActionSlot.WINDOWS_OVERVIEW,
+                    DockActionSlot.MORE
+                )
             }
             isWide -> allOrdered
             else -> {
