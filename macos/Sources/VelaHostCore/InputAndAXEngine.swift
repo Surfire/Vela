@@ -22,6 +22,41 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
+    /// Result of non-blocking pointer button dispatch on `inputFastQueue`.
+    public enum PointerButtonDispatchResult: Equatable, Sendable {
+        /// Handled synchronously via CGEvent or prior semantic press mouse-up.
+        case handled
+        /// Rejected synchronously due to active Mac physical HID (<1.5s); caller should emit FocusRequiredNotice on down.
+        case rejectedByActiveHid
+        /// Left mouse-down under active Mac physical HID was dispatched asynchronously onto `axQueue`
+        /// so `inputFastQueue` never blocks on `axQueue.sync`; `onAsyncSemanticResult` delivers the outcome.
+        case deferredSemanticPress
+    }
+
+    /// Safely extracts an `AXUIElement` from an arbitrary `CFTypeRef`, preventing `SIGTRAP` on `CFNull` or wrong types.
+    public static func safeAXUIElement(from ref: CFTypeRef?) -> AXUIElement? {
+        guard let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        return unsafeDowncast(ref, to: AXUIElement.self)
+    }
+
+    /// Safely extracts a `CGPoint` from an `AXValue` `CFTypeRef`, preventing `SIGTRAP` on `CFNull` or wrong types.
+    public static func safeAXPoint(from ref: CFTypeRef?) -> CGPoint? {
+        guard let ref, CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+        let axVal = unsafeDowncast(ref, to: AXValue.self)
+        var pt = CGPoint.zero
+        guard AXValueGetValue(axVal, .cgPoint, &pt) else { return nil }
+        return pt
+    }
+
+    /// Safely extracts a `CGSize` from an `AXValue` `CFTypeRef`, preventing `SIGTRAP` on `CFNull` or wrong types.
+    public static func safeAXSize(from ref: CFTypeRef?) -> CGSize? {
+        guard let ref, CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+        let axVal = unsafeDowncast(ref, to: AXValue.self)
+        var sz = CGSize.zero
+        guard AXValueGetValue(axVal, .cgSize, &sz) else { return nil }
+        return sz
+    }
+
     /// Routing decision produced by `planTextInjection(...)`.
     public enum TextInjectionRoute: Equatable, Sendable {
         case axSelectedText(text: String)
@@ -315,8 +350,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    /// Handles a mouse click; returns `false` if Mac physical HID is currently active (<1.5s) and
-    /// Mode A semantic action could not complete it (caller emits FocusRequiredNotice).
+    /// Handles a mouse click without ever blocking the caller on `axQueue.sync`.
+    /// Returns `false` if Mac physical HID is currently active (<1.5s) and either rejected immediately
+    /// or offloaded asynchronously to Mode A semantic press on `axQueue`.
     public func handlePointerButton(
         xNorm: Double,
         yNorm: Double,
@@ -326,6 +362,32 @@ public final class InputAndAXEngine: @unchecked Sendable {
         displayBounds: CGRect,
         forceBorrow: Bool = false
     ) -> Bool {
+        dispatchPointerButton(
+            xNorm: xNorm,
+            yNorm: yNorm,
+            button: button,
+            down: down,
+            useCurrentPos: useCurrentPos,
+            displayBounds: displayBounds,
+            forceBorrow: forceBorrow,
+            onAsyncSemanticResult: nil
+        ) == .handled
+    }
+
+    /// Non-blocking pointer button dispatcher designed for `inputFastQueue`:
+    /// when Mac physical HID is active (<1.5s) and `!forceBorrow`, left mouse-down offloads Mode A
+    /// `AXPress` asynchronously onto `axQueue` and returns `.deferredSemanticPress` immediately (<1ms)
+    /// so high-rate pointer/scroll/stylus input never stalls behind 80ms*N AX IPC.
+    public func dispatchPointerButton(
+        xNorm: Double,
+        yNorm: Double,
+        button: VelaMouseButton,
+        down: Bool,
+        useCurrentPos: Bool,
+        displayBounds: CGRect,
+        forceBorrow: Bool = false,
+        onAsyncSemanticResult: (@Sendable (_ succeeded: Bool) -> Void)? = nil
+    ) -> PointerButtonDispatchResult {
         let pt: CGPoint
         if useCurrentPos {
             stateLock.lock()
@@ -353,31 +415,40 @@ public final class InputAndAXEngine: @unchecked Sendable {
                     if semanticHandledButtons.remove(button) != nil { return 1 }
                     return 0
                 }
-                if disposition == -1 { return false }
-                if disposition == 1 { return true }
+                if disposition == -1 { return .rejectedByActiveHid }
+                if disposition == 1 { return .handled }
             }
         }
 
         // If Mac physical HID is active and caller didn't explicitly confirm Focus-Borrow:
-        // try Mode A pure AXPress on left mouse-down; if unavailable, notify phone cleanly instead of stealing focus mid-typing!
+        // offload Mode A pure AXPress asynchronously onto `axQueue` (NEVER `axQueue.sync` on `inputFastQueue`!).
         if !forceBorrow && isMacPhysicalHidActive() {
             if down {
-                if button == .left && trySemanticPressSync(at: pt) {
+                if button == .left {
                     stateLock.withLock {
-                        _ = rejectedMouseButtons.remove(button)
-                        _ = semanticHandledButtons.insert(button)
+                        _ = semanticHandledButtons.remove(button)
+                        _ = rejectedMouseButtons.insert(button)
                     }
-                    return true
+                    trySemanticPressAsync(at: pt) { [weak self] succeeded in
+                        if let self, succeeded {
+                            self.stateLock.withLock {
+                                _ = self.rejectedMouseButtons.remove(button)
+                                _ = self.semanticHandledButtons.insert(button)
+                            }
+                        }
+                        onAsyncSemanticResult?(succeeded)
+                    }
+                    return .deferredSemanticPress
                 }
                 stateLock.withLock {
                     _ = semanticHandledButtons.remove(button)
                     _ = rejectedMouseButtons.insert(button)
                 }
-                return false
+                return .rejectedByActiveHid
             }
             let wasHeld: Bool = stateLock.withLock { pressedMouseButton == button }
             if !wasHeld {
-                return false
+                return .rejectedByActiveHid
             }
         }
 
@@ -470,7 +541,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 CGWarpMouseCursorPosition(snap.cursorPosition)
             }
         }
-        return true
+        return .handled
     }
 
     /// Maps `VelaScrollPhase` onto macOS CoreGraphics `CGScrollPhase` and `CGMomentumScrollPhase`
@@ -907,11 +978,19 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     /// Injects arbitrary UTF-8 (Chinese, English, Emoji, symbols) from Android IME or Voice Capsule.
+    /// Enforces the 1.5s Mac physical HID idle gate unless `forceBorrow == true` so remote text never
+    /// injects CGEvents or overwrites `NSPasteboard` while the local Mac user is actively typing.
     /// Level 1: AXSelectedText on native AppKit/SwiftUI fields (zero clipboard, zero focus steal).
     /// Level 2: Native `CGEventKeyboardSetUnicodeString` (chunked <=20 UTF-16 units, works in Terminal/VS Code/Chrome with ZERO clipboard pollution!).
     /// Level 3: Atomic `NSPasteboard` with `org.nspasteboard.TransientType` + `Cmd+V` for multiline terminal pastes or bulk >100-char pastes.
-    public func injectUnicodeText(_ text: String, bracketedPasteIfMultiline: Bool) {
-        guard !text.isEmpty else { return }
+    @discardableResult
+    public func injectUnicodeText(
+        _ text: String,
+        bracketedPasteIfMultiline: Bool,
+        forceBorrow: Bool = false
+    ) -> Bool {
+        guard !text.isEmpty else { return false }
+        guard forceBorrow || !isMacPhysicalHidActive() else { return false }
 
         let frontApp = NSWorkspace.shared.frontmostApplication
         let frontmostPid = frontApp?.processIdentifier ?? 0
@@ -929,8 +1008,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 let sys = makeFusedSystemElement()
                 var focusedRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-                   let focused = focusedRef {
-                    let el = focused as! AXUIElement
+                   let el = Self.safeAXUIElement(from: focusedRef) {
                     AXUIElementSetMessagingTimeout(el, 0.08)
                     focusedEl = el
                     AXUIElementGetPid(el, &focusedPid)
@@ -959,7 +1037,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
             var insertedViaAX = false
             if case let .axSelectedText(payload) = planned, let el = focusedEl {
-                if AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, payload as CFTypeRef) == .success {
+                if (forceBorrow || !isMacPhysicalHidActive()),
+                   AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, payload as CFTypeRef) == .success {
                     insertedViaAX = true
                 }
             }
@@ -971,8 +1050,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
         if axOutcome.insertedViaAX {
             print("[vela-input] injectUnicodeText tier=AXSelectedText utf16=\(text.utf16.count) bundleId=\(logBundleId)")
-            return
+            return true
         }
+
+        // Re-check Mac physical HID guard right before emitting CGEvents or touching NSPasteboard.
+        guard forceBorrow || !isMacPhysicalHidActive() else { return false }
 
         // Non-activating LSUIElement panels (Spotlight, Raycast, Alfred) have focusedPid != frontmostPid;
         // deliver CGEvents directly to that PID so keystrokes don't leak into the underlying app.
@@ -981,7 +1063,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         switch axOutcome.route {
         case let .transientClipboardPaste(payload):
             print("[vela-input] injectUnicodeText tier=TransientClipboard utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-            pasteWithTransientClipboard(payload, targetPid: directTargetPid)
+            pasteWithTransientClipboard(payload, targetPid: directTargetPid, forceBorrow: forceBorrow)
         case let .cgEventUnicode(payload):
             print("[vela-input] injectUnicodeText tier=CGEventUnicode utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
             postUnicodeCGEvents(payload, targetPid: directTargetPid)
@@ -992,9 +1074,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 postUnicodeCGEvents(payload, targetPid: directTargetPid)
             } else {
                 print("[vela-input] injectUnicodeText tier=TransientClipboard(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-                pasteWithTransientClipboard(payload, targetPid: directTargetPid)
+                pasteWithTransientClipboard(payload, targetPid: directTargetPid, forceBorrow: forceBorrow)
             }
         }
+        return true
     }
 
     private func postUnicodeCGEvents(_ text: String, targetPid: pid_t = 0) {
@@ -1018,8 +1101,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func pasteWithTransientClipboard(_ text: String, targetPid: pid_t = 0) {
-        DispatchQueue.main.async {
+    private func pasteWithTransientClipboard(_ text: String, targetPid: pid_t = 0, forceBorrow: Bool = false) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, forceBorrow || !self.isMacPhysicalHidActive() else { return }
             let pb = NSPasteboard.general
             let savedItems: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
                 var dict: [NSPasteboard.PasteboardType: Data] = [:]
@@ -1075,21 +1159,39 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return sys
     }
 
+    private func performSemanticPressOnAxQueue(at pt: CGPoint) -> Bool {
+        let sys = makeFusedSystemElement()
+        var elOut: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(sys, Float(pt.x), Float(pt.y), &elOut) == .success,
+              let el = elOut else { return false }
+        AXUIElementSetMessagingTimeout(el, 0.08)
+
+        var actionsRef: CFArray?
+        guard AXUIElementCopyActionNames(el, &actionsRef) == .success,
+              let actions = actionsRef as? [String],
+              actions.contains(kAXPressAction as String) else { return false }
+        return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+    }
+
+    public func trySemanticPressAsync(at pt: CGPoint, completion: @escaping @Sendable (Bool) -> Void) {
+        axQueue.async { [weak self] in
+            guard let self, AXIsProcessTrusted() else {
+                completion(false)
+                return
+            }
+            completion(self.performSemanticPressOnAxQueue(at: pt))
+        }
+    }
+
     public func trySemanticPressSync(at pt: CGPoint) -> Bool {
         guard AXIsProcessTrusted() else { return false }
         return axQueue.sync {
-            let sys = makeFusedSystemElement()
-            var elOut: AXUIElement?
-            guard AXUIElementCopyElementAtPosition(sys, Float(pt.x), Float(pt.y), &elOut) == .success,
-                  let el = elOut else { return false }
-            AXUIElementSetMessagingTimeout(el, 0.08)
-
-            var actionsRef: CFArray?
-            guard AXUIElementCopyActionNames(el, &actionsRef) == .success,
-                  let actions = actionsRef as? [String],
-                  actions.contains(kAXPressAction as String) else { return false }
-            return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+            performSemanticPressOnAxQueue(at: pt)
         }
+    }
+
+    internal func testEnqueueOnAxQueue(_ block: @escaping @Sendable () -> Void) {
+        axQueue.async(execute: block)
     }
 
     public static let editableAXRoles: Set<String> = [
@@ -1249,11 +1351,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
         var sizeRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
            AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
-           let pVal = posRef, let sVal = sizeRef {
-            var pt = CGPoint.zero
-            var sz = CGSize.zero
-            AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
-            AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
+           let pt = Self.safeAXPoint(from: posRef),
+           let sz = Self.safeAXSize(from: sizeRef) {
             elRect = CGRect(origin: pt, size: sz)
         }
 
@@ -1304,8 +1403,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
             var focusedRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-               let focused = focusedRef {
-                let el = focused as! AXUIElement
+               let el = Self.safeAXUIElement(from: focusedRef) {
                 AXUIElementSetMessagingTimeout(el, 0.08)
                 AXUIElementGetPid(el, &focusedPid)
                 if focusedPid == hitPid {
@@ -1941,10 +2039,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 }
                 var posRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
-                   let posVal = posRef,
-                   CFGetTypeID(posVal) == AXValueGetTypeID() {
-                    var pt = CGPoint.zero
-                    AXValueGetValue(posVal as! AXValue, .cgPoint, &pt)
+                   let pt = Self.safeAXPoint(from: posRef) {
                     if abs(pt.x - nearFrame.origin.x) < 40 && abs(pt.y - nearFrame.origin.y) < 40 {
                         return win
                     }

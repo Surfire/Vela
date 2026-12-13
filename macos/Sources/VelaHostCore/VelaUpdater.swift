@@ -157,6 +157,20 @@ public struct VelaReleaseManifest: Decodable, Equatable, Sendable {
     public let notes: String
     public let minMacos: String?
     public let signature: String?
+    /// Lowercase hex Ed25519 public key that verified this manifest via `VelaUpdater.parseAndCompareManifest`.
+    /// Never decoded from untrusted JSON; `nil` for manually constructed or unverified manifests.
+    public internal(set) var verifiedPublicKeyHex: String?
+
+    public var isEd25519Verified: Bool {
+        guard let key = verifiedPublicKeyHex else { return false }
+        return !key.isEmpty
+    }
+
+    public func isEd25519Verified(by publicKeyHex: String) -> Bool {
+        let expected = publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !expected.isEmpty, let actual = verifiedPublicKeyHex?.lowercased() else { return false }
+        return actual == expected
+    }
 
     private enum CodingKeys: String, CodingKey {
         case version
@@ -186,6 +200,7 @@ public struct VelaReleaseManifest: Decodable, Equatable, Sendable {
         self.notes = notes
         self.minMacos = minMacos
         self.signature = signature
+        self.verifiedPublicKeyHex = nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -205,6 +220,7 @@ public struct VelaReleaseManifest: Decodable, Equatable, Sendable {
             ?? (try? container.decodeIfPresent(String.self, forKey: .minMacosSnake))
         signature = (try? container.decodeIfPresent(String.self, forKey: .signature))
             ?? (try? container.decodeIfPresent(String.self, forKey: .ed25519Signature))
+        verifiedPublicKeyHex = nil
     }
 }
 
@@ -239,6 +255,12 @@ public enum VelaSigningModeSummary: Equatable, Sendable {
 
 private final class VelaPinnedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let validator: @Sendable (URL) -> Bool
+    private let stateLock = NSLock()
+    private var _didRejectRedirect = false
+
+    var didRejectRedirect: Bool {
+        stateLock.withLock { _didRejectRedirect }
+    }
 
     init(validator: @escaping @Sendable (URL) -> Bool) {
         self.validator = validator
@@ -251,7 +273,11 @@ private final class VelaPinnedRedirectDelegate: NSObject, URLSessionTaskDelegate
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        completionHandler(request.url.map(validator) == true ? request : nil)
+        let allowed = request.url.map(validator) == true
+        if !allowed {
+            stateLock.withLock { _didRejectRedirect = true }
+        }
+        completionHandler(allowed ? request : nil)
     }
 }
 
@@ -319,6 +345,32 @@ public final class VelaUpdater: Sendable {
     public static let repositoryURL = URL(string: "https://github.com/Surfire/Vela")!
     public static let licenseURL = URL(string: "https://github.com/Surfire/Vela/blob/main/LICENSE")!
 
+    /// Rejects percent-encoded path/host characters, backslashes, control characters, and dot-segments
+    /// (`..`, `.`) so RFC 3986 path normalization on servers/CDNs can never escape pinned prefixes.
+    private static func hasUnsafePathOrHostEncoding(_ url: URL) -> Bool {
+        let raw = url.absoluteString
+        if raw.contains("\\") || raw.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }) {
+            return true
+        }
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
+            return true
+        }
+        if comps.percentEncodedHost?.contains("%") == true {
+            return true
+        }
+        let encodedPath = comps.percentEncodedPath
+        if encodedPath.contains("%") || url.path.contains("%") {
+            return true
+        }
+        if encodedPath.split(separator: "/").contains(where: { $0 == ".." || $0 == "." }) {
+            return true
+        }
+        if url.path.split(separator: "/").contains(where: { $0 == ".." || $0 == "." }) {
+            return true
+        }
+        return false
+    }
+
     /// Validates that a release download URL uses HTTPS without embedded credentials and targets
     /// the strict GitHub release allowlist (`github.com` or `objects.githubusercontent.com`).
     public static func isAllowedDownloadURL(_ url: URL) -> Bool {
@@ -327,22 +379,28 @@ public final class VelaUpdater: Sendable {
               url.password == nil,
               url.port == nil || url.port == 443,
               let host = url.host?.lowercased(),
-              !host.isEmpty else {
+              !host.isEmpty,
+              !hasUnsafePathOrHostEncoding(url) else {
             return false
         }
         return allowedDownloadHosts.contains(host)
     }
 
     /// Validates that a metadata/API request URL uses HTTPS without credentials and targets
-    /// `github.com`, `objects.githubusercontent.com`, or `api.github.com`.
+    /// `github.com` (strictly pinned to `/Surfire/Vela/releases/`), `objects.githubusercontent.com`,
+    /// `release-assets.githubusercontent.com`, or `api.github.com`.
     public static func isAllowedMetadataURL(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https",
               url.user == nil,
               url.password == nil,
               url.port == nil || url.port == 443,
               let host = url.host?.lowercased(),
-              !host.isEmpty else {
+              !host.isEmpty,
+              !hasUnsafePathOrHostEncoding(url) else {
             return false
+        }
+        if host == "github.com" {
+            return isPinnedOfficialReleaseURL(url)
         }
         return allowedMetadataHosts.contains(host)
     }
@@ -354,20 +412,25 @@ public final class VelaUpdater: Sendable {
               url.password == nil,
               url.port == nil || url.port == 443,
               let host = url.host?.lowercased(),
-              allowedCDNHosts.contains(host) else {
+              allowedCDNHosts.contains(host),
+              !hasUnsafePathOrHostEncoding(url),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
             return false
         }
-        let segments = url.path.split(separator: "/")
-        if segments.contains("..") { return false }
-        return url.path.lowercased().hasPrefix("/gh/surfire/vela@update-feed/")
+        let encodedLower = comps.percentEncodedPath.lowercased()
+        let standardizedLower = url.standardized.path.lowercased()
+        return encodedLower.hasPrefix("/gh/surfire/vela@update-feed/")
+            && standardizedLower.hasPrefix("/gh/surfire/vela@update-feed/")
     }
 
     /// Validates and normalizes an HTTPS GitHub mirror prefix (e.g. `https://gh-proxy.org/`).
-    /// Rejects HTTP, credentials, custom ports, raw IPs, localhost, query/fragment, and `..`.
+    /// Rejects HTTP, credentials, custom ports, raw/non-canonical/trailing-dot IPs, localhost,
+    /// percent-encoding (`%`), query/fragment, and dot-segments (`..`).
     public static func validateMirrorPrefix(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !trimmed.contains("\\"),
+              !trimmed.contains("%"),
               !trimmed.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }),
               let comps = URLComponents(string: trimmed),
               comps.scheme?.lowercased() == "https",
@@ -378,13 +441,14 @@ public final class VelaUpdater: Sendable {
               comps.fragment == nil,
               let host = comps.host?.lowercased(),
               !host.isEmpty,
-              host != "localhost",
-              host.contains("."),
-              !isIPAddressLiteral(host) else {
+              comps.percentEncodedHost?.contains("%") != true,
+              !comps.percentEncodedPath.contains("%"),
+              !isDisallowedMirrorHost(host) else {
             return nil
         }
         let path = comps.path.isEmpty ? "/" : comps.path
-        if path.split(separator: "/").contains("..") { return nil }
+        if path.split(separator: "/").contains(where: { $0 == ".." || $0 == "." }) { return nil }
+        if comps.percentEncodedPath.split(separator: "/").contains(where: { $0 == ".." || $0 == "." }) { return nil }
         var normalized = "https://\(host)\(path)"
         if !normalized.hasSuffix("/") {
             normalized.append("/")
@@ -427,11 +491,51 @@ public final class VelaUpdater: Sendable {
               url.password == nil,
               url.port == nil || url.port == 443,
               let host = url.host?.lowercased(),
-              !host.isEmpty else {
+              !host.isEmpty,
+              !hasUnsafePathOrHostEncoding(url) else {
             return false
         }
         let expected = mirrorHost.lowercased()
-        return host == expected || allowedDownloadHosts.contains(host)
+        if host == expected {
+            return !isDisallowedMirrorHost(host)
+        }
+        if host == "github.com" {
+            return isPinnedOfficialReleaseURL(url)
+        }
+        return allowedDownloadHosts.contains(host)
+    }
+
+    private static func isDisallowedMirrorHost(_ host: String) -> Bool {
+        if host.isEmpty || host.hasPrefix(".") || host.hasSuffix(".") || host.contains("..") || host.contains(":") {
+            return true
+        }
+        var canonical = host
+        while canonical.hasSuffix(".") {
+            canonical.removeLast()
+        }
+        if canonical.isEmpty || canonical == "localhost" || canonical.hasSuffix(".localhost") || canonical.hasSuffix(".local") || canonical.hasSuffix(".internal") {
+            return true
+        }
+        if !canonical.contains(".") {
+            return true
+        }
+        if isIPAddressLiteral(canonical) {
+            return true
+        }
+        // Reject non-canonical IPv4 literals accepted by BSD resolvers (e.g. 0x7f.0.0.1, 0177.0.0.1, 127.1, 2130706433).
+        var legacyAddr = in_addr()
+        if inet_aton(canonical, &legacyAddr) != 0 {
+            return true
+        }
+        let labels = canonical.split(separator: ".", omittingEmptySubsequences: false)
+        if labels.contains(where: { $0.isEmpty }) {
+            return true
+        }
+        // Reject all-numeric/hex/octal host labels and require an alphabetic TLD label.
+        if let lastLabel = labels.last, !lastLabel.unicodeScalars.contains(where: { ($0.value >= 0x61 && $0.value <= 0x7A) }) {
+            return true
+        }
+        return false
     }
 
     private static func isIPAddressLiteral(_ host: String) -> Bool {
@@ -448,10 +552,29 @@ public final class VelaUpdater: Sendable {
     public static func isPinnedOfficialReleaseURL(_ url: URL) -> Bool {
         guard isAllowedDownloadURL(url),
               let host = url.host?.lowercased(),
-              host == "github.com" else {
+              host == "github.com",
+              !hasUnsafePathOrHostEncoding(url),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
             return false
         }
-        return url.path.hasPrefix("/Surfire/Vela/releases/")
+        let encodedLower = comps.percentEncodedPath.lowercased()
+        let standardizedLower = url.standardized.path.lowercased()
+        return encodedLower.hasPrefix("/surfire/vela/releases/")
+            && standardizedLower.hasPrefix("/surfire/vela/releases/")
+    }
+
+    /// Enforces official pinned release URL AND verified Ed25519 manifest provenance
+    /// before `.localSigner` mode will re-sign a downloaded bundle with the trusted TCC certificate.
+    public static func validateLocalSignerReleaseProvenance(
+        _ release: VelaReleaseManifest,
+        requiredPublicKeyHex: String = pinnedManifestPublicKeyHex
+    ) throws {
+        guard isPinnedOfficialReleaseURL(release.url) else {
+            throw VelaUpdateError("本地签名模式的原位更新仅允许从官方 GitHub Releases 下载。", isSecurityFailure: true)
+        }
+        guard release.isEd25519Verified(by: requiredPublicKeyHex) else {
+            throw VelaUpdateError("本地签名模式的原位更新必须通过官方 Ed25519 签名校验，已拒绝未验签清单。", isSecurityFailure: true)
+        }
     }
 
     /// Returns `true` when `commonName` matches Vela's persistent local code-signing identity.
@@ -463,11 +586,18 @@ public final class VelaUpdater: Sendable {
         return localSignerCommonNames.contains(name)
     }
 
-    private enum SigningMode {
+    internal enum SigningMode: @unchecked Sendable {
         case releaseSigned(requirement: SecRequirement, bundleId: String?)
         case localSigner(requirement: SecRequirement, bundleId: String?, signerName: String)
         case adHoc
     }
+
+    internal typealias ByteFetcher = @Sendable (
+        _ url: URL,
+        _ limit: Int,
+        _ headers: [String: String],
+        _ validator: @escaping @Sendable (URL) -> Bool
+    ) async throws -> Data
 
     private static let manifestByteLimit = 256 * 1024
     private static let mirrorsByteLimit = 64 * 1024
@@ -491,10 +621,35 @@ public final class VelaUpdater: Sendable {
 
     private let session: URLSession
     private let transport: VelaUpdateTransport
+    private let pinnedPublicKeyHex: String
+    private let signingModeOverride: SigningMode?
+    private let customByteFetcher: ByteFetcher?
     public let bundleURL: URL
 
     public init(bundleURL: URL = Bundle.main.bundleURL) {
         self.bundleURL = bundleURL
+        self.pinnedPublicKeyHex = Self.pinnedManifestPublicKeyHex
+        self.signingModeOverride = nil
+        self.customByteFetcher = nil
+        let transport = VelaUpdateTransport()
+        self.transport = transport
+        let config = URLSessionConfiguration.default
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 300
+        self.session = URLSession(configuration: config, delegate: transport, delegateQueue: nil)
+    }
+
+    internal init(
+        bundleURL: URL = Bundle.main.bundleURL,
+        pinnedPublicKeyHex: String = VelaUpdater.pinnedManifestPublicKeyHex,
+        signingModeOverride: SigningMode? = nil,
+        byteFetcher: ByteFetcher? = nil
+    ) {
+        self.bundleURL = bundleURL
+        self.pinnedPublicKeyHex = pinnedPublicKeyHex
+        self.signingModeOverride = signingModeOverride
+        self.customByteFetcher = byteFetcher
         let transport = VelaUpdateTransport()
         self.transport = transport
         let config = URLSessionConfiguration.default
@@ -511,7 +666,9 @@ public final class VelaUpdater: Sendable {
     // MARK: - Version & Signing Inspection
 
     public static func currentAppVersion(bundle: Bundle = .main) -> String {
-        if let v = bundle.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
+        if let v = bundle.infoDictionary?["CFBundleShortVersionString"] as? String,
+           !v.isEmpty,
+           VelaSemVer.parse(v) != nil {
             return v
         }
         return defaultVersion
@@ -616,7 +773,8 @@ public final class VelaUpdater: Sendable {
 
             guard let asset = entry.assets.first(where: { $0.name == manifestAssetName }),
                   let url = URL(string: asset.browser_download_url),
-                  isAllowedDownloadURL(url) else {
+                  isAllowedDownloadURL(url),
+                  url.host?.lowercased() != "github.com" || isPinnedOfficialReleaseURL(url) else {
                 continue
             }
 
@@ -673,7 +831,9 @@ public final class VelaUpdater: Sendable {
         detachedSignature: String? = nil,
         requireSignature: Bool? = nil
     ) throws -> VelaReleaseManifest? {
-        let manifest = try JSONDecoder().decode(VelaReleaseManifest.self, from: data)
+        var manifest = try JSONDecoder().decode(VelaReleaseManifest.self, from: data)
+        let urlIsAllowed = isAllowedDownloadURL(manifest.url)
+            && (manifest.url.host?.lowercased() != "github.com" || isPinnedOfficialReleaseURL(manifest.url))
         guard let candidateSemVer = VelaSemVer.parse(manifest.version),
               let isNewer = compareVersions(
                 currentVersion: currentVersion,
@@ -682,25 +842,27 @@ public final class VelaUpdater: Sendable {
                 candidateBuild: manifest.build
               ),
               manifest.sha256.range(of: #"\A[0-9a-fA-F]{64}\z"#, options: .regularExpression) != nil,
-              isAllowedDownloadURL(manifest.url) else {
+              urlIsAllowed else {
             throw VelaUpdateError("更新清单格式无效、下载地址不受信任或缺少有效 SHA-256 校验。")
         }
 
-        // Verify Ed25519 signature via `vela_domain_verify_manifest_ed25519`.
-        // Defaults to fail-closed whenever a `pinnedPublicKey` is provided; callers may pass
-        // `requireSignature: true` (mandatory for all CDN/mirror paths) or `false` (direct HTTPS fallback).
+        // Fail-closed Ed25519 signature verification via `vela_domain_verify_manifest_ed25519`:
+        // whenever `pinnedPublicKey` is non-empty, signature verification is ALWAYS mandatory
+        // (never downgraded by `requireSignature: false` or omitted parameter).
         let trimmedKey = pinnedPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let mustRequireSig = requireSignature ?? !trimmedKey.isEmpty
+        let mustRequireSig = !trimmedKey.isEmpty || (requireSignature ?? false)
         if !trimmedKey.isEmpty {
             if let detached = detachedSignature?.trimmingCharacters(in: .whitespacesAndNewlines), !detached.isEmpty {
                 guard verifyManifestEd25519(publicKey: trimmedKey, message: data, signature: detached) else {
                     throw VelaUpdateError("更新清单 Ed25519 签名校验失败。", isSecurityFailure: true)
                 }
+                manifest.verifiedPublicKeyHex = trimmedKey.lowercased()
             } else if let embedded = manifest.signature?.trimmingCharacters(in: .whitespacesAndNewlines), !embedded.isEmpty {
                 let canonical = canonicalManifestSigningPayload(for: manifest)
                 guard verifyManifestEd25519(publicKey: trimmedKey, message: canonical, signature: embedded) else {
                     throw VelaUpdateError("更新清单 Ed25519 签名校验失败。", isSecurityFailure: true)
                 }
+                manifest.verifiedPublicKeyHex = trimmedKey.lowercased()
             } else if mustRequireSig {
                 throw VelaUpdateError("更新清单缺少必需的 Ed25519 签名。", isSecurityFailure: true)
             }
@@ -770,7 +932,9 @@ public final class VelaUpdater: Sendable {
         case .releaseSigned:
             canInstall = true
         case .localSigner:
-            canInstall = candidate.map { Self.isPinnedOfficialReleaseURL($0.url) } ?? true
+            canInstall = candidate.map {
+                Self.isPinnedOfficialReleaseURL($0.url) && $0.isEd25519Verified(by: pinnedPublicKeyHex)
+            } ?? true
         case .adHoc:
             canInstall = false
         }
@@ -812,24 +976,47 @@ public final class VelaUpdater: Sendable {
             headers: ua,
             validator: Self.isAllowedMetadataURL
         )
+        let pinnedKey = pinnedPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines)
         var detachedSig: String?
-        if let sigURL = URL(string: "\(manifestURL.absoluteString).sig"),
-           let sigData = try? await downloadBytes(
-               sigURL,
-               limit: Self.signatureByteLimit,
-               headers: ua,
-               validator: Self.isAllowedMetadataURL
-           ) {
-            detachedSig = String(data: sigData, encoding: .utf8)
+        if !pinnedKey.isEmpty {
+            guard let sigURL = URL(string: "\(manifestURL.absoluteString).sig") else {
+                throw VelaUpdateError("无法构造更新清单签名地址。", isSecurityFailure: true)
+            }
+            do {
+                let sigData = try await downloadBytes(
+                    sigURL,
+                    limit: Self.signatureByteLimit,
+                    headers: ua,
+                    validator: Self.isAllowedMetadataURL
+                )
+                guard let sigText = String(data: sigData, encoding: .utf8),
+                      !sigText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw VelaUpdateError("更新清单签名内容无效。", isSecurityFailure: true)
+                }
+                detachedSig = sigText
+            } catch let sigErr {
+                if let updErr = sigErr as? VelaUpdateError, updErr.isSecurityFailure {
+                    throw updErr
+                }
+                // Only fall back to an embedded manifest signature if one is actually present;
+                // otherwise propagate the .sig transport/404 error (non-security) so checkForUpdates
+                // fails over to signed Tier 2 CDN / Tier 3 mirrors rather than accepting unsigned data.
+                let decodedEmbedded = (try? JSONDecoder().decode(VelaReleaseManifest.self, from: manifestData))?
+                    .signature?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if decodedEmbedded?.isEmpty ?? true {
+                    throw sigErr
+                }
+            }
         }
         return try Self.parseAndCompareManifest(
             manifestData,
             channel: channel,
             currentVersion: Self.currentAppVersion(),
             currentBuild: Self.currentAppBuild(),
-            pinnedPublicKey: Self.pinnedManifestPublicKeyHex,
+            pinnedPublicKey: pinnedKey.isEmpty ? nil : pinnedKey,
             detachedSignature: detachedSig,
-            requireSignature: detachedSig != nil
+            requireSignature: !pinnedKey.isEmpty
         )
     }
 
@@ -861,7 +1048,7 @@ public final class VelaUpdater: Sendable {
                     channel: channel,
                     currentVersion: Self.currentAppVersion(),
                     currentBuild: Self.currentAppBuild(),
-                    pinnedPublicKey: Self.pinnedManifestPublicKeyHex,
+                    pinnedPublicKey: pinnedPublicKeyHex,
                     detachedSignature: sigText,
                     requireSignature: true
                 )
@@ -897,7 +1084,7 @@ public final class VelaUpdater: Sendable {
                ),
                let sigText = String(data: sigData, encoding: .utf8),
                Self.verifyManifestEd25519(
-                   publicKey: Self.pinnedManifestPublicKeyHex,
+                   publicKey: pinnedPublicKeyHex,
                    message: data,
                    signature: sigText
                ),
@@ -948,7 +1135,7 @@ public final class VelaUpdater: Sendable {
                     channel: channel,
                     currentVersion: Self.currentAppVersion(),
                     currentBuild: Self.currentAppBuild(),
-                    pinnedPublicKey: Self.pinnedManifestPublicKeyHex,
+                    pinnedPublicKey: pinnedPublicKeyHex,
                     detachedSignature: sigText,
                     requireSignature: true
                 )
@@ -982,9 +1169,7 @@ public final class VelaUpdater: Sendable {
             expectedBundleId = bundleId
             localSignerName = nil
         case let .localSigner(req, bundleId, signerName):
-            guard Self.isPinnedOfficialReleaseURL(release.url) else {
-                throw VelaUpdateError("本地签名模式的原位更新仅允许从官方 GitHub Releases 下载。")
-            }
+            try Self.validateLocalSignerReleaseProvenance(release, requiredPublicKeyHex: pinnedPublicKeyHex)
             requirement = req
             expectedBundleId = bundleId
             localSignerName = signerName
@@ -1194,7 +1379,10 @@ public final class VelaUpdater: Sendable {
         validator: @escaping @Sendable (URL) -> Bool = VelaUpdater.isAllowedMetadataURL
     ) async throws -> Data {
         guard validator(url) else {
-            throw VelaUpdateError("更新元数据地址不在允许的域名白名单内。")
+            throw VelaUpdateError("更新元数据地址不在允许的域名白名单内。", isSecurityFailure: true)
+        }
+        if let customByteFetcher {
+            return try await customByteFetcher(url, limit, headers, validator)
         }
         var request = URLRequest(url: url)
         for (field, value) in headers {
@@ -1202,10 +1390,13 @@ public final class VelaUpdater: Sendable {
         }
         let delegate = VelaPinnedRedirectDelegate(validator: validator)
         let (asyncBytes, response) = try await session.bytes(for: request, delegate: delegate)
+        if delegate.didRejectRedirect {
+            throw VelaUpdateError("更新请求被重定向至不受信任的地址，已中止。", isSecurityFailure: true)
+        }
         guard let http = response as? HTTPURLResponse,
               let finalURL = http.url,
               validator(finalURL) else {
-            throw VelaUpdateError("无法验证更新服务器响应。")
+            throw VelaUpdateError("无法验证更新服务器响应。", isSecurityFailure: true)
         }
         guard http.statusCode == 200 else {
             if http.statusCode == 404 {
@@ -1235,7 +1426,7 @@ public final class VelaUpdater: Sendable {
         validator: @escaping @Sendable (URL) -> Bool = VelaUpdater.isAllowedDownloadURL
     ) async throws -> URL {
         guard validator(url) else {
-            throw VelaUpdateError("更新下载地址不在允许的域名白名单内。")
+            throw VelaUpdateError("更新下载地址不在允许的域名白名单内。", isSecurityFailure: true)
         }
         var request = URLRequest(url: url)
         for (field, value) in headers {
@@ -1243,11 +1434,15 @@ public final class VelaUpdater: Sendable {
         }
         let delegate = VelaPinnedRedirectDelegate(validator: validator)
         let (fileURL, response) = try await session.download(for: request, delegate: delegate)
+        if delegate.didRejectRedirect {
+            try? FileManager.default.removeItem(at: fileURL)
+            throw VelaUpdateError("更新下载被重定向至不受信任的地址，已中止。", isSecurityFailure: true)
+        }
         guard let http = response as? HTTPURLResponse,
               let finalURL = http.url,
               validator(finalURL) else {
             try? FileManager.default.removeItem(at: fileURL)
-            throw VelaUpdateError("无法验证更新服务器响应。")
+            throw VelaUpdateError("无法验证更新服务器响应。", isSecurityFailure: true)
         }
         guard http.statusCode == 200 else {
             try? FileManager.default.removeItem(at: fileURL)
@@ -1279,6 +1474,9 @@ public final class VelaUpdater: Sendable {
     }
 
     private func runningSigningMode() -> SigningMode {
+        if let signingModeOverride {
+            return signingModeOverride
+        }
         guard bundleURL.pathExtension == "app" else { return .adHoc }
         var running: SecCode?
         var staticCode: SecStaticCode?

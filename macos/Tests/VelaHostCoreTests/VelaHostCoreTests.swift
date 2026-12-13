@@ -4103,4 +4103,579 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertGreaterThan(summary.2, 0, "Expected >0 Apple Silicon VideoToolbox decoded frames")
         XCTAssertEqual(summary.3, 0, "Expected 0 VideoToolbox decode errors")
     }
+
+    // MARK: - Round 1 Security, Lifetime & Concurrency Regression Tests (MAC-01..MAC-08, F2)
+
+    func testMAC01UpdaterURLCanonicalizationFailClosedTier1AndLocalSignerProvenance() async throws {
+        // 1. Official release URL & CDN URL reject '..', '%2e%2e', '%2f', and non-Surfire/Vela paths
+        XCTAssertTrue(
+            VelaUpdater.isPinnedOfficialReleaseURL(
+                URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.2/Vela-macos-arm64.zip")!
+            )
+        )
+        XCTAssertTrue(
+            VelaUpdater.isPinnedOfficialReleaseURL(
+                URL(string: "https://github.com/surfire/vela/releases/download/v0.6.2/Vela-macos-arm64.zip")!
+            )
+        )
+        for badRelease in [
+            "https://github.com/Surfire/Vela/releases/../../EvilOrg/Repo/releases/download/v1/evil.zip",
+            "https://github.com/Surfire/Vela/releases/%2e%2e/%2e%2e/EvilOrg/Repo/releases/download/v1/evil.zip",
+            "https://github.com/Surfire/Vela/releases/%2E%2E/%2E%2E/EvilOrg/Repo/releases/download/v1/evil.zip",
+            "https://github.com/Surfire/Vela/releases/download%2fv1/evil.zip",
+            "https://github.com/OtherOrg/Vela/releases/download/v1/evil.zip",
+            "https://github.com./Surfire/Vela/releases/download/v1/evil.zip",
+        ] {
+            if let url = URL(string: badRelease) {
+                XCTAssertFalse(VelaUpdater.isPinnedOfficialReleaseURL(url), "Should reject pinned release URL: \(badRelease)")
+            }
+        }
+        for badCdn in [
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/../../Evil/Repo@main/macos-stable.json",
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/%2e%2e/%2e%2e/Evil/Repo@main/macos-stable.json",
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/macos%2fstable.json",
+        ] {
+            if let url = URL(string: badCdn) {
+                XCTAssertFalse(VelaUpdater.isAllowedCDNFeedURL(url), "Should reject CDN URL: \(badCdn)")
+            }
+        }
+
+        // 2. validateMirrorPrefix rejects trailing-dot, non-canonical IPv4, loopback, private, and '%'
+        for badMirror in [
+            "https://127.0.0.1./",
+            "https://localhost./",
+            "https://sub.localhost/",
+            "https://0x7f.0.0.1/",
+            "https://0177.0.0.1/",
+            "https://127.1/",
+            "https://2130706433/",
+            "https://[::1]/",
+            "https://10.0.0.1/",
+            "https://192.168.1.1/",
+            "https://gh-proxy.org/%2e%2e/",
+            "https://gh-proxy.org./",
+        ] {
+            XCTAssertNil(VelaUpdater.validateMirrorPrefix(badMirror), "Should reject mirror prefix: \(badMirror)")
+        }
+
+        // 3. selectManifestAssetURL and parseAndCompareManifest enforce pinned official Surfire/Vela on github.com
+        let traversalReleasesJSON = Data("""
+        [
+          {
+            "draft": false,
+            "prerelease": false,
+            "tag_name": "v9.9.9",
+            "assets": [
+              {"name": "vela-update-macos.json", "browser_download_url": "https://github.com/Surfire/Vela/releases/../../Evil/Repo/releases/download/v9.9.9/vela-update-macos.json"}
+            ]
+          },
+          {
+            "draft": false,
+            "prerelease": false,
+            "tag_name": "v9.9.8",
+            "assets": [
+              {"name": "vela-update-macos.json", "browser_download_url": "https://github.com/Evil/Vela/releases/download/v9.9.8/vela-update-macos.json"}
+            ]
+          }
+        ]
+        """.utf8)
+        XCTAssertNil(VelaUpdater.selectManifestAssetURL(fromReleasesJSON: traversalReleasesJSON, channel: .stable))
+
+        let validSha = String(repeating: "ab", count: 32)
+        let traversalManifestJSON = Data("""
+        {
+          "version": "9.0.0",
+          "build": "900",
+          "url": "https://github.com/Surfire/Vela/releases/%2e%2e/%2e%2e/Evil/Repo/releases/download/v9.0.0/Vela.zip",
+          "sha256": "\(validSha)",
+          "notes": "traversal"
+        }
+        """.utf8)
+        XCTAssertThrowsError(
+            try VelaUpdater.parseAndCompareManifest(traversalManifestJSON, channel: .stable, currentVersion: "0.1.0", currentBuild: "1")
+        )
+
+        // 4. parseAndCompareManifest fails closed whenever pinnedPublicKey is non-empty (even if requireSignature: false!)
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubHex = signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let goodManifestData = Data("""
+        {
+          "version": "9.0.0",
+          "build": "900",
+          "url": "https://github.com/Surfire/Vela/releases/download/v9.0.0/Vela-macos-arm64.zip",
+          "sha256": "\(validSha)",
+          "notes": "signed release"
+        }
+        """.utf8)
+        let validDetachedSig = try signingKey.signature(for: goodManifestData).base64EncodedString()
+
+        XCTAssertThrowsError(
+            try VelaUpdater.parseAndCompareManifest(
+                goodManifestData,
+                channel: .stable,
+                currentVersion: "0.1.0",
+                currentBuild: "1",
+                pinnedPublicKey: pubHex,
+                detachedSignature: nil,
+                requireSignature: false
+            )
+        ) { err in
+            XCTAssertTrue((err as? VelaUpdateError)?.isSecurityFailure == true)
+        }
+
+        let verifiedManifest = try XCTUnwrap(
+            try VelaUpdater.parseAndCompareManifest(
+                goodManifestData,
+                channel: .stable,
+                currentVersion: "0.1.0",
+                currentBuild: "1",
+                pinnedPublicKey: pubHex,
+                detachedSignature: validDetachedSig
+            )
+        )
+        XCTAssertTrue(verifiedManifest.isEd25519Verified(by: pubHex))
+
+        // 5. Tier-1 direct GitHub check MUST fail over to signed Tier-2 CDN when .sig 404s (never accepts unsigned)
+        let failoverUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "github.com" && url.path.hasSuffix(".sig") {
+                    throw VelaUpdateError("暂未发布对应渠道的更新清单。", isSecurityFailure: false)
+                }
+                if url.host == "github.com" {
+                    return goodManifestData
+                }
+                if url.host == "fastly.jsdelivr.net" && url.path.hasSuffix(".sig") {
+                    return Data(validDetachedSig.utf8)
+                }
+                if url.host == "fastly.jsdelivr.net" {
+                    return goodManifestData
+                }
+                throw VelaUpdateError("unexpected URL \(url.absoluteString)")
+            }
+        )
+        let failoverResult = try await failoverUpdater.checkForUpdates(channel: .stable)
+        XCTAssertEqual(failoverResult.release?.version, "9.0.0")
+        XCTAssertTrue(failoverResult.release?.isEd25519Verified(by: pubHex) == true)
+
+        // 6. Tier-1 direct GitHub bad Ed25519 signature MUST throw security failure and NEVER fail over
+        let badSigB64 = Data(repeating: 0xAA, count: 64).base64EncodedString()
+        let badSigUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "github.com" && url.path.hasSuffix(".sig") {
+                    return Data(badSigB64.utf8)
+                }
+                if url.host == "github.com" {
+                    return goodManifestData
+                }
+                XCTFail("Must not fail over to CDN/mirror after Tier-1 cryptographic signature failure")
+                throw VelaUpdateError("should not reach CDN")
+            }
+        )
+        do {
+            _ = try await badSigUpdater.checkForUpdates(channel: .stable)
+            XCTFail("Expected bad Tier-1 signature to throw security failure")
+        } catch let err as VelaUpdateError {
+            XCTAssertTrue(err.isSecurityFailure)
+        }
+
+        // 7. .localSigner mode in installInPlace MUST refuse manifests lacking Ed25519 provenance
+        let unverifiedManifest = VelaReleaseManifest(
+            version: "9.0.0",
+            build: "900",
+            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v9.0.0/Vela-macos-arm64.zip")!,
+            sha256: validSha,
+            notes: "forged"
+        )
+        XCTAssertFalse(unverifiedManifest.isEd25519Verified)
+        XCTAssertThrowsError(
+            try VelaUpdater.validateLocalSignerReleaseProvenance(unverifiedManifest, requiredPublicKeyHex: pubHex)
+        ) { err in
+            XCTAssertTrue((err as? VelaUpdateError)?.isSecurityFailure == true)
+        }
+        XCTAssertNoThrow(
+            try VelaUpdater.validateLocalSignerReleaseProvenance(verifiedManifest, requiredPublicKeyHex: pubHex)
+        )
+
+        var dummyReq: SecRequirement?
+        XCTAssertEqual(SecRequirementCreateWithString("identifier \"app.vela.host\"" as CFString, [], &dummyReq), errSecSuccess)
+        let localSignerUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            signingModeOverride: .localSigner(requirement: try XCTUnwrap(dummyReq), bundleId: VelaUpdater.bundleIdentifier, signerName: VelaUpdater.localSignerCommonName)
+        )
+        do {
+            _ = try await localSignerUpdater.installInPlace(unverifiedManifest)
+            XCTFail("installInPlace in .localSigner mode must refuse unverified manifest before downloading")
+        } catch let err as VelaUpdateError {
+            XCTAssertTrue(err.isSecurityFailure)
+        }
+    }
+
+    func testF2HostSessionControllerDeinitUnderActiveCallbacksAndDoubleStartSafety() throws {
+        let certDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-f2-ctrl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: certDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: certDir) }
+
+        // 1. Calling start() twice stops the prior handle cleanly without leaking it
+        let doubleStartCtrl = HostSessionController(
+            workspaceProfileStore: WorkspaceProfileStore(fileURL: certDir.appendingPathComponent("profiles-1.json"))
+        )
+        let first = try XCTUnwrap(doubleStartCtrl.start(bindAddr: "127.0.0.1:0", certDir: certDir.path, enableP2P: false))
+        let firstHandle = doubleStartCtrl.currentServerHandle()
+        XCTAssertNotNil(firstHandle)
+
+        let second = try XCTUnwrap(doubleStartCtrl.start(bindAddr: "127.0.0.1:0", certDir: certDir.path, enableP2P: false))
+        let secondHandle = doubleStartCtrl.currentServerHandle()
+        XCTAssertNotNil(secondHandle)
+        XCTAssertNotEqual(firstHandle, secondHandle)
+        XCTAssertGreaterThan(first.port, 0)
+        XCTAssertGreaterThan(second.port, 0)
+        doubleStartCtrl.stop()
+        XCTAssertNil(doubleStartCtrl.currentServerHandle())
+
+        // 2. Drop all strong references WITHOUT calling stop() while a loopback client streams
+        //    FastInput + Ping callbacks -> must NOT crash with ARC resurrection or [weak self]-in-deinit!
+        weak var weakCtrl: HostSessionController?
+        let pongReceived = expectation(description: "loopback client received live Pong through CallbackBox before deinit")
+        final class PongTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var firedFirst = false
+            private var countAfterMark = 0
+            private var marked = false
+
+            func onControl(_ data: Data, firstPong: () -> Void) {
+                guard case .pong = ProtocolCodec.decodeHostControl(data) else { return }
+                let shouldFireFirst: Bool = lock.withLock {
+                    if marked { countAfterMark += 1 }
+                    guard !firedFirst else { return false }
+                    firedFirst = true
+                    return true
+                }
+                if shouldFireFirst { firstPong() }
+            }
+
+            func markPostDeinit() {
+                lock.withLock {
+                    marked = true
+                    countAfterMark = 0
+                }
+            }
+
+            var postDeinitPongs: Int {
+                lock.withLock { countAfterMark }
+            }
+        }
+        let pongTracker = PongTracker()
+        let bridge = VelaClientBridge { event in
+            if case let .controlJSON(data) = event {
+                pongTracker.onControl(data) { pongReceived.fulfill() }
+            }
+        }
+        defer { bridge.disconnect() }
+
+        let sendDone = DispatchGroup()
+        do {
+            let ctrl = HostSessionController(
+                workspaceProfileStore: WorkspaceProfileStore(fileURL: certDir.appendingPathComponent("profiles-2.json"))
+            )
+            weakCtrl = ctrl
+            let started = try XCTUnwrap(ctrl.start(bindAddr: "127.0.0.1:0", certDir: certDir.path, enableP2P: false))
+            let token = ctrl.pairingToken
+            XCTAssertTrue(
+                bridge.connect(
+                    candidatesCSV: "127.0.0.1:\(started.port)",
+                    pinnedFingerprintHex: started.fingerprint
+                )
+            )
+            if let hello = ProtocolCodec.hello(
+                clientName: "F2StressClient",
+                width: 1280,
+                height: 720,
+                scale: 1,
+                orientation: .landscape,
+                preferCodec: .hevc,
+                pairingToken: token
+            ) {
+                _ = bridge.sendControlJSON(hello)
+            }
+            if let ping = ProtocolCodec.ping(tsUs: 42_000) {
+                _ = bridge.sendControlJSON(ping)
+            }
+            wait(for: [pongReceived], timeout: 3.0)
+
+            // Stream active FastInput + Ping traffic concurrently across the deinit boundary
+            sendDone.enter()
+            DispatchQueue.global(qos: .userInteractive).async {
+                defer { sendDone.leave() }
+                for i in 0..<100 {
+                    _ = bridge.sendFastInput(op: .pointerMove, flags: 0, a: Float(i) / 100.0, b: 0.5)
+                    if let ping = ProtocolCodec.ping(tsUs: UInt64(i + 1) * 1000) {
+                        _ = bridge.sendControlJSON(ping)
+                    }
+                    usleep(1_000)
+                }
+            }
+            usleep(10_000)
+            // Intentionally exit scope WITHOUT calling ctrl.stop() -> invokes HostSessionController.deinit!
+        }
+
+        // Wait briefly for any in-flight workQueue handler to unwind so deinit runs deterministically
+        let deadline = Date().addingTimeInterval(3.0)
+        while weakCtrl != nil && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertNil(weakCtrl, "HostSessionController must deallocate cleanly without retain cycle or crash")
+        _ = sendDone.wait(timeout: .now() + 2.0)
+
+        // After deinit called vela_server_stop, further Pings must receive zero Pongs
+        pongTracker.markPostDeinit()
+        if let postPing = ProtocolCodec.ping(tsUs: 999_999) {
+            _ = bridge.sendControlJSON(postPing)
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+        XCTAssertEqual(pongTracker.postDeinitPongs, 0, "Stopped HostSessionController must emit zero callbacks after deinit")
+    }
+
+    func testMAC02VirtualDisplayManagerLazyTeardownGenerationGatesConcurrentReconnect() {
+        let manager = VirtualDisplayManager()
+        let initial = manager.ensureDisplay(physWidth: 1280, physHeight: 720, scale: 2, orientation: .landscape)
+        defer { _ = manager.teardownNow() }
+
+        final class TeardownTracker: @unchecked Sendable {
+            let lock = NSLock()
+            var beforeStarted = false
+            var beforeFinished = false
+            var afterCalled = false
+            let beforeStartedSem = DispatchSemaphore(value: 0)
+            let beforeFinishedSem = DispatchSemaphore(value: 0)
+        }
+        let tracker = TeardownTracker()
+
+        // 1. Schedule lazy teardown(0.05s) with a 60ms beforeTeardown; race ensureDisplay concurrently
+        //    right after beforeTeardown begins -> newly ensured display MUST survive!
+        manager.scheduleLazyTeardown(
+            afterSeconds: 0.05,
+            beforeTeardown: {
+                tracker.lock.withLock { tracker.beforeStarted = true }
+                tracker.beforeStartedSem.signal()
+                Thread.sleep(forTimeInterval: 0.06)
+                tracker.lock.withLock { tracker.beforeFinished = true }
+                tracker.beforeFinishedSem.signal()
+            },
+            afterTeardown: {
+                tracker.lock.withLock { tracker.afterCalled = true }
+            }
+        )
+
+        XCTAssertEqual(tracker.beforeStartedSem.wait(timeout: .now() + 2.0), .success)
+        let staleGen = manager.currentTeardownGeneration
+
+        // Reconnect while beforeTeardown is mid-flight!
+        let reconnected = manager.ensureDisplay(physWidth: 1280, physHeight: 720, scale: 2, orientation: .landscape)
+        XCTAssertNotEqual(manager.currentTeardownGeneration, staleGen)
+
+        // Wait until the stale lazy teardown finishes running beforeTeardown and calls teardownNow(expectedGeneration:)
+        XCTAssertEqual(tracker.beforeFinishedSem.wait(timeout: .now() + 2.0), .success)
+        Thread.sleep(forTimeInterval: 0.05)
+
+        XCTAssertFalse(tracker.lock.withLock { tracker.afterCalled }, "Stale lazy teardown must NOT execute teardown after reconnect")
+        XCTAssertFalse(manager.teardownNow(expectedGeneration: staleGen), "teardownNow(expectedGeneration:) must reject stale generation")
+        if initial != nil {
+            XCTAssertNotNil(reconnected)
+            XCTAssertNotNil(manager.displayID, "Newly ensured CGVirtualDisplay must survive stale lazy teardown")
+        }
+
+        // 2. Cancelling before the timer fires must skip beforeTeardown completely
+        final class Counter: @unchecked Sendable {
+            let lock = NSLock()
+            var value = 0
+        }
+        let cancelledBeforeCalls = Counter()
+        manager.scheduleLazyTeardown(
+            afterSeconds: 0.05,
+            beforeTeardown: {
+                cancelledBeforeCalls.lock.withLock { cancelledBeforeCalls.value += 1 }
+            }
+        )
+        _ = manager.ensureDisplay(physWidth: 1280, physHeight: 720, scale: 2, orientation: .landscape)
+        Thread.sleep(forTimeInterval: 0.12)
+        XCTAssertEqual(cancelledBeforeCalls.lock.withLock { cancelledBeforeCalls.value }, 0)
+
+        // 3. Matching expectedGeneration tears down cleanly
+        let currentGen = manager.currentTeardownGeneration
+        XCTAssertTrue(manager.teardownNow(expectedGeneration: currentGen))
+        XCTAssertNil(manager.displayID)
+    }
+
+    func testMAC04CapturePipelineEncoderGenerationFenceAndDeinitInvalidation() async throws {
+        let callbacks = EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, _, _ in },
+            onStill: { _, _, _, _, _, _ in }
+        )
+
+        // 1. Race stale gen-1 recovery against gen-2 orientation/resolution switch -> latest generation wins
+        let pipeline = CapturePipeline(callbacks: callbacks)
+        let startedGen1 = try await pipeline.enqueueSerializedLifecycleStartWithGeneration(
+            prepare: { gen, _ in
+                _ = try pipeline.configureEncoder(width: 640, height: 360, codec: .hevc, colorMode: .sdr8Bit420, expectedGen: gen)
+                return gen
+            },
+            activate: { _ in },
+            startResource: { _ in },
+            cleanup: { _ in }
+        ).value
+        XCTAssertTrue(startedGen1)
+        let gen1 = pipeline.currentLifecycleGeneration
+        let snap1 = pipeline.activeEncoderSnapshot
+        XCTAssertTrue(snap1.hasSession)
+        XCTAssertEqual(snap1.generation, gen1)
+        XCTAssertEqual(snap1.width, 640)
+        XCTAssertEqual(snap1.height, 360)
+
+        // Trigger gen-2 resolution switch (landscape 1280x720) while racing a stale gen-1 recovery
+        let gen2Task = pipeline.enqueueSerializedLifecycleStartWithGeneration(
+            prepare: { gen, _ in
+                _ = try pipeline.configureEncoder(width: 1280, height: 720, codec: .hevc, colorMode: .sdr8Bit420, expectedGen: gen)
+                return gen
+            },
+            activate: { _ in },
+            startResource: { _ in },
+            cleanup: { _ in }
+        )
+
+        let recoveryDone = expectation(description: "stale gen-1 recovery finishes without overwriting gen-2")
+        final class BoolBox: @unchecked Sendable {
+            let lock = NSLock()
+            var value = false
+        }
+        let staleApplied = BoolBox()
+        pipeline.enqueueCompressionRecovery(
+            width: 640,
+            height: 360,
+            codec: .hevc,
+            colorMode: .sdr8Bit420,
+            expectedGen: gen1
+        ) { applied in
+            staleApplied.lock.withLock { staleApplied.value = applied }
+            recoveryDone.fulfill()
+        }
+
+        let startedGen2 = try await gen2Task.value
+        await fulfillment(of: [recoveryDone], timeout: 3.0)
+        XCTAssertTrue(startedGen2)
+        XCTAssertFalse(staleApplied.lock.withLock { staleApplied.value }, "Stale gen-1 recovery must be rejected")
+
+        let gen2 = pipeline.currentLifecycleGeneration
+        let snap2 = pipeline.activeEncoderSnapshot
+        XCTAssertTrue(snap2.hasSession)
+        XCTAssertEqual(snap2.generation, gen2)
+        XCTAssertEqual(snap2.width, 1280)
+        XCTAssertEqual(snap2.height, 720)
+        await pipeline.stop()
+
+        // 2. Deallocating CapturePipeline after configureEncoder MUST invalidate VTCompressionSession in deinit
+        final class InvalidateCount: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+        }
+        let invalidated = InvalidateCount()
+        weak var weakPipe: CapturePipeline?
+        do {
+            let transient = CapturePipeline(callbacks: callbacks)
+            weakPipe = transient
+            transient.onEncoderInvalidatedForTest = {
+                invalidated.lock.withLock { invalidated.count += 1 }
+            }
+            let gen = transient.currentLifecycleGeneration
+            let mode = try transient.configureEncoder(width: 640, height: 360, codec: .hevc, colorMode: .sdr8Bit420, expectedGen: gen)
+            XCTAssertNotNil(mode)
+            XCTAssertTrue(transient.activeEncoderSnapshot.hasSession)
+            // Drop without calling stop() -> deinit must invalidate VTCompressionSession!
+        }
+        XCTAssertNil(weakPipe)
+        XCTAssertEqual(invalidated.lock.withLock { invalidated.count }, 1, "VTCompressionSession must be invalidated on CapturePipeline deinit")
+    }
+
+    func testMAC08InputAndAXEngineSafeCFCastsHidGuardOnTextCommitAndNonBlockingFastQueue() {
+        // 1. Safe CF downcasts reject CFNull, CFString, and mismatched AXValue subtypes without SIGTRAP
+        XCTAssertNil(InputAndAXEngine.safeAXUIElement(from: nil))
+        XCTAssertNil(InputAndAXEngine.safeAXUIElement(from: kCFNull))
+        XCTAssertNil(InputAndAXEngine.safeAXUIElement(from: "not-an-element" as CFString))
+        XCTAssertNotNil(InputAndAXEngine.safeAXUIElement(from: AXUIElementCreateSystemWide()))
+
+        XCTAssertNil(InputAndAXEngine.safeAXPoint(from: nil))
+        XCTAssertNil(InputAndAXEngine.safeAXPoint(from: kCFNull))
+        XCTAssertNil(InputAndAXEngine.safeAXPoint(from: "not-a-point" as CFString))
+        XCTAssertNil(InputAndAXEngine.safeAXSize(from: kCFNull))
+
+        var rect = CGRect(x: 1, y: 2, width: 3, height: 4)
+        let rectVal = AXValueCreate(.cgRect, &rect)
+        XCTAssertNil(InputAndAXEngine.safeAXPoint(from: rectVal), "AXValue(.cgRect) must not decode as .cgPoint")
+        XCTAssertNil(InputAndAXEngine.safeAXSize(from: rectVal), "AXValue(.cgRect) must not decode as .cgSize")
+
+        var pt = CGPoint(x: 123, y: 456)
+        let ptVal = AXValueCreate(.cgPoint, &pt)
+        XCTAssertEqual(InputAndAXEngine.safeAXPoint(from: ptVal), CGPoint(x: 123, y: 456))
+
+        var sz = CGSize(width: 320, height: 240)
+        let szVal = AXValueCreate(.cgSize, &sz)
+        XCTAssertEqual(InputAndAXEngine.safeAXSize(from: szVal), CGSize(width: 320, height: 240))
+
+        // 2. injectUnicodeText enforces 1.5s HID guard (does NOT touch NSPasteboard or inject CGEvents while Mac HID active)
+        let activeHidEngine = InputAndAXEngine(hidIdleProvider: { 0.25 })
+        let pbBefore = NSPasteboard.general.changeCount
+        let bulkText = String(repeating: "你好世界Vela", count: 30) // >100 UTF-16 -> would use TransientClipboard if ungated
+        XCTAssertFalse(activeHidEngine.injectUnicodeText(bulkText, bracketedPasteIfMultiline: true))
+        XCTAssertEqual(NSPasteboard.general.changeCount, pbBefore, "Active Mac HID must block injectUnicodeText from mutating NSPasteboard")
+
+        // 3. inputFastQueue click handling returns <5ms even while axQueue is completely blocked!
+        let axBlocker = DispatchSemaphore(value: 0)
+        let axEntered = DispatchSemaphore(value: 0)
+        activeHidEngine.testEnqueueOnAxQueue {
+            axEntered.signal()
+            _ = axBlocker.wait(timeout: .now() + 2.0)
+        }
+        XCTAssertEqual(axEntered.wait(timeout: .now() + 1.0), .success)
+        defer { axBlocker.signal() }
+
+        let fastQueue = DispatchQueue(label: "test.vela.input.fast", qos: .userInteractive)
+        let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let fastDone = expectation(description: "inputFastQueue click returns without blocking on axQueue")
+        final class TimingBox: @unchecked Sendable {
+            let lock = NSLock()
+            var elapsedMs: Double = .infinity
+            var result: InputAndAXEngine.PointerButtonDispatchResult = .handled
+        }
+        let timing = TimingBox()
+
+        fastQueue.async {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let res = activeHidEngine.dispatchPointerButton(
+                xNorm: 0.5,
+                yNorm: 0.5,
+                button: .left,
+                down: true,
+                useCurrentPos: false,
+                displayBounds: bounds,
+                forceBorrow: false,
+                onAsyncSemanticResult: { _ in }
+            )
+            let dtMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            timing.lock.withLock {
+                timing.elapsedMs = dtMs
+                timing.result = res
+            }
+            fastDone.fulfill()
+        }
+
+        wait(for: [fastDone], timeout: 1.0)
+        let snap = timing.lock.withLock { (timing.elapsedMs, timing.result) }
+        XCTAssertEqual(snap.1, .deferredSemanticPress)
+        XCTAssertLessThan(snap.0, 5.0, "inputFastQueue click handling must return <5ms even while axQueue is saturated (took \(snap.0)ms)")
+    }
 }

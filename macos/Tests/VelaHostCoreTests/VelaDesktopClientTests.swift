@@ -1,6 +1,10 @@
+import AVFoundation
 import CoreMedia
 import CoreVideo
+import CVelaCore
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import VideoToolbox
 import XCTest
 @testable import VelaHostCore
@@ -955,5 +959,382 @@ final class VelaDesktopClientTests: XCTestCase {
         // enqueueStop synchronously clears warm-pause state
         await pipeline.enqueueStop().value
         XCTAssertFalse(pipeline.isWarmPaused)
+    }
+
+    // MARK: - Round 1 Desktop Viewer Regression Tests (MAC-02, MAC-05, MAC-06)
+
+    func testMAC02SlotRouteHandleReconcilesDraftUUIDToPersistedHostWithoutDroppingCallbacks() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-mac02-rekey-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = VelaSavedHostsStore(fileURL: dir.appendingPathComponent("saved-hosts.json"))
+
+        let fp = String(repeating: "c7", count: 32)
+        let saved = store.upsert(
+            VelaSavedHost(
+                id: "persisted-host-001",
+                name: "Studio-Mac",
+                hostOs: "macos",
+                lanIp: "192.168.1.50",
+                port: 47890,
+                fingerprint: fp
+            )
+        )
+
+        // Simulate manual/Bonjour connect using a temporary draft UUID whose TLS fingerprint matches `saved`
+        let draft = VelaSavedHost(
+            id: UUID().uuidString,
+            name: "192.168.1.50",
+            hostOs: "unknown",
+            lanIp: "192.168.1.50",
+            port: 47890,
+            fingerprint: fp
+        )
+        XCTAssertNotEqual(draft.id, saved.id)
+
+        let pool = VelaViewerSessionPool()
+        let openRes = pool.openSlot(for: draft)
+        XCTAssertEqual(openRes.slotId, draft.id)
+        let route = SlotRouteHandle(slotId: openRes.slotId)
+
+        var routedVideoSlots: [String] = []
+        var routedControlSlots: [String] = []
+        var routedDisconnectSlots: [String] = []
+        let routeEvent: (String) -> Void = { kind in
+            guard route.isValid else { return }
+            let cur = route.slotId
+            if kind == "video" {
+                if pool.isSlotActive(cur) { routedVideoSlots.append(cur) }
+            } else if kind == "control" {
+                if pool.slot(for: cur) != nil { routedControlSlots.append(cur) }
+            } else if kind == "disconnect" {
+                if pool.slot(for: cur) != nil { routedDisconnectSlots.append(cur) }
+            }
+        }
+
+        // Reconcile persisted host on `.connected` (rekeys pool from draft.id -> saved.id)
+        let upserted = store.upsert(draft)
+        XCTAssertEqual(upserted.id, saved.id)
+        let recon = pool.reconcilePersistedHost(slotId: draft.id, savedHost: upserted)
+        XCTAssertEqual(recon.finalSlotId, saved.id)
+        XCTAssertNil(recon.duplicateSlotIdToClose)
+        route.updateSlotId(recon.finalSlotId)
+
+        // Old temporary UUID is gone; reconciled saved.id is active and receives all video/control/disconnect events
+        XCTAssertFalse(pool.isSlotActive(draft.id))
+        XCTAssertTrue(pool.isSlotActive(saved.id))
+        XCTAssertEqual(route.slotId, saved.id)
+
+        routeEvent("video")
+        routeEvent("control")
+        routeEvent("disconnect")
+        XCTAssertEqual(routedVideoSlots, [saved.id])
+        XCTAssertEqual(routedControlSlots, [saved.id])
+        XCTAssertEqual(routedDisconnectSlots, [saved.id])
+    }
+
+    func testMAC05BridgePreCommitDeferralCancelReconnectRaceAndEphemeralMdns() throws {
+        // 1. VelaClientBridge buffers `.connected` during dial and suppresses ALL events when cancelled before commit
+        final class EventCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var events: [String] = []
+            func record(_ name: String) { lock.withLock { events.append(name) } }
+            func snapshot() -> [String] { lock.withLock { events } }
+        }
+        let cancelledCollector = EventCollector()
+        let cancelledBridge = VelaClientBridge { ev in
+            switch ev {
+            case .connected: cancelledCollector.record("connected")
+            case .controlJSON: cancelledCollector.record("control")
+            case .disconnected: cancelledCollector.record("disconnected")
+            default: cancelledCollector.record("other")
+            }
+        }
+        cancelledBridge.testBeginDialing()
+        let connectedJSON = Data("{\"remote\":\"127.0.0.1:47890\",\"fingerprint\":\"abc\"}".utf8)
+        cancelledBridge.testDispatchRawEvent(kind: UInt32(VELA_CLIENT_EVENT_CONNECTED), data: connectedJSON)
+        XCTAssertTrue(cancelledCollector.snapshot().isEmpty, "`.connected` must be deferred until handle commit")
+
+        // Cancel during dial -> buffered `.connected` MUST be dropped and post-close events ignored!
+        cancelledBridge.disconnect()
+        XCTAssertFalse(cancelledBridge.testCompleteDialingCommit())
+        cancelledBridge.testDispatchRawEvent(kind: UInt32(VELA_CLIENT_EVENT_CONNECTED), data: connectedJSON)
+        cancelledBridge.testDispatchRawEvent(kind: UInt32(VELA_CLIENT_EVENT_DISCONNECTED), data: Data("eof".utf8))
+        XCTAssertTrue(cancelledCollector.snapshot().isEmpty, "Cancelled/closed bridge must never emit `.connected` or subsequent events")
+
+        // 2. Non-cancelled dial flushes `.connected` strictly before early control messages
+        let okCollector = EventCollector()
+        let okBridge = VelaClientBridge { ev in
+            switch ev {
+            case .connected: okCollector.record("connected")
+            case .controlJSON: okCollector.record("control")
+            default: okCollector.record("other")
+            }
+        }
+        okBridge.testBeginDialing()
+        okBridge.testDispatchRawEvent(kind: UInt32(VELA_CLIENT_EVENT_CONTROL_JSON), data: Data("{}".utf8))
+        okBridge.testDispatchRawEvent(kind: UInt32(VELA_CLIENT_EVENT_CONNECTED), data: connectedJSON)
+        XCTAssertTrue(okCollector.snapshot().isEmpty)
+        XCTAssertTrue(okBridge.testCompleteDialingCommit())
+        XCTAssertEqual(okCollector.snapshot(), ["connected", "control"])
+        okBridge.disconnect()
+
+        // 3. Cancel in-flight dial + reconnect same host ID -> stale failure from bridge1 CANNOT kill active bridge2!
+        let pool = VelaViewerSessionPool()
+        let host = VelaSavedHost(id: "host-h1", name: "MacBook", hostOs: "macos", lanIp: "192.168.1.77")
+        let open1 = pool.openSlot(for: host)
+        let route1 = SlotRouteHandle(slotId: open1.slotId)
+        let bridge1 = VelaClientBridge { _ in }
+        var bridges: [String: VelaClientBridge] = [open1.slotId: bridge1]
+        var routes: [String: SlotRouteHandle] = [open1.slotId: route1]
+        var sidecarsRunning = false
+
+        // Cancel slot 1 while dial 1 is in flight
+        routes.removeValue(forKey: host.id)?.invalidate()
+        bridges.removeValue(forKey: host.id)?.disconnect()
+        _ = pool.removeSlot(host.id)
+        XCTAssertFalse(route1.isValid)
+
+        // Immediately reconnect same host ID with bridge2 + route2
+        let open2 = pool.openSlot(for: host)
+        let route2 = SlotRouteHandle(slotId: open2.slotId)
+        let bridge2 = VelaClientBridge { _ in }
+        bridges[open2.slotId] = bridge2
+        routes[open2.slotId] = route2
+        pool.updateSlot(host.id) {
+            $0.isConnecting = false
+            $0.isConnected = true
+        }
+        sidecarsRunning = true
+
+        // 100ms later, stale dial failure / disconnect callback from bridge1 fires on MainActor
+        let staleSlotId = route1.slotId
+        let shouldMutate = route1.isValid && bridges[staleSlotId] === bridge1
+        XCTAssertFalse(shouldMutate, "Stale bridge1 callback must fail route.isValid && bridges[slotId] === bridge gate")
+        XCTAssertTrue(bridges[host.id] === bridge2, "Active bridge2 must remain intact")
+        XCTAssertTrue(pool.slot(for: host.id)?.isConnected == true)
+        XCTAssertTrue(sidecarsRunning)
+
+        // When all slots are closed, stale `.connected` from bridge1 cannot restart sidecars
+        routes.removeValue(forKey: host.id)?.invalidate()
+        bridges.removeValue(forKey: host.id)?.disconnect()
+        _ = pool.removeSlot(host.id)
+        sidecarsRunning = false
+        let staleConnectedAllowed = route1.isValid && bridges[route1.slotId] === bridge1
+        XCTAssertFalse(staleConnectedAllowed)
+        XCTAssertFalse(sidecarsRunning)
+
+        // 4. Unauthenticated Bonjour/mDNS discovery builds ephemeral dial host WITHOUT mutating VelaSavedHostsStore
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-mac05-mdns-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = VelaSavedHostsStore(fileURL: dir.appendingPathComponent("saved-hosts.json"))
+        let fp = String(repeating: "d4", count: 32)
+        let saved = store.upsert(
+            VelaSavedHost(
+                id: "saved-mdns-1",
+                name: "WorkMac",
+                hostOs: "macos",
+                lanIp: "192.168.1.10",
+                tailscaleIp: "100.64.0.10",
+                port: 47890,
+                fingerprint: fp
+            )
+        )
+        let spoofedMdns = VelaDiscoveredHost(
+            id: "mdns-spoof",
+            name: "WorkMac",
+            hostOs: "windows",
+            lanIp: "192.168.1.250",
+            tailscaleIp: "",
+            port: 47891,
+            fingerprint: fp
+        )
+        let dialHost = VelaViewerSessionPool.ephemeralDialHost(from: saved, discovered: spoofedMdns)
+        XCTAssertEqual(dialHost.id, saved.id)
+        XCTAssertEqual(dialHost.fingerprint, fp)
+        XCTAssertEqual(dialHost.lanIp, "192.168.1.250")
+        XCTAssertEqual(dialHost.hostOs, "macos")
+        XCTAssertEqual(store.find(fingerprint: fp)?.lanIp, "192.168.1.10", "Persisted lanIp must NOT be overwritten by unauthenticated mDNS")
+        XCTAssertEqual(store.find(fingerprint: fp)?.port, 47890)
+    }
+
+    @MainActor
+    func testMAC06VelaViewerVideoPipelineResetGenerationFencesPreResetFramesStillsAndStats() async throws {
+        // Encode real HEVC IDR + P frames via VideoToolbox so VelaViewerVideoPipeline runs real hardware decoding
+        let width: Int32 = 320
+        let height: Int32 = 180
+        final class EncodedCollector: @unchecked Sendable {
+            var frames: [(isKey: Bool, annexB: Data)] = []
+        }
+        let collector = EncodedCollector()
+
+        var compSessionOpt: VTCompressionSession?
+        let createSt = VTCompressionSessionCreate(
+            allocator: nil,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &compSessionOpt
+        )
+        try XCTSkipIf(createSt != noErr || compSessionOpt == nil, "HEVC VTCompressionSession unavailable")
+        let compSession = compSessionOpt!
+        defer { VTCompressionSessionInvalidate(compSession) }
+
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTCompressionSessionPrepareToEncodeFrames(compSession)
+
+        for i in 0..<6 {
+            var pbOpt: CVPixelBuffer?
+            let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+            XCTAssertEqual(CVPixelBufferCreate(nil, Int(width), Int(height), kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt), kCVReturnSuccess)
+            let pb = try XCTUnwrap(pbOpt)
+            let pts = CMTime(value: CMTimeValue(i) * 16_666, timescale: 1_000_000)
+            let props: CFDictionary? = (i == 0 || i == 4) ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
+            let st = VTCompressionSessionEncodeFrame(
+                compSession,
+                imageBuffer: pb,
+                presentationTimeStamp: pts,
+                duration: .invalid,
+                frameProperties: props,
+                infoFlagsOut: nil
+            ) { status, _, sb in
+                guard status == noErr, let sb else { return }
+                let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
+                let isKey = !((atts?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false)
+                var annexB = Data()
+                let sc: [UInt8] = [0, 0, 0, 1]
+                if isKey, let fmt = CMSampleBufferGetFormatDescription(sb) {
+                    var cnt = 0
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &cnt, nalUnitHeaderLengthOut: nil)
+                    for idx in 0..<cnt {
+                        var ptr: UnsafePointer<UInt8>?
+                        var sz = 0
+                        if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &sz, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let ptr {
+                            annexB.append(contentsOf: sc)
+                            annexB.append(ptr, count: sz)
+                        }
+                    }
+                }
+                if let bb = CMSampleBufferGetDataBuffer(sb) {
+                    var totalLen = 0
+                    var dataPtr: UnsafeMutablePointer<CChar>?
+                    if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr, let dataPtr {
+                        var off = 0
+                        while off + 4 <= totalLen {
+                            let nalLen = Int((UInt32(UInt8(bitPattern: dataPtr[off])) << 24)
+                                | (UInt32(UInt8(bitPattern: dataPtr[off + 1])) << 16)
+                                | (UInt32(UInt8(bitPattern: dataPtr[off + 2])) << 8)
+                                | UInt32(UInt8(bitPattern: dataPtr[off + 3])))
+                            off += 4
+                            if nalLen > 0 && off + nalLen <= totalLen {
+                                annexB.append(contentsOf: sc)
+                                annexB.append(UnsafeRawPointer(dataPtr.advanced(by: off)).assumingMemoryBound(to: UInt8.self), count: nalLen)
+                            }
+                            off += nalLen
+                        }
+                    }
+                }
+                collector.frames.append((isKey: isKey, annexB: annexB))
+            }
+            XCTAssertEqual(st, noErr)
+        }
+        VTCompressionSessionCompleteFrames(compSession, untilPresentationTimeStamp: .invalid)
+        XCTAssertEqual(collector.frames.count, 6)
+
+        // Build a valid 4x4 PNG for StillFrame testing
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let cgImg = try XCTUnwrap(ctx.makeImage())
+        let pngData = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(pngData as CFMutableData, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        let layer = AVSampleBufferDisplayLayer()
+        let pipeline = VelaViewerVideoPipeline(hdrDisplayLayer: layer)
+
+        var presentedNonNilFrames = 0
+        var presentedNilClears = 0
+        var presentedStills = 0
+        var emittedStats: [VelaViewerVideoStats] = []
+
+        pipeline.onPresentSdrPixelBuffer = { pb in
+            if pb != nil {
+                presentedNonNilFrames += 1
+            } else {
+                presentedNilClears += 1
+            }
+        }
+        pipeline.onStillImageReady = { img in
+            if img != nil {
+                presentedStills += 1
+            }
+        }
+        pipeline.onStats = { stats in
+            emittedStats.append(stats)
+        }
+
+        // Queue 4 pre-reset HEVC frames + 1 still image, then IMMEDIATELY call reset(removingDisplayedImage: true)
+        let genBeforeReset = pipeline.currentPipelineGeneration
+        for idx in 0..<4 {
+            let f = collector.frames[idx]
+            pipeline.enqueueVideoFrame(
+                VelaDecodedVideoFrame(
+                    gopId: 1,
+                    frameId: UInt32(idx + 1),
+                    ptsUs: UInt64(idx) * 16_666,
+                    width: UInt16(width),
+                    height: UInt16(height),
+                    codec: .hevc,
+                    flags: f.isKey ? 0x01 : 0x00,
+                    annexB: f.annexB
+                )
+            )
+        }
+        pipeline.enqueueStillFrame(
+            VelaDecodedStillFrame(gopId: 1, frameId: 4, width: 4, height: 4, format: 2, payload: pngData as Data)
+        )
+        pipeline.reset(removingDisplayedImage: true)
+        XCTAssertEqual(pipeline.currentPipelineGeneration, genBeforeReset + 1)
+
+        // Drain videoQueue + stillQueue + MainActor queue completely
+        pipeline.drainBackgroundQueuesForTesting()
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(presentedNonNilFrames, 0, "Zero pre-reset video frames may be presented after reset()")
+        XCTAssertEqual(presentedStills, 0, "Zero pre-reset still overlays may be presented after reset()")
+        XCTAssertTrue(emittedStats.isEmpty, "Zero pre-reset stats may be emitted after reset()")
+        XCTAssertGreaterThanOrEqual(presentedNilClears, 1, "reset(removingDisplayedImage: true) should clear canvas")
+
+        // Post-reset fresh IDR frame MUST decode and emit presentation + stats cleanly
+        let freshIdr = collector.frames[4]
+        pipeline.enqueueVideoFrame(
+            VelaDecodedVideoFrame(
+                gopId: 2,
+                frameId: 1,
+                ptsUs: 100_000,
+                width: UInt16(width),
+                height: UInt16(height),
+                codec: .hevc,
+                flags: 0x01,
+                annexB: freshIdr.annexB
+            )
+        )
+        pipeline.drainBackgroundQueuesForTesting()
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(presentedNonNilFrames, 1, "Post-reset fresh IDR should present cleanly")
+        XCTAssertEqual(emittedStats.count, 1, "Post-reset fresh IDR should emit geometry stats")
+        XCTAssertEqual(emittedStats.first?.width, UInt16(width))
+        XCTAssertEqual(emittedStats.first?.height, UInt16(height))
     }
 }

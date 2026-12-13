@@ -41,8 +41,14 @@ public final class HostSessionController: @unchecked Sendable {
     public static let autoFollowMinWindowHeight: CGFloat = WindowOrchestrator.autoFollowMinWindowHeight
     public static let unlockDisplayAwakeDurationSec: TimeInterval = 30.0
 
+    fileprivate final class CallbackBox: @unchecked Sendable {
+        weak var owner: HostSessionController?
+        init(_ owner: HostSessionController) { self.owner = owner }
+    }
+
     private let serverHandleLock = NSLock()
     private var serverHandle: OpaquePointer?
+    private var callbackBoxPtr: UnsafeMutableRawPointer?
     public let displayManager = VirtualDisplayManager()
     public let inputEngine = InputAndAXEngine()
     public let p2pBridge = VelaP2PBridge()
@@ -217,18 +223,69 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     deinit {
-        if serverHandleLock.withLock({ serverHandle != nil }) {
-            stop()
-        } else {
-            releaseUnlockDisplayAwakeAssertion()
-            autoFollowWorkItem?.cancel()
-            removeAppActivationObserver()
-            removeScreenLockObservers()
-            removeScreenParamsObserver()
+        // NEVER call `stop()` or form `[weak self]` inside `deinit` (forming a weak reference
+        // during deallocation triggers a fatal Swift runtime trap). Tear down owned handles,
+        // timers, observers, capture, display, and CallbackBox directly using owned values.
+        let idToRelease: IOPMAssertionID = unlockAssertionLock.withLock {
+            unlockDisplayAssertionTimer?.cancel()
+            unlockDisplayAssertionTimer = nil
+            let id = unlockDisplayAssertionID
+            unlockDisplayAssertionID = 0
+            return id
+        }
+        if idToRelease != 0 {
+            IOPMAssertionRelease(idToRelease)
+        }
+        autoFollowWorkItem?.cancel()
+        pendingWindowReturnItem?.cancel()
+        warmPauseTeardownItem?.cancel()
+        usbAdbWatcher.stop()
+        cursorTracker.stop()
+        clipboardSync?.stopMonitoring()
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        if let obs = appActivationObserver { wsCenter.removeObserver(obs) }
+        if let obs = appLaunchObserver { wsCenter.removeObserver(obs) }
+        let dnc = DistributedNotificationCenter.default()
+        if let obs = screenLockedObserver { dnc.removeObserver(obs) }
+        if let obs = screenUnlockedObserver { dnc.removeObserver(obs) }
+        if let obs = screenParamsObserver { NotificationCenter.default.removeObserver(obs) }
+
+        if let pipe = capturePipeline {
+            let stopTask = pipe.enqueueStop()
+            let sem = DispatchSemaphore(value: 0)
+            Task {
+                await stopTask.value
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 2.0)
+        }
+        inputEngine.returnAllPulledWindows(synchronous: true)
+        displayManager.teardownNow()
+        workspaceProfileStore.flush()
+
+        let (handleToStop, boxPtrToRelease): (OpaquePointer?, UnsafeMutableRawPointer?) = serverHandleLock.withLock {
+            let h = serverHandle
+            let p = callbackBoxPtr
+            serverHandle = nil
+            callbackBoxPtr = nil
+            return (h, p)
+        }
+        if DispatchQueue.getSpecific(key: Self.fastControlQueueKey) == nil {
+            fastControlQueue.sync {}
+        }
+        if DispatchQueue.getSpecific(key: Self.inputFastQueueKey) == nil {
+            inputFastQueue.sync {}
+        }
+        if let h = handleToStop {
+            vela_server_stop(h)
+        }
+        if let ptr = boxPtrToRelease {
+            Unmanaged<CallbackBox>.fromOpaque(ptr).release()
         }
     }
 
-    private func currentServerHandle() -> OpaquePointer? {
+    internal func currentServerHandle() -> OpaquePointer? {
         serverHandleLock.withLock { serverHandle }
     }
 
@@ -292,7 +349,13 @@ public final class HostSessionController: @unchecked Sendable {
         enableP2P: Bool = true,
         customRelayURL: String = ""
     ) -> (port: UInt16, fingerprint: String)? {
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        // Always stop any existing server handle before starting a replacement so prior handles
+        // and callback boxes can never leak.
+        if serverHandleLock.withLock({ serverHandle != nil }) {
+            stop()
+        }
+        let box = CallbackBox(self)
+        let boxPtr = Unmanaged.passRetained(box).toOpaque()
         let config = VelaServerStartConfig(
             bindAddr: bindAddr,
             certDir: certDir,
@@ -302,10 +365,22 @@ public final class HostSessionController: @unchecked Sendable {
         guard let handle = p2pBridge.startServerEx(
             config: config,
             callback: hostEventTrampoline,
-            userdata: selfPtr
-        ) else { return nil }
-        serverHandleLock.withLock {
+            userdata: boxPtr
+        ) else {
+            Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+            return nil
+        }
+        let displaced: (OpaquePointer?, UnsafeMutableRawPointer?) = serverHandleLock.withLock {
+            let old = (self.serverHandle, self.callbackBoxPtr)
             self.serverHandle = handle
+            self.callbackBoxPtr = boxPtr
+            return old
+        }
+        if let oldHandle = displaced.0 {
+            vela_server_stop(oldHandle)
+        }
+        if let oldBoxPtr = displaced.1 {
+            Unmanaged<CallbackBox>.fromOpaque(oldBoxPtr).release()
         }
         let initialToken = Self.readPairingToken(handle: handle)
         statusLock.withLock { _pairingToken = initialToken }
@@ -454,10 +529,12 @@ public final class HostSessionController: @unchecked Sendable {
         displayManager.teardownNow()
         updateCachedDisplayBounds()
         workspaceProfileStore.flush()
-        let handleToStop: OpaquePointer? = serverHandleLock.withLock {
+        let (handleToStop, boxPtrToRelease): (OpaquePointer?, UnsafeMutableRawPointer?) = serverHandleLock.withLock {
             let h = serverHandle
+            let p = callbackBoxPtr
             serverHandle = nil
-            return h
+            callbackBoxPtr = nil
+            return (h, p)
         }
         // Drain in-flight hot-path Ping/ABR/FastInput closures AFTER clearing `serverHandle = nil`
         // so no concurrent FFI send can race `vela_server_stop(h)`.
@@ -469,6 +546,9 @@ public final class HostSessionController: @unchecked Sendable {
         }
         if let h = handleToStop {
             vela_server_stop(h)
+        }
+        if let ptr = boxPtrToRelease {
+            Unmanaged<CallbackBox>.fromOpaque(ptr).release()
         }
     }
 
@@ -601,7 +681,7 @@ public final class HostSessionController: @unchecked Sendable {
                 if wasExplicit {
                     if shouldAutoReturn {
                         print("[vela-host] Client cleanly disconnected: \(remote) (returning pulled windows & tearing down virtual display immediately)")
-                        self.inputEngine.returnAllPulledWindows()
+                        self.inputEngine.returnAllPulledWindows(synchronous: true)
                     } else {
                         print("[vela-host] Client cleanly disconnected: \(remote) (tearing down virtual display immediately)")
                     }
@@ -620,10 +700,15 @@ public final class HostSessionController: @unchecked Sendable {
                     } else {
                         print("[vela-host] Client disconnected unexpectedly: \(remote) (tearing down virtual display in 20s unless reconnected)")
                     }
-                    self.displayManager.scheduleLazyTeardown(afterSeconds: 20) { [weak self] in
-                        self?.inputEngine.returnAllPulledWindows()
-                        self?.updateCachedDisplayBounds()
-                    }
+                    self.displayManager.scheduleLazyTeardown(
+                        afterSeconds: 20,
+                        beforeTeardown: { [weak self] in
+                            self?.inputEngine.returnAllPulledWindows(synchronous: true)
+                        },
+                        afterTeardown: { [weak self] in
+                            self?.updateCachedDisplayBounds()
+                        }
+                    )
                 }
 
             case UInt32(VELA_EVENT_FILE_RECEIVED):
@@ -712,13 +797,30 @@ public final class HostSessionController: @unchecked Sendable {
                     self?.baselineKnownWindowsIfRemoteWasIdle()
                 }
             }
-            let ok = inputEngine.handlePointerButton(
+            let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
+            let dispatchOutcome = inputEngine.dispatchPointerButton(
                 xNorm: x, yNorm: y, button: btn, down: down, useCurrentPos: useCur,
-                displayBounds: bounds, forceBorrow: false
+                displayBounds: bounds, forceBorrow: false,
+                onAsyncSemanticResult: { [weak self] succeeded in
+                    guard let self else { return }
+                    if succeeded {
+                        self.workQueue.async { [weak self] in
+                            self?.recordRemoteInput(scheduleAutoFollow: true)
+                        }
+                    } else if let notice = ProtocolCodec.focusRequiredNotice(
+                        reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
+                        xNorm: targetNorm.xNorm,
+                        yNorm: targetNorm.yNorm
+                    ) {
+                        self.sendControl(notice)
+                    }
+                }
             )
-            if !ok {
+            switch dispatchOutcome {
+            case .deferredSemanticPress:
+                lastLeftDownPoint = nil
+            case .rejectedByActiveHid:
                 if down {
-                    let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
                     if let notice = ProtocolCodec.focusRequiredNotice(
                         reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
                         xNorm: targetNorm.xNorm,
@@ -729,7 +831,7 @@ public final class HostSessionController: @unchecked Sendable {
                 } else if !down && btn == .left {
                     lastLeftDownPoint = nil
                 }
-            } else {
+            case .handled:
                 let pt = useCur
                     ? inputEngine.currentVirtualCursorPoint(in: bounds)
                     : inputEngine.mapNormalized(x, y, in: bounds)
@@ -845,7 +947,7 @@ public final class HostSessionController: @unchecked Sendable {
             colorMode: colorMode,
             hideCursor: hideCursor
         ) else { return }
-        Task {
+        Task { [weak self] in
             do {
                 let started = try await startTask.value
                 if started {
@@ -861,7 +963,7 @@ public final class HostSessionController: @unchecked Sendable {
                         xNorm: -1.0,
                         yNorm: -1.0
                     ) {
-                        self.sendControl(notice)
+                        self?.sendControl(notice)
                     }
                 }
             }
@@ -1063,13 +1165,30 @@ public final class HostSessionController: @unchecked Sendable {
             if down {
                 baselineKnownWindowsIfRemoteWasIdle()
             }
-            let ok = inputEngine.handlePointerButton(
+            let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
+            let dispatchOutcome = inputEngine.dispatchPointerButton(
                 xNorm: x, yNorm: y, button: btn, down: down, useCurrentPos: useCur,
-                displayBounds: bounds, forceBorrow: false
+                displayBounds: bounds, forceBorrow: false,
+                onAsyncSemanticResult: { [weak self] succeeded in
+                    guard let self else { return }
+                    if succeeded {
+                        self.workQueue.async { [weak self] in
+                            self?.recordRemoteInput(scheduleAutoFollow: true)
+                        }
+                    } else if let notice = ProtocolCodec.focusRequiredNotice(
+                        reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
+                        xNorm: targetNorm.xNorm,
+                        yNorm: targetNorm.yNorm
+                    ) {
+                        self.sendControl(notice)
+                    }
+                }
             )
-            if !ok {
+            switch dispatchOutcome {
+            case .deferredSemanticPress:
+                lastLeftDownPoint = nil
+            case .rejectedByActiveHid:
                 if down {
-                    let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
                     if let notice = ProtocolCodec.focusRequiredNotice(
                         reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
                         xNorm: targetNorm.xNorm,
@@ -1081,7 +1200,7 @@ public final class HostSessionController: @unchecked Sendable {
                     // Suppress recordRemoteInput & scheduleEditableFocusProbe on mouse-up when mouse-down was rejected.
                     lastLeftDownPoint = nil
                 }
-            } else {
+            case .handled:
                 recordRemoteInput(scheduleAutoFollow: !down)
                 if btn == .left {
                     let pt = useCur
@@ -1130,18 +1249,22 @@ public final class HostSessionController: @unchecked Sendable {
 
         case let .textCommit(text, bracketed):
             baselineKnownWindowsIfRemoteWasIdle()
-            inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: bracketed)
-            recordRemoteInput(scheduleAutoFollow: text.contains("\n") || text.contains("\r"))
+            if inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: bracketed) {
+                recordRemoteInput(scheduleAutoFollow: text.contains("\n") || text.contains("\r"))
+            }
 
         case let .semanticTap(x, y):
             baselineKnownWindowsIfRemoteWasIdle()
             let pt = inputEngine.mapNormalized(x, y, in: snapshotDisplayBounds())
-            if !inputEngine.trySemanticPressSync(at: pt) {
-                if let notice = ProtocolCodec.focusRequiredNotice(reason: "该控件不支持纯后台语义点击，可点击借用焦点", xNorm: x, yNorm: y) {
-                    sendControl(notice)
+            inputEngine.trySemanticPressAsync(at: pt) { [weak self] succeeded in
+                guard let self else { return }
+                if succeeded {
+                    self.workQueue.async { [weak self] in
+                        self?.recordRemoteInput(scheduleAutoFollow: true)
+                    }
+                } else if let notice = ProtocolCodec.focusRequiredNotice(reason: "该控件不支持纯后台语义点击，可点击借用焦点", xNorm: x, yNorm: y) {
+                    self.sendControl(notice)
                 }
-            } else {
-                recordRemoteInput(scheduleAutoFollow: true)
             }
 
         case .windowListRequest:
@@ -1415,7 +1538,7 @@ public final class HostSessionController: @unchecked Sendable {
             self.autoFollowWorkItem?.cancel()
             self.autoFollowWorkItem = nil
             self.releaseUnlockDisplayAwakeAssertion()
-            self.inputEngine.returnAllPulledWindows()
+            self.inputEngine.returnAllPulledWindows(synchronous: true)
         }
     }
 
@@ -2450,7 +2573,8 @@ private func hostEventTrampoline(
     len: Int
 ) {
     guard let userdata else { return }
-    let ctrl = Unmanaged<HostSessionController>.fromOpaque(userdata).takeUnretainedValue()
+    let box = Unmanaged<HostSessionController.CallbackBox>.fromOpaque(userdata).takeUnretainedValue()
+    guard let ctrl = box.owner else { return }
     let bytes = (data != nil && len > 0) ? Data(bytes: data!, count: len) : Data()
     ctrl.handleFfiEvent(kind: eventKind, data: bytes)
 }

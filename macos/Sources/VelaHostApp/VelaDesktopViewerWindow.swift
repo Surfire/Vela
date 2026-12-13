@@ -78,7 +78,18 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private let cursorCache = VelaRemoteCursorCache()
     private let lastCursorShapeLock = OSAllocatedUnfairLock(initialState: (hash: UInt64(0), visible: true))
 
+    private final class WeakBridgeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var _bridge: VelaClientBridge?
+
+        var bridge: VelaClientBridge? {
+            get { lock.withLock { _bridge } }
+            set { lock.withLock { _bridge = newValue } }
+        }
+    }
+
     private var bridges: [String: VelaClientBridge] = [:]
+    private var slotRoutes: [String: SlotRouteHandle] = [:]
     private var clipboardSync: ClipboardSyncManager?
     private var pingTimer: Timer?
     private var resizeDebounceWorkItem: DispatchWorkItem?
@@ -137,48 +148,40 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     private func wireVideoPipeline() {
         videoPipeline.onStats = { [weak self] stats in
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let slotId = self.activeHostId, self.isConnected else { return }
-                let bitSuffix = stats.isTenBit ? " 10-bit" : ""
-                let res = "\(stats.width)×\(stats.height) · \(stats.codec.rawValue)\(bitSuffix)"
-                self.sessionPool.updateSlot(slotId) { slot in
-                    if stats.width > 0 && stats.height > 0 {
-                        slot.remoteVideoSize = CGSize(width: Int(stats.width), height: Int(stats.height))
-                        slot.remoteResolutionText = res
-                    }
-                    slot.liveFps = stats.fps
-                }
+            guard let self, let slotId = self.activeHostId, self.isConnected else { return }
+            let bitSuffix = stats.isTenBit ? " 10-bit" : ""
+            let res = "\(stats.width)×\(stats.height) · \(stats.codec.rawValue)\(bitSuffix)"
+            self.sessionPool.updateSlot(slotId) { slot in
                 if stats.width > 0 && stats.height > 0 {
-                    let sz = CGSize(width: Int(stats.width), height: Int(stats.height))
-                    if self.canvasView.remoteVideoSize != sz {
-                        self.canvasView.remoteVideoSize = sz
-                    }
-                    if self.remoteResolutionText != res {
-                        self.remoteResolutionText = res
-                    }
+                    slot.remoteVideoSize = CGSize(width: Int(stats.width), height: Int(stats.height))
+                    slot.remoteResolutionText = res
                 }
-                self.liveFps = stats.fps
-                self.connectedSlots = self.sessionPool.orderedSlots
+                slot.liveFps = stats.fps
             }
+            if stats.width > 0 && stats.height > 0 {
+                let sz = CGSize(width: Int(stats.width), height: Int(stats.height))
+                if self.canvasView.remoteVideoSize != sz {
+                    self.canvasView.remoteVideoSize = sz
+                }
+                if self.remoteResolutionText != res {
+                    self.remoteResolutionText = res
+                }
+            }
+            self.liveFps = stats.fps
+            self.connectedSlots = self.sessionPool.orderedSlots
         }
         videoPipeline.onRequestKeyframe = { [weak self] in
             guard let req = ProtocolCodec.requestKeyframeJSON() else { return }
-            DispatchQueue.main.async { [weak self] in
-                _ = self?.activeBridge?.sendControlJSON(req)
-            }
+            _ = self?.activeBridge?.sendControlJSON(req)
         }
         videoPipeline.onPresentSdrPixelBuffer = { [weak self] pixelBuffer in
             self?.canvasView.presentSdrPixelBuffer(pixelBuffer)
         }
         videoPipeline.onHdrModeChanged = { [weak self] enabled in
-            DispatchQueue.main.async { [weak self] in
-                self?.canvasView.setHdrMode(enabled)
-            }
+            self?.canvasView.setHdrMode(enabled)
         }
         videoPipeline.onStillImageReady = { [weak self] cgImage in
-            DispatchQueue.main.async { [weak self] in
-                self?.canvasView.setStillOverlayImage(cgImage)
-            }
+            self?.canvasView.setStillOverlayImage(cgImage)
         }
     }
 
@@ -235,16 +238,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     func connectToDiscoveredHost(_ host: VelaDiscoveredHost) {
         if let existing = hostsStore.find(fingerprint: host.fingerprint) {
-            var updated = existing
-            if !host.lanIp.isEmpty { updated.lanIp = host.lanIp }
-            if !host.tailscaleIp.isEmpty { updated.tailscaleIp = host.tailscaleIp }
-            updated.port = host.port
-            if !host.hostOs.isEmpty && host.hostOs != "unknown" {
-                updated.hostOs = host.hostOs
-            }
-            let saved = hostsStore.upsert(updated)
-            reloadSavedHosts()
-            connectToSavedHost(saved)
+            // Do NOT overwrite persisted `VelaSavedHost.lanIp`/`hostOs` from unauthenticated Bonjour mDNS;
+            // pass mDNS candidate IPs ephemerally and persist only after mTLS certificate pinning succeeds.
+            let ephemeralDialHost = VelaViewerSessionPool.ephemeralDialHost(from: existing, discovered: host)
+            connectToSavedHost(ephemeralDialHost)
             return
         }
 
@@ -402,41 +399,50 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         executeSlotCommands(openRes.commands)
         resetSharedDecoderAndCanvas(removingDisplayedImage: true)
 
-        let slotId = openRes.slotId
+        let initialSlotId = openRes.slotId
+        let route = SlotRouteHandle(slotId: initialSlotId)
+        let bridgeBox = WeakBridgeBox()
         let token = host.pairingToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let fp = host.fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         let initialTarget = plannedDisplayTarget(for: host)
         let targetHz = effectiveTargetRefreshHz(for: host)
 
-        sessionPool.updateSlot(slotId) { slot in
+        sessionPool.updateSlot(initialSlotId) { slot in
             slot.lastRequestedTarget = initialTarget
             slot.lastAppliedRefreshHz = targetHz
             slot.didAutoCorrectDpiForSession = false
         }
 
-        // Route hot-path media frames strictly from the currently active slot onto dedicated serial queues!
+        // Route hot-path media frames strictly through the mutable `SlotRouteHandle` so
+        // `reconcilePersistedHost` rekeying and cancel/reconnect bridge replacement stay atomic.
         let bridge = VelaClientBridge { [weak self] event in
-            guard let self else { return }
+            guard let self, route.isValid else { return }
+            let currentSlotId = route.slotId
             switch event {
             case let .videoFrame(frame):
-                guard self.sessionPool.isSlotActive(slotId) else { return }
+                guard self.sessionPool.isSlotActive(currentSlotId) else { return }
                 self.videoPipeline.enqueueVideoFrame(frame)
             case let .stillFrame(still):
-                guard self.sessionPool.isSlotActive(slotId) else { return }
+                guard self.sessionPool.isSlotActive(currentSlotId) else { return }
                 self.videoPipeline.enqueueStillFrame(still)
             case let .audioFrame(audio):
-                guard self.sessionPool.isSlotActive(slotId) else { return }
+                guard self.sessionPool.isSlotActive(currentSlotId) else { return }
                 self.audioPlayer.enqueue(audio)
             case let .cursorUpdate(data):
-                guard self.sessionPool.isSlotActive(slotId) else { return }
-                self.handleCursorUpdateBackground(data, slotId: slotId)
+                guard self.sessionPool.isSlotActive(currentSlotId) else { return }
+                self.handleCursorUpdateBackground(data, route: route)
             case .connected, .disconnected, .controlJSON, .binaryAsset:
+                let senderBridge = bridgeBox.bridge
                 DispatchQueue.main.async { [weak self] in
-                    self?.handleMainActorClientEvent(event, forSlotId: slotId)
+                    guard let self, let senderBridge else { return }
+                    self.handleMainActorClientEvent(event, route: route, from: senderBridge)
                 }
             }
         }
-        bridges[slotId] = bridge
+        bridgeBox.bridge = bridge
+        slotRoutes[initialSlotId]?.invalidate()
+        slotRoutes[initialSlotId] = route
+        bridges[initialSlotId] = bridge
         syncPublishedFromPool()
 
         let localHostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
@@ -449,6 +455,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 p2pEndpointId: trimmedP2P.isEmpty ? nil : trimmedP2P
             )
             if ok {
+                guard route.isValid, bridge.isConnected else { return }
                 if let hello = ProtocolCodec.hello(
                     clientName: localHostName,
                     width: initialTarget.width,
@@ -475,11 +482,16 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             } else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    self.bridges.removeValue(forKey: slotId)?.disconnect()
-                    let rem = self.sessionPool.removeSlot(slotId)
+                    let currentSlotId = route.slotId
+                    guard route.isValid, self.bridges[currentSlotId] === bridge else { return }
+                    route.invalidate()
+                    self.slotRoutes.removeValue(forKey: currentSlotId)
+                    self.bridges.removeValue(forKey: currentSlotId)?.disconnect()
+                    let rem = self.sessionPool.removeSlot(currentSlotId)
                     if rem.nextActiveSlotId != nil {
                         self.handlePostSlotRemoval(rem, failureBanner: "连接「\(host.name)」失败：请确认网络可达、端口放行及首次配对码")
                     } else {
+                        self.stopSessionSidecars()
                         self.resetSharedDecoderAndCanvas(removingDisplayedImage: true)
                         self.syncPublishedFromPool()
                         self.statusText = "连接失败：请确认网络可达、端口放行及首次配对码"
@@ -514,6 +526,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     func disconnectSlot(_ slotId: String) {
+        slotRoutes.removeValue(forKey: slotId)?.invalidate()
         if let bridge = bridges.removeValue(forKey: slotId) {
             if let bye = ProtocolCodec.disconnectJSON() {
                 _ = bridge.sendControlJSON(bye)
@@ -533,6 +546,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     func disconnect() {
         stopSessionSidecars()
+        for (_, route) in slotRoutes {
+            route.invalidate()
+        }
+        slotRoutes.removeAll()
         let allIds = sessionPool.clearAll()
         for id in allIds {
             if let bridge = bridges.removeValue(forKey: id) {
@@ -895,8 +912,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     // MARK: - Event Handling
 
-    nonisolated private func handleCursorUpdateBackground(_ data: Data, slotId: String) {
-        guard let update = VelaDecodedCursorUpdate.decode(data) else { return }
+    nonisolated private func handleCursorUpdateBackground(_ data: Data, route: SlotRouteHandle) {
+        guard route.isValid, let update = VelaDecodedCursorUpdate.decode(data) else { return }
         let shouldHopMain: Bool = lastCursorShapeLock.withLock { state in
             let changed = update.hasImage || state.hash != update.shapeHash || state.visible != update.visible
             if changed {
@@ -906,8 +923,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
         guard shouldHopMain else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  self.sessionPool.isSlotActive(slotId),
+            guard let self, route.isValid else { return }
+            let slotId = route.slotId
+            guard self.sessionPool.isSlotActive(slotId),
                   let slot = self.sessionPool.slot(for: slotId),
                   slot.isConnected else { return }
             let cursor = self.cursorCache.apply(update, remoteScale: slot.remoteResolvedScale)
@@ -915,7 +933,13 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
     }
 
-    private func handleMainActorClientEvent(_ event: VelaClientEvent, forSlotId rawSlotId: String) {
+    private func handleMainActorClientEvent(
+        _ event: VelaClientEvent,
+        route: SlotRouteHandle,
+        from bridge: VelaClientBridge
+    ) {
+        let rawSlotId = route.slotId
+        guard route.isValid, bridges[rawSlotId] === bridge else { return }
         switch event {
         case let .connected(remote, fingerprint):
             let isWan = Self.isWanRemoteAddress(remote)
@@ -923,6 +947,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 pinnedFingerprint = fingerprint
             }
             let finalSlotId = persistConnectedHost(slotId: rawSlotId, remoteAddr: remote, fingerprint: fingerprint)
+            guard route.isValid, bridges[finalSlotId] === bridge else { return }
             sessionPool.updateSlot(finalSlotId) { slot in
                 slot.isConnecting = false
                 slot.isConnected = true
@@ -948,6 +973,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             syncPublishedFromPool()
 
         case let .disconnected(reason):
+            route.invalidate()
+            slotRoutes.removeValue(forKey: rawSlotId)
             bridges.removeValue(forKey: rawSlotId)?.disconnect()
             let wasActive = sessionPool.isSlotActive(rawSlotId)
             let rem = sessionPool.removeSlot(rawSlotId)
@@ -1307,16 +1334,22 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         if !fingerprint.isEmpty {
             draft.fingerprint = fingerprint.lowercased()
         }
-        if draft.lanIp.isEmpty && !remoteAddr.isEmpty && !remoteAddr.contains("p2p") {
-            let parts = remoteAddr.split(separator: ":", maxSplits: 1)
-            let ip = String(parts[0])
-            if ip.hasPrefix("100.") {
-                draft.tailscaleIp = ip
-            } else {
-                draft.lanIp = ip
-            }
-            if parts.count > 1, let p = UInt16(parts[1]) {
-                draft.port = p
+        // Persist verified remote IP:port ONLY after mTLS handshake has succeeded.
+        if !remoteAddr.isEmpty && !remoteAddr.contains("p2p") {
+            let trimmed = remoteAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let lastColon = trimmed.lastIndex(of: ":") {
+                let rawIp = String(trimmed[..<lastColon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                let rawPort = String(trimmed[trimmed.index(after: lastColon)...])
+                if !rawIp.isEmpty {
+                    if rawIp.hasPrefix("100.") {
+                        draft.tailscaleIp = rawIp
+                    } else {
+                        draft.lanIp = rawIp
+                    }
+                }
+                if let p = UInt16(rawPort), p > 0 {
+                    draft.port = p
+                }
             }
         }
         draft.lastConnectedAt = Date().timeIntervalSince1970
@@ -1327,8 +1360,13 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             if let movedBridge = bridges.removeValue(forKey: slotId) {
                 bridges[recon.finalSlotId] = movedBridge
             }
+            if let movedRoute = slotRoutes.removeValue(forKey: slotId) {
+                movedRoute.updateSlotId(recon.finalSlotId)
+                slotRoutes[recon.finalSlotId] = movedRoute
+            }
         }
         if let dupId = recon.duplicateSlotIdToClose, dupId != recon.finalSlotId {
+            slotRoutes.removeValue(forKey: dupId)?.invalidate()
             bridges.removeValue(forKey: dupId)?.disconnect()
             _ = sessionPool.removeSlot(dupId)
         }
