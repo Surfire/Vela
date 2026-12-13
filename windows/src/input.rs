@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use vela_protocol::{FastInputOp, FastInputPacket, InputEvent, ScrollPhase};
+use vela_protocol::{FastInputOp, FastInputPacket, InputEvent, MouseButton, ScrollPhase};
 
 /// One low-level Win32 keyboard transition emitted by `KeyboardStateTracker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,7 +244,118 @@ impl KeyboardStateTracker {
     }
 }
 
-/// Releases all held virtual keys tracked by the process keyboard state (call on session teardown).
+/// One low-level pointer/pen release transition emitted by [`HeldPointerStateTracker::release_all`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerReleaseAction {
+    MouseButtonUp(MouseButton),
+    SyntheticPenUp {
+        screen_x: i32,
+        screen_y: i32,
+        was_in_contact: bool,
+        was_in_range: bool,
+    },
+    FallbackPenMouseLeftUp,
+}
+
+/// Stateful tracker for held remote mouse buttons (`Left`/`Right`/`Middle`) and synthetic `PT_PEN`
+/// contact/range so disconnect, session teardown, and Win+L lock transitions release every held
+/// pointer state cleanly without stranding mouse drags or pen ink.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldPointerStateTracker {
+    held_buttons_mask: u8,
+    pen_in_contact: bool,
+    pen_in_range: bool,
+    pen_last_x: i32,
+    pen_last_y: i32,
+    pen_used_mouse_fallback: bool,
+}
+
+impl HeldPointerStateTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn button_bit(button: MouseButton) -> u8 {
+        match button {
+            MouseButton::Left => 1 << 0,
+            MouseButton::Right => 1 << 1,
+            MouseButton::Middle => 1 << 2,
+        }
+    }
+
+    pub fn on_mouse_button(&mut self, button: MouseButton, down: bool) {
+        let bit = Self::button_bit(button);
+        if down {
+            self.held_buttons_mask |= bit;
+        } else {
+            self.held_buttons_mask &= !bit;
+        }
+    }
+
+    pub fn on_stylus_state(
+        &mut self,
+        screen_x: i32,
+        screen_y: i32,
+        in_contact: bool,
+        in_range: bool,
+        used_mouse_fallback: bool,
+    ) {
+        self.pen_last_x = screen_x;
+        self.pen_last_y = screen_y;
+        self.pen_in_contact = in_contact;
+        self.pen_in_range = in_range;
+        self.pen_used_mouse_fallback = used_mouse_fallback && (in_contact || in_range);
+    }
+
+    pub fn was_pen_in_contact(&self) -> bool {
+        self.pen_in_contact
+    }
+
+    pub fn was_pen_in_range(&self) -> bool {
+        self.pen_in_range
+    }
+
+    pub fn is_pen_active(&self) -> bool {
+        self.pen_in_contact || self.pen_in_range
+    }
+
+    pub fn release_all(&mut self) -> Vec<PointerReleaseAction> {
+        let mut actions = Vec::new();
+        let mut released_left = false;
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            let bit = Self::button_bit(button);
+            if (self.held_buttons_mask & bit) != 0 {
+                actions.push(PointerReleaseAction::MouseButtonUp(button));
+                if button == MouseButton::Left {
+                    released_left = true;
+                }
+            }
+        }
+        self.held_buttons_mask = 0;
+
+        if self.pen_in_contact || self.pen_in_range {
+            if self.pen_used_mouse_fallback {
+                if self.pen_in_contact && !released_left {
+                    actions.push(PointerReleaseAction::FallbackPenMouseLeftUp);
+                }
+            } else {
+                actions.push(PointerReleaseAction::SyntheticPenUp {
+                    screen_x: self.pen_last_x,
+                    screen_y: self.pen_last_y,
+                    was_in_contact: self.pen_in_contact,
+                    was_in_range: self.pen_in_range,
+                });
+            }
+            self.pen_in_contact = false;
+            self.pen_in_range = false;
+            self.pen_used_mouse_fallback = false;
+        }
+        actions
+    }
+}
+
+/// Releases all held virtual keys, mouse buttons, and synthetic pen contact/range tracked by the
+/// process input state (call on session teardown and Win+L lock transitions).
 pub fn release_all_held_keys() {
     #[cfg(windows)]
     {
@@ -829,6 +940,78 @@ pub fn encode_unicode_units(text: &str) -> Vec<u16> {
     normalized.encode_utf16().collect()
 }
 
+/// Normalizes CRLF and lone CR newlines to `\n` for safe multiline terminal clipboard paste.
+pub fn normalize_multiline_paste_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Planned Win32 injection strategy for an `InputEvent::TextCommit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextCommitPlan {
+    Empty,
+    UnicodeUnits(Vec<u16>),
+    TransientClipboardPaste(String),
+}
+
+/// Chooses between direct `KEYEVENTF_UNICODE` injection and safe transient clipboard paste
+/// (`Ctrl+V` with `ExcludeClipboardContentFromMonitorProcessing` + `CanIncludeInClipboardHistory=0`
+/// and `GetClipboardSequenceNumber()`-guarded restore) for multiline commits into terminals/IDEs.
+pub fn plan_text_commit(
+    text: &str,
+    bracketed_paste_if_multiline: bool,
+    foreground_is_terminal: bool,
+) -> TextCommitPlan {
+    if text.is_empty() {
+        return TextCommitPlan::Empty;
+    }
+    let is_multiline = text.contains('\n') || text.contains('\r');
+    if bracketed_paste_if_multiline && is_multiline && foreground_is_terminal {
+        return TextCommitPlan::TransientClipboardPaste(normalize_multiline_paste_text(text));
+    }
+    let units = encode_unicode_units(text);
+    if units.is_empty() {
+        TextCommitPlan::Empty
+    } else {
+        TextCommitPlan::UnicodeUnits(units)
+    }
+}
+
+/// Pure-Rust transient clipboard paste coordinator shared by Win32 `TextCommit` and unit tests.
+///
+/// Restores `prior` ONLY if `current_clipboard_seq()` still equals `seq_after_write` after
+/// sending `Ctrl+V` and waiting briefly, ensuring we never echo pasted commands or clobber a
+/// user/application clipboard write that raced during the paste window.
+pub fn run_transient_clipboard_paste_sequence<T, S, W, P, D, Q, R>(
+    normalized_text: &str,
+    snapshot_prior: S,
+    write_transient: W,
+    send_ctrl_v: P,
+    wait_before_restore: D,
+    current_clipboard_seq: Q,
+    restore_prior: R,
+) -> bool
+where
+    S: FnOnce() -> Option<T>,
+    W: FnOnce(&str) -> anyhow::Result<u32>,
+    P: FnOnce(),
+    D: FnOnce(),
+    Q: FnOnce() -> u32,
+    R: FnOnce(T),
+{
+    let prior = snapshot_prior();
+    let Ok(seq_after_write) = write_transient(normalized_text) else {
+        return false;
+    };
+    send_ctrl_v();
+    wait_before_restore();
+    if current_clipboard_seq() == seq_after_write
+        && let Some(saved) = prior
+    {
+        restore_prior(saved);
+    }
+    true
+}
+
 /// Returns `Some(is_key_down)` when `event` is a Windows Secure Attention Sequence
 /// (`Ctrl+Alt+Del` / `Ctrl+Alt+Backspace`) key chord that must invoke `SendSAS` instead of
 /// injecting a raw Delete key event.
@@ -973,17 +1156,31 @@ pub fn translate_input_key(mac_keycode: u16, modifiers: u32) -> Option<Translate
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        KeyAction, KeyboardStateTracker, UnlockCharPlan, UnlockInjectionOp,
-        apply_clamped_delta_in_monitor, encode_unicode_units, is_point_in_monitor,
-        map_norm_to_virtual_desktop, map_screen_px_to_virtual_desktop, map_stylus_to_pen_params,
+        HeldPointerStateTracker, KeyAction, KeyboardStateTracker, PointerReleaseAction,
+        TextCommitPlan, UnlockCharPlan, UnlockInjectionOp, apply_clamped_delta_in_monitor,
+        is_point_in_monitor, map_norm_to_virtual_desktop, map_screen_px_to_virtual_desktop,
+        map_stylus_to_pen_params, plan_text_commit, run_transient_clipboard_paste_sequence,
         run_winlogon_unlock_sequence,
     };
+    use crate::clipboard::{
+        FMT_CAN_INCLUDE_IN_HISTORY, FMT_CAN_UPLOAD_TO_CLOUD, FMT_EXCLUDE_FROM_MONITOR,
+    };
     use crate::keymap::{TranslatedKeyChord, is_extended_vk, vk};
+    use anyhow::{Context, Result, bail};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
     use vela_protocol::{FastInputPacket, InputEvent, MouseButton};
-    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, POINT};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
+    use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
     use windows::Win32::UI::Controls::{
         CreateSyntheticPointerDevice, HSYNTHETICPOINTERDEVICE, POINTER_FEEDBACK_DEFAULT,
         POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
@@ -1007,16 +1204,26 @@ mod windows_impl {
         PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
+    use windows_core::PCWSTR;
 
     struct SyntheticPenState {
         device_raw: isize,
         init_attempted: bool,
-        was_in_contact: bool,
-        was_in_range: bool,
+        tracker: HeldPointerStateTracker,
     }
 
     static PEN_STATE: OnceLock<Mutex<SyntheticPenState>> = OnceLock::new();
     static KEYBOARD_STATE: OnceLock<Mutex<KeyboardStateTracker>> = OnceLock::new();
+
+    fn pen_state() -> &'static Mutex<SyntheticPenState> {
+        PEN_STATE.get_or_init(|| {
+            Mutex::new(SyntheticPenState {
+                device_raw: 0,
+                init_attempted: false,
+                tracker: HeldPointerStateTracker::new(),
+            })
+        })
+    }
 
     fn keyboard_state() -> &'static Mutex<KeyboardStateTracker> {
         KEYBOARD_STATE.get_or_init(|| Mutex::new(KeyboardStateTracker::new()))
@@ -1034,11 +1241,261 @@ mod windows_impl {
     }
 
     pub fn release_all_keys_win32() {
-        let actions = keyboard_state()
+        let key_actions = keyboard_state()
             .lock()
             .map(|mut tracker| tracker.release_all())
             .unwrap_or_default();
-        send_key_actions(&actions);
+        send_key_actions(&key_actions);
+
+        let (device_raw, pointer_actions) = pen_state()
+            .lock()
+            .map(|mut state| (state.device_raw, state.tracker.release_all()))
+            .unwrap_or((0, Vec::new()));
+
+        if pointer_actions.is_empty() {
+            return;
+        }
+
+        let mut mouse_ups = Vec::new();
+        for action in pointer_actions {
+            match action {
+                PointerReleaseAction::MouseButtonUp(MouseButton::Left)
+                | PointerReleaseAction::FallbackPenMouseLeftUp => {
+                    mouse_ups.push(mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP));
+                }
+                PointerReleaseAction::MouseButtonUp(MouseButton::Right) => {
+                    mouse_ups.push(mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTUP));
+                }
+                PointerReleaseAction::MouseButtonUp(MouseButton::Middle) => {
+                    mouse_ups.push(mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEUP));
+                }
+                PointerReleaseAction::SyntheticPenUp {
+                    screen_x,
+                    screen_y,
+                    was_in_contact,
+                    ..
+                } => {
+                    if device_raw != 0 {
+                        ensure_input_desktop_if_system();
+                        let ptr_flags = if was_in_contact {
+                            POINTER_FLAG_UP
+                        } else {
+                            POINTER_FLAG_UPDATE
+                        };
+                        let info = POINTER_TYPE_INFO {
+                            r#type: PT_PEN,
+                            Anonymous: POINTER_TYPE_INFO_0 {
+                                penInfo: POINTER_PEN_INFO {
+                                    pointerInfo: POINTER_INFO {
+                                        pointerType: PT_PEN,
+                                        pointerId: 1,
+                                        pointerFlags: ptr_flags,
+                                        ptPixelLocation: POINT {
+                                            x: screen_x,
+                                            y: screen_y,
+                                        },
+                                        ..Default::default()
+                                    },
+                                    penFlags: PEN_FLAG_NONE,
+                                    penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+                                    pressure: 0,
+                                    rotation: 0,
+                                    tiltX: 0,
+                                    tiltY: 0,
+                                },
+                            },
+                        };
+                        let dev = HSYNTHETICPOINTERDEVICE(device_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = InjectSyntheticPointerInput(dev, &[info]);
+                        }
+                    }
+                }
+            }
+        }
+        send_inputs(&mouse_ups);
+    }
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    struct GlobalLockGuard(HGLOBAL);
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = GlobalUnlock(self.0);
+            }
+        }
+    }
+
+    enum SavedClipboardSnapshot {
+        Empty,
+        Formats(Vec<(u32, Vec<u8>)>),
+    }
+
+    fn open_clipboard_with_retry() -> Result<ClipboardGuard> {
+        for attempt in 0..3 {
+            if unsafe { OpenClipboard(None) }.is_ok() {
+                return Ok(ClipboardGuard);
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        bail!("OpenClipboard failed after retries")
+    }
+
+    fn reg_clipboard_format(name: &str) -> u32 {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { RegisterClipboardFormatW(PCWSTR::from_raw(wide.as_ptr())) }
+    }
+
+    fn set_hglobal_clipboard_format(format: u32, bytes: &[u8]) -> Result<()> {
+        if format == 0 || bytes.is_empty() {
+            return Ok(());
+        }
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+            .context("GlobalAlloc failed for transient paste clipboard")?;
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            unsafe {
+                let _ = GlobalFree(Some(hmem));
+            }
+            bail!("GlobalLock failed");
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(hmem);
+        }
+        if let Err(err) = unsafe { SetClipboardData(format, Some(HANDLE(hmem.0))) } {
+            unsafe {
+                let _ = GlobalFree(Some(hmem));
+            }
+            return Err(err).context("SetClipboardData failed");
+        }
+        Ok(())
+    }
+
+    fn set_transient_clipboard_exclusion_markers() {
+        let zero_dword = 0u32.to_le_bytes();
+        let _ = set_hglobal_clipboard_format(
+            reg_clipboard_format(FMT_EXCLUDE_FROM_MONITOR),
+            &zero_dword,
+        );
+        let _ = set_hglobal_clipboard_format(
+            reg_clipboard_format(FMT_CAN_INCLUDE_IN_HISTORY),
+            &zero_dword,
+        );
+        let _ = set_hglobal_clipboard_format(
+            reg_clipboard_format(FMT_CAN_UPLOAD_TO_CLOUD),
+            &zero_dword,
+        );
+    }
+
+    fn read_hglobal_clipboard_format(format: u32) -> Option<Vec<u8>> {
+        if format == 0 || unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+            return None;
+        }
+        let handle = unsafe { GetClipboardData(format) }.ok()?;
+        let hmem = HGLOBAL(handle.0);
+        let size = unsafe { GlobalSize(hmem) };
+        if size == 0 || size > 16 * 1024 * 1024 {
+            return None;
+        }
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            return None;
+        }
+        let _lock = GlobalLockGuard(hmem);
+        let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
+        Some(slice.to_vec())
+    }
+
+    fn snapshot_clipboard_win32() -> Option<SavedClipboardSnapshot> {
+        let _guard = open_clipboard_with_retry().ok()?;
+        if unsafe { EnumClipboardFormats(0) } == 0 {
+            return Some(SavedClipboardSnapshot::Empty);
+        }
+        let png_fmt = reg_clipboard_format("PNG");
+        let safe_formats = [u32::from(CF_UNICODETEXT.0), u32::from(CF_DIB.0), png_fmt];
+        let mut saved = Vec::new();
+        for fmt in safe_formats {
+            if let Some(bytes) = read_hglobal_clipboard_format(fmt) {
+                saved.push((fmt, bytes));
+            }
+        }
+        if saved.is_empty() {
+            Some(SavedClipboardSnapshot::Empty)
+        } else {
+            Some(SavedClipboardSnapshot::Formats(saved))
+        }
+    }
+
+    fn write_transient_paste_clipboard_win32(normalized: &str) -> Result<u32> {
+        let wide: Vec<u16> = normalized
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                wide.as_ptr().cast::<u8>(),
+                wide.len() * std::mem::size_of::<u16>(),
+            )
+        };
+        {
+            let _guard = open_clipboard_with_retry()?;
+            unsafe { EmptyClipboard() }.context("EmptyClipboard failed")?;
+            set_hglobal_clipboard_format(u32::from(CF_UNICODETEXT.0), bytes)?;
+            set_transient_clipboard_exclusion_markers();
+        }
+        Ok(unsafe { GetClipboardSequenceNumber() })
+    }
+
+    fn restore_clipboard_win32(saved: SavedClipboardSnapshot) {
+        let Ok(_guard) = open_clipboard_with_retry() else {
+            return;
+        };
+        if unsafe { EmptyClipboard() }.is_err() {
+            return;
+        }
+        match saved {
+            SavedClipboardSnapshot::Empty => {}
+            SavedClipboardSnapshot::Formats(entries) => {
+                for (fmt, bytes) in entries {
+                    let _ = set_hglobal_clipboard_format(fmt, &bytes);
+                }
+                set_transient_clipboard_exclusion_markers();
+            }
+        }
+    }
+
+    fn transient_clipboard_paste_win32(normalized: &str) {
+        ensure_input_desktop_if_system();
+        let ctrl_v = TranslatedKeyChord {
+            modifiers: vec![vk::LCONTROL],
+            key: b'V' as u16,
+            is_extended: false,
+        };
+        let pasted = run_transient_clipboard_paste_sequence(
+            normalized,
+            snapshot_clipboard_win32,
+            write_transient_paste_clipboard_win32,
+            || send_chord_tap(&ctrl_v),
+            || std::thread::sleep(Duration::from_millis(80)),
+            || unsafe { GetClipboardSequenceNumber() },
+            restore_clipboard_win32,
+        );
+        if !pasted {
+            tracing::warn!(
+                "transient terminal clipboard paste skipped because Win32 clipboard was unavailable"
+            );
+        }
     }
 
     pub fn set_key_translation_mode_win32(mode: super::KeyTranslationMode) {
@@ -1336,15 +1793,7 @@ mod windows_impl {
     pub fn dispatch_stylus_win32(pkt: &FastInputPacket, monitor_bounds: (i32, i32, i32, i32)) {
         ensure_input_desktop_if_system();
         let params = map_stylus_to_pen_params(pkt, monitor_bounds);
-        let state_mutex = PEN_STATE.get_or_init(|| {
-            Mutex::new(SyntheticPenState {
-                device_raw: 0,
-                init_attempted: false,
-                was_in_contact: false,
-                was_in_range: false,
-            })
-        });
-        let Ok(mut state) = state_mutex.lock() else {
+        let Ok(mut state) = pen_state().lock() else {
             return;
         };
 
@@ -1357,22 +1806,25 @@ mod windows_impl {
             }
         }
 
+        let was_in_contact = state.tracker.was_pen_in_contact();
+        let was_in_range = state.tracker.was_pen_in_range();
+
         if state.device_raw != 0 {
             let now_contact = params.in_contact;
             let now_range = params.in_contact || params.in_hover;
             let mut ptr_flags = POINTER_FLAG_NONE;
-            if now_contact && !state.was_in_contact {
+            if now_contact && !was_in_contact {
                 ptr_flags |= POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
             } else if now_contact {
                 ptr_flags |= POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-            } else if state.was_in_contact {
+            } else if was_in_contact {
                 ptr_flags |= POINTER_FLAG_UP;
                 if now_range {
                     ptr_flags |= POINTER_FLAG_INRANGE;
                 }
             } else if now_range {
                 ptr_flags |= POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE;
-            } else if state.was_in_range {
+            } else if was_in_range {
                 ptr_flags |= POINTER_FLAG_UPDATE;
             } else {
                 return;
@@ -1412,8 +1864,13 @@ mod windows_impl {
 
             let dev = HSYNTHETICPOINTERDEVICE(state.device_raw as *mut core::ffi::c_void);
             let ok = unsafe { InjectSyntheticPointerInput(dev, &[info]) }.is_ok();
-            state.was_in_contact = now_contact;
-            state.was_in_range = now_range;
+            state.tracker.on_stylus_state(
+                params.screen_x,
+                params.screen_y,
+                now_contact,
+                now_range,
+                false,
+            );
             if ok {
                 return;
             }
@@ -1429,13 +1886,19 @@ mod windows_impl {
             0,
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         ));
-        if params.in_contact && !state.was_in_contact {
+        if params.in_contact && !was_in_contact {
             seq.push(mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN));
-        } else if !params.in_contact && state.was_in_contact {
+        } else if !params.in_contact && was_in_contact {
             seq.push(mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP));
         }
-        state.was_in_contact = params.in_contact;
-        state.was_in_range = params.in_contact || params.in_hover;
+        state.tracker.on_stylus_state(
+            params.screen_x,
+            params.screen_y,
+            params.in_contact,
+            params.in_contact || params.in_hover,
+            true,
+        );
+        drop(state);
         send_inputs(&seq);
     }
 
@@ -1513,6 +1976,9 @@ mod windows_impl {
                     (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
                     (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
                 };
+                if let Ok(mut state) = pen_state().lock() {
+                    state.tracker.on_mouse_button(*button, *down);
+                }
                 seq.push(mouse_input(0, 0, 0, btn_flag));
                 send_inputs(&seq);
             }
@@ -1539,17 +2005,31 @@ mod windows_impl {
                     .unwrap_or_default();
                 send_key_actions(&actions);
             }
-            InputEvent::TextCommit { text, .. } => {
-                let units = encode_unicode_units(text);
-                if units.is_empty() {
-                    return;
+            InputEvent::TextCommit {
+                text,
+                bracketed_paste_if_multiline,
+            } => {
+                let is_multiline = text.contains('\n') || text.contains('\r');
+                let fg_is_terminal = if *bracketed_paste_if_multiline && is_multiline {
+                    crate::windows_mgr::interaction::query_foreground_app()
+                        .is_some_and(|app| app.is_terminal)
+                } else {
+                    false
+                };
+                match plan_text_commit(text, *bracketed_paste_if_multiline, fg_is_terminal) {
+                    TextCommitPlan::Empty => {}
+                    TextCommitPlan::TransientClipboardPaste(normalized) => {
+                        transient_clipboard_paste_win32(&normalized);
+                    }
+                    TextCommitPlan::UnicodeUnits(units) => {
+                        let mut seq = Vec::with_capacity(units.len() * 2);
+                        for u in units {
+                            seq.push(unicode_input(u, false));
+                            seq.push(unicode_input(u, true));
+                        }
+                        send_inputs(&seq);
+                    }
                 }
-                let mut seq = Vec::with_capacity(units.len() * 2);
-                for u in units {
-                    seq.push(unicode_input(u, false));
-                    seq.push(unicode_input(u, true));
-                }
-                send_inputs(&seq);
             }
             InputEvent::SemanticTap { x_norm, y_norm } => {
                 let (vx, vy) = map_norm_to_virtual_desktop(
@@ -1978,5 +2458,136 @@ mod tests {
         // Invalid/Hankaku shift bits (> 0x07) fall back to Unicode instead of sending broken VK
         assert_eq!(decode_vk_key_scan_result(0x0841_u16 as i16), None);
         assert_eq!(decode_vk_key_scan_result(-1), None);
+    }
+
+    #[test]
+    fn multiline_text_commit_in_terminal_routes_to_transient_clipboard_paste_with_seq_guarded_restore()
+     {
+        use crate::windows_mgr::interaction::active_app_from_exe_path;
+
+        let wt = active_app_from_exe_path(r"C:\Program Files\WindowsApps\wt.exe").unwrap();
+        let vscode = active_app_from_exe_path(r"C:\Users\dev\Code.exe").unwrap();
+        let notepad = active_app_from_exe_path(r"C:\Windows\System32\notepad.exe").unwrap();
+        assert!(wt.is_terminal);
+        assert!(vscode.is_terminal);
+        assert!(!notepad.is_terminal);
+
+        // Multiline command in terminal/IDE with bracketed_paste_if_multiline=true MUST route to
+        // TransientClipboardPaste (with normalized '\n') instead of raw '\n' KEYEVENTF_UNICODE.
+        assert_eq!(
+            plan_text_commit("rm -rf a\r\necho b\rc", true, wt.is_terminal),
+            TextCommitPlan::TransientClipboardPaste("rm -rf a\necho b\nc".to_string())
+        );
+        assert_eq!(
+            plan_text_commit("line1\nline2", true, vscode.is_terminal),
+            TextCommitPlan::TransientClipboardPaste("line1\nline2".to_string())
+        );
+
+        // Single-line text in terminal, multiline with bracketed_paste=false, or non-terminal app
+        // keeps direct KEYEVENTF_UNICODE units.
+        assert!(matches!(
+            plan_text_commit("echo hello", true, wt.is_terminal),
+            TextCommitPlan::UnicodeUnits(_)
+        ));
+        assert!(matches!(
+            plan_text_commit("line1\nline2", false, wt.is_terminal),
+            TextCommitPlan::UnicodeUnits(_)
+        ));
+        assert!(matches!(
+            plan_text_commit("line1\nline2", true, notepad.is_terminal),
+            TextCommitPlan::UnicodeUnits(_)
+        ));
+
+        // Sequence-number-guarded restore: restores prior clipboard when sequence matches.
+        let events = std::cell::RefCell::new(Vec::new());
+        let ok = run_transient_clipboard_paste_sequence(
+            "echo 1\necho 2",
+            || Some("prior-user-clip".to_string()),
+            |txt| {
+                events.borrow_mut().push(format!("write:{txt}"));
+                Ok(42u32)
+            },
+            || events.borrow_mut().push("ctrl+v".to_string()),
+            || events.borrow_mut().push("wait".to_string()),
+            || 42u32,
+            |saved| events.borrow_mut().push(format!("restore:{saved}")),
+        );
+        assert!(ok);
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "write:echo 1\necho 2",
+                "ctrl+v",
+                "wait",
+                "restore:prior-user-clip"
+            ]
+        );
+
+        // Sequence-number mismatch (user/app copied something else during paste wait): MUST NOT
+        // clobber the newer clipboard content.
+        let mut restored_on_mismatch = false;
+        let ok2 = run_transient_clipboard_paste_sequence(
+            "echo 1\necho 2",
+            || Some("old-clip".to_string()),
+            |_| Ok(42u32),
+            || {},
+            || {},
+            || 43u32,
+            |_| restored_on_mismatch = true,
+        );
+        assert!(ok2);
+        assert!(
+            !restored_on_mismatch,
+            "clipboard restore must be skipped when GetClipboardSequenceNumber() changed"
+        );
+    }
+
+    #[test]
+    fn held_pointer_state_tracker_releases_mouse_buttons_and_synthetic_pen_contact_range() {
+        let mut tracker = HeldPointerStateTracker::new();
+
+        // Hold Left + Right mouse buttons AND active synthetic PT_PEN contact.
+        tracker.on_mouse_button(MouseButton::Left, true);
+        tracker.on_mouse_button(MouseButton::Right, true);
+        tracker.on_mouse_button(MouseButton::Middle, true);
+        tracker.on_mouse_button(MouseButton::Middle, false);
+        tracker.on_stylus_state(640, 480, true, true, false);
+        assert!(tracker.is_pen_active());
+
+        let actions = tracker.release_all();
+        assert_eq!(
+            actions,
+            vec![
+                PointerReleaseAction::MouseButtonUp(MouseButton::Left),
+                PointerReleaseAction::MouseButtonUp(MouseButton::Right),
+                PointerReleaseAction::SyntheticPenUp {
+                    screen_x: 640,
+                    screen_y: 480,
+                    was_in_contact: true,
+                    was_in_range: true,
+                },
+            ]
+        );
+        assert!(!tracker.is_pen_active());
+        assert!(tracker.release_all().is_empty());
+
+        // Hover-only pen state releases cleanly with was_in_contact=false, was_in_range=true.
+        tracker.on_stylus_state(120, 240, false, true, false);
+        assert_eq!(
+            tracker.release_all(),
+            vec![PointerReleaseAction::SyntheticPenUp {
+                screen_x: 120,
+                screen_y: 240,
+                was_in_contact: false,
+                was_in_range: true,
+            }]
+        );
+
+        // Mouse-fallback pen contact emits FallbackPenMouseLeftUp when Left button wasn't already held.
+        tracker.on_stylus_state(300, 300, true, true, true);
+        assert_eq!(
+            tracker.release_all(),
+            vec![PointerReleaseAction::FallbackPenMouseLeftUp]
+        );
     }
 }

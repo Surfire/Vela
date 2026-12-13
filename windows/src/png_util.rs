@@ -1,6 +1,8 @@
 //! Shared, zero-C-dependency PNG encoder (table-driven CRC-32 + Sub scanline filter + `flate2`)
-//! used by crisp still frames (`capture/still_worker.rs`), cursor shapes (`cursor.rs`), and window icons /
-//! thumbnails (`windows_mgr.rs`).
+//! and native Windows Imaging Component (WIC) JPEG encoder (`IWICImagingFactory` +
+//! `GUID_ContainerFormatJpeg` / `CLSID_WICJpegEncoder`) used by crisp still frames
+//! (`capture/still_worker.rs`), cursor shapes (`cursor.rs`), and display/window thumbnails
+//! (`windows_mgr.rs`).
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -10,6 +12,22 @@ use std::io::Write;
 
 /// Standard 8-byte PNG file signature.
 pub const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
+/// Standard 2-byte JPEG Start-Of-Image (SOI) marker (`0xFF 0xD8`).
+pub const JPEG_SOI_MARKER: [u8; 2] = [0xFF, 0xD8];
+
+/// Compact JPEG quality for display switcher thumbnails (matching macOS Q0.82/0.85 balance).
+pub const DISPLAY_THUMBNAIL_JPEG_QUALITY: f32 = 0.82;
+
+/// Compact JPEG quality for multi-window overview thumbnails (matching macOS Q0.72).
+pub const WINDOW_THUMBNAIL_JPEG_QUALITY: f32 = 0.72;
+
+/// Encoded thumbnail format chosen by [`encode_bgra_thumbnail`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbnailImageFormat {
+    Jpeg,
+    PngFallback,
+}
 
 /// Precomputed IEEE 802.3 CRC-32 lookup table for fast PNG chunk checksumming.
 const CRC32_TABLE: [u32; 256] = {
@@ -214,6 +232,281 @@ pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8
     assemble_rgba_png(width, height, &idat)
 }
 
+/// Returns `true` when `bytes` starts with a valid JPEG SOI (`0xFF 0xD8 0xFF`) and ends with EOI
+/// (`0xFF 0xD9`).
+pub fn is_valid_jpeg_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 5
+        && bytes[0] == 0xFF
+        && bytes[1] == 0xD8
+        && bytes[2] == 0xFF
+        && bytes[bytes.len() - 2] == 0xFF
+        && bytes[bytes.len() - 1] == 0xD9
+}
+
+/// Strips the alpha channel from a top-down BGRA8 pixel buffer into tightly packed `24bppBGR`
+/// scanlines required by Windows WIC's native JPEG encoder (`GUID_WICPixelFormat24bppBGR`).
+pub fn bgra_to_bgr24(bgra: &[u8], width: u32, height: u32, stride: usize) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        bail!("invalid JPEG dimensions: {width}x{height}");
+    }
+    let w = usize::try_from(width).context("width overflow")?;
+    let h = usize::try_from(height).context("height overflow")?;
+    let src_row_bytes = w.checked_mul(4).context("BGRA row byte overflow")?;
+    if stride < src_row_bytes {
+        bail!("BGRA stride {stride} is smaller than width*4 ({src_row_bytes})");
+    }
+    let required = (h - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(src_row_bytes))
+        .context("BGRA buffer size overflow")?;
+    if bgra.len() < required {
+        bail!(
+            "BGRA buffer too short: got {} bytes, need at least {required}",
+            bgra.len()
+        );
+    }
+
+    let dst_row_bytes = w.checked_mul(3).context("BGR24 row byte overflow")?;
+    let dst_total = dst_row_bytes
+        .checked_mul(h)
+        .context("BGR24 size overflow")?;
+    let mut out = vec![0u8; dst_total];
+    for y in 0..h {
+        let src_row = &bgra[y * stride..y * stride + src_row_bytes];
+        let dst_row = &mut out[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+        {
+            dst_px[0] = src_px[0];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[2];
+        }
+    }
+    Ok(out)
+}
+
+/// Clamps JPEG quality into the valid WIC `ImageQuality` range `[0.1, 1.0]`.
+pub fn clamp_jpeg_quality(quality: f32) -> f32 {
+    if quality.is_finite() {
+        quality.clamp(0.1, 1.0)
+    } else {
+        DISPLAY_THUMBNAIL_JPEG_QUALITY
+    }
+}
+
+/// Encodes a top-down BGRA8 pixel buffer into a compact JPEG stream via native Windows Imaging
+/// Component (`IWICImagingFactory` + `GUID_ContainerFormatJpeg` / `CLSID_WICJpegEncoder`).
+/// Returns `Err` on non-Windows targets so callers fall back cleanly to PNG in cross-platform tests.
+pub fn encode_bgra_to_jpeg(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    quality: f32,
+) -> Result<Vec<u8>> {
+    let clamped_q = clamp_jpeg_quality(quality);
+    #[cfg(windows)]
+    {
+        wic_jpeg::encode_bgra_to_jpeg_wic(bgra, width, height, stride, clamped_q)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (bgra, width, height, stride, clamped_q);
+        bail!("WIC JPEG encoder is only available on Windows")
+    }
+}
+
+/// Encodes a BGRA8 thumbnail using `jpeg_encoder` first, transparently falling back to lossless
+/// opaque PNG (`encode_bgra_to_png(..., force_opaque_alpha = true)`) if JPEG encoding fails or
+/// returns malformed output.
+pub fn encode_bgra_thumbnail_with<J>(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    jpeg_quality: f32,
+    jpeg_encoder: J,
+) -> Result<(Vec<u8>, ThumbnailImageFormat)>
+where
+    J: FnOnce(&[u8], u32, u32, usize, f32) -> Result<Vec<u8>>,
+{
+    let q = clamp_jpeg_quality(jpeg_quality);
+    if let Ok(jpeg) = jpeg_encoder(bgra, width, height, stride, q)
+        && is_valid_jpeg_bytes(&jpeg)
+    {
+        return Ok((jpeg, ThumbnailImageFormat::Jpeg));
+    }
+    let png = encode_bgra_to_png(bgra, width, height, stride, true)?;
+    Ok((png.to_vec(), ThumbnailImageFormat::PngFallback))
+}
+
+/// Encodes a top-down BGRA8 thumbnail as compact native Windows WIC JPEG (`quality` in
+/// `[0.1, 1.0]`), falling back cleanly to opaque PNG on non-Windows tests or WIC failure.
+pub fn encode_bgra_thumbnail(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    jpeg_quality: f32,
+) -> Result<(Vec<u8>, ThumbnailImageFormat)> {
+    encode_bgra_thumbnail_with(
+        bgra,
+        width,
+        height,
+        stride,
+        jpeg_quality,
+        encode_bgra_to_jpeg,
+    )
+}
+
+#[cfg(windows)]
+mod wic_jpeg {
+    use super::{bgra_to_bgr24, is_valid_jpeg_bytes};
+    use anyhow::{Context, Result, anyhow, bail};
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, CLSID_WICJpegEncoder, GUID_ContainerFormatJpeg,
+        GUID_WICPixelFormat24bppBGR, IWICBitmapEncoder, IWICBitmapFrameEncode, IWICImagingFactory,
+        WICBitmapEncoderNoCache,
+    };
+    use windows::Win32::System::Com::StructuredStorage::{IPropertyBag2, PROPBAG2};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows::core::PWSTR;
+
+    struct CoGuard(bool);
+    impl Drop for CoGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    pub fn encode_bgra_to_jpeg_wic(
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        quality: f32,
+    ) -> Result<Vec<u8>> {
+        let bgr24 = bgra_to_bgr24(bgra, width, height, stride)?;
+        let bgr_stride = width
+            .checked_mul(3)
+            .ok_or_else(|| anyhow!("BGR24 stride overflow"))?;
+
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _co = if hr == S_OK || hr == S_FALSE {
+            CoGuard(true)
+        } else if hr == RPC_E_CHANGED_MODE {
+            CoGuard(false)
+        } else {
+            bail!("CoInitializeEx failed for WIC JPEG encoder: 0x{:08x}", hr.0);
+        };
+
+        // Release every WIC/COM interface strictly before `_co` drops and calls `CoUninitialize()`.
+        (|| -> Result<Vec<u8>> {
+            let factory: IWICImagingFactory =
+                unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                    .context("CoCreateInstance(CLSID_WICImagingFactory) failed")?;
+            let stream = unsafe { SHCreateMemStream(None) }
+                .ok_or_else(|| anyhow!("SHCreateMemStream returned null"))?;
+
+            let encoder: IWICBitmapEncoder = unsafe {
+                factory
+                    .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+                    .or_else(|_| {
+                        CoCreateInstance(&CLSID_WICJpegEncoder, None, CLSCTX_INPROC_SERVER)
+                    })
+            }
+            .context("WIC JPEG encoder creation failed")?;
+
+            unsafe { encoder.Initialize(&stream, WICBitmapEncoderNoCache) }
+                .context("IWICBitmapEncoder::Initialize failed")?;
+
+            let mut frame_opt: Option<IWICBitmapFrameEncode> = None;
+            let mut props_opt: Option<IPropertyBag2> = None;
+            unsafe { encoder.CreateNewFrame(&mut frame_opt, &mut props_opt) }
+                .context("IWICBitmapEncoder::CreateNewFrame failed")?;
+            let frame =
+                frame_opt.ok_or_else(|| anyhow!("WIC CreateNewFrame returned null frame"))?;
+
+            if let Some(props) = props_opt.as_ref() {
+                let mut prop_name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+                let option = PROPBAG2 {
+                    pstrName: PWSTR::from_raw(prop_name.as_mut_ptr()),
+                    ..Default::default()
+                };
+                let val = VARIANT::from(quality);
+                let _ = unsafe { props.Write(1, &option, &val) };
+            }
+
+            unsafe { frame.Initialize(props_opt.as_ref()) }
+                .context("IWICBitmapFrameEncode::Initialize failed")?;
+            unsafe { frame.SetSize(width, height) }
+                .context("IWICBitmapFrameEncode::SetSize failed")?;
+
+            let mut pixel_format = GUID_WICPixelFormat24bppBGR;
+            unsafe { frame.SetPixelFormat(&mut pixel_format) }
+                .context("IWICBitmapFrameEncode::SetPixelFormat failed")?;
+            if pixel_format != GUID_WICPixelFormat24bppBGR {
+                bail!("WIC JPEG encoder negotiated unsupported pixel format");
+            }
+
+            unsafe { frame.WritePixels(height, bgr_stride, &bgr24) }
+                .context("IWICBitmapFrameEncode::WritePixels failed")?;
+            unsafe { frame.Commit() }.context("IWICBitmapFrameEncode::Commit failed")?;
+            unsafe { encoder.Commit() }.context("IWICBitmapEncoder::Commit failed")?;
+
+            let mut stat = STATSTG::default();
+            unsafe { stream.Stat(&mut stat, STATFLAG_NONAME) }.context("IStream::Stat failed")?;
+            let total_size =
+                usize::try_from(stat.cbSize).context("WIC JPEG stream size overflow")?;
+            if total_size < 5 || total_size > 16 * 1024 * 1024 {
+                bail!("unexpected WIC JPEG payload size: {total_size}");
+            }
+            unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.context("IStream::Seek failed")?;
+
+            let mut out = vec![0u8; total_size];
+            let mut offset = 0usize;
+            while offset < total_size {
+                let mut read_bytes = 0u32;
+                let chunk = (total_size - offset).min(u32::MAX as usize) as u32;
+                let read_hr = unsafe {
+                    stream.Read(
+                        out[offset..].as_mut_ptr().cast(),
+                        chunk,
+                        Some(&mut read_bytes),
+                    )
+                };
+                if read_hr.is_err() {
+                    return Err(windows::core::Error::from(read_hr))
+                        .context("IStream::Read failed");
+                }
+                if read_bytes == 0 {
+                    break;
+                }
+                offset += read_bytes as usize;
+            }
+            out.truncate(offset);
+            if !is_valid_jpeg_bytes(&out) {
+                bail!(
+                    "WIC JPEG output failed SOI/EOI validation ({} bytes)",
+                    out.len()
+                );
+            }
+            Ok(out)
+        })()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +540,97 @@ mod tests {
         assert_eq!(raw.len(), 2 * (1 + 8));
         assert_eq!(raw[0], 1); // Sub filter
         assert_eq!(&raw[1..5], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn bgra_to_bgr24_and_thumbnail_jpeg_vs_png_fallback_contract() {
+        let bgra = [
+            10u8, 20, 30, 0, // px 0 (alpha=0 stripped)
+            40, 50, 60, 255, // px 1
+        ];
+        let bgr24 = bgra_to_bgr24(&bgra, 2, 1, 8).unwrap();
+        assert_eq!(bgr24, vec![10, 20, 30, 40, 50, 60]);
+
+        assert_eq!(clamp_jpeg_quality(0.72), 0.72);
+        assert_eq!(clamp_jpeg_quality(0.01), 0.1);
+        assert_eq!(clamp_jpeg_quality(2.5), 1.0);
+        assert_eq!(clamp_jpeg_quality(f32::NAN), DISPLAY_THUMBNAIL_JPEG_QUALITY);
+
+        // Valid JPEG bytes pass through with ThumbnailImageFormat::Jpeg.
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+        assert!(is_valid_jpeg_bytes(&fake_jpeg));
+        let (encoded_j, fmt_j) = encode_bgra_thumbnail_with(
+            &bgra,
+            2,
+            1,
+            8,
+            WINDOW_THUMBNAIL_JPEG_QUALITY,
+            |_, _, _, _, q| {
+                assert!((q - WINDOW_THUMBNAIL_JPEG_QUALITY).abs() < 1e-6);
+                Ok(fake_jpeg.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(fmt_j, ThumbnailImageFormat::Jpeg);
+        assert_eq!(encoded_j, fake_jpeg);
+
+        // WIC failure or malformed JPEG bytes fall back cleanly to opaque PNG.
+        let (encoded_p, fmt_p) = encode_bgra_thumbnail_with(
+            &bgra,
+            2,
+            1,
+            8,
+            DISPLAY_THUMBNAIL_JPEG_QUALITY,
+            |_, _, _, _, _| anyhow::bail!("simulated WIC error"),
+        )
+        .unwrap();
+        assert_eq!(fmt_p, ThumbnailImageFormat::PngFallback);
+        assert_eq!(&encoded_p[..8], &PNG_SIGNATURE);
+
+        // Malformed JPEG output also falls back cleanly to PNG.
+        let (encoded_bad, fmt_bad) = encode_bgra_thumbnail_with(
+            &bgra,
+            2,
+            1,
+            8,
+            DISPLAY_THUMBNAIL_JPEG_QUALITY,
+            |_, _, _, _, _| Ok(vec![0x00, 0x01, 0x02]),
+        )
+        .unwrap();
+        assert_eq!(fmt_bad, ThumbnailImageFormat::PngFallback);
+        assert_eq!(&encoded_bad[..8], &PNG_SIGNATURE);
+
+        // On Windows, verify real WIC JPEG encoder produces valid compact JPEG << lossless PNG!
+        #[cfg(windows)]
+        {
+            let (w, h) = (384u32, 240u32);
+            let mut grad = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    grad[i] = ((x * 7 + y * 3) & 0xFF) as u8;
+                    grad[i + 1] = ((x * 5 + y * 11) & 0xFF) as u8;
+                    grad[i + 2] = ((x * 13 + y * 2) & 0xFF) as u8;
+                    grad[i + 3] = 255;
+                }
+            }
+            let png = encode_bgra_to_png(&grad, w, h, (w * 4) as usize, true).unwrap();
+            let (jpg, fmt) = encode_bgra_thumbnail(
+                &grad,
+                w,
+                h,
+                (w * 4) as usize,
+                DISPLAY_THUMBNAIL_JPEG_QUALITY,
+            )
+            .unwrap();
+            assert_eq!(fmt, ThumbnailImageFormat::Jpeg);
+            assert!(is_valid_jpeg_bytes(&jpg));
+            assert!(
+                jpg.len() * 3 < png.len(),
+                "WIC JPEG ({} B) should be much smaller than lossless PNG ({} B)",
+                jpg.len(),
+                png.len()
+            );
+        }
     }
 }

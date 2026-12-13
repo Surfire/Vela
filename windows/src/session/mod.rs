@@ -763,8 +763,128 @@ async fn push_window_list_and_icons(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveCaptureSignature {
+    width: u16,
+    height: u16,
+    fps: u8,
+    codec: VideoCodec,
+    color_mode: VideoColorMode,
+    hide_cursor: bool,
+    target_device_name: Option<String>,
+}
+
+impl ActiveCaptureSignature {
+    fn from_request(req: &VideoSessionRequest) -> Self {
+        Self {
+            width: req.width,
+            height: req.height,
+            fps: req.fps,
+            codec: req.codec,
+            color_mode: req.color_mode,
+            hide_cursor: req.hide_cursor,
+            target_device_name: req.target_device_name.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ThumbnailFlightState {
+    in_flight: Option<(u16, u16)>,
+    pending_latest: Option<(u16, u16)>,
+}
+
+struct ClearThumbnailFlightOnDrop {
+    state: Arc<Mutex<ThumbnailFlightState>>,
+}
+
+impl Drop for ClearThumbnailFlightOnDrop {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.in_flight = None;
+            guard.pending_latest = None;
+        }
+    }
+}
+
+/// Per-session single-flight coalescer for heavy GDI / PrintWindow thumbnail requests.
+///
+/// Ensures at most ONE capture task runs per thumbnail class at any instant, collapses duplicate
+/// in-flight requests with identical dimensions, and coalesces overlapping bursts with differing
+/// dimensions into a single trailing capture using the latest requested dimensions.
+#[derive(Clone, Default)]
+struct ThumbnailSingleFlight {
+    state: Arc<Mutex<ThumbnailFlightState>>,
+    task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl ThumbnailSingleFlight {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn request<F, Fut>(&self, max_width: u16, max_height: u16, runner: F)
+    where
+        F: Fn(u16, u16) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active_dims) = guard.in_flight {
+                if active_dims != (max_width, max_height) || guard.pending_latest.is_some() {
+                    guard.pending_latest = Some((max_width, max_height));
+                }
+                return;
+            }
+            guard.in_flight = Some((max_width, max_height));
+            guard.pending_latest = None;
+        }
+
+        let state_bg = Arc::clone(&self.state);
+        let handle = tokio::spawn(async move {
+            let _clear_guard = ClearThumbnailFlightOnDrop {
+                state: Arc::clone(&state_bg),
+            };
+            let mut cur = (max_width, max_height);
+            loop {
+                runner(cur.0, cur.1).await;
+                let next = {
+                    let mut guard = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pending) = guard.pending_latest.take() {
+                        guard.in_flight = Some(pending);
+                        Some(pending)
+                    } else {
+                        guard.in_flight = None;
+                        None
+                    }
+                };
+                match next {
+                    Some(dims) => cur = dims,
+                    None => break,
+                }
+            }
+        });
+        if let Ok(mut slot) = self.task.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    fn abort(&self) {
+        if let Ok(mut slot) = self.task.lock()
+            && let Some(handle) = slot.take()
+        {
+            handle.abort();
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.in_flight = None;
+            guard.pending_latest = None;
+        }
+    }
+}
+
 struct ActiveVideoHandles {
     started: Option<StartedVideoSession>,
+    active_sig: Option<ActiveCaptureSignature>,
     video_pump: Option<tokio::task::JoinHandle<()>>,
     still_pump: Option<tokio::task::JoinHandle<()>>,
     shared_ctrl: Arc<Mutex<Option<Arc<CaptureControl>>>>,
@@ -776,6 +896,7 @@ impl ActiveVideoHandles {
     fn new(video_paused_flag: Arc<AtomicBool>) -> Self {
         Self {
             started: None,
+            active_sig: None,
             video_pump: None,
             still_pump: None,
             shared_ctrl: Arc::new(Mutex::new(None)),
@@ -784,7 +905,20 @@ impl ActiveVideoHandles {
         }
     }
 
+    fn sync_live_control(&mut self, fps: u8, hide_cursor: bool) {
+        if let Some(sig) = self.active_sig.as_mut() {
+            sig.fps = fps;
+            sig.hide_cursor = hide_cursor;
+        }
+    }
+
+    fn matches_request(&self, req: &VideoSessionRequest) -> bool {
+        self.started.is_some()
+            && self.active_sig.as_ref() == Some(&ActiveCaptureSignature::from_request(req))
+    }
+
     async fn stop(&mut self) {
+        self.active_sig = None;
         if let Ok(mut guard) = self.shared_ctrl.lock() {
             *guard = None;
         }
@@ -811,6 +945,7 @@ impl ActiveVideoHandles {
         self.stop().await;
         let (base_gop, base_frame) =
             unpack_video_ids(self.latest_video_ids.load(Ordering::Acquire));
+        let sig = ActiveCaptureSignature::from_request(&req);
 
         let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(4);
         let (s_tx, mut s_rx) = mpsc::channel::<EncodedStillFrame>(2);
@@ -832,8 +967,12 @@ impl ActiveVideoHandles {
                     if let Some(ref t) = telemetry {
                         t.record_encode_us(frame.encode_us);
                     }
+                    let (prev_gop, prev_frame) = unpack_video_ids(ids_v.load(Ordering::Acquire));
                     ids_v.store(
-                        pack_video_ids(frame.header.gop_id, frame.header.frame_id),
+                        pack_video_ids(
+                            prev_gop.max(frame.header.gop_id),
+                            prev_frame.max(frame.header.frame_id),
+                        ),
                         Ordering::Release,
                     );
                     match sess_v.send_video_frame(frame.header, frame.payload).await {
@@ -878,6 +1017,7 @@ impl ActiveVideoHandles {
                 }
             }));
 
+            self.active_sig = Some(sig);
             self.started = Some(started);
         }
     }
@@ -1225,13 +1365,14 @@ async fn handle_session_with_grace(
     let mut cursor_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_app_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut lock_pump_task: Option<tokio::task::JoinHandle<()>> = None;
+    let display_thumb_flight = ThumbnailSingleFlight::new();
+    let window_thumb_flight = ThumbnailSingleFlight::new();
     let mut input_state = SessionInputState::new(session_start);
 
     let mut client_cursor_enabled = false;
     let mut client_supports_hevc_10bit: Option<bool> = None;
     let mut has_completed_hello = false;
     let mut active_profile_key = String::new();
-    let mut restored_profile = false;
     let mut current_placement = DisplayPlacement::Corner;
     let mut current_color_mode = VideoColorMode::Auto;
     let mut current_codec = VideoCodec::Hevc;
@@ -1244,6 +1385,7 @@ async fn handle_session_with_grace(
     let mut current_enc_scale: u8 = 1;
     let mut current_enc_orientation = Orientation::Landscape;
     let mut current_target_hz: u16 = 60;
+    let mut active_vdd_hz: Option<u16> = None;
     let mut active_device_name: Option<String> = None;
     let mut current_display_target: Option<String> = None;
     let mut active_target_is_virtual = false;
@@ -1331,8 +1473,8 @@ async fn handle_session_with_grace(
                     current_placement = DisplayPlacement::Corner;
                     current_color_mode = VideoColorMode::Auto;
                     current_target_hz = 60;
+                    active_vdd_hz = None;
                     current_display_target = None;
-                    restored_profile = false;
 
                     if let Some(saved) = profile_store
                         .as_ref()
@@ -1349,7 +1491,6 @@ async fn handle_session_with_grace(
                         abr.lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .set_caps(ABR_HARD_MAX_KBPS, current_target_hz as u8);
-                        restored_profile = true;
                         info!(
                             "Restored workspace profile for '{}': placement={}, hz={}, color={}, scale={}, target={:?}",
                             active_profile_key,
@@ -1421,6 +1562,7 @@ async fn handle_session_with_grace(
                                 None => disp.has_virtual_display && edev.is_some(),
                             };
                             active_target_is_virtual = is_actually_virtual;
+                            active_vdd_hz = is_actually_virtual.then_some(current_target_hz);
                             has_vdd_flag.store(
                                 edev.is_some() && is_actually_virtual,
                                 Ordering::Relaxed,
@@ -1543,6 +1685,11 @@ async fn handle_session_with_grace(
                                 }
                                 let was_locked = last_lock.locked;
                                 last_lock = snap.clone();
+                                if snap.locked && !was_locked {
+                                    // Immediately release held remote keys, mouse buttons, and
+                                    // synthetic pen contact/range on Win+L lock transitions.
+                                    plat_l.release_all_keys();
+                                }
                                 if sess_l
                                     .send_control(&lock_snapshot_to_control_message(&snap))
                                     .await
@@ -1689,12 +1836,13 @@ async fn handle_session_with_grace(
                     client_supports_hevc_10bit = Some(supports_hevc_10bit);
                     let new_effective_color =
                         effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
-                    let cap_fps = max_refresh_hz.clamp(30, 120) as u8;
-                    if restored_profile {
-                        // Preserve saved per-device refresh preference while honoring device ceiling.
-                        current_target_hz = current_target_hz.min(u16::from(cap_fps));
-                    } else {
-                        current_target_hz = u16::from(cap_fps);
+                    let mut profile_dirty = false;
+                    if max_refresh_hz > 0 {
+                        let cap_fps = max_refresh_hz.clamp(30, 120) as u8;
+                        if current_target_hz != u16::from(cap_fps) {
+                            current_target_hz = u16::from(cap_fps);
+                            profile_dirty = true;
+                        }
                     }
                     let effective_fps = current_target_hz.clamp(30, 120) as u8;
                     abr.lock()
@@ -1704,16 +1852,25 @@ async fn handle_session_with_grace(
                     if let Some(ctrl) = video_handles.control() {
                         ctrl.set_target_fps(effective_fps);
                         ctrl.set_hide_cursor(supports_client_cursor);
+                        video_handles.sync_live_control(effective_fps, supports_client_cursor);
                     }
-                    if has_completed_hello && new_effective_color != prev_effective_color {
+                    let desktop_is_hdr =
+                        platform.is_active_display_hdr(active_device_name.as_deref());
+                    let prev_profile = resolve_capture_color_profile(
+                        current_codec,
+                        prev_effective_color,
+                        desktop_is_hdr,
+                    );
+                    let new_profile = resolve_capture_color_profile(
+                        current_codec,
+                        new_effective_color,
+                        desktop_is_hdr,
+                    );
+                    if has_completed_hello
+                        && new_effective_color != prev_effective_color
+                        && new_profile != prev_profile
+                    {
                         warm_pause_deadline = None;
-                        let desktop_is_hdr =
-                            platform.is_active_display_hdr(active_device_name.as_deref());
-                        let new_profile = resolve_capture_color_profile(
-                            current_codec,
-                            new_effective_color,
-                            desktop_is_hdr,
-                        );
                         let (color_primaries, color_transfer) =
                             display_color_metadata_for_profile(new_profile);
                         session
@@ -1742,25 +1899,28 @@ async fn handle_session_with_grace(
                                 color_mode: new_effective_color,
                                 target_device_name: active_device_name.clone(),
                             };
-                            video_handles
-                                .restart(
-                                    &session,
-                                    &platform,
-                                    req,
-                                    telemetry.clone(),
-                                    Arc::clone(&abr),
-                                    Arc::clone(&latest_abr),
-                                )
-                                .await;
+                            if !video_handles.matches_request(&req) {
+                                video_handles
+                                    .restart(
+                                        &session,
+                                        &platform,
+                                        req,
+                                        telemetry.clone(),
+                                        Arc::clone(&abr),
+                                        Arc::clone(&latest_abr),
+                                    )
+                                    .await;
+                            }
                         } else {
                             video_handles.stop().await;
                         }
                     }
 
-                    if !restored_profile && !display_placement.trim().is_empty() {
+                    if !display_placement.trim().is_empty() {
                         let parsed = DisplayPlacement::from_wire(&display_placement);
                         if parsed != current_placement {
                             current_placement = parsed;
+                            profile_dirty = true;
                             if active_target_is_virtual {
                                 let plat_pl = Arc::clone(&platform);
                                 if let Ok(Some(res)) = tokio::task::spawn_blocking(move || {
@@ -1779,6 +1939,17 @@ async fn handle_session_with_grace(
                             }
                         }
                     }
+                    if profile_dirty {
+                        persist_profile(
+                            &profile_store,
+                            &active_profile_key,
+                            current_placement,
+                            current_target_hz,
+                            current_color_mode,
+                            current_req_scale,
+                            current_display_target.as_deref(),
+                        );
+                    }
 
                     if supports_client_cursor {
                         if !video_paused && cursor_pump_task.is_none() {
@@ -1790,6 +1961,7 @@ async fn handle_session_with_grace(
                 }
                 ControlMessage::DisplayPlacementControl { placement } => {
                     let parsed = DisplayPlacement::from_wire(&placement);
+                    let placement_changed = parsed != current_placement;
                     current_placement = parsed;
                     persist_profile(
                         &profile_store,
@@ -1800,7 +1972,7 @@ async fn handle_session_with_grace(
                         current_req_scale,
                         current_display_target.as_deref(),
                     );
-                    if active_target_is_virtual {
+                    if placement_changed && active_target_is_virtual {
                         let plat_pl = Arc::clone(&platform);
                         if let Ok(Some(res)) = tokio::task::spawn_blocking(move || {
                             plat_pl.set_display_placement(parsed)
@@ -1830,8 +2002,10 @@ async fn handle_session_with_grace(
                         current_display_target.as_deref(),
                     );
 
+                    let vdd_hz_changed = active_vdd_hz != Some(current_target_hz);
                     if has_completed_hello
                         && active_target_is_virtual
+                        && vdd_hz_changed
                         && (active_device_name.is_some()
                             || platform.active_display_device_name().is_some())
                     {
@@ -1868,6 +2042,7 @@ async fn handle_session_with_grace(
                             let is_actually_virtual = res.is_virtual();
                             active_device_name = resolved_dev;
                             active_target_is_virtual = is_actually_virtual;
+                            active_vdd_hz = is_actually_virtual.then_some(current_target_hz);
                             has_vdd_flag.store(
                                 active_device_name.is_some() && is_actually_virtual,
                                 Ordering::Relaxed,
@@ -1905,6 +2080,8 @@ async fn handle_session_with_grace(
                                     })
                                     .await?;
                             }
+                        } else {
+                            active_vdd_hz = Some(current_target_hz);
                         }
 
                         if !video_paused {
@@ -1941,6 +2118,7 @@ async fn handle_session_with_grace(
 
                     if let Some(ctrl) = video_handles.control() {
                         ctrl.set_target_fps(cap_fps);
+                        video_handles.sync_live_control(cap_fps, client_cursor_enabled);
                     }
                 }
                 ControlMessage::VideoQualityControl { color_mode } => {
@@ -1951,8 +2129,11 @@ async fn handle_session_with_grace(
                         guard.set_caps(ABR_HARD_MAX_KBPS, fps);
                         fps
                     };
-                    let changed = parsed != current_color_mode;
+                    let prev_effective_color =
+                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
                     current_color_mode = parsed;
+                    let effective_color =
+                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
                     persist_profile(
                         &profile_store,
                         &active_profile_key,
@@ -1962,48 +2143,51 @@ async fn handle_session_with_grace(
                         current_req_scale,
                         current_display_target.as_deref(),
                     );
-                    if changed {
-                        if has_completed_hello {
-                            warm_pause_deadline = None;
-                            let effective_color = effective_video_color_mode(
-                                current_color_mode,
-                                client_supports_hevc_10bit,
-                            );
-                            let desktop_is_hdr =
-                                platform.is_active_display_hdr(active_device_name.as_deref());
-                            let profile = resolve_capture_color_profile(
-                                current_codec,
-                                effective_color,
-                                desktop_is_hdr,
-                            );
-                            let (color_primaries, color_transfer) =
-                                display_color_metadata_for_profile(profile);
-                            session
-                                .send_control(&ControlMessage::DisplayChanged {
-                                    width: current_enc_width,
-                                    height: current_enc_height,
-                                    scale: current_enc_scale,
-                                    orientation: current_enc_orientation,
-                                    color_primaries,
-                                    color_transfer,
-                                })
-                                .await?;
-                            if !video_paused {
-                                let target_kbps = latest_abr
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .target_bitrate_kbps
-                                    .max(2_000);
-                                let req = VideoSessionRequest {
-                                    width: current_enc_width,
-                                    height: current_enc_height,
-                                    fps: abr_max_fps,
-                                    bitrate_kbps: target_kbps,
-                                    codec: current_codec,
-                                    hide_cursor: client_cursor_enabled,
-                                    color_mode: effective_color,
-                                    target_device_name: active_device_name.clone(),
-                                };
+                    let desktop_is_hdr =
+                        platform.is_active_display_hdr(active_device_name.as_deref());
+                    let prev_profile = resolve_capture_color_profile(
+                        current_codec,
+                        prev_effective_color,
+                        desktop_is_hdr,
+                    );
+                    let profile = resolve_capture_color_profile(
+                        current_codec,
+                        effective_color,
+                        desktop_is_hdr,
+                    );
+                    let color_changed =
+                        effective_color != prev_effective_color && profile != prev_profile;
+                    if color_changed && has_completed_hello {
+                        warm_pause_deadline = None;
+                        let (color_primaries, color_transfer) =
+                            display_color_metadata_for_profile(profile);
+                        session
+                            .send_control(&ControlMessage::DisplayChanged {
+                                width: current_enc_width,
+                                height: current_enc_height,
+                                scale: current_enc_scale,
+                                orientation: current_enc_orientation,
+                                color_primaries,
+                                color_transfer,
+                            })
+                            .await?;
+                        if !video_paused {
+                            let target_kbps = latest_abr
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .target_bitrate_kbps
+                                .max(2_000);
+                            let req = VideoSessionRequest {
+                                width: current_enc_width,
+                                height: current_enc_height,
+                                fps: abr_max_fps,
+                                bitrate_kbps: target_kbps,
+                                codec: current_codec,
+                                hide_cursor: client_cursor_enabled,
+                                color_mode: effective_color,
+                                target_device_name: active_device_name.clone(),
+                            };
+                            if !video_handles.matches_request(&req) {
                                 video_handles
                                     .restart(
                                         &session,
@@ -2014,14 +2198,10 @@ async fn handle_session_with_grace(
                                         Arc::clone(&latest_abr),
                                     )
                                     .await;
-                            } else {
-                                video_handles.stop().await;
                             }
+                        } else {
+                            video_handles.stop().await;
                         }
-                    } else if !video_paused
-                        && let Some(ctrl) = video_handles.control()
-                    {
-                        ctrl.request_keyframe();
                     }
                 }
                 ControlMessage::Input(event) => {
@@ -2071,15 +2251,21 @@ async fn handle_session_with_grace(
                 } => {
                     let sess_t = Arc::clone(&session);
                     let plat_t = Arc::clone(&platform);
-                    tokio::spawn(async move {
-                        let thumbnails = tokio::task::spawn_blocking(move || {
-                            plat_t.capture_window_thumbnails(max_width, max_height)
-                        })
-                        .await
-                        .unwrap_or_default();
-                        let _ = sess_t
-                            .send_control(&ControlMessage::WindowThumbnailsResponse { thumbnails })
-                            .await;
+                    window_thumb_flight.request(max_width, max_height, move |req_w, req_h| {
+                        let sess_inner = Arc::clone(&sess_t);
+                        let plat_inner = Arc::clone(&plat_t);
+                        async move {
+                            let thumbnails = tokio::task::spawn_blocking(move || {
+                                plat_inner.capture_window_thumbnails(req_w, req_h)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            let _ = sess_inner
+                                .send_control(&ControlMessage::WindowThumbnailsResponse {
+                                    thumbnails,
+                                })
+                                .await;
+                        }
                     });
                 }
                 ControlMessage::DisplayThumbnailsRequest {
@@ -2088,15 +2274,21 @@ async fn handle_session_with_grace(
                 } => {
                     let sess_t = Arc::clone(&session);
                     let plat_t = Arc::clone(&platform);
-                    tokio::spawn(async move {
-                        let thumbnails = tokio::task::spawn_blocking(move || {
-                            plat_t.capture_display_thumbnails(max_width, max_height)
-                        })
-                        .await
-                        .unwrap_or_default();
-                        let _ = sess_t
-                            .send_control(&ControlMessage::DisplayThumbnailsResponse { thumbnails })
-                            .await;
+                    display_thumb_flight.request(max_width, max_height, move |req_w, req_h| {
+                        let sess_inner = Arc::clone(&sess_t);
+                        let plat_inner = Arc::clone(&plat_t);
+                        async move {
+                            let thumbnails = tokio::task::spawn_blocking(move || {
+                                plat_inner.capture_display_thumbnails(req_w, req_h)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            let _ = sess_inner
+                                .send_control(&ControlMessage::DisplayThumbnailsResponse {
+                                    thumbnails,
+                                })
+                                .await;
+                        }
                     });
                 }
                 ControlMessage::PullWindow { window_id } => {
@@ -2380,6 +2572,7 @@ async fn handle_session_with_grace(
                         current_enc_orientation = resolved_orientation;
                         active_device_name = resolved_dev;
                         active_target_is_virtual = is_actually_virtual;
+                        active_vdd_hz = is_actually_virtual.then_some(current_target_hz);
                         has_vdd_flag.store(
                             active_device_name.is_some() && is_actually_virtual,
                             Ordering::Relaxed,
@@ -2510,6 +2703,7 @@ async fn handle_session_with_grace(
                             current_enc_orientation = resolved_orientation;
                             active_device_name = resolved_dev;
                             active_target_is_virtual = false;
+                            active_vdd_hz = None;
                             active_display_id = eid;
                             has_vdd_flag.store(false, Ordering::Relaxed);
                             platform.bind_session_display_target(active_device_name.clone(), false);
@@ -2562,6 +2756,7 @@ async fn handle_session_with_grace(
                             current_enc_orientation = resolved_orientation;
                             active_device_name = resolved_dev;
                             active_target_is_virtual = is_actually_virtual;
+                            active_vdd_hz = is_actually_virtual.then_some(current_target_hz);
                             has_vdd_flag.store(
                                 active_device_name.is_some() && is_actually_virtual,
                                 Ordering::Relaxed,
@@ -2816,6 +3011,8 @@ async fn handle_session_with_grace(
     // Guaranteed structured session teardown (always runs on disconnect OR control error):
     // Immediately cancel any in-flight Winlogon unlock typing thread bound to this session.
     input_state.cancel_session_unlock();
+    display_thumb_flight.abort();
+    window_thumb_flight.abort();
     abr_task.abort();
     fast_input_task.abort();
     file_accept_task.abort();
@@ -2923,6 +3120,14 @@ mod tests {
         emit_synthetic_still: AtomicBool,
         emit_keyframes_on_resume: AtomicBool,
         display_thumb_delay_ms: AtomicU64,
+        window_thumb_delay_ms: AtomicU64,
+        display_thumb_in_flight: AtomicUsize,
+        display_thumb_max_concurrent: AtomicUsize,
+        display_thumb_calls: AtomicUsize,
+        window_thumb_in_flight: AtomicUsize,
+        window_thumb_max_concurrent: AtomicUsize,
+        window_thumb_calls: AtomicUsize,
+        release_all_keys_count: AtomicUsize,
         profile_store: Option<Arc<WorkspaceProfileStore>>,
         telemetry: Option<Arc<SessionTelemetry>>,
         client_mic: Option<Arc<ClientMicReceiver>>,
@@ -2984,6 +3189,14 @@ mod tests {
                 emit_synthetic_still: AtomicBool::new(false),
                 emit_keyframes_on_resume: AtomicBool::new(false),
                 display_thumb_delay_ms: AtomicU64::new(0),
+                window_thumb_delay_ms: AtomicU64::new(0),
+                display_thumb_in_flight: AtomicUsize::new(0),
+                display_thumb_max_concurrent: AtomicUsize::new(0),
+                display_thumb_calls: AtomicUsize::new(0),
+                window_thumb_in_flight: AtomicUsize::new(0),
+                window_thumb_max_concurrent: AtomicUsize::new(0),
+                window_thumb_calls: AtomicUsize::new(0),
+                release_all_keys_count: AtomicUsize::new(0),
                 profile_store: None,
                 telemetry: None,
                 client_mic: None,
@@ -3387,6 +3600,9 @@ mod tests {
         fn record_remote_input(&self) {
             self.remote_input_count.fetch_add(1, Ordering::SeqCst);
         }
+        fn release_all_keys(&self) {
+            self.release_all_keys_count.fetch_add(1, Ordering::SeqCst);
+        }
         fn check_focus_click(&self, force_borrow: bool) -> FocusDecision {
             if !force_borrow && self.require_borrow.load(Ordering::SeqCst) {
                 FocusDecision::RequireBorrow
@@ -3419,10 +3635,19 @@ mod tests {
             max_width: u16,
             max_height: u16,
         ) -> Vec<WindowThumbnailEntry> {
+            let cur = self.window_thumb_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.window_thumb_max_concurrent
+                .fetch_max(cur, Ordering::SeqCst);
+            self.window_thumb_calls.fetch_add(1, Ordering::SeqCst);
+            let delay_ms = self.window_thumb_delay_ms.load(Ordering::SeqCst);
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            self.window_thumb_in_flight.fetch_sub(1, Ordering::SeqCst);
             vec![WindowThumbnailEntry {
                 window_id: 101,
-                width: max_width.min(320),
-                height: max_height.min(200),
+                width: max_width.min(640),
+                height: max_height.min(480),
                 jpeg_base64: "iVBORw0KGgo=".into(),
             }]
         }
@@ -3431,10 +3656,15 @@ mod tests {
             max_width: u16,
             max_height: u16,
         ) -> Vec<DisplayThumbnailEntry> {
+            let cur = self.display_thumb_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.display_thumb_max_concurrent
+                .fetch_max(cur, Ordering::SeqCst);
+            self.display_thumb_calls.fetch_add(1, Ordering::SeqCst);
             let delay_ms = self.display_thumb_delay_ms.load(Ordering::SeqCst);
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
+            self.display_thumb_in_flight.fetch_sub(1, Ordering::SeqCst);
             let monitors = self.monitors.lock().unwrap().clone();
             crate::windows_mgr::capture_display_thumbnails_with(
                 &monitors,
@@ -5740,10 +5970,13 @@ mod tests {
         assert_eq!(thumbnails[2].display_id, r"physical:\\.\DISPLAY3");
         assert_eq!((thumbnails[2].width, thumbnails[2].height), (384, 216));
         for entry in &thumbnails {
-            let png = base64::engine::general_purpose::STANDARD
+            let decoded = base64::engine::general_purpose::STANDARD
                 .decode(&entry.jpeg_base64)
                 .expect("valid base64 thumbnail");
-            assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+            #[cfg(windows)]
+            assert!(crate::png_util::is_valid_jpeg_bytes(&decoded));
+            #[cfg(not(windows))]
+            assert_eq!(&decoded[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         }
 
         client
@@ -6402,5 +6635,402 @@ mod tests {
             server.close();
             let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
         }
+    }
+
+    #[tokio::test]
+    async fn single_flight_coalesces_overlapping_display_and_window_thumbnail_requests() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        platform.display_thumb_delay_ms.store(90, Ordering::SeqCst);
+        platform.window_thumb_delay_ms.store(90, Ordering::SeqCst);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "CoalesceClient".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+
+        // 1. Burst 4 identical DisplayThumbnailsRequest while flight #1 is busy (90ms):
+        //    must stay strictly single-flight (max_concurrent == 1) and collapse to 1 capture!
+        for _ in 0..4 {
+            client
+                .send_control(&ControlMessage::DisplayThumbnailsRequest {
+                    max_width: 384,
+                    max_height: 240,
+                })
+                .await
+                .unwrap();
+        }
+        let disp_resp = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            disp_resp,
+            ControlMessage::DisplayThumbnailsResponse { thumbnails } if !thumbnails.is_empty()
+        ));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            platform.display_thumb_max_concurrent.load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            platform.display_thumb_calls.load(Ordering::SeqCst),
+            1,
+            "identical overlapping DisplayThumbnailsRequest burst must coalesce into 1 flight"
+        );
+
+        // 2. Burst 3 overlapping WindowThumbnailsRequest with changing dimensions:
+        //    must stay strictly single-flight (max_concurrent == 1), run at most 2 captures
+        //    (the in-flight one + 1 coalesced latest), and deliver the latest (480x360) result!
+        client
+            .send_control(&ControlMessage::WindowThumbnailsRequest {
+                max_width: 320,
+                max_height: 240,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        client
+            .send_control(&ControlMessage::WindowThumbnailsRequest {
+                max_width: 400,
+                max_height: 300,
+            })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::WindowThumbnailsRequest {
+                max_width: 480,
+                max_height: 360,
+            })
+            .await
+            .unwrap();
+
+        let w1 = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        let w2 = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            w1,
+            ControlMessage::WindowThumbnailsResponse { ref thumbnails }
+                if thumbnails.len() == 1 && (thumbnails[0].width, thumbnails[0].height) == (320, 240)
+        ));
+        assert!(matches!(
+            w2,
+            ControlMessage::WindowThumbnailsResponse { ref thumbnails }
+                if thumbnails.len() == 1 && (thumbnails[0].width, thumbnails[0].height) == (480, 360)
+        ));
+        assert_eq!(
+            platform.window_thumb_max_concurrent.load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            platform.window_thumb_calls.load(Ordering::SeqCst),
+            2,
+            "3 overlapping WindowThumbnailsRequest with changing sizes must coalesce middle request"
+        );
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn client_capabilities_override_restored_profile_and_skip_redundant_helloack_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-session-non-trapping-profile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(WorkspaceProfileStore::load(
+            dir.join("workspace-profiles.json"),
+        ));
+        store.upsert(
+            "TabletClient",
+            WorkspaceProfile {
+                display_placement: "left".into(),
+                target_refresh_hz: 60,
+                color_mode: "10bit_420".into(),
+                preferred_scale: 2,
+                preferred_display_target: None,
+                updated_at_epoch_sec: 100,
+            },
+        );
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let mut platform_raw = MockPlatform::new();
+        platform_raw.profile_store = Some(Arc::clone(&store));
+        let platform = Arc::new(platform_raw);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "TabletClient".into(),
+                width: 2560,
+                height: 1600,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        // Drain HelloAck, HostCapabilities, HostDisplaysUpdate, ScreenLockState, DisplayChanged (HDR)
+        for _ in 0..5 {
+            let _ = client.recv_control().await.unwrap();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. Explicit ClientCapabilities MUST NOT be trapped by restored_profile (60Hz / left):
+        //    max_refresh_hz=120 and display_placement="right" must both apply cleanly!
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 120,
+                form_factor: "tablet".into(),
+                display_placement: "right".into(),
+                supports_hevc_10bit: true,
+                supports_hevc_444: false,
+                supports_client_cursor: false,
+                supports_stylus: true,
+                supports_client_mic: false,
+                color_primaries: None,
+                color_transfer: None,
+            })
+            .await
+            .unwrap();
+        // Switching color mode back to "auto" from restored "10bit_420" must take effect.
+        client
+            .send_control(&ControlMessage::VideoQualityControl {
+                color_mode: "auto".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged { .. }
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+        // Sync RefreshRateControl(120) so VDD updates from 60Hz -> 120Hz once.
+        client
+            .send_control(&ControlMessage::RefreshRateControl { target_hz: 120 })
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            *platform.placements.lock().unwrap(),
+            vec![DisplayPlacement::Right]
+        );
+        assert_eq!(
+            platform
+                .video_control
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .target_fps(),
+            120
+        );
+        let restarts_before_resync = platform.video_requests.lock().unwrap().len();
+        let placements_before_resync = platform.placements.lock().unwrap().len();
+        let vdd_calls_before_resync = platform.vdd_specs.lock().unwrap().len();
+
+        // 2. HelloAck resync storm guard: resending identical VideoQualityControl("auto"),
+        //    RefreshRateControl(120), DisplayPlacementControl("right"), and ClientCapabilities
+        //    must trigger ZERO redundant capture pipeline restarts, VDD calls, or placement moves!
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 120,
+                form_factor: "tablet".into(),
+                display_placement: "right".into(),
+                supports_hevc_10bit: true,
+                supports_hevc_444: false,
+                supports_client_cursor: false,
+                supports_stylus: true,
+                supports_client_mic: false,
+                color_primaries: None,
+                color_transfer: None,
+            })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::VideoQualityControl {
+                color_mode: "auto".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::RefreshRateControl { target_hz: 120 })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::DisplayPlacementControl {
+                placement: "right".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 77_000 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::Pong { ts_us: 77_000, .. }
+        ));
+
+        assert_eq!(
+            platform.video_requests.lock().unwrap().len(),
+            restarts_before_resync,
+            "unchanged HelloAck resync controls must NOT restart capture pipeline"
+        );
+        assert_eq!(
+            platform.placements.lock().unwrap().len(),
+            placements_before_resync,
+            "unchanged DisplayPlacementControl must NOT re-invoke set_display_placement"
+        );
+        assert_eq!(
+            platform.vdd_specs.lock().unwrap().len(),
+            vdd_calls_before_resync,
+            "unchanged RefreshRateControl must NOT re-invoke ensure_virtual_display"
+        );
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn win_l_lock_transition_releases_held_keys_mouse_and_pen_immediately() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "LockReleaseClient".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+        assert_eq!(platform.release_all_keys_count.load(Ordering::SeqCst), 0);
+
+        // Simulate Win+L transition unlocked -> locked.
+        let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
+        lock_tx
+            .send(LockStateSnapshot {
+                locked: true,
+                secure_desktop: true,
+                desktop_name: "Winlogon".into(),
+                service_unlock_available: false,
+                suggested_username: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ScreenLockState { locked: true, .. }
+        ));
+        assert_eq!(
+            platform.release_all_keys_count.load(Ordering::SeqCst),
+            1,
+            "Win+L transition onto lock desktop must invoke release_all_keys immediately"
+        );
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        // Disconnect teardown calls release_all_keys again (count == 2).
+        assert_eq!(platform.release_all_keys_count.load(Ordering::SeqCst), 2);
+        server.close();
     }
 }

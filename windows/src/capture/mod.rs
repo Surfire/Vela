@@ -552,6 +552,19 @@ impl CapturePipeline {
         }
     }
 
+    /// Non-blockingly drains any additional encoded frames already queued inside a pipelined
+    /// Async MFT encoder so multi-output bursts are delivered immediately without frame-budget sleep.
+    pub fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+        #[cfg(windows)]
+        {
+            self.inner.poll_queued_encoded_frame()
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(None)
+        }
+    }
+
     pub fn capture_still_raw_into(
         &mut self,
         out_buf: &mut Vec<u8>,
@@ -634,12 +647,380 @@ fn sleep_interruptible(
     }
 }
 
+/// Persists strictly monotonic `(gop_id, frame_id)` numbering across internal `CapturePipeline`
+/// error recoveries inside `spawn_capture_loop_with_still`, keeping video headers and
+/// `StillFrameDebouncer` / `EncodedStillFrame` anchors in lockstep so recovered IDRs and stills
+/// are never dropped by `SendVideoState` or viewer reorder/still gates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MonotonicCaptureIdTracker {
+    epoch_base_gop: u32,
+    epoch_base_frame: u32,
+    emitted_max_gop: u32,
+    emitted_max_frame: u32,
+}
+
+impl MonotonicCaptureIdTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Commits the highest emitted `(gop_id, frame_id)` as the offset base for the next
+    /// `CapturePipeline` instance (call immediately before starting/restarting a pipeline).
+    pub fn begin_pipeline_epoch(&mut self) {
+        self.epoch_base_gop = self.emitted_max_gop;
+        self.epoch_base_frame = self.emitted_max_frame;
+    }
+
+    /// Rewrites a pipeline-local `VideoFrameHeader` into strictly monotonic capture-loop
+    /// coordinates and returns the mapped `(gop_id, frame_id)` for `StillFrameDebouncer`.
+    pub fn map_video_header(&mut self, header: &mut VideoFrameHeader) -> (u32, u32) {
+        let candidate_gop = header.gop_id.saturating_add(self.epoch_base_gop);
+        let mapped_gop = if header.is_keyframe() {
+            candidate_gop.max(self.emitted_max_gop.saturating_add(1))
+        } else {
+            candidate_gop.max(self.emitted_max_gop.max(1))
+        };
+        let mapped_frame = header
+            .frame_id
+            .saturating_add(self.epoch_base_frame)
+            .max(self.emitted_max_frame.saturating_add(1));
+
+        header.gop_id = mapped_gop;
+        header.frame_id = mapped_frame;
+        self.emitted_max_gop = self.emitted_max_gop.max(mapped_gop);
+        self.emitted_max_frame = self.emitted_max_frame.max(mapped_frame);
+        (mapped_gop, mapped_frame)
+    }
+
+    pub fn emitted_max(&self) -> (u32, u32) {
+        (self.emitted_max_gop, self.emitted_max_frame)
+    }
+}
+
+trait CapturePipelineOps {
+    fn active_dimensions(&self) -> (u16, u16);
+    fn active_codec(&self) -> VideoCodec;
+    fn active_color_profile(&self) -> CaptureColorProfile;
+    fn is_ten_bit(&self) -> bool;
+    fn is_hardware_encoder(&self) -> bool;
+    fn is_gpu_zero_copy(&self) -> bool;
+    fn set_hide_cursor(&mut self, hide: bool);
+    fn set_bitrate_kbps(&mut self, kbps: u32);
+    fn poll_encoded_frame(&mut self, force_keyframe: bool) -> Result<Option<EncodedVideoFrame>>;
+    fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>>;
+    fn capture_still_raw_into(
+        &mut self,
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<(u32, u32, usize, u32)>>;
+}
+
+impl CapturePipelineOps for CapturePipeline {
+    fn active_dimensions(&self) -> (u16, u16) {
+        CapturePipeline::active_dimensions(self)
+    }
+    fn active_codec(&self) -> VideoCodec {
+        CapturePipeline::active_codec(self)
+    }
+    fn active_color_profile(&self) -> CaptureColorProfile {
+        CapturePipeline::active_color_profile(self)
+    }
+    fn is_ten_bit(&self) -> bool {
+        CapturePipeline::is_ten_bit(self)
+    }
+    fn is_hardware_encoder(&self) -> bool {
+        CapturePipeline::is_hardware_encoder(self)
+    }
+    fn is_gpu_zero_copy(&self) -> bool {
+        CapturePipeline::is_gpu_zero_copy(self)
+    }
+    fn set_hide_cursor(&mut self, hide: bool) {
+        CapturePipeline::set_hide_cursor(self, hide);
+    }
+    fn set_bitrate_kbps(&mut self, kbps: u32) {
+        CapturePipeline::set_bitrate_kbps(self, kbps);
+    }
+    fn poll_encoded_frame(&mut self, force_keyframe: bool) -> Result<Option<EncodedVideoFrame>> {
+        CapturePipeline::poll_encoded_frame(self, force_keyframe)
+    }
+    fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+        CapturePipeline::poll_queued_encoded_frame(self)
+    }
+    fn capture_still_raw_into(
+        &mut self,
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<(u32, u32, usize, u32)>> {
+        CapturePipeline::capture_still_raw_into(self, out_buf)
+    }
+}
+
 pub fn spawn_capture_loop(
     config: CaptureConfig,
     control: Arc<CaptureControl>,
     tx: tokio::sync::mpsc::Sender<EncodedVideoFrame>,
 ) -> std::thread::JoinHandle<()> {
     spawn_capture_loop_with_still(config, CaptureExtras::default(), control, tx, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_capture_loop_with_factory<P, F>(
+    config: CaptureConfig,
+    extras: CaptureExtras,
+    control: Arc<CaptureControl>,
+    video_tx: tokio::sync::mpsc::Sender<EncodedVideoFrame>,
+    still_tx: Option<tokio::sync::mpsc::Sender<EncodedStillFrame>>,
+    still_idle_delay: std::time::Duration,
+    recover_delay: std::time::Duration,
+    mut start_pipeline: F,
+) where
+    P: CapturePipelineOps,
+    F: FnMut(CaptureConfig, CaptureExtras) -> Result<P>,
+{
+    let pacer = HighResPacer::new();
+    let mut still_worker = still_tx
+        .as_ref()
+        .map(|stx| still_worker::StillFrameWorker::spawn(stx.clone()));
+    let mut sent_frames: u64 = 0;
+    let mut sent_stills: u64 = 0;
+    let mut start_failures: u32 = 0;
+    let mut last_kf_gen: u64 = 0;
+    let mut id_tracker = MonotonicCaptureIdTracker::new();
+
+    while !control.is_stopped() && !video_tx.is_closed() {
+        if control.is_paused() {
+            pacer.wait(CAPTURE_WARM_PAUSE_SLICE);
+            continue;
+        }
+
+        id_tracker.begin_pipeline_epoch();
+        let mut pipeline = match start_pipeline(config.clone(), extras.clone()) {
+            Ok(p) => {
+                if start_failures > 0 {
+                    tracing::info!(
+                        "[vela-win-capture] capture pipeline recovered after {start_failures} failed start attempt(s)"
+                    );
+                    start_failures = 0;
+                }
+                p
+            }
+            Err(err) => {
+                start_failures = start_failures.saturating_add(1);
+                let retry_delay = capture_start_retry_delay(start_failures);
+                if should_log_capture_retry(start_failures) {
+                    tracing::warn!(
+                        "[vela-win-capture] failed to start capture pipeline (attempt {start_failures}); retrying in {}ms: {err:#}",
+                        retry_delay.as_millis()
+                    );
+                }
+                sleep_interruptible(retry_delay, CAPTURE_RETRY_SLICE, || {
+                    control.is_stopped() || video_tx.is_closed()
+                });
+                continue;
+            }
+        };
+
+        let (ew, eh) = pipeline.active_dimensions();
+        tracing::info!(
+            "[vela-win-capture] started {}x{} codec={:?} profile={} ten_bit={} hw={} gpu_zero_copy={} still_overlay={} target_fps={}",
+            ew,
+            eh,
+            pipeline.active_codec(),
+            pipeline.active_color_profile().label(),
+            pipeline.is_ten_bit(),
+            pipeline.is_hardware_encoder(),
+            pipeline.is_gpu_zero_copy(),
+            still_tx.is_some(),
+            control.target_fps()
+        );
+
+        let mut last_hide_cursor = config.hide_cursor;
+        let mut last_bitrate_kbps = config.bitrate_kbps;
+        let mut stats_window_start = std::time::Instant::now();
+        let mut stats_frames: u64 = 0;
+        let mut still_debouncer = StillFrameDebouncer::with_delay(still_idle_delay);
+        let mut consecutive_errors: u32 = 0;
+        let mut needs_recovery = false;
+        let mut was_paused = false;
+        let mut resume_force_kf = false;
+        let mut next_frame_deadline = std::time::Instant::now();
+
+        while !control.is_stopped() && !video_tx.is_closed() {
+            if control.is_paused() {
+                was_paused = true;
+                pacer.wait(CAPTURE_WARM_PAUSE_SLICE);
+                continue;
+            }
+            if was_paused {
+                was_paused = false;
+                resume_force_kf = true;
+                next_frame_deadline = std::time::Instant::now();
+                stats_window_start = std::time::Instant::now();
+                stats_frames = 0;
+            }
+
+            let target_fps = control.target_fps();
+            let frame_budget = std::time::Duration::from_micros(1_000_000 / u64::from(target_fps));
+            let tick_now = std::time::Instant::now();
+            if tick_now >= next_frame_deadline {
+                next_frame_deadline = tick_now + frame_budget;
+            }
+
+            let hide_cursor = control.hide_cursor();
+            if hide_cursor != last_hide_cursor {
+                pipeline.set_hide_cursor(hide_cursor);
+                last_hide_cursor = hide_cursor;
+            }
+
+            let desired_kbps = control.target_bitrate_kbps();
+            let delta_pct =
+                (desired_kbps.abs_diff(last_bitrate_kbps) * 100) / last_bitrate_kbps.max(1);
+            if delta_pct >= 15 {
+                pipeline.set_bitrate_kbps(desired_kbps);
+                last_bitrate_kbps = desired_kbps;
+            }
+
+            let cur_kf_gen = control.keyframe_generation();
+            let force_kf = (cur_kf_gen != last_kf_gen) || resume_force_kf;
+
+            match pipeline.poll_encoded_frame(force_kf) {
+                Ok(Some(first_frame)) => {
+                    consecutive_errors = 0;
+                    let mut next_ready = Some(first_frame);
+                    let mut channel_closed = false;
+                    while let Some(mut frame) = next_ready {
+                        if force_kf && frame.header.is_keyframe() {
+                            last_kf_gen = cur_kf_gen;
+                            resume_force_kf = false;
+                        }
+                        let (mapped_gop, mapped_frame) =
+                            id_tracker.map_video_header(&mut frame.header);
+                        still_debouncer.on_motion_frame(
+                            mapped_gop,
+                            mapped_frame,
+                            std::time::Instant::now(),
+                        );
+                        sent_frames += 1;
+                        stats_frames += 1;
+                        if sent_frames == 1 {
+                            tracing::info!(
+                                "[vela-win-capture] first frame emitted: gop={} id={} keyframe={} ten_bit={} encode_us={} bytes={}",
+                                frame.header.gop_id,
+                                frame.header.frame_id,
+                                frame.header.is_keyframe(),
+                                frame.header.is_ten_bit(),
+                                frame.encode_us,
+                                frame.payload.len()
+                            );
+                        }
+                        if video_tx.blocking_send(frame).is_err() {
+                            channel_closed = true;
+                            break;
+                        }
+                        next_ready = pipeline.poll_queued_encoded_frame().ok().flatten();
+                    }
+                    if channel_closed {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    consecutive_errors = 0;
+                    if let Some(worker) = still_worker.as_ref()
+                        && let Some(stx) = still_tx.as_ref()
+                        && !stx.is_closed()
+                        && !worker.is_busy()
+                        && let Some((gop_id, frame_id)) =
+                            still_debouncer.peek_due_still(std::time::Instant::now())
+                    {
+                        let mut buf = worker.acquire_buffer();
+                        match pipeline.capture_still_raw_into(&mut buf) {
+                            Ok(Some((w, h, stride, max_long_edge))) => {
+                                let job = StillEncodeJob {
+                                    gop_id,
+                                    frame_id,
+                                    width: w,
+                                    height: h,
+                                    stride,
+                                    max_long_edge,
+                                    bgra: buf,
+                                };
+                                match worker.try_submit(job) {
+                                    Ok(()) => {
+                                        still_debouncer.mark_emitted(gop_id, frame_id);
+                                        sent_stills += 1;
+                                    }
+                                    Err(rejected) => {
+                                        worker.recycle_buffer(rejected.bgra);
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                worker.recycle_buffer(buf);
+                            }
+                            Err(err) => {
+                                worker.recycle_buffer(buf);
+                                tracing::debug!(
+                                    "[vela-win-capture] still BGRA copy skipped: {err:#}"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if should_restart_pipeline_after_error(consecutive_errors) {
+                        tracing::warn!(
+                            "[vela-win-capture] {consecutive_errors} consecutive frame errors; recycling pipeline in {}ms: {err:#}",
+                            recover_delay.as_millis()
+                        );
+                        last_kf_gen = 0;
+                        needs_recovery = true;
+                        break;
+                    }
+                    tracing::warn!(
+                        "[vela-win-capture] frame error ({consecutive_errors}/{CAPTURE_CONSECUTIVE_ERROR_THRESHOLD}): {err:#}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+
+            if stats_window_start.elapsed() >= std::time::Duration::from_secs(5) {
+                if stats_frames > 0 {
+                    let secs = stats_window_start.elapsed().as_secs_f64();
+                    tracing::debug!(
+                        "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps total={} stills={})",
+                        stats_frames as f64 / secs,
+                        target_fps,
+                        last_bitrate_kbps,
+                        sent_frames,
+                        sent_stills
+                    );
+                }
+                stats_window_start = std::time::Instant::now();
+                stats_frames = 0;
+            }
+
+            if let Some(wait_slice) = compute_next_frame_wait(
+                std::time::Instant::now(),
+                &mut next_frame_deadline,
+                frame_budget,
+            ) {
+                pacer.wait(wait_slice);
+            }
+        }
+
+        drop(pipeline);
+        if needs_recovery && !control.is_stopped() && !video_tx.is_closed() {
+            sleep_interruptible(recover_delay, CAPTURE_RETRY_SLICE, || {
+                control.is_stopped() || video_tx.is_closed()
+            });
+        }
+    }
+
+    if let Some(mut worker) = still_worker.take() {
+        worker.stop();
+    }
+    tracing::info!(
+        "[vela-win-capture] stopped cleanly after {sent_frames} frames ({sent_stills} stills)"
+    );
 }
 
 pub fn spawn_capture_loop_with_still(
@@ -652,240 +1033,15 @@ pub fn spawn_capture_loop_with_still(
     std::thread::Builder::new()
         .name("vela-win-capture".to_string())
         .spawn(move || {
-            let pacer = HighResPacer::new();
-            let mut still_worker = still_tx
-                .as_ref()
-                .map(|stx| still_worker::StillFrameWorker::spawn(stx.clone()));
-            let mut sent_frames: u64 = 0;
-            let mut sent_stills: u64 = 0;
-            let mut start_failures: u32 = 0;
-            let mut last_kf_gen: u64 = 0;
-
-            while !control.is_stopped() && !video_tx.is_closed() {
-                if control.is_paused() {
-                    pacer.wait(CAPTURE_WARM_PAUSE_SLICE);
-                    continue;
-                }
-
-                let mut pipeline =
-                    match CapturePipeline::start_with_extras(config.clone(), extras.clone()) {
-                        Ok(p) => {
-                            if start_failures > 0 {
-                                tracing::info!(
-                                    "[vela-win-capture] capture pipeline recovered after {start_failures} failed start attempt(s)"
-                                );
-                                start_failures = 0;
-                            }
-                            p
-                        }
-                        Err(err) => {
-                            start_failures = start_failures.saturating_add(1);
-                            let retry_delay = capture_start_retry_delay(start_failures);
-                            if should_log_capture_retry(start_failures) {
-                                tracing::warn!(
-                                    "[vela-win-capture] failed to start capture pipeline (attempt {start_failures}); retrying in {}ms: {err:#}",
-                                    retry_delay.as_millis()
-                                );
-                            }
-                            sleep_interruptible(retry_delay, CAPTURE_RETRY_SLICE, || {
-                                control.is_stopped() || video_tx.is_closed()
-                            });
-                            continue;
-                        }
-                    };
-
-                let (ew, eh) = pipeline.active_dimensions();
-                tracing::info!(
-                    "[vela-win-capture] started {}x{} codec={:?} profile={} ten_bit={} hw={} gpu_zero_copy={} still_overlay={} target_fps={}",
-                    ew,
-                    eh,
-                    pipeline.active_codec(),
-                    pipeline.active_color_profile().label(),
-                    pipeline.is_ten_bit(),
-                    pipeline.is_hardware_encoder(),
-                    pipeline.is_gpu_zero_copy(),
-                    still_tx.is_some(),
-                    control.target_fps()
-                );
-
-                let mut last_hide_cursor = config.hide_cursor;
-                let mut last_bitrate_kbps = config.bitrate_kbps;
-                let mut stats_window_start = std::time::Instant::now();
-                let mut stats_frames: u64 = 0;
-                let mut still_debouncer = StillFrameDebouncer::new();
-                let mut consecutive_errors: u32 = 0;
-                let mut needs_recovery = false;
-                let mut was_paused = false;
-                let mut resume_force_kf = false;
-                let mut next_frame_deadline = std::time::Instant::now();
-
-                while !control.is_stopped() && !video_tx.is_closed() {
-                    if control.is_paused() {
-                        was_paused = true;
-                        pacer.wait(CAPTURE_WARM_PAUSE_SLICE);
-                        continue;
-                    }
-                    if was_paused {
-                        was_paused = false;
-                        resume_force_kf = true;
-                        next_frame_deadline = std::time::Instant::now();
-                        stats_window_start = std::time::Instant::now();
-                        stats_frames = 0;
-                    }
-
-                    let target_fps = control.target_fps();
-                    let frame_budget =
-                        std::time::Duration::from_micros(1_000_000 / u64::from(target_fps));
-                    let tick_now = std::time::Instant::now();
-                    if tick_now >= next_frame_deadline {
-                        next_frame_deadline = tick_now + frame_budget;
-                    }
-
-                    let hide_cursor = control.hide_cursor();
-                    if hide_cursor != last_hide_cursor {
-                        pipeline.set_hide_cursor(hide_cursor);
-                        last_hide_cursor = hide_cursor;
-                    }
-
-                    let desired_kbps = control.target_bitrate_kbps();
-                    let delta_pct = (desired_kbps.abs_diff(last_bitrate_kbps) * 100)
-                        / last_bitrate_kbps.max(1);
-                    if delta_pct >= 15 {
-                        pipeline.set_bitrate_kbps(desired_kbps);
-                        last_bitrate_kbps = desired_kbps;
-                    }
-
-                    let cur_kf_gen = control.keyframe_generation();
-                    let force_kf = (cur_kf_gen != last_kf_gen) || resume_force_kf;
-
-                    match pipeline.poll_encoded_frame(force_kf) {
-                        Ok(Some(frame)) => {
-                            consecutive_errors = 0;
-                            if force_kf && frame.header.is_keyframe() {
-                                last_kf_gen = cur_kf_gen;
-                                resume_force_kf = false;
-                            }
-                            still_debouncer.on_motion_frame(
-                                frame.header.gop_id,
-                                frame.header.frame_id,
-                                std::time::Instant::now(),
-                            );
-                            sent_frames += 1;
-                            stats_frames += 1;
-                            if sent_frames == 1 {
-                                tracing::info!(
-                                    "[vela-win-capture] first frame emitted: gop={} id={} keyframe={} ten_bit={} encode_us={} bytes={}",
-                                    frame.header.gop_id,
-                                    frame.header.frame_id,
-                                    frame.header.is_keyframe(),
-                                    frame.header.is_ten_bit(),
-                                    frame.encode_us,
-                                    frame.payload.len()
-                                );
-                            }
-                            if video_tx.blocking_send(frame).is_err() {
-                                break;
-                            }
-                        }
-                        Ok(None) => {
-                            consecutive_errors = 0;
-                            if let Some(worker) = still_worker.as_ref()
-                                && let Some(stx) = still_tx.as_ref()
-                                && !stx.is_closed()
-                                && !worker.is_busy()
-                                && let Some((gop_id, frame_id)) =
-                                    still_debouncer.peek_due_still(std::time::Instant::now())
-                            {
-                                let mut buf = worker.acquire_buffer();
-                                match pipeline.capture_still_raw_into(&mut buf) {
-                                    Ok(Some((w, h, stride, max_long_edge))) => {
-                                        let job = StillEncodeJob {
-                                            gop_id,
-                                            frame_id,
-                                            width: w,
-                                            height: h,
-                                            stride,
-                                            max_long_edge,
-                                            bgra: buf,
-                                        };
-                                        match worker.try_submit(job) {
-                                            Ok(()) => {
-                                                still_debouncer.mark_emitted(gop_id, frame_id);
-                                                sent_stills += 1;
-                                            }
-                                            Err(rejected) => {
-                                                worker.recycle_buffer(rejected.bgra);
-                                            }
-                                        }
-                                    }
-                                    Ok(None) => {
-                                        worker.recycle_buffer(buf);
-                                    }
-                                    Err(err) => {
-                                        worker.recycle_buffer(buf);
-                                        tracing::debug!(
-                                            "[vela-win-capture] still BGRA copy skipped: {err:#}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            consecutive_errors = consecutive_errors.saturating_add(1);
-                            if should_restart_pipeline_after_error(consecutive_errors) {
-                                tracing::warn!(
-                                    "[vela-win-capture] {consecutive_errors} consecutive frame errors; recycling pipeline in {}ms: {err:#}",
-                                    CAPTURE_RECOVER_DELAY.as_millis()
-                                );
-                                last_kf_gen = 0;
-                                needs_recovery = true;
-                                break;
-                            }
-                            tracing::warn!(
-                                "[vela-win-capture] frame error ({consecutive_errors}/{CAPTURE_CONSECUTIVE_ERROR_THRESHOLD}): {err:#}"
-                            );
-                            std::thread::sleep(std::time::Duration::from_millis(20));
-                        }
-                    }
-
-                    if stats_window_start.elapsed() >= std::time::Duration::from_secs(5) {
-                        if stats_frames > 0 {
-                            let secs = stats_window_start.elapsed().as_secs_f64();
-                            tracing::debug!(
-                                "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps total={} stills={})",
-                                stats_frames as f64 / secs,
-                                target_fps,
-                                last_bitrate_kbps,
-                                sent_frames,
-                                sent_stills
-                            );
-                        }
-                        stats_window_start = std::time::Instant::now();
-                        stats_frames = 0;
-                    }
-
-                    if let Some(wait_slice) = compute_next_frame_wait(
-                        std::time::Instant::now(),
-                        &mut next_frame_deadline,
-                        frame_budget,
-                    ) {
-                        pacer.wait(wait_slice);
-                    }
-                }
-
-                drop(pipeline);
-                if needs_recovery && !control.is_stopped() && !video_tx.is_closed() {
-                    sleep_interruptible(CAPTURE_RECOVER_DELAY, CAPTURE_RETRY_SLICE, || {
-                        control.is_stopped() || video_tx.is_closed()
-                    });
-                }
-            }
-
-            if let Some(mut worker) = still_worker.take() {
-                worker.stop();
-            }
-            tracing::info!(
-                "[vela-win-capture] stopped cleanly after {sent_frames} frames ({sent_stills} stills)"
+            run_capture_loop_with_factory(
+                config,
+                extras,
+                control,
+                video_tx,
+                still_tx,
+                still_worker::STILL_IDLE_DELAY,
+                CAPTURE_RECOVER_DELAY,
+                CapturePipeline::start_with_extras,
             );
         })
         .expect("spawn vela-win-capture thread")
@@ -903,6 +1059,7 @@ mod windows_pipeline {
     use super::still_worker;
     use super::{CaptureConfig, CaptureExtras, EncodedVideoFrame, compute_encode_dimensions};
     use anyhow::{Context, Result, anyhow};
+    use bytes::Bytes;
     use std::time::Instant;
     use vela_protocol::VideoCodec;
     use windows::Win32::Graphics::Direct3D11::{
@@ -1074,7 +1231,8 @@ mod windows_pipeline {
             let dxgi_zero_copy = self.dxgi_zero_copy;
             let (readback_info, need_cpu_fallback) = {
                 let res = self.res_mut()?;
-                if let Some(conv) = &mut res.encoder.gpu_conv {
+                let mut rebuilt_conv = false;
+                let out = if let Some(conv) = &mut res.encoder.gpu_conv {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { src_tex.GetDesc(&mut desc) };
                     let actual_fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1091,13 +1249,18 @@ mod windows_pipeline {
                         )
                     {
                         *conv = rebuilt;
+                        rebuilt_conv = true;
                     }
                     let yuv_tex = conv.convert(src_tex)?.clone();
                     let is_p010 = conv.is_p010();
                     ((!dxgi_zero_copy).then_some((yuv_tex, is_p010)), false)
                 } else {
                     (None, true)
+                };
+                if rebuilt_conv {
+                    res.encoder.invalidate_dxgi_input_cache();
                 }
+                out
             };
             if let Some((yuv_tex, is_p010)) = readback_info {
                 self.readback_yuv_texture(&yuv_tex, is_p010)?;
@@ -1106,6 +1269,51 @@ mod windows_pipeline {
             }
             self.has_valid_frame = true;
             Ok(())
+        }
+
+        fn build_encoded_frame(
+            &mut self,
+            payload: Bytes,
+            out_pts_us: u64,
+            work_start: Instant,
+        ) -> EncodedVideoFrame {
+            let mut header = make_video_header(
+                &mut self.gop_id,
+                &mut self.frame_id,
+                out_pts_us,
+                self.enc_width,
+                self.enc_height,
+                self.codec,
+                &payload,
+            );
+            apply_video_color_flags(
+                &mut header,
+                self.color_profile.is_ten_bit(),
+                self.color_profile.is_chroma_444(),
+            );
+            let encode_us = work_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            EncodedVideoFrame {
+                header,
+                payload,
+                encode_us,
+            }
+        }
+
+        pub fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+            let work_start = Instant::now();
+            let queued = {
+                let res = self.res_mut()?;
+                res.encoder.pop_queued_output()
+            };
+            let Some((payload, out_pts_us)) = queued else {
+                return Ok(None);
+            };
+            if payload.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(
+                self.build_encoded_frame(payload, out_pts_us, work_start),
+            ))
         }
 
         pub fn poll_encoded_frame(
@@ -1127,6 +1335,18 @@ mod windows_pipeline {
             };
 
             if !got_new_frame && !(force_keyframe && self.has_valid_frame) {
+                // Always drain any pipelined Async MFT outputs that completed after the last tick.
+                let ready = {
+                    let res = self.res_mut()?;
+                    res.encoder.poll_ready_output()?
+                };
+                if let Some((payload, out_pts_us)) = ready
+                    && !payload.is_empty()
+                {
+                    return Ok(Some(
+                        self.build_encoded_frame(payload, out_pts_us, work_start),
+                    ));
+                }
                 return Ok(None);
             }
 
@@ -1141,36 +1361,19 @@ mod windows_pipeline {
                 if force_keyframe {
                     res.encoder.force_keyframe();
                 }
-                res.encoder.encode_sample(&sample, 80)?
+                res.encoder.encode_sample_with_pts(&sample, pts_us, 80)?
             };
 
-            let Some(payload) = encoded_payload else {
+            let Some((payload, out_pts_us)) = encoded_payload else {
                 return Ok(None);
             };
             if payload.is_empty() {
                 return Ok(None);
             }
 
-            let mut header = make_video_header(
-                &mut self.gop_id,
-                &mut self.frame_id,
-                pts_us,
-                self.enc_width,
-                self.enc_height,
-                self.codec,
-                &payload,
-            );
-            apply_video_color_flags(
-                &mut header,
-                self.color_profile.is_ten_bit(),
-                self.color_profile.is_chroma_444(),
-            );
-            let encode_us = work_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            Ok(Some(EncodedVideoFrame {
-                header,
-                payload,
-                encode_us,
-            }))
+            Ok(Some(
+                self.build_encoded_frame(payload, out_pts_us, work_start),
+            ))
         }
 
         /// GPU-downscales (and converts FP16 HDR -> sRGB BGRA8 when active) and copies the last
@@ -1630,5 +1833,274 @@ mod tests {
 
         let pacer = HighResPacer::new();
         pacer.wait(std::time::Duration::from_millis(1));
+    }
+
+    #[tokio::test]
+    async fn capture_error_recovery_keeps_gop_frame_and_still_ids_strictly_monotonic_over_quic() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        use vela_transport::{ReceivedMedia, VelaServer, connect_race};
+
+        struct FakeRecoveryPipeline {
+            generation: usize,
+            step: usize,
+            gop_id: u32,
+            frame_id: u32,
+        }
+
+        impl CapturePipelineOps for FakeRecoveryPipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (1920, 1080)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::H264
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                false
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                false
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn poll_encoded_frame(
+                &mut self,
+                force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                self.step += 1;
+                if self.generation == 1 {
+                    // Emit GOP 1 frames 1..=5, then GOP 2 frames 6..=10, then 3 consecutive errors.
+                    if self.step <= 10 {
+                        let is_idr = self.step == 1 || self.step == 6;
+                        let payload = if is_idr {
+                            Bytes::from_static(b"\x00\x00\x00\x01\x65idr")
+                        } else {
+                            Bytes::from_static(b"\x00\x00\x00\x01\x41pframe")
+                        };
+                        let header = make_video_header(
+                            &mut self.gop_id,
+                            &mut self.frame_id,
+                            (self.step as u64) * 10_000,
+                            1920,
+                            1080,
+                            VideoCodec::H264,
+                            &payload,
+                        );
+                        return Ok(Some(EncodedVideoFrame {
+                            header,
+                            payload,
+                            encode_us: 100,
+                        }));
+                    }
+                    anyhow::bail!(
+                        "simulated DXGI_ERROR_ACCESS_LOST poll failure {}",
+                        self.step
+                    );
+                }
+
+                // Recovered pipeline #2 starts fresh at gop_id=0, frame_id=0 (exact WgcMfPipeline behavior).
+                if self.step == 1 {
+                    assert!(
+                        force_keyframe,
+                        "recovered pipeline must request an immediate IDR keyframe"
+                    );
+                    let payload = Bytes::from_static(b"\x00\x00\x00\x01\x65recovered-idr");
+                    let header = make_video_header(
+                        &mut self.gop_id,
+                        &mut self.frame_id,
+                        200_000,
+                        1920,
+                        1080,
+                        VideoCodec::H264,
+                        &payload,
+                    );
+                    assert_eq!((header.gop_id, header.frame_id), (1, 1));
+                    return Ok(Some(EncodedVideoFrame {
+                        header,
+                        payload,
+                        encode_us: 120,
+                    }));
+                }
+                if self.step == 2 {
+                    let payload = Bytes::from_static(b"\x00\x00\x00\x01\x41recovered-p");
+                    let header = make_video_header(
+                        &mut self.gop_id,
+                        &mut self.frame_id,
+                        216_000,
+                        1920,
+                        1080,
+                        VideoCodec::H264,
+                        &payload,
+                    );
+                    assert_eq!((header.gop_id, header.frame_id), (1, 2));
+                    return Ok(Some(EncodedVideoFrame {
+                        header,
+                        payload,
+                        encode_us: 90,
+                    }));
+                }
+                // Idle so StillFrameDebouncer triggers on the recovered anchor.
+                Ok(None)
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                out_buf.clear();
+                out_buf.resize(4 * 4 * 4, 255);
+                Ok(Some((4, 4, 16, 2560)))
+            }
+        }
+
+        let control = CaptureControl::new(120, 20_000, false);
+        let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(32);
+        let (still_tx, mut still_rx) = tokio::sync::mpsc::channel(4);
+        let starts = Arc::new(AtomicUsize::new(0));
+        let starts_bg = Arc::clone(&starts);
+        let ctrl_bg = Arc::clone(&control);
+
+        let handle = std::thread::spawn(move || {
+            run_capture_loop_with_factory(
+                CaptureConfig {
+                    width: 1920,
+                    height: 1080,
+                    fps: 120,
+                    bitrate_kbps: 20_000,
+                    codec: VideoCodec::H264,
+                    prefer_virtual_display: true,
+                    hide_cursor: false,
+                },
+                CaptureExtras::default(),
+                ctrl_bg,
+                video_tx,
+                Some(still_tx),
+                Duration::from_millis(20),
+                Duration::from_millis(10),
+                move |_cfg, _extras| {
+                    let generation = starts_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(FakeRecoveryPipeline {
+                        generation,
+                        step: 0,
+                        gop_id: 0,
+                        frame_id: 0,
+                    })
+                },
+            );
+        });
+
+        let mut frames = Vec::new();
+        for _ in 0..12 {
+            let f = tokio::time::timeout(Duration::from_secs(3), video_rx.recv())
+                .await
+                .expect("video frame timeout")
+                .expect("video channel open");
+            frames.push(f);
+        }
+        let still = tokio::time::timeout(Duration::from_secs(3), still_rx.recv())
+            .await
+            .expect("still frame timeout")
+            .expect("still channel open");
+
+        control.stop();
+        handle.join().expect("capture loop exits cleanly");
+
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            (frames[9].header.gop_id, frames[9].header.frame_id),
+            (2, 10)
+        );
+        // Recovered IDR MUST advance strictly above emitted (gop=2, frame=10)!
+        assert!(frames[10].header.is_keyframe());
+        assert_eq!(frames[10].header.gop_id, 3);
+        assert_eq!(frames[10].header.frame_id, 11);
+        assert_eq!(
+            (frames[11].header.gop_id, frames[11].header.frame_id),
+            (3, 12)
+        );
+        // StillFrame emitted after recovery MUST carry the exact monotonic offset anchor (3, 12)!
+        assert_eq!(
+            (still.header.gop_id, still.header.frame_id),
+            (3, 12),
+            "StillFrame must use the exact monotonic recovery anchor instead of reset (1, 2)"
+        );
+
+        // Verify ALL pre-recovery + recovered frames + recovered StillFrame pass through real
+        // VelaSession::send_video_frame (SendVideoState::prepare_frame) and arrive at the viewer
+        // (VideoReorderBuffer::should_accept_header).
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let srv_ref = Arc::clone(&server);
+        let srv_task = tokio::spawn(async move { srv_ref.accept().await.expect("accept") });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        // In QUIC, client bidi control stream-0 opens on the wire upon first write, completing
+        // server `accept_bi()`.
+        client
+            .send_control(&vela_protocol::ControlMessage::Ping { ts_us: 1 })
+            .await
+            .expect("open control stream");
+        let server_session = srv_task.await.unwrap();
+
+        for f in &frames {
+            server_session
+                .send_video_frame(f.header, f.payload.clone())
+                .await
+                .expect("send_video_frame");
+        }
+        server_session
+            .send_still_frame(still.header, still.payload.clone())
+            .await
+            .expect("send_still_frame");
+
+        let mut saw_recovered_idr = false;
+        let mut saw_recovered_p = false;
+        let mut saw_recovered_still = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !(saw_recovered_idr && saw_recovered_p && saw_recovered_still)
+            && tokio::time::Instant::now() < deadline
+        {
+            match tokio::time::timeout(Duration::from_millis(500), client.recv_media()).await {
+                Ok(Ok(ReceivedMedia::Video { header, .. })) => {
+                    if header.gop_id == 3 && header.frame_id == 11 && header.is_keyframe() {
+                        saw_recovered_idr = true;
+                    }
+                    if header.gop_id == 3 && header.frame_id == 12 && !header.is_keyframe() {
+                        saw_recovered_p = true;
+                    }
+                }
+                Ok(Ok(ReceivedMedia::Still { header, .. })) => {
+                    if header.gop_id == 3 && header.frame_id == 12 {
+                        saw_recovered_still = true;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            saw_recovered_idr,
+            "recovered GOP 3 IDR must pass SendVideoState & viewer reorder"
+        );
+        assert!(
+            saw_recovered_p,
+            "recovered GOP 3 P-frame must pass SendVideoState & viewer reorder"
+        );
+        assert!(
+            saw_recovered_still,
+            "recovered StillFrame (3, 12) must deliver cleanly"
+        );
+        client.close();
+        server_session.close();
+        server.close();
     }
 }

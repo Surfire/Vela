@@ -687,6 +687,27 @@ pub fn compute_relative_dpi_scale_step(
     desired_rel.clamp(min_scale_rel, max_scale_rel)
 }
 
+/// Builds the truthful applied [`VirtualDisplaySpec`] from the live OS [`MonitorDescriptor`]
+/// readback after applying mode + DPI changes, NEVER substituting the requested `norm.scale`
+/// when Windows CCD clamped or ignored the DPI step.
+pub fn build_applied_display_spec(
+    final_monitor: &MonitorDescriptor,
+    placement: DisplayPlacement,
+) -> VirtualDisplaySpec {
+    VirtualDisplaySpec {
+        width: final_monitor.width,
+        height: final_monitor.height,
+        refresh_hz: final_monitor.refresh_hz,
+        scale: final_monitor.scale.clamp(1, 3),
+        orientation: if final_monitor.height > final_monitor.width {
+            Orientation::Portrait
+        } else {
+            Orientation::Landscape
+        },
+        placement,
+    }
+}
+
 /// Selects the best matching `DisplayModeCandidate` for `(target_width, target_height, target_refresh_hz)`.
 ///
 /// Scoring hierarchy:
@@ -1366,27 +1387,13 @@ impl VirtualDisplayManager {
                 top: pos_y,
                 width: req_w,
                 height: req_h,
-                scale: norm.scale,
                 refresh_hz: req_hz,
                 ..target
             });
 
-        let applied_spec = VirtualDisplaySpec {
-            width: final_monitor.width,
-            height: final_monitor.height,
-            refresh_hz: final_monitor.refresh_hz,
-            scale: if dpi_applied {
-                norm.scale
-            } else {
-                final_monitor.scale
-            },
-            orientation: if final_monitor.height > final_monitor.width {
-                Orientation::Portrait
-            } else {
-                Orientation::Landscape
-            },
-            placement: norm.placement,
-        };
+        // Always report the actual OS monitor DPI readback (`final_monitor.scale`), never lying
+        // with `norm.scale` when CCD clamped `desired_rel` to `max_scale_rel`.
+        let applied_spec = build_applied_display_spec(&final_monitor, norm.placement);
 
         if let Ok(mut guard) = self.state.lock() {
             guard.active_device = Some(final_monitor.device_name.clone());
@@ -2830,5 +2837,47 @@ mod tests {
         assert!(mgr.active_snapshot().is_none());
         assert!(mgr.active_device_name().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamped_ccd_dpi_scale_step_reports_real_final_monitor_scale_not_requested_scale() {
+        // Simulate a 1080p virtual display whose CCD recommended DPI is 100% (min_rel=0) and max
+        // supported DPI step is 125% (max_rel=1). Requesting scale=2 (200%) clamps to step +1
+        // (125% -> protocol scale 1), so even when CCD returns success (`dpi_applied == true`),
+        // `build_applied_display_spec` MUST report `final_monitor.scale` (1), NEVER requested 2!
+        let requested = VirtualDisplaySpec {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            placement: DisplayPlacement::Corner,
+        };
+        let clamped_rel = compute_relative_dpi_scale_step(requested.scale, 0, 1);
+        assert_eq!(clamped_rel, 1);
+        let actual_pct = ccd_relative_dpi_to_percent(0, clamped_rel);
+        assert_eq!(actual_pct, 125);
+        let actual_scale = crate::display::dpi_percent_to_scale(actual_pct);
+        assert_eq!(actual_scale, 1);
+
+        let final_monitor = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY2".into(),
+            adapter_string: "SudoMaker Virtual Display Adapter".into(),
+            is_primary: false,
+            is_virtual: true,
+            left: 3840,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: actual_scale,
+            refresh_hz: 60,
+        };
+        let applied = build_applied_display_spec(&final_monitor, requested.placement);
+        assert_eq!(
+            applied.scale, 1,
+            "applied_spec.scale must report real OS final_monitor.scale (1), not requested norm.scale (2)"
+        );
+        assert_eq!((applied.width, applied.height), (1920, 1080));
+        assert_eq!(applied.orientation, Orientation::Landscape);
     }
 }
