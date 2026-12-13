@@ -99,7 +99,12 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
     // Audio-queue-owned playback state (serialized strictly on `queue`).
     private var backend: (any VelaAudioPlaybackBackend)?
     private var configChangeObserver: NSObjectProtocol?
+    /// Monotonic token incremented ONLY when tearing down/replacing an `AVAudioEngine` instance
+    /// (fences `.AVAudioEngineConfigurationChange` observers cleanly across `resetStream()`).
     private var engineGeneration: UInt64 = 0
+    /// Monotonic token incremented on BOTH `resetStream()` and engine teardown
+    /// (fences `.dataPlayedBack` completion closures so flushed/stale buffers never corrupt `queuedBufferCount`).
+    private var bufferGeneration: UInt64 = 0
     private var engineNeedsRebuild: Bool = false
     private var queuedBufferCount: Int = 0
     private var engineBuildCount: Int = 0
@@ -243,7 +248,7 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
                 }
             }
 
-            let scheduledGeneration = self.engineGeneration
+            let scheduledGeneration = self.bufferGeneration
             self.queuedBufferCount += 1
             if !activeBackend.isPlaying {
                 activeBackend.play()
@@ -277,6 +282,7 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
     internal var debugSnapshotForTesting: (
         queuedBufferCount: Int,
         engineGeneration: UInt64,
+        bufferGeneration: UInt64,
         engineBuildCount: Int,
         engineNeedsRebuild: Bool,
         hasActiveBackend: Bool,
@@ -286,6 +292,7 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
             (
                 queuedBufferCount,
                 engineGeneration,
+                bufferGeneration,
                 engineBuildCount,
                 engineNeedsRebuild,
                 backend != nil,
@@ -298,7 +305,7 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
 
     private func handleBufferPlayedBack(generation: UInt64) {
         queue.async { [weak self] in
-            guard let self, self.engineGeneration == generation else { return }
+            guard let self, self.bufferGeneration == generation else { return }
             self.queuedBufferCount = max(0, self.queuedBufferCount - 1)
         }
     }
@@ -312,7 +319,10 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
     }
 
     private func resetStreamLocked() {
-        engineGeneration &+= 1
+        // Bump `bufferGeneration` ONLY so flushed Host A `.dataPlayedBack` completions are fenced
+        // while keeping `engineGeneration` intact so the live engine's `.AVAudioEngineConfigurationChange`
+        // observer stays active across host switches.
+        bufferGeneration &+= 1
         queuedBufferCount = 0
         if let activeBackend = backend {
             activeBackend.flushPlayer()
@@ -328,6 +338,7 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
 
     private func teardownBackendLocked(resetConverter: Bool) {
         engineGeneration &+= 1
+        bufferGeneration &+= 1
         if let obs = configChangeObserver {
             notificationCenter.removeObserver(obs)
             configChangeObserver = nil

@@ -1521,6 +1521,28 @@ final class VelaDesktopClientTests: XCTestCase {
         player.drainQueueForTesting()
         XCTAssertEqual(player.debugSnapshotForTesting.queuedBufferCount, 1)
 
+        // 5b. Route change (.AVAudioEngineConfigurationChange) AFTER resetStream() MUST STILL rebuild engine!
+        let postResetCallbacks = thirdBackend?.lock.withLock { thirdBackend?.scheduledCompletions } ?? []
+        if let thirdBackend {
+            center.post(name: .AVAudioEngineConfigurationChange, object: thirdBackend.notificationObject)
+        }
+        player.enqueue(makePcmFrame(seq: 2))
+        player.drainQueueForTesting()
+        let snapAfterPostResetRoute = player.debugSnapshotForTesting
+        XCTAssertEqual(
+            snapAfterPostResetRoute.engineBuildCount,
+            4,
+            ".AVAudioEngineConfigurationChange after resetStream() must still trigger engine rebuild on next enqueue"
+        )
+        XCTAssertEqual(snapAfterPostResetRoute.queuedBufferCount, 1)
+        for cb in postResetCallbacks { cb() }
+        player.drainQueueForTesting()
+        XCTAssertEqual(
+            player.debugSnapshotForTesting.queuedBufferCount,
+            1,
+            "Stale completion from thirdBackend must not decrement fourthBackend's queuedBufferCount"
+        )
+
         // 6. stop() is strictly non-blocking even while the audio queue is busy (no MainActor queue.sync deadlock)
         let queueEntered = DispatchSemaphore(value: 0)
         let unblockQueue = DispatchSemaphore(value: 0)
