@@ -1,22 +1,61 @@
 package app.vela.android.service
 
+import android.Manifest
+import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import app.vela.android.R
 import app.vela.android.SessionActivity
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Snapshot of Android background keepalive health for Vela remote sessions.
+ *
+ * - [notificationsGranted]: runtime `POST_NOTIFICATIONS` (API 33+) AND system app notification
+ *   toggle are enabled so Android 13–16 displays the foreground-service notification cleanly.
+ * - [ignoringBatteryOptimizations]: Vela is whitelisted from Doze/App Standby battery
+ *   optimizations so Chinese ROMs and stock Android do not freeze or kill idle background sockets.
+ * - [fgsRunning]: `VelaSessionService` is currently active in foreground mode.
+ */
+data class KeepaliveHealthStatus(
+    val notificationsGranted: Boolean,
+    val ignoringBatteryOptimizations: Boolean,
+    val fgsRunning: Boolean
+) {
+    val isOptimal: Boolean
+        get() = notificationsGranted && ignoringBatteryOptimizations
+
+    val summaryLabel: String
+        get() = when {
+            notificationsGranted && ignoringBatteryOptimizations && fgsRunning ->
+                "后台保活已开启"
+            notificationsGranted && ignoringBatteryOptimizations ->
+                "后台保活就绪"
+            !notificationsGranted && !ignoringBatteryOptimizations ->
+                "需开启通知与省电白名单"
+            !notificationsGranted ->
+                "需开启通知权限（防后台被杀）"
+            else ->
+                "建议关闭电池优化（防息屏断连）"
+        }
+}
 
 /**
  * Foreground Service (`dataSync`) keeping an active Vela QUIC remote-display session alive
@@ -153,6 +192,7 @@ class VelaSessionService : Service() {
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(foregroundServiceNotificationBehavior())
             .setContentIntent(resumePendingIntent)
             .addAction(0, "断开", disconnectPendingIntent)
             .build()
@@ -204,6 +244,12 @@ class VelaSessionService : Service() {
         SKIP_BACKGROUND
     }
 
+    internal enum class KeepaliveSettingsTarget {
+        BATTERY_OPTIMIZATION_SETTINGS,
+        APP_NOTIFICATION_SETTINGS,
+        APP_DETAILS_SETTINGS
+    }
+
     companion object {
         private const val TAG = "VelaSessionService"
         const val CHANNEL_ID = "vela_session"
@@ -219,6 +265,7 @@ class VelaSessionService : Service() {
 
         private const val REQ_RESUME = 2001
         private const val REQ_DISCONNECT = 2002
+        private const val API_LEVEL_POST_NOTIFICATIONS = 33
 
         private val serviceGeneration = AtomicLong(0L)
         private val lastStopGeneration = AtomicLong(0L)
@@ -296,6 +343,158 @@ class VelaSessionService : Service() {
                 cleanAddr.isNotEmpty() -> "已连接 $cleanAddr"
                 else -> "远程副屏会话运行中"
             }
+        }
+
+        internal fun foregroundServiceNotificationBehavior(): Int =
+            NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE
+
+        /**
+         * Pure JVM-testable check for whether runtime `POST_NOTIFICATIONS` must be requested
+         * (Android 13 / API 33+ only).
+         */
+        fun needsRuntimeNotificationPermission(sdkInt: Int, granted: Boolean): Boolean =
+            sdkInt >= API_LEVEL_POST_NOTIFICATIONS && !granted
+
+        /**
+         * Pure JVM-testable notification grant evaluation combining API 33+ runtime permission
+         * with the system-level app notifications toggle.
+         */
+        internal fun resolveNotificationsGranted(
+            sdkInt: Int,
+            runtimePermissionGranted: Boolean,
+            appNotificationsEnabled: Boolean
+        ): Boolean {
+            if (!appNotificationsEnabled) return false
+            return !needsRuntimeNotificationPermission(sdkInt, runtimePermissionGranted)
+        }
+
+        /**
+         * Pure JVM-testable builder for [KeepaliveHealthStatus] from raw platform probe signals.
+         */
+        internal fun evaluateKeepaliveHealth(
+            sdkInt: Int,
+            runtimePermissionGranted: Boolean,
+            appNotificationsEnabled: Boolean,
+            ignoringBatteryOptimizations: Boolean,
+            fgsRunning: Boolean
+        ): KeepaliveHealthStatus = KeepaliveHealthStatus(
+            notificationsGranted = resolveNotificationsGranted(
+                sdkInt = sdkInt,
+                runtimePermissionGranted = runtimePermissionGranted,
+                appNotificationsEnabled = appNotificationsEnabled
+            ),
+            ignoringBatteryOptimizations = ignoringBatteryOptimizations,
+            fgsRunning = fgsRunning
+        )
+
+        internal fun selectBatteryOptimizationTarget(
+            canResolveBatterySettings: Boolean
+        ): KeepaliveSettingsTarget = if (canResolveBatterySettings) {
+            KeepaliveSettingsTarget.BATTERY_OPTIMIZATION_SETTINGS
+        } else {
+            KeepaliveSettingsTarget.APP_DETAILS_SETTINGS
+        }
+
+        internal fun selectNotificationSettingsTarget(
+            canResolveNotificationSettings: Boolean
+        ): KeepaliveSettingsTarget = if (canResolveNotificationSettings) {
+            KeepaliveSettingsTarget.APP_NOTIFICATION_SETTINGS
+        } else {
+            KeepaliveSettingsTarget.APP_DETAILS_SETTINGS
+        }
+
+        /**
+         * Safely inspects notification permission, Doze/battery-optimization whitelist status,
+         * and foreground-service running state across API 29–36.
+         */
+        fun inspectKeepaliveHealth(context: Context): KeepaliveHealthStatus {
+            val sdkInt = Build.VERSION.SDK_INT
+            val runtimePermissionGranted = if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
+                try {
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) == PackageManager.PERMISSION_GRANTED
+                } catch (_: Throwable) {
+                    false
+                }
+            } else {
+                true
+            }
+            val appNotificationsEnabled = try {
+                NotificationManagerCompat.from(context).areNotificationsEnabled()
+            } catch (_: Throwable) {
+                false
+            }
+            val ignoringBatteryOptimizations = try {
+                val powerManager = context.getSystemService(PowerManager::class.java)
+                powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+            } catch (_: Throwable) {
+                false
+            }
+            return evaluateKeepaliveHealth(
+                sdkInt = sdkInt,
+                runtimePermissionGranted = runtimePermissionGranted,
+                appNotificationsEnabled = appNotificationsEnabled,
+                ignoringBatteryOptimizations = ignoringBatteryOptimizations,
+                fgsRunning = isRunning
+            )
+        }
+
+        /**
+         * Opens the standard battery-optimization settings list (requiring no Play-restricted
+         * `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` permission), falling back to Vela's app details
+         * settings page on OEMs that omit the battery optimization intent.
+         */
+        fun buildBatteryOptimizationIntent(context: Context): Intent {
+            val batteryIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            val canResolve = canResolveActivity(context, batteryIntent)
+            return when (selectBatteryOptimizationTarget(canResolve)) {
+                KeepaliveSettingsTarget.BATTERY_OPTIMIZATION_SETTINGS -> batteryIntent
+                else -> buildAppDetailsSettingsIntent(context)
+            }
+        }
+
+        /**
+         * Opens Vela's system notification settings screen in 1 tap so users who previously denied
+         * `POST_NOTIFICATIONS` can re-enable keepalive notifications, falling back to app details
+         * settings if unresolvable.
+         */
+        fun buildNotificationSettingsIntent(context: Context): Intent {
+            val notificationIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                putExtra("app_package", context.packageName)
+                context.applicationInfo?.uid?.let { putExtra("app_uid", it) }
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            val canResolve = canResolveActivity(context, notificationIntent)
+            return when (selectNotificationSettingsTarget(canResolve)) {
+                KeepaliveSettingsTarget.APP_NOTIFICATION_SETTINGS -> notificationIntent
+                else -> buildAppDetailsSettingsIntent(context)
+            }
+        }
+
+        private fun buildAppDetailsSettingsIntent(context: Context): Intent =
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null)
+            ).apply {
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+
+        private fun canResolveActivity(context: Context, intent: Intent): Boolean = try {
+            val pm = context.packageManager
+            pm != null && intent.resolveActivity(pm) != null
+        } catch (_: Throwable) {
+            false
         }
 
         fun start(
