@@ -576,4 +576,178 @@ class SessionStateStoreTest {
         assertEquals(SessionOrientationMode.FORCE_PORTRAIT, store.rotateToOppositeOrientation())
         assertFalse(store.current.orientationLocked)
     }
+
+    @Test
+    fun pendingDisplaySwitchTrackerConfirmsSuccessDetectsVirtualFallbackAndHandlesTimeout() {
+        val tracker = PendingDisplaySwitchTracker(timeoutMs = 8_000L)
+        val displays = listOf(
+            HostDisplayOption("virtual", "虚拟副屏", 2560, 1440, 2, isPrimary = false, isVirtual = true),
+            HostDisplayOption("primary", "DISPLAY1", 3840, 2160, 2, isPrimary = true, isVirtual = false),
+            HostDisplayOption("physical:2", "DISPLAY2", 2560, 1440, 1, isPrimary = false, isVirtual = false)
+        )
+
+        // 1. User requests "virtual" on win-1; Windows fails VDD attach and falls back to "primary"
+        tracker.arm("win-1", "virtual", "虚拟副屏", nowMs = 1_000L, switchToken = 7L)
+        // Update from unrelated standby host must NOT consume or clear win-1's pending switch
+        assertNull(tracker.onHostDisplaysUpdate("mac-1", "virtual", displays, nowMs = 1_100L))
+        assertNotNull(tracker.current)
+
+        val fallback = tracker.onHostDisplaysUpdate("win-1", "primary", displays, nowMs = 1_400L)
+        assertTrue(fallback is DisplaySwitchConfirmation.Fallback)
+        val fb = fallback as DisplaySwitchConfirmation.Fallback
+        assertTrue(fb.isVirtualDisplayFailure)
+        assertEquals("primary", fb.activeDisplayId)
+        assertEquals("DISPLAY1", fb.resolvedLabel)
+        assertEquals(7L, fb.switchToken)
+        assertNull("Pending switch must clear after fallback confirmation", tracker.current)
+
+        // 2. User requests "virtual" on mac-1; macOS succeeds and reports activeDisplayId = "virtual"
+        tracker.arm("mac-1", "virtual", "虚拟副屏", nowMs = 2_000L, switchToken = 8L)
+        val confirmed = tracker.onHostDisplaysUpdate("mac-1", "virtual", displays, nowMs = 2_300L)
+        assertTrue(confirmed is DisplaySwitchConfirmation.Confirmed)
+        val ok = confirmed as DisplaySwitchConfirmation.Confirmed
+        assertEquals("virtual", ok.activeDisplayId)
+        assertEquals("虚拟副屏", ok.resolvedLabel)
+        assertNull(tracker.current)
+
+        // 3. Stale update past timeout window expires silently
+        tracker.arm("win-1", "physical:2", "DISPLAY2", nowMs = 3_000L, switchToken = 9L)
+        assertNull(tracker.onHostDisplaysUpdate("win-1", "primary", displays, nowMs = 11_500L))
+        assertNull(tracker.current)
+
+        // 4. Explicit clear on disconnect/host-switch removes pending entry
+        tracker.arm("win-1", "virtual", "虚拟副屏", nowMs = 12_000L, switchToken = 10L)
+        tracker.clear("mac-1")
+        assertNotNull(tracker.current)
+        tracker.clear("win-1")
+        assertNull(tracker.current)
+    }
+
+    @Test
+    fun orientationChangeVerifierConfirmsRealRotationAndRollsBackOsBlockedRotation() {
+        val store = SessionStateStore()
+        store.initialize(
+            hostId = "win-1",
+            hostName = "ZYX-HOME",
+            hostOs = "windows",
+            directTouchMode = false,
+            remoteAudioEnabled = true,
+            preferredRefreshHz = 120,
+            displayPlacement = "right",
+            clientCursorEnabled = true,
+            videoColorMode = "auto",
+            swapCtrlAndCmd = false,
+            sessionAutoAcceptFiles = false,
+            telemetryHudEnabled = false,
+            isPortrait = false
+        )
+        val verifier = OrientationChangeVerifier()
+
+        // 1. Successful rotation: landscape -> FORCE_PORTRAIT -> onConfigurationChanged(true) confirms
+        assertEquals(SessionOrientationMode.FORCE_PORTRAIT, store.rotateToOppositeOrientation())
+        val token1 = verifier.begin(expectPortrait = true)
+        assertTrue(verifier.hasPending)
+
+        // Intermediate config event still reporting landscape does NOT prematurely resolve
+        val interim = verifier.onConfigurationChanged(actualPortrait = false)
+        assertEquals(OrientationVerifyOutcomeKind.NONE, interim.kind)
+        assertTrue(verifier.hasPending)
+
+        // Real portrait configuration arrives -> CONFIRMED!
+        val confirmed = verifier.onConfigurationChanged(actualPortrait = true)
+        assertEquals(OrientationVerifyOutcomeKind.CONFIRMED, confirmed.kind)
+        assertTrue(confirmed.expectedPortrait)
+        assertFalse(verifier.hasPending)
+        store.setPortrait(true)
+
+        // Late timeout callback for token1 is safely ignored
+        assertEquals(
+            OrientationVerifyOutcomeKind.NONE,
+            verifier.onVerifyTimeout(token1, actualPortrait = false).kind
+        )
+
+        // 2. OS/keyboard-blocked rotation: portrait -> FORCE_LANDSCAPE -> 400ms later still portrait -> BLOCKED_ROLLBACK!
+        assertEquals(SessionOrientationMode.FORCE_LANDSCAPE, store.rotateToOppositeOrientation())
+        val token2 = verifier.begin(expectPortrait = false)
+        val blocked = verifier.onVerifyTimeout(token2, actualPortrait = true)
+        assertEquals(OrientationVerifyOutcomeKind.BLOCKED_ROLLBACK, blocked.kind)
+        assertFalse(blocked.expectedPortrait)
+        assertTrue(blocked.actualPortrait)
+        assertFalse(verifier.hasPending)
+
+        store.rollbackBlockedOrientation(actualPortrait = blocked.actualPortrait)
+        assertEquals(SessionOrientationMode.AUTO, store.current.orientationMode)
+        assertFalse(store.current.orientationLocked)
+        assertTrue(store.current.isPortrait)
+
+        // 3. Cancel invalidates active token (e.g. user tapped orientation lock before 400ms elapsed)
+        val token3 = verifier.begin(expectPortrait = false)
+        verifier.cancel()
+        assertFalse(verifier.hasPending)
+        assertEquals(
+            OrientationVerifyOutcomeKind.NONE,
+            verifier.onVerifyTimeout(token3, actualPortrait = true).kind
+        )
+    }
+
+    @Test
+    fun pongAndRemoteInputTimestampsTrackAndResetAcrossLifecycleAndHostSwitch() {
+        val store = SessionStateStore()
+        store.onConnected("192.168.1.42:47890", "已连接")
+        assertEquals(0L, store.current.lastPongAtMs)
+        assertEquals(0L, store.current.lastRemoteInputAtMs)
+
+        val pong = SessionControlParser.parsePong(
+            JSONObject()
+                .put("ts_us", 1_000_000L)
+                .put("rtt_us", 0L)
+                .put("fps", 60)
+                .put("bitrate_kbps", 8_000)
+        )
+        store.onPongReceived(pong, nowUs = 1_004_500L, receivedAtMs = 50_000L)
+        assertEquals(50_000L, store.current.lastPongAtMs)
+        assertEquals(4.5f, store.current.telemetry.rttMs, 0.01f)
+
+        store.onRemoteInputSent(51_200L)
+        assertEquals(51_200L, store.current.lastRemoteInputAtMs)
+        // Non-monotonic older timestamp does not overwrite newer timestamp
+        store.onRemoteInputSent(50_100L)
+        assertEquals(51_200L, store.current.lastRemoteInputAtMs)
+
+        // Host switch projects incoming slot's lastPongAtMs and resets remote input timestamp
+        store.projectActiveHostSnapshot(
+            hostId = "host-b",
+            hostName = "Windows PC",
+            hostOs = "windows",
+            statusText = "已连接",
+            lastError = "",
+            connectedAddr = "192.168.1.50:47890",
+            isConnected = true,
+            hasFirstFrame = true,
+            isReconnecting = false,
+            reconnectExhausted = false,
+            authRejected = false,
+            hostAudioSupported = true,
+            hostP2pEndpointId = "",
+            hostFileTransferSupported = true,
+            hostDisplays = emptyList(),
+            activeDisplayId = "primary",
+            hostSupportsDisplaySwitch = true,
+            hostVirtualDisplaySupported = true,
+            activeAppBundleId = "",
+            activeAppName = "",
+            activeAppIsTerminal = false,
+            negotiatedColorPrimaries = null,
+            negotiatedColorTransfer = null,
+            remoteAudioEnabled = true,
+            rttMs = 6.2f,
+            lastPongAtMs = 49_800L
+        )
+        assertEquals(49_800L, store.current.lastPongAtMs)
+        assertEquals(0L, store.current.lastRemoteInputAtMs)
+
+        store.onDisconnected()
+        assertEquals(0L, store.current.lastPongAtMs)
+        assertEquals(0L, store.current.lastRemoteInputAtMs)
+    }
 }

@@ -167,6 +167,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 hasReceivedFpsSample = false,
                 negotiatedColorPrimaries = null,
                 negotiatedColorTransfer = null,
+                lastPongAtMs = 0L,
+                lastRemoteInputAtMs = 0L,
                 telemetry = it.telemetry.copy(
                     rttMs = 0f,
                     p95RttMs = 0f,
@@ -243,7 +245,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 voiceCapsuleText = null,
                 isListeningVoice = false,
                 focusNotice = null,
-                axInspectSnapshot = null
+                axInspectSnapshot = null,
+                lastPongAtMs = 0L,
+                lastRemoteInputAtMs = 0L
             )
         }
     }
@@ -265,6 +269,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isListeningVoice = false,
                 focusNotice = null,
                 axInspectSnapshot = null,
+                lastPongAtMs = 0L,
+                lastRemoteInputAtMs = 0L,
                 statusText = if (!it.isReconnecting) "连接错误: $error" else it.statusText
             )
         }
@@ -290,6 +296,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isListeningVoice = false,
                 focusNotice = null,
                 axInspectSnapshot = null,
+                lastPongAtMs = 0L,
+                lastRemoteInputAtMs = 0L,
                 statusText = message
             )
         }
@@ -408,7 +416,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
      * Records a `ControlMessage::Pong` sample. Prefers client-measured round-trip latency
      * `(nowUs - sample.tsUs)` when `tsUs > 0 && nowUs >= tsUs`, falling back to `sample.hostRttUs`.
      */
-    fun onPongReceived(sample: PongTelemetrySample, nowUs: Long) {
+    fun onPongReceived(sample: PongTelemetrySample, nowUs: Long, receivedAtMs: Long = 0L) {
         val measuredUs = when {
             sample.tsUs > 0L && nowUs >= sample.tsUs && (nowUs - sample.tsUs) <= 60_000_000L ->
                 nowUs - sample.tsUs
@@ -419,6 +427,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         val p95Ms = if (measuredUs > 0L) rttWindow.record(rttMs) else rttWindow.currentP95Ms()
         _state.update {
             it.copy(
+                lastPongAtMs = if (measuredUs > 0L && receivedAtMs > 0L) receivedAtMs else it.lastPongAtMs,
                 telemetry = it.telemetry.copy(
                     rttMs = if (measuredUs > 0L) rttMs else it.telemetry.rttMs,
                     p95RttMs = p95Ms,
@@ -427,6 +436,13 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                     sampleCount = it.telemetry.sampleCount + 1
                 )
             )
+        }
+    }
+
+    fun onRemoteInputSent(nowMs: Long) {
+        if (nowMs <= 0L) return
+        _state.update {
+            if (it.lastRemoteInputAtMs >= nowMs) it else it.copy(lastRemoteInputAtMs = nowMs)
         }
     }
 
@@ -555,6 +571,16 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
+    fun rollbackBlockedOrientation(actualPortrait: Boolean) {
+        _state.update {
+            it.copy(
+                orientationMode = SessionOrientationMode.AUTO,
+                orientationLocked = false,
+                isPortrait = actualPortrait
+            )
+        }
+    }
+
     fun setPreferredRefreshHz(hz: Int) {
         _state.update { it.copy(preferredRefreshHz = hz) }
     }
@@ -679,6 +705,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         negotiatedColorTransfer: String?,
         remoteAudioEnabled: Boolean,
         rttMs: Float,
+        lastPongAtMs: Long = 0L,
         pendingIncomingFileOffer: PendingIncomingFileOffer? = null,
         fileTransferBanner: String? = null
     ) {
@@ -724,6 +751,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 negotiatedColorPrimaries = negotiatedColorPrimaries,
                 negotiatedColorTransfer = negotiatedColorTransfer,
                 remoteAudioEnabled = remoteAudioEnabled,
+                lastPongAtMs = lastPongAtMs,
+                lastRemoteInputAtMs = 0L,
                 telemetry = it.telemetry.copy(
                     rttMs = rttMs,
                     p95RttMs = rttWindow.currentP95Ms(),
@@ -920,5 +949,194 @@ class SwitchTransitionCoordinator {
         if (expectedToken != null && snap.token != expectedToken) return false
         current = null
         return true
+    }
+}
+
+data class PendingDisplaySwitch(
+    val hostId: String,
+    val targetId: String,
+    val requestedLabel: String,
+    val requestedAtMs: Long,
+    val switchToken: Long? = null
+)
+
+sealed interface DisplaySwitchConfirmation {
+    data class Confirmed(
+        val hostId: String,
+        val activeDisplayId: String,
+        val resolvedLabel: String
+    ) : DisplaySwitchConfirmation
+
+    data class Fallback(
+        val hostId: String,
+        val requestedTargetId: String,
+        val activeDisplayId: String,
+        val resolvedLabel: String,
+        val switchToken: Long?
+    ) : DisplaySwitchConfirmation {
+        val isVirtualDisplayFailure: Boolean
+            get() = requestedTargetId == "virtual"
+    }
+}
+
+/**
+ * Pure JVM-testable tracker for user-initiated display target switches (`DisplayTargetControl`).
+ * Ensures the UI NEVER falsely claims success before the host confirms via `HostDisplaysUpdate`,
+ * and surfaces an honest fallback explanation when the host rejects or falls back (e.g. Windows
+ * virtual display driver attach failure).
+ */
+class PendingDisplaySwitchTracker(
+    private val timeoutMs: Long = DEFAULT_TIMEOUT_MS
+) {
+    companion object {
+        const val DEFAULT_TIMEOUT_MS = 8_000L
+    }
+
+    @Volatile
+    private var pending: PendingDisplaySwitch? = null
+
+    val current: PendingDisplaySwitch?
+        get() = pending
+
+    @Synchronized
+    fun arm(
+        hostId: String,
+        targetId: String,
+        requestedLabel: String,
+        nowMs: Long,
+        switchToken: Long? = null
+    ): PendingDisplaySwitch {
+        val cleanTarget = targetId.trim()
+        val entry = PendingDisplaySwitch(
+            hostId = hostId,
+            targetId = cleanTarget,
+            requestedLabel = requestedLabel.ifBlank { cleanTarget },
+            requestedAtMs = nowMs,
+            switchToken = switchToken
+        )
+        pending = entry
+        return entry
+    }
+
+    @Synchronized
+    fun onHostDisplaysUpdate(
+        hostId: String,
+        activeDisplayId: String,
+        displays: List<HostDisplayOption>,
+        nowMs: Long
+    ): DisplaySwitchConfirmation? {
+        val entry = pending ?: return null
+        if (entry.hostId != hostId) return null
+        if (nowMs < entry.requestedAtMs || (nowMs - entry.requestedAtMs) > timeoutMs) {
+            pending = null
+            return null
+        }
+        val cleanActive = activeDisplayId.trim()
+        if (cleanActive.isEmpty()) return null
+        pending = null
+        val resolvedLabel = displays.firstOrNull { it.id == cleanActive }?.displayLabel
+            ?.takeIf { it.isNotBlank() }
+            ?: cleanActive
+        return if (cleanActive == entry.targetId) {
+            DisplaySwitchConfirmation.Confirmed(
+                hostId = hostId,
+                activeDisplayId = cleanActive,
+                resolvedLabel = resolvedLabel
+            )
+        } else {
+            DisplaySwitchConfirmation.Fallback(
+                hostId = hostId,
+                requestedTargetId = entry.targetId,
+                activeDisplayId = cleanActive,
+                resolvedLabel = resolvedLabel,
+                switchToken = entry.switchToken
+            )
+        }
+    }
+
+    @Synchronized
+    fun clear(hostId: String? = null) {
+        val entry = pending ?: return
+        if (hostId == null || entry.hostId == hostId) {
+            pending = null
+        }
+    }
+}
+
+enum class OrientationVerifyOutcomeKind {
+    NONE,
+    CONFIRMED,
+    BLOCKED_ROLLBACK
+}
+
+data class OrientationVerifyOutcome(
+    val kind: OrientationVerifyOutcomeKind,
+    val expectedPortrait: Boolean = false,
+    val actualPortrait: Boolean = false
+)
+
+/**
+ * Pure JVM-testable verifier for explicit user-requested Activity orientation flips
+ * (`转竖屏` / `转横屏`). Confirms rotation only when the OS container actually changes orientation,
+ * and rolls back to [SessionOrientationMode.AUTO] when the system, desktop windowing, or magnetic
+ * keyboard dock blocks rotation.
+ */
+class OrientationChangeVerifier {
+    private var nextToken: Long = 0L
+    private var activeToken: Long = 0L
+    private var expectedPortrait: Boolean? = null
+
+    val hasPending: Boolean
+        get() = expectedPortrait != null
+
+    @Synchronized
+    fun begin(expectPortrait: Boolean): Long {
+        val token = ++nextToken
+        activeToken = token
+        expectedPortrait = expectPortrait
+        return token
+    }
+
+    @Synchronized
+    fun onConfigurationChanged(actualPortrait: Boolean): OrientationVerifyOutcome {
+        val expected = expectedPortrait ?: return OrientationVerifyOutcome(OrientationVerifyOutcomeKind.NONE)
+        if (actualPortrait != expected) {
+            return OrientationVerifyOutcome(OrientationVerifyOutcomeKind.NONE, expected, actualPortrait)
+        }
+        expectedPortrait = null
+        return OrientationVerifyOutcome(
+            kind = OrientationVerifyOutcomeKind.CONFIRMED,
+            expectedPortrait = expected,
+            actualPortrait = actualPortrait
+        )
+    }
+
+    @Synchronized
+    fun onVerifyTimeout(token: Long, actualPortrait: Boolean): OrientationVerifyOutcome {
+        val expected = expectedPortrait ?: return OrientationVerifyOutcome(OrientationVerifyOutcomeKind.NONE)
+        if (token != activeToken) {
+            return OrientationVerifyOutcome(OrientationVerifyOutcomeKind.NONE, expected, actualPortrait)
+        }
+        expectedPortrait = null
+        return if (actualPortrait == expected) {
+            OrientationVerifyOutcome(
+                kind = OrientationVerifyOutcomeKind.CONFIRMED,
+                expectedPortrait = expected,
+                actualPortrait = actualPortrait
+            )
+        } else {
+            OrientationVerifyOutcome(
+                kind = OrientationVerifyOutcomeKind.BLOCKED_ROLLBACK,
+                expectedPortrait = expected,
+                actualPortrait = actualPortrait
+            )
+        }
+    }
+
+    @Synchronized
+    fun cancel() {
+        expectedPortrait = null
+        nextToken += 1L
+        activeToken = nextToken
     }
 }

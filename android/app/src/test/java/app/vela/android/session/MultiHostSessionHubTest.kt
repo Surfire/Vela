@@ -282,29 +282,40 @@ class MultiHostSessionHubTest {
     }
 
     @Test
-    fun displayTargetAutoAppliesMobileDefaultVirtualOrSavedHostPreference() {
+    fun displayTargetAutoAppliesSavedPhysicalPreferenceWithoutVirtualFallbackBounceStorm() {
         val (hub, transports) = createHub()
 
-        // Host A: no saved preference -> defaults to "virtual" on mobile; host starts on "primary" -> auto-switch!
+        // Host A: mobile default ("virtual") or explicitly saved "virtual"; host already tried virtual on Hello
+        // and fell back to "primary" -> MUST NOT auto-bounce DisplayTargetControl("virtual") on initial update!
         hub.openOrGetSlot(
-            HostSessionSpec("host-a", "Mac Studio", "macos", preferredDisplayTarget = null),
+            HostSessionSpec("host-a", "Windows PC", "windows", preferredDisplayTarget = null),
             makeActive = true
         )
         hub.onSlotConnected("host-a", "10.0.0.10:47890", "已连接")
         hub.onSlotHelloAcked("host-a")
         val resA = hub.onHostDisplaysUpdate("host-a", v06Displays(activeId = "primary", includeVirtual = true))
-        assertEquals("virtual", resA?.autoSwitchedTarget)
+        assertNull("Fallback to primary after Hello must NOT auto-bounce to virtual", resA?.autoSwitchedTarget)
+        assertTrue(
+            "Zero DisplayTargetControl packets should be sent on virtual->primary fallback",
+            transports["host-a"]!!.events.isEmpty()
+        )
+
+        // Explicit user-initiated switch to "virtual" STILL works when tapped manually
+        assertTrue(hub.requestDisplayTarget("host-a", "virtual"))
         assertEquals(listOf("display_target:virtual"), transports["host-a"]!!.events)
 
-        // Subsequent HostDisplaysUpdate on same connection does NOT re-trigger auto-switch loop
+        // Reconnect with saved preferredDisplayTarget = "virtual" where Windows falls back again -> STILL no storm!
+        hub.onSlotDisconnected("host-a")
         transports["host-a"]!!.events.clear()
-        val resA2 = hub.onHostDisplaysUpdate("host-a", v06Displays(activeId = "virtual", includeVirtual = true))
-        assertNull(resA2?.autoSwitchedTarget)
+        hub.onSlotConnected("host-a", "10.0.0.10:47890", "已自动重连")
+        hub.onSlotHelloAcked("host-a")
+        val resAReconnect = hub.onHostDisplaysUpdate("host-a", v06Displays(activeId = "primary", includeVirtual = true))
+        assertNull("Reconnect fallback to primary must NOT trigger DisplayTargetControl storm", resAReconnect?.autoSwitchedTarget)
         assertTrue(transports["host-a"]!!.events.isEmpty())
 
-        // Host B: user previously saved "primary"; host boots on "virtual" -> auto-switch to "primary"!
+        // Host B: user previously saved physical "primary"; host boots on "virtual" -> auto-switch to "primary"!
         hub.openOrGetSlot(
-            HostSessionSpec("host-b", "Windows PC", "windows", preferredDisplayTarget = "primary"),
+            HostSessionSpec("host-b", "Windows PC 2", "windows", preferredDisplayTarget = "primary"),
             makeActive = false
         )
         hub.onSlotConnected("host-b", "10.0.0.20:47890", "已连接")
@@ -312,6 +323,23 @@ class MultiHostSessionHubTest {
         val resB = hub.onHostDisplaysUpdate("host-b", v06Displays(activeId = "virtual", includeVirtual = true))
         assertEquals("primary", resB?.autoSwitchedTarget)
         assertTrue(transports["host-b"]!!.events.contains("display_target:primary"))
+
+        // Subsequent HostDisplaysUpdate on same connection does NOT re-trigger auto-switch loop
+        transports["host-b"]!!.events.clear()
+        val resB2 = hub.onHostDisplaysUpdate("host-b", v06Displays(activeId = "primary", includeVirtual = true))
+        assertNull(resB2?.autoSwitchedTarget)
+        assertTrue(transports["host-b"]!!.events.isEmpty())
+
+        // Host B2: user previously saved specific secondary physical monitor "physical:2" -> auto-switch!
+        hub.openOrGetSlot(
+            HostSessionSpec("host-b2", "Mac Studio", "macos", preferredDisplayTarget = "physical:2"),
+            makeActive = false
+        )
+        hub.onSlotConnected("host-b2", "10.0.0.25:47890", "已连接")
+        hub.onSlotHelloAcked("host-b2")
+        val resB2Init = hub.onHostDisplaysUpdate("host-b2", v06Displays(activeId = "virtual", includeVirtual = true))
+        assertEquals("physical:2", resB2Init?.autoSwitchedTarget)
+        assertTrue(transports["host-b2"]!!.events.contains("display_target:physical:2"))
 
         // Host C: virtual display NOT supported -> never sends invalid "virtual" target
         hub.openOrGetSlot(
