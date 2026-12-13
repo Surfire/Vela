@@ -820,4 +820,92 @@ class VelaAudioPlayerTest {
             stopExec.shutdownNow()
         }
     }
+
+    @Test
+    fun aaudioPcmSinkConcurrentPauseAndFlushVsEnsurePlayingNeverDivergesMuteState() {
+        val bridgeMuted = AtomicBoolean(false)
+        val unmuteEntered = CountDownLatch(1)
+        val releaseUnmute = CountDownLatch(1)
+        val pauseWhileUnmuteInFlight = AtomicBoolean(false)
+        val activeMuteCalls = AtomicInteger(0)
+        val overlapDetected = AtomicBoolean(false)
+
+        val bridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long = 55L
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = count
+            override fun setMuted(handle: Long, muted: Boolean) {
+                if (activeMuteCalls.incrementAndGet() > 1) {
+                    overlapDetected.set(true)
+                }
+                try {
+                    if (!muted && pauseWhileUnmuteInFlight.get()) {
+                        unmuteEntered.countDown()
+                        releaseUnmute.await(2, TimeUnit.SECONDS)
+                    }
+                    bridgeMuted.set(muted)
+                } finally {
+                    activeMuteCalls.decrementAndGet()
+                }
+            }
+            override fun close(handle: Long) {}
+        }
+
+        val sink = AaudioPcmSink(bridge = bridge)
+        assertTrue(sink.configure(48_000, 2))
+
+        // Deterministic preemption test:
+        // 1) Mute first so ensurePlaying() must call bridge.setMuted(handle, false).
+        sink.pauseAndFlush()
+        assertTrue(bridgeMuted.get())
+
+        // 2) Start ensurePlaying() on worker thread and pause it inside bridge.setMuted(false),
+        //    then race pauseAndFlush() from UI thread.
+        pauseWhileUnmuteInFlight.set(true)
+        val workerDone = CountDownLatch(1)
+        val uiDone = CountDownLatch(1)
+        val worker = Thread {
+            sink.ensurePlaying()
+            workerDone.countDown()
+        }
+        worker.start()
+        assertTrue(unmuteEntered.await(2, TimeUnit.SECONDS))
+
+        val ui = Thread {
+            sink.pauseAndFlush()
+            uiDone.countDown()
+        }
+        ui.start()
+        // Give UI thread time to block on nativeStateLock while worker is inside bridge.setMuted(false)
+        Thread.sleep(30L)
+        assertEquals("pauseAndFlush must serialize behind ensurePlaying's nativeStateLock", 1L, uiDone.count)
+        releaseUnmute.countDown()
+
+        assertTrue(workerDone.await(2, TimeUnit.SECONDS))
+        assertTrue(uiDone.await(2, TimeUnit.SECONDS))
+        assertFalse("bridge.setMuted calls must never overlap across threads", overlapDetected.get())
+        // UI pauseAndFlush ran strictly after ensurePlaying -> bridge is muted AND nativeMuted is true!
+        assertTrue(bridgeMuted.get())
+        // Subsequent ensurePlaying() MUST observe nativeMuted == true and restore unmuted state on bridge!
+        pauseWhileUnmuteInFlight.set(false)
+        assertTrue(sink.ensurePlaying())
+        assertFalse("Subsequent ensurePlaying() must unmute Rust AAudio (never permanently muted)", bridgeMuted.get())
+
+        // 3) Stress test 300 concurrent iterations of pauseAndFlush() vs ensurePlaying()
+        val stressDone = CountDownLatch(2)
+        val t1 = Thread {
+            repeat(300) { sink.pauseAndFlush() }
+            stressDone.countDown()
+        }
+        val t2 = Thread {
+            repeat(300) { sink.ensurePlaying() }
+            stressDone.countDown()
+        }
+        t1.start()
+        t2.start()
+        assertTrue(stressDone.await(5, TimeUnit.SECONDS))
+        assertFalse("Zero overlapping setMuted calls permitted under concurrency", overlapDetected.get())
+        assertTrue(sink.ensurePlaying())
+        assertFalse("Bridge must always be unmuted after final ensurePlaying()", bridgeMuted.get())
+        sink.release()
+    }
 }
