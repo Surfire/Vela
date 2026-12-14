@@ -327,6 +327,39 @@ public final class VelaClientBridge: @unchecked Sendable {
         return vela_client_send_fast_input(h, op.rawValue, flags, a, b, c, d)
     }
 
+    /// Enqueues a full 24-byte binary `FastInputPacket` preserving `aux` and `f4`
+    /// (required for `GamepadState` button bitmasks and packed dual analog triggers).
+    @discardableResult
+    public func sendFastInputEx(
+        op: VelaFastInputOp,
+        flags: UInt8 = 0,
+        aux: UInt16 = 0,
+        f0: Float = 0,
+        f1: Float = 0,
+        f2: Float = 0,
+        f3: Float = 0,
+        f4: Float = 0
+    ) -> Bool {
+        guard let h = handleLock.withLock({ handle }) else { return false }
+        return vela_client_send_fast_input_ex(h, op.rawValue, flags, aux, f0, f1, f2, f3, f4)
+    }
+
+    /// Enqueues a canonical `GamepadState` binary `FastInputPacket` (`op = 5`).
+    @discardableResult
+    public func sendGamepadState(_ snapshot: VelaGamepadSnapshot, reliableEdge: Bool) -> Bool {
+        let clean = snapshot.sanitized()
+        return sendFastInputEx(
+            op: .gamepadState,
+            flags: clean.fastInputFlags(reliableEdge: reliableEdge),
+            aux: clean.buttons,
+            f0: clean.lx,
+            f1: clean.ly,
+            f2: clean.rx,
+            f3: clean.ry,
+            f4: clean.packTriggers()
+        )
+    }
+
     /// Enqueues a Client -> Host virtual-microphone Opus audio frame (`0x08`).
     @discardableResult
     public func sendClientAudio(

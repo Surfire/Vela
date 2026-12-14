@@ -73,6 +73,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @Published var isFullScreen: Bool = false
     @Published var showFullScreenHud: Bool = false
 
+    // Gamepad passthrough & USB GIP conflict state
+    @Published var gamepadSummary = MacGamepadSummaryState()
+    @Published var activeGamepadDriverReady: Bool = true
+    @Published var activeGamepadWarningMessage: String?
+
     let canvasView = VelaViewerCanvasNSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760))
     let hostsStore: VelaSavedHostsStore
     let bonjourBrowser = VelaBonjourBrowser()
@@ -83,6 +88,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private let audioPlayer = VelaViewerAudioPlayer()
     private let cursorCache = VelaRemoteCursorCache()
     private let lastCursorShapeLock = OSAllocatedUnfairLock(initialState: (hash: UInt64(0), visible: true))
+    private let activeGamepadBridgeBox = WeakBridgeBox()
 
     private final class WeakBridgeBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -98,6 +104,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private var slotRoutes: [String: SlotRouteHandle] = [:]
     private var slotScreenLockInfo: [String: (locked: Bool, screenSharingAvailable: Bool, suggestedUsername: String)] = [:]
     private var slotColorMetadata: [String: (primaries: String?, transfer: String?)] = [:]
+    private var slotGamepadStatus: [String: (driverReady: Bool, warningMessage: String?)] = [:]
+    private var announcedGamepadSlotsByHost: [String: Set<UInt8>] = [:]
+    private var gamepadBridge: MacGamepadSessionBridge?
     private var clipboardSync: ClipboardSyncManager?
     private var pingTimer: Timer?
     private var resizeDebounceWorkItem: DispatchWorkItem?
@@ -610,6 +619,23 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         inputLifecycleCoordinator.flushActiveSlotForFocusLoss { [weak self] slotId, release in
             self?.sendReleasedInput(release, toSlotId: slotId)
         }
+        gamepadBridge?.setInputPaused(true)
+    }
+
+    func handleViewerFocusRegained() {
+        gamepadBridge?.setInputPaused(false)
+    }
+
+    func retryConflictedGamepads() {
+        gamepadBridge?.retryConflictedUsbDevices()
+    }
+
+    func dismissGamepadWarning() {
+        if let slotId = activeHostId {
+            let ready = slotGamepadStatus[slotId]?.driverReady ?? true
+            slotGamepadStatus[slotId] = (driverReady: ready, warningMessage: nil)
+        }
+        activeGamepadWarningMessage = nil
     }
 
     private func sendReleasedInput(_ release: VelaViewerReleasedInput, toSlotId slotId: String) {
@@ -661,11 +687,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
         slotScreenLockInfo.removeValue(forKey: slotId)
         slotColorMetadata.removeValue(forKey: slotId)
+        slotGamepadStatus.removeValue(forKey: slotId)
         if let bridge = bridges.removeValue(forKey: slotId) {
+            detachAnnouncedGamepads(fromSlotId: slotId, using: bridge)
             if let bye = ProtocolCodec.disconnectJSON() {
                 _ = bridge.sendControlJSON(bye)
             }
             bridge.cancel()
+        } else {
+            announcedGamepadSlotsByHost.removeValue(forKey: slotId)
         }
         let rem = sessionPool.removeSlot(slotId)
         if !sessionPool.hasAnyConnectedSlot {
@@ -694,15 +724,18 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotRoutes.removeAll()
         slotScreenLockInfo.removeAll()
         slotColorMetadata.removeAll()
+        slotGamepadStatus.removeAll()
         let allIds = sessionPool.clearAll()
         for id in allIds {
             if let bridge = bridges.removeValue(forKey: id) {
+                detachAnnouncedGamepads(fromSlotId: id, using: bridge)
                 if let bye = ProtocolCodec.disconnectJSON() {
                     _ = bridge.sendControlJSON(bye)
                 }
                 bridge.cancel()
             }
         }
+        announcedGamepadSlotsByHost.removeAll()
         for (_, bridge) in bridges {
             bridge.cancel()
         }
@@ -734,6 +767,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             transfer: slotColorMetadata[incomingId]?.transfer
         )
         applyLocalAudioPlayerState()
+        syncGamepadsToActiveHost()
         if sessionPool.shouldApplyAdaptiveResize(for: incomingId) {
             applyCurrentDisplayTargetToRemote(force: false)
         }
@@ -758,6 +792,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             applyDisplayColorMetadata(primaries: nil, transfer: nil)
         }
         applyLocalAudioPlayerState()
+        syncGamepadsToActiveHost()
         if let nextId = rem.nextActiveSlotId, sessionPool.shouldApplyAdaptiveResize(for: nextId) {
             applyCurrentDisplayTargetToRemote(force: false)
         }
@@ -839,6 +874,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             activeDisplayTargetId = active.activeDisplayId
             activeHostVirtualSupported = active.virtualSupported
             activeSlotSupportsDisplayTarget = active.supportsDisplayTargetAndPause
+            let gpStatus = slotGamepadStatus[active.id]
+            activeGamepadDriverReady = gpStatus?.driverReady ?? true
+            activeGamepadWarningMessage = gpStatus?.warningMessage
         } else {
             activeHostId = nil
             activeHostName = ""
@@ -860,7 +898,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             activeDisplayTargetId = "primary"
             activeHostVirtualSupported = false
             activeSlotSupportsDisplayTarget = false
+            activeGamepadDriverReady = true
+            activeGamepadWarningMessage = nil
         }
+        syncActiveGamepadBridgeTarget()
     }
 
     // MARK: - Live Controls (Display Target, Display Mode, Refresh Rate, Audio, Clipboard, Focus Borrow)
@@ -1167,6 +1208,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             slotRoutes.removeValue(forKey: rawSlotId)
             slotScreenLockInfo.removeValue(forKey: rawSlotId)
             slotColorMetadata.removeValue(forKey: rawSlotId)
+            slotGamepadStatus.removeValue(forKey: rawSlotId)
+            announcedGamepadSlotsByHost.removeValue(forKey: rawSlotId)
             let msg = VelaViewerSessionPool.formatDisconnectMessage(
                 reason: reason,
                 wasConnected: liveSlot.isConnected,
@@ -1227,6 +1270,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 }
                 canvasView.isRemoteConnected = true
                 applyAudioStateToActiveSlot()
+                syncGamepadsToActiveHost()
                 restoreCanvasFocusIfNeeded()
             } else {
                 let rekeyedCmds = outcome.commands.map { cmd in
@@ -1273,6 +1317,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             if isActive {
                 applyAudioStateToActiveSlot()
                 syncPublishedFromPool()
+                syncGamepadsToActiveHost()
                 if shouldReplanAuto {
                     applyCurrentDisplayTargetToRemote(force: false)
                 }
@@ -1387,6 +1432,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 remoteScreenLocked = locked
                 remoteScreenSharingAvailable = screenSharingAvailable
                 remoteLockSuggestedUsername = suggestedUsername
+                syncActiveGamepadBridgeTarget()
             }
 
         case let .fileOffer(transferId, filename, _, _):
@@ -1403,10 +1449,30 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 statusText = "桌面端暂不支持接收文件（已自动拒收「\(safeName)」）"
             }
 
+        case let .gamepadStatus(_, connected, driverReady, _, message):
+            let slotId = initialSlotId
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            let warning: String? = (!driverReady && !trimmed.isEmpty) ? trimmed : nil
+            slotGamepadStatus[slotId] = (driverReady: driverReady && connected, warningMessage: warning)
+            if isActive {
+                activeGamepadDriverReady = driverReady && connected
+                activeGamepadWarningMessage = warning
+            }
+
+        case let .gamepadRumble(slot, largeMotor, smallMotor, durationMs):
+            if isActive {
+                gamepadBridge?.handleRumble(
+                    slot: slot,
+                    largeMotor: largeMotor,
+                    smallMotor: smallMotor,
+                    durationMs: durationMs
+                )
+            }
+
         case .fileResponse, .fileProgress,
              .activeAppChanged, .windowListResponse, .axInspectResponse,
              .appIconsResponse, .textInputFocus, .windowThumbnailsResponse,
-             .displayThumbnailsResponse, .gamepadStatus, .gamepadRumble:
+             .displayThumbnailsResponse:
             break
 
         case .disconnect:
@@ -1474,6 +1540,37 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 }
             }
         }
+
+        if gamepadBridge == nil {
+            let bridgeBox = activeGamepadBridgeBox
+            let gp = MacGamepadSessionBridge(callbacks: .init(
+                onDeviceConnected: { [weak self] slot, device in
+                    Task { @MainActor [weak self] in
+                        self?.handleLocalGamepadConnected(slot: slot, device: device)
+                    }
+                },
+                onDeviceDisconnected: { [weak self] slot, _, neutral in
+                    // Immediately dispatch zeroed neutral frame on hot-unplug before async MainActor disconnect.
+                    _ = bridgeBox.bridge?.sendGamepadState(neutral.snapshot, reliableEdge: neutral.reliableEdge)
+                    Task { @MainActor [weak self] in
+                        self?.handleLocalGamepadDisconnected(slot: slot)
+                    }
+                },
+                onSnapshot: { emitted in
+                    // Sub-millisecond direct fast-path dispatch off MainActor.
+                    _ = bridgeBox.bridge?.sendGamepadState(emitted.snapshot, reliableEdge: emitted.reliableEdge)
+                },
+                onSummaryChanged: { [weak self] summary in
+                    Task { @MainActor [weak self] in
+                        self?.gamepadSummary = summary
+                    }
+                }
+            ))
+            gamepadBridge = gp
+            gp.start()
+            syncActiveGamepadBridgeTarget()
+            syncGamepadsToActiveHost()
+        }
     }
 
     private func stopSessionSidecars() {
@@ -1487,7 +1584,124 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         hudHideWorkItem = nil
         clipboardSync?.stopMonitoring()
         clipboardSync = nil
+        activeGamepadBridgeBox.bridge = nil
+        gamepadBridge?.stop()
+        gamepadBridge = nil
+        announcedGamepadSlotsByHost.removeAll()
+        gamepadSummary = MacGamepadSummaryState()
+        activeGamepadDriverReady = true
+        activeGamepadWarningMessage = nil
         audioPlayer.stop()
+    }
+
+    // MARK: - Gamepad Passthrough Routing
+
+    private func activeHostSupportsGamepadPassthrough(_ slot: VelaViewerHostSlotState) -> Bool {
+        slot.isConnected && slot.hostOs.lowercased() != "macos"
+    }
+
+    private func syncActiveGamepadBridgeTarget() {
+        guard let active = sessionPool.activeSlot,
+              activeHostSupportsGamepadPassthrough(active),
+              !active.remoteScreenLocked else {
+            activeGamepadBridgeBox.bridge = nil
+            return
+        }
+        activeGamepadBridgeBox.bridge = bridges[active.id]
+    }
+
+    private func detachAnnouncedGamepads(fromSlotId slotId: String, using bridge: VelaClientBridge) {
+        guard let slots = announcedGamepadSlotsByHost.removeValue(forKey: slotId), !slots.isEmpty else {
+            return
+        }
+        for gpSlot in slots.sorted() {
+            _ = bridge.sendGamepadState(VelaGamepadSnapshot.neutral(slot: gpSlot), reliableEdge: true)
+            if let msg = ProtocolCodec.gamepadDisconnectJSON(slot: gpSlot) {
+                _ = bridge.sendControlJSON(msg)
+            }
+        }
+    }
+
+    private func syncGamepadsToActiveHost() {
+        syncActiveGamepadBridgeTarget()
+        let activeId = sessionPool.activeSlot?.id
+
+        // Cleanly detach any virtual gamepads from non-active host tabs (or a tab now known to be macOS).
+        for (hostId, announced) in announcedGamepadSlotsByHost where !announced.isEmpty {
+            let keepOnHost: Bool
+            if hostId == activeId, let slot = sessionPool.slot(for: hostId) {
+                keepOnHost = activeHostSupportsGamepadPassthrough(slot)
+            } else {
+                keepOnHost = false
+            }
+            if !keepOnHost {
+                if let bridge = bridges[hostId] {
+                    detachAnnouncedGamepads(fromSlotId: hostId, using: bridge)
+                } else {
+                    announcedGamepadSlotsByHost.removeValue(forKey: hostId)
+                }
+            }
+        }
+
+        if let neutrals = gamepadBridge?.resetAllSlotsToNeutral(), !neutrals.isEmpty,
+           let bridge = activeGamepadBridgeBox.bridge {
+            for item in neutrals {
+                _ = bridge.sendGamepadState(item.snapshot, reliableEdge: item.reliableEdge)
+            }
+        }
+
+        guard let activeSlot = sessionPool.activeSlot,
+              activeHostSupportsGamepadPassthrough(activeSlot),
+              let bridge = bridges[activeSlot.id],
+              let connected = gamepadBridge?.connectedSlotsSnapshot() else {
+            return
+        }
+
+        var announced = announcedGamepadSlotsByHost[activeSlot.id] ?? []
+        for (gpSlot, device) in connected where !announced.contains(gpSlot) {
+            if let msg = ProtocolCodec.gamepadConnectJSON(
+                slot: gpSlot,
+                kind: device.targetKind,
+                name: device.name
+            ) {
+                _ = bridge.sendControlJSON(msg)
+                announced.insert(gpSlot)
+            }
+        }
+        announcedGamepadSlotsByHost[activeSlot.id] = announced
+    }
+
+    private func handleLocalGamepadConnected(slot: UInt8, device: VelaGamepadDeviceInfo) {
+        syncActiveGamepadBridgeTarget()
+        guard let activeSlot = sessionPool.activeSlot,
+              activeHostSupportsGamepadPassthrough(activeSlot),
+              let bridge = bridges[activeSlot.id] else {
+            return
+        }
+        var announced = announcedGamepadSlotsByHost[activeSlot.id] ?? []
+        guard !announced.contains(slot) else { return }
+        if let msg = ProtocolCodec.gamepadConnectJSON(
+            slot: slot,
+            kind: device.targetKind,
+            name: device.name
+        ) {
+            _ = bridge.sendControlJSON(msg)
+            announced.insert(slot)
+            announcedGamepadSlotsByHost[activeSlot.id] = announced
+        }
+    }
+
+    private func handleLocalGamepadDisconnected(slot: UInt8) {
+        for (hostId, var announced) in announcedGamepadSlotsByHost where announced.contains(slot) {
+            announced.remove(slot)
+            announcedGamepadSlotsByHost[hostId] = announced
+            if let bridge = bridges[hostId] {
+                _ = bridge.sendGamepadState(VelaGamepadSnapshot.neutral(slot: slot), reliableEdge: true)
+                if let msg = ProtocolCodec.gamepadDisconnectJSON(slot: slot) {
+                    _ = bridge.sendControlJSON(msg)
+                }
+            }
+        }
     }
 
     private func applyLocalAudioPlayerState() {
@@ -1787,6 +2001,54 @@ struct VelaDesktopViewerView: View {
                         .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
                         .padding(.bottom, 18)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if let conflict = model.gamepadSummary.conflicts.first {
+                        HStack(spacing: 10) {
+                            Image(systemName: "gamecontroller.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(palette.amber)
+                            Text(conflict.userMessage)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                            Button("重试接管") {
+                                model.retryConflictedGamepads()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.primaryCtaInk)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(palette.primaryCtaFill, in: Capsule())
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.amber.opacity(0.45), lineWidth: 1))
+                        .padding(.bottom, 16)
+                    } else if let gpWarn = model.activeGamepadWarningMessage {
+                        HStack(spacing: 9) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(palette.amber)
+                            Text(gpWarn)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.95))
+                                .lineLimit(2)
+                            Button {
+                                model.dismissGamepadWarning()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .padding(4)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.amber.opacity(0.4), lineWidth: 1))
+                        .padding(.bottom, 16)
                     } else if model.remoteScreenLocked {
                         HStack(spacing: 7) {
                             Image(systemName: "lock.fill")
@@ -1815,6 +2077,10 @@ struct VelaDesktopViewerView: View {
 
             if !telemetrySummaryText.isEmpty {
                 VelaStatusPill(text: telemetrySummaryText, tone: .accent)
+            }
+
+            if model.gamepadSummary.hasAnyActivity {
+                gamepadToolbarPill(compact: false)
             }
 
             Spacer(minLength: 8)
@@ -1888,6 +2154,10 @@ struct VelaDesktopViewerView: View {
                     .foregroundStyle(Color(hex: 0x7AF0FA))
             }
 
+            if model.gamepadSummary.hasAnyActivity {
+                gamepadToolbarPill(compact: true)
+            }
+
             Divider()
                 .frame(height: 14)
                 .overlay(Color.white.opacity(0.2))
@@ -1954,6 +2224,61 @@ struct VelaDesktopViewerView: View {
         .background(Color(hex: 0x161618, opacity: 0.88), in: Capsule(style: .continuous))
         .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
         .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+    }
+
+    private func gamepadToolbarPill(compact: Bool) -> some View {
+        let attached = model.gamepadSummary.attachedSlots
+        let conflicts = model.gamepadSummary.conflicts
+        let hasWarning = !conflicts.isEmpty || !model.activeGamepadDriverReady || model.activeGamepadWarningMessage != nil
+        let isMacTarget = model.activeHostOs.lowercased() == "macos"
+
+        let labelText: String
+        if let first = attached.first {
+            labelText = attached.count > 1 ? "手柄 ×\(attached.count)" : first.device.name
+        } else if let conflict = conflicts.first {
+            labelText = conflict.ownerAppName.isEmpty ? "手柄被占用" : "被 \(conflict.ownerAppName) 占用"
+        } else {
+            labelText = "手柄"
+        }
+
+        let helpText: String = {
+            if let conflict = conflicts.first {
+                return "\(conflict.userMessage)（点击重试接管）"
+            }
+            if isMacTarget {
+                return "已连接本地手柄，但仅在连接 Windows 主机时支持虚拟手柄透传"
+            }
+            let lines = attached.map { item -> String in
+                let via = item.device.transport == .usbGip ? "USB GIP" : "系统/蓝牙"
+                let target = item.device.targetKind == .dualShock4 ? "DualShock 4" : "Xbox 360"
+                let rumble = item.device.supportsRumble ? "支持震动" : "无震动"
+                return "P\(item.slot + 1): \(item.device.name) · \(via) → \(target) (\(rumble))"
+            }
+            return lines.joined(separator: "\n")
+        }()
+
+        let tint: Color = hasWarning ? palette.amber : (isMacTarget ? palette.inkSecondary : palette.green)
+        let bg: Color = hasWarning ? palette.amberSoft : (isMacTarget ? Color.white.opacity(0.10) : palette.greenSoft)
+
+        return Button {
+            if !conflicts.isEmpty {
+                model.retryConflictedGamepads()
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "gamecontroller.fill")
+                    .font(.system(size: compact ? 10 : 10.5, weight: .semibold))
+                Text(labelText)
+                    .font(.system(size: compact ? 10.5 : 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, compact ? 7 : 8)
+            .padding(.vertical, compact ? 3 : 4)
+            .background(bg, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
     }
 
     private func connectedHostTabStrip(compact: Bool) -> some View {
@@ -2843,6 +3168,7 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
     private var viewModel: VelaDesktopViewerViewModel?
     private var didInstallMenuBar = false
     private var appResignActiveObserver: NSObjectProtocol?
+    private var appBecomeActiveObserver: NSObjectProtocol?
 
     private override init() {
         super.init()
@@ -2909,6 +3235,17 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
                 self?.viewModel?.flushHeldInputsForFocusLoss()
             }
         }
+        appBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                if self?.window?.isKeyWindow == true {
+                    self?.viewModel?.handleViewerFocusRegained()
+                }
+            }
+        }
     }
 
     private func removeAppResignActiveObserver() {
@@ -2916,9 +3253,17 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
             NotificationCenter.default.removeObserver(obs)
             appResignActiveObserver = nil
         }
+        if let obs = appBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            appBecomeActiveObserver = nil
+        }
     }
 
     // MARK: - NSWindowDelegate
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        viewModel?.handleViewerFocusRegained()
+    }
 
     func windowDidResignKey(_ notification: Notification) {
         viewModel?.flushHeldInputsForFocusLoss()
