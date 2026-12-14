@@ -74,6 +74,9 @@ public final class MacOSSpaceSwitcher: @unchecked Sendable {
     public static let legacyFlingVelocity: Double = 60.0
     public static let predictionTtlSec: TimeInterval = 0.90
 
+    public static let missionControlNotificationName = "com.apple.expose.awake"
+    public static let appExposeNotificationName = "com.apple.expose.front.awake"
+
     private let lock = NSLock()
     private var predictions: [String: SpacePrediction] = [:]
 
@@ -301,6 +304,20 @@ public final class MacOSSpaceSwitcher: @unchecked Sendable {
         return ok
     }
 
+    /// Triggers a native macOS Dock notification (e.g. Mission Control `"com.apple.expose.awake"`
+    /// or App Exposé `"com.apple.expose.front.awake"`) via dynamically loaded
+    /// `CoreDockSendNotification` without synthesizing `Control` keyboard events that can leak
+    /// into Electron/Chromium apps or poison modifier flags.
+    @discardableResult
+    public func triggerDockNotification(_ notificationName: String) -> Bool {
+        guard !notificationName.isEmpty,
+              let coreDock = CoreDockFunctions.shared else {
+            return false
+        }
+        coreDock.sendNotification(notificationName as CFString, nil)
+        return true
+    }
+
     // MARK: - DockSwipe Posting
 
     private func postModernDockSwipeSequence(sign: Double, location: CGPoint?) -> Bool {
@@ -392,6 +409,28 @@ public final class MacOSSpaceSwitcher: @unchecked Sendable {
             &valid
         )
         return valid.boolValue ? natural : true
+    }
+
+    private struct CoreDockFunctions {
+        typealias SendNotificationFn = @convention(c) (CFString, UnsafeMutableRawPointer?) -> Void
+
+        let sendNotification: SendNotificationFn
+
+        static let shared: CoreDockFunctions? = {
+            let paths = [
+                "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+                "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices",
+            ]
+            for path in paths {
+                if let handle = dlopen(path, RTLD_LAZY),
+                   let sym = dlsym(handle, "CoreDockSendNotification") {
+                    return CoreDockFunctions(
+                        sendNotification: unsafeBitCast(sym, to: SendNotificationFn.self)
+                    )
+                }
+            }
+            return nil
+        }()
     }
 
     private struct SkyLightFunctions {
