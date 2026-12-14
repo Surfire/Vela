@@ -5,6 +5,20 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0-rc.3] - 2026-12-14
+
+> **根治 macOS 远端修饰键粘滞导致「点击全部变右键」问题 · 原生 Dock 调度中心与 App Exposé（预发布候选版）**——完整包含 `v0.7.0-rc.1` 触控板手势 2.0 / 后台保活解锁与 `v0.7.0-rc.2` 全手柄 + 虚拟手柄 + 震动反馈。
+
+### Fixed
+
+- **macOS Host：根除私有事件源 `Control`/`Command` 修饰键残留导致点击全部变右键（#18）**：
+  - 在 `InputAndAXEngine` 中为全部鼠标移动/拖拽/点击、滚轮与触控笔 `CGEvent` 显式写入当前远端真实按住的修饰键掩码（无修饰键按下时恒为 `[]`），彻底杜绝从常驻 `.privateState` 事件源继承残留 `.maskControl`/`.maskCommand`。
+  - 修饰键（`54–56, 58–62`）改发标准 `.flagsChanged` 事件；所有单次带修饰的快捷键（`handleKey`、`pinchZoom`、`pasteWithTransientClipboard`）释放后立即补发 `.flagsChanged` 同步给 WindowServer 与 Electron/Chromium（如 Antigravity）。
+  - 断连 `resetPressedButtons()` 无条件补发空 `.flagsChanged(0)` 并重建 `syntheticEventSource`，彻底消除断开重连后仍卡死的问题。
+  - 将单次 `Ctrl+↑`（Mission Control）与 `Ctrl+↓`（App Exposé）手势改为动态调用 macOS 原生 `CoreDockSendNotification`（`com.apple.expose.awake` / `com.apple.expose.front.awake`），在 macOS 27+ 原生生效且完全不再向应用注入合成 `Control` 键盘事件。
+
+---
+
 ## [0.7.0-rc.2] - 2026-12-14
 
 > **全手柄透传（PS5 DualSense / Xbox / Switch Pro）· 屏幕多指虚拟手柄 · 双向震动反馈 · Windows ViGEmBus 双模式后端（预发布候选版）**——复用 24B 二进制 `FastInput` 零冗余通道，严格向后兼容 `v0.1–v0.6` 线协议。
