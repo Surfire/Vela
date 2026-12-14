@@ -5,6 +5,26 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0-rc.2] - 2026-12-14
+
+> **全手柄透传（PS5 DualSense / Xbox / Switch Pro）· 屏幕多指虚拟手柄 · 双向震动反馈 · Windows ViGEmBus 双模式后端（预发布候选版）**——复用 24B 二进制 `FastInput` 零冗余通道，严格向后兼容 `v0.1–v0.6` 线协议。
+
+### Added & Upgraded
+
+- **零冗余游戏手柄协议与 QUIC 混合传输（Core / Protocol / Transport / FFI）**：
+  - 新增 `FastInputOp::GamepadState = 5`（复用固定 24B 大端 `FastInputPacket`：4 槽位 + 可靠边沿标志 + 16 位标准键位掩码含 PS 触控板点击 + 四轴模拟摇杆 + 无损压包双线性扳机）：高刷模拟摇杆/扳机走顺序编号的 QUIC 不可靠 Datagram 零队头阻塞，按键边沿与回中归零强制走可靠 `0x05` 单向流杜绝丢键/卡键。
+  - 在 `ControlMessage` 尾部严格追加 4 条手柄控制消息（`#43 GamepadConnect`、`#44 GamepadDisconnect`、`#45 GamepadStatus`、`#46 GamepadRumble`，支持 `xbox360` 与 `dual_shock4` 双模式），四端黄金向量升级至 `0.7.0`（61 条向量覆盖全 47/47 判别值，冻结历史 `0..42` 与 `legacy_postcard_hex` 零破坏）；新增增量 `vela_client_send_fast_input_ex` C ABI 并保持 `vela_ffi.h` 字节一致。
+  - macOS 主机诚实响应 `GamepadConnect` 返回 `driver_ready: false` 提示，不伪造系统未开放的原生虚拟手柄。
+- **Windows Host：ViGEmBus `Xbox360` + `DualShock4` 双模式虚拟手柄与震动回传**：
+  - 基于 `vigem-client 0.1.4` 落地最多 4 路虚拟手柄，支持 **Xbox 360**（全 PC 游戏即插即用 + 完整双马达震动通知回传）与 **PlayStation DualShock 4**（Steam/索尼 PC 移植版原生 `× ○ □ △` 键标与触控板点击）。
+  - 实现 `RumbleThrottle`（抑制闲置 60–120Hz 重复零帧刷屏、非零更新 30Hz 限频去重、首次停震 0ms 直通）、`Win+L` 锁屏即时归零不断连以及会话断开/异常退出自动归零拔出，并在 Windows Host UI 提供 ViGEmBus 驱动检测与官方一键下载入口。
+- **Android Client：PS5 DualSense / Xbox / Switch Pro 外设透传、多指虚拟手柄与震动引擎**：
+  - 按 USB/蓝牙 VID/PID 自动识别 **PS5 DualSense**（`0x054C` 线性扳机、触控板点击、Android 12+ `VibratorManager` 双马达蓝牙震动）、**Xbox One/Series**、**Nintendo Switch Pro**（数字 ZL/ZR + Nintendo/Xbox `A/B` `X/Y` 一键互换），内置可调摇杆径向死区（`5%–15%`）、热插拔预注册、冲突槽位自动迁移、手机线性马达加权回退（`0.75*large + 0.35*small`）与 350ms 震动看门狗急停。
+  - 新增 **屏幕多指虚拟手柄（`VirtualGamepadOverlay`）**：3–4 指独立 `pointerId` 并发操作、浮动左摇杆、右半屏滑动转视角（16ms 速度平滑衰减）与经典双摇杆双模式、顶部 `LB/LT/RB/RT` 与 GTA 驾车专用一键 `RT` 油门锁、Xbox/PlayStation 图标风格、防边缘侧滑误退（`systemGestureExclusion`）及拖拽/缩放/透明度布局编辑器，开启时自动暂停桌面多指手势防误触，切后台/切主机/断连同步清零 `RT LOCK`。
+  - 新增 OLED 玻璃质感「手柄设置」面板（会话「更多」直达，完整保留 `v0.7.0-rc.1` 窄屏底栏「切窗口」优先与键盘长按防误弹锁定）。
+
+---
+
 ## [0.7.0-rc.1] - 2026-12-14
 
 > **类 Mac 极致触控板与 3 套可切换手势引擎 · 移动端会话底栏与键盘防误弹升级 · Android 后台保活与锁屏首次解锁根治（预发布候选版）**——零线协议破坏，直接兼容现有 macOS 与 Windows 主机。
