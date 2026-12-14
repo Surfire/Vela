@@ -3025,7 +3025,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 preShrinkDelay = 0.04
             }
 
-            let runSpacedRestore: () -> Void = { [weak self] in
+            let runSpacedRestore: @Sendable () -> Void = { [weak self] in
                 guard let self, self.isCurrentWindowGeneration(gen, for: windowId) else { return }
                 let cur1 = self.windowInfoSnapshot(windowId: windowId)?.frame
                 guard let win1 = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: cur1) else { return }
