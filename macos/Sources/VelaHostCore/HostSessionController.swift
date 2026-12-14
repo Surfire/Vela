@@ -870,6 +870,10 @@ public final class HostSessionController: @unchecked Sendable {
                     self.windowOrchestrator.recordRemoteInput()
                 }
             }
+        case .gamepadState:
+            // macOS does not support virtual gamepad injection without kernel/DriverKit extensions;
+            // silently drop high-rate gamepad state packets without error.
+            break
         }
     }
 
@@ -1811,6 +1815,20 @@ public final class HostSessionController: @unchecked Sendable {
 
         case let .videoStreamControl(paused):
             handleVideoStreamControl(paused: paused)
+
+        case let .gamepadConnect(slot, kind, _):
+            if let status = ProtocolCodec.gamepadStatusJSON(
+                slot: slot,
+                connected: false,
+                driverReady: false,
+                kind: kind,
+                message: "macOS 系统限制暂不支持原生虚拟手柄，请连接 Windows 主机使用手柄串流"
+            ) {
+                sendControl(status)
+            }
+
+        case .gamepadDisconnect:
+            break
 
         case let .ping(tsUs):
             let currentKbps = capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps
@@ -3038,6 +3056,12 @@ public final class HostSessionController: @unchecked Sendable {
     internal func testProcessControlSync(_ msg: IncomingControl) {
         workQueue.sync {
             self.handleControl(msg)
+        }
+    }
+
+    internal func testHandleFastInputSync(_ data: Data) {
+        inputFastQueue.sync {
+            self.handleFastInputEvent(data)
         }
     }
 

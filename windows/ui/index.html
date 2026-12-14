@@ -204,6 +204,22 @@
           </div>
         </article>
 
+        <!-- Virtual Gamepad Driver (ViGEmBus) Card -->
+        <article class="card pair-section">
+          <div class="card-head">
+            <span class="card-title" data-zh="虚拟手柄驱动 (ViGEmBus)" data-en="VIRTUAL GAMEPAD DRIVER (VIGEMBUS)">虚拟手柄驱动 (ViGEmBus)</span>
+            <span id="vigem-badge" class="badge subtle" data-zh="未安装（可选）" data-en="Not Installed (Optional)">未安装（可选）</span>
+          </div>
+          <div class="display-meta-row">
+            <span id="vigem-active-pill" class="badge green" hidden>0 个虚拟手柄</span>
+          </div>
+          <p id="vigem-hint" class="card-desc" data-zh="未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。" data-en="ViGEmBus driver not detected (optional). Install ViGEmBus to emulate Xbox 360 / DualShock 4 controllers with rumble feedback from Android.">未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。</p>
+          <div class="inline-actions">
+            <button id="btn-refresh-vigem" class="btn secondary" type="button" data-zh="重新检测驱动" data-en="Re-check Driver">重新检测驱动</button>
+            <button id="btn-vigem-download" class="btn ghost" type="button" data-zh="下载驱动" data-en="Download Driver">下载驱动</button>
+          </div>
+        </article>
+
         <!-- Action Safety Separation: Destructive Revoke-All Danger Zone -->
         <article id="danger-zone-card" class="card danger-zone pair-section" hidden>
           <div class="card-head">

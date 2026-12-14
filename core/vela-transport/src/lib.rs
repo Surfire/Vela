@@ -27,8 +27,9 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use vela_protocol::{
     AssetFrameHeader, AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage,
     CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp,
-    FastInputPacket, FileStreamHeader, MAX_CONTROL_MSG_BYTES, QUIC_RFC9000_MIN_UDP_PAYLOAD,
-    StillFrameHeader, UniStreamKind, VideoFrameHeader, decode_control, encode_control,
+    FastInputPacket, FileStreamHeader, GAMEPAD_FLAG_RELIABLE_EDGE, GAMEPAD_FLAG_SLOT_MASK,
+    GAMEPAD_MAX_SLOTS, MAX_CONTROL_MSG_BYTES, QUIC_RFC9000_MIN_UDP_PAYLOAD, StillFrameHeader,
+    UniStreamKind, VideoFrameHeader, decode_control, encode_control,
 };
 
 pub use abr::{AbrAction, AbrController, TransportStatsSample};
@@ -2179,6 +2180,7 @@ pub struct VelaSession {
     fast_input_dgram_seq: AtomicU32,
     cursor_dgram_seq: AtomicU32,
     last_stylus_flags: std::sync::Mutex<Option<u8>>,
+    last_gamepad_buttons: std::sync::Mutex<[Option<u16>; GAMEPAD_MAX_SLOTS as usize]>,
     last_cursor_state: std::sync::Mutex<Option<(bool, u64)>>,
     congestion_tracker: std::sync::Mutex<p2p::MonotonicCongestionAccumulator>,
     send_video_state: Mutex<SendVideoState>,
@@ -2515,6 +2517,7 @@ impl VelaSession {
             fast_input_dgram_seq: AtomicU32::new(1),
             cursor_dgram_seq: AtomicU32::new(1),
             last_stylus_flags: std::sync::Mutex::new(None),
+            last_gamepad_buttons: std::sync::Mutex::new([None; GAMEPAD_MAX_SLOTS as usize]),
             last_cursor_state: std::sync::Mutex::new(None),
             congestion_tracker: std::sync::Mutex::new(p2p::MonotonicCongestionAccumulator::new()),
             send_video_state: Mutex::new(SendVideoState::default()),
@@ -3182,11 +3185,13 @@ impl VelaSession {
     }
 
     /// Sends a fixed 24-byte `FastInputPacket`:
-    /// - Coalesced high-rate `PointerMove`, `PointerDelta`, and steady-state `Stylus` motion use
-    ///   sequence-numbered QUIC unreliable datagrams when supported by the peer (zero head-of-line
-    ///   blocking at 120Hz), falling back gracefully to the reliable `0x05` uni-stream.
-    /// - Stylus contact/button flag transitions and `Scroll` events stay on the reliable `0x05`
-    ///   uni-stream so button/contact/phase edges are never dropped.
+    /// - Coalesced high-rate `PointerMove`, `PointerDelta`, steady-state `Stylus` motion, and
+    ///   steady-button analog `GamepadState` motion use sequence-numbered QUIC unreliable datagrams
+    ///   when supported by the peer (zero head-of-line blocking at 120Hz+), falling back gracefully
+    ///   to the reliable `0x05` uni-stream.
+    /// - Stylus contact/button flag transitions, `Scroll` events, and `GamepadState` button-mask
+    ///   transitions or `GAMEPAD_FLAG_RELIABLE_EDGE` packets stay on the reliable `0x05` uni-stream
+    ///   so button/contact/phase edges and neutral resets are never dropped.
     pub async fn send_fast_input(&self, pkt: FastInputPacket) -> Result<(), TransportError> {
         let use_datagram = match pkt.op_kind() {
             Ok(FastInputOp::PointerMove) | Ok(FastInputOp::PointerDelta) => true,
@@ -3198,6 +3203,17 @@ impl VelaSession {
                 let steady_motion = *guard == Some(pkt.flags);
                 *guard = Some(pkt.flags);
                 steady_motion
+            }
+            Ok(FastInputOp::GamepadState) => {
+                let slot = (pkt.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
+                let force_reliable = (pkt.flags & GAMEPAD_FLAG_RELIABLE_EDGE) != 0;
+                let mut guard = self
+                    .last_gamepad_buttons
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let steady_buttons = guard[slot] == Some(pkt.aux);
+                guard[slot] = Some(pkt.aux);
+                !force_reliable && steady_buttons
             }
             _ => false,
         };
@@ -6788,5 +6804,202 @@ mod tests {
         forward.abort();
         client.close();
         server.close();
+    }
+
+    #[tokio::test]
+    async fn gamepad_fast_input_steady_analog_datagram_and_reliable_button_edge_roundtrip() {
+        use vela_protocol::{GAMEPAD_BTN_EAST, GAMEPAD_BTN_SOUTH, GamepadState};
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let (ack_tx, mut ack_rx) = mpsc::channel::<GamepadState>(16);
+        let server_task = tokio::spawn(async move {
+            let session = server.accept().await.expect("accept session");
+            let _ = session.recv_control().await.expect("recv ping");
+            for _ in 0..7 {
+                let pkt = tokio::time::timeout(Duration::from_secs(3), session.recv_fast_input())
+                    .await
+                    .expect("gamepad fast input timeout")
+                    .expect("recv gamepad fast input");
+                assert_eq!(pkt.op_kind().unwrap(), FastInputOp::GamepadState);
+                let state = GamepadState::from_fast_packet(&pkt).expect("decode gamepad state");
+                ack_tx.send(state).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("client connect");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 101 })
+            .await
+            .unwrap();
+        assert!(
+            client
+                .conn
+                .max_datagram_size()
+                .is_some_and(|m| m >= FastInputDatagram::WIRE_LEN),
+            "test session must negotiate QUIC datagrams"
+        );
+
+        let dgram_seq = || client.fast_input_dgram_seq.load(Ordering::Relaxed);
+        let base_seq = dgram_seq();
+
+        // 1. First packet for slot 0 -> reliable uni-stream (no prior button baseline)
+        let s1 = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH,
+            lx: 0.25,
+            ly: 0.5,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 10,
+            rt: 200,
+        };
+        client
+            .send_fast_input(s1.to_fast_packet(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq,
+            "initial slot state must use reliable stream"
+        );
+        assert_eq!(ack_rx.recv().await.unwrap(), s1);
+
+        // 2. Steady analog update on slot 0 (same buttons, reliable_edge=false) -> datagram
+        let s2 = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH,
+            lx: 0.75,
+            ly: -0.5,
+            rx: 0.125,
+            ry: 0.25,
+            lt: 30,
+            rt: 240,
+        };
+        client
+            .send_fast_input(s2.to_fast_packet(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq + 1,
+            "steady-button analog motion must use unreliable FastInputDatagram"
+        );
+        assert_eq!(ack_rx.recv().await.unwrap(), s2);
+
+        // 3. First packet for slot 1 -> reliable uni-stream (independent per-slot cache)
+        let s3 = GamepadState {
+            slot: 1,
+            buttons: 0,
+            lx: -0.5,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 0,
+        };
+        client
+            .send_fast_input(s3.to_fast_packet(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq + 1,
+            "first packet on slot 1 must use reliable stream"
+        );
+        assert_eq!(ack_rx.recv().await.unwrap(), s3);
+
+        // 4. Steady analog update on slot 1 -> datagram (slot 0 cache unaffected)
+        let s4 = GamepadState {
+            slot: 1,
+            buttons: 0,
+            lx: -0.75,
+            ly: 0.25,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 64,
+        };
+        client
+            .send_fast_input(s4.to_fast_packet(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq + 2,
+            "steady-button analog update on slot 1 must use datagram"
+        );
+        assert_eq!(ack_rx.recv().await.unwrap(), s4);
+
+        // 5. Button mask edge on slot 0 without GAMEPAD_FLAG_RELIABLE_EDGE -> reliable stream
+        let s5 = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH | GAMEPAD_BTN_EAST,
+            lx: 0.75,
+            ly: -0.5,
+            rx: 0.125,
+            ry: 0.25,
+            lt: 30,
+            rt: 240,
+        };
+        client
+            .send_fast_input(s5.to_fast_packet(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq + 2,
+            "button bitmask change must force reliable 0x05 uni-stream"
+        );
+        assert_eq!(ack_rx.recv().await.unwrap(), s5);
+
+        // 6. Explicit GAMEPAD_FLAG_RELIABLE_EDGE with unchanged buttons -> reliable stream
+        let s6 = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH | GAMEPAD_BTN_EAST,
+            lx: 0.0,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 0,
+        };
+        client
+            .send_fast_input(s6.to_fast_packet(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq + 2,
+            "GAMEPAD_FLAG_RELIABLE_EDGE must force reliable 0x05 uni-stream"
+        );
+        assert_eq!(ack_rx.recv().await.unwrap(), s6);
+
+        // 7. Full neutral release with GAMEPAD_FLAG_RELIABLE_EDGE -> reliable stream
+        let s7 = GamepadState {
+            slot: 0,
+            buttons: 0,
+            lx: 0.0,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 0,
+        };
+        client
+            .send_fast_input(s7.to_fast_packet(true))
+            .await
+            .unwrap();
+        assert_eq!(dgram_seq(), base_seq + 2);
+        assert_eq!(ack_rx.recv().await.unwrap(), s7);
+
+        client.close();
+        server_task.await.unwrap();
     }
 }

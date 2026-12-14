@@ -2,6 +2,9 @@ package app.vela.android.transport
 
 import android.content.Context
 import android.view.Surface
+import app.vela.android.input.GAMEPAD_MAX_SLOTS
+import app.vela.android.input.GamepadSnapshot
+import app.vela.android.input.GamepadTargetKind
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -543,6 +546,43 @@ class VelaNativeClient internal constructor(
         }
     }
 
+    fun sendFastGamepadState(snapshot: GamepadSnapshot, reliableEdge: Boolean): Boolean {
+        val clean = snapshot.sanitized()
+        return sendFastInput(
+            op = FAST_INPUT_OP_GAMEPAD_STATE,
+            flags = clean.fastInputFlags(reliableEdge),
+            aux = clean.buttons and 0xFFFF,
+            f0 = clean.lx,
+            f1 = clean.ly,
+            f2 = clean.rx,
+            f3 = clean.ry,
+            f4 = clean.packTriggers()
+        )
+    }
+
+    fun sendGamepadConnect(slot: Int, kind: GamepadTargetKind, name: String): Boolean {
+        val clampedSlot = slot.coerceIn(0, GAMEPAD_MAX_SLOTS - 1)
+        return sendControlJson(
+            JSONObject().put(
+                "GamepadConnect",
+                JSONObject()
+                    .put("slot", clampedSlot)
+                    .put("kind", kind.wireValue)
+                    .put("name", name)
+            ).toString()
+        )
+    }
+
+    fun sendGamepadDisconnect(slot: Int): Boolean {
+        val clampedSlot = slot.coerceIn(0, GAMEPAD_MAX_SLOTS - 1)
+        return sendControlJson(
+            JSONObject().put(
+                "GamepadDisconnect",
+                JSONObject().put("slot", clampedSlot)
+            ).toString()
+        )
+    }
+
     fun sendControlJson(json: String): Boolean {
         val bytes = json.toByteArray(Charsets.UTF_8)
         return withHandleReadLock(false) { h -> bridge.sendControlJson(h, bytes) }
@@ -1056,6 +1096,7 @@ class VelaNativeClient internal constructor(
         const val FAST_INPUT_OP_POINTER_DELTA = 2
         const val FAST_INPUT_OP_SCROLL = 3
         const val FAST_INPUT_OP_STYLUS = 4
+        const val FAST_INPUT_OP_GAMEPAD_STATE = 5
 
         private val nativeLoaded: Boolean by lazy {
             System.loadLibrary("vela_ffi")

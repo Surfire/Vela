@@ -46,10 +46,10 @@ fn golden_control_vectors_roundtrip_json_and_postcard_fidelity() {
     let raw = include_str!("golden_control_vectors.json");
     let suite: GoldenVectorFile =
         serde_json::from_str(raw).expect("golden_control_vectors.json must parse");
-    assert_eq!(suite.schema_version, "0.6.0");
+    assert_eq!(suite.schema_version, "0.7.0");
     assert!(
-        suite.vectors.len() >= 54,
-        "expected comprehensive coverage across all 43 ControlMessage discriminants & 8 InputEvent variants, got {}",
+        suite.vectors.len() >= 61,
+        "expected comprehensive coverage across all 47 ControlMessage discriminants & 8 InputEvent variants, got {}",
         suite.vectors.len()
     );
 
@@ -177,11 +177,11 @@ fn golden_control_vectors_roundtrip_json_and_postcard_fidelity() {
         }
     }
 
-    // Enforce 43/43 ControlMessage discriminant coverage (0..=42)
-    let expected_discriminants: BTreeSet<u8> = (0u8..=42u8).collect();
+    // Enforce 47/47 ControlMessage discriminant coverage (0..=46)
+    let expected_discriminants: BTreeSet<u8> = (0u8..=46u8).collect();
     assert_eq!(
         seen_discriminants, expected_discriminants,
-        "golden_control_vectors.json must cover ALL 43 ControlMessage discriminants (0..=42)"
+        "golden_control_vectors.json must cover ALL 47 ControlMessage discriminants (0..=46)"
     );
 
     // Enforce 8/8 InputEvent variant coverage

@@ -1224,6 +1224,11 @@ pub fn dispatch_fast_input(pkt: &FastInputPacket, monitor_bounds: (i32, i32, i32
                 let _ = map_stylus_to_pen_params(pkt, monitor_bounds);
             }
         }
+        FastInputOp::GamepadState => {
+            // Gamepad snapshots are routed directly to `GamepadManager` by `HostPlatform::inject_fast_input`
+            // and are never coalesced with pointer moves; decode defensively if invoked via fallback.
+            let _ = vela_protocol::GamepadState::from_fast_packet(pkt);
+        }
     }
 }
 
@@ -2927,5 +2932,33 @@ mod tests {
         // Clipboard sequence restore guard
         assert!(should_restore_clipboard_seq(99, 99));
         assert!(!should_restore_clipboard_seq(100, 99));
+    }
+
+    #[test]
+    fn gamepad_fast_input_packets_are_never_coalesced_with_pointer_moves() {
+        let gp_pkt = vela_protocol::GamepadState {
+            slot: 0,
+            buttons: vela_protocol::GAMEPAD_BTN_SOUTH,
+            lx: 0.25,
+            ly: 0.75,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 100,
+            rt: 200,
+        }
+        .to_fast_packet(false);
+        assert!(!is_coalescible_fast_packet(&gp_pkt));
+
+        let move_pkt = FastInputPacket {
+            op: FastInputOp::PointerMove as u8,
+            flags: 0,
+            aux: 0,
+            f0: 0.5,
+            f1: 0.5,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        assert!(is_coalescible_fast_packet(&move_pkt));
     }
 }

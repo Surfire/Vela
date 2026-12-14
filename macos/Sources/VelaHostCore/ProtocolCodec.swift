@@ -47,6 +47,24 @@ public enum VelaFastInputOp: UInt8, Sendable, Equatable {
     case pointerDelta = 2
     case scroll = 3
     case stylus = 4
+    case gamepadState = 5
+}
+
+/// Virtual gamepad emulation profile matching Rust `vela_protocol::GamepadKind`
+/// (`#[serde(rename_all = "snake_case")]`).
+public enum VelaGamepadKind: String, Codable, Sendable, Equatable {
+    case xbox360 = "xbox360"
+    case dualShock4 = "dual_shock4"
+
+    public static func fromWire(_ raw: String?) -> VelaGamepadKind {
+        guard let raw else { return .xbox360 }
+        switch raw.lowercased() {
+        case "dual_shock4", "dualshock4", "ps4", "ps5":
+            return .dualShock4
+        default:
+            return .xbox360
+        }
+    }
 }
 
 /// Bitfield flags for `FastInputPacket` when `op == .stylus`.
@@ -336,6 +354,8 @@ public enum IncomingControl: Sendable {
     case displayTargetControl(target: String)
     case videoStreamControl(paused: Bool)
     case displayThumbnailsRequest(maxWidth: UInt16, maxHeight: UInt16)
+    case gamepadConnect(slot: UInt8, kind: VelaGamepadKind, name: String)
+    case gamepadDisconnect(slot: UInt8)
     case ping(tsUs: UInt64)
     case disconnect
 }
@@ -578,6 +598,18 @@ public enum ProtocolCodec {
             let maxW: UInt16 = Swift.max(1, clampedUInt16(o["max_width"], default: 384))
             let maxH: UInt16 = Swift.max(1, clampedUInt16(o["max_height"], default: 240))
             return .displayThumbnailsRequest(maxWidth: maxW, maxHeight: maxH)
+
+        case "GamepadConnect":
+            guard let o = val as? [String: Any] else { return nil }
+            let slot = clampedUInt8(o["slot"])
+            let kind = VelaGamepadKind.fromWire(o["kind"] as? String)
+            let name = o["name"] as? String ?? ""
+            return .gamepadConnect(slot: slot, kind: kind, name: name)
+
+        case "GamepadDisconnect":
+            guard let o = val as? [String: Any] else { return nil }
+            let slot = clampedUInt8(o["slot"])
+            return .gamepadDisconnect(slot: slot)
 
         case "Ping":
             guard let o = val as? [String: Any] else { return nil }
@@ -1074,6 +1106,60 @@ public enum ProtocolCodec {
         return encodeJSON(root)
     }
 
+    public static func gamepadConnectJSON(
+        slot: UInt8,
+        kind: VelaGamepadKind = .xbox360,
+        name: String = ""
+    ) -> Data? {
+        let body: [String: Any] = [
+            "slot": slot,
+            "kind": kind.rawValue,
+            "name": name,
+        ]
+        let root: [String: Any] = ["GamepadConnect": body]
+        return encodeJSON(root)
+    }
+
+    public static func gamepadDisconnectJSON(slot: UInt8) -> Data? {
+        let body: [String: Any] = ["slot": slot]
+        let root: [String: Any] = ["GamepadDisconnect": body]
+        return encodeJSON(root)
+    }
+
+    public static func gamepadStatusJSON(
+        slot: UInt8,
+        connected: Bool,
+        driverReady: Bool = false,
+        kind: VelaGamepadKind = .xbox360,
+        message: String = ""
+    ) -> Data? {
+        let body: [String: Any] = [
+            "slot": slot,
+            "connected": connected,
+            "driver_ready": driverReady,
+            "kind": kind.rawValue,
+            "message": message,
+        ]
+        let root: [String: Any] = ["GamepadStatus": body]
+        return encodeJSON(root)
+    }
+
+    public static func gamepadRumbleJSON(
+        slot: UInt8,
+        largeMotor: UInt8,
+        smallMotor: UInt8,
+        durationMs: UInt16 = 0
+    ) -> Data? {
+        let body: [String: Any] = [
+            "slot": slot,
+            "large_motor": largeMotor,
+            "small_motor": smallMotor,
+            "duration_ms": durationMs,
+        ]
+        let root: [String: Any] = ["GamepadRumble": body]
+        return encodeJSON(root)
+    }
+
     public static func pong(tsUs: UInt64, rttUs: UInt32, fps: UInt8, bitrateKbps: UInt32) -> Data? {
         encodeJSON([
             "Pong": [
@@ -1363,6 +1449,25 @@ public enum ProtocolCodec {
             }
             return .displayThumbnailsResponse(thumbnails: parsed)
 
+        case "GamepadStatus":
+            guard let o = val as? [String: Any] else { return nil }
+            return .gamepadStatus(
+                slot: clampedUInt8(o["slot"]),
+                connected: (o["connected"] as? Bool) ?? false,
+                driverReady: (o["driver_ready"] as? Bool) ?? false,
+                kind: VelaGamepadKind.fromWire(o["kind"] as? String),
+                message: o["message"] as? String ?? ""
+            )
+
+        case "GamepadRumble":
+            guard let o = val as? [String: Any] else { return nil }
+            return .gamepadRumble(
+                slot: clampedUInt8(o["slot"]),
+                largeMotor: clampedUInt8(o["large_motor"]),
+                smallMotor: clampedUInt8(o["small_motor"]),
+                durationMs: clampedUInt16(o["duration_ms"])
+            )
+
         default:
             return nil
         }
@@ -1409,5 +1514,7 @@ public enum VelaHostControlMessage: Sendable, Equatable {
     case screenLockState(locked: Bool, screenSharingAvailable: Bool, suggestedUsername: String)
     case hostDisplaysUpdate(displays: [VelaHostDisplayInfo], activeDisplayId: String, virtualSupported: Bool)
     case displayThumbnailsResponse(thumbnails: [VelaDisplayThumbnailEntry])
+    case gamepadStatus(slot: UInt8, connected: Bool, driverReady: Bool, kind: VelaGamepadKind, message: String)
+    case gamepadRumble(slot: UInt8, largeMotor: UInt8, smallMotor: UInt8, durationMs: UInt16)
     case disconnect
 }

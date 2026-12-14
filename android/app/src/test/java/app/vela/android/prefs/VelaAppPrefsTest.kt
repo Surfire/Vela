@@ -2,9 +2,16 @@ package app.vela.android.prefs
 
 import android.content.SharedPreferences
 import app.vela.android.input.ChordedSecondaryRole
+import app.vela.android.input.GamepadEmulationMode
 import app.vela.android.input.GesturePreset
+import app.vela.android.input.HardwareGamepadConfig
 import app.vela.android.input.ThreeFingerRole
 import app.vela.android.input.TouchpadTuningConfig
+import app.vela.android.ui.NormalizedAnchor
+import app.vela.android.ui.VirtualGamepadConfig
+import app.vela.android.ui.VirtualGamepadControlId
+import app.vela.android.ui.VirtualGamepadGlyphStyle
+import app.vela.android.ui.VirtualRightZoneMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -192,6 +199,80 @@ class VelaAppPrefsTest {
         VelaAppPrefs.saveAutoShowKeyboard(prefs, true)
         assertTrue(VelaAppPrefs.loadAutoShowKeyboard(prefs))
         assertTrue(VelaAppPrefs.loadHomeSnapshot(prefs).autoShowKeyboard)
+    }
+
+    @Test
+    fun gamepadPreferencesDefaultRoundtripAndSanitizeSafely() {
+        val prefs = InMemorySharedPreferences()
+
+        // Fresh install defaults
+        assertEquals(GamepadEmulationMode.AUTO, VelaAppPrefs.getGamepadEmulationMode(prefs))
+        assertEquals(0.08f, VelaAppPrefs.getGamepadStickDeadzone(prefs), 0.0001f)
+        assertTrue(VelaAppPrefs.isGamepadSwapNintendoButtonsEnabled(prefs))
+        assertTrue(VelaAppPrefs.isGamepadRumbleEnabled(prefs))
+        assertEquals(0.85f, VelaAppPrefs.getGamepadRumbleIntensity(prefs), 0.0001f)
+        assertTrue(VelaAppPrefs.isGamepadPhoneRumbleFallbackEnabled(prefs))
+        assertEquals(VirtualGamepadConfig.DEFAULT, VelaAppPrefs.loadVirtualGamepadConfig(prefs))
+
+        // Valid custom values round-trip cleanly
+        VelaAppPrefs.setGamepadEmulationMode(prefs, GamepadEmulationMode.DUALSHOCK_4)
+        assertEquals(GamepadEmulationMode.DUALSHOCK_4, VelaAppPrefs.getGamepadEmulationMode(prefs))
+        VelaAppPrefs.setGamepadEmulationMode(prefs, GamepadEmulationMode.XBOX_360)
+        assertEquals(GamepadEmulationMode.XBOX_360, VelaAppPrefs.getGamepadEmulationMode(prefs))
+
+        VelaAppPrefs.setGamepadStickDeadzone(prefs, 0.12f)
+        assertEquals(0.12f, VelaAppPrefs.getGamepadStickDeadzone(prefs), 0.0001f)
+
+        VelaAppPrefs.setGamepadSwapNintendoButtonsEnabled(prefs, false)
+        assertFalse(VelaAppPrefs.isGamepadSwapNintendoButtonsEnabled(prefs))
+
+        VelaAppPrefs.setGamepadRumbleEnabled(prefs, false)
+        assertFalse(VelaAppPrefs.isGamepadRumbleEnabled(prefs))
+
+        VelaAppPrefs.setGamepadRumbleIntensity(prefs, 0.45f)
+        assertEquals(0.45f, VelaAppPrefs.getGamepadRumbleIntensity(prefs), 0.0001f)
+
+        VelaAppPrefs.setGamepadPhoneRumbleFallbackEnabled(prefs, false)
+        assertFalse(VelaAppPrefs.isGamepadPhoneRumbleFallbackEnabled(prefs))
+
+        // Out-of-bounds and NaN values clamp safely
+        VelaAppPrefs.setGamepadStickDeadzone(prefs, 0.001f)
+        assertEquals(HardwareGamepadConfig.MIN_STICK_DEADZONE, VelaAppPrefs.getGamepadStickDeadzone(prefs), 0.0001f)
+        VelaAppPrefs.setGamepadStickDeadzone(prefs, 0.99f)
+        assertEquals(HardwareGamepadConfig.MAX_STICK_DEADZONE, VelaAppPrefs.getGamepadStickDeadzone(prefs), 0.0001f)
+        VelaAppPrefs.setGamepadStickDeadzone(prefs, Float.NaN)
+        assertEquals(VelaAppPrefs.DEFAULT_GAMEPAD_STICK_DEADZONE, VelaAppPrefs.getGamepadStickDeadzone(prefs), 0.0001f)
+
+        VelaAppPrefs.setGamepadRumbleIntensity(prefs, -0.5f)
+        assertEquals(0.0f, VelaAppPrefs.getGamepadRumbleIntensity(prefs), 0.0001f)
+        VelaAppPrefs.setGamepadRumbleIntensity(prefs, 2.5f)
+        assertEquals(1.0f, VelaAppPrefs.getGamepadRumbleIntensity(prefs), 0.0001f)
+        VelaAppPrefs.setGamepadRumbleIntensity(prefs, Float.POSITIVE_INFINITY)
+        assertEquals(VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_INTENSITY, VelaAppPrefs.getGamepadRumbleIntensity(prefs), 0.0001f)
+
+        // VirtualGamepadConfig JSON round-trip and corrupt JSON resilience
+        val customVpad = VirtualGamepadConfig.DEFAULT
+            .copy(
+                glyphStyle = VirtualGamepadGlyphStyle.PLAYSTATION,
+                rightZoneMode = VirtualRightZoneMode.TWIN_STICK,
+                opacity = 0.78f,
+                scale = 1.15f,
+                lookSensitivity = 1.4f,
+                showDpad = false,
+                hapticOnPress = false,
+                enableThrottleLockToggle = false
+            )
+            .withUpdatedAnchor(
+                isLandscape = true,
+                controlId = VirtualGamepadControlId.FACE_CLUSTER,
+                anchor = NormalizedAnchor.clamped(0.82f, 0.61f)
+            )
+        VelaAppPrefs.saveVirtualGamepadConfig(prefs, customVpad)
+        assertEquals(customVpad, VelaAppPrefs.loadVirtualGamepadConfig(prefs))
+
+        // Corrupt persisted JSON falls back safely to DEFAULT
+        prefs.edit().putString("virtual_gamepad_config", "{not valid json").apply()
+        assertEquals(VirtualGamepadConfig.DEFAULT, VelaAppPrefs.loadVirtualGamepadConfig(prefs))
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

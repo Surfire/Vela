@@ -6,6 +6,7 @@
 use crate::config::HostConfig;
 use crate::display::DisplayModeStatus;
 use crate::display::vdd::VddDriverKind;
+use crate::gamepad::ActiveGamepadSummary;
 use crate::session::SessionStatusSnapshot;
 use crate::updater::UpdateCheckOutcome;
 use crate::viewer::discovery::DiscoveredHost;
@@ -58,6 +59,9 @@ pub enum HostToUi {
         serving_display_mode: String,
         virtual_display_guide_url: String,
         vdd_driver: String,
+        vigem_installed: bool,
+        vigem_download_url: String,
+        active_gamepads: Vec<ActiveGamepadSummary>,
         service_mode_active: bool,
         update_available_version: Option<String>,
         session_controls_available: bool,
@@ -194,6 +198,7 @@ pub fn is_allowed_external_url(url: &str) -> bool {
     trimmed.starts_with("https://github.com/Surfire/Vela")
         || trimmed.starts_with("https://github.com/VirtualDrivers/Virtual-Display-Driver")
         || trimmed.starts_with("https://github.com/SudoMaker/SudoVDA")
+        || trimmed.starts_with("https://github.com/nefarius/ViGEmBus")
 }
 
 /// Resolves an embedded UI asset by path under `UI_ORIGIN`.
@@ -1131,6 +1136,9 @@ mod tests {
         assert!(is_allowed_external_url(
             "https://github.com/SudoMaker/SudoVDA/releases"
         ));
+        assert!(is_allowed_external_url(
+            crate::gamepad::VIGEMBUS_DOWNLOAD_URL
+        ));
         assert!(!is_allowed_external_url("https://evil.example/"));
     }
 
@@ -1178,6 +1186,13 @@ mod tests {
             serving_display_mode: "primary".into(),
             virtual_display_guide_url: crate::display::VIRTUAL_DISPLAY_GUIDE_URL.into(),
             vdd_driver: format_vdd_driver_label(VddDriverKind::SudoVda).into(),
+            vigem_installed: true,
+            vigem_download_url: crate::gamepad::VIGEMBUS_DOWNLOAD_URL.into(),
+            active_gamepads: vec![ActiveGamepadSummary {
+                slot: 0,
+                kind: vela_protocol::GamepadKind::Xbox360,
+                name: "Xbox 360 Controller".into(),
+            }],
             service_mode_active: true,
             update_available_version: Some("0.5.0".into()),
             session_controls_available: true,
@@ -1190,6 +1205,11 @@ mod tests {
         };
         let json = serde_json::to_string(&snap).unwrap();
         assert!(json.contains("\"vdd_driver\":\"SudoVDA\""));
+        assert!(json.contains("\"vigem_installed\":true"));
+        assert!(json.contains(
+            "\"vigem_download_url\":\"https://github.com/nefarius/ViGEmBus/releases/latest\""
+        ));
+        assert!(json.contains("\"active_gamepads\":[{\"slot\":0,\"kind\":\"xbox360\",\"name\":\"Xbox 360 Controller\"}]"));
         assert!(json.contains("\"pairing_token\":\"tok-win-123\""));
         assert!(json.contains("\"control_mode\":\"full_control\""));
         assert!(json.contains("\"serving_display_mode\":\"primary\""));
@@ -1216,6 +1236,9 @@ mod tests {
             serving_display_mode: "virtual".into(),
             virtual_display_guide_url: crate::display::VIRTUAL_DISPLAY_GUIDE_URL.into(),
             vdd_driver: format_vdd_driver_label(VddDriverKind::None).into(),
+            vigem_installed: false,
+            vigem_download_url: crate::gamepad::VIGEMBUS_DOWNLOAD_URL.into(),
+            active_gamepads: Vec::new(),
             service_mode_active: false,
             update_available_version: None,
             session_controls_available: false,

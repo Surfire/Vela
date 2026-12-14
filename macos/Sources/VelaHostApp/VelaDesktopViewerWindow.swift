@@ -1406,7 +1406,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         case .fileResponse, .fileProgress,
              .activeAppChanged, .windowListResponse, .axInspectResponse,
              .appIconsResponse, .textInputFocus, .windowThumbnailsResponse,
-             .displayThumbnailsResponse:
+             .displayThumbnailsResponse, .gamepadStatus, .gamepadRumble:
             break
 
         case .disconnect:

@@ -394,6 +394,48 @@
       }
     }
 
+    const vigemBadge = document.getElementById("vigem-badge");
+    const vigemActivePill = document.getElementById("vigem-active-pill");
+    const vigemHint = document.getElementById("vigem-hint");
+    const btnVigemDownload = document.getElementById("btn-vigem-download");
+    const vigemInstalled = !!s.vigem_installed;
+    const activeGamepads = Array.isArray(s.active_gamepads) ? s.active_gamepads : [];
+    if (vigemBadge) {
+      vigemBadge.className = vigemInstalled ? "badge green" : "badge subtle";
+      vigemBadge.textContent = vigemInstalled
+        ? (zh ? "已就绪" : "Installed")
+        : (zh ? "未安装（可选）" : "Not Installed (Optional)");
+    }
+    if (vigemActivePill) {
+      vigemActivePill.hidden = activeGamepads.length === 0;
+      if (activeGamepads.length > 0) {
+        const labels = activeGamepads.map((gp) => {
+          const kindLabel = gp.kind === "dual_shock4" ? "DualShock 4" : "Xbox 360";
+          const slotNum = Number(gp.slot || 0) + 1;
+          return zh ? `槽位 ${slotNum} · ${kindLabel}` : `Slot ${slotNum} · ${kindLabel}`;
+        });
+        vigemActivePill.textContent = labels.join(" / ");
+      }
+    }
+    if (vigemHint) {
+      if (vigemInstalled && activeGamepads.length > 0) {
+        vigemHint.textContent = zh
+          ? `已挂载 ${activeGamepads.length} 个虚拟手柄，支持低延迟手柄输入与双马达震动回传；会话断开时将自动安全卸载。`
+          : `${activeGamepads.length} virtual controller(s) active with low-latency input and rumble feedback; automatically detached on disconnect.`;
+      } else if (vigemInstalled) {
+        vigemHint.textContent = zh
+          ? "ViGEmBus 虚拟手柄驱动已就绪。在 Android 端连接蓝牙/USB 手柄或开启虚拟手柄即可模拟 Xbox 360 / DualShock 4 手柄并接收震动反馈。"
+          : "ViGEmBus is ready. Connect a Bluetooth/USB gamepad or enable the virtual controller on Android to emulate Xbox 360 / DualShock 4 with rumble.";
+      } else {
+        vigemHint.textContent = zh
+          ? "未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。"
+          : "ViGEmBus driver not detected (optional). Click Download Driver to get the official installer for Xbox 360 / DualShock 4 emulation and rumble.";
+      }
+    }
+    if (btnVigemDownload) {
+      btnVigemDownload.className = vigemInstalled ? "btn ghost" : "btn secondary";
+    }
+
     if (s.config) {
       document.getElementById("opt-launch").checked = !!s.config.launch_at_login;
       document.getElementById("opt-clipboard").checked = !!s.config.clipboard_sync;
@@ -823,6 +865,20 @@
       || "https://github.com/VirtualDrivers/Virtual-Display-Driver";
     postToHost({ type: "open_external_url", url });
   });
+  const btnRefreshVigem = document.getElementById("btn-refresh-vigem");
+  if (btnRefreshVigem) {
+    btnRefreshVigem.addEventListener("click", () => {
+      postToHost({ type: "request_state" });
+    });
+  }
+  const btnVigemDownload = document.getElementById("btn-vigem-download");
+  if (btnVigemDownload) {
+    btnVigemDownload.addEventListener("click", () => {
+      const url = (currentState && currentState.vigem_download_url)
+        || "https://github.com/nefarius/ViGEmBus/releases/latest";
+      postToHost({ type: "open_external_url", url });
+    });
+  }
   document.getElementById("btn-save-config").addEventListener("click", () => {
     postToHost({ type: "save_config", config: collectConfig() });
   });

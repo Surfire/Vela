@@ -1,8 +1,15 @@
 package app.vela.android.session
 
+import app.vela.android.input.GAMEPAD_MAX_SLOTS
+import app.vela.android.input.GamepadDeviceDescriptor
+import app.vela.android.input.GamepadEmulationMode
+import app.vela.android.input.GamepadHardwareProfile
+import app.vela.android.input.GamepadRumbleCommand
+import app.vela.android.input.GamepadTargetKind
 import app.vela.android.input.TouchpadTuningConfig
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.service.KeepaliveHealthStatus
+import app.vela.android.ui.VirtualGamepadConfig
 import org.json.JSONObject
 
 /**
@@ -123,6 +130,51 @@ data class DisplayThumbnailPayload(
     val height: Int,
     val jpegBase64: String
 )
+
+/**
+ * Parsed payload of `ControlMessage::GamepadStatus` (discriminant 45).
+ */
+data class GamepadStatusPayload(
+    val slot: Int,
+    val connected: Boolean,
+    val driverReady: Boolean,
+    val kind: GamepadTargetKind,
+    val message: String
+)
+
+/**
+ * Parsed payload of `ControlMessage::GamepadRumble` (discriminant 46).
+ */
+data class GamepadRumblePayload(
+    val slot: Int,
+    val largeMotor: Int,
+    val smallMotor: Int,
+    val durationMs: Int
+) {
+    fun toCommand(): GamepadRumbleCommand = GamepadRumbleCommand(
+        slot = slot,
+        largeMotor = largeMotor,
+        smallMotor = smallMotor,
+        durationMs = durationMs
+    ).sanitized()
+}
+
+/**
+ * UI projection of one connected physical hardware gamepad and its assigned deterministic slot (`0..3`).
+ */
+data class ConnectedGamepadUiItem(
+    val slot: Int,
+    val descriptor: GamepadDeviceDescriptor
+) {
+    val deviceId: Int
+        get() = descriptor.deviceId
+    val name: String
+        get() = descriptor.name
+    val profile: GamepadHardwareProfile
+        get() = descriptor.profile
+    val hasVibrator: Boolean
+        get() = descriptor.hasVibrator
+}
 
 /**
  * Connection lifecycle status of one host slot inside a multi-host session.
@@ -249,7 +301,21 @@ data class SessionUiState(
         notificationsGranted = true,
         ignoringBatteryOptimizations = true,
         fgsRunning = false
-    )
+    ),
+    val connectedHardwareGamepads: List<ConnectedGamepadUiItem> = emptyList(),
+    val gamepadDriverReady: Boolean? = null,
+    val gamepadStatusMessage: String? = null,
+    val virtualGamepadVisible: Boolean = false,
+    val virtualGamepadSlot: Int? = null,
+    val virtualGamepadEditMode: Boolean = false,
+    val showGamepadSettingsSheet: Boolean = false,
+    val virtualGamepadConfig: VirtualGamepadConfig = VirtualGamepadConfig.DEFAULT,
+    val gamepadEmulationMode: GamepadEmulationMode = VelaAppPrefs.DEFAULT_GAMEPAD_EMULATION_MODE,
+    val gamepadStickDeadzone: Float = VelaAppPrefs.DEFAULT_GAMEPAD_STICK_DEADZONE,
+    val gamepadSwapNintendoButtons: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_SWAP_NINTENDO_BUTTONS,
+    val gamepadRumbleEnabled: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_ENABLED,
+    val gamepadRumbleIntensity: Float = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_INTENSITY,
+    val gamepadPhoneRumbleFallback: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK
 )
 
 /**
@@ -377,6 +443,39 @@ object SessionControlParser {
                 )
             }
         }
+    }
+
+    fun parseGamepadStatus(obj: JSONObject): GamepadStatusPayload {
+        val slot = obj.optInt("slot", 0).coerceIn(0, GAMEPAD_MAX_SLOTS - 1)
+        val connected = obj.optBoolean("connected", false)
+        val driverReady = obj.optBoolean("driver_ready", false)
+        val rawKind = if (obj.has("kind") && !obj.isNull("kind")) obj.optString("kind", "") else null
+        val kind = GamepadTargetKind.fromWire(rawKind)
+        val message = if (obj.has("message") && !obj.isNull("message")) {
+            obj.optString("message", "").trim()
+        } else {
+            ""
+        }
+        return GamepadStatusPayload(
+            slot = slot,
+            connected = connected,
+            driverReady = driverReady,
+            kind = kind,
+            message = message
+        )
+    }
+
+    fun parseGamepadRumble(obj: JSONObject): GamepadRumblePayload {
+        val slot = obj.optInt("slot", 0).coerceIn(0, GAMEPAD_MAX_SLOTS - 1)
+        val largeMotor = obj.optInt("large_motor", 0).coerceIn(0, 255)
+        val smallMotor = obj.optInt("small_motor", 0).coerceIn(0, 255)
+        val durationMs = obj.optInt("duration_ms", 0).coerceIn(0, 65535)
+        return GamepadRumblePayload(
+            slot = slot,
+            largeMotor = largeMotor,
+            smallMotor = smallMotor,
+            durationMs = durationMs
+        )
     }
 }
 

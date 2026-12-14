@@ -13,8 +13,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use tracing_subscriber::fmt::writer::MakeWriterExt as _;
 use vela_protocol::{
-    AppIconEntry, AudioFrameHeader, CursorUpdateHeader, DisplayThumbnailEntry, FastInputPacket,
-    InputEvent, VideoCodec, WindowInfo, WindowThumbnailEntry,
+    AppIconEntry, AudioFrameHeader, CursorUpdateHeader, DisplayThumbnailEntry, FastInputOp,
+    FastInputPacket, GamepadKind, GamepadState, InputEvent, VideoCodec, WindowInfo,
+    WindowThumbnailEntry,
 };
 use vela_transport::{TransportError, VelaServer};
 use vela_win::audio::WasapiLoopbackController;
@@ -33,6 +34,9 @@ use vela_win::display::vdd::{
     DisplayPlacement, VirtualDisplayManager, VirtualDisplayResult, VirtualDisplaySpec,
 };
 use vela_win::display::{self, DisplayModeStatus, MonitorDescriptor};
+use vela_win::gamepad::{
+    ActiveGamepadSummary, GamepadManager, GamepadRumbleEvent, GamepadStatusSnapshot,
+};
 use vela_win::input;
 use vela_win::keymap::KeyTranslationMode;
 use vela_win::lock_screen::{self, LockStateMonitor, LockStateSnapshot};
@@ -419,6 +423,7 @@ struct LiveWindowsPlatform {
     workspace_profiles: Arc<session::WorkspaceProfileStore>,
     telemetry: Arc<session::SessionTelemetry>,
     client_mic: Arc<session::ClientMicReceiver>,
+    gamepad_manager: Arc<GamepadManager>,
 }
 
 impl LiveWindowsPlatform {
@@ -458,6 +463,7 @@ impl LiveWindowsPlatform {
                 t
             },
             client_mic: Arc::new(session::ClientMicReceiver::new()),
+            gamepad_manager: Arc::new(GamepadManager::new_default()),
         }
     }
 
@@ -620,13 +626,20 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn inject_fast_input(&self, pkt: &FastInputPacket) {
-        let bounds = self.resolved_monitor_bounds();
         self.focus_arbitrator.record_remote_input_now();
+        if matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState)) {
+            if let Ok(state) = GamepadState::from_fast_packet(pkt) {
+                self.gamepad_manager.update_state(&state);
+            }
+            return;
+        }
+        let bounds = self.resolved_monitor_bounds();
         self.input_worker.send_fast_input(*pkt, bounds);
     }
 
     fn release_all_keys(&self) {
         self.input_worker.release_all_keys();
+        self.gamepad_manager.reset_all_neutral();
     }
 
     fn set_windows_native_keys(&self, enabled: bool) {
@@ -918,6 +931,33 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn client_mic_receiver(&self) -> Option<Arc<session::ClientMicReceiver>> {
         Some(Arc::clone(&self.client_mic))
+    }
+
+    fn gamepad_driver_ready(&self) -> bool {
+        self.gamepad_manager.is_driver_installed()
+    }
+
+    fn connect_gamepad(
+        &self,
+        slot: u8,
+        kind: GamepadKind,
+        name: &str,
+        rumble_tx: mpsc::Sender<GamepadRumbleEvent>,
+    ) -> GamepadStatusSnapshot {
+        self.gamepad_manager
+            .connect_slot(slot, kind, name.to_string(), rumble_tx)
+    }
+
+    fn disconnect_gamepad(&self, slot: u8) -> GamepadStatusSnapshot {
+        self.gamepad_manager.disconnect_slot(slot)
+    }
+
+    fn disconnect_all_gamepads(&self) {
+        self.gamepad_manager.disconnect_all();
+    }
+
+    fn active_gamepads(&self) -> Vec<ActiveGamepadSummary> {
+        self.gamepad_manager.active_gamepads()
     }
 }
 
@@ -2079,6 +2119,7 @@ mod windows_shell {
                         rtt_ms: svc.rtt_ms,
                         bitrate_kbps: svc.bitrate_kbps,
                         audio_streaming: false,
+                        active_gamepads: Vec::new(),
                     },
                     service_mode_active: true,
                 }
@@ -2141,6 +2182,19 @@ mod windows_shell {
                 .map(|g| g.clone())
                 .unwrap_or_default();
             let can_manage_security = self.server.is_some() || self.companion_state.is_some();
+            let vigem_installed = self
+                .platform
+                .as_ref()
+                .map(|p| p.gamepad_driver_ready())
+                .unwrap_or_else(vela_win::gamepad::probe_vigembus_installed);
+            let active_gamepads = if !id.session.active_gamepads.is_empty() {
+                id.session.active_gamepads.clone()
+            } else {
+                self.platform
+                    .as_ref()
+                    .map(|p| p.active_gamepads())
+                    .unwrap_or_default()
+            };
             let serving_display_mode = if disp.has_virtual_display {
                 "virtual"
             } else {
@@ -2164,6 +2218,9 @@ mod windows_shell {
                 serving_display_mode,
                 virtual_display_guide_url: vdd_kind.guide_url().to_string(),
                 vdd_driver: id.vdd_driver,
+                vigem_installed,
+                vigem_download_url: vela_win::gamepad::VIGEMBUS_DOWNLOAD_URL.to_string(),
+                active_gamepads,
                 service_mode_active: id.service_mode_active,
                 update_available_version: self.update_available_version.borrow().clone(),
                 session_controls_available: self.session_control.is_some()

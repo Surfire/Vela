@@ -2093,7 +2093,9 @@ pub unsafe extern "C" fn vela_client_send_control_json(
 }
 
 /// Enqueues a high-rate binary `FastInputPacket` (`op`: 1=PointerMove, 2=PointerDelta, 3=Scroll,
-/// 4=Stylus) onto the client's ordered pump (coalesced pointer/stylus motion uses QUIC datagrams).
+/// 4=Stylus, 5=GamepadState) onto the client's ordered pump (coalesced pointer/stylus/analog
+/// gamepad motion uses QUIC datagrams). Use `vela_client_send_fast_input_ex` when `aux` or `f4`
+/// must be populated (e.g. `GamepadState` button bitmask & packed triggers).
 ///
 /// # Safety
 /// `handle` must be null or a live client handle.
@@ -2107,6 +2109,27 @@ pub unsafe extern "C" fn vela_client_send_fast_input(
     c: f32,
     d: f32,
 ) -> bool {
+    unsafe { vela_client_send_fast_input_ex(handle, op, flags, 0, a, b, c, d, 0.0) }
+}
+
+/// Enqueues a full 24-byte binary `FastInputPacket` (`op`: 1=PointerMove, 2=PointerDelta,
+/// 3=Scroll, 4=Stylus, 5=GamepadState) preserving `flags`, `aux`, and `f0..f4`.
+///
+/// # Safety
+/// `handle` must be null or a live client handle.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vela_client_send_fast_input_ex(
+    handle: *const VelaClientHandle,
+    op: u8,
+    flags: u8,
+    aux: u16,
+    f0: f32,
+    f1: f32,
+    f2: f32,
+    f3: f32,
+    f4: f32,
+) -> bool {
     ffi_guard(false, || {
         if FastInputOp::try_from(op).is_err() {
             return false;
@@ -2117,12 +2140,12 @@ pub unsafe extern "C" fn vela_client_send_fast_input(
         let pkt = FastInputPacket {
             op,
             flags,
-            aux: 0,
-            f0: a,
-            f1: b,
-            f2: c,
-            f3: d,
-            f4: 0.0,
+            aux,
+            f0,
+            f1,
+            f2,
+            f3,
+            f4,
         };
         h.fast_input_tx.try_send(pkt).is_ok()
     })
@@ -5157,6 +5180,230 @@ mod tests {
             },
             VELA_SEND_QUEUE_FULL
         );
+        unsafe { vela_server_stop(srv_handle) };
+    }
+
+    #[test]
+    fn ffi_v07_gamepad_fast_input_ex_and_control_roundtrip() {
+        use vela_protocol::{
+            GAMEPAD_BTN_NORTH, GAMEPAD_BTN_RIGHT_SHOULDER, GAMEPAD_BTN_SOUTH, GamepadKind,
+            GamepadState,
+        };
+
+        struct SrvState {
+            connected: AtomicBool,
+            fast_pkt: Mutex<Option<[u8; FastInputPacket::WIRE_LEN]>>,
+            controls: Mutex<Vec<ControlMessage>>,
+        }
+        struct CliState {
+            connected: AtomicBool,
+            controls: Mutex<Vec<ControlMessage>>,
+        }
+
+        extern "C" fn srv_cb(ud: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const SrvState) };
+            match kind {
+                VELA_EVENT_CLIENT_CONNECTED => st.connected.store(true, Ordering::SeqCst),
+                VELA_EVENT_FAST_INPUT if !data.is_null() && len == FastInputPacket::WIRE_LEN => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    let mut arr = [0u8; FastInputPacket::WIRE_LEN];
+                    arr.copy_from_slice(bytes);
+                    *st.fast_pkt.lock().unwrap_or_else(|e| e.into_inner()) = Some(arr);
+                }
+                VELA_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(bytes) {
+                        st.controls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        extern "C" fn cli_cb(ud: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const CliState) };
+            match kind {
+                VELA_CLIENT_EVENT_CONNECTED => st.connected.store(true, Ordering::SeqCst),
+                VELA_CLIENT_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(bytes) {
+                        st.controls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let srv_state = Box::new(SrvState {
+            connected: AtomicBool::new(false),
+            fast_pkt: Mutex::new(None),
+            controls: Mutex::new(Vec::new()),
+        });
+        let cli_state = Box::new(CliState {
+            connected: AtomicBool::new(false),
+            controls: Mutex::new(Vec::new()),
+        });
+
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let srv_handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(srv_cb),
+                &*srv_state as *const SrvState as *mut c_void,
+            )
+        };
+        assert!(!srv_handle.is_null());
+
+        let port = unsafe { vela_server_port(srv_handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(srv_handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let cand = CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let fp_c = CString::new(fp).unwrap();
+        let cli_handle = unsafe {
+            vela_client_connect(
+                cand.as_ptr(),
+                fp_c.as_ptr(),
+                std::ptr::null(),
+                Some(cli_cb),
+                &*cli_state as *const CliState as *mut c_void,
+            )
+        };
+        assert!(!cli_handle.is_null());
+
+        // Client -> Server: GamepadConnect
+        let connect_msg = ControlMessage::GamepadConnect {
+            slot: 2,
+            kind: GamepadKind::DualShock4,
+            name: "DualSense".into(),
+        };
+        let connect_json = serde_json::to_vec(&connect_msg).unwrap();
+        assert!(unsafe {
+            vela_client_send_control_json(cli_handle, connect_json.as_ptr(), connect_json.len())
+        });
+
+        for _ in 0..200 {
+            if srv_state.connected.load(Ordering::SeqCst)
+                && cli_state.connected.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(srv_state.connected.load(Ordering::SeqCst));
+        assert!(cli_state.connected.load(Ordering::SeqCst));
+
+        // Reject invalid op on vela_client_send_fast_input_ex
+        assert!(!unsafe {
+            vela_client_send_fast_input_ex(cli_handle, 99, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        });
+
+        // Client -> Server: full 24-byte GamepadState via vela_client_send_fast_input_ex
+        let expected_state = GamepadState {
+            slot: 2,
+            buttons: GAMEPAD_BTN_SOUTH | GAMEPAD_BTN_NORTH | GAMEPAD_BTN_RIGHT_SHOULDER,
+            lx: -0.625,
+            ly: 0.875,
+            rx: 0.25,
+            ry: -0.5,
+            lt: 77,
+            rt: 211,
+        };
+        let sent_pkt = expected_state.to_fast_packet(true);
+        assert!(unsafe {
+            vela_client_send_fast_input_ex(
+                cli_handle,
+                sent_pkt.op,
+                sent_pkt.flags,
+                sent_pkt.aux,
+                sent_pkt.f0,
+                sent_pkt.f1,
+                sent_pkt.f2,
+                sent_pkt.f3,
+                sent_pkt.f4,
+            )
+        });
+
+        // Server -> Client: GamepadStatus + GamepadRumble
+        let status_msg = ControlMessage::GamepadStatus {
+            slot: 2,
+            connected: true,
+            driver_ready: true,
+            kind: GamepadKind::DualShock4,
+            message: "ready".into(),
+        };
+        let rumble_msg = ControlMessage::GamepadRumble {
+            slot: 2,
+            large_motor: 190,
+            small_motor: 85,
+            duration_ms: 160,
+        };
+        for m in [&status_msg, &rumble_msg] {
+            let j = serde_json::to_vec(m).unwrap();
+            assert!(unsafe { vela_server_send_control_json(srv_handle, j.as_ptr(), j.len()) });
+        }
+
+        for _ in 0..200 {
+            let got_fast = srv_state
+                .fast_pkt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            let got_srv_ctrl = srv_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&connect_msg);
+            let cli_ctrls = cli_state.controls.lock().unwrap_or_else(|e| e.into_inner());
+            let got_cli_ctrl = cli_ctrls.contains(&status_msg) && cli_ctrls.contains(&rumble_msg);
+            drop(cli_ctrls);
+            if got_fast && got_srv_ctrl && got_cli_ctrl {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let raw_fast = srv_state
+            .fast_pkt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("server must receive VELA_EVENT_FAST_INPUT for op=5 GamepadState");
+        let decoded_pkt = FastInputPacket::decode(&raw_fast).unwrap();
+        assert_eq!(decoded_pkt, sent_pkt);
+        assert_eq!(
+            GamepadState::from_fast_packet(&decoded_pkt).unwrap(),
+            expected_state
+        );
+        assert!(
+            srv_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&connect_msg)
+        );
+        let cli_ctrls = cli_state.controls.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(cli_ctrls.contains(&status_msg));
+        assert!(cli_ctrls.contains(&rumble_msg));
+        drop(cli_ctrls);
+
+        unsafe { vela_client_disconnect(cli_handle) };
         unsafe { vela_server_stop(srv_handle) };
     }
 }
