@@ -41,6 +41,9 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("IOKit"),
+                .linkedFramework("IOUSBHost"),
+                .linkedFramework("GameController"),
+                .linkedFramework("CoreHaptics"),
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("UserNotifications")
