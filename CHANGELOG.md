@@ -5,6 +5,20 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0-rc.5] - 2026-12-14
+
+> **根治外网 5G + FlClash/Clash TUN 远程锁屏解锁 `RFB 通信中断: early eof`（预发布候选版）**——完整包含 `v0.7.0-rc.1` 触控板手势 2.0 / 后台保活、`v0.7.0-rc.2` 全手柄 + 虚拟手柄 + 震动、`v0.7.0-rc.3` 修饰键粘滞修复与 `v0.7.0-rc.4` Android 边缘返回归还 + macOS 虚拟副屏窗口归位/防抢占修复。
+
+### Fixed
+
+- **Core / Android / macOS：根治外网 TUN 代理下远程锁屏解锁 `RFB 通信中断: early eof`（#21）**：
+  - 在 `vela-rfb` 中新增 `connect_rfb_banner_race` 替换原仅校验 TCP `SYN-ACK` 的 `connect_tcp_race`：每个候选地址必须完成 TCP 建连**并真正读到 12 字节 `"RFB xxx.yyy\n"` 协议头**才算胜出，彻底杜绝 FlClash / Clash / Mihomo / Sing-box 等 Android TUN 代理对不可达家用局域网 IP（`192.168.x.x:5900`）在 `<1ms` 内伪造本地 `SYN-ACK` 抢跑并掐断真实 Tailscale（`100.x.y.z:5900`）通道的问题。
+  - 采用 RFC 8305 错峰 Happy Eyeballs（首候选享有 150ms 领先窗口且早败立即唤醒备选）并支持 `UnexpectedEof` 单次 250ms 自动重试（兜底 macOS `screensharingd` 15s 空闲退出竞态）；全部地址均不可达时返回明确排障提示替代晦涩的 `early eof`。
+  - `VelaRfbClient.buildRfbEndpoints` 在 P2P / 中继通道（`p2p:` / `iroh:`）连接时优先尝试 Tailscale / 远端 IP，再回退局域网 IP；Android JNI RFB 握手总超时从 `6s` 放宽至 `10s` 以适配 5G + Tailscale DERP 高延迟链路。
+  - macOS `HostSessionController.isScreenSharingAvailable()` 完整读取 12 字节 RFB 版本头后再优雅关闭探针连接，消除 `screensharingd` 日志中的 `errno 54 Connection reset by peer`。
+
+---
+
 ## [0.7.0-rc.4] - 2026-12-14
 
 > **根除 Android 侧边返回手势劫持 · 彻底修复 macOS 虚拟副屏窗口归位失效与重连抢占窗口（预发布候选版）**——完整包含 `v0.7.0-rc.1` 触控板手势 2.0 / 后台保活解锁、`v0.7.0-rc.2` 全手柄 + 虚拟手柄 + 震动反馈与 `v0.7.0-rc.3` 远端修饰键粘滞修复。
