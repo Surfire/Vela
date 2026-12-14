@@ -7179,7 +7179,7 @@ final class VelaHostCoreTests: XCTestCase {
                     return url.path.hasSuffix(".sig") ? rc4Sig : rc4Data
                 }
                 if url.host == "cdn.jsdelivr.net" {
-                    try await Task.sleep(nanoseconds: 60_000_000)
+                    try await Task.sleep(nanoseconds: 30_000_000)
                     return url.path.hasSuffix(".sig") ? rc5Sig : rc5Data
                 }
                 throw VelaUpdateError("unexpected \(url.absoluteString)")
@@ -7187,8 +7187,8 @@ final class VelaHostCoreTests: XCTestCase {
             preferCDNRaceOverride: true,
             currentVersionOverride: "0.7.0-rc.2",
             currentBuildOverride: "23",
-            cdnFreshnessGraceSeconds: 0.25,
-            staleDirectWaitSeconds: 0.6
+            cdnFreshnessGraceSeconds: 0.8,
+            staleDirectWaitSeconds: 1.0
         )
         let res2 = try await siblingCdnUpdater.checkForUpdates(channel: .prerelease)
         XCTAssertEqual(res2.release?.version, "0.7.0-rc.5")
@@ -7391,5 +7391,82 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(syncPlan.count, 1)
         XCTAssertEqual(syncPlan.first?.windowId, wid)
         XCTAssertEqual(syncPlan.first?.targetFrame, userMovedLeft)
+    }
+
+    func testDiscreteMouseWheelPopulatesLineDeltaForChromeAndPreservesTrackpadPixels() throws {
+        // Issue #23: discrete mouse wheel sends isolated `.changed` without `.began`, with pixel-scaled
+        // delta ±10/notch. `buildScrollCGEvent` MUST construct a `.line`-unit CGEvent so macOS populates
+        // BOTH `scrollWheelEventDeltaAxis1` (read by Chrome when `isContinuous == 0`) AND
+        // `scrollWheelEventPointDeltaAxis1` (read by Safari/AppKit).
+        XCTAssertEqual(InputAndAXEngine.discreteLineNotches(fromPixelDelta: 0), 0)
+        XCTAssertEqual(InputAndAXEngine.discreteLineNotches(fromPixelDelta: 10), 1)
+        XCTAssertEqual(InputAndAXEngine.discreteLineNotches(fromPixelDelta: -10), -1)
+        XCTAssertEqual(InputAndAXEngine.discreteLineNotches(fromPixelDelta: -30), -3)
+        XCTAssertEqual(InputAndAXEngine.discreteLineNotches(fromPixelDelta: 4), 1)
+        XCTAssertEqual(InputAndAXEngine.discreteLineNotches(fromPixelDelta: -4), -1)
+
+        let discreteSpec = InputAndAXEngine.scrollEventSpec(
+            for: .changed,
+            dx: 0,
+            dy: -30,
+            wasGestureActive: false,
+            wasMomentum: false
+        )
+        XCTAssertFalse(discreteSpec.isContinuous)
+        let discreteEvent = try XCTUnwrap(InputAndAXEngine.buildScrollCGEvent(
+            source: nil,
+            spec: discreteSpec,
+            activeFlags: []
+        ))
+        XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventIsContinuous), 0)
+        XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventDeltaAxis1), -3)
+        XCTAssertNotEqual(discreteEvent.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), 0)
+        XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventScrollPhase), 0)
+        XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventMomentumPhase), 0)
+        XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventScrollCount), 3)
+
+        // Continuous trackpad gesture (`.began` -> `.changed`) stays `.pixel` with `isContinuous == 1`.
+        let trackpadSpec = InputAndAXEngine.scrollEventSpec(
+            for: .changed,
+            dx: 0,
+            dy: -14,
+            wasGestureActive: true,
+            wasMomentum: false
+        )
+        XCTAssertTrue(trackpadSpec.isContinuous)
+        let trackpadEvent = try XCTUnwrap(InputAndAXEngine.buildScrollCGEvent(
+            source: nil,
+            spec: trackpadSpec,
+            activeFlags: []
+        ))
+        XCTAssertEqual(trackpadEvent.getIntegerValueField(.scrollWheelEventIsContinuous), 1)
+        XCTAssertEqual(trackpadEvent.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), -14)
+        XCTAssertEqual(trackpadEvent.getIntegerValueField(.scrollWheelEventScrollPhase), Int64(CGScrollPhase.changed.rawValue))
+    }
+
+    func testSavedHostSanitizesLegacy67CharP2pFingerprintAndSessionPoolPreservesTlsPin() {
+        let validTls = String(repeating: "a", count: 64)
+        let p2pId = String(repeating: "b", count: 64)
+        let corrupted67 = "p2p" + p2pId
+        XCTAssertEqual(corrupted67.count, 67)
+
+        // Legacy disk entry with 67-char "p2p<64>" in fingerprint self-heals cleanly.
+        let healed = VelaSavedHost(name: "Win PC", fingerprint: corrupted67)
+        XCTAssertEqual(healed.fingerprint, "")
+        XCTAssertEqual(healed.p2pEndpointId, p2pId)
+
+        // Session pool receiving "p2p:<64>" on P2P connect must NEVER overwrite valid TLS pin.
+        let pool = VelaViewerSessionPool()
+        let host = VelaSavedHost(name: "Win PC", fingerprint: validTls, p2pEndpointId: p2pId)
+        let open = pool.openSlot(for: host)
+        let outcome = pool.markSlotTransportConnected(
+            epoch: open.connectionEpoch,
+            remote: "p2p:relay:bbbbbbbb",
+            fingerprint: "p2p:\(p2pId)",
+            isLikelyWanRoute: true
+        )
+        XCTAssertEqual(outcome?.fingerprint, "")
+        XCTAssertEqual(pool.slot(for: open.slotId)?.savedHost.fingerprint, validTls)
+        XCTAssertEqual(pool.slot(for: open.slotId)?.savedHost.p2pEndpointId, p2pId)
     }
 }

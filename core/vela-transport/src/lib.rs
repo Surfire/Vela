@@ -1395,6 +1395,35 @@ pub async fn connect_race_with_p2p(
     .await
 }
 
+/// Parses an optional pinned TLS SHA-256 fingerprint while self-healing legacy v0.6.2 saved-host
+/// entries whose `fingerprint` field was accidentally overwritten with an `iroh` P2P peer ID
+/// (`"p2p:<64-hex>"` or colon-stripped `"p2p<64-hex>"` = 67 chars).
+///
+/// Returns `(pinned_tls_sha256, recovered_p2p_endpoint_id)`.
+fn parse_pinned_tls_or_legacy_p2p(
+    raw: Option<&str>,
+) -> Result<(Option<[u8; 32]>, Option<String>), TransportError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, None));
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    let legacy_p2p_suffix = lower
+        .strip_prefix("p2p:")
+        .or_else(|| lower.strip_prefix("p2p"));
+    if let Some(suffix) = legacy_p2p_suffix {
+        let clean: String = suffix
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != ':')
+            .collect();
+        if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok((None, Some(clean)));
+        }
+    }
+    let fp = parse_fingerprint_hex(trimmed)
+        .map_err(|e| TransportError::Tls(format!("invalid pinned fingerprint: {e}")))?;
+    Ok((Some(fp), None))
+}
+
 /// Same as `connect_race_with_p2p`, with configurable USB-C bridge port (useful for testing).
 pub async fn connect_race_with_p2p_and_usb(
     candidates: &[SocketAddr],
@@ -1405,10 +1434,13 @@ pub async fn connect_race_with_p2p_and_usb(
     usb_bridge_port: Option<u16>,
     connect_timeout: Duration,
 ) -> Result<(VelaSession, String, String), TransportError> {
+    tls::install_crypto_provider();
+    let (pinned, recovered_p2p_id) = parse_pinned_tls_or_legacy_p2p(pinned_fp)?;
     let p2p_id_owned = p2p_endpoint_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or(recovered_p2p_id);
     let use_p2p = p2p_enabled && p2p_id_owned.is_some();
     let use_usb = usb_bridge_port.is_some();
 
@@ -1417,19 +1449,6 @@ pub async fn connect_race_with_p2p_and_usb(
             "no candidate addresses or P2P endpoint ID".into(),
         ));
     }
-
-    tls::install_crypto_provider();
-    let pinned_raw = pinned_fp
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let pinned = match pinned_raw.as_deref() {
-        Some(hex) => Some(
-            parse_fingerprint_hex(hex)
-                .map_err(|e| TransportError::Tls(format!("invalid pinned fingerprint: {e}")))?,
-        ),
-        None => None,
-    };
 
     let relay_owned = custom_relay_url
         .map(str::trim)
@@ -4705,6 +4724,32 @@ mod tests {
         assert!(matches!(pong, ControlMessage::Pong { ts_us: 1, .. }));
         client.close();
         srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn parse_pinned_tls_self_heals_legacy_67_char_p2p_fingerprint() {
+        let hex64 = "a".repeat(64);
+        // Valid 64-hex TLS fingerprint stays pinned.
+        let (pin, rec) = parse_pinned_tls_or_legacy_p2p(Some(&hex64)).unwrap();
+        assert_eq!(pin, Some([0xAA; 32]));
+        assert_eq!(rec, None);
+
+        // Legacy 68-char "p2p:<64-hex>" & colon-stripped 67-char "p2p<64-hex>" (Issue #19)
+        // must NEVER fail TLS pinning and must recover the 64-hex P2P EndpointId.
+        let legacy68 = format!("p2p:{hex64}");
+        let legacy67 = format!("p2p{hex64}");
+        assert_eq!(legacy67.len(), 67);
+        assert_eq!(
+            parse_pinned_tls_or_legacy_p2p(Some(&legacy68)).unwrap(),
+            (None, Some(hex64.clone()))
+        );
+        assert_eq!(
+            parse_pinned_tls_or_legacy_p2p(Some(&legacy67)).unwrap(),
+            (None, Some(hex64))
+        );
+
+        // Truly malformed non-p2p fingerprints must still be rejected.
+        assert!(parse_pinned_tls_or_legacy_p2p(Some("not-a-valid-fp")).is_err());
     }
 
     #[test]

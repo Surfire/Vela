@@ -242,4 +242,44 @@ class HomeHostStateTest {
         assertFalse(afterResume.clientCursorEnabled)
         assertFalse(afterResume.remoteAudioEnabled)
     }
+
+    @Test
+    fun selfHealsLegacy67CharP2pFingerprintAndProtectsValidTlsPin() {
+        val tlsFp = "a1".repeat(32)
+        val p2pId = "b2".repeat(32)
+
+        // 1) Legacy corrupted 67-char "p2p<64-hex>" stored in fingerprint heals into p2pEndpointId
+        val legacyPrefs = InMemoryPrefs()
+        legacyPrefs.edit()
+            .putString(
+                "hosts_json",
+                """[{"id":"legacy-p2p","name":"DESKTOP-WIN","lan_ip":"","remote_ip":"","port":47890,"fingerprint":"p2p$p2pId","p2p_endpoint_id":""}]"""
+            )
+            .apply()
+        val healed = VelaHostStore.load(legacyPrefs).selectedHost!!
+        assertEquals("", healed.fingerprint)
+        assertEquals(p2pId, healed.p2pEndpointId)
+
+        // 2) updateHostMetadata receiving "p2p:<64-hex>" as verified peer id never overwrites TLS pin
+        val hostPrefs = InMemoryPrefs()
+        val (_, saved) = VelaHostStore.upsertHost(
+            prefs = hostPrefs,
+            name = "Work PC",
+            lanIp = "192.168.1.99",
+            remoteIp = "",
+            port = 47890,
+            fingerprint = tlsFp,
+            p2pEndpointId = "",
+            hostOs = "windows"
+        )
+        VelaHostStore.updateHostMetadata(
+            prefs = hostPrefs,
+            hostId = saved.id,
+            fingerprint = "p2p:$p2pId",
+            markConnectedNow = true
+        )
+        val afterP2pConnect = VelaHostStore.load(hostPrefs).selectedHost!!
+        assertEquals(tlsFp, afterP2pConnect.fingerprint)
+        assertEquals(p2pId, afterP2pConnect.p2pEndpointId)
+    }
 }

@@ -998,6 +998,70 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
+    /// Converts pixel-scaled discrete mouse wheel deltas (`±10` per notch sent by macOS/Windows/
+    /// Android clients) into CoreGraphics `.line` notch counts so `CGEvent(..., units: .line)`
+    /// populates BOTH `scrollWheelEventDeltaAxis1/2` (read by Chrome/Chromium/Electron when
+    /// `isContinuous == 0`) and `scrollWheelEventPointDeltaAxis1/2` (read by Safari/AppKit).
+    public static func discreteLineNotches(fromPixelDelta pixels: Int32) -> Int32 {
+        guard pixels != 0 else { return 0 }
+        let lines = pixels / 10
+        if lines != 0 {
+            return lines
+        }
+        return pixels > 0 ? 1 : -1
+    }
+
+    /// Builds a CoreGraphics scroll wheel `CGEvent` using `.pixel` units for continuous trackpad
+    /// gestures and `.line` units for discrete mouse wheels (fixing Chrome/Chromium ignoring
+    /// `.pixel` events stamped with `isContinuous = 0` where `DeltaAxis*` stayed `0`).
+    public static func buildScrollCGEvent(
+        source: CGEventSource?,
+        spec: ScrollEventSpec,
+        activeFlags: CGEventFlags
+    ) -> CGEvent? {
+        if spec.isContinuous {
+            guard let scroll = CGEvent(
+                scrollWheelEvent2Source: source,
+                units: .pixel,
+                wheelCount: spec.wheelCount,
+                wheel1: spec.wheel1,
+                wheel2: spec.wheel2,
+                wheel3: 0
+            ) else {
+                return nil
+            }
+            scroll.flags = activeFlags
+            scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: spec.scrollPhase)
+            scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: spec.momentumPhase)
+            return scroll
+        }
+
+        let line1 = discreteLineNotches(fromPixelDelta: spec.wheel1)
+        let line2 = discreteLineNotches(fromPixelDelta: spec.wheel2)
+        guard line1 != 0 || line2 != 0 else { return nil }
+        let wheelCount: UInt32 = (line2 == 0) ? 1 : 2
+        guard let scroll = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .line,
+            wheelCount: wheelCount,
+            wheel1: line1,
+            wheel2: line2,
+            wheel3: 0
+        ) else {
+            return nil
+        }
+        scroll.flags = activeFlags
+        scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
+        scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
+        scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+        scroll.setIntegerValueField(
+            .scrollWheelEventScrollCount,
+            value: Int64(max(abs(line1), abs(line2)))
+        )
+        return scroll
+    }
+
     public func handleScroll(
         xNorm: Double,
         yNorm: Double,
@@ -1036,18 +1100,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             move.post(tap: .cgSessionEventTap)
         }
 
-        if let scroll = CGEvent(
-            scrollWheelEvent2Source: source,
-            units: .pixel,
-            wheelCount: spec.wheelCount,
-            wheel1: spec.wheel1,
-            wheel2: spec.wheel2,
-            wheel3: 0
-        ) {
-            scroll.flags = activeFlags
-            scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: spec.isContinuous ? 1 : 0)
-            scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: spec.scrollPhase)
-            scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: spec.momentumPhase)
+        if let scroll = Self.buildScrollCGEvent(source: source, spec: spec, activeFlags: activeFlags) {
             scroll.post(tap: .cgSessionEventTap)
         }
     }

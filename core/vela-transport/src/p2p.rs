@@ -145,7 +145,7 @@ fn build_p2p_transport_config() -> QuicTransportConfig {
         .keep_alive_interval(Duration::from_secs(5))
         .max_concurrent_uni_streams(256u32.into())
         .max_concurrent_bidi_streams(16u32.into());
-    if let Ok(timeout) = Duration::from_secs(20).try_into() {
+    if let Ok(timeout) = Duration::from_secs(30).try_into() {
         builder = builder.max_idle_timeout(Some(timeout));
     }
     builder.build()

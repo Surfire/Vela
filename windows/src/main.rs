@@ -1514,7 +1514,14 @@ fn main() -> Result<()> {
     let mut cfg = if is_service_agent {
         HostConfig::load_for_service_agent()
     } else {
-        HostConfig::load_default().unwrap_or_default()
+        let mut loaded = HostConfig::load_default().unwrap_or_default();
+        // Reconcile `launch_at_login` against the real HKCU Run registry key so the UI never
+        // contradicts Windows startup state (e.g. after installer sets HKCU\Run\Vela before
+        // `config.json` exists, or after reboot).
+        if let Some(reg_enabled) = config::query_launch_at_login() {
+            loaded.launch_at_login = reg_enabled;
+        }
+        loaded
     };
     if let Some(p) = opts.port_override {
         cfg.port = p;

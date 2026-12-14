@@ -762,3 +762,26 @@ details[open] > .disclosure-summary .disclosure-chevron {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
 }
 .toast.is-error { background: var(--red); }
+
+/* Sleek theme-aware scrollbars for WebView2 (replaces bright native Win32 classic scrollbar — Issue #19) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--card-border) transparent;
+}
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.48);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}

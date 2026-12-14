@@ -533,8 +533,14 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             let isActive = (activeSlotIdStorage == slotId)
             entry.isTransportConnected = true
             entry.remoteAddress = remote
-            if !fingerprint.isEmpty {
-                entry.verifiedFingerprint = fingerprint.lowercased()
+            if VelaSavedHost.isValidTlsFingerprintHex(fingerprint) {
+                entry.verifiedFingerprint = fingerprint
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .filter { !$0.isWhitespace && $0 != ":" }
+            } else if let recoveredP2p = VelaSavedHost.extractP2pEndpointId(fromPeerId: fingerprint),
+                      entry.savedHost.p2pEndpointId.isEmpty {
+                entry.savedHost.p2pEndpointId = recoveredP2p
             }
             entry.isLikelyWanRoute = isLikelyWanRoute
             entry.isStandby = !isActive

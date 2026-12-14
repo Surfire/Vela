@@ -416,11 +416,17 @@ mod windows_impl {
     {
         let mut bounds = get_bounds();
         let mut last_bounds_refresh = Instant::now();
+        let mut last_desktop_attach = Instant::now();
         let mut cached_shape: Option<CachedCursorShape> = None;
         let mut last_visible: Option<bool> = None;
         let mut last_x: f32 = -1.0;
         let mut last_y: f32 = -1.0;
         let mut last_sent_hash: u64 = 0;
+
+        // Attach cursor-polling thread to the active interactive input desktop immediately so
+        // `GetCursorInfo` succeeds under `VelaHostService` (`LocalSystem` Session 1) instead of
+        // silently failing and leaving remote Win-to-Win viewers stuck on their local arrow cursor.
+        let _ = crate::lock_screen::switch_current_thread_to_input_desktop();
 
         while running.load(Ordering::Relaxed) {
             if last_bounds_refresh.elapsed() >= Duration::from_millis(250) {
@@ -432,7 +438,15 @@ mod windows_impl {
                 cbSize: std::mem::size_of::<CURSORINFO>() as u32,
                 ..Default::default()
             };
-            if unsafe { GetCursorInfo(&mut ci) }.is_ok() {
+            if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+                if last_desktop_attach.elapsed() >= Duration::from_millis(250) {
+                    let _ = crate::lock_screen::switch_current_thread_to_input_desktop();
+                    last_desktop_attach = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(16));
+                continue;
+            }
+            {
                 let showing = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
                 let (visible, x_norm, y_norm) =
                     normalize_cursor_pos(ci.ptScreenPos.x, ci.ptScreenPos.y, showing, bounds);

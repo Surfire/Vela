@@ -1420,6 +1420,45 @@ pub fn resolve_interactive_profile_dir() -> Option<PathBuf> {
     }
 }
 
+/// Queries whether Vela Host is currently registered to launch at Windows sign-in
+/// (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Vela`).
+///
+/// Returns `Some(true)` if the registry entry exists, `Some(false)` if absent, or `None` when
+/// running on non-Windows or if the registry cannot be queried.
+pub fn query_launch_at_login() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+        use windows::core::{PCWSTR, w};
+
+        const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let mut byte_len: u32 = 0;
+        let q_status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY,
+                w!("Vela"),
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut byte_len),
+            )
+        };
+        if q_status == ERROR_SUCCESS {
+            Some(byte_len > 2)
+        } else if q_status == ERROR_FILE_NOT_FOUND {
+            Some(false)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Enables or disables launching Vela Host at Windows sign-in
 /// (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Vela`).
 pub fn set_launch_at_login(enabled: bool) -> Result<()> {

@@ -1199,6 +1199,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let (curFps, curBitrate) = stateLock.withLock { (targetFps, bitrateKbps) }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        // Force strictly closed-GOP IDR keyframes (prevent Apple Silicon HEVC from emitting Open-GOP
+        // CRA frames whose pictures can reference across GOP resets and cause brief visual artifacts
+        // on Tailscale/WAN recovery — Issue #16).
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: Self.maxFrameDelayCount as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: Self.maxKeyFrameIntervalFrames as CFNumber)
@@ -1813,7 +1818,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             guard let arr = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
                   let first = arr.first else { return true }
             let notSync = (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
-            return !notSync
+            let dependsOnOthers = (first[kCMSampleAttachmentKey_DependsOnOthers] as? Bool) ?? false
+            return !notSync && !dependsOnOthers
         }()
 
         stateLock.lock()
