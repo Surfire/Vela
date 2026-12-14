@@ -1284,4 +1284,131 @@ class VelaUpdateCheckerTest {
             acceptThread.interrupt()
         }
     }
+
+    @Test
+    fun staleCdnCacheNeverShadowsFresherDirectCdnOrMirrorRelease() = kotlinx.coroutines.runBlocking {
+        // Active CDN polling list must exclude unpurgeable gcore.jsdelivr.net.
+        assertFalse(
+            "gcore.jsdelivr.net must not be actively polled",
+            VelaUpdateChecker.UPDATE_FEED_CDN_BASES.any { it.contains("gcore.jsdelivr.net") }
+        )
+
+        val sha = "b".repeat(64)
+        fun manifestBytes(ver: String, code: Int): ByteArray = """
+            {
+              "version": "$ver",
+              "version_code": $code,
+              "url": "https://github.com/Surfire/Vela/releases/download/v$ver/Vela-android-arm64.apk",
+              "sha256": "$sha",
+              "notes": "Release $ver",
+              "min_sdk": 29
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val rc2Manifest = manifestBytes("0.7.0-rc.2", 23)
+        val rc4Manifest = manifestBytes("0.7.0-rc.4", 25)
+        val rc5Manifest = manifestBytes("0.7.0-rc.5", 26)
+        val fastlyBase = VelaUpdateChecker.UPDATE_FEED_CDN_BASES[0]
+        val cdnBase = VelaUpdateChecker.UPDATE_FEED_CDN_BASES[1]
+        val directRc5Url = "https://github.com/Surfire/Vela/releases/download/v0.7.0-rc.5/vela-update-android.json"
+        val releasesApiRc5 = """
+            [
+              {
+                "tag_name": "v0.7.0-rc.5",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                  {"name": "vela-update-android.json", "browser_download_url": "$directRc5Url"}
+                ]
+              }
+            ]
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        // 1. Fast stale CDN (rc.2 <= installed rc.4) MUST NOT cancel slower Direct GitHub (rc.5).
+        val directWinsOverStaleCdn = VelaUpdateChecker.checkForUpdateInternal(
+            channel = VelaUpdateChannel.PRERELEASE,
+            currentVersion = "0.7.0-rc.4",
+            currentVersionCode = 25,
+            deviceSdk = 34,
+            fetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, validator ->
+                assertTrue(validator(url))
+                when (url) {
+                    "${fastlyBase}android-prerelease.json" -> rc2Manifest
+                    "${fastlyBase}android-prerelease.json.sig" -> "valid-sig".toByteArray(Charsets.UTF_8)
+                    "${cdnBase}android-prerelease.json" -> rc2Manifest
+                    "${cdnBase}android-prerelease.json.sig" -> "valid-sig".toByteArray(Charsets.UTF_8)
+                    VelaUpdateChecker.RELEASES_API_URL -> {
+                        Thread.sleep(90)
+                        releasesApiRc5
+                    }
+                    directRc5Url -> rc5Manifest
+                    "$directRc5Url.sig" -> "valid-sig".toByteArray(Charsets.UTF_8)
+                    else -> null
+                }
+            },
+            nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "valid-sig" },
+            preferCdnRace = true,
+            cdnFreshnessGraceMs = 250L,
+            staleDirectWaitMs = 600L
+        )
+        assertTrue(directWinsOverStaleCdn.isSuccess)
+        assertEquals("0.7.0-rc.5", directWinsOverStaleCdn.getOrNull()?.version)
+
+        // 2. Direct blocked + CDN #1 fast returns rc.4 (newer than rc.2) + CDN #2 slower returns rc.5 -> MUST pick rc.5!
+        val fresherSiblingCdnWins = VelaUpdateChecker.checkForUpdateInternal(
+            channel = VelaUpdateChannel.PRERELEASE,
+            currentVersion = "0.7.0-rc.2",
+            currentVersionCode = 23,
+            deviceSdk = 34,
+            fetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, validator ->
+                assertTrue(validator(url))
+                when (url) {
+                    VelaUpdateChecker.RELEASES_API_URL -> throw java.io.IOException("blocked")
+                    "${fastlyBase}android-prerelease.json" -> rc4Manifest
+                    "${fastlyBase}android-prerelease.json.sig" -> "valid-sig".toByteArray(Charsets.UTF_8)
+                    "${cdnBase}android-prerelease.json" -> {
+                        Thread.sleep(70)
+                        rc5Manifest
+                    }
+                    "${cdnBase}android-prerelease.json.sig" -> "valid-sig".toByteArray(Charsets.UTF_8)
+                    else -> null
+                }
+            },
+            nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "valid-sig" },
+            preferCdnRace = true,
+            cdnFreshnessGraceMs = 250L,
+            staleDirectWaitMs = 600L
+        )
+        assertTrue(fresherSiblingCdnWins.isSuccess)
+        assertEquals("0.7.0-rc.5", fresherSiblingCdnWins.getOrNull()?.version)
+
+        // 3. Direct fails + ALL CDN nodes stale (rc.2 <= installed rc.4) -> MUST consult Tier-3 signed mirror and discover rc.5!
+        val firstMirror = VelaUpdateChecker.DEFAULT_GITHUB_MIRROR_PREFIXES.first()
+        val mirroredPreUrl = "$firstMirror${VelaUpdateChecker.PRERELEASE_FEED_RAW_URL}"
+        val mirrorRescuesStaleCdn = VelaUpdateChecker.checkForUpdateInternal(
+            channel = VelaUpdateChannel.PRERELEASE,
+            currentVersion = "0.7.0-rc.4",
+            currentVersionCode = 25,
+            deviceSdk = 34,
+            fetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, validator ->
+                assertTrue(validator(url))
+                when (url) {
+                    VelaUpdateChecker.RELEASES_API_URL -> throw java.io.IOException("direct unreachable")
+                    "${fastlyBase}android-prerelease.json",
+                    "${cdnBase}android-prerelease.json" -> rc2Manifest
+                    "${fastlyBase}android-prerelease.json.sig",
+                    "${cdnBase}android-prerelease.json.sig" -> "valid-sig".toByteArray(Charsets.UTF_8)
+                    mirroredPreUrl -> rc5Manifest
+                    "$mirroredPreUrl.sig" -> "valid-sig".toByteArray(Charsets.UTF_8)
+                    else -> null
+                }
+            },
+            nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "valid-sig" },
+            preferCdnRace = true,
+            cdnFreshnessGraceMs = 200L,
+            staleDirectWaitMs = 500L
+        )
+        assertTrue(mirrorRescuesStaleCdn.isSuccess)
+        assertEquals("0.7.0-rc.5", mirrorRescuesStaleCdn.getOrNull()?.version)
+    }
 }

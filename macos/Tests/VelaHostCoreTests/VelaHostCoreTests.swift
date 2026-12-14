@@ -7101,4 +7101,124 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(toRestore.first?.pid, 11309)
         XCTAssertEqual(toRestore.first?.originalFrame, CGRect(x: 1114, y: -1401, width: 780, height: 620))
     }
+
+    func testUpdaterStaleCdnNeverShadowsFresherDirectCdnOrMirror() async throws {
+        XCTAssertFalse(
+            VelaUpdater.updateFeedCDNBases.contains(where: { $0.contains("gcore.jsdelivr.net") }),
+            "gcore.jsdelivr.net must not be actively polled"
+        )
+
+        let key = Curve25519.Signing.PrivateKey()
+        let pubHex = key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let validSha = String(repeating: "cd", count: 32)
+        func signedManifest(_ version: String, build: String) throws -> (Data, Data) {
+            let data = Data("""
+            {
+              "version": "\(version)",
+              "build": "\(build)",
+              "url": "https://github.com/Surfire/Vela/releases/download/v\(version)/Vela-macos-arm64.zip",
+              "sha256": "\(validSha)",
+              "notes": "Release \(version)"
+            }
+            """.utf8)
+            let sig = try Data((key.signature(for: data).base64EncodedString() + "\n").utf8)
+            return (data, sig)
+        }
+
+        let (rc2Data, rc2Sig) = try signedManifest("0.7.0-rc.2", build: "23")
+        let (rc4Data, rc4Sig) = try signedManifest("0.7.0-rc.4", build: "25")
+        let (rc5Data, rc5Sig) = try signedManifest("0.7.0-rc.5", build: "26")
+        let directRc5URL = "https://github.com/Surfire/Vela/releases/download/v0.7.0-rc.5/vela-update-macos.json"
+        let releasesJSON = Data("""
+        [
+          {
+            "draft": false,
+            "prerelease": true,
+            "tag_name": "v0.7.0-rc.5",
+            "assets": [
+              {"name": "vela-update-macos.json", "browser_download_url": "\(directRc5URL)"}
+            ]
+          }
+        ]
+        """.utf8)
+
+        // 1. Fast stale CDN (rc.2 <= installed rc.4) MUST NOT cancel slower Direct GitHub (rc.5).
+        let directWinsUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "fastly.jsdelivr.net" || url.host == "cdn.jsdelivr.net" {
+                    return url.path.hasSuffix(".sig") ? rc2Sig : rc2Data
+                }
+                if url.host == "api.github.com" {
+                    try await Task.sleep(nanoseconds: 80_000_000)
+                    return releasesJSON
+                }
+                if url.absoluteString == directRc5URL { return rc5Data }
+                if url.absoluteString == "\(directRc5URL).sig" { return rc5Sig }
+                throw VelaUpdateError("unexpected \(url.absoluteString)")
+            },
+            preferCDNRaceOverride: true,
+            currentVersionOverride: "0.7.0-rc.4",
+            currentBuildOverride: "25",
+            cdnFreshnessGraceSeconds: 0.25,
+            staleDirectWaitSeconds: 0.6
+        )
+        let res1 = try await directWinsUpdater.checkForUpdates(channel: .prerelease)
+        XCTAssertEqual(res1.release?.version, "0.7.0-rc.5")
+
+        // 2. Direct fails + CDN #1 fast returns rc.4 + CDN #2 slower returns rc.5 -> MUST pick rc.5!
+        let siblingCdnUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "api.github.com" {
+                    throw VelaUpdateError("direct blocked")
+                }
+                if url.host == "fastly.jsdelivr.net" {
+                    return url.path.hasSuffix(".sig") ? rc4Sig : rc4Data
+                }
+                if url.host == "cdn.jsdelivr.net" {
+                    try await Task.sleep(nanoseconds: 60_000_000)
+                    return url.path.hasSuffix(".sig") ? rc5Sig : rc5Data
+                }
+                throw VelaUpdateError("unexpected \(url.absoluteString)")
+            },
+            preferCDNRaceOverride: true,
+            currentVersionOverride: "0.7.0-rc.2",
+            currentBuildOverride: "23",
+            cdnFreshnessGraceSeconds: 0.25,
+            staleDirectWaitSeconds: 0.6
+        )
+        let res2 = try await siblingCdnUpdater.checkForUpdates(channel: .prerelease)
+        XCTAssertEqual(res2.release?.version, "0.7.0-rc.5")
+
+        // 3. Direct fails + all CDNs stale (rc.2 <= installed rc.4) -> MUST consult Tier-3 signed mirror and discover rc.5!
+        let mirrorRescuesUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "api.github.com" {
+                    throw VelaUpdateError("direct unreachable")
+                }
+                if url.host == "fastly.jsdelivr.net" || url.host == "cdn.jsdelivr.net" {
+                    if url.path.contains("mirrors.json") {
+                        throw VelaUpdateError("use default mirrors")
+                    }
+                    return url.path.hasSuffix(".sig") ? rc2Sig : rc2Data
+                }
+                if url.host == "gh-proxy.org" && url.absoluteString.contains("macos-prerelease.json") {
+                    return url.absoluteString.hasSuffix(".sig") ? rc5Sig : rc5Data
+                }
+                throw VelaUpdateError("unexpected \(url.absoluteString)")
+            },
+            preferCDNRaceOverride: true,
+            currentVersionOverride: "0.7.0-rc.4",
+            currentBuildOverride: "25",
+            cdnFreshnessGraceSeconds: 0.2,
+            staleDirectWaitSeconds: 0.5
+        )
+        let res3 = try await mirrorRescuesUpdater.checkForUpdates(channel: .prerelease)
+        XCTAssertEqual(res3.release?.version, "0.7.0-rc.5")
+    }
 }

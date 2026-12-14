@@ -101,6 +101,10 @@ pub const SPEED_WINDOW_MS: u64 = 8_000;
 pub const PROBE_SAMPLE_BYTES: usize = 64 * 1024;
 /// Grace window after the first mirror probe succeeds before picking the fastest winner.
 pub const PROBE_COLLECT_GRACE_MS: u64 = 900;
+/// Grace window after the first CDN update manifest arrives to let Direct GitHub or fresher CDN nodes win.
+const CDN_FRESHNESS_GRACE: Duration = Duration::from_millis(1_500);
+/// Bounded wait for Direct GitHub after all CDN nodes return a stale (up-to-date) manifest.
+const STALE_CDN_DIRECT_WAIT: Duration = Duration::from_millis(5_000);
 /// In-memory TTL for Ed25519-verified `mirrors.json` (5 minutes).
 const MIRROR_CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -1218,19 +1222,168 @@ enum DirectCheckFailure {
     Security(anyhow::Error),
 }
 
+enum RaceMsg {
+    Direct(std::result::Result<UpdateCheckOutcome, DirectCheckFailure>),
+    Cdn(Result<UpdateCheckOutcome>),
+}
+
+fn is_manifest_newer_than(
+    candidate: &WindowsReleaseManifest,
+    incumbent: &WindowsReleaseManifest,
+) -> bool {
+    let Ok(cand_ver) = parse_semver(&candidate.version) else {
+        return false;
+    };
+    let Ok(inc_ver) = parse_semver(&incumbent.version) else {
+        return true;
+    };
+    match cand_ver.cmp(&inc_ver) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            let cand_build = candidate.build.trim().parse::<u64>().unwrap_or(0);
+            let inc_build = incumbent.build.trim().parse::<u64>().unwrap_or(0);
+            cand_build > inc_build
+        }
+    }
+}
+
+fn merge_update_outcome(
+    incumbent: Option<UpdateCheckOutcome>,
+    incoming: UpdateCheckOutcome,
+) -> UpdateCheckOutcome {
+    let Some(current) = incumbent else {
+        return incoming;
+    };
+    match (current, incoming) {
+        (
+            UpdateCheckOutcome::Available { manifest: inc_m },
+            UpdateCheckOutcome::Available { manifest: new_m },
+        ) => {
+            if is_manifest_newer_than(&new_m, &inc_m) {
+                UpdateCheckOutcome::Available { manifest: new_m }
+            } else {
+                UpdateCheckOutcome::Available { manifest: inc_m }
+            }
+        }
+        (UpdateCheckOutcome::Available { manifest }, _) => {
+            UpdateCheckOutcome::Available { manifest }
+        }
+        (_, UpdateCheckOutcome::Available { manifest }) => {
+            UpdateCheckOutcome::Available { manifest }
+        }
+        (
+            UpdateCheckOutcome::UpToDate {
+                current: cur,
+                latest: inc_latest,
+            },
+            UpdateCheckOutcome::UpToDate {
+                latest: new_latest, ..
+            },
+        ) => {
+            let pick_new = match (parse_semver(&new_latest), parse_semver(&inc_latest)) {
+                (Ok(n), Ok(o)) => n > o,
+                (Ok(_), Err(_)) => true,
+                _ => false,
+            };
+            UpdateCheckOutcome::UpToDate {
+                current: cur,
+                latest: if pick_new { new_latest } else { inc_latest },
+            }
+        }
+        (inc, _) => inc,
+    }
+}
+
+fn race_update_check_channel(
+    rx: &std::sync::mpsc::Receiver<RaceMsg>,
+    has_direct: bool,
+    cdn_count: usize,
+    overall_timeout: Duration,
+    cdn_freshness_grace: Duration,
+    stale_direct_wait: Duration,
+) -> Result<(UpdateCheckOutcome, bool)> {
+    let overall_deadline = Instant::now() + overall_timeout;
+    let mut grace_deadline: Option<Instant> = None;
+    let mut remaining_direct = usize::from(has_direct);
+    let mut remaining_cdn = cdn_count;
+    let mut best: Option<UpdateCheckOutcome> = None;
+    let mut direct_err: Option<anyhow::Error> = None;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    while remaining_direct + remaining_cdn > 0 {
+        let now = Instant::now();
+        let active_deadline = match grace_deadline {
+            Some(gd) => gd.min(overall_deadline),
+            None => overall_deadline,
+        };
+        if now >= active_deadline {
+            break;
+        }
+        let wait = active_deadline.saturating_duration_since(now);
+        let Ok(msg) = rx.recv_timeout(wait) else {
+            break;
+        };
+        match msg {
+            RaceMsg::Direct(Ok(outcome)) => {
+                let merged = merge_update_outcome(best, outcome);
+                return Ok((merged, true));
+            }
+            RaceMsg::Direct(Err(DirectCheckFailure::Security(sec_err))) => {
+                return Err(sec_err);
+            }
+            RaceMsg::Direct(Err(DirectCheckFailure::Transport(err))) => {
+                remaining_direct = 0;
+                direct_err = Some(err);
+            }
+            RaceMsg::Cdn(Ok(outcome)) => {
+                remaining_cdn = remaining_cdn.saturating_sub(1);
+                let merged = merge_update_outcome(best, outcome);
+                let has_update = matches!(merged, UpdateCheckOutcome::Available { .. });
+                best = Some(merged);
+                if has_update && (remaining_direct + remaining_cdn) > 0 {
+                    let target = Instant::now() + cdn_freshness_grace;
+                    grace_deadline = Some(match grace_deadline {
+                        Some(existing) => existing.min(target),
+                        None => target,
+                    });
+                } else if !has_update && remaining_cdn == 0 && remaining_direct > 0 {
+                    let target = Instant::now() + stale_direct_wait;
+                    grace_deadline = Some(match grace_deadline {
+                        Some(existing) => existing.min(target),
+                        None => target,
+                    });
+                }
+            }
+            RaceMsg::Cdn(Err(err)) => {
+                remaining_cdn = remaining_cdn.saturating_sub(1);
+                last_err = Some(err);
+                if best.is_some()
+                    && remaining_cdn == 0
+                    && remaining_direct > 0
+                    && grace_deadline.is_none()
+                {
+                    grace_deadline = Some(Instant::now() + stale_direct_wait);
+                }
+            }
+        }
+    }
+
+    if let Some(outcome) = best {
+        return Ok((outcome, false));
+    }
+    Err(direct_err
+        .or(last_err)
+        .unwrap_or_else(|| anyhow::anyhow!("update check timed out across GitHub and CDN feeds")))
+}
+
 fn check_for_updates_inner(
     current_version: &str,
     channel: UpdateChannel,
 ) -> Result<UpdateCheckOutcome> {
-    // Concurrent Happy-Eyeballs race: Direct GitHub (4.5s/6s) vs Ed25519-signed jsDelivr CDN nodes.
-    // Whichever returns a valid cryptographically verified outcome first wins immediately; any
-    // typed security/policy or Ed25519 signature failure from Direct GitHub fails closed immediately
-    // and is never bypassed by Tier-2/3 fallback.
-    enum RaceMsg {
-        Direct(std::result::Result<UpdateCheckOutcome, DirectCheckFailure>),
-        Cdn(Result<UpdateCheckOutcome>),
-    }
-
+    // Concurrent freshness-aware race: Direct GitHub (authoritative) vs Ed25519-signed jsDelivr CDN nodes.
+    // Stale CDN cache hits never short-circuit fresher Direct GitHub or sibling CDN responses, and any
+    // typed security/policy or Ed25519 signature failure from Direct GitHub fails closed immediately.
     let (tx, rx) = std::sync::mpsc::channel::<RaceMsg>();
     let ver_direct = current_version.to_string();
     let tx_direct = tx.clone();
@@ -1238,11 +1391,9 @@ fn check_for_updates_inner(
         let _ = tx_direct.send(RaceMsg::Direct(check_direct_github(&ver_direct, channel)));
     });
 
-    let mut total_tasks = 1usize;
     for &base in UPDATE_FEED_CDN_BASES {
         let ver_cdn = current_version.to_string();
         let tx_cdn = tx.clone();
-        total_tasks += 1;
         std::thread::spawn(move || {
             let _ = tx_cdn.send(RaceMsg::Cdn(check_signed_cdn_feed_from_base(
                 base, &ver_cdn, channel,
@@ -1251,48 +1402,44 @@ fn check_for_updates_inner(
     }
     drop(tx);
 
-    let mut direct_err: Option<anyhow::Error> = None;
-    let mut last_err: Option<anyhow::Error> = None;
-    for _ in 0..total_tasks {
-        let Ok(msg) = rx.recv_timeout(Duration::from_secs(10)) else {
-            break;
-        };
-        match msg {
-            RaceMsg::Direct(Ok(outcome)) => {
-                if let Ok(mut guard) = route_state().lock() {
-                    guard.last_direct_succeeded = Some(true);
-                }
-                return Ok(outcome);
+    match race_update_check_channel(
+        &rx,
+        true,
+        UPDATE_FEED_CDN_BASES.len(),
+        Duration::from_secs(10),
+        CDN_FRESHNESS_GRACE,
+        STALE_CDN_DIRECT_WAIT,
+    ) {
+        Ok((outcome, true)) => {
+            if let Ok(mut guard) = route_state().lock() {
+                guard.last_direct_succeeded = Some(true);
             }
-            RaceMsg::Direct(Err(DirectCheckFailure::Security(sec_err))) => {
-                return Err(sec_err);
+            Ok(outcome)
+        }
+        Ok((outcome, false)) => {
+            if let Ok(mut guard) = route_state().lock() {
+                guard.last_direct_succeeded = Some(false);
             }
-            RaceMsg::Direct(Err(DirectCheckFailure::Transport(err))) => {
-                direct_err = Some(err);
+            if matches!(outcome, UpdateCheckOutcome::UpToDate { .. })
+                && let Ok(mirror_outcome) = check_signed_mirrors(current_version, channel)
+            {
+                return Ok(merge_update_outcome(Some(outcome), mirror_outcome));
             }
-            RaceMsg::Cdn(Ok(outcome)) => {
+            Ok(outcome)
+        }
+        Err(err) if is_security_policy_error(&err) => Err(err),
+        Err(race_err) => {
+            // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519,
+            // channel-aware for both Stable and Prerelease `windows-prerelease.json`).
+            if let Ok(outcome) = check_signed_mirrors(current_version, channel) {
                 if let Ok(mut guard) = route_state().lock() {
                     guard.last_direct_succeeded = Some(false);
                 }
                 return Ok(outcome);
             }
-            RaceMsg::Cdn(Err(err)) => {
-                last_err = Some(err);
-            }
+            Err(race_err)
         }
     }
-
-    // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519,
-    // channel-aware for both Stable and Prerelease `windows-prerelease.json`).
-    if let Ok(outcome) = check_signed_mirrors(current_version, channel) {
-        if let Ok(mut guard) = route_state().lock() {
-            guard.last_direct_succeeded = Some(false);
-        }
-        return Ok(outcome);
-    }
-    Err(direct_err
-        .or(last_err)
-        .unwrap_or_else(|| anyhow::anyhow!("update check timed out across GitHub and CDN feeds")))
 }
 
 #[cfg(test)]
@@ -1315,13 +1462,25 @@ where
         Ok(outcome) => Ok(outcome),
         Err(DirectCheckFailure::Security(sec_err)) => Err(sec_err),
         Err(DirectCheckFailure::Transport(direct_err)) => {
-            // Tier 2: jsDelivr CDN signed `update-feed` branch (strictly fail-closed Ed25519).
-            if let Ok(outcome) = check_signed_cdn_feed_with_fetcher(
+            // Tier 2: jsDelivr CDN signed `update-feed` branch (strictly fail-closed Ed25519, freshest wins).
+            let cdn_res = check_signed_cdn_feed_with_fetcher(
                 current_version,
                 channel,
                 public_key_hex,
                 &mut fetch_bytes,
-            ) {
+            );
+            if let Ok(outcome) = cdn_res {
+                if matches!(outcome, UpdateCheckOutcome::Available { .. }) {
+                    return Ok(outcome);
+                }
+                if let Ok(mirror_outcome) = check_signed_mirrors_with_fetcher(
+                    current_version,
+                    channel,
+                    public_key_hex,
+                    &mut fetch_bytes,
+                ) {
+                    return Ok(merge_update_outcome(Some(outcome), mirror_outcome));
+                }
                 return Ok(outcome);
             }
             // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519).
@@ -1479,6 +1638,7 @@ where
     F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
 {
     let file_name = format!("windows-{}.json", channel.as_str());
+    let mut best: Option<UpdateCheckOutcome> = None;
     let mut last_err = anyhow::anyhow!("no jsDelivr CDN feed succeeded");
     for base in UPDATE_FEED_CDN_BASES {
         let manifest_url = format!("{base}{file_name}");
@@ -1502,7 +1662,10 @@ where
             false,
         ) {
             Ok(manifest) if is_official_github_release_url(&manifest.url) => {
-                return Ok(evaluate_manifest(current_version, manifest));
+                best = Some(merge_update_outcome(
+                    best,
+                    evaluate_manifest(current_version, manifest),
+                ));
             }
             Ok(_) => {
                 last_err = security_policy_err("CDN manifest download URL is not official GitHub");
@@ -1512,7 +1675,7 @@ where
             }
         }
     }
-    Err(last_err)
+    best.ok_or(last_err)
 }
 
 #[cfg(test)]
@@ -1957,7 +2120,7 @@ where
     F: FnMut(&[u8]) -> Result<bool>,
 {
     use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_REFRESH, WINHTTP_FLAG_SECURE,
         WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
         WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
@@ -2014,9 +2177,9 @@ where
         let verb_w = to_wide("GET");
         let path_w = to_wide(&parsed.path_and_query);
         let flags = if parsed.is_https {
-            WINHTTP_FLAG_SECURE
+            WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH
         } else {
-            WINHTTP_OPEN_REQUEST_FLAGS(0)
+            WINHTTP_FLAG_REFRESH
         };
         let req_raw = unsafe {
             WinHttpOpenRequest(
@@ -2971,5 +3134,158 @@ mod tests {
                 "direct"
             ]
         );
+    }
+
+    #[test]
+    fn stale_cdn_race_never_shadows_fresher_direct_cdn_or_mirror_release() {
+        assert!(
+            !UPDATE_FEED_CDN_BASES
+                .iter()
+                .any(|base| base.contains("gcore.jsdelivr.net")),
+            "gcore.jsdelivr.net must not be actively polled"
+        );
+
+        let make_manifest = |ver: &str, build: &str| WindowsReleaseManifest {
+            version: ver.to_string(),
+            build: build.to_string(),
+            url: format!(
+                "https://github.com/Surfire/Vela/releases/download/v{ver}/Vela-{ver}-win64-setup.exe"
+            ),
+            sha256: "e".repeat(64),
+            size: 1024,
+            notes: format!("Release {ver}"),
+            min_windows: None,
+            signature: None,
+            signer_thumbprint: None,
+        };
+
+        // 1. Fast stale CDN (UpToDate rc.2 <= installed rc.4) MUST NOT cancel slower Direct GitHub (Available rc.5).
+        {
+            let (tx, rx) = std::sync::mpsc::channel::<RaceMsg>();
+            let tx_cdn1 = tx.clone();
+            let tx_cdn2 = tx.clone();
+            let tx_dir = tx.clone();
+            drop(tx);
+
+            let rc5 = make_manifest("0.7.0-rc.5", "26");
+            std::thread::spawn(move || {
+                let _ = tx_cdn1.send(RaceMsg::Cdn(Ok(UpdateCheckOutcome::UpToDate {
+                    current: "0.7.0-rc.4".to_string(),
+                    latest: "0.7.0-rc.2".to_string(),
+                })));
+            });
+            std::thread::spawn(move || {
+                let _ = tx_cdn2.send(RaceMsg::Cdn(Ok(UpdateCheckOutcome::UpToDate {
+                    current: "0.7.0-rc.4".to_string(),
+                    latest: "0.7.0-rc.2".to_string(),
+                })));
+            });
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = tx_dir.send(RaceMsg::Direct(Ok(UpdateCheckOutcome::Available {
+                    manifest: rc5,
+                })));
+            });
+
+            let (outcome, via_direct) = race_update_check_channel(
+                &rx,
+                true,
+                2,
+                Duration::from_secs(2),
+                Duration::from_millis(200),
+                Duration::from_millis(500),
+            )
+            .unwrap();
+            assert!(via_direct);
+            assert!(matches!(
+                outcome,
+                UpdateCheckOutcome::Available { manifest } if manifest.version == "0.7.0-rc.5"
+            ));
+        }
+
+        // 2. Direct fails + CDN #1 fast returns rc.4 + CDN #2 slower returns rc.5 -> MUST pick rc.5!
+        {
+            let (tx, rx) = std::sync::mpsc::channel::<RaceMsg>();
+            let tx_cdn1 = tx.clone();
+            let tx_cdn2 = tx.clone();
+            let tx_dir = tx.clone();
+            drop(tx);
+
+            let rc4 = make_manifest("0.7.0-rc.4", "25");
+            let rc5 = make_manifest("0.7.0-rc.5", "26");
+            std::thread::spawn(move || {
+                let _ = tx_dir.send(RaceMsg::Direct(Err(DirectCheckFailure::Transport(
+                    anyhow::anyhow!("direct blocked"),
+                ))));
+            });
+            std::thread::spawn(move || {
+                let _ = tx_cdn1.send(RaceMsg::Cdn(Ok(UpdateCheckOutcome::Available {
+                    manifest: rc4,
+                })));
+            });
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                let _ = tx_cdn2.send(RaceMsg::Cdn(Ok(UpdateCheckOutcome::Available {
+                    manifest: rc5,
+                })));
+            });
+
+            let (outcome, via_direct) = race_update_check_channel(
+                &rx,
+                true,
+                2,
+                Duration::from_secs(2),
+                Duration::from_millis(250),
+                Duration::from_millis(500),
+            )
+            .unwrap();
+            assert!(!via_direct);
+            assert!(matches!(
+                outcome,
+                UpdateCheckOutcome::Available { manifest } if manifest.version == "0.7.0-rc.5"
+            ));
+        }
+
+        // 3. Direct fails + ALL CDN nodes stale (rc.2 <= installed rc.4) -> MUST consult Tier-3 signed mirror and find rc.5!
+        let (signer, _) = vela_domain::Ed25519SigningKey::generate().unwrap();
+        let pub_hex = signer.public_key_hex();
+        let rc2_bytes = br#"{"version":"0.7.0-rc.2","build":"23","url":"https://github.com/Surfire/Vela/releases/download/v0.7.0-rc.2/Vela-0.7.0-rc.2-win64-setup.exe","sha256":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#;
+        let rc2_sig = signer.sign_base64(rc2_bytes).into_bytes();
+        let rc5_bytes = br#"{"version":"0.7.0-rc.5","build":"26","url":"https://github.com/Surfire/Vela/releases/download/v0.7.0-rc.5/Vela-0.7.0-rc.5-win64-setup.exe","sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}"#;
+        let rc5_sig = signer.sign_base64(rc5_bytes).into_bytes();
+        let mirror_manifest = apply_mirror_prefix_for_update_url(
+            DEFAULT_GITHUB_MIRROR_PREFIXES[0],
+            PRERELEASE_UPDATE_FEED_RAW_URL,
+        )
+        .unwrap();
+        let mirror_sig = format!("{mirror_manifest}.sig");
+
+        let rescued = check_for_updates_with_fetcher(
+            "0.7.0-rc.4",
+            UpdateChannel::Prerelease,
+            &pub_hex,
+            |url, _, _| {
+                if url == DEFAULT_RELEASES_API_URL {
+                    bail!("direct unreachable")
+                } else if url.ends_with("windows-prerelease.json") && url.contains("jsdelivr.net") {
+                    Ok(rc2_bytes.to_vec())
+                } else if url.ends_with("windows-prerelease.json.sig")
+                    && url.contains("jsdelivr.net")
+                {
+                    Ok(rc2_sig.clone())
+                } else if url == mirror_manifest {
+                    Ok(rc5_bytes.to_vec())
+                } else if url == mirror_sig {
+                    Ok(rc5_sig.clone())
+                } else {
+                    bail!("unavailable: {url}")
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            rescued,
+            UpdateCheckOutcome::Available { manifest } if manifest.version == "0.7.0-rc.5"
+        ));
     }
 }
