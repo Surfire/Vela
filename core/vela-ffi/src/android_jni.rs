@@ -1632,7 +1632,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbCo
                 user_str,
                 pass_str,
                 auto_unlock,
-                Duration::from_secs(6),
+                Duration::from_secs(10),
                 move |ev| match ev {
                     vela_rfb::RfbEvent::Connected {
                         width,

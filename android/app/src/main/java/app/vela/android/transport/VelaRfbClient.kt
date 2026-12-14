@@ -263,8 +263,16 @@ class VelaRfbClient internal constructor(
             }
 
             val verifiedIp = extractVerifiedDirectIp(verifiedConnectedAddr)
+            val isP2pOrRelay = verifiedConnectedAddr.trim().lowercase().let {
+                it.startsWith("p2p:") || it.startsWith("p2p-") || it.startsWith("iroh:")
+            }
             if (verifiedIp != null) {
                 addIp(verifiedIp)
+                addIp(remoteIp)
+                addIp(lanIp)
+            } else if (isP2pOrRelay) {
+                // Connected via P2P/relay (typically outside home LAN): prioritize Tailscale/remote IP
+                // before home LAN IP so staggered RFB Happy Eyeballs tries the reachable WAN path first.
                 addIp(remoteIp)
                 addIp(lanIp)
             } else {

@@ -2265,11 +2265,12 @@ public final class HostSessionController: @unchecked Sendable {
             return false
         }
 
-        // Wait briefly for "RFB " banner to verify launchd really hands off to screensharingd
+        // Wait briefly for the full 12-byte "RFB xxx.yyy\n" banner so launchd really hands off
+        // to screensharingd and closing the probe socket sends a clean FIN instead of TCP RST.
         var rfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         guard poll(&rfd, 1, max(timeoutMs, 250)) > 0 else { return true }
-        var buf = [UInt8](repeating: 0, count: 4)
-        let n = recv(fd, &buf, 4, 0)
+        var buf = [UInt8](repeating: 0, count: 12)
+        let n = recv(fd, &buf, buf.count, 0)
         if n >= 4 {
             return buf[0] == 0x52 && buf[1] == 0x46 && buf[2] == 0x42 && buf[3] == 0x20 // "RFB "
         }
