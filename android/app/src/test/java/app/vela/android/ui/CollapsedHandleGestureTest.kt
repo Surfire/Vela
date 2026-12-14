@@ -176,67 +176,53 @@ class CollapsedHandleGestureTest {
             sm.onPointerUp(600f + landscapeStep, 60f, timeMs = 1200L, containerWidth = 1600f, containerHeight = 800f)
         )
 
-        // RIGHT edge: swipe LEFT (>28dp inward) opens full-screen stage anchored at active index 2;
-        // scrubbing along orthogonal Y axis glides smoothly without hitting the right-edge cancel zone
+        // RIGHT and LEFT side edges MUST ignore horizontal inward swipes so Android 10+ edge-Back
+        // gestures are never hijacked; tap-to-expand and vertical along-edge Space swipes still work.
         sm.onPointerDown(1584f, 400f, timeMs = 2000L, edge = DockHandleEdge.RIGHT)
-        val rightOpen = sm.onPointerMove(
-            1550f,
-            400f,
-            initialIndex = 2,
-            stepPx = landscapeStep,
-            itemCount = 4,
-            containerWidth = 1600f,
-            containerHeight = 800f
-        ) as CollapsedHandleGestureEvent.SwitcherScrubUpdated
-        assertEquals(CollapsedHandleGestureMode.SCRUBBING_SWITCHER, sm.mode)
-        assertEquals(2.0f, rightOpen.continuousIndex, 0.001f)
-        assertEquals(2, rightOpen.selectedIndex)
-
-        val rightScrubUp = sm.onPointerMove(
-            1540f,
-            400f - landscapeStep,
-            initialIndex = 2,
-            stepPx = landscapeStep,
-            itemCount = 4,
-            containerWidth = 1600f,
-            containerHeight = 800f
-        ) as CollapsedHandleGestureEvent.SwitcherScrubUpdated
-        assertEquals(1.0f, rightScrubUp.continuousIndex, 0.001f)
-        assertEquals(1, rightScrubUp.selectedIndex)
         assertEquals(
-            CollapsedHandleGestureEvent.SwitcherCommitted(1),
-            sm.onPointerUp(1540f, 400f - landscapeStep, timeMs = 2250L, containerWidth = 1600f, containerHeight = 800f)
+            CollapsedHandleGestureEvent.None,
+            sm.onPointerMove(
+                1530f,
+                400f,
+                initialIndex = 2,
+                stepPx = landscapeStep,
+                itemCount = 4,
+                containerWidth = 1600f,
+                containerHeight = 800f
+            )
+        )
+        assertEquals(CollapsedHandleGestureMode.PRESSING, sm.mode)
+        assertEquals(
+            CollapsedHandleGestureEvent.Cancelled,
+            sm.onPointerUp(1530f, 400f, timeMs = 2150L, containerWidth = 1600f, containerHeight = 800f)
         )
 
-        // LEFT edge: swipe RIGHT (>28dp inward) opens full-screen stage anchored at index 0;
-        // scrubbing vertically down reaches index 2 cleanly
         sm.onPointerDown(16f, 200f, timeMs = 3000L, edge = DockHandleEdge.LEFT)
-        val leftOpen = sm.onPointerMove(
-            52f,
-            200f,
-            initialIndex = 0,
-            stepPx = landscapeStep,
-            itemCount = 4,
-            containerWidth = 1600f,
-            containerHeight = 800f
-        ) as CollapsedHandleGestureEvent.SwitcherScrubUpdated
-        assertEquals(0.0f, leftOpen.continuousIndex, 0.001f)
-        assertEquals(0, leftOpen.selectedIndex)
-        val leftScrubDown = sm.onPointerMove(
-            60f,
-            200f + landscapeStep * 2f,
-            initialIndex = 0,
-            stepPx = landscapeStep,
-            itemCount = 4,
-            containerWidth = 1600f,
-            containerHeight = 800f
-        ) as CollapsedHandleGestureEvent.SwitcherScrubUpdated
-        assertEquals(2.0f, leftScrubDown.continuousIndex, 0.001f)
-        assertEquals(2, leftScrubDown.selectedIndex)
         assertEquals(
-            CollapsedHandleGestureEvent.SwitcherCommitted(2),
-            sm.onPointerUp(60f, 200f + landscapeStep * 2f, timeMs = 3250L, containerWidth = 1600f, containerHeight = 800f)
+            CollapsedHandleGestureEvent.None,
+            sm.onPointerMove(
+                70f,
+                200f,
+                initialIndex = 0,
+                stepPx = landscapeStep,
+                itemCount = 4,
+                containerWidth = 1600f,
+                containerHeight = 800f
+            )
         )
+        assertEquals(CollapsedHandleGestureMode.PRESSING, sm.mode)
+        assertEquals(
+            CollapsedHandleGestureEvent.Cancelled,
+            sm.onPointerUp(70f, 200f, timeMs = 3150L, containerWidth = 1600f, containerHeight = 800f)
+        )
+
+        // Vertical along-edge swipe on RIGHT edge still switches Space cleanly
+        sm.onPointerDown(1584f, 400f, timeMs = 3500L, edge = DockHandleEdge.RIGHT)
+        assertEquals(
+            CollapsedHandleGestureEvent.SwitchSpace(+1),
+            sm.onPointerMove(1580f, 355f, initialIndex = 2, stepPx = landscapeStep, itemCount = 4)
+        )
+        sm.onPointerUp(1580f, 355f, timeMs = 3620L, containerWidth = 1600f, containerHeight = 800f)
 
         // Reachability guarantee on narrow 390dp Portrait phone: starting from center (195dp) with
         // initialIndex = 0 and 6 items, moving thumb to right edge margin (358dp) MUST reach index 5!

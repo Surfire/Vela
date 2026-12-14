@@ -19,9 +19,7 @@ class CollapsedHandleGesturePreset3Test {
 
         val edgeCases = listOf(
             Triple(DockHandleEdge.BOTTOM, Pair(500f, 980f), Pair(500f, 940f)),
-            Triple(DockHandleEdge.TOP, Pair(500f, 20f), Pair(500f, 60f)),
-            Triple(DockHandleEdge.LEFT, Pair(20f, 500f), Pair(60f, 500f)),
-            Triple(DockHandleEdge.RIGHT, Pair(980f, 500f), Pair(940f, 500f))
+            Triple(DockHandleEdge.TOP, Pair(500f, 20f), Pair(500f, 60f))
         )
 
         for (itemCount in listOf(0, 1)) {
@@ -60,6 +58,34 @@ class CollapsedHandleGesturePreset3Test {
                     sm.onPointerUp(move.first, move.second, timeMs = 1150L, containerWidth = 1000f, containerHeight = 1000f)
                 )
                 assertEquals(CollapsedHandleGestureMode.IDLE, sm.mode)
+            }
+        }
+
+        // Side edges (LEFT / RIGHT) MUST never trigger inward Mission Control or Quick Switcher
+        // so Android 10+ horizontal edge-Back gestures are never hijacked.
+        val sideEdgeCases = listOf(
+            Triple(DockHandleEdge.LEFT, Pair(20f, 500f), Pair(70f, 500f)),
+            Triple(DockHandleEdge.RIGHT, Pair(980f, 500f), Pair(930f, 500f))
+        )
+        for (itemCount in listOf(0, 1, 4)) {
+            for ((edge, down, move) in sideEdgeCases) {
+                sm.onPointerDown(down.first, down.second, timeMs = 1500L, edge = edge)
+                val ev = sm.onPointerMove(
+                    x = move.first,
+                    y = move.second,
+                    initialIndex = 0,
+                    stepPx = portraitStep,
+                    itemCount = itemCount,
+                    containerWidth = 1000f,
+                    containerHeight = 1000f
+                )
+                assertEquals(
+                    "side edge=$edge itemCount=$itemCount must ignore inward swipe",
+                    CollapsedHandleGestureEvent.None,
+                    ev
+                )
+                assertEquals(CollapsedHandleGestureMode.PRESSING, sm.mode)
+                sm.onPointerCancel()
             }
         }
 

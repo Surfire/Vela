@@ -201,6 +201,68 @@ public final class WindowOrchestrator: @unchecked Sendable {
         return result
     }
 
+    /// Captures all normal on-screen layer-0 user windows currently located on physical displays
+    /// (excluding `virtualBounds` when provided, VelaHost itself, and macOS system chrome).
+    public static func capturePhysicalWindowFrames(
+        excludingVirtualBounds virtualBounds: CGRect? = nil,
+        hostPid: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> [UInt32: (pid: pid_t, frame: CGRect)] {
+        let exclude = virtualBounds ?? .zero
+        let candidates = captureOnScreenWindowCandidates(virtualBounds: exclude)
+        var frames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
+        frames.reserveCapacity(candidates.count)
+        for candidate in candidates {
+            guard candidate.windowId != 0,
+                  !candidate.isOnVirtualDisplay,
+                  candidate.bounds.width >= 120,
+                  candidate.bounds.height >= 80,
+                  !isExcludedAutoFollowWindow(
+                      pid: candidate.pid,
+                      hostPid: hostPid,
+                      bundleId: candidate.bundleId,
+                      appName: candidate.appName
+                  ) else {
+                continue
+            }
+            frames[candidate.windowId] = (candidate.pid, candidate.bounds)
+        }
+        return frames
+    }
+
+    /// Pure detector identifying pre-existing physical-display windows that macOS WindowServer
+    /// silently auto-migrated ("snatched") onto a newly created virtual display due to remembered
+    /// display UUID persistence (`vendorID/productID/serialNum`), without the user having
+    /// explicitly pulled them via Vela.
+    public static func selectMacOSSnatchedWindowsToRestore(
+        preConnectPhysicalFrames: [UInt32: (pid: pid_t, frame: CGRect)],
+        currentCandidates: [AutoFollowWindowCandidate],
+        explicitlyPulledWindowIds: Set<UInt32>,
+        hostPid: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> [(windowId: UInt32, pid: pid_t, originalFrame: CGRect)] {
+        guard !preConnectPhysicalFrames.isEmpty else { return [] }
+        var toRestore: [(windowId: UInt32, pid: pid_t, originalFrame: CGRect)] = []
+        var seen = Set<UInt32>()
+        for candidate in currentCandidates {
+            guard candidate.windowId != 0,
+                  candidate.isOnVirtualDisplay,
+                  seen.insert(candidate.windowId).inserted,
+                  !explicitlyPulledWindowIds.contains(candidate.windowId),
+                  !isExcludedAutoFollowWindow(
+                      pid: candidate.pid,
+                      hostPid: hostPid,
+                      bundleId: candidate.bundleId,
+                      appName: candidate.appName
+                  ),
+                  let saved = preConnectPhysicalFrames[candidate.windowId],
+                  saved.frame.width >= 120,
+                  saved.frame.height >= 80 else {
+                continue
+            }
+            toRestore.append((windowId: candidate.windowId, pid: candidate.pid, originalFrame: saved.frame))
+        }
+        return toRestore
+    }
+
     // MARK: - Stateful Session Orchestration
 
     public func resetSessionState(clearIconCache: Bool = false) {

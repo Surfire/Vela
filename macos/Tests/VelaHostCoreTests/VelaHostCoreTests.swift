@@ -6962,4 +6962,143 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(engine.syntheticEventSourceGenerationForTest, genBefore + 1)
         XCTAssertEqual(collector.snapshot(), [.flagsChanged(keycode: 0, flagsRaw: 0)])
     }
+
+    func testResolveReturnFrameMultiDisplayAndUntrackedFallback() {
+        let primary = CGRect(x: 0, y: 0, width: 1800, height: 1169)
+        let leftPortrait = CGRect(x: -1080, y: -1920, width: 1080, height: 1920)
+        let top4K = CGRect(x: 0, y: -1692, width: 3008, height: 1692)
+        let virtualBounds = CGRect(x: 1800, y: 1169, width: 528, height: 1120)
+        let physicals = [primary, leftPortrait, top4K]
+
+        // 1. Saved frame on negative-Y secondary 4K monitor is preserved verbatim
+        let savedTop4K = CGRect(x: 242, y: -1387, width: 1711, height: 1184)
+        let resolvedTop = InputAndAXEngine.resolveReturnFrame(
+            savedFrame: savedTop4K,
+            currentFrame: CGRect(x: 1800, y: 1203, width: 528, height: 1084),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(resolvedTop, savedTop4K)
+
+        // 2. Saved frame on negative-X/Y left portrait monitor is preserved verbatim
+        let savedLeft = CGRect(x: -1080, y: -630, width: 1080, height: 630)
+        let resolvedLeft = InputAndAXEngine.resolveReturnFrame(
+            savedFrame: savedLeft,
+            currentFrame: CGRect(x: 1800, y: 1203, width: 528, height: 1084),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(resolvedLeft, savedLeft)
+
+        // 3. Untracked window on virtual display (savedFrame == nil) falls back cleanly to primary physical display
+        let untracked = InputAndAXEngine.resolveReturnFrame(
+            savedFrame: nil,
+            currentFrame: CGRect(x: 1800, y: 1203, width: 780, height: 620),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertTrue(InputAndAXEngine.isWindowFrameOnDisplay(untracked, displayBounds: primary))
+        XCTAssertFalse(InputAndAXEngine.isWindowFrameOnDisplay(untracked, displayBounds: virtualBounds))
+        XCTAssertGreaterThanOrEqual(untracked.minY, 38)
+        XCTAssertEqual(untracked.width, 780)
+        XCTAssertEqual(untracked.height, 620)
+
+        // 4. Corrupted savedFrame pointing inside virtualBounds is rejected in favor of primary physical display
+        let corruptedSaved = CGRect(x: 1800, y: 1203, width: 528, height: 1084)
+        let resolvedCorrupted = InputAndAXEngine.resolveReturnFrame(
+            savedFrame: corruptedSaved,
+            currentFrame: corruptedSaved,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertTrue(InputAndAXEngine.isWindowFrameOnDisplay(resolvedCorrupted, displayBounds: primary))
+        XCTAssertFalse(InputAndAXEngine.isWindowFrameOnDisplay(resolvedCorrupted, displayBounds: virtualBounds))
+        XCTAssertLessThanOrEqual(resolvedCorrupted.maxY, primary.maxY)
+
+        // 5. Unplugged original monitor falls back to primary display while clamping oversized dimensions
+        let unpluggedSaved = CGRect(x: 5000, y: -2000, width: 2560, height: 1440)
+        let resolvedUnplugged = InputAndAXEngine.resolveReturnFrame(
+            savedFrame: unpluggedSaved,
+            currentFrame: CGRect(x: 1800, y: 1203, width: 528, height: 1084),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: [primary],
+            primaryDisplayBounds: primary
+        )
+        XCTAssertTrue(InputAndAXEngine.isWindowFrameOnDisplay(resolvedUnplugged, displayBounds: primary))
+        XCTAssertLessThanOrEqual(resolvedUnplugged.width, primary.width - 48)
+        XCTAssertLessThanOrEqual(resolvedUnplugged.height, primary.height - 62)
+    }
+
+    func testSelectMacOSSnatchedWindowsToRestoreExcludesUserPulledAndSystemWindows() {
+        let hostPid: pid_t = 9999
+        let preConnect: [UInt32: (pid: pid_t, frame: CGRect)] = [
+            101: (pid: 11309, frame: CGRect(x: 1114, y: -1401, width: 780, height: 620)), // Lumen on Display 5
+            102: (pid: 33780, frame: CGRect(x: 242, y: -1387, width: 1711, height: 1184)), // Explicitly pulled
+            103: (pid: 604, frame: CGRect(x: -1080, y: -630, width: 1080, height: 630)), // Still on physical Display 4
+            104: (pid: hostPid, frame: CGRect(x: 200, y: 200, width: 500, height: 400)), // VelaHost itself (excluded)
+        ]
+
+        let candidates: [AutoFollowWindowCandidate] = [
+            // Window 101 was silently snatched by macOS WindowServer onto virtual display
+            AutoFollowWindowCandidate(
+                windowId: 101,
+                pid: 11309,
+                appName: "Lumen",
+                bundleId: "com.example.lumen",
+                bounds: CGRect(x: 1800, y: 1203, width: 780, height: 620),
+                isOnVirtualDisplay: true
+            ),
+            // Window 102 was explicitly pulled by Vela user -> MUST NOT be restored by anti-snatch guard
+            AutoFollowWindowCandidate(
+                windowId: 102,
+                pid: 33780,
+                appName: "Antigravity",
+                bundleId: "com.google.antigravity",
+                bounds: CGRect(x: 1800, y: 1203, width: 528, height: 1084),
+                isOnVirtualDisplay: true
+            ),
+            // Window 103 remained on its physical display
+            AutoFollowWindowCandidate(
+                windowId: 103,
+                pid: 604,
+                appName: "微信",
+                bundleId: "com.tencent.xinWeChat",
+                bounds: CGRect(x: -1080, y: -630, width: 1080, height: 630),
+                isOnVirtualDisplay: false
+            ),
+            // Window 104 belongs to VelaHost itself -> excluded
+            AutoFollowWindowCandidate(
+                windowId: 104,
+                pid: hostPid,
+                appName: "VelaHost",
+                bundleId: "app.vela.host",
+                bounds: CGRect(x: 1800, y: 1203, width: 500, height: 400),
+                isOnVirtualDisplay: true
+            ),
+            // Window 105 is newly created directly on virtual display (not in preConnect) -> untouched
+            AutoFollowWindowCandidate(
+                windowId: 105,
+                pid: 40000,
+                appName: "TextEdit",
+                bundleId: "com.apple.TextEdit",
+                bounds: CGRect(x: 1810, y: 1210, width: 500, height: 600),
+                isOnVirtualDisplay: true
+            ),
+        ]
+
+        let toRestore = WindowOrchestrator.selectMacOSSnatchedWindowsToRestore(
+            preConnectPhysicalFrames: preConnect,
+            currentCandidates: candidates,
+            explicitlyPulledWindowIds: [102],
+            hostPid: hostPid
+        )
+        XCTAssertEqual(toRestore.count, 1)
+        XCTAssertEqual(toRestore.first?.windowId, 101)
+        XCTAssertEqual(toRestore.first?.pid, 11309)
+        XCTAssertEqual(toRestore.first?.originalFrame, CGRect(x: 1114, y: -1401, width: 780, height: 620))
+    }
 }

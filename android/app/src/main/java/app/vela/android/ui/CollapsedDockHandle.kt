@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -57,12 +56,13 @@ import kotlin.math.roundToInt
  *    any touch immediately wakes it to full opacity.
  * 2. Draggable Edge Snap: long-press (`450ms`, `<12dp`) enters reposition drag with haptic tick
  *    and snaps to nearest edge safe zone (`Bottom`/`Top` `0.15..0.85`, `Left`/`Right` `0.20..0.75`),
- *    persisted separately for Portrait & Landscape. Applies `systemGestureExclusion()` on side edges.
+ *    persisted separately for Portrait & Landscape. Never applies `systemGestureExclusion()` on
+ *    side edges so Android 10+ horizontal edge-Back gestures remain 100% conflict-free.
  * 3. Tap (`<12dp`, `<400ms`): expands the Liquid Glass bottom dock.
  * 4. Along-edge swipe (`>36dp`): switches desktop Space (`onSwitchSpace`).
- * 5. Inward swipe + 1:1 relative horizontal thumb scrub + release: reveals the full-screen
- *    [QuickSwitcherOverlay] anchored at the active screen, gliding 1:1 with finger displacement
- *    in both Portrait and Landscape; sliding back toward the edge cancels cleanly.
+ * 5. Inward swipe on horizontal edges (`Bottom`/`Top`) + 1:1 relative horizontal thumb scrub + release:
+ *    reveals the full-screen [QuickSwitcherOverlay] anchored at the active screen, gliding 1:1 with
+ *    finger displacement in both Portrait and Landscape; sliding back toward the edge cancels cleanly.
  */
 @Composable
 fun CollapsedDockHandleLayer(
@@ -198,12 +198,6 @@ fun CollapsedDockHandleLayer(
         }
         val scrubStepPx = thresholds.scrubStepPx(isLandscape)
 
-        val sideExclusionModifier = if (latestAnchor.edge.isVerticalEdge) {
-            Modifier.systemGestureExclusion()
-        } else {
-            Modifier
-        }
-
         Box(
             modifier = Modifier
                 .offset {
@@ -218,7 +212,6 @@ fun CollapsedDockHandleLayer(
                     laidOutOriginY = pos.y
                 }
                 .size(width = hitW, height = hitH)
-                .then(sideExclusionModifier)
                 .alpha(handleAlpha)
                 .scale(handleScale)
                 .semantics { contentDescription = "展开工具栏或快速切换" }

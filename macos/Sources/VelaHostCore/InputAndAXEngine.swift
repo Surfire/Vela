@@ -210,6 +210,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     /// Tracks original display frame of windows pulled onto the phone virtual display so we can restore cleanly.
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
+    /// Fallback snapshot of physical-display frames captured before virtual display creation so
+    /// macOS-migrated or manually-moved windows still return to their exact prior physical display.
+    private var preConnectPhysicalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
     /// Per-window generation tokens cancelling overlapping pull/restore delayed timers cleanly.
     public let windowGenerations = WindowOperationGenerationTracker()
     private var virtualCursorPos: CGPoint = .zero
@@ -2464,8 +2467,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard AXIsProcessTrusted() else { return }
         axQueue.async {
             guard let info = self.windowInfoSnapshot(windowId: windowId) else { return }
-            let center = CGPoint(x: info.frame.midX, y: info.frame.midY)
-            let isInsideVirtual = virtualBounds.width > 0 && virtualBounds.height > 0 && virtualBounds.contains(center)
+            let isInsideVirtual = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
 
             if !isInsideVirtual {
                 self.pullWindowOnAxQueue(windowId: windowId, virtualBounds: virtualBounds)
@@ -2536,6 +2538,101 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return displayBounds.contains(topLeftAnchor)
     }
 
+    /// Resolves a guaranteed physical-display target frame for returning a window off the virtual display.
+    /// - Preserves `savedFrame` verbatim whenever it is anchored inside any active physical display
+    ///   (including negative-X / negative-Y secondary monitors) and NOT on `virtualBounds`.
+    /// - Otherwise (untracked window, macOS-snatched window, or original monitor unplugged), computes
+    ///   a clean centered frame inside the primary physical display's usable bounds (below menu bar).
+    public static func resolveReturnFrame(
+        savedFrame: CGRect?,
+        currentFrame: CGRect,
+        virtualBounds: CGRect?,
+        physicalDisplayBounds: [CGRect],
+        primaryDisplayBounds: CGRect
+    ) -> CGRect {
+        let vBounds = virtualBounds ?? .zero
+        let hasValidVirtual = vBounds.width > 1 && vBounds.height > 1
+        if let saved = savedFrame,
+           saved.width >= 120,
+           saved.height >= 80,
+           !(hasValidVirtual && isWindowFrameOnDisplay(saved, displayBounds: vBounds)),
+           physicalDisplayBounds.contains(where: { isWindowFrameOnDisplay(saved, displayBounds: $0) }) {
+            return saved
+        }
+
+        let targetDisplay: CGRect
+        if primaryDisplayBounds.width > 1 && primaryDisplayBounds.height > 1
+            && !(hasValidVirtual && primaryDisplayBounds == vBounds) {
+            targetDisplay = primaryDisplayBounds
+        } else if let firstPhysical = physicalDisplayBounds.first(where: {
+            $0.width > 1 && $0.height > 1 && !(hasValidVirtual && $0 == vBounds)
+        }) {
+            targetDisplay = firstPhysical
+        } else {
+            targetDisplay = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        }
+
+        let topInset: CGFloat = 38
+        let sideMargin: CGFloat = 24
+        let bottomMargin: CGFloat = 24
+        let usableW = max(200, targetDisplay.width - sideMargin * 2)
+        let usableH = max(160, targetDisplay.height - topInset - bottomMargin)
+
+        let preferredSize: CGSize
+        if let saved = savedFrame, saved.width >= 120, saved.height >= 80 {
+            preferredSize = saved.size
+        } else {
+            preferredSize = currentFrame.size
+        }
+        let w = min(max(preferredSize.width, 160), usableW)
+        let h = min(max(preferredSize.height, 120), usableH)
+        let x = targetDisplay.minX + sideMargin + max(0, (usableW - w) * 0.5)
+        let y = targetDisplay.minY + topInset + max(0, (usableH - h) * 0.5)
+        return CGRect(x: floor(x), y: floor(y), width: floor(w), height: floor(h))
+    }
+
+    private static func activePhysicalDisplayBounds(excludingVirtualBounds virtualBounds: CGRect?) -> (all: [CGRect], primary: CGRect) {
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        if count > 0 {
+            CGGetActiveDisplayList(count, &displays, &count)
+        }
+        let vBounds = virtualBounds ?? .zero
+        let hasValidVirtual = vBounds.width > 1 && vBounds.height > 1
+        let mainID = CGMainDisplayID()
+        let mainBounds = CGDisplayBounds(mainID)
+        let physical: [CGRect] = displays.prefix(Int(count)).compactMap { did in
+            let b = CGDisplayBounds(did)
+            guard b.width > 1 && b.height > 1 else { return nil }
+            if hasValidVirtual && b == vBounds { return nil }
+            return b
+        }
+        let primary = (mainBounds.width > 1 && mainBounds.height > 1 && !(hasValidVirtual && mainBounds == vBounds))
+            ? mainBounds
+            : (physical.first ?? CGRect(x: 0, y: 0, width: 1440, height: 900))
+        return (physical, primary)
+    }
+
+    public func recordPreConnectPhysicalFrames(_ frames: [UInt32: (pid: pid_t, frame: CGRect)]) {
+        stateLock.lock()
+        preConnectPhysicalFrames = frames
+        stateLock.unlock()
+    }
+
+    public func clearPreConnectPhysicalFrames() {
+        stateLock.lock()
+        preConnectPhysicalFrames.removeAll()
+        stateLock.unlock()
+    }
+
+    public func pulledWindowIds() -> Set<UInt32> {
+        stateLock.lock()
+        let ids = Set(pulledWindowOriginalFrames.keys)
+        stateLock.unlock()
+        return ids
+    }
+
     private func setAXPosition(_ win: AXUIElement, _ point: CGPoint) {
         var pt = point
         if let val = AXValueCreate(.cgPoint, &pt) {
@@ -2570,7 +2667,22 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
         stateLock.lock()
         if pulledWindowOriginalFrames[windowId] == nil {
-            pulledWindowOriginalFrames[windowId] = (info.pid, info.frame)
+            if !Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds) {
+                pulledWindowOriginalFrames[windowId] = (info.pid, info.frame)
+            } else if let preConnect = preConnectPhysicalFrames[windowId],
+                      !Self.isWindowFrameOnDisplay(preConnect.frame, displayBounds: virtualBounds) {
+                pulledWindowOriginalFrames[windowId] = preConnect
+            } else {
+                let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: virtualBounds)
+                let fallback = Self.resolveReturnFrame(
+                    savedFrame: nil,
+                    currentFrame: info.frame,
+                    virtualBounds: virtualBounds,
+                    physicalDisplayBounds: phys.all,
+                    primaryDisplayBounds: phys.primary
+                )
+                pulledWindowOriginalFrames[windowId] = (info.pid, fallback)
+            }
         }
         stateLock.unlock()
 
@@ -2689,50 +2801,192 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return ok
     }
 
-    public func returnWindow(_ windowId: UInt32) {
+    public func returnWindow(_ windowId: UInt32, virtualBounds: CGRect? = nil) {
         stateLock.lock()
         let saved = pulledWindowOriginalFrames.removeValue(forKey: windowId)
+        let preConnect = preConnectPhysicalFrames[windowId]
         stateLock.unlock()
-        guard let saved else { return }
-        restoreWindow(windowId: windowId, pid: saved.pid, originalFrame: saved.frame)
+
+        let preferredSaved = saved ?? preConnect
+        let liveSnapshot = windowInfoSnapshot(windowId: windowId)
+        guard let pid = preferredSaved?.pid ?? liveSnapshot?.pid else { return }
+        let curFrame = liveSnapshot?.frame ?? preferredSaved?.frame ?? CGRect(x: 0, y: 0, width: 960, height: 700)
+        let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: virtualBounds)
+        let targetFrame = Self.resolveReturnFrame(
+            savedFrame: preferredSaved?.frame,
+            currentFrame: curFrame,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: phys.all,
+            primaryDisplayBounds: phys.primary
+        )
+        VelaDiagnosticLog.log("window", "Returning windowId=\(windowId) tracked=\(saved != nil) to (\(Int(targetFrame.minX)),\(Int(targetFrame.minY)),\(Int(targetFrame.width))x\(Int(targetFrame.height)))")
+        restoreWindow(windowId: windowId, pid: pid, originalFrame: targetFrame, virtualBounds: virtualBounds)
     }
 
-    public func returnAllPulledWindows(synchronous: Bool = false) {
+    public func restoreWindowToFrame(
+        windowId: UInt32,
+        pid: pid_t,
+        targetFrame: CGRect,
+        virtualBounds: CGRect? = nil
+    ) {
+        let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: virtualBounds)
+        let curFrame = windowInfoSnapshot(windowId: windowId)?.frame ?? targetFrame
+        let safeTarget = Self.resolveReturnFrame(
+            savedFrame: targetFrame,
+            currentFrame: curFrame,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: phys.all,
+            primaryDisplayBounds: phys.primary
+        )
+        VelaDiagnosticLog.log("window", "Restoring macOS-migrated windowId=\(windowId) to (\(Int(safeTarget.minX)),\(Int(safeTarget.minY)),\(Int(safeTarget.width))x\(Int(safeTarget.height)))")
+        restoreWindow(windowId: windowId, pid: pid, originalFrame: safeTarget, virtualBounds: virtualBounds)
+    }
+
+    public func returnAllPulledWindows(virtualBounds: CGRect? = nil, synchronous: Bool = false) {
         stateLock.lock()
-        let all = pulledWindowOriginalFrames
+        let tracked = pulledWindowOriginalFrames
         pulledWindowOriginalFrames.removeAll()
+        let preConnect = preConnectPhysicalFrames
         stateLock.unlock()
-        guard !all.isEmpty else { return }
+
+        let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: virtualBounds)
+        var targets: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
+        targets.reserveCapacity(tracked.count + 4)
+
+        for (windowId, saved) in tracked {
+            let curFrame = windowInfoSnapshot(windowId: windowId)?.frame ?? saved.frame
+            let resolved = Self.resolveReturnFrame(
+                savedFrame: saved.frame,
+                currentFrame: curFrame,
+                virtualBounds: virtualBounds,
+                physicalDisplayBounds: phys.all,
+                primaryDisplayBounds: phys.primary
+            )
+            targets[windowId] = (saved.pid, resolved)
+        }
+
+        // Also evacuate any untracked user windows currently sitting on the virtual display
+        // (e.g. macOS WindowServer display-persistence auto-migrations, manually dragged windows,
+        // or windows left across a host restart) so disconnect/returnAll never strands a window.
+        if let vBounds = virtualBounds, vBounds.width > 1 && vBounds.height > 1 {
+            let hostPid = ProcessInfo.processInfo.processIdentifier
+            let candidates = WindowOrchestrator.captureOnScreenWindowCandidates(virtualBounds: vBounds)
+            for candidate in candidates {
+                guard candidate.windowId != 0,
+                      candidate.isOnVirtualDisplay,
+                      targets[candidate.windowId] == nil,
+                      candidate.bounds.width >= 120,
+                      candidate.bounds.height >= 80,
+                      !WindowOrchestrator.isExcludedAutoFollowWindow(
+                          pid: candidate.pid,
+                          hostPid: hostPid,
+                          bundleId: candidate.bundleId,
+                          appName: candidate.appName
+                      ) else {
+                    continue
+                }
+                let fallbackSaved = preConnect[candidate.windowId]?.frame
+                let resolved = Self.resolveReturnFrame(
+                    savedFrame: fallbackSaved,
+                    currentFrame: candidate.bounds,
+                    virtualBounds: vBounds,
+                    physicalDisplayBounds: phys.all,
+                    primaryDisplayBounds: phys.primary
+                )
+                targets[candidate.windowId] = (candidate.pid, resolved)
+            }
+        }
+
+        guard !targets.isEmpty else { return }
+        VelaDiagnosticLog.log("window", "Returning all windows count=\(targets.count) tracked=\(tracked.count) sync=\(synchronous)")
+
         if synchronous {
             guard AXIsProcessTrusted() else {
-                for (windowId, _) in all {
+                for windowId in targets.keys {
                     _ = nextWindowGeneration(for: windowId)
                 }
                 return
             }
-            let gens = all.keys.map { ($0, nextWindowGeneration(for: $0)) }
+            let gens = targets.keys.map { ($0, nextWindowGeneration(for: $0)) }
             let genMap = Dictionary(uniqueKeysWithValues: gens)
             axQueue.sync {
-                for (windowId, saved) in all {
+                // Step 1: Pre-shrink windows taller/wider than target display before moving across displays
+                // so short secondary monitors never reject a tall portrait virtual-display window.
+                var didPreShrink = false
+                for (windowId, target) in targets {
                     guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
                     let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
-                    guard let win = self.findAXWindow(pid: saved.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
+                    guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
                     if let cur = currentFrame,
-                       cur.width > saved.frame.width + 2 || cur.height > saved.frame.height + 2 {
+                       cur.width > target.frame.width + 2 || cur.height > target.frame.height + 2 {
                         self.setAXSize(win, CGSize(
-                            width: min(cur.width, saved.frame.width),
-                            height: min(cur.height, saved.frame.height)
+                            width: min(cur.width, target.frame.width),
+                            height: min(cur.height, target.frame.height)
                         ))
+                        didPreShrink = true
                     }
-                    self.setAXPosition(win, saved.frame.origin)
-                    self.setAXSize(win, saved.frame.size)
-                    self.setAXPosition(win, saved.frame.origin)
+                }
+                if didPreShrink {
+                    Thread.sleep(forTimeInterval: 0.04)
+                }
+
+                // Step 2 (t=0ms): Move position off virtual display first
+                for (windowId, target) in targets {
+                    guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
+                    let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
+                    guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
+                    self.setAXPosition(win, target.frame.origin)
+                }
+
+                // Step 3 (t=+80ms): Restore size after target app settles scale/display transition
+                Thread.sleep(forTimeInterval: 0.08)
+                for (windowId, target) in targets {
+                    guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
+                    let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
+                    guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
+                    self.setAXSize(win, target.frame.size)
+                }
+
+                // Step 4 (t=+160ms): Final position anchor to counter Qt6/WeChat/Electron stale-origin bounce
+                Thread.sleep(forTimeInterval: 0.08)
+                for (windowId, target) in targets {
+                    guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
+                    let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
+                    guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
+                    self.setAXPosition(win, target.frame.origin)
+                }
+
+                // Step 5: Bounded verification before CGVirtualDisplay teardown so WindowServer commits
+                // the cross-display move and never records a stranded window on Vela Display.
+                if let vBounds = virtualBounds, vBounds.width > 1 && vBounds.height > 1 {
+                    var retried = false
+                    for tick in 0..<8 {
+                        let stranded = targets.filter { (windowId, _) in
+                            guard let cur = self.windowInfoSnapshot(windowId: windowId)?.frame else { return false }
+                            return Self.isWindowFrameOnDisplay(cur, displayBounds: vBounds)
+                        }
+                        if stranded.isEmpty {
+                            break
+                        }
+                        if tick == 2 && !retried {
+                            retried = true
+                            for (windowId, target) in stranded {
+                                guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
+                                let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
+                                guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
+                                self.setAXPosition(win, target.frame.origin)
+                                self.setAXSize(win, target.frame.size)
+                                self.setAXPosition(win, target.frame.origin)
+                            }
+                        }
+                        Thread.sleep(forTimeInterval: 0.04)
+                    }
                 }
             }
             return
         }
-        for (windowId, saved) in all {
-            restoreWindow(windowId: windowId, pid: saved.pid, originalFrame: saved.frame)
+        for (windowId, target) in targets {
+            restoreWindow(windowId: windowId, pid: target.pid, originalFrame: target.frame, virtualBounds: virtualBounds)
         }
     }
 
@@ -2746,7 +3000,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func restoreWindow(windowId: UInt32, pid: pid_t, originalFrame: CGRect) {
+    private func restoreWindow(
+        windowId: UInt32,
+        pid: pid_t,
+        originalFrame: CGRect,
+        virtualBounds: CGRect? = nil
+    ) {
         let gen = nextWindowGeneration(for: windowId)
         guard AXIsProcessTrusted() else { return }
         axQueue.async { [weak self] in
@@ -2754,29 +3013,68 @@ public final class InputAndAXEngine: @unchecked Sendable {
             let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
             guard let win = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: currentFrame) else { return }
 
-            // Spaced POS -> 80ms -> SIZE -> 80ms -> POS so both tall-portrait->short-landscape
-            // and Qt6/WeChat 2x->1x returns land cleanly without stale-origin bounce.
+            // Pre-shrink before cross-display move if taller/wider than target display; wait 40ms
+            // when shrinking so short target displays accept the initial AXPosition cleanly.
+            var preShrinkDelay: TimeInterval = 0
             if let cur = currentFrame,
                cur.width > originalFrame.width + 2 || cur.height > originalFrame.height + 2 {
                 self.setAXSize(win, CGSize(
                     width: min(cur.width, originalFrame.width),
                     height: min(cur.height, originalFrame.height)
                 ))
+                preShrinkDelay = 0.04
             }
-            self.setAXPosition(win, originalFrame.origin)
 
-            self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            let runSpacedRestore: @Sendable () -> Void = { [weak self] in
                 guard let self, self.isCurrentWindowGeneration(gen, for: windowId) else { return }
-                let cur2 = self.windowInfoSnapshot(windowId: windowId)?.frame
-                guard let win2 = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: cur2) else { return }
-                self.setAXSize(win2, originalFrame.size)
+                let cur1 = self.windowInfoSnapshot(windowId: windowId)?.frame
+                guard let win1 = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: cur1) else { return }
+                self.setAXPosition(win1, originalFrame.origin)
 
                 self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                     guard let self, self.isCurrentWindowGeneration(gen, for: windowId) else { return }
-                    let cur3 = self.windowInfoSnapshot(windowId: windowId)?.frame
-                    guard let win3 = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: cur3) else { return }
-                    self.setAXPosition(win3, originalFrame.origin)
+                    let cur2 = self.windowInfoSnapshot(windowId: windowId)?.frame
+                    guard let win2 = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: cur2) else { return }
+                    self.setAXSize(win2, originalFrame.size)
+
+                    self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                        guard let self, self.isCurrentWindowGeneration(gen, for: windowId) else { return }
+                        let cur3 = self.windowInfoSnapshot(windowId: windowId)?.frame
+                        guard let win3 = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: cur3) else { return }
+                        self.setAXPosition(win3, originalFrame.origin)
+
+                        // Verification pass at +160ms (mirrors pullWindow Step 4): retry once if
+                        // the window bounced back onto the virtual display or missed its target origin.
+                        self.axQueue.asyncAfter(deadline: .now() + 0.16) { [weak self] in
+                            guard let self,
+                                  self.isCurrentWindowGeneration(gen, for: windowId),
+                                  let post = self.windowInfoSnapshot(windowId: windowId),
+                                  let finalWin = self.findAXWindow(pid: post.pid, windowId: windowId, nearFrame: post.frame) else { return }
+                            let stillOnVirtual = virtualBounds.map {
+                                $0.width > 1 && $0.height > 1 && Self.isWindowFrameOnDisplay(post.frame, displayBounds: $0)
+                            } ?? false
+                            let originDrifted = abs(post.frame.origin.x - originalFrame.origin.x) > 48
+                                || abs(post.frame.origin.y - originalFrame.origin.y) > 48
+                            if stillOnVirtual || originDrifted {
+                                self.setAXPosition(finalWin, originalFrame.origin)
+                                self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                                    guard let self,
+                                          self.isCurrentWindowGeneration(gen, for: windowId),
+                                          let curRetry = self.windowInfoSnapshot(windowId: windowId)?.frame,
+                                          let retryWin = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: curRetry) else { return }
+                                    self.setAXSize(retryWin, originalFrame.size)
+                                    self.setAXPosition(retryWin, originalFrame.origin)
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+
+            if preShrinkDelay > 0 {
+                self.axQueue.asyncAfter(deadline: .now() + preShrinkDelay, execute: runSpacedRestore)
+            } else {
+                runSpacedRestore()
             }
         }
     }
