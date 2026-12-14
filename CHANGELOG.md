@@ -5,6 +5,20 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0-rc.6] - 2026-12-14
+
+> **根治国内更新检查被 jsDelivr 旧缓存抢跑导致检测不到新版本（预发布候选版）**——完整包含 `v0.7.0-rc.1` 触控板手势 2.0 / 后台保活、`v0.7.0-rc.2` 全手柄 + 虚拟手柄 + 震动、`v0.7.0-rc.3` 修饰键粘滞修复、`v0.7.0-rc.4` Android 边缘返回归还 + macOS 虚拟副屏窗口归位/防抢占修复，以及 `v0.7.0-rc.5` 外网 5G + TUN 远程锁屏解锁 `early eof` 根治。
+
+### Fixed
+
+- **Core / Android / macOS / Windows：根治 jsDelivr 陈旧缓存抢跑导致无法检测到新版本（#24）**：
+  - 从 `core/vela-domain`、Android、macOS 与 Windows 主动轮询的 CDN 列表（`UPDATE_FEED_CDN_BASES` / `updateFeedCDNBases`）中移除 `purge.jsdelivr.net` 无法清除的 `gcore.jsdelivr.net`（此前长期滞留在 5+ 小时前的旧版本 `0.7.0-rc.2`），仅主动轮询可刷新节点（`fastly.jsdelivr.net`、`cdn.jsdelivr.net`），同时保留安全白名单兼容。
+  - 三端更新竞速从「先到先赢、立即取消其余请求」升级为「**权威直连优先 + 最高 SemVer 胜出**」：GitHub 直连成功直接作为权威源收尾；CDN 返回旧版本（`<= 当前版本`）时绝不提前取消直连和其它节点；CDN 返回新版本时给予 `1.5s` 聚合宽限窗，让更新鲜的直连或兄弟节点按 `(SemVer, versionCode/build)` 胜出。
+  - 当直连不可达且所有 CDN 节点均疑似返回陈旧版本（`<= 当前版本`）时，自动补探 Tier-3 Ed25519 签名镜像（直连 `raw.githubusercontent.com/Surfire/Vela/update-feed/`）并取最高已验签版本。
+  - 更新清单与签名 HTTP 请求统一禁缓存（Android `useCaches = false` + `Cache-Control: no-cache`、macOS `.reloadIgnoringLocalCacheData` + `Cache-Control: no-cache`、Windows `WINHTTP_FLAG_REFRESH`）；所有 Ed25519 / 源站白名单安全错误继续严格 fail-closed。
+
+---
+
 ## [0.7.0-rc.5] - 2026-12-14
 
 > **根治外网 5G + FlClash/Clash TUN 远程锁屏解锁 `RFB 通信中断: early eof`（预发布候选版）**——完整包含 `v0.7.0-rc.1` 触控板手势 2.0 / 后台保活、`v0.7.0-rc.2` 全手柄 + 虚拟手柄 + 震动、`v0.7.0-rc.3` 修饰键粘滞修复与 `v0.7.0-rc.4` Android 边缘返回归还 + macOS 虚拟副屏窗口归位/防抢占修复。
