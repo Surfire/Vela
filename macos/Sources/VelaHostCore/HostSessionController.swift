@@ -123,6 +123,7 @@ public final class HostSessionController: @unchecked Sendable {
     private var lastLeftDownPoint: CGPoint?
     private var pendingWindowReturnItem: DispatchWorkItem?
     private var autoFollowWorkItem: DispatchWorkItem?
+    private var antiSnatchWorkItems: [DispatchWorkItem] = []
     private let unlockAssertionLock = NSLock()
     private var unlockDisplayAssertionID: IOPMAssertionID = 0
     private var unlockDisplayAssertionTimer: DispatchWorkItem?
@@ -269,6 +270,8 @@ public final class HostSessionController: @unchecked Sendable {
         autoFollowWorkItem?.cancel()
         pendingWindowReturnItem?.cancel()
         warmPauseTeardownItem?.cancel()
+        for item in antiSnatchWorkItems { item.cancel() }
+        antiSnatchWorkItems.removeAll()
         usbAdbWatcher.stop()
         cursorTracker.stop()
         clipboardSync?.stopMonitoring()
@@ -290,7 +293,8 @@ public final class HostSessionController: @unchecked Sendable {
             }
             _ = sem.wait(timeout: .now() + 2.0)
         }
-        inputEngine.returnAllPulledWindows(synchronous: true)
+        let virtualBoundsForDeinit = displayManager.displayID.map { CGDisplayBounds($0) }
+        inputEngine.returnAllPulledWindows(virtualBounds: virtualBoundsForDeinit, synchronous: true)
         displayManager.teardownNow()
         workspaceProfileStore.flush()
 
@@ -567,6 +571,7 @@ public final class HostSessionController: @unchecked Sendable {
             self.cancelWarmPauseTeardown()
             self.autoFollowWorkItem?.cancel()
             self.autoFollowWorkItem = nil
+            self.cancelAntiSnatchChecks()
             self.pendingWindowReturnItem?.cancel()
             self.pendingWindowReturnItem = nil
             self.currentClientDeviceKey = nil
@@ -581,11 +586,29 @@ public final class HostSessionController: @unchecked Sendable {
             self.inputEngine.resetPressedButtons()
             _ = self.capturePipeline?.enqueueStop()
             if self.autoReturnPulledWindows {
-                self.inputEngine.returnAllPulledWindows()
+                self.inputEngine.returnAllPulledWindows(
+                    virtualBounds: self.activeVirtualDisplayBounds(),
+                    synchronous: true
+                )
             }
             self.displayManager.teardownNow()
+            self.inputEngine.clearPreConnectPhysicalFrames()
             self.updateCachedDisplayBounds()
             self.onStatusChange?(nil)
+        }
+    }
+
+    public func returnAllWindowsNow() {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            self.inputEngine.returnAllPulledWindows(
+                virtualBounds: self.activeVirtualDisplayBounds(),
+                synchronous: false
+            )
+            self.scheduleWindowListRefresh()
+            self.workQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.sendWindowListAndMissingIcons()
+            }
         }
     }
 
@@ -594,8 +617,9 @@ public final class HostSessionController: @unchecked Sendable {
         cursorTracker.stop()
         cancelWarmPauseTeardown()
         _ = capturePipeline?.enqueueStop()
-        inputEngine.returnAllPulledWindows(synchronous: true)
+        inputEngine.returnAllPulledWindows(virtualBounds: activeVirtualDisplayBounds(), synchronous: true)
         displayManager.teardownNow()
+        inputEngine.clearPreConnectPhysicalFrames()
         updateCachedDisplayBounds()
     }
 
@@ -606,6 +630,7 @@ public final class HostSessionController: @unchecked Sendable {
         autoFollowWorkItem = nil
         workQueue.async { [weak self] in
             self?.cancelWarmPauseTeardown()
+            self?.cancelAntiSnatchChecks()
         }
         usbAdbWatcher.stop()
         cursorTracker.stop()
@@ -624,8 +649,9 @@ public final class HostSessionController: @unchecked Sendable {
         }
         // Synchronously restore pulled windows on axQueue BEFORE tearing down CGVirtualDisplay
         // so CLI Ctrl+C / app exit never strands windows on a vanishing display.
-        inputEngine.returnAllPulledWindows(synchronous: true)
+        inputEngine.returnAllPulledWindows(virtualBounds: activeVirtualDisplayBounds(), synchronous: true)
         displayManager.teardownNow()
+        inputEngine.clearPreConnectPhysicalFrames()
         updateCachedDisplayBounds()
         workspaceProfileStore.flush()
         let (handleToStop, boxPtrToRelease): (OpaquePointer?, UnsafeMutableRawPointer?) = serverHandleLock.withLock {
@@ -773,6 +799,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.sendVideoDropKeyframeLock.withLock { $0 = 0 }
                 self.autoFollowWorkItem?.cancel()
                 self.autoFollowWorkItem = nil
+                self.cancelAntiSnatchChecks()
                 self.currentClientDeviceKey = nil
                 self.restoredSavedWorkspaceProfile = false
                 self.windowOrchestrator.resetSessionState(clearIconCache: false)
@@ -791,11 +818,15 @@ public final class HostSessionController: @unchecked Sendable {
                     VelaDiagnosticLog.log("session", "Client cleanly disconnected: \(remote); tearing down virtual display")
                     if shouldAutoReturn {
                         print("[vela-host] Client cleanly disconnected: \(remote) (returning pulled windows & tearing down virtual display immediately)")
-                        self.inputEngine.returnAllPulledWindows(synchronous: true)
+                        self.inputEngine.returnAllPulledWindows(
+                            virtualBounds: self.activeVirtualDisplayBounds(),
+                            synchronous: true
+                        )
                     } else {
                         print("[vela-host] Client cleanly disconnected: \(remote) (tearing down virtual display immediately)")
                     }
                     self.displayManager.teardownNow()
+                    self.inputEngine.clearPreConnectPhysicalFrames()
                     self.updateCachedDisplayBounds()
                 } else {
                     VelaDiagnosticLog.log("session", level: "WARN", "Client disconnected unexpectedly: \(remote); scheduling lazy virtual display teardown (20s)")
@@ -804,7 +835,10 @@ public final class HostSessionController: @unchecked Sendable {
                         self.pendingWindowReturnItem?.cancel()
                         let returnItem = DispatchWorkItem { [weak self] in
                             print("[vela-host] Reconnect grace elapsed; returning pulled windows to physical displays")
-                            self?.inputEngine.returnAllPulledWindows()
+                            self?.inputEngine.returnAllPulledWindows(
+                                virtualBounds: self?.activeVirtualDisplayBounds(),
+                                synchronous: false
+                            )
                         }
                         self.pendingWindowReturnItem = returnItem
                         self.workQueue.asyncAfter(deadline: .now() + 15.0, execute: returnItem)
@@ -814,9 +848,16 @@ public final class HostSessionController: @unchecked Sendable {
                     self.displayManager.scheduleLazyTeardown(
                         afterSeconds: 20,
                         beforeTeardown: { [weak self] in
-                            self?.inputEngine.returnAllPulledWindows(synchronous: true)
+                            guard let self else { return }
+                            if self.autoReturnPulledWindows {
+                                self.inputEngine.returnAllPulledWindows(
+                                    virtualBounds: self.activeVirtualDisplayBounds(),
+                                    synchronous: true
+                                )
+                            }
                         },
                         afterTeardown: { [weak self] in
+                            self?.inputEngine.clearPreConnectPhysicalFrames()
                             self?.updateCachedDisplayBounds()
                         }
                     )
@@ -1191,6 +1232,7 @@ public final class HostSessionController: @unchecked Sendable {
             self.sessionGeneration &+= 1
             self.autoFollowWorkItem?.cancel()
             self.autoFollowWorkItem = nil
+            self.cancelAntiSnatchChecks()
             self.windowOrchestrator.resetSessionState(clearIconCache: true)
 
             // Restore per-device adaptive workspace profile keyed by stable `clientId` (falling back
@@ -1559,12 +1601,18 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .returnWindow(wid):
-            inputEngine.returnWindow(wid)
+            inputEngine.returnWindow(wid, virtualBounds: activeVirtualDisplayBounds())
             scheduleWindowListRefresh()
+            workQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.sendWindowListAndMissingIcons()
+            }
 
         case .returnAllWindows:
-            inputEngine.returnAllPulledWindows()
+            inputEngine.returnAllPulledWindows(virtualBounds: activeVirtualDisplayBounds(), synchronous: false)
             scheduleWindowListRefresh()
+            workQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.sendWindowListAndMissingIcons()
+            }
 
         case let .focusWindow(wid):
             guard activeDisplayTargetId == "virtual", displayManager.displayID != nil else { return }
@@ -1843,8 +1891,14 @@ public final class HostSessionController: @unchecked Sendable {
             self.pendingWindowReturnItem = nil
             self.autoFollowWorkItem?.cancel()
             self.autoFollowWorkItem = nil
+            self.cancelAntiSnatchChecks()
             self.releaseUnlockDisplayAwakeAssertion()
-            self.inputEngine.returnAllPulledWindows(synchronous: true)
+            if self.autoReturnPulledWindows {
+                self.inputEngine.returnAllPulledWindows(
+                    virtualBounds: self.activeVirtualDisplayBounds(),
+                    synchronous: true
+                )
+            }
         }
     }
 
@@ -1970,7 +2024,66 @@ public final class HostSessionController: @unchecked Sendable {
     private func seedKnownWindowsSnapshot() {
         let virtualBounds = displayManager.currentBounds
         let candidates = WindowOrchestrator.captureOnScreenWindowCandidates(virtualBounds: virtualBounds)
-        windowOrchestrator.seedKnownWindows(candidates.map(\.windowId))
+        windowOrchestrator.mergeKnownWindows(candidates.map(\.windowId))
+    }
+
+    internal func activeVirtualDisplayBounds() -> CGRect? {
+        guard let vd = displayManager.displayID else { return nil }
+        let b = CGDisplayBounds(vd)
+        return (b.width > 1 && b.height > 1) ? b : nil
+    }
+
+    private func cancelAntiSnatchChecks() {
+        for item in antiSnatchWorkItems {
+            item.cancel()
+        }
+        antiSnatchWorkItems.removeAll()
+    }
+
+    private func scheduleMacOSWindowSnatchGuard(
+        preConnectFrames: [UInt32: (pid: pid_t, frame: CGRect)],
+        generation: UInt64
+    ) {
+        cancelAntiSnatchChecks()
+        guard !preConnectFrames.isEmpty else { return }
+        let delays: [TimeInterval] = [0.25, 0.80]
+        for delay in delays {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self,
+                      self.isClientConnected,
+                      self.sessionGeneration == generation,
+                      !Self.isScreenLocked(),
+                      self.activeDisplayTargetId == "virtual",
+                      let vBounds = self.activeVirtualDisplayBounds() else { return }
+                // Never interfere if the local physical Mac user is currently dragging a window.
+                if CGEventSource.buttonState(.hidSystemState, button: .left) {
+                    return
+                }
+                let candidates = WindowOrchestrator.captureOnScreenWindowCandidates(virtualBounds: vBounds)
+                let snatched = WindowOrchestrator.selectMacOSSnatchedWindowsToRestore(
+                    preConnectPhysicalFrames: preConnectFrames,
+                    currentCandidates: candidates,
+                    explicitlyPulledWindowIds: self.inputEngine.pulledWindowIds()
+                )
+                guard !snatched.isEmpty else { return }
+                for win in snatched {
+                    print("[vela-host] Restoring macOS-migrated window #\(win.windowId) back to physical display")
+                    self.inputEngine.restoreWindowToFrame(
+                        windowId: win.windowId,
+                        pid: win.pid,
+                        targetFrame: win.originalFrame,
+                        virtualBounds: vBounds
+                    )
+                }
+                self.scheduleWindowListRefresh()
+                self.workQueue.asyncAfter(deadline: .now() + 0.50) { [weak self] in
+                    guard let self, self.isClientConnected, self.sessionGeneration == generation else { return }
+                    self.sendWindowListAndMissingIcons()
+                }
+            }
+            antiSnatchWorkItems.append(item)
+            workQueue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
     }
 
     private func baselineKnownWindowsIfRemoteWasIdle() {
@@ -2502,6 +2615,17 @@ public final class HostSessionController: @unchecked Sendable {
             return phys
         }
         if normalized == "virtual" || allowVirtualFallback {
+            let virtualWasOffline = (displayManager.displayID == nil)
+            let preConnectFrames: [UInt32: (pid: pid_t, frame: CGRect)]
+            if virtualWasOffline && !Self.isScreenLocked() {
+                preConnectFrames = WindowOrchestrator.capturePhysicalWindowFrames()
+                if !preConnectFrames.isEmpty {
+                    inputEngine.recordPreConnectPhysicalFrames(preConnectFrames)
+                    windowOrchestrator.mergeKnownWindows(Array(preConnectFrames.keys))
+                }
+            } else {
+                preConnectFrames = [:]
+            }
             if let vd = displayManager.ensureDisplay(
                 physWidth: virtualSpec.width,
                 physHeight: virtualSpec.height,
@@ -2511,6 +2635,12 @@ public final class HostSessionController: @unchecked Sendable {
                 placement: displayPlacement
             ) {
                 VelaDiagnosticLog.log("display", "Virtual display ready displayID=\(vd.0) \(vd.1)x\(vd.2) @\(vd.3)x \(virtualSpec.orientation.rawValue)")
+                if virtualWasOffline && !preConnectFrames.isEmpty {
+                    scheduleMacOSWindowSnatchGuard(
+                        preConnectFrames: preConnectFrames,
+                        generation: self.sessionGeneration
+                    )
+                }
                 return (
                     targetId: "virtual",
                     displayID: vd.0,

@@ -599,7 +599,12 @@ class CollapsedHandleGestureStateMachine(
             }
 
             CollapsedHandleGestureMode.PRESSING -> {
-                val isInwardSwipe = inwardPx >= thresholds.inwardOpenPx && inwardPx > abs(alongPx)
+                // Only horizontal edges (BOTTOM / TOP) accept inward swipe (Quick Switcher / Mission Control).
+                // Side edges (LEFT / RIGHT) never hijack Android 10+ horizontal edge-Back gestures;
+                // they keep tap-to-expand, long-press reposition, and vertical along-edge Space switching.
+                val isInwardSwipe = activeEdge.isHorizontalEdge &&
+                    inwardPx >= thresholds.inwardOpenPx &&
+                    inwardPx > abs(alongPx)
                 val isAlongSwipe = abs(alongPx) >= thresholds.alongEdgeSwipePx && abs(alongPx) > abs(inwardPx)
                 when {
                     isInwardSwipe && (

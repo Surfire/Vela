@@ -487,7 +487,7 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func returnAllWindows() {
-        controller?.inputEngine.returnAllPulledWindows()
+        controller?.returnAllWindowsNow()
         showFeedback("已归位所有拉入窗口")
     }
 

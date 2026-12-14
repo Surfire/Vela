@@ -2574,22 +2574,10 @@ class SessionActivity : FragmentActivity() {
     private fun updateCanvasSystemGestureExclusion() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val root = videoRootContainer ?: return
-        val w = root.width
-        val h = root.height
-        if (!sessionStore.current.isConnected || w <= 0 || h <= 0) {
-            root.systemGestureExclusionRects = emptyList()
-            return
-        }
-        val density = root.resources.displayMetrics.density
-        val bandWidthPx = (28f * density).roundToInt().coerceIn(1, (w / 4).coerceAtLeast(1))
-        val maxBandHeightPx = (200f * density).roundToInt()
-        val bandHeightPx = minOf(maxBandHeightPx, (h / 2).coerceAtLeast(1))
-        val top = ((h - bandHeightPx) / 2).coerceAtLeast(0)
-        val bottom = (top + bandHeightPx).coerceAtMost(h)
-        root.systemGestureExclusionRects = listOf(
-            android.graphics.Rect(0, top, bandWidthPx, bottom),
-            android.graphics.Rect((w - bandWidthPx).coerceAtLeast(0), top, w, bottom)
-        )
+        // Preserve Android 10+ left/right edge Back gestures across all gesture presets.
+        // Side-edge exclusion is only applied locally by VirtualGamepadOverlay when the
+        // on-screen gamepad is explicitly enabled.
+        root.systemGestureExclusionRects = emptyList()
     }
 
     private fun refreshHostSummaries() {
