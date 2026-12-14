@@ -5,6 +5,22 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0-rc.4] - 2026-12-14
+
+> **根除 Android 侧边返回手势劫持 · 彻底修复 macOS 虚拟副屏窗口归位失效与重连抢占窗口（预发布候选版）**——完整包含 `v0.7.0-rc.1` 触控板手势 2.0 / 后台保活解锁、`v0.7.0-rc.2` 全手柄 + 虚拟手柄 + 震动反馈与 `v0.7.0-rc.3` 远端修饰键粘滞修复。
+
+### Fixed
+
+- **Android Client：彻底停止劫持系统左右边缘返回手势（#20）**：
+  - 移除 `SessionActivity.updateCanvasSystemGestureExclusion()` 在连接后向画布左右边缘无条件注册的 `28dp × 200dp` `systemGestureExclusionRects`，跨全部 3 套手势方案（苹果原生 / 修饰锚点 / 单手极简）完整归还 Android 10+ 与国产 ROM 系统侧滑返回区域（仅在用户主动开启屏幕虚拟手柄时，由 `VirtualGamepadOverlay` 局部保护肩键边缘）。
+  - 移除收起态底部把手 `CollapsedDockHandle` 在左右侧边停靠时的 `Modifier.systemGestureExclusion()`，并将 `CollapsedHandleGestureStateMachine` 的「向内滑出切屏/调度中心」手势限定为仅上下边（`BOTTOM`/`TOP`）生效，左右边停靠保留轻点展开、长按换边与上下滑切桌面，彻底杜绝边缘返回误触发调度中心。
+- **macOS Host：彻底修复虚拟副屏窗口归位失效与重连自动抢占窗口（#20）**：
+  - 根治断开/回收竞态：`returnAllPulledWindows(virtualBounds:, synchronous: true)` 升级为带预缩防驳回与 `POS -> 80ms -> SIZE -> 80ms -> POS` 节拍的同步归位，并在 `displayManager.teardownNow()` 销毁虚拟屏之前通过 `CGWindowList` 轮询验证所有窗口已真正离开虚拟副屏（含一次自动重试）；同时修复 `disconnectActiveClient()` 原先异步归位后立即销毁虚拟屏的竞态，彻底阻止 macOS WindowServer 记录滞留窗口并在下次连接时自动抢占。
+  - 根除无记录窗口归位静默失效：`returnWindow` 与 `returnAllPulledWindows` 不再在 `pulledWindowOriginalFrames[wid] == nil` 时直接丢弃，而是通过 `InputAndAXEngine.resolveReturnFrame` 优先恢复预连物理屏坐标（完整保留多屏负 X/Y 坐标），缺失或原显示器已拔出时安全居中归位到主物理屏；同步修复菜单栏「一键归位窗口」、`focusWindow` 宽窗口判定及 `pullWindowOnAxQueue` 误将虚拟屏坐标写入原始位置的问题。
+  - 新增建连防抢占护栏：在新建 `CGVirtualDisplay` 前快照物理屏窗口坐标，建连后 `+250ms` / `+800ms` 自动检测并归还被 macOS WindowServer 历史显示器记忆偷偷迁入虚拟副屏的未拉入窗口（尊重物理鼠标拖拽，零干扰），并在单窗/全部归位后补发 `+450ms` 窗口列表刷新保持移动端状态实时同步。
+
+---
+
 ## [0.7.0-rc.3] - 2026-12-14
 
 > **根治 macOS 远端修饰键粘滞导致「点击全部变右键」问题 · 原生 Dock 调度中心与 App Exposé（预发布候选版）**——完整包含 `v0.7.0-rc.1` 触控板手势 2.0 / 后台保活解锁与 `v0.7.0-rc.2` 全手柄 + 虚拟手柄 + 震动反馈。
