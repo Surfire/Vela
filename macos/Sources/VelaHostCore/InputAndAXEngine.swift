@@ -152,17 +152,58 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// without injecting stray keys/clicks into the developer's live macOS desktop).
     internal enum PostedSyntheticEvent: Equatable, Sendable {
         case key(keycode: UInt16, down: Bool, flagsRaw: UInt64)
-        case mouse(typeRaw: UInt32, buttonRaw: UInt32, x: Double, y: Double)
+        case flagsChanged(keycode: UInt16, flagsRaw: UInt64)
+        case mouse(typeRaw: UInt32, buttonRaw: UInt32, x: Double, y: Double, flagsRaw: UInt64)
+        case dockNotification(name: String)
     }
 
     /// Standard macOS virtual keycodes for modifier keys (Command, Shift, Caps Lock, Option, Control, Fn).
     public static let modifierKeycodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+    /// Chord modifier keycodes that macOS delivers as `.flagsChanged` (Shift, Control, Option, Command).
+    public static let chordModifierKeycodes: Set<UInt16> = [54, 55, 56, 58, 59, 60, 61, 62]
+
+    /// Computes the exact synthetic `CGEventFlags` from currently held remote modifier keycodes.
+    /// Always empty (`[]`) when no remote Shift/Control/Option/Command key is held, guaranteeing
+    /// mouse/scroll/stylus events never inherit stale modifier flags from `.privateState`.
+    public static func modifierFlags(forPressedKeycodes keycodes: Set<UInt16>) -> CGEventFlags {
+        var flags: CGEventFlags = []
+        if keycodes.contains(56) || keycodes.contains(60) { flags.insert(.maskShift) }
+        if keycodes.contains(59) || keycodes.contains(62) { flags.insert(.maskControl) }
+        if keycodes.contains(58) || keycodes.contains(61) { flags.insert(.maskAlternate) }
+        if keycodes.contains(54) || keycodes.contains(55) { flags.insert(.maskCommand) }
+        return flags
+    }
+
+    /// Recognizes one-shot Mission Control (`Ctrl+Up`) and App Exposé (`Ctrl+Down`) gesture
+    /// commands sent without an independently held physical Control key (`59`/`62`), so macOS
+    /// triggers native Dock notifications without ever posting a synthetic `Control` modifier.
+    public static func dockNotificationForOneShotGestureKey(
+        macKeycode: UInt16,
+        modifiers: UInt32,
+        pressedKeycodes: Set<UInt16>
+    ) -> String? {
+        guard modifiers == 0x02,
+              !pressedKeycodes.contains(59),
+              !pressedKeycodes.contains(62) else {
+            return nil
+        }
+        switch macKeycode {
+        case 126: return MacOSSpaceSwitcher.missionControlNotificationName
+        case 125: return MacOSSpaceSwitcher.appExposeNotificationName
+        default: return nil
+        }
+    }
 
     private let axQueue = DispatchQueue(label: "app.vela.ax.serial", qos: .userInitiated)
     private let stateLock = NSLock()
     /// Isolated private CGEventSource posted to `.cgSessionEventTap` so Vela's own synthetic
     /// mouse/keyboard events never reset kernel `.hidSystemState` physical idle telemetry.
-    private let syntheticEventSource = CGEventSource(stateID: .privateState)
+    /// Recreated on `resetPressedButtons()` so no private modifier state can survive disconnect.
+    private var syntheticEventSource = CGEventSource(stateID: .privateState)
+    private var _syntheticEventSourceGeneration: UInt64 = 0
+    internal var syntheticEventSourceGenerationForTest: UInt64 {
+        stateLock.withLock { _syntheticEventSourceGeneration }
+    }
     private let hidIdleProvider: @Sendable () -> TimeInterval
     internal var syntheticEventInterceptorForTest: (@Sendable (PostedSyntheticEvent) -> Void)?
     private let textInjectionDeps: TextInjectionDependencies?
@@ -176,6 +217,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private var rejectedMouseButtons: Set<VelaMouseButton> = []
     private var semanticHandledButtons: Set<VelaMouseButton> = []
     private var pressedKeycodes: Set<UInt16> = []
+    private var suppressedOneShotDockKeycodes: Set<UInt16> = []
     private var focusBorrowSnapshot: FocusBorrowSnapshot?
     private var lastClickUptime: TimeInterval = 0
     private var lastClickPoint: CGPoint = .zero
@@ -381,19 +423,51 @@ public final class InputAndAXEngine: @unchecked Sendable {
         )
     }
 
-    private func postSyntheticKeyEvent(_ ev: CGEvent) {
+    private func currentSyntheticEventSource() -> CGEventSource? {
+        stateLock.withLock { syntheticEventSource }
+    }
+
+    private func activeSyntheticModifierFlags() -> CGEventFlags {
+        stateLock.withLock { Self.modifierFlags(forPressedKeycodes: pressedKeycodes) }
+    }
+
+    private func postSyntheticKeyEvent(_ ev: CGEvent, targetPid: pid_t = 0) {
         if let interceptor = stateLock.withLock({ syntheticEventInterceptorForTest }) {
             let code = UInt16(clamping: ev.getIntegerValueField(.keyboardEventKeycode))
-            interceptor(.key(keycode: code, down: ev.type == .keyDown, flagsRaw: ev.flags.rawValue))
+            if ev.type == .flagsChanged {
+                interceptor(.flagsChanged(keycode: code, flagsRaw: ev.flags.rawValue))
+            } else {
+                interceptor(.key(keycode: code, down: ev.type == .keyDown, flagsRaw: ev.flags.rawValue))
+            }
             return
         }
-        ev.post(tap: .cgSessionEventTap)
+        if targetPid > 0 {
+            ev.postToPid(targetPid)
+        } else {
+            ev.post(tap: .cgSessionEventTap)
+        }
+    }
+
+    /// Emits a `.flagsChanged` event carrying the exact active synthetic modifier flags so
+    /// WindowServer, `syntheticEventSource`, and Electron/Chromium apps never retain stale
+    /// `Control`/`Command`/`Option`/`Shift` flags after modified shortcuts or disconnect.
+    private func postModifierFlagsSync(keycode: UInt16 = 0, flags: CGEventFlags, targetPid: pid_t = 0) {
+        guard let ev = CGEvent(
+            keyboardEventSource: currentSyntheticEventSource(),
+            virtualKey: CGKeyCode(keycode),
+            keyDown: false
+        ) else {
+            return
+        }
+        ev.type = .flagsChanged
+        ev.flags = flags
+        postSyntheticKeyEvent(ev, targetPid: targetPid)
     }
 
     private func postSyntheticMouseEvent(_ ev: CGEvent, button: CGMouseButton) {
         if let interceptor = stateLock.withLock({ syntheticEventInterceptorForTest }) {
             let loc = ev.location
-            interceptor(.mouse(typeRaw: ev.type.rawValue, buttonRaw: button.rawValue, x: Double(loc.x), y: Double(loc.y)))
+            interceptor(.mouse(typeRaw: ev.type.rawValue, buttonRaw: button.rawValue, x: Double(loc.x), y: Double(loc.y), flagsRaw: ev.flags.rawValue))
             return
         }
         ev.post(tap: .cgSessionEventTap)
@@ -430,6 +504,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         rejectedMouseButtons.removeAll()
         semanticHandledButtons.removeAll()
         pressedKeycodes.removeAll()
+        suppressedOneShotDockKeycodes.removeAll()
         focusBorrowSnapshot = nil
         lastClickUptime = 0
         lastClickButton = nil
@@ -440,6 +515,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
         isStylusEraser = false
         isScrollGestureActive = false
         isScrollInMomentum = false
+        let prevSource = syntheticEventSource
+        syntheticEventSource = CGEventSource(stateID: .privateState)
+        _syntheticEventSourceGeneration &+= 1
         stateLock.unlock()
 
         // Release held keyboard keys with empty flags: non-modifiers strictly before modifiers.
@@ -447,14 +525,18 @@ public final class InputAndAXEngine: @unchecked Sendable {
             let nonModifiers = prevKeycodes.filter { !Self.modifierKeycodes.contains($0) }.sorted()
             let modifiers = prevKeycodes.filter { Self.modifierKeycodes.contains($0) }.sorted()
             for code in nonModifiers + modifiers {
-                if let ev = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: CGKeyCode(code), keyDown: false) {
+                if let ev = CGEvent(keyboardEventSource: prevSource, virtualKey: CGKeyCode(code), keyDown: false) {
                     ev.flags = []
                     postSyntheticKeyEvent(ev)
                 }
             }
         }
+        // Unconditionally flush empty `.flagsChanged` even when `prevKeycodes` was empty so any
+        // one-shot modified shortcut (e.g. Ctrl+Up / Cmd+V) never leaves stale modifiers across
+        // disconnect/reconnect.
+        postModifierFlagsSync(keycode: 0, flags: [])
 
-        // Release every concurrently held mouse button cleanly.
+        // Release every concurrently held mouse button cleanly with empty modifier flags.
         for prev in [VelaMouseButton.left, .right, .middle] where prevButtons.contains(prev) {
             let (upType, btn): (CGEventType, CGMouseButton) = {
                 switch prev {
@@ -463,14 +545,16 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 case .middle: return (.otherMouseUp, .center)
                 }
             }()
-            if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) {
+            if let ev = CGEvent(mouseEventSource: currentSyntheticEventSource(), mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) {
+                ev.flags = []
                 postSyntheticMouseEvent(ev, button: btn)
             }
         }
         if wasStylusDown || wasStylusBarrel {
             let upType: CGEventType = wasStylusBarrel ? .rightMouseUp : .leftMouseUp
             let upBtn: CGMouseButton = wasStylusBarrel ? .right : .left
-            if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: upType, mouseCursorPosition: pt, mouseButton: upBtn) {
+            if let ev = CGEvent(mouseEventSource: currentSyntheticEventSource(), mouseType: upType, mouseCursorPosition: pt, mouseButton: upBtn) {
+                ev.flags = []
                 ev.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
                 ev.setDoubleValueField(.tabletEventPointPressure, value: 0.0)
                 postSyntheticMouseEvent(ev, button: upBtn)
@@ -513,12 +597,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let prev = virtualCursorPos
         virtualCursorPos = pt
         let pressed = primaryHeldMouseButtonLocked()
+        let activeFlags = Self.modifierFlags(forPressedKeycodes: pressedKeycodes)
+        let source = syntheticEventSource
         stateLock.unlock()
 
         // Do not move hardware cursor while Mac user is actively using physical mouse/keyboard.
         guard !isMacPhysicalHidActive() else { return }
         let (evType, evBtn) = Self.motionEventSpec(for: pressed)
-        if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
+        if let ev = CGEvent(mouseEventSource: source, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
+            ev.flags = activeFlags
             let dx = Self.quantizedMouseEventDelta(pt.x - prev.x)
             let dy = Self.quantizedMouseEventDelta(pt.y - prev.y)
             if dx != 0 || dy != 0 {
@@ -541,11 +628,14 @@ public final class InputAndAXEngine: @unchecked Sendable {
         pt.y = max(displayBounds.minY, min(displayBounds.maxY - 1, pt.y + dy))
         virtualCursorPos = pt
         let pressed = primaryHeldMouseButtonLocked()
+        let activeFlags = Self.modifierFlags(forPressedKeycodes: pressedKeycodes)
+        let source = syntheticEventSource
         stateLock.unlock()
 
         guard !isMacPhysicalHidActive() else { return }
         let (evType, evBtn) = Self.motionEventSpec(for: pressed)
-        if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
+        if let ev = CGEvent(mouseEventSource: source, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
+            ev.flags = activeFlags
             let qdx = Self.quantizedMouseEventDelta(dx != 0 ? dx : (pt.x - prev.x))
             let qdy = Self.quantizedMouseEventDelta(dy != 0 ? dy : (pt.y - prev.y))
             if qdx != 0 || qdy != 0 {
@@ -690,6 +780,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
         }()
 
+        let (source, activeFlags): (CGEventSource?, CGEventFlags) = stateLock.withLock {
+            (syntheticEventSource, Self.modifierFlags(forPressedKeycodes: pressedKeycodes))
+        }
+
         // Ensure macOS WindowServer & Chromium/AppKit hover/hit-test state is positioned at `pt`
         // before mouse-down (both for Direct Touch taps and Trackpad clicks after cursor drifted).
         if down {
@@ -701,7 +795,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
             } else {
                 needsWarp = true
             }
-            if needsWarp, let moveEv = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            if needsWarp, let moveEv = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                moveEv.flags = activeFlags
                 postSyntheticMouseEvent(moveEv, button: .left)
             }
         }
@@ -727,7 +822,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
             return max(1, activeClickCount)
         }
 
-        if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: mType, mouseCursorPosition: pt, mouseButton: mBtn) {
+        if let ev = CGEvent(mouseEventSource: source, mouseType: mType, mouseCursorPosition: pt, mouseButton: mBtn) {
+            // Explicitly stamp only currently held remote modifiers (`[]` by default) so stale
+            // Control/Command flags from prior shortcuts can NEVER turn Left clicks into Right clicks.
+            ev.flags = activeFlags
             ev.setIntegerValueField(.mouseEventClickState, value: clickState)
             postSyntheticMouseEvent(ev, button: mBtn)
         }
@@ -926,21 +1024,26 @@ public final class InputAndAXEngine: @unchecked Sendable {
             return
         }
 
+        let (source, activeFlags): (CGEventSource?, CGEventFlags) = stateLock.withLock {
+            (syntheticEventSource, Self.modifierFlags(forPressedKeycodes: pressedKeycodes))
+        }
         let currentPos = CGEvent(source: nil)?.location
         let shouldMoveCursor = currentPos.map { hypot($0.x - pt.x, $0.y - pt.y) > 2.0 } ?? true
         if shouldMoveCursor,
-           let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+           let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            move.flags = activeFlags
             move.post(tap: .cgSessionEventTap)
         }
 
         if let scroll = CGEvent(
-            scrollWheelEvent2Source: syntheticEventSource,
+            scrollWheelEvent2Source: source,
             units: .pixel,
             wheelCount: spec.wheelCount,
             wheel1: spec.wheel1,
             wheel2: spec.wheel2,
             wheel3: 0
         ) {
+            scroll.flags = activeFlags
             scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: spec.isContinuous ? 1 : 0)
             scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: spec.scrollPhase)
             scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: spec.momentumPhase)
@@ -1019,11 +1122,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     private func postStylusProximityEvent(at pt: CGPoint, entering: Bool, pointerType: Int64) {
         guard let ev = CGEvent(
-            mouseEventSource: syntheticEventSource,
+            mouseEventSource: currentSyntheticEventSource(),
             mouseType: .mouseMoved,
             mouseCursorPosition: pt,
             mouseButton: .left
         ) else { return }
+        ev.flags = []
         ev.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletProximity.rawValue))
         ev.setIntegerValueField(.tabletProximityEventEnterProximity, value: entering ? 1 : 0)
         ev.setIntegerValueField(.tabletProximityEventPointerType, value: pointerType)
@@ -1153,12 +1257,16 @@ public final class InputAndAXEngine: @unchecked Sendable {
             postStylusProximityEvent(at: pt, entering: true, pointerType: proxTransition.enterPointerType)
         }
 
+        let (stylusSource, stylusActiveFlags): (CGEventSource?, CGEventFlags) = stateLock.withLock {
+            (syntheticEventSource, Self.modifierFlags(forPressedKeycodes: pressedKeycodes))
+        }
         if let ev = CGEvent(
-            mouseEventSource: syntheticEventSource,
+            mouseEventSource: stylusSource,
             mouseType: transition.eventType,
             mouseCursorPosition: pt,
             mouseButton: transition.button
         ) {
+            ev.flags = stylusActiveFlags
             let clampedPressure = Double(max(0.0, min(1.0, pressure)))
             let clampedTiltX = Double(max(-1.0, min(1.0, tiltX)))
             let clampedTiltY = Double(max(-1.0, min(1.0, tiltY)))
@@ -1185,12 +1293,51 @@ public final class InputAndAXEngine: @unchecked Sendable {
     public func handleKey(macKeycode: UInt16, modifiers: UInt32, down: Bool, forceBorrow: Bool = false) -> Bool {
         if down {
             guard forceBorrow || !isMacPhysicalHidActive() else { return false }
+            let oneShotDockNotification: String? = stateLock.withLock {
+                Self.dockNotificationForOneShotGestureKey(
+                    macKeycode: macKeycode,
+                    modifiers: modifiers,
+                    pressedKeycodes: pressedKeycodes
+                )
+            }
+            if let notificationName = oneShotDockNotification {
+                let handled: Bool
+                if let interceptor = stateLock.withLock({ syntheticEventInterceptorForTest }) {
+                    interceptor(.dockNotification(name: notificationName))
+                    handled = true
+                } else {
+                    handled = spaceSwitcher.triggerDockNotification(notificationName)
+                }
+                if handled {
+                    stateLock.withLock { _ = suppressedOneShotDockKeycodes.insert(macKeycode) }
+                    return true
+                }
+            }
             stateLock.withLock { _ = pressedKeycodes.insert(macKeycode) }
         } else {
+            let wasSuppressedDock: Bool = stateLock.withLock {
+                suppressedOneShotDockKeycodes.remove(macKeycode) != nil
+            }
+            if wasSuppressedDock {
+                return true
+            }
             let wasPressed: Bool = stateLock.withLock { pressedKeycodes.remove(macKeycode) != nil }
             guard wasPressed || forceBorrow || !isMacPhysicalHidActive() else { return false }
         }
-        guard let ev = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: CGKeyCode(macKeycode), keyDown: down) else {
+
+        // Chord modifier keys (Shift/Control/Option/Command) must be delivered as `.flagsChanged`
+        // carrying the exact held modifier bitmask so AppKit/Electron/WindowServer stay in sync.
+        if Self.chordModifierKeycodes.contains(macKeycode) {
+            let activeFlags = activeSyntheticModifierFlags()
+            postModifierFlagsSync(keycode: macKeycode, flags: activeFlags)
+            return true
+        }
+
+        guard let ev = CGEvent(
+            keyboardEventSource: currentSyntheticEventSource(),
+            virtualKey: CGKeyCode(macKeycode),
+            keyDown: down
+        ) else {
             return false
         }
         var flags: CGEventFlags = []
@@ -1200,6 +1347,16 @@ public final class InputAndAXEngine: @unchecked Sendable {
         if (modifiers & 0x08) != 0 { flags.insert(.maskCommand) }
         ev.flags = flags
         postSyntheticKeyEvent(ev)
+
+        // When releasing a one-shot modified shortcut (e.g. Ctrl+C, Cmd+[) whose modifiers are not
+        // physically held in `pressedKeycodes`, immediately follow with `.flagsChanged` carrying the
+        // true held modifier mask so neither `.privateState` nor Chromium/Electron latches stale flags.
+        if !down {
+            let activeAfter = activeSyntheticModifierFlags()
+            if flags != activeAfter {
+                postModifierFlagsSync(keycode: 0, flags: activeAfter)
+            }
+        }
         return true
     }
 
@@ -1276,22 +1433,25 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
         guard !throttled else { return }
 
+        let source = currentSyntheticEventSource()
         if displayBounds.width > 0 && displayBounds.height > 0 {
             let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
             stateLock.withLock {
                 virtualCursorPos = pt
             }
-            if let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-                move.post(tap: .cgSessionEventTap)
+            if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                move.flags = activeSyntheticModifierFlags()
+                postSyntheticMouseEvent(move, button: .left)
             }
         }
 
-        if let down = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keycode, keyDown: true),
-           let up = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keycode, keyDown: false) {
+        if let down = CGEvent(keyboardEventSource: source, virtualKey: keycode, keyDown: true),
+           let up = CGEvent(keyboardEventSource: source, virtualKey: keycode, keyDown: false) {
             down.flags = .maskCommand
             up.flags = .maskCommand
-            down.post(tap: .cgSessionEventTap)
-            up.post(tap: .cgSessionEventTap)
+            postSyntheticKeyEvent(down)
+            postSyntheticKeyEvent(up)
+            postModifierFlagsSync(keycode: 0, flags: activeSyntheticModifierFlags())
         }
     }
 
@@ -1559,10 +1719,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     private func postUnicodeCGEvents(_ text: String, targetPid: pid_t = 0) {
         let chunks = Self.chunkUTF16CodeUnits(text, maxUnits: 20)
+        let source = currentSyntheticEventSource()
         for chunk in chunks {
             var slice = chunk
-            if let down = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: 0, keyDown: false) {
+            if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
                 // Explicitly clear modifier flags so stale Command/Option from shortcuts (e.g. Cmd+Space) never stick.
                 down.flags = []
                 up.flags = []
@@ -1610,18 +1771,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
             pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
             let expectedChangeCount = pb.changeCount
 
-            // Synthesize Cmd+V (keycode 9 = 'v')
-            if let down = CGEvent(keyboardEventSource: self.syntheticEventSource, virtualKey: 9, keyDown: true),
-               let up = CGEvent(keyboardEventSource: self.syntheticEventSource, virtualKey: 9, keyDown: false) {
+            // Synthesize Cmd+V (keycode 9 = 'v') and immediately sync modifier flags back to held state.
+            let source = self.currentSyntheticEventSource()
+            if let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
+               let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) {
                 down.flags = .maskCommand
                 up.flags = .maskCommand
-                if targetPid > 0 {
-                    down.postToPid(targetPid)
-                    up.postToPid(targetPid)
-                } else {
-                    down.post(tap: .cgSessionEventTap)
-                    up.post(tap: .cgSessionEventTap)
-                }
+                self.postSyntheticKeyEvent(down, targetPid: targetPid)
+                self.postSyntheticKeyEvent(up, targetPid: targetPid)
+                self.postModifierFlagsSync(keycode: 0, flags: self.activeSyntheticModifierFlags(), targetPid: targetPid)
             }
 
             // Restore original clipboard after target app consumes paste ONLY if clipboard was not modified externally.

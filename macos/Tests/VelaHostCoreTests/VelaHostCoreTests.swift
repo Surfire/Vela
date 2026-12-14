@@ -5707,23 +5707,37 @@ final class VelaHostCoreTests: XCTestCase {
         engine.resetPressedButtons()
         let resetEvents = collector.snapshot()
 
-        // Must emit key-ups with empty flags, non-modifier A (0) strictly BEFORE modifier Shift (56)
-        let keyUps = resetEvents.compactMap { ev -> (UInt16, UInt64)? in
-            if case let .key(code, down, flags) = ev, !down { return (code, flags) }
-            return nil
+        // Must emit key/modifier releases with empty flags: non-modifier A (0) strictly BEFORE modifier Shift (56),
+        // followed by the unconditional empty .flagsChanged(0, 0) flush.
+        let keyAndModifierReleases = resetEvents.compactMap { ev -> (UInt16, UInt64)? in
+            switch ev {
+            case let .key(code, down, flags) where !down:
+                return (code, flags)
+            case let .flagsChanged(code, flags) where code != 0:
+                return (code, flags)
+            default:
+                return nil
+            }
         }
-        XCTAssertEqual(keyUps.map(\.0), [0, 56], "Non-modifier keys must release before modifier keys")
-        XCTAssertEqual(keyUps.map(\.1), [0, 0], "Synthetic key-ups must carry empty CGEventFlags")
+        XCTAssertEqual(keyAndModifierReleases.map(\.0), [0, 56], "Non-modifier keys must release before modifier keys")
+        XCTAssertEqual(keyAndModifierReleases.map(\.1), [0, 0], "Synthetic key/modifier releases must carry empty CGEventFlags")
 
-        // Must emit BOTH leftMouseUp and rightMouseUp
+        // Must emit BOTH leftMouseUp and rightMouseUp with empty modifier flags
         let mouseUpTypes = resetEvents.compactMap { ev -> UInt32? in
-            if case let .mouse(typeRaw, _, _, _) = ev { return typeRaw }
+            if case let .mouse(typeRaw, _, _, _, flagsRaw) = ev {
+                XCTAssertEqual(flagsRaw, 0, "Reset mouse-up must carry empty modifier flags")
+                return typeRaw
+            }
             return nil
         }
         XCTAssertEqual(
             mouseUpTypes,
             [CGEventType.leftMouseUp.rawValue, CGEventType.rightMouseUp.rawValue],
             "Both concurrently held Left and Right mouse buttons must be released on reset"
+        )
+        XCTAssertTrue(
+            resetEvents.contains(.flagsChanged(keycode: 0, flagsRaw: 0)),
+            "resetPressedButtons must flush empty .flagsChanged"
         )
 
         // 2. Concurrent multi-button independent release: releasing Left leaves Right held until reset
@@ -5742,7 +5756,7 @@ final class VelaHostCoreTests: XCTestCase {
         collector.clear()
         engine.resetPressedButtons()
         let remainingMouseUps = collector.snapshot().compactMap { ev -> UInt32? in
-            if case let .mouse(typeRaw, _, _, _) = ev { return typeRaw }
+            if case let .mouse(typeRaw, _, _, _, _) = ev { return typeRaw }
             return nil
         }
         XCTAssertEqual(remainingMouseUps, [CGEventType.rightMouseUp.rawValue])
@@ -6845,5 +6859,107 @@ final class VelaHostCoreTests: XCTestCase {
         controller.testProcessControlSync(.gamepadDisconnect(slot: 1))
         controller.testHandleFastInputSync(gpWire)
         XCTAssertTrue(capture.lock.withLock { capture.sent.isEmpty })
+    }
+
+    func testV07StuckControlModifierPreventionFlagsChangedAndNativeDockMissionControl() {
+        final class EventCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var events: [InputAndAXEngine.PostedSyntheticEvent] = []
+            func append(_ ev: InputAndAXEngine.PostedSyntheticEvent) { lock.withLock { events.append(ev) } }
+            func clear() { lock.withLock { events.removeAll() } }
+            func snapshot() -> [InputAndAXEngine.PostedSyntheticEvent] { lock.withLock { events } }
+        }
+
+        let collector = EventCollector()
+        let engine = InputAndAXEngine(hidIdleProvider: { 10.0 })
+        engine.syntheticEventInterceptorForTest = { collector.append($0) }
+        let bounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+
+        // 1. One-shot Mission Control (Ctrl+Up) and App Expose (Ctrl+Down) without physical Control held
+        //    route to native CoreDock notifications and never emit synthetic Control keyboard events.
+        XCTAssertTrue(engine.handleKey(macKeycode: 126, modifiers: 0x02, down: true))
+        XCTAssertTrue(engine.handleKey(macKeycode: 126, modifiers: 0x02, down: false))
+        XCTAssertTrue(engine.handleKey(macKeycode: 125, modifiers: 0x02, down: true))
+        XCTAssertTrue(engine.handleKey(macKeycode: 125, modifiers: 0x02, down: false))
+        XCTAssertEqual(
+            collector.snapshot(),
+            [
+                .dockNotification(name: MacOSSpaceSwitcher.missionControlNotificationName),
+                .dockNotification(name: MacOSSpaceSwitcher.appExposeNotificationName),
+            ]
+        )
+
+        // 2. Any one-shot Control/Command shortcut (e.g. Ctrl+C) MUST flush empty .flagsChanged on
+        //    key-up, and subsequent left clicks MUST stamp flagsRaw == 0 (never inheriting Control).
+        collector.clear()
+        XCTAssertTrue(engine.handleKey(macKeycode: 8, modifiers: 0x02, down: true))
+        XCTAssertTrue(engine.handleKey(macKeycode: 8, modifiers: 0x02, down: false))
+        XCTAssertEqual(
+            collector.snapshot(),
+            [
+                .key(keycode: 8, down: true, flagsRaw: CGEventFlags.maskControl.rawValue),
+                .key(keycode: 8, down: false, flagsRaw: CGEventFlags.maskControl.rawValue),
+                .flagsChanged(keycode: 0, flagsRaw: 0),
+            ]
+        )
+
+        collector.clear()
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.5, yNorm: 0.5, button: .left, down: true, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.5, yNorm: 0.5, button: .left, down: false, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        let mouseFlags = collector.snapshot().compactMap { ev -> UInt64? in
+            if case let .mouse(_, _, _, _, flagsRaw) = ev { return flagsRaw }
+            return nil
+        }
+        XCTAssertFalse(mouseFlags.isEmpty)
+        XCTAssertTrue(mouseFlags.allSatisfy { $0 == 0 }, "Left clicks after Ctrl shortcut must have flagsRaw == 0, got \(mouseFlags)")
+
+        // 3. Explicit physical Control key (59) emits .flagsChanged on down/up, allows intentional
+        //    Ctrl+Up & Ctrl+Click while held, and restores flagsRaw == 0 immediately on release.
+        collector.clear()
+        XCTAssertTrue(engine.handleKey(macKeycode: 59, modifiers: 0x02, down: true))
+        XCTAssertTrue(engine.handleKey(macKeycode: 126, modifiers: 0x02, down: true))
+        XCTAssertTrue(engine.handleKey(macKeycode: 126, modifiers: 0x02, down: false))
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.3, yNorm: 0.4, button: .left, down: true, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        XCTAssertTrue(engine.handleKey(macKeycode: 59, modifiers: 0x00, down: false))
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.3, yNorm: 0.4, button: .left, down: false, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        let events3 = collector.snapshot()
+        XCTAssertEqual(events3.first, .flagsChanged(keycode: 59, flagsRaw: CGEventFlags.maskControl.rawValue))
+        XCTAssertTrue(events3.contains(.key(keycode: 126, down: true, flagsRaw: CGEventFlags.maskControl.rawValue)))
+        XCTAssertTrue(events3.contains(.flagsChanged(keycode: 59, flagsRaw: 0)))
+        let clickDownFlags = events3.compactMap { ev -> UInt64? in
+            if case let .mouse(typeRaw, _, _, _, flagsRaw) = ev, typeRaw == CGEventType.leftMouseDown.rawValue { return flagsRaw }
+            return nil
+        }
+        let clickUpFlags = events3.compactMap { ev -> UInt64? in
+            if case let .mouse(typeRaw, _, _, _, flagsRaw) = ev, typeRaw == CGEventType.leftMouseUp.rawValue { return flagsRaw }
+            return nil
+        }
+        XCTAssertEqual(clickDownFlags, [CGEventFlags.maskControl.rawValue])
+        XCTAssertEqual(clickUpFlags, [0])
+
+        // 4. pinchZoom flushes empty .flagsChanged after Cmd+= / Cmd+-
+        collector.clear()
+        engine.pinchZoom(scaleDelta: 0.2, xNorm: 0.5, yNorm: 0.5, displayBounds: bounds)
+        XCTAssertEqual(collector.snapshot().last, .flagsChanged(keycode: 0, flagsRaw: 0))
+
+        // 5. resetPressedButtons() unconditionally flushes empty .flagsChanged AND recreates
+        //    syntheticEventSource even when pressedKeycodes is already empty.
+        collector.clear()
+        let genBefore = engine.syntheticEventSourceGenerationForTest
+        engine.resetPressedButtons()
+        XCTAssertEqual(engine.syntheticEventSourceGenerationForTest, genBefore + 1)
+        XCTAssertEqual(collector.snapshot(), [.flagsChanged(keycode: 0, flagsRaw: 0)])
     }
 }
