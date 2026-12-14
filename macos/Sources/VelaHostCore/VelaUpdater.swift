@@ -477,7 +477,6 @@ public final class VelaUpdater: Sendable {
     ]
     public static let updateFeedCDNBases: [String] = [
         "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/",
-        "https://gcore.jsdelivr.net/gh/Surfire/Vela@update-feed/",
         "https://cdn.jsdelivr.net/gh/Surfire/Vela@update-feed/",
     ]
     public static let defaultGitHubMirrorPrefixes: [String] = [
@@ -955,6 +954,10 @@ public final class VelaUpdater: Sendable {
     private let signingModeOverride: SigningMode?
     private let customByteFetcher: ByteFetcher?
     private let preferCDNRaceOverride: Bool?
+    private let currentVersionOverride: String?
+    private let currentBuildOverride: String?
+    private let cdnFreshnessGraceNanoseconds: UInt64
+    private let staleDirectWaitNanoseconds: UInt64
     private let routeState = RouteStateBox()
     public let bundleURL: URL
 
@@ -964,6 +967,10 @@ public final class VelaUpdater: Sendable {
         self.signingModeOverride = nil
         self.customByteFetcher = nil
         self.preferCDNRaceOverride = nil
+        self.currentVersionOverride = nil
+        self.currentBuildOverride = nil
+        self.cdnFreshnessGraceNanoseconds = 1_500_000_000
+        self.staleDirectWaitNanoseconds = 5_000_000_000
         let transport = VelaUpdateTransport()
         self.transport = transport
         let config = URLSessionConfiguration.default
@@ -978,13 +985,21 @@ public final class VelaUpdater: Sendable {
         pinnedPublicKeyHex: String = VelaUpdater.pinnedManifestPublicKeyHex,
         signingModeOverride: SigningMode? = nil,
         byteFetcher: ByteFetcher? = nil,
-        preferCDNRaceOverride: Bool? = nil
+        preferCDNRaceOverride: Bool? = nil,
+        currentVersionOverride: String? = nil,
+        currentBuildOverride: String? = nil,
+        cdnFreshnessGraceSeconds: TimeInterval = 1.5,
+        staleDirectWaitSeconds: TimeInterval = 5.0
     ) {
         self.bundleURL = bundleURL
         self.pinnedPublicKeyHex = pinnedPublicKeyHex
         self.signingModeOverride = signingModeOverride
         self.customByteFetcher = byteFetcher
         self.preferCDNRaceOverride = preferCDNRaceOverride
+        self.currentVersionOverride = currentVersionOverride
+        self.currentBuildOverride = currentBuildOverride
+        self.cdnFreshnessGraceNanoseconds = UInt64(max(0, cdnFreshnessGraceSeconds) * 1_000_000_000)
+        self.staleDirectWaitNanoseconds = UInt64(max(0, staleDirectWaitSeconds) * 1_000_000_000)
         let transport = VelaUpdateTransport()
         self.transport = transport
         let config = URLSessionConfiguration.default
@@ -992,6 +1007,29 @@ public final class VelaUpdater: Sendable {
         config.timeoutIntervalForRequest = Self.downloadRequestTimeout
         config.timeoutIntervalForResource = 300
         self.session = URLSession(configuration: config, delegate: transport, delegateQueue: nil)
+    }
+
+    private func effectiveCurrentVersion() -> String {
+        currentVersionOverride ?? Self.currentAppVersion()
+    }
+
+    private func effectiveCurrentBuild() -> String {
+        currentBuildOverride ?? Self.currentAppBuild()
+    }
+
+    internal static func pickNewerManifest(
+        _ incumbent: VelaReleaseManifest?,
+        _ incoming: VelaReleaseManifest?
+    ) -> VelaReleaseManifest? {
+        guard let incoming else { return incumbent }
+        guard let incumbent else { return incoming }
+        let isNewer = compareVersions(
+            currentVersion: incumbent.version,
+            currentBuild: incumbent.build,
+            candidateVersion: incoming.version,
+            candidateBuild: incoming.build
+        ) ?? false
+        return isNewer ? incoming : incumbent
     }
 
     public static func isChinaNetworkHint(
@@ -1294,6 +1332,13 @@ public final class VelaUpdater: Sendable {
         let viaDirect: Bool
     }
 
+    private enum ManifestRaceEvent: Sendable {
+        case direct(Result<VelaReleaseManifest?, Error>)
+        case cdn(Result<VelaReleaseManifest?, Error>)
+        case graceExpired
+        case staleWaitExpired
+    }
+
     public func checkForUpdates(channel: VelaUpdateChannel) async throws -> VelaUpdateCheckResult {
         let mode = runningSigningMode()
         let isAdHoc: Bool
@@ -1305,7 +1350,7 @@ public final class VelaUpdater: Sendable {
         }
 
         let preferCDNRace = preferCDNRaceOverride ?? (Self.isChinaNetworkHint() || routeState.lastDirectCheckSucceeded == false)
-        let outcome: RacedManifestOutcome
+        var outcome: RacedManifestOutcome
         if preferCDNRace {
             do {
                 outcome = try await raceDirectAndCDNCheck(channel: channel)
@@ -1345,6 +1390,16 @@ public final class VelaUpdater: Sendable {
                 }
             }
         }
+
+        // Anti-staleness safeguard: if Direct GitHub did not succeed and CDN only reported up-to-date
+        // (potentially from a stale 12h edge cache), also consult Tier-3 signed mirrors (which back onto
+        // `raw.githubusercontent.com/Surfire/Vela/update-feed/`) and upgrade if a newer release is signed.
+        if !outcome.viaDirect && outcome.candidate == nil {
+            if let mirrorCandidate = (try? await checkSignedMirrors(channel: channel)).flatMap({ $0 }) {
+                outcome = RacedManifestOutcome(candidate: mirrorCandidate, viaDirect: false)
+            }
+        }
+
         routeState.lastDirectCheckSucceeded = outcome.viaDirect
         let candidate = outcome.candidate
         VelaDiagnosticLog.log(
@@ -1371,38 +1426,108 @@ public final class VelaUpdater: Sendable {
     }
 
     private func raceDirectAndCDNCheck(channel: VelaUpdateChannel) async throws -> RacedManifestOutcome {
-        try await withThrowingTaskGroup(of: Result<RacedManifestOutcome, Error>.self) { group in
+        let graceNs = cdnFreshnessGraceNanoseconds
+        let staleWaitNs = staleDirectWaitNanoseconds
+        return try await withThrowingTaskGroup(of: ManifestRaceEvent.self) { group in
             group.addTask {
                 do {
                     let rel = try await self.checkDirectGitHub(channel: channel)
-                    return .success(RacedManifestOutcome(candidate: rel, viaDirect: true))
+                    return .direct(.success(rel))
                 } catch {
-                    return .failure(error)
+                    return .direct(.failure(error))
                 }
             }
             for base in Self.updateFeedCDNBases {
                 group.addTask {
                     do {
                         let rel = try await self.checkSignedCDNFeedFromBase(base, channel: channel)
-                        return .success(RacedManifestOutcome(candidate: rel, viaDirect: false))
+                        return .cdn(.success(rel))
                     } catch {
-                        return .failure(error)
+                        return .cdn(.failure(error))
                     }
                 }
             }
+
+            var remainingDirect = 1
+            var remainingCdn = Self.updateFeedCDNBases.count
+            var anyCdnSucceeded = false
+            var bestCandidate: VelaReleaseManifest?
             var lastError: Error?
-            for try await res in group {
-                switch res {
-                case let .success(val):
+            var graceTimerStarted = false
+            var staleTimerStarted = false
+
+            for try await event in group {
+                switch event {
+                case .graceExpired:
+                    if bestCandidate != nil {
+                        group.cancelAll()
+                        return RacedManifestOutcome(candidate: bestCandidate, viaDirect: false)
+                    }
+                case .staleWaitExpired:
+                    if anyCdnSucceeded {
+                        group.cancelAll()
+                        return RacedManifestOutcome(candidate: bestCandidate, viaDirect: false)
+                    }
+                case let .direct(.success(rel)):
+                    remainingDirect = 0
+                    bestCandidate = Self.pickNewerManifest(bestCandidate, rel)
                     group.cancelAll()
-                    return val
-                case let .failure(err):
+                    return RacedManifestOutcome(candidate: bestCandidate, viaDirect: true)
+                case let .direct(.failure(err)):
+                    remainingDirect = 0
                     if let updErr = err as? VelaUpdateError, updErr.isSecurityFailure {
                         group.cancelAll()
                         throw updErr
                     }
                     lastError = err
+                    if remainingCdn == 0 {
+                        group.cancelAll()
+                        break
+                    }
+                case let .cdn(.success(rel)):
+                    remainingCdn = max(0, remainingCdn - 1)
+                    anyCdnSucceeded = true
+                    bestCandidate = Self.pickNewerManifest(bestCandidate, rel)
+                    if remainingDirect == 0 && remainingCdn == 0 {
+                        group.cancelAll()
+                        break
+                    }
+                    if bestCandidate != nil && !graceTimerStarted {
+                        graceTimerStarted = true
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: graceNs)
+                            return .graceExpired
+                        }
+                    } else if bestCandidate == nil && remainingCdn == 0 && remainingDirect > 0 && !staleTimerStarted {
+                        staleTimerStarted = true
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: staleWaitNs)
+                            return .staleWaitExpired
+                        }
+                    }
+                case let .cdn(.failure(err)):
+                    remainingCdn = max(0, remainingCdn - 1)
+                    lastError = err
+                    if remainingDirect == 0 && remainingCdn == 0 {
+                        group.cancelAll()
+                        break
+                    }
+                    if anyCdnSucceeded && bestCandidate == nil && remainingCdn == 0 && remainingDirect > 0 && !staleTimerStarted {
+                        staleTimerStarted = true
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: staleWaitNs)
+                            return .staleWaitExpired
+                        }
+                    }
                 }
+                if remainingDirect == 0 && remainingCdn == 0 {
+                    group.cancelAll()
+                    break
+                }
+            }
+
+            if anyCdnSucceeded {
+                return RacedManifestOutcome(candidate: bestCandidate, viaDirect: false)
             }
             throw lastError ?? VelaUpdateError("无法获取已签名的更新清单。")
         }
@@ -1465,8 +1590,8 @@ public final class VelaUpdater: Sendable {
         return try Self.parseAndCompareManifest(
             manifestData,
             channel: channel,
-            currentVersion: Self.currentAppVersion(),
-            currentBuild: Self.currentAppBuild(),
+            currentVersion: effectiveCurrentVersion(),
+            currentBuild: effectiveCurrentBuild(),
             pinnedPublicKey: pinnedKey.isEmpty ? nil : pinnedKey,
             detachedSignature: detachedSig,
             requireSignature: !pinnedKey.isEmpty
@@ -1475,7 +1600,7 @@ public final class VelaUpdater: Sendable {
 
     private func checkSignedCDNFeedFromBase(_ base: String, channel: VelaUpdateChannel) async throws -> VelaReleaseManifest? {
         let fileName = "macos-\(channel.rawValue).json"
-        let ua = ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
+        let ua = ["User-Agent": "VelaHost/\(effectiveCurrentVersion())"]
         guard let manifestURL = URL(string: "\(base)\(fileName)"),
               let sigURL = URL(string: "\(base)\(fileName).sig") else {
             throw VelaUpdateError("无效的 CDN 更新地址。")
@@ -1500,8 +1625,8 @@ public final class VelaUpdater: Sendable {
         let candidate = try Self.parseAndCompareManifest(
             manifestData,
             channel: channel,
-            currentVersion: Self.currentAppVersion(),
-            currentBuild: Self.currentAppBuild(),
+            currentVersion: effectiveCurrentVersion(),
+            currentBuild: effectiveCurrentBuild(),
             pinnedPublicKey: pinnedPublicKeyHex,
             detachedSignature: sigText,
             requireSignature: true
@@ -1513,25 +1638,62 @@ public final class VelaUpdater: Sendable {
     }
 
     private func checkSignedCDNFeed(channel: VelaUpdateChannel) async throws -> VelaReleaseManifest? {
-        try await withThrowingTaskGroup(of: Result<VelaReleaseManifest?, Error>.self) { group in
+        let graceNs = cdnFreshnessGraceNanoseconds
+        return try await withThrowingTaskGroup(of: ManifestRaceEvent.self) { group in
             for base in Self.updateFeedCDNBases {
                 group.addTask {
                     do {
-                        return .success(try await self.checkSignedCDNFeedFromBase(base, channel: channel))
+                        return .cdn(.success(try await self.checkSignedCDNFeedFromBase(base, channel: channel)))
                     } catch {
-                        return .failure(error)
+                        return .cdn(.failure(error))
                     }
                 }
             }
+            var remainingCdn = Self.updateFeedCDNBases.count
+            var anyCdnSucceeded = false
+            var bestCandidate: VelaReleaseManifest?
             var lastError: Error?
-            for try await res in group {
-                switch res {
-                case let .success(val):
-                    group.cancelAll()
-                    return val
-                case let .failure(err):
+            var graceTimerStarted = false
+
+            for try await event in group {
+                switch event {
+                case .graceExpired:
+                    if bestCandidate != nil {
+                        group.cancelAll()
+                        return bestCandidate
+                    }
+                case .staleWaitExpired, .direct:
+                    break
+                case let .cdn(.success(val)):
+                    remainingCdn = max(0, remainingCdn - 1)
+                    anyCdnSucceeded = true
+                    bestCandidate = Self.pickNewerManifest(bestCandidate, val)
+                    if remainingCdn == 0 {
+                        group.cancelAll()
+                        break
+                    }
+                    if bestCandidate != nil && !graceTimerStarted {
+                        graceTimerStarted = true
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: graceNs)
+                            return .graceExpired
+                        }
+                    }
+                case let .cdn(.failure(err)):
+                    remainingCdn = max(0, remainingCdn - 1)
                     lastError = err
+                    if remainingCdn == 0 {
+                        group.cancelAll()
+                        break
+                    }
                 }
+                if remainingCdn == 0 {
+                    group.cancelAll()
+                    break
+                }
+            }
+            if anyCdnSucceeded {
+                return bestCandidate
             }
             throw lastError ?? VelaUpdateError("无法从 CDN 获取已签名的更新清单。")
         }
@@ -1630,8 +1792,8 @@ public final class VelaUpdater: Sendable {
                 let candidate = try Self.parseAndCompareManifest(
                     manifestData,
                     channel: channel,
-                    currentVersion: Self.currentAppVersion(),
-                    currentBuild: Self.currentAppBuild(),
+                    currentVersion: effectiveCurrentVersion(),
+                    currentBuild: effectiveCurrentBuild(),
                     pinnedPublicKey: pinnedPublicKeyHex,
                     detachedSignature: sigText,
                     requireSignature: true
@@ -2003,8 +2165,8 @@ public final class VelaUpdater: Sendable {
         if let customByteFetcher {
             return try await customByteFetcher(url, limit, headers, validator)
         }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = timeout
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
         }

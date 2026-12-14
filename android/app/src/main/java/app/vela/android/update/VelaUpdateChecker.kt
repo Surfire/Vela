@@ -13,6 +13,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -312,7 +313,6 @@ object VelaUpdateChecker {
 
     internal val UPDATE_FEED_CDN_BASES: List<String> = listOf(
         "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/",
-        "https://gcore.jsdelivr.net/gh/Surfire/Vela@update-feed/",
         "https://cdn.jsdelivr.net/gh/Surfire/Vela@update-feed/"
     )
     internal val ALLOWED_CDN_HOSTS: Set<String> = setOf(
@@ -372,6 +372,8 @@ object VelaUpdateChecker {
     private const val DIRECT_READ_TIMEOUT_MS = 6_000
     private const val CDN_CONNECT_TIMEOUT_MS = 4_500
     private const val CDN_READ_TIMEOUT_MS = 8_000
+    internal const val CDN_FRESHNESS_GRACE_MS = 1_500L
+    internal const val STALE_CDN_DIRECT_WAIT_MS = 5_000L
     private const val PROBE_CONNECT_TIMEOUT_MS = 3_000
     private const val PROBE_READ_TIMEOUT_MS = 4_000
     private const val PROBE_COLLECT_GRACE_MS = 900L
@@ -854,6 +856,23 @@ object VelaUpdateChecker {
     }
 
     /**
+     * Pure JVM-testable release precedence comparator (`SemVer`, then `versionCode`).
+     */
+    internal fun isReleaseNewerThan(
+        candidate: VelaAndroidRelease,
+        incumbent: VelaAndroidRelease
+    ): Boolean {
+        val candVer = VelaSemVer.parse(candidate.version) ?: return false
+        val incVer = VelaSemVer.parse(incumbent.version) ?: return true
+        val cmp = candVer.compareTo(incVer)
+        return when {
+            cmp > 0 -> true
+            cmp < 0 -> false
+            else -> candidate.versionCode > incumbent.versionCode
+        }
+    }
+
+    /**
      * Pure JVM-testable SHA-256 hex digest helper.
      */
     fun computeSha256Hex(file: File): String {
@@ -986,10 +1005,174 @@ object VelaUpdateChecker {
         }
     }
 
-    private data class ManifestFetchOutcome(
+    internal data class ManifestFetchOutcome(
         val release: VelaAndroidRelease,
         val viaDirect: Boolean
     )
+
+    private sealed interface ManifestRaceEvent {
+        data class DirectSuccess(val release: VelaAndroidRelease) : ManifestRaceEvent
+        data class CdnSuccess(val release: VelaAndroidRelease) : ManifestRaceEvent
+        data class DirectSecurityFailure(val error: SecurityException) : ManifestRaceEvent
+        data class CdnSecurityFailure(val error: SecurityException) : ManifestRaceEvent
+        data class DirectFailure(val error: Throwable) : ManifestRaceEvent
+        data class CdnFailure(val error: Throwable?) : ManifestRaceEvent
+    }
+
+    private fun pickNewerOutcome(
+        incumbent: ManifestFetchOutcome?,
+        incoming: ManifestFetchOutcome
+    ): ManifestFetchOutcome {
+        if (incumbent == null) return incoming
+        if (isReleaseNewerThan(incoming.release, incumbent.release)) return incoming
+        if (isReleaseNewerThan(incumbent.release, incoming.release)) return incumbent
+        // Equal SemVer + versionCode: preserve authoritative `viaDirect = true` signal.
+        return if (incoming.viaDirect && !incumbent.viaDirect) incoming else incumbent
+    }
+
+    /**
+     * Races optional Direct GitHub against CDN/mirror manifest tasks while preventing stale CDN
+     * cache hits from cancelling fresher peers:
+     * - Any `SecurityException` fails closed immediately.
+     * - Direct GitHub success is authoritative (merged with any already-seen higher version) and
+     *   finishes the race immediately.
+     * - A CDN success starts a bounded [cdnFreshnessGraceMs] window ONLY when it already offers an
+     *   update newer than the installed build; if the CDN returns a stale (`<= current`) manifest,
+     *   the race keeps waiting for Direct GitHub and sibling nodes (capped by [staleDirectWaitMs]).
+     */
+    internal suspend fun raceFreshestManifest(
+        directTask: (suspend (onConn: (HttpURLConnection) -> Unit) -> VelaAndroidRelease)?,
+        cdnTasks: List<suspend (onConn: (HttpURLConnection) -> Unit) -> VelaAndroidRelease?>,
+        currentVersion: String,
+        currentVersionCode: Int,
+        deviceSdk: Int,
+        cdnFreshnessGraceMs: Long = CDN_FRESHNESS_GRACE_MS,
+        staleDirectWaitMs: Long = STALE_CDN_DIRECT_WAIT_MS
+    ): ManifestFetchOutcome? {
+        val totalTasks = (if (directTask != null) 1 else 0) + cdnTasks.size
+        if (totalTasks == 0) return null
+
+        return kotlinx.coroutines.coroutineScope {
+            val events = Channel<ManifestRaceEvent>(Channel.UNLIMITED)
+            val activeConns = CopyOnWriteArrayList<HttpURLConnection>()
+            val jobs = ArrayList<Job>(totalTasks)
+
+            if (directTask != null) {
+                jobs.add(
+                    launch(Dispatchers.IO) {
+                        val localConns = CopyOnWriteArrayList<HttpURLConnection>()
+                        try {
+                            val rel = directTask { conn ->
+                                localConns.add(conn)
+                                activeConns.add(conn)
+                            }
+                            events.trySend(ManifestRaceEvent.DirectSuccess(rel))
+                        } catch (ce: CancellationException) {
+                            localConns.forEach { runCatching { it.disconnect() } }
+                            throw ce
+                        } catch (sec: SecurityException) {
+                            events.trySend(ManifestRaceEvent.DirectSecurityFailure(sec))
+                        } catch (t: Throwable) {
+                            events.trySend(ManifestRaceEvent.DirectFailure(t))
+                        } finally {
+                            localConns.forEach { activeConns.remove(it) }
+                        }
+                    }
+                )
+            }
+
+            for (task in cdnTasks) {
+                jobs.add(
+                    launch(Dispatchers.IO) {
+                        val localConns = CopyOnWriteArrayList<HttpURLConnection>()
+                        try {
+                            val rel = task { conn ->
+                                localConns.add(conn)
+                                activeConns.add(conn)
+                            }
+                            if (rel != null) {
+                                events.trySend(ManifestRaceEvent.CdnSuccess(rel))
+                            } else {
+                                events.trySend(ManifestRaceEvent.CdnFailure(null))
+                            }
+                        } catch (ce: CancellationException) {
+                            localConns.forEach { runCatching { it.disconnect() } }
+                            throw ce
+                        } catch (sec: SecurityException) {
+                            events.trySend(ManifestRaceEvent.CdnSecurityFailure(sec))
+                        } catch (t: Throwable) {
+                            events.trySend(ManifestRaceEvent.CdnFailure(t))
+                        } finally {
+                            localConns.forEach { activeConns.remove(it) }
+                        }
+                    }
+                )
+            }
+
+            var best: ManifestFetchOutcome? = null
+            var firstError: Throwable? = null
+            var remainingDirect = if (directTask != null) 1 else 0
+            var remainingCdn = cdnTasks.size
+            var deadlineNs: Long? = null
+
+            try {
+                while (remainingDirect + remainingCdn > 0) {
+                    val event = if (deadlineNs != null) {
+                        val remMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+                        if (remMs == 0L) break
+                        withTimeoutOrNull(remMs) { events.receive() } ?: break
+                    } else {
+                        events.receive()
+                    }
+                    when (event) {
+                        is ManifestRaceEvent.DirectSecurityFailure -> throw event.error
+                        is ManifestRaceEvent.CdnSecurityFailure -> throw event.error
+                        is ManifestRaceEvent.DirectSuccess -> {
+                            remainingDirect = 0
+                            best = pickNewerOutcome(best, ManifestFetchOutcome(event.release, viaDirect = true))
+                            // Direct GitHub is authoritative and uncached; finish immediately.
+                            break
+                        }
+                        is ManifestRaceEvent.DirectFailure -> {
+                            remainingDirect = 0
+                            if (firstError == null) firstError = event.error
+                        }
+                        is ManifestRaceEvent.CdnSuccess -> {
+                            remainingCdn = (remainingCdn - 1).coerceAtLeast(0)
+                            best = pickNewerOutcome(best, ManifestFetchOutcome(event.release, viaDirect = false))
+                            val currentBest = best!!
+                            val hasUpdate = isUpdateAvailable(
+                                currentVersion = currentVersion,
+                                currentVersionCode = currentVersionCode,
+                                release = currentBest.release,
+                                deviceSdk = deviceSdk
+                            )
+                            if (hasUpdate && (remainingDirect + remainingCdn) > 0) {
+                                val graceTarget = System.nanoTime() + cdnFreshnessGraceMs.coerceAtLeast(0L) * 1_000_000L
+                                deadlineNs = if (deadlineNs == null) graceTarget else minOf(deadlineNs, graceTarget)
+                            } else if (!hasUpdate && remainingCdn == 0 && remainingDirect > 0) {
+                                val staleWaitTarget = System.nanoTime() + staleDirectWaitMs.coerceAtLeast(0L) * 1_000_000L
+                                deadlineNs = if (deadlineNs == null) staleWaitTarget else minOf(deadlineNs, staleWaitTarget)
+                            }
+                        }
+                        is ManifestRaceEvent.CdnFailure -> {
+                            remainingCdn = (remainingCdn - 1).coerceAtLeast(0)
+                            if (firstError == null && event.error != null) firstError = event.error
+                            if (best != null && remainingCdn == 0 && remainingDirect > 0 && deadlineNs == null) {
+                                deadlineNs = System.nanoTime() + staleDirectWaitMs.coerceAtLeast(0L) * 1_000_000L
+                            }
+                        }
+                    }
+                }
+            } finally {
+                jobs.forEach { it.cancel() }
+                activeConns.forEach { runCatching { it.disconnect() } }
+                events.close()
+            }
+
+            best ?: if (firstError != null) throw firstError else null
+        }
+    }
 
     /**
      * Runs concurrent manifest fetch tasks and returns the first non-null verified outcome,
@@ -1091,56 +1274,68 @@ object VelaUpdateChecker {
             VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
         },
         publicKeyUtf8: String = pinnedManifestPublicKey,
-        preferCdnRace: Boolean = false
+        preferCdnRace: Boolean = false,
+        cdnFreshnessGraceMs: Long = CDN_FRESHNESS_GRACE_MS,
+        staleDirectWaitMs: Long = STALE_CDN_DIRECT_WAIT_MS
     ): Result<VelaAndroidRelease?> = withContext(Dispatchers.IO) {
         val ua = "Vela-Android/$currentVersion"
         try {
-            val outcome: ManifestFetchOutcome? = if (preferCdnRace) {
-                // Race Direct GitHub AND all allowlisted jsDelivr CDN nodes concurrently.
-                // First cryptographically verified response wins; SecurityException fails closed.
-                val tasks = buildList<suspend ((HttpURLConnection) -> Unit) -> ManifestFetchOutcome?> {
+            val cdnTasks = buildList<suspend ((HttpURLConnection) -> Unit) -> VelaAndroidRelease?> {
+                for (base in UPDATE_FEED_CDN_BASES) {
                     add { onConn ->
-                        ManifestFetchOutcome(
-                            release = fetchDirectGitHubRelease(
-                                channel = channel,
-                                userAgent = ua,
-                                fetcher = fetcher,
-                                nativeVerifier = nativeVerifier,
-                                publicKeyUtf8 = publicKeyUtf8,
-                                onConnectionOpened = onConn
-                            ),
-                            viaDirect = true
+                        fetchSignedCdnReleaseFromBase(
+                            base = base,
+                            channel = channel,
+                            userAgent = ua,
+                            fetcher = fetcher,
+                            nativeVerifier = nativeVerifier,
+                            publicKeyUtf8 = publicKeyUtf8,
+                            onConnectionOpened = onConn
                         )
                     }
-                    for (base in UPDATE_FEED_CDN_BASES) {
-                        add { onConn ->
-                            fetchSignedCdnReleaseFromBase(
-                                base = base,
+                }
+            }
+
+            var outcome: ManifestFetchOutcome? = if (preferCdnRace) {
+                // Race Direct GitHub AND allowlisted jsDelivr CDN nodes concurrently.
+                // Direct GitHub is authoritative; stale CDN cache hits never short-circuit fresher peers.
+                try {
+                    raceFreshestManifest(
+                        directTask = { onConn ->
+                            fetchDirectGitHubRelease(
                                 channel = channel,
                                 userAgent = ua,
                                 fetcher = fetcher,
                                 nativeVerifier = nativeVerifier,
                                 publicKeyUtf8 = publicKeyUtf8,
                                 onConnectionOpened = onConn
-                            )?.let {
-                                ManifestFetchOutcome(it, viaDirect = false)
-                            }
-                        }
-                    }
-                }
-                val raced = try {
-                    raceFirstVerified(tasks)
+                            )
+                        },
+                        cdnTasks = cdnTasks,
+                        currentVersion = currentVersion,
+                        currentVersionCode = currentVersionCode,
+                        deviceSdk = deviceSdk,
+                        cdnFreshnessGraceMs = cdnFreshnessGraceMs,
+                        staleDirectWaitMs = staleDirectWaitMs
+                    )
                 } catch (sec: SecurityException) {
                     throw sec
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (raceErr: Throwable) {
-                    fetchSignedMirrorRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)?.let {
+                    fetchSignedMirrorRelease(
+                        channel = channel,
+                        userAgent = ua,
+                        fetcher = fetcher,
+                        nativeVerifier = nativeVerifier,
+                        publicKeyUtf8 = publicKeyUtf8,
+                        currentVersion = currentVersion,
+                        currentVersionCode = currentVersionCode,
+                        deviceSdk = deviceSdk,
+                        freshnessGraceMs = minOf(cdnFreshnessGraceMs, 600L)
+                    )?.let {
                         ManifestFetchOutcome(it, viaDirect = false)
                     } ?: throw raceErr
-                }
-                raced ?: fetchSignedMirrorRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)?.let {
-                    ManifestFetchOutcome(it, viaDirect = false)
                 }
             } else {
                 // Non-CN / healthy direct route: try Direct GitHub first with tight timeouts,
@@ -1161,24 +1356,15 @@ object VelaUpdateChecker {
                     if (directErr is SecurityException) throw directErr
                     if (directErr is CancellationException) throw directErr
                     val cdnOutcome = try {
-                        val cdnTasks = buildList<suspend ((HttpURLConnection) -> Unit) -> ManifestFetchOutcome?> {
-                            for (base in UPDATE_FEED_CDN_BASES) {
-                                add { onConn ->
-                                    fetchSignedCdnReleaseFromBase(
-                                        base = base,
-                                        channel = channel,
-                                        userAgent = ua,
-                                        fetcher = fetcher,
-                                        nativeVerifier = nativeVerifier,
-                                        publicKeyUtf8 = publicKeyUtf8,
-                                        onConnectionOpened = onConn
-                                    )?.let {
-                                        ManifestFetchOutcome(it, viaDirect = false)
-                                    }
-                                }
-                            }
-                        }
-                        raceFirstVerified(cdnTasks)
+                        raceFreshestManifest(
+                            directTask = null,
+                            cdnTasks = cdnTasks,
+                            currentVersion = currentVersion,
+                            currentVersionCode = currentVersionCode,
+                            deviceSdk = deviceSdk,
+                            cdnFreshnessGraceMs = cdnFreshnessGraceMs,
+                            staleDirectWaitMs = staleDirectWaitMs
+                        )
                     } catch (sec: SecurityException) {
                         throw sec
                     } catch (ce: CancellationException) {
@@ -1187,10 +1373,43 @@ object VelaUpdateChecker {
                         null
                     }
                     cdnOutcome
-                        ?: fetchSignedMirrorRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)?.let {
+                        ?: fetchSignedMirrorRelease(
+                            channel = channel,
+                            userAgent = ua,
+                            fetcher = fetcher,
+                            nativeVerifier = nativeVerifier,
+                            publicKeyUtf8 = publicKeyUtf8,
+                            currentVersion = currentVersion,
+                            currentVersionCode = currentVersionCode,
+                            deviceSdk = deviceSdk,
+                            freshnessGraceMs = minOf(cdnFreshnessGraceMs, 600L)
+                        )?.let {
                             ManifestFetchOutcome(it, viaDirect = false)
                         }
                         ?: throw directErr
+                }
+            }
+
+            // Anti-staleness safeguard: if Direct GitHub did not succeed and CDN either returned
+            // nothing or only a stale (<= current) manifest, also consult Tier-3 signed mirrors
+            // (backing onto `raw.githubusercontent.com/Surfire/Vela/update-feed/`) and take the
+            // highest verified SemVer.
+            val needsMirrorFreshnessCheck = outcome == null ||
+                (!outcome.viaDirect && !isUpdateAvailable(currentVersion, currentVersionCode, outcome.release, deviceSdk))
+            if (needsMirrorFreshnessCheck) {
+                val mirrorRelease = fetchSignedMirrorRelease(
+                    channel = channel,
+                    userAgent = ua,
+                    fetcher = fetcher,
+                    nativeVerifier = nativeVerifier,
+                    publicKeyUtf8 = publicKeyUtf8,
+                    currentVersion = currentVersion,
+                    currentVersionCode = currentVersionCode,
+                    deviceSdk = deviceSdk,
+                    freshnessGraceMs = minOf(cdnFreshnessGraceMs, 600L)
+                )
+                if (mirrorRelease != null) {
+                    outcome = pickNewerOutcome(outcome, ManifestFetchOutcome(mirrorRelease, viaDirect = false))
                 }
             }
 
@@ -1463,7 +1682,11 @@ object VelaUpdateChecker {
         nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
             VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
         },
-        publicKeyUtf8: String = pinnedManifestPublicKey
+        publicKeyUtf8: String = pinnedManifestPublicKey,
+        currentVersion: String = "0.0.0",
+        currentVersionCode: Int = 0,
+        deviceSdk: Int = Build.VERSION.SDK_INT,
+        freshnessGraceMs: Long = 600L
     ): VelaAndroidRelease? {
         val pinnedKey = publicKeyUtf8.trim()
         if (pinnedKey.isEmpty()) return null
@@ -1528,7 +1751,15 @@ object VelaUpdateChecker {
                     }
                 }
             }
-            raceFirstVerified(tasks)
+            raceFreshestManifest(
+                directTask = null,
+                cdnTasks = tasks,
+                currentVersion = currentVersion,
+                currentVersionCode = currentVersionCode,
+                deviceSdk = deviceSdk,
+                cdnFreshnessGraceMs = freshnessGraceMs,
+                staleDirectWaitMs = freshnessGraceMs
+            )?.release
         }.getOrNull()
     }
 
@@ -2000,6 +2231,7 @@ object VelaUpdateChecker {
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
+                useCaches = false
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
                 setRequestProperty("User-Agent", userAgent)
@@ -2050,6 +2282,7 @@ object VelaUpdateChecker {
             accept = accept,
             connectTimeoutMs = connectTimeoutMs,
             readTimeoutMs = readTimeoutMs,
+            extraHeaders = mapOf("Cache-Control" to "no-cache"),
             onConnectionOpened = onConnectionOpened,
             urlValidator = urlValidator
         )

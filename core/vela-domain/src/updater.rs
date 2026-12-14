@@ -20,10 +20,12 @@ pub const GITHUB_RELEASES_URL_PREFIX: &str = "https://github.com/Surfire/Vela/re
 pub const GITHUB_RAW_UPDATE_FEED_PREFIX: &str =
     "https://raw.githubusercontent.com/Surfire/Vela/update-feed/";
 
-/// jsDelivr CDN base URLs mirroring the Ed25519-signed `update-feed` branch.
+/// jsDelivr CDN base URLs actively polled for the Ed25519-signed `update-feed` branch.
+/// Note: `gcore.jsdelivr.net` is intentionally omitted here because `purge.jsdelivr.net`
+/// does not purge its Cloudflare edge cache (`s-maxage=43200`), causing stale manifests
+/// to linger for hours after a release.
 pub const UPDATE_FEED_CDN_BASES: &[&str] = &[
     "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/",
-    "https://gcore.jsdelivr.net/gh/Surfire/Vela@update-feed/",
     "https://cdn.jsdelivr.net/gh/Surfire/Vela@update-feed/",
 ];
 
@@ -684,6 +686,12 @@ mod tests {
             "embedded Ed25519 pubkey must decode to 32 bytes"
         );
 
+        assert!(
+            !UPDATE_FEED_CDN_BASES
+                .iter()
+                .any(|base| base.contains("gcore.jsdelivr.net")),
+            "gcore.jsdelivr.net must not be actively polled (unpurged by purge.jsdelivr.net)"
+        );
         for base in UPDATE_FEED_CDN_BASES {
             assert!(validate_cdn_feed_url(&format!("{base}macos-stable.json")).is_ok());
             assert!(validate_cdn_feed_url(&format!("{base}mirrors.json.sig")).is_ok());
