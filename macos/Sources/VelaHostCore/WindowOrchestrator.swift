@@ -40,6 +40,367 @@ public final class WindowOperationGenerationTracker: @unchecked Sendable {
     }
 }
 
+/// Pure, idempotent per-window state ledger tracking physical-display anchors across
+/// `pull` / `return` / `returnAll` cycles so repeated or overlapping operations satisfy:
+/// - `P(P(W)) == P(W)` (never overwrites saved physical frame)
+/// - `R(R(W)) == R(W)` (already-returned physical windows are strict no-ops)
+/// - `R(P(W)) == W` and `R(P(R(P(W)))) == W` (in-flight or unconverged returns preserve original anchor)
+public struct WindowPlacementLedger: Sendable {
+    public struct ReturningEntry: Equatable, Sendable {
+        public let pid: pid_t
+        public let targetFrame: CGRect
+        public var inFlight: Bool
+        public var unconvergedObservedFrame: CGRect?
+
+        public init(
+            pid: pid_t,
+            targetFrame: CGRect,
+            inFlight: Bool,
+            unconvergedObservedFrame: CGRect? = nil
+        ) {
+            self.pid = pid
+            self.targetFrame = targetFrame
+            self.inFlight = inFlight
+            self.unconvergedObservedFrame = unconvergedObservedFrame
+        }
+    }
+
+    public enum PullDecision: Equatable, Sendable {
+        case proceed(savedOriginalFrame: CGRect, alreadyPulled: Bool)
+    }
+
+    public enum ReturnDecision: Equatable, Sendable {
+        case noOpAlreadyOnPhysical
+        case noOpAlreadyReturning
+        case noOpAlreadyAtTarget
+        case restore(pid: pid_t, targetFrame: CGRect, tracked: Bool)
+    }
+
+    private var pulledFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
+    private var returningStates: [UInt32: ReturningEntry] = [:]
+    private var sessionPhysicalAnchors: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
+
+    public init() {}
+
+    public static func framesApproximatelyEqual(
+        _ a: CGRect,
+        _ b: CGRect,
+        originTolerance: CGFloat = 16,
+        sizeTolerance: CGFloat = 24
+    ) -> Bool {
+        abs(a.origin.x - b.origin.x) <= originTolerance
+            && abs(a.origin.y - b.origin.y) <= originTolerance
+            && abs(a.size.width - b.size.width) <= sizeTolerance
+            && abs(a.size.height - b.size.height) <= sizeTolerance
+    }
+
+    public var pulledWindowIds: Set<UInt32> {
+        Set(pulledFrames.keys)
+    }
+
+    public func isPulled(_ windowId: UInt32) -> Bool {
+        pulledFrames[windowId] != nil
+    }
+
+    public func returningEntry(for windowId: UInt32) -> ReturningEntry? {
+        returningStates[windowId]
+    }
+
+    public func sessionPhysicalAnchor(for windowId: UInt32) -> (pid: pid_t, frame: CGRect)? {
+        sessionPhysicalAnchors[windowId]
+    }
+
+    public mutating func recordSessionPhysicalAnchors(
+        _ frames: [UInt32: (pid: pid_t, frame: CGRect)],
+        overwriteExisting: Bool = false
+    ) {
+        if overwriteExisting {
+            sessionPhysicalAnchors = frames
+            return
+        }
+        for (wid, entry) in frames {
+            guard pulledFrames[wid] == nil, returningStates[wid] == nil else { continue }
+            if sessionPhysicalAnchors[wid] == nil {
+                sessionPhysicalAnchors[wid] = entry
+            }
+        }
+    }
+
+    public mutating func clearSessionPhysicalAnchors() {
+        sessionPhysicalAnchors.removeAll()
+        returningStates = returningStates.filter { $0.value.inFlight }
+    }
+
+    public mutating func beginPull(
+        windowId: UInt32,
+        pid: pid_t,
+        currentFrame: CGRect,
+        virtualBounds: CGRect,
+        physicalDisplayBounds: [CGRect],
+        primaryDisplayBounds: CGRect
+    ) -> PullDecision {
+        if let existing = pulledFrames[windowId] {
+            return .proceed(savedOriginalFrame: existing.frame, alreadyPulled: true)
+        }
+
+        let onVirtual = InputAndAXEngine.isWindowFrameOnDisplay(currentFrame, displayBounds: virtualBounds)
+
+        if let ret = returningStates[windowId] {
+            let matchesUnconverged = ret.unconvergedObservedFrame.map {
+                Self.framesApproximatelyEqual($0, currentFrame, originTolerance: 24, sizeTolerance: 24)
+            } ?? false
+            returningStates.removeValue(forKey: windowId)
+            if ret.inFlight || onVirtual || matchesUnconverged {
+                pulledFrames[windowId] = (pid, ret.targetFrame)
+                sessionPhysicalAnchors[windowId] = (pid, ret.targetFrame)
+                return .proceed(savedOriginalFrame: ret.targetFrame, alreadyPulled: false)
+            }
+            // Return had finished and the user manually moved/resized the window on physical displays.
+            let cleanFrame = InputAndAXEngine.resolveReturnFrame(
+                savedFrame: currentFrame,
+                currentFrame: currentFrame,
+                virtualBounds: virtualBounds,
+                physicalDisplayBounds: physicalDisplayBounds,
+                primaryDisplayBounds: primaryDisplayBounds
+            )
+            pulledFrames[windowId] = (pid, cleanFrame)
+            sessionPhysicalAnchors[windowId] = (pid, cleanFrame)
+            return .proceed(savedOriginalFrame: cleanFrame, alreadyPulled: false)
+        }
+
+        if !onVirtual {
+            let cleanFrame = InputAndAXEngine.resolveReturnFrame(
+                savedFrame: currentFrame,
+                currentFrame: currentFrame,
+                virtualBounds: virtualBounds,
+                physicalDisplayBounds: physicalDisplayBounds,
+                primaryDisplayBounds: primaryDisplayBounds
+            )
+            pulledFrames[windowId] = (pid, cleanFrame)
+            sessionPhysicalAnchors[windowId] = (pid, cleanFrame)
+            return .proceed(savedOriginalFrame: cleanFrame, alreadyPulled: false)
+        }
+
+        let fallback = InputAndAXEngine.resolveReturnFrame(
+            savedFrame: sessionPhysicalAnchors[windowId]?.frame,
+            currentFrame: currentFrame,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicalDisplayBounds,
+            primaryDisplayBounds: primaryDisplayBounds
+        )
+        pulledFrames[windowId] = (pid, fallback)
+        return .proceed(savedOriginalFrame: fallback, alreadyPulled: false)
+    }
+
+    public mutating func beginReturn(
+        windowId: UInt32,
+        liveSnapshot: (pid: pid_t, frame: CGRect)?,
+        virtualBounds: CGRect?,
+        physicalDisplayBounds: [CGRect],
+        primaryDisplayBounds: CGRect
+    ) -> ReturnDecision {
+        let existingPulled = pulledFrames[windowId]
+        let existingReturn = returningStates[windowId]
+        let existingAnchor = sessionPhysicalAnchors[windowId]
+
+        let hasValidVirtual = virtualBounds.map { $0.width > 1 && $0.height > 1 } ?? false
+        let isOnVirtual: Bool = if hasValidVirtual, let vBounds = virtualBounds, let live = liveSnapshot {
+            InputAndAXEngine.isWindowFrameOnDisplay(live.frame, displayBounds: vBounds)
+        } else {
+            false
+        }
+
+        // Strict idempotency: rapid duplicate return while return is already in-flight does not cancel or drift it.
+        if existingPulled == nil, let ret = existingReturn, ret.inFlight {
+            return .noOpAlreadyReturning
+        }
+
+        // Strict idempotency: returning a window already off virtual display and not pulled is a no-op
+        // unless retrying an unconverged return whose window still sits at the unconverged frame.
+        if existingPulled == nil && !isOnVirtual {
+            let retryUnconverged: Bool = if let ret = existingReturn,
+                                            !ret.inFlight,
+                                            let obs = ret.unconvergedObservedFrame,
+                                            let live = liveSnapshot {
+                Self.framesApproximatelyEqual(obs, live.frame, originTolerance: 24, sizeTolerance: 24)
+            } else {
+                false
+            }
+            if !retryUnconverged {
+                return .noOpAlreadyOnPhysical
+            }
+        }
+
+        let removedPulled = pulledFrames.removeValue(forKey: windowId)
+        guard let pid = removedPulled?.pid ?? existingReturn?.pid ?? existingAnchor?.pid ?? liveSnapshot?.pid else {
+            return .noOpAlreadyOnPhysical
+        }
+        let preferredSaved = removedPulled?.frame ?? existingReturn?.targetFrame ?? existingAnchor?.frame
+        let curFrame = liveSnapshot?.frame ?? preferredSaved ?? CGRect(x: 0, y: 0, width: 960, height: 700)
+        let targetFrame = InputAndAXEngine.resolveReturnFrame(
+            savedFrame: preferredSaved,
+            currentFrame: curFrame,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicalDisplayBounds,
+            primaryDisplayBounds: primaryDisplayBounds
+        )
+
+        if !isOnVirtual,
+           let live = liveSnapshot,
+           Self.framesApproximatelyEqual(live.frame, targetFrame, originTolerance: 16, sizeTolerance: 24) {
+            returningStates.removeValue(forKey: windowId)
+            sessionPhysicalAnchors[windowId] = (pid, live.frame)
+            return .noOpAlreadyAtTarget
+        }
+
+        returningStates[windowId] = ReturningEntry(
+            pid: pid,
+            targetFrame: targetFrame,
+            inFlight: true,
+            unconvergedObservedFrame: nil
+        )
+        sessionPhysicalAnchors[windowId] = (pid, targetFrame)
+        return .restore(pid: pid, targetFrame: targetFrame, tracked: removedPulled != nil)
+    }
+
+    public mutating func beginReturnAll(
+        virtualBounds: CGRect?,
+        physicalDisplayBounds: [CGRect],
+        primaryDisplayBounds: CGRect,
+        onVirtualCandidates: [AutoFollowWindowCandidate],
+        liveSnapshotProvider: (UInt32) -> (pid: pid_t, frame: CGRect)?,
+        hostPid: pid_t,
+        includeInFlightReturns: Bool
+    ) -> [(windowId: UInt32, pid: pid_t, targetFrame: CGRect, tracked: Bool)] {
+        let trackedPulled = pulledFrames
+        pulledFrames.removeAll()
+
+        let hasValidVirtual = virtualBounds.map { $0.width > 1 && $0.height > 1 } ?? false
+        var planned: [UInt32: (pid: pid_t, targetFrame: CGRect, tracked: Bool)] = [:]
+        planned.reserveCapacity(trackedPulled.count + onVirtualCandidates.count)
+
+        for (windowId, saved) in trackedPulled {
+            let live = liveSnapshotProvider(windowId)
+            let curFrame = live?.frame ?? saved.frame
+            let isOnVirtual = hasValidVirtual && InputAndAXEngine.isWindowFrameOnDisplay(curFrame, displayBounds: virtualBounds!)
+            let target = InputAndAXEngine.resolveReturnFrame(
+                savedFrame: saved.frame,
+                currentFrame: curFrame,
+                virtualBounds: virtualBounds,
+                physicalDisplayBounds: physicalDisplayBounds,
+                primaryDisplayBounds: primaryDisplayBounds
+            )
+            if !isOnVirtual, let live, Self.framesApproximatelyEqual(live.frame, target, originTolerance: 16, sizeTolerance: 24) {
+                returningStates.removeValue(forKey: windowId)
+                sessionPhysicalAnchors[windowId] = (saved.pid, live.frame)
+                continue
+            }
+            planned[windowId] = (saved.pid, target, true)
+        }
+
+        if includeInFlightReturns {
+            for (windowId, ret) in returningStates where planned[windowId] == nil {
+                guard let live = liveSnapshotProvider(windowId) else { continue }
+                let isOnVirtual = hasValidVirtual && InputAndAXEngine.isWindowFrameOnDisplay(live.frame, displayBounds: virtualBounds!)
+                let target = InputAndAXEngine.resolveReturnFrame(
+                    savedFrame: ret.targetFrame,
+                    currentFrame: live.frame,
+                    virtualBounds: virtualBounds,
+                    physicalDisplayBounds: physicalDisplayBounds,
+                    primaryDisplayBounds: primaryDisplayBounds
+                )
+                if !isOnVirtual && Self.framesApproximatelyEqual(live.frame, target, originTolerance: 16, sizeTolerance: 24) {
+                    returningStates.removeValue(forKey: windowId)
+                    sessionPhysicalAnchors[windowId] = (ret.pid, live.frame)
+                    continue
+                }
+                if ret.inFlight || isOnVirtual {
+                    planned[windowId] = (ret.pid, target, false)
+                }
+            }
+        }
+
+        if hasValidVirtual, let vBounds = virtualBounds {
+            for candidate in onVirtualCandidates {
+                guard candidate.windowId != 0,
+                      candidate.isOnVirtualDisplay,
+                      planned[candidate.windowId] == nil,
+                      candidate.bounds.width >= 120,
+                      candidate.bounds.height >= 80,
+                      !WindowOrchestrator.isExcludedAutoFollowWindow(
+                          pid: candidate.pid,
+                          hostPid: hostPid,
+                          bundleId: candidate.bundleId,
+                          appName: candidate.appName
+                      ) else {
+                    continue
+                }
+                if !includeInFlightReturns, let ret = returningStates[candidate.windowId], ret.inFlight {
+                    continue
+                }
+                let savedAnchor = returningStates[candidate.windowId]?.targetFrame
+                    ?? sessionPhysicalAnchors[candidate.windowId]?.frame
+                let target = InputAndAXEngine.resolveReturnFrame(
+                    savedFrame: savedAnchor,
+                    currentFrame: candidate.bounds,
+                    virtualBounds: vBounds,
+                    physicalDisplayBounds: physicalDisplayBounds,
+                    primaryDisplayBounds: primaryDisplayBounds
+                )
+                planned[candidate.windowId] = (candidate.pid, target, false)
+            }
+        }
+
+        for (windowId, item) in planned {
+            returningStates[windowId] = ReturningEntry(
+                pid: item.pid,
+                targetFrame: item.targetFrame,
+                inFlight: true,
+                unconvergedObservedFrame: nil
+            )
+            sessionPhysicalAnchors[windowId] = (item.pid, item.targetFrame)
+        }
+
+        return planned.map { (windowId: $0.key, pid: $0.value.pid, targetFrame: $0.value.targetFrame, tracked: $0.value.tracked) }
+    }
+
+    public mutating func markExternalReturnStarted(windowId: UInt32, pid: pid_t, targetFrame: CGRect) {
+        pulledFrames.removeValue(forKey: windowId)
+        returningStates[windowId] = ReturningEntry(
+            pid: pid,
+            targetFrame: targetFrame,
+            inFlight: true,
+            unconvergedObservedFrame: nil
+        )
+        sessionPhysicalAnchors[windowId] = (pid, targetFrame)
+    }
+
+    public mutating func finishReturn(
+        windowId: UInt32,
+        converged: Bool,
+        observedFrame: CGRect?,
+        virtualBounds: CGRect?
+    ) {
+        // Never overwrite state if a subsequent pull already reclaimed this window.
+        guard pulledFrames[windowId] == nil else { return }
+        guard var entry = returningStates[windowId] else { return }
+        if converged {
+            returningStates.removeValue(forKey: windowId)
+            let hasValidVirtual = virtualBounds.map { $0.width > 1 && $0.height > 1 } ?? false
+            if let obs = observedFrame,
+               obs.width >= 120,
+               obs.height >= 80,
+               !(hasValidVirtual && InputAndAXEngine.isWindowFrameOnDisplay(obs, displayBounds: virtualBounds!)) {
+                sessionPhysicalAnchors[windowId] = (entry.pid, obs)
+            }
+        } else {
+            entry.inFlight = false
+            entry.unconvergedObservedFrame = observedFrame
+            returningStates[windowId] = entry
+        }
+    }
+}
+
 /// Cohesive owner for multi-display window enumeration, icon deduplication, pull/return
 /// coordination, and PID-correlated auto-follow onto Vela's active virtual display.
 /// Strictly obeys macOS Single-Seat OS Reality (`>= 1.5s` physical HID idle gate).

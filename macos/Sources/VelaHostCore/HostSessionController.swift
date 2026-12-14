@@ -1606,11 +1606,17 @@ public final class HostSessionController: @unchecked Sendable {
             workQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                 self?.sendWindowListAndMissingIcons()
             }
+            workQueue.asyncAfter(deadline: .now() + 0.95) { [weak self] in
+                self?.sendWindowListAndMissingIcons()
+            }
 
         case .returnAllWindows:
             inputEngine.returnAllPulledWindows(virtualBounds: activeVirtualDisplayBounds(), synchronous: false)
             scheduleWindowListRefresh()
             workQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.sendWindowListAndMissingIcons()
+            }
+            workQueue.asyncAfter(deadline: .now() + 0.95) { [weak self] in
                 self?.sendWindowListAndMissingIcons()
             }
 
@@ -2025,6 +2031,24 @@ public final class HostSessionController: @unchecked Sendable {
         let virtualBounds = displayManager.currentBounds
         let candidates = WindowOrchestrator.captureOnScreenWindowCandidates(virtualBounds: virtualBounds)
         windowOrchestrator.mergeKnownWindows(candidates.map(\.windowId))
+        let hostPid = ProcessInfo.processInfo.processIdentifier
+        var physicalAnchors: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
+        for candidate in candidates {
+            guard candidate.windowId != 0,
+                  !candidate.isOnVirtualDisplay,
+                  candidate.bounds.width >= 120,
+                  candidate.bounds.height >= 80,
+                  !WindowOrchestrator.isExcludedAutoFollowWindow(
+                      pid: candidate.pid,
+                      hostPid: hostPid,
+                      bundleId: candidate.bundleId,
+                      appName: candidate.appName
+                  ) else {
+                continue
+            }
+            physicalAnchors[candidate.windowId] = (candidate.pid, candidate.bounds)
+        }
+        inputEngine.mergeSessionPhysicalAnchors(physicalAnchors)
     }
 
     internal func activeVirtualDisplayBounds() -> CGRect? {
