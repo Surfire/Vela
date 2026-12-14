@@ -7221,4 +7221,175 @@ final class VelaHostCoreTests: XCTestCase {
         let res3 = try await mirrorRescuesUpdater.checkForUpdates(channel: .prerelease)
         XCTAssertEqual(res3.release?.version, "0.7.0-rc.5")
     }
+
+    func testWindowPlacementLedgerIdempotencyAndStraddleClamping() {
+        let primary = CGRect(x: 0, y: 0, width: 1800, height: 1169)
+        let leftPortrait = CGRect(x: -1080, y: -1920, width: 1080, height: 1920)
+        let top4K = CGRect(x: 0, y: -1692, width: 3008, height: 1692)
+        let virtualBounds = CGRect(x: 1800, y: 1169, width: 528, height: 1120)
+        let physicals = [primary, leftPortrait, top4K]
+
+        let wid: UInt32 = 119868
+        let pid: pid_t = 33780
+        let orig4K = CGRect(x: 0, y: -1662, width: 3008, height: 1662)
+        let onVirtualFrame = CGRect(x: 1800, y: 1203, width: 920, height: 1090)
+        let driftedStraddle = CGRect(x: 523, y: -830, width: 2485, height: 1662)
+
+        // 0. resolveReturnFrame preserves clean full-4K frame verbatim and clamps cross-display straddles
+        XCTAssertEqual(
+            InputAndAXEngine.resolveReturnFrame(
+                savedFrame: orig4K,
+                currentFrame: onVirtualFrame,
+                virtualBounds: virtualBounds,
+                physicalDisplayBounds: physicals,
+                primaryDisplayBounds: primary
+            ),
+            orig4K
+        )
+        let clampedStraddle = InputAndAXEngine.resolveReturnFrame(
+            savedFrame: driftedStraddle,
+            currentFrame: onVirtualFrame,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(clampedStraddle, CGRect(x: 523, y: -1662, width: 2485, height: 1662))
+        XCTAssertLessThanOrEqual(clampedStraddle.maxY, top4K.maxY)
+
+        var ledger = WindowPlacementLedger()
+
+        // 1. P(P(W)) == P(W): double pull preserves exact original 4K frame
+        let p1 = ledger.beginPull(
+            windowId: wid,
+            pid: pid,
+            currentFrame: orig4K,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(p1, .proceed(savedOriginalFrame: orig4K, alreadyPulled: false))
+
+        let p2 = ledger.beginPull(
+            windowId: wid,
+            pid: pid,
+            currentFrame: onVirtualFrame,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(p2, .proceed(savedOriginalFrame: orig4K, alreadyPulled: true))
+
+        // 2. R(R(W)) == R(W): duplicate return during in-flight return is a no-op
+        let r1 = ledger.beginReturn(
+            windowId: wid,
+            liveSnapshot: (pid, onVirtualFrame),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(r1, .restore(pid: pid, targetFrame: orig4K, tracked: true))
+
+        let r1Dup = ledger.beginReturn(
+            windowId: wid,
+            liveSnapshot: (pid, onVirtualFrame),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(r1Dup, .noOpAlreadyReturning)
+
+        // 3. P during in-flight R reclaims exact original 4K frame (never captures mid-flight drift!)
+        let pMidReturn = ledger.beginPull(
+            windowId: wid,
+            pid: pid,
+            currentFrame: driftedStraddle,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(pMidReturn, .proceed(savedOriginalFrame: orig4K, alreadyPulled: false))
+
+        // 4. Unconverged return preserves original 4K anchor on next pull (no snowball drift to Display 1!)
+        let r2 = ledger.beginReturn(
+            windowId: wid,
+            liveSnapshot: (pid, onVirtualFrame),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(r2, .restore(pid: pid, targetFrame: orig4K, tracked: true))
+        ledger.finishReturn(
+            windowId: wid,
+            converged: false,
+            observedFrame: driftedStraddle,
+            virtualBounds: virtualBounds
+        )
+        let pAfterUnconverged = ledger.beginPull(
+            windowId: wid,
+            pid: pid,
+            currentFrame: driftedStraddle,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(pAfterUnconverged, .proceed(savedOriginalFrame: orig4K, alreadyPulled: false))
+
+        // 5. Converged return makes subsequent duplicate return a strict no-op (never teleports physical window)
+        let r3 = ledger.beginReturn(
+            windowId: wid,
+            liveSnapshot: (pid, onVirtualFrame),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(r3, .restore(pid: pid, targetFrame: orig4K, tracked: true))
+        ledger.finishReturn(
+            windowId: wid,
+            converged: true,
+            observedFrame: orig4K,
+            virtualBounds: virtualBounds
+        )
+        let rAfterSettled = ledger.beginReturn(
+            windowId: wid,
+            liveSnapshot: (pid, orig4K),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(rAfterSettled, .noOpAlreadyOnPhysical)
+
+        // 6. Manual user drag to Display 4 after converged return is honored on next pull
+        let userMovedLeft = CGRect(x: -1080, y: -1500, width: 1080, height: 1400)
+        let pAfterManualDrag = ledger.beginPull(
+            windowId: wid,
+            pid: pid,
+            currentFrame: userMovedLeft,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(pAfterManualDrag, .proceed(savedOriginalFrame: userMovedLeft, alreadyPulled: false))
+
+        // 7. beginReturnAll(includeInFlightReturns: true) still evacuates in-flight returns during sync teardown
+        let r4 = ledger.beginReturn(
+            windowId: wid,
+            liveSnapshot: (pid, onVirtualFrame),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(r4, .restore(pid: pid, targetFrame: userMovedLeft, tracked: true))
+        let syncPlan = ledger.beginReturnAll(
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicals,
+            primaryDisplayBounds: primary,
+            onVirtualCandidates: [],
+            liveSnapshotProvider: { _ in (pid, onVirtualFrame) },
+            hostPid: 9999,
+            includeInFlightReturns: true
+        )
+        XCTAssertEqual(syncPlan.count, 1)
+        XCTAssertEqual(syncPlan.first?.windowId, wid)
+        XCTAssertEqual(syncPlan.first?.targetFrame, userMovedLeft)
+    }
 }
