@@ -319,6 +319,181 @@ pub async fn connect_tcp_race(
     Err(RfbError::ConnectFailed(last_err))
 }
 
+const RFB_HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(150);
+const RFB_EARLY_EOF_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+type RfbBannerConnection = (TcpStream, SocketAddr, [u8; 12]);
+
+async fn dial_and_read_rfb_banner(
+    addr: SocketAddr,
+    deadline: tokio::time::Instant,
+    first_attempt_failed: Option<Arc<tokio::sync::Notify>>,
+) -> Result<RfbBannerConnection, RfbError> {
+    let mut last_err: Option<RfbError> = None;
+    for attempt in 0..2 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, async {
+            let mut stream = TcpStream::connect(addr).await?;
+            let _ = stream.set_nodelay(true);
+            let mut srv_ver = [0u8; 12];
+            stream.read_exact(&mut srv_ver).await?;
+            if !srv_ver.starts_with(b"RFB ") {
+                return Err(RfbError::InvalidHandshake);
+            }
+            Ok::<(TcpStream, SocketAddr, [u8; 12]), RfbError>((stream, addr, srv_ver))
+        })
+        .await
+        {
+            Ok(Ok(ok)) => return Ok(ok),
+            Ok(Err(RfbError::Io(e)))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof && attempt == 0 =>
+            {
+                if let Some(notify) = first_attempt_failed.as_ref() {
+                    notify.notify_waiters();
+                }
+                last_err = Some(RfbError::Io(e));
+                // Allow one quick retry within deadline in case macOS `screensharingd` was
+                // mid-exit on its 15s idle timer when this connection arrived.
+                let min_needed = RFB_EARLY_EOF_RETRY_BACKOFF + Duration::from_millis(100);
+                if deadline.saturating_duration_since(tokio::time::Instant::now()) > min_needed {
+                    tokio::time::sleep(RFB_EARLY_EOF_RETRY_BACKOFF).await;
+                    continue;
+                }
+                break;
+            }
+            Ok(Err(e)) => {
+                if let Some(notify) = first_attempt_failed.as_ref() {
+                    notify.notify_waiters();
+                }
+                last_err = Some(e);
+                break;
+            }
+            Err(_) => {
+                if let Some(notify) = first_attempt_failed.as_ref() {
+                    notify.notify_waiters();
+                }
+                last_err = Some(RfbError::ConnectFailed("握手超时".into()));
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| RfbError::ConnectFailed("connection failed".into())))
+}
+
+/// Banner-verified Happy Eyeballs race across LAN + Tailscale / VPN RFB `:5900` candidates.
+///
+/// Unlike bare `connect_tcp_race`, a candidate only wins after completing TCP connect AND
+/// delivering a valid 12-byte `"RFB xxx.yyy\n"` protocol banner. This prevents Android TUN
+/// VPN proxies (FlClash / Clash / Mihomo / Sing-box / Surge) from winning the race in <1ms
+/// with a synthetic local TCP `SYN-ACK` for an unreachable home LAN IP and immediately closing
+/// with `UnexpectedEof` (`early eof`) while aborting the real Tailscale/WAN endpoint.
+pub async fn connect_rfb_banner_race(
+    candidates: &[SocketAddr],
+    timeout: Duration,
+) -> Result<(TcpStream, SocketAddr, [u8; 12]), RfbError> {
+    if candidates.is_empty() {
+        return Err(RfbError::ConnectFailed("未配置主机地址".into()));
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut tasks = tokio::task::JoinSet::new();
+    let first_failed_notify = Arc::new(tokio::sync::Notify::new());
+
+    let primary = candidates[0];
+    let primary_notify = if candidates.len() > 1 {
+        Some(first_failed_notify.clone())
+    } else {
+        None
+    };
+    tasks.spawn(dial_and_read_rfb_banner(primary, deadline, primary_notify));
+
+    let mut fallback_spawned = candidates.len() <= 1;
+    let mut saw_invalid_handshake = false;
+    let mut saw_early_eof = false;
+    let mut last_err_msg = String::from("connection failed");
+
+    let spawn_fallbacks =
+        |tasks: &mut tokio::task::JoinSet<Result<RfbBannerConnection, RfbError>>| {
+            for &addr in &candidates[1..] {
+                tasks.spawn(dial_and_read_rfb_banner(addr, deadline, None));
+            }
+        };
+
+    if !fallback_spawned {
+        let stagger_sleep = tokio::time::sleep(RFB_HAPPY_EYEBALLS_STAGGER);
+        tokio::pin!(stagger_sleep);
+        let failed_notified = first_failed_notify.notified();
+        tokio::pin!(failed_notified);
+        tokio::select! {
+            res = tasks.join_next() => {
+                if let Some(res) = res {
+                    match res {
+                        Ok(Ok(ok)) => {
+                            tasks.abort_all();
+                            return Ok(ok);
+                        }
+                        Ok(Err(e)) => {
+                            match &e {
+                                RfbError::InvalidHandshake => saw_invalid_handshake = true,
+                                RfbError::Io(ioe) if ioe.kind() == std::io::ErrorKind::UnexpectedEof => {
+                                    saw_early_eof = true;
+                                }
+                                _ => {}
+                            }
+                            last_err_msg = e.to_string();
+                        }
+                        Err(e) => last_err_msg = e.to_string(),
+                    }
+                }
+                spawn_fallbacks(&mut tasks);
+                fallback_spawned = true;
+            }
+            _ = &mut failed_notified => {
+                spawn_fallbacks(&mut tasks);
+                fallback_spawned = true;
+            }
+            _ = &mut stagger_sleep => {
+                spawn_fallbacks(&mut tasks);
+                fallback_spawned = true;
+            }
+        }
+    }
+    let _ = fallback_spawned;
+
+    while let Some(res) = tasks.join_next().await {
+        match res {
+            Ok(Ok(ok)) => {
+                tasks.abort_all();
+                return Ok(ok);
+            }
+            Ok(Err(e)) => {
+                match &e {
+                    RfbError::InvalidHandshake => saw_invalid_handshake = true,
+                    RfbError::Io(ioe) if ioe.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        saw_early_eof = true;
+                    }
+                    _ => {}
+                }
+                last_err_msg = e.to_string();
+            }
+            Err(e) => last_err_msg = e.to_string(),
+        }
+    }
+
+    if saw_invalid_handshake && candidates.len() == 1 {
+        return Err(RfbError::InvalidHandshake);
+    }
+    if saw_early_eof {
+        return Err(RfbError::ConnectFailed(
+            "对端提前断开（外网解锁请确认 Tailscale/组网可直达 Mac 5900 端口，且已开启屏幕共享）"
+                .into(),
+        ));
+    }
+    Err(RfbError::ConnectFailed(last_err_msg))
+}
+
 /// Connects to macOS Screen Sharing (RFB 3.8 / 3.889), authenticates via Apple DH (Type 30),
 /// spawns the live framebuffer reader + input writer loop, and optionally runs 1-tap password unlock.
 /// Security Type 1 (None) is rejected by default.
@@ -360,17 +535,15 @@ where
 {
     // Wrap password immediately so early errors, auth failures, or cancellations zeroize it on drop.
     let password = Zeroizing::new(password);
-    let (mut stream, _addr) = connect_tcp_race(&candidates, timeout).await?;
+    let handshake_deadline = tokio::time::Instant::now() + timeout;
+    let (mut stream, _addr, _srv_ver) = connect_rfb_banner_race(&candidates, timeout).await?;
 
-    // Bound the entire RFB handshake phase (steps 1-5) under a single overall timeout so
+    // Bound the remaining RFB handshake phase (steps 1b-5) under the same overall deadline so
     // a stalled/half-open peer after sending its version banner can never hang callers forever.
-    let (init_w, init_h, server_name) = tokio::time::timeout(timeout, async {
-        // 1. Version handshake (negotiate RFB 003.008 so macOS screensharingd speaks standard RFC 6143 + Type 30)
-        let mut srv_ver = [0u8; 12];
-        stream.read_exact(&mut srv_ver).await?;
-        if !srv_ver.starts_with(b"RFB ") {
-            return Err(RfbError::InvalidHandshake);
-        }
+    let remaining = handshake_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let (init_w, init_h, server_name) = tokio::time::timeout(remaining, async {
+        // 1. Version handshake (server banner already verified by `connect_rfb_banner_race`;
+        //    negotiate RFB 003.008 so macOS screensharingd speaks standard RFC 6143 + Type 30)
         stream.write_all(b"RFB 003.008\n").await?;
 
         // 2. Security type negotiation (reject Security Type 1 / None unless explicitly opted in)
@@ -3319,5 +3492,165 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fb, raw2);
+    }
+
+    #[tokio::test]
+    async fn banner_race_ignores_tun_fake_syn_ack_early_eof_and_connects_to_real_rfb_peer() {
+        // Candidate 0 simulates an Android TUN VPN proxy (FlClash / Clash / Mihomo) that
+        // synthetically accepts TCP SYN-ACK in <1ms for an unreachable home LAN IP and
+        // immediately sends FIN (0 bytes -> early eof) when upstream dialing fails.
+        let fake_tun = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake_tun_addr = fake_tun.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = fake_tun.accept().await else {
+                    break;
+                };
+                let _ = s.shutdown().await;
+            }
+        });
+
+        // Candidate 1 simulates the real macOS screensharingd reachable via Tailscale DERP
+        // with ~120ms latency.
+        let real_rfb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let real_rfb_addr = real_rfb.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = real_rfb.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            s.write_all(b"RFB 003.889\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            s.read_exact(&mut cver).await.unwrap();
+            assert_eq!(&cver, b"RFB 003.008\n");
+            s.write_all(&[1, 1]).await.unwrap();
+            assert_eq!(s.read_u8().await.unwrap(), 1);
+            s.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let _shared = s.read_u8().await.unwrap();
+            s.write_all(&64u16.to_be_bytes()).await.unwrap();
+            s.write_all(&48u16.to_be_bytes()).await.unwrap();
+            s.write_all(&[0u8; 16]).await.unwrap();
+            let name = b"MacBook-DERP";
+            s.write_all(&(name.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            s.write_all(name).await.unwrap();
+            let mut pf = [0u8; 20];
+            s.read_exact(&mut pf).await.unwrap();
+            let mut enc_hdr = [0u8; 4];
+            s.read_exact(&mut enc_hdr).await.unwrap();
+            let n_enc = u16::from_be_bytes([enc_hdr[2], enc_hdr[3]]) as usize;
+            let mut encs = vec![0u8; n_enc * 4];
+            s.read_exact(&mut encs).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let handle = connect_and_run_with_options(
+            vec![fake_tun_addr, real_rfb_addr],
+            "chenmin".into(),
+            "pw".into(),
+            false,
+            Duration::from_secs(3),
+            RfbConnectOptions {
+                allow_insecure_none_auth: true,
+            },
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        )
+        .await
+        .expect("fake TUN SYN-ACK + early eof on candidate 0 must NOT kill real RFB peer on candidate 1");
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            RfbEvent::Connected {
+                width,
+                height,
+                server_name,
+            } => {
+                assert_eq!((width, height), (64, 48));
+                assert_eq!(server_name, "MacBook-DERP");
+            }
+            other => panic!("expected Connected event, got {other:?}"),
+        }
+        handle.close();
+    }
+
+    #[tokio::test]
+    async fn banner_race_retries_once_on_transient_screensharingd_early_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Attempt 1: simulate macOS screensharingd closing mid-idle-exit (early eof)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = s1.shutdown().await;
+            drop(s1);
+
+            // Attempt 2: fresh screensharingd responds cleanly with valid RFB banner
+            let (mut s2, _) = listener.accept().await.unwrap();
+            s2.write_all(b"RFB 003.889\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            s2.read_exact(&mut cver).await.unwrap();
+            s2.write_all(&[1, 1]).await.unwrap();
+            let _ = s2.read_u8().await.unwrap();
+            s2.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let _ = s2.read_u8().await.unwrap();
+            s2.write_all(&32u16.to_be_bytes()).await.unwrap();
+            s2.write_all(&32u16.to_be_bytes()).await.unwrap();
+            s2.write_all(&[0u8; 16]).await.unwrap();
+            s2.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let mut pf = [0u8; 20];
+            let _ = s2.read_exact(&mut pf).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let handle = connect_and_run_with_options(
+            vec![addr],
+            "chenmin".into(),
+            "pw".into(),
+            false,
+            Duration::from_secs(3),
+            RfbConnectOptions {
+                allow_insecure_none_auth: true,
+            },
+            |_| {},
+        )
+        .await
+        .expect("transient single early eof during screensharingd restart must recover on retry");
+        handle.close();
+    }
+
+    #[tokio::test]
+    async fn banner_race_when_all_candidates_early_eof_returns_actionable_connect_failed() {
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = dead.accept().await else {
+                    break;
+                };
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let err = connect_and_run(
+            vec![dead_addr],
+            "chenmin".into(),
+            "pw".into(),
+            false,
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("all early-eof candidates must return ConnectFailed");
+        assert!(
+            matches!(err, RfbError::ConnectFailed(ref msg) if msg.contains("Tailscale")),
+            "expected actionable ConnectFailed mentioning Tailscale, got {err:?}"
+        );
     }
 }

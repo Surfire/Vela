@@ -40,17 +40,34 @@ class VelaRfbClientTest {
                 verifiedConnectedAddr = "100.64.10.20:47890"
             )
         )
-        // Ignores P2P labels and USB loopback as direct RFB targets
+        // Ignores P2P labels and USB loopback as direct RFB targets; when connected via P2P/relay
+        // (outside home LAN), prioritize Tailscale/remote IP before saved LAN IP.
         assertNull(VelaRfbClient.extractVerifiedDirectIp("p2p:direct:node-123"))
         assertNull(VelaRfbClient.extractVerifiedDirectIp("p2p:relay:node-123"))
         assertNull(VelaRfbClient.extractVerifiedDirectIp("127.0.0.1:47890"))
         assertNull(VelaRfbClient.extractVerifiedDirectIp("[::1]:47890"))
         assertEquals(
-            listOf("192.168.1.10:5900", "100.64.10.20:5900"),
+            listOf("100.64.10.20:5900", "192.168.1.10:5900"),
             VelaRfbClient.buildRfbEndpoints(
                 lanIp = "192.168.1.10",
                 remoteIp = "100.64.10.20",
                 verifiedConnectedAddr = "p2p:direct:node-123"
+            )
+        )
+        assertEquals(
+            listOf("100.64.10.20:5900", "192.168.1.10:5900"),
+            VelaRfbClient.buildRfbEndpoints(
+                lanIp = "192.168.1.10",
+                remoteIp = "100.64.10.20",
+                verifiedConnectedAddr = "p2p:relay:node-123"
+            )
+        )
+        assertEquals(
+            listOf("192.168.1.10:5900", "100.64.10.20:5900"),
+            VelaRfbClient.buildRfbEndpoints(
+                lanIp = "192.168.1.10",
+                remoteIp = "100.64.10.20",
+                verifiedConnectedAddr = "127.0.0.1:47890"
             )
         )
     }
