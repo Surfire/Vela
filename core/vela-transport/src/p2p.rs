@@ -106,9 +106,18 @@ pub fn load_or_generate_secret_key(cert_dir: Option<&Path>) -> Result<SecretKey,
     load_or_generate_secret_key_named(cert_dir, P2P_SECRET_KEY_FILENAME)
 }
 
-/// Loads or generates the client's persistent Ed25519 `SecretKey` from
-/// `<client_identity_dir>/p2p_client_secret.key` (or ephemeral if unset).
+/// Loads or derives the client's unified Ed25519 `SecretKey` for `iroh` P2P.
+///
+/// Reuses the exact 32-byte Ed25519 private seed from `default_client_identity()` (`client_key.der`)
+/// so a single paired device presents the same cryptographic Ed25519 public key across LAN/Tailscale/USB
+/// mTLS 1.3 and `iroh` P2P (preventing cross-transport 401 re-pairing failures). Falls back to
+/// `<client_identity_dir>/p2p_client_secret.key` only if the TLS identity is non-Ed25519.
 pub fn load_or_generate_client_secret_key() -> Result<SecretKey, TransportError> {
+    if let Ok(identity) = crate::tls::default_client_identity()
+        && let Some(seed) = identity.ed25519_secret_seed()
+    {
+        return Ok(SecretKey::from_bytes(&seed));
+    }
     let dir = crate::tls::client_identity_dir();
     load_or_generate_secret_key_named(dir.as_deref(), P2P_CLIENT_SECRET_KEY_FILENAME)
 }
