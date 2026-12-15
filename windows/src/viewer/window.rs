@@ -1237,12 +1237,12 @@ mod win32 {
     };
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER,
-        DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint,
-        FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_MEDIUM, FW_SEMIBOLD, FillRect,
-        GetMonitorInfoW, HDC, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromWindow, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor,
-        TRANSPARENT,
+        BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush, DT_CALCRECT,
+        DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
+        EndPaint, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_MEDIUM, FW_SEMIBOLD,
+        FillRect, GetMonitorInfoW, HDC, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MonitorFromWindow, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode,
+        SetTextColor, TRANSPARENT,
     };
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
@@ -2449,8 +2449,17 @@ mod win32 {
             let Some(mut draft) = self.pool.slot(slot_id).map(|s| s.saved_host) else {
                 return slot_id.to_string();
             };
-            if !fingerprint.trim().is_empty() {
-                draft.fingerprint = fingerprint.trim().to_ascii_lowercase();
+            if SavedHost::is_valid_tls_fingerprint_hex(fingerprint) {
+                draft.fingerprint = fingerprint
+                    .chars()
+                    .filter(|c| !c.is_whitespace() && *c != ':')
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+            } else if let Some(recovered_p2p) =
+                SavedHost::extract_p2p_endpoint_id_from_peer_id(fingerprint)
+                && draft.p2p_endpoint_id.is_empty()
+            {
+                draft.p2p_endpoint_id = recovered_p2p;
             }
             if draft.lan_ip.is_empty()
                 && !remote_label.is_empty()
@@ -3380,8 +3389,10 @@ mod win32 {
                                      border: COLORREF,
                                      fg: COLORREF,
                                      action: ToolbarHitAction| {
-                let w = (scale_px(20, dpi) + (label.chars().count() as i32) * scale_px(7, dpi))
-                    .clamp(scale_px(44, dpi), scale_px(138, dpi));
+                // Measure real GDI glyph width so CJK labels (e.g. `实体主屏`, `声音开`, `剪贴板`)
+                // never overflow or collide with pill borders at any DPI (Issue #19).
+                let text_w = measure_text_width(hdc, label);
+                let w = (text_w + scale_px(22, dpi)).clamp(scale_px(52, dpi), scale_px(184, dpi));
                 let rc = RECT {
                     left: rx - w,
                     top: btn_y,
@@ -3389,7 +3400,19 @@ mod win32 {
                     bottom: btn_y + btn_h,
                 };
                 draw_pill(hdc, rc, fill, border, scale_px(7, dpi));
-                draw_text_aligned(hdc, label, rc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                let text_rc = RECT {
+                    left: rc.left + scale_px(6, dpi),
+                    top: rc.top,
+                    right: rc.right - scale_px(6, dpi),
+                    bottom: rc.bottom,
+                };
+                draw_text_aligned(
+                    hdc,
+                    label,
+                    text_rc,
+                    fg,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
                 let final_action = match action {
                     ToolbarHitAction::DisplayTargetMenu(_) => {
                         ToolbarHitAction::DisplayTargetMenu(rc)
@@ -3897,7 +3920,9 @@ mod win32 {
                     unsafe {
                         SelectObject(hdc, HGDIOBJ(font.0));
                     }
-                    let bw = scale_px(164, dpi);
+                    let btn_text_w = measure_text_width(hdc, &btn_label);
+                    let max_bw = (card_w - scale_px(40, dpi)).max(scale_px(164, dpi));
+                    let bw = (btn_text_w + scale_px(32, dpi)).clamp(scale_px(156, dpi), max_bw);
                     let bh = scale_px(34, dpi);
                     let b_rc = RECT {
                         left: cx - bw / 2,
@@ -3906,10 +3931,16 @@ mod win32 {
                         bottom: card_rc.bottom - scale_px(22, dpi),
                     };
                     draw_pill(hdc, b_rc, rgb(0x10, 0x2E, 0x38), accent, scale_px(8, dpi));
+                    let b_text_rc = RECT {
+                        left: b_rc.left + scale_px(12, dpi),
+                        top: b_rc.top,
+                        right: b_rc.right - scale_px(12, dpi),
+                        bottom: b_rc.bottom,
+                    };
                     draw_text_aligned(
                         hdc,
                         &btn_label,
-                        b_rc,
+                        b_text_rc,
                         rgb(0xF5, 0xF7, 0xFA),
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
@@ -4054,6 +4085,18 @@ mod win32 {
             let _ = DeleteObject(HGDIOBJ(brush.0));
             let _ = DeleteObject(HGDIOBJ(pen.0));
         }
+    }
+
+    fn measure_text_width(hdc: HDC, text: &str) -> i32 {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return 0;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = DrawTextW(hdc, &mut wide, &mut rc, DT_CALCRECT | DT_SINGLELINE);
+        }
+        (rc.right - rc.left).max(0)
     }
 
     fn draw_text_aligned(

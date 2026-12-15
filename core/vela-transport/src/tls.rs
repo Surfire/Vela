@@ -168,6 +168,129 @@ impl ClientIdentity {
     pub fn fingerprint_hex(&self) -> String {
         format_fingerprint_hex(&self.fingerprint)
     }
+
+    /// Extracts the raw 32-byte Ed25519 private seed from this identity's PKCS#8 `key_der`
+    /// so `iroh` P2P and mTLS 1.3 share one unified cryptographic device keypair.
+    pub fn ed25519_secret_seed(&self) -> Option<[u8; 32]> {
+        extract_ed25519_seed_from_pkcs8_der(&self.key_der)
+    }
+
+    /// Extracts the raw 32-byte Ed25519 public key from this identity's self-signed X.509 `cert_der`.
+    pub fn ed25519_pubkey(&self) -> Option<[u8; 32]> {
+        extract_ed25519_pubkey_from_cert_der(&self.cert_der)
+    }
+}
+
+/// RFC 8410 Ed25519 AlgorithmIdentifier OID (`1.3.101.112`) encoded as DER TLV.
+const DER_OID_ED25519: &[u8] = &[0x06, 0x03, 0x2B, 0x65, 0x70];
+
+/// Strict minimal ASN.1 DER TLV parser returning `(tag, content, remaining)`.
+fn parse_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (hdr_len, content_len) = if len_byte < 0x80 {
+        (2usize, len_byte as usize)
+    } else {
+        let num_bytes = (len_byte & 0x7F) as usize;
+        if num_bytes == 0 || num_bytes > 4 {
+            return None;
+        }
+        let len_slice = input.get(2..2 + num_bytes)?;
+        if len_slice[0] == 0 {
+            return None; // Non-minimal DER length encoding
+        }
+        let mut len = 0usize;
+        for &b in len_slice {
+            len = (len << 8) | (b as usize);
+        }
+        if len < 0x80 {
+            return None; // Long form used for short length
+        }
+        (2 + num_bytes, len)
+    };
+    let end = hdr_len.checked_add(content_len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[hdr_len..end], &input[end..]))
+}
+
+/// Extracts the 32-byte Ed25519 seed from a PKCS#8 v1 or v2 DER private key (`RFC 8410 §7`).
+pub fn extract_ed25519_seed_from_pkcs8_der(pkcs8_der: &[u8]) -> Option<[u8; 32]> {
+    let (tag, body, rest) = parse_der_tlv(pkcs8_der)?;
+    if tag != 0x30 || !rest.is_empty() {
+        return None;
+    }
+    // version INTEGER (v1 = 0, v2 = 1)
+    let (v_tag, _v_val, after_ver) = parse_der_tlv(body)?;
+    if v_tag != 0x02 {
+        return None;
+    }
+    // privateKeyAlgorithm AlgorithmIdentifier SEQUENCE { OID 1.3.101.112 } (no parameters)
+    let (alg_tag, alg_body, after_alg) = parse_der_tlv(after_ver)?;
+    if alg_tag != 0x30 || alg_body != DER_OID_ED25519 {
+        return None;
+    }
+    // privateKey OCTET STRING wrapping CurvePrivateKey OCTET STRING (32 bytes)
+    let (pk_tag, pk_body, _after_pk) = parse_der_tlv(after_alg)?;
+    if pk_tag != 0x04 {
+        return None;
+    }
+    let (inner_tag, seed, inner_rest) = parse_der_tlv(pk_body)?;
+    if inner_tag != 0x04 || !inner_rest.is_empty() || seed.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(seed);
+    Some(out)
+}
+
+/// Extracts the 32-byte Ed25519 public key from an X.509 DER certificate's `SubjectPublicKeyInfo`.
+pub fn extract_ed25519_pubkey_from_cert_der(cert_der: &[u8]) -> Option<[u8; 32]> {
+    let (tag, cert_body, rest) = parse_der_tlv(cert_der)?;
+    if tag != 0x30 || !rest.is_empty() {
+        return None;
+    }
+    // tbsCertificate SEQUENCE
+    let (tbs_tag, mut cursor, _after_tbs) = parse_der_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    // Optional [0] EXPLICIT version
+    if cursor.first().copied() == Some(0xA0) {
+        let (_, _, next) = parse_der_tlv(cursor)?;
+        cursor = next;
+    }
+    // serialNumber INTEGER
+    let (t, _, next) = parse_der_tlv(cursor)?;
+    if t != 0x02 {
+        return None;
+    }
+    cursor = next;
+    // signature, issuer, validity, subject — 4 consecutive SEQUENCEs
+    for _ in 0..4 {
+        let (t, _, next) = parse_der_tlv(cursor)?;
+        if t != 0x30 {
+            return None;
+        }
+        cursor = next;
+    }
+    // subjectPublicKeyInfo SEQUENCE
+    let (spki_tag, spki_body, _) = parse_der_tlv(cursor)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    let (alg_tag, alg_body, after_alg) = parse_der_tlv(spki_body)?;
+    if alg_tag != 0x30 || alg_body != DER_OID_ED25519 {
+        return None;
+    }
+    let (bits_tag, bits_body, spki_rest) = parse_der_tlv(after_alg)?;
+    if bits_tag != 0x03 || !spki_rest.is_empty() || bits_body.len() != 33 || bits_body[0] != 0x00 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bits_body[1..33]);
+    Some(out)
 }
 
 #[derive(Default)]
@@ -298,12 +421,39 @@ pub struct AuthorizedClientRecord {
     /// Cryptographic peer identifier (`"tls:<64hex>"` for mTLS client cert SHA-256 or
     /// `"p2p:<endpoint_id>"` for `iroh` P2P Ed25519 peer).
     pub peer_id: String,
+    /// Unified 64-hex lowercase Ed25519 public key (= `iroh::EndpointId`) shared across mTLS 1.3
+    /// and `iroh` P2P so one paired device roams seamlessly across LAN, Tailscale, USB, and P2P.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_pubkey: Option<String>,
     #[serde(default)]
     pub client_id: Option<String>,
     #[serde(default)]
     pub client_name: Option<String>,
     #[serde(default)]
     pub enrolled_at_unix: u64,
+}
+
+fn normalize_ed25519_pubkey_hex(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(raw.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn infer_ed25519_pubkey(peer_id: &str, explicit: Option<&str>) -> Option<String> {
+    if let Some(pk) = normalize_ed25519_pubkey_hex(explicit) {
+        return Some(pk);
+    }
+    let trimmed = peer_id.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("p2p:")
+        .or_else(|| trimmed.strip_prefix("P2P:"))
+    {
+        return normalize_ed25519_pubkey_hex(Some(rest));
+    }
+    None
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -339,7 +489,9 @@ impl AuthorizedClientsStore {
             if !raw.trim().is_empty()
                 && let Ok(parsed) = serde_json::from_str::<AuthorizedClientsFile>(&raw)
             {
-                for rec in parsed.clients {
+                for mut rec in parsed.clients {
+                    rec.ed25519_pubkey =
+                        infer_ed25519_pubkey(&rec.peer_id, rec.ed25519_pubkey.as_deref());
                     records.insert(rec.peer_id.clone(), rec);
                 }
             }
@@ -360,7 +512,41 @@ impl AuthorizedClientsStore {
     }
 
     pub fn is_authorized(&self, peer_id: &str) -> bool {
-        self.records.contains_key(peer_id)
+        self.is_authorized_identity(peer_id, None)
+    }
+
+    pub fn is_authorized_identity(&self, peer_id: &str, ed25519_pubkey: Option<&str>) -> bool {
+        if self.records.contains_key(peer_id) {
+            return true;
+        }
+        if let Some(pk) = infer_ed25519_pubkey(peer_id, ed25519_pubkey) {
+            let p2p_key = format!("p2p:{pk}");
+            return self.records.values().any(|rec| {
+                rec.ed25519_pubkey.as_deref() == Some(pk.as_str()) || rec.peer_id == p2p_key
+            });
+        }
+        false
+    }
+
+    /// Backfills `ed25519_pubkey` onto an existing legacy `tls:<fp>` record once so already-paired
+    /// devices automatically gain seamless P2P authorization on their next direct LAN/Tailscale connect.
+    pub fn backfill_ed25519_pubkey(
+        &mut self,
+        peer_id: &str,
+        ed25519_pubkey: &str,
+    ) -> Result<bool, TransportError> {
+        let Some(pk) = normalize_ed25519_pubkey_hex(Some(ed25519_pubkey)) else {
+            return Ok(false);
+        };
+        let Some(rec) = self.records.get_mut(peer_id) else {
+            return Ok(false);
+        };
+        if rec.ed25519_pubkey.is_some() {
+            return Ok(false);
+        }
+        rec.ed25519_pubkey = Some(pk);
+        self.persist()?;
+        Ok(true)
     }
 
     pub fn enroll(
@@ -369,8 +555,27 @@ impl AuthorizedClientsStore {
         client_id: Option<String>,
         client_name: Option<String>,
     ) -> Result<(), TransportError> {
+        self.enroll_with_pubkey(peer_id, None, client_id, client_name)
+    }
+
+    pub fn enroll_with_pubkey(
+        &mut self,
+        peer_id: String,
+        ed25519_pubkey: Option<&str>,
+        client_id: Option<String>,
+        client_name: Option<String>,
+    ) -> Result<(), TransportError> {
+        let pk = infer_ed25519_pubkey(&peer_id, ed25519_pubkey);
+        if let Some(ref pk_hex) = pk {
+            // Keep one canonical record per cryptographic device keypair so peer counts and
+            // revocation stay atomic across LAN mTLS and iroh P2P.
+            self.records.retain(|k, existing| {
+                k == &peer_id || existing.ed25519_pubkey.as_deref() != Some(pk_hex.as_str())
+            });
+        }
         let rec = AuthorizedClientRecord {
             peer_id: peer_id.clone(),
+            ed25519_pubkey: pk,
             client_id,
             client_name,
             enrolled_at_unix: now_unix_secs(),
@@ -380,7 +585,23 @@ impl AuthorizedClientsStore {
     }
 
     pub fn revoke(&mut self, peer_id: &str) -> Result<bool, TransportError> {
-        let removed = self.records.remove(peer_id).is_some();
+        let removed_rec = self.records.remove(peer_id);
+        let target_pk = removed_rec
+            .as_ref()
+            .and_then(|r| r.ed25519_pubkey.clone())
+            .or_else(|| infer_ed25519_pubkey(peer_id, None));
+        let mut removed = removed_rec.is_some();
+        if let Some(ref pk_hex) = target_pk {
+            let before = self.records.len();
+            let p2p_key = format!("p2p:{pk_hex}");
+            self.records.retain(|_, existing| {
+                existing.ed25519_pubkey.as_deref() != Some(pk_hex.as_str())
+                    && existing.peer_id != p2p_key
+            });
+            if self.records.len() != before {
+                removed = true;
+            }
+        }
         if removed {
             self.persist()?;
         }
@@ -481,11 +702,27 @@ impl HostAuthManager {
     }
 
     pub fn is_authorized(&self, peer_id: &str) -> bool {
+        self.is_authorized_identity(peer_id, None)
+    }
+
+    pub fn is_authorized_identity(&self, peer_id: &str, ed25519_pubkey: Option<&str>) -> bool {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .store
-            .is_authorized(peer_id)
+            .is_authorized_identity(peer_id, ed25519_pubkey)
+    }
+
+    pub fn backfill_ed25519_pubkey(
+        &self,
+        peer_id: &str,
+        ed25519_pubkey: &str,
+    ) -> Result<bool, TransportError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .backfill_ed25519_pubkey(peer_id, ed25519_pubkey)
     }
 
     pub fn enroll_peer(
@@ -508,16 +745,36 @@ impl HostAuthManager {
         client_id: Option<String>,
         client_name: Option<String>,
     ) -> Result<bool, TransportError> {
+        self.verify_token_and_enroll_with_pubkey(
+            peer_id,
+            None,
+            candidate_token,
+            client_id,
+            client_name,
+        )
+    }
+
+    pub fn verify_token_and_enroll_with_pubkey(
+        &self,
+        peer_id: &str,
+        ed25519_pubkey: Option<&str>,
+        candidate_token: &str,
+        client_id: Option<String>,
+        client_name: Option<String>,
+    ) -> Result<bool, TransportError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !constant_time_eq_str(&guard.pairing_token, candidate_token.trim()) {
             return Ok(false);
         }
-        guard
-            .store
-            .enroll(peer_id.to_string(), client_id, client_name)?;
+        guard.store.enroll_with_pubkey(
+            peer_id.to_string(),
+            ed25519_pubkey,
+            client_id,
+            client_name,
+        )?;
         // Single-use pairing token defense: immediately rotate the pairing token after enrolling
         // a new peer so an accidentally shared QR screenshot can never enroll additional devices.
-        // Already-enrolled peers authenticate via their mTLS client certificates and are unaffected.
+        // Already-enrolled peers authenticate via their unified Ed25519 mTLS/P2P identity.
         if let Ok(next_token) = generate_pairing_token() {
             guard.pairing_token = next_token;
         }
@@ -631,6 +888,15 @@ pub fn extract_peer_client_fingerprint(conn: &quinn::Connection) -> Option<[u8; 
         return None;
     }
     Some(sha256_fingerprint(end_entity.as_ref()))
+}
+
+/// Extracts the 32-byte Ed25519 public key from the cryptographically verified TLS 1.3 client
+/// certificate on an accepted `quinn::Connection`.
+pub fn extract_peer_client_ed25519_pubkey(conn: &quinn::Connection) -> Option<[u8; 32]> {
+    let identity = conn.peer_identity()?;
+    let certs = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+    let end_entity = certs.first()?;
+    extract_ed25519_pubkey_from_cert_der(end_entity.as_ref())
 }
 
 pub fn build_server_config(identity: &HostIdentity) -> Result<quinn::ServerConfig, TransportError> {

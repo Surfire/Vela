@@ -1792,8 +1792,16 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     private func persistConnectedHost(slotId: String, remoteAddr: String, fingerprint: String) -> String {
         guard var draft = sessionPool.slot(for: slotId)?.savedHost else { return slotId }
-        if !fingerprint.isEmpty {
-            draft.fingerprint = fingerprint.lowercased()
+        if VelaSavedHost.isValidTlsFingerprintHex(fingerprint) {
+            draft.fingerprint = String(
+                fingerprint
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .filter { !$0.isWhitespace && $0 != ":" }
+            )
+        } else if let recoveredP2p = VelaSavedHost.extractP2pEndpointId(fromPeerId: fingerprint),
+                  draft.p2pEndpointId.isEmpty {
+            draft.p2pEndpointId = recoveredP2p
         }
         // Persist verified remote IP:port ONLY after mTLS handshake has succeeded.
         if !remoteAddr.isEmpty && !remoteAddr.contains("p2p") {

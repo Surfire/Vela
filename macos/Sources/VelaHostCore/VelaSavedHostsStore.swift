@@ -46,8 +46,9 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
         self.lanIp = lanIp.trimmingCharacters(in: .whitespacesAndNewlines)
         self.tailscaleIp = tailscaleIp.trimmingCharacters(in: .whitespacesAndNewlines)
         self.port = port == 0 ? 47890 : port
-        self.fingerprint = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        self.p2pEndpointId = p2pEndpointId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitized = Self.sanitizeIdentityFields(fingerprint: fingerprint, p2pEndpointId: p2pEndpointId)
+        self.fingerprint = sanitized.fingerprint
+        self.p2pEndpointId = sanitized.p2pEndpointId
         self.pairingToken = pairingToken.trimmingCharacters(in: .whitespacesAndNewlines)
         self.displayMode = displayMode
         self.preferredRefreshHz = preferredRefreshHz
@@ -55,6 +56,65 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
         let trimmedTarget = preferredDisplayTarget?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.preferredDisplayTarget = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
         self.lastConnectedAt = lastConnectedAt
+    }
+
+    /// Returns `true` iff `raw` is a canonical 64-hex SHA-256 TLS certificate fingerprint
+    /// (never an `iroh` P2P peer ID such as `"p2p:<64-hex>"` or colon-stripped `"p2p<64-hex>"`).
+    public static func isValidTlsFingerprintHex(_ raw: String) -> Bool {
+        let clean = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .filter { !$0.isWhitespace && $0 != ":" }
+        return clean.count == 64 && clean.allSatisfy(\.isHexDigit)
+    }
+
+    /// Extracts the 64-hex `iroh` EndpointId if `raw` is a `"p2p:<64-hex>"` or legacy 67-char
+    /// `"p2p<64-hex>"` string, otherwise `nil`.
+    public static func extractP2pEndpointId(fromPeerId raw: String) -> String? {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let suffix: Substring
+        if lower.hasPrefix("p2p:") {
+            suffix = lower.dropFirst(4)
+        } else if lower.hasPrefix("p2p") {
+            suffix = lower.dropFirst(3)
+        } else {
+            return nil
+        }
+        let clean = String(suffix.filter { !$0.isWhitespace && $0 != ":" })
+        return (clean.count == 64 && clean.allSatisfy(\.isHexDigit)) ? clean : nil
+    }
+
+    /// Self-heals legacy persisted entries whose `fingerprint` field was overwritten with a P2P
+    /// peer ID (`"p2p:<64-hex>"` / `"p2p<64-hex>"`), moving it to `p2pEndpointId` when empty.
+    public static func sanitizeIdentityFields(
+        fingerprint: String,
+        p2pEndpointId: String
+    ) -> (fingerprint: String, p2pEndpointId: String) {
+        var cleanP2p = p2pEndpointId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFp = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let recovered = extractP2pEndpointId(fromPeerId: trimmedFp) {
+            if cleanP2p.isEmpty {
+                cleanP2p = recovered
+            }
+            return ("", cleanP2p)
+        }
+        if isValidTlsFingerprintHex(trimmedFp) {
+            let canonical = String(trimmedFp.filter { !$0.isWhitespace && $0 != ":" })
+            return (canonical, cleanP2p)
+        }
+        return (trimmedFp, cleanP2p)
+    }
+
+    /// Returns a copy with sanitized TLS fingerprint & P2P endpoint ID (used when loading from disk).
+    public func sanitized() -> VelaSavedHost {
+        let fixed = Self.sanitizeIdentityFields(fingerprint: fingerprint, p2pEndpointId: p2pEndpointId)
+        if fixed.fingerprint == fingerprint && fixed.p2pEndpointId == p2pEndpointId {
+            return self
+        }
+        var copy = self
+        copy.fingerprint = fixed.fingerprint
+        copy.p2pEndpointId = fixed.p2pEndpointId
+        return copy
     }
 
     /// Builds a comma-separated `"ip:port"` candidate string for `VelaClientBridge.connect`.
@@ -247,10 +307,10 @@ public final class VelaSavedHostsStore: @unchecked Sendable {
     private static func loadFromDisk(_ url: URL) -> [VelaSavedHost] {
         guard let data = try? Data(contentsOf: url) else { return [] }
         if let envelope = try? JSONDecoder().decode(FileEnvelope.self, from: data) {
-            return envelope.hosts
+            return envelope.hosts.map { $0.sanitized() }
         }
         if let legacyArray = try? JSONDecoder().decode([VelaSavedHost].self, from: data) {
-            return legacyArray
+            return legacyArray.map { $0.sanitized() }
         }
         return []
     }

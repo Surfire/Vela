@@ -419,6 +419,15 @@ impl QuicConn {
         }
     }
 
+    fn peer_ed25519_pubkey_hex(&self) -> Option<String> {
+        match self {
+            Self::Direct { conn, .. } => {
+                tls::extract_peer_client_ed25519_pubkey(conn).map(|pk| format_fingerprint_hex(&pk))
+            }
+            Self::P2p { conn, .. } => Some(conn.remote_id().to_string()),
+        }
+    }
+
     async fn rebind_network(&self) -> Result<(), TransportError> {
         match self {
             Self::Direct {
@@ -945,6 +954,7 @@ impl IncomingClient {
         let mut ctrl_reader = ControlFrameReader::new(ctrl_recv);
 
         let peer_auth_id = conn.peer_auth_id();
+        let peer_ed25519_pubkey = conn.peer_ed25519_pubkey_hex();
         let mut prefetched_control: Option<ControlMessage> = None;
 
         if self.auth.is_enforced() {
@@ -957,7 +967,16 @@ impl IncomingClient {
                     "peer presented no verifiable cryptographic identity (client upgrade to Vela v0.5+ required)".into(),
                 ));
             };
-            if !self.auth.is_authorized(peer_id) {
+            if self
+                .auth
+                .is_authorized_identity(peer_id, peer_ed25519_pubkey.as_deref())
+            {
+                // Auto-backfill unified Ed25519 public key onto legacy `tls:<fp>` records so
+                // already-paired devices seamlessly roam between LAN/Tailscale and iroh P2P.
+                if let Some(ref pk) = peer_ed25519_pubkey {
+                    let _ = self.auth.backfill_ed25519_pubkey(peer_id, pk);
+                }
+            } else {
                 // Peer is not yet enrolled: require the very first control frame to be a bounded
                 // `Hello` (<= 16 KiB, leading postcard discriminant == 0) carrying a valid host
                 // `pairing_token` BEFORE admitting the session.
@@ -988,8 +1007,9 @@ impl IncomingClient {
                         client_id,
                         client_name,
                         ..
-                    } => self.auth.verify_token_and_enroll(
+                    } => self.auth.verify_token_and_enroll_with_pubkey(
                         peer_id,
+                        peer_ed25519_pubkey.as_deref(),
                         token,
                         client_id.clone(),
                         Some(client_name.clone()),
@@ -1211,7 +1231,10 @@ impl VelaServer {
                         _ = n.as_mut() => return,
                         res = incoming.accept() => match res {
                             Ok(s) => s,
-                            Err(_) => return,
+                            Err(err) => {
+                                tracing::warn!("Incoming connection rejected/failed during handshake: {err}");
+                                return;
+                            }
                         }
                     };
                     if task_closed.load(Ordering::Acquire) {
@@ -1395,6 +1418,35 @@ pub async fn connect_race_with_p2p(
     .await
 }
 
+/// Parses an optional pinned TLS SHA-256 fingerprint while self-healing legacy v0.6.2 saved-host
+/// entries whose `fingerprint` field was accidentally overwritten with an `iroh` P2P peer ID
+/// (`"p2p:<64-hex>"` or colon-stripped `"p2p<64-hex>"` = 67 chars).
+///
+/// Returns `(pinned_tls_sha256, recovered_p2p_endpoint_id)`.
+fn parse_pinned_tls_or_legacy_p2p(
+    raw: Option<&str>,
+) -> Result<(Option<[u8; 32]>, Option<String>), TransportError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, None));
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    let legacy_p2p_suffix = lower
+        .strip_prefix("p2p:")
+        .or_else(|| lower.strip_prefix("p2p"));
+    if let Some(suffix) = legacy_p2p_suffix {
+        let clean: String = suffix
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != ':')
+            .collect();
+        if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok((None, Some(clean)));
+        }
+    }
+    let fp = parse_fingerprint_hex(trimmed)
+        .map_err(|e| TransportError::Tls(format!("invalid pinned fingerprint: {e}")))?;
+    Ok((Some(fp), None))
+}
+
 /// Same as `connect_race_with_p2p`, with configurable USB-C bridge port (useful for testing).
 pub async fn connect_race_with_p2p_and_usb(
     candidates: &[SocketAddr],
@@ -1405,10 +1457,13 @@ pub async fn connect_race_with_p2p_and_usb(
     usb_bridge_port: Option<u16>,
     connect_timeout: Duration,
 ) -> Result<(VelaSession, String, String), TransportError> {
+    tls::install_crypto_provider();
+    let (pinned, recovered_p2p_id) = parse_pinned_tls_or_legacy_p2p(pinned_fp)?;
     let p2p_id_owned = p2p_endpoint_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or(recovered_p2p_id);
     let use_p2p = p2p_enabled && p2p_id_owned.is_some();
     let use_usb = usb_bridge_port.is_some();
 
@@ -1417,19 +1472,6 @@ pub async fn connect_race_with_p2p_and_usb(
             "no candidate addresses or P2P endpoint ID".into(),
         ));
     }
-
-    tls::install_crypto_provider();
-    let pinned_raw = pinned_fp
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let pinned = match pinned_raw.as_deref() {
-        Some(hex) => Some(
-            parse_fingerprint_hex(hex)
-                .map_err(|e| TransportError::Tls(format!("invalid pinned fingerprint: {e}")))?,
-        ),
-        None => None,
-    };
 
     let relay_owned = custom_relay_url
         .map(str::trim)
@@ -4705,6 +4747,354 @@ mod tests {
         assert!(matches!(pong, ControlMessage::Pong { ts_us: 1, .. }));
         client.close();
         srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn parse_pinned_tls_self_heals_legacy_67_char_p2p_fingerprint() {
+        let hex64 = "a".repeat(64);
+        // Valid 64-hex TLS fingerprint stays pinned.
+        let (pin, rec) = parse_pinned_tls_or_legacy_p2p(Some(&hex64)).unwrap();
+        assert_eq!(pin, Some([0xAA; 32]));
+        assert_eq!(rec, None);
+
+        // Legacy 68-char "p2p:<64-hex>" & colon-stripped 67-char "p2p<64-hex>" (Issue #19)
+        // must NEVER fail TLS pinning and must recover the 64-hex P2P EndpointId.
+        let legacy68 = format!("p2p:{hex64}");
+        let legacy67 = format!("p2p{hex64}");
+        assert_eq!(legacy67.len(), 67);
+        assert_eq!(
+            parse_pinned_tls_or_legacy_p2p(Some(&legacy68)).unwrap(),
+            (None, Some(hex64.clone()))
+        );
+        assert_eq!(
+            parse_pinned_tls_or_legacy_p2p(Some(&legacy67)).unwrap(),
+            (None, Some(hex64))
+        );
+
+        // Truly malformed non-p2p fingerprints must still be rejected.
+        assert!(parse_pinned_tls_or_legacy_p2p(Some("not-a-valid-fp")).is_err());
+    }
+
+    async fn connect_p2p_with_client_identity(
+        endpoint_id: &str,
+        identity: &ClientIdentity,
+    ) -> Result<VelaSession, TransportError> {
+        let seed = identity
+            .ed25519_secret_seed()
+            .expect("ClientIdentity must expose Ed25519 seed");
+        let secret = iroh::SecretKey::from_bytes(&seed);
+        let (ep, conn, _label) =
+            p2p::dial_p2p_with_key(endpoint_id, None, secret, Duration::from_secs(5)).await?;
+        let verified_peer_id = format!("p2p:{}", conn.remote_id());
+        let qconn = QuicConn::P2p {
+            conn,
+            owned_endpoint: Some(Arc::new(OwnedP2pEndpoint(ep))),
+        };
+        let (ctrl_send, ctrl_recv) = qconn.open_bi().await?;
+        Ok(VelaSession::new(
+            qconn,
+            ctrl_send,
+            ctrl_recv,
+            None,
+            Some(verified_peer_id),
+        ))
+    }
+
+    #[test]
+    fn unified_ed25519_client_key_matches_tls_cert_and_iroh_endpoint_id() {
+        let id = ClientIdentity::generate_ephemeral().expect("ephemeral client identity");
+        let seed = id
+            .ed25519_secret_seed()
+            .expect("extract Ed25519 seed from PKCS#8 DER");
+        let cert_pk = id
+            .ed25519_pubkey()
+            .expect("extract Ed25519 pubkey from X.509 DER");
+        let iroh_secret = iroh::SecretKey::from_bytes(&seed);
+        assert_eq!(
+            iroh_secret.public().as_bytes(),
+            &cert_pk,
+            "iroh SecretKey derived from client_key.der MUST match SPKI Ed25519 pubkey in client_cert.der"
+        );
+        assert_eq!(
+            iroh_secret.public().to_string(),
+            format_fingerprint_hex(&cert_pk),
+            "iroh EndpointId string MUST equal lowercase 64-hex Ed25519 pubkey"
+        );
+    }
+
+    fn make_test_hello(
+        client_id: &str,
+        client_name: &str,
+        pairing_token: Option<String>,
+    ) -> ControlMessage {
+        ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: client_name.to_string(),
+            width: 1920,
+            height: 1080,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            prefer_codec: VideoCodec::Hevc,
+            pairing_token,
+            client_id: Some(client_id.to_string()),
+        }
+    }
+
+    fn make_test_hello_ack() -> ControlMessage {
+        ControlMessage::HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            host_name: "TestWin".into(),
+            display_width: 1920,
+            display_height: 1080,
+            scale: 1,
+            orientation: Orientation::Landscape,
+            active_codec: VideoCodec::Hevc,
+        }
+    }
+
+    #[tokio::test]
+    async fn lan_paired_client_roams_to_p2p_without_repairing_and_revocation_blocks_both() {
+        let cert_dir = std::env::temp_dir().join(format!(
+            "vela_dual_transport_lan_to_p2p_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&cert_dir);
+
+        let server = Arc::new(
+            VelaServer::bind_with_p2p("127.0.0.1:0".parse().unwrap(), Some(&cert_dir), true, None)
+                .await
+                .expect("bind enforced server with p2p"),
+        );
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let p2p_id = server.p2p_endpoint_id().unwrap();
+        let initial_token = server.pairing_token();
+        let client_id = ClientIdentity::generate_ephemeral().unwrap();
+
+        let srv_ref = Arc::clone(&server);
+        let srv_task = tokio::spawn(async move {
+            while let Some(sess) = srv_ref.accept().await {
+                if let Ok(ControlMessage::Hello { .. }) = sess.recv_control().await {
+                    let _ = sess.send_control(&make_test_hello_ack()).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(200), sess.recv_control()).await;
+                }
+            }
+        });
+
+        // 1) Initial pairing over LAN Direct QUIC with single-use pairing_token
+        let (lan_sess, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_id, Duration::from_secs(3))
+                .await
+                .expect("initial LAN connect");
+        lan_sess
+            .send_control(&make_test_hello(
+                "mac-test-1",
+                "MacBook Pro",
+                Some(initial_token.clone()),
+            ))
+            .await
+            .unwrap();
+        let ack1 = tokio::time::timeout(Duration::from_secs(3), lan_sess.recv_control())
+            .await
+            .unwrap()
+            .expect("LAN pairing HelloAck");
+        assert!(matches!(ack1, ControlMessage::HelloAck { .. }));
+        lan_sess.close();
+
+        // Single-use pairing_token MUST have rotated immediately, and peer count MUST be 1
+        assert_ne!(server.pairing_token(), initial_token);
+        assert_eq!(server.authorized_peer_count(), 1);
+
+        // 2) Same client roams to iroh P2P WITHOUT fresh pairing_token (sending stale expired
+        //    token proves authorization came from the unified Ed25519 key): MUST succeed!
+        let p2p_sess = connect_p2p_with_client_identity(&p2p_id, &client_id)
+            .await
+            .expect("P2P roam connect");
+        p2p_sess
+            .send_control(&make_test_hello(
+                "mac-test-1",
+                "MacBook Pro",
+                Some(initial_token.clone()),
+            ))
+            .await
+            .unwrap();
+        let ack2 = tokio::time::timeout(Duration::from_secs(3), p2p_sess.recv_control())
+            .await
+            .unwrap()
+            .expect("P2P roam after LAN pairing MUST succeed without re-pairing");
+        assert!(matches!(ack2, ControlMessage::HelloAck { .. }));
+        assert_eq!(server.authorized_peer_count(), 1);
+        p2p_sess.close();
+
+        // 3) Revoking the single device record MUST atomically block BOTH LAN and P2P!
+        let enrolled_peer_id = server.authorized_peers()[0].peer_id.clone();
+        assert!(server.revoke_authorized_peer(&enrolled_peer_id).unwrap());
+        assert_eq!(server.authorized_peer_count(), 0);
+
+        let (revoked_lan, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_id, Duration::from_secs(3))
+                .await
+                .unwrap();
+        revoked_lan
+            .send_control(&make_test_hello("mac-test-1", "MacBook Pro", None))
+            .await
+            .unwrap();
+        let lan_err = tokio::time::timeout(Duration::from_secs(3), revoked_lan.recv_control())
+            .await
+            .unwrap()
+            .expect_err("revoked peer MUST be rejected on LAN");
+        assert!(matches!(lan_err, TransportError::Unauthorized(_)));
+        revoked_lan.close();
+
+        let revoked_p2p = connect_p2p_with_client_identity(&p2p_id, &client_id)
+            .await
+            .unwrap();
+        revoked_p2p
+            .send_control(&make_test_hello("mac-test-1", "MacBook Pro", None))
+            .await
+            .unwrap();
+        let p2p_err = tokio::time::timeout(Duration::from_secs(3), revoked_p2p.recv_control())
+            .await
+            .unwrap()
+            .expect_err("revoked peer MUST be rejected on P2P");
+        assert!(matches!(p2p_err, TransportError::Unauthorized(_)));
+        revoked_p2p.close();
+
+        server.close();
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&cert_dir);
+    }
+
+    #[tokio::test]
+    async fn p2p_paired_client_roams_to_lan_and_legacy_tls_record_backfills_p2p() {
+        let cert_dir = std::env::temp_dir().join(format!(
+            "vela_dual_transport_p2p_to_lan_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&cert_dir);
+
+        // Pre-seed a legacy v0.6.2 `tls:<fp>`-only record (NO `ed25519_pubkey` field) on disk
+        let legacy_client = ClientIdentity::generate_ephemeral().unwrap();
+        let legacy_peer_id = format!("tls:{}", legacy_client.fingerprint_hex());
+        {
+            let mut store = AuthorizedClientsStore::load_or_create(&cert_dir).unwrap();
+            store
+                .enroll(
+                    legacy_peer_id.clone(),
+                    Some("legacy-phone".into()),
+                    Some("Legacy Phone".into()),
+                )
+                .unwrap();
+        }
+
+        let server = Arc::new(
+            VelaServer::bind_with_p2p("127.0.0.1:0".parse().unwrap(), Some(&cert_dir), true, None)
+                .await
+                .expect("bind server"),
+        );
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let p2p_id = server.p2p_endpoint_id().unwrap();
+        let pairing_token = server.pairing_token();
+
+        let srv_ref = Arc::clone(&server);
+        let srv_task = tokio::spawn(async move {
+            while let Some(sess) = srv_ref.accept().await {
+                if let Ok(ControlMessage::Hello { .. }) = sess.recv_control().await {
+                    let _ = sess.send_control(&make_test_hello_ack()).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(200), sess.recv_control()).await;
+                }
+            }
+        });
+
+        // A) P2P-first pairing -> LAN Direct roam without pairing_token
+        let p2p_first_client = ClientIdentity::generate_ephemeral().unwrap();
+        let s1 = connect_p2p_with_client_identity(&p2p_id, &p2p_first_client)
+            .await
+            .unwrap();
+        s1.send_control(&make_test_hello("p2p-first", "Tablet", Some(pairing_token)))
+            .await
+            .unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(3), s1.recv_control())
+            .await
+            .unwrap()
+            .expect("P2P initial pairing ack");
+        assert!(matches!(ack, ControlMessage::HelloAck { .. }));
+        s1.close();
+
+        let (s2, _, _) = connect_direct_with_identity(
+            addr,
+            Some(&fp),
+            &p2p_first_client,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        s2.send_control(&make_test_hello("p2p-first", "Tablet", None))
+            .await
+            .unwrap();
+        let ack_lan = tokio::time::timeout(Duration::from_secs(3), s2.recv_control())
+            .await
+            .unwrap()
+            .expect("LAN roam after P2P pairing MUST succeed without re-pairing");
+        assert!(matches!(ack_lan, ControlMessage::HelloAck { .. }));
+        s2.close();
+
+        // B) Legacy v0.6.2 `tls:`-only client connects once over LAN -> auto-backfills ed25519_pubkey
+        //    -> immediately succeeds over P2P without re-pairing!
+        let (leg_lan, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &legacy_client, Duration::from_secs(3))
+                .await
+                .unwrap();
+        leg_lan
+            .send_control(&make_test_hello("legacy-phone", "Legacy Phone", None))
+            .await
+            .unwrap();
+        let leg_ack1 = tokio::time::timeout(Duration::from_secs(3), leg_lan.recv_control())
+            .await
+            .unwrap()
+            .expect("legacy LAN connect ack");
+        assert!(matches!(leg_ack1, ControlMessage::HelloAck { .. }));
+        leg_lan.close();
+
+        // Verify disk store persisted the backfilled ed25519_pubkey
+        let reloaded = AuthorizedClientsStore::load_or_create(&cert_dir).unwrap();
+        let leg_rec = reloaded
+            .list()
+            .into_iter()
+            .find(|r| r.peer_id == legacy_peer_id)
+            .expect("legacy record present");
+        assert_eq!(
+            leg_rec.ed25519_pubkey.as_deref(),
+            Some(format_fingerprint_hex(&legacy_client.ed25519_pubkey().unwrap()).as_str())
+        );
+
+        // Now legacy client roams to P2P without pairing_token -> succeeds!
+        let leg_p2p = connect_p2p_with_client_identity(&p2p_id, &legacy_client)
+            .await
+            .unwrap();
+        leg_p2p
+            .send_control(&make_test_hello("legacy-phone", "Legacy Phone", None))
+            .await
+            .unwrap();
+        let leg_ack2 = tokio::time::timeout(Duration::from_secs(3), leg_p2p.recv_control())
+            .await
+            .unwrap()
+            .expect("legacy client P2P roam after LAN backfill MUST succeed");
+        assert!(matches!(leg_ack2, ControlMessage::HelloAck { .. }));
+        leg_p2p.close();
+
+        server.close();
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&cert_dir);
     }
 
     #[test]

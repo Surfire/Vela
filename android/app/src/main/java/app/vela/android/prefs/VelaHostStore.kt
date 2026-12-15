@@ -87,6 +87,34 @@ data class SavedVelaHost(
     companion object {
         const val DEFAULT_MOBILE_DISPLAY_TARGET = "virtual"
 
+        fun isValidTlsFingerprintHex(raw: String): Boolean {
+            val clean = raw.trim().filter { !it.isWhitespace() && it != ':' }.lowercase()
+            return clean.length == 64 && clean.all { it in '0'..'9' || it in 'a'..'f' }
+        }
+
+        fun extractP2pEndpointIdFromPeerId(raw: String): String? {
+            val trimmed = raw.trim().lowercase()
+            val remainder = when {
+                trimmed.startsWith("p2p:") -> trimmed.removePrefix("p2p:")
+                trimmed.startsWith("p2p") && trimmed.length == 67 -> trimmed.removePrefix("p2p")
+                else -> return null
+            }
+            val clean = remainder.filter { !it.isWhitespace() && it != ':' }
+            return clean.takeIf { it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' } }
+        }
+
+        fun sanitizeFingerprintAndP2p(rawFp: String, rawP2p: String): Pair<String, String> {
+            val trimmedFp = rawFp.trim().lowercase()
+            var cleanP2p = rawP2p.trim()
+            val extractedP2p = extractP2pEndpointIdFromPeerId(trimmedFp)
+            if (extractedP2p != null) {
+                if (cleanP2p.isBlank()) cleanP2p = extractedP2p
+                return "" to cleanP2p
+            }
+            val normalizedFp = trimmedFp.filter { !it.isWhitespace() && it != ':' }
+            return normalizedFp to cleanP2p
+        }
+
         fun fromJson(obj: JSONObject): SavedVelaHost? {
             val id = obj.optString("id").trim()
             if (id.isEmpty()) return null
@@ -96,14 +124,18 @@ data class SavedVelaHost(
             } else {
                 null
             }
+            val (cleanFp, cleanP2p) = sanitizeFingerprintAndP2p(
+                obj.optString("fingerprint"),
+                obj.optString("p2p_endpoint_id")
+            )
             return SavedVelaHost(
                 id = id,
                 name = obj.optString("name").trim().ifEmpty { "My Computer" },
                 lanIp = obj.optString("lan_ip").trim(),
                 remoteIp = obj.optString("remote_ip").trim(),
                 port = port,
-                fingerprint = obj.optString("fingerprint").trim().lowercase(),
-                p2pEndpointId = obj.optString("p2p_endpoint_id").trim(),
+                fingerprint = cleanFp,
+                p2pEndpointId = cleanP2p,
                 hostOs = obj.optString("host_os").trim().lowercase(),
                 rfbUsername = obj.optString("rfb_username").trim(),
                 lastConnectedMs = obj.optLong("last_connected_ms", 0L),
@@ -224,8 +256,7 @@ object VelaHostStore {
         val cleanLan = lanIp.trim()
         val cleanRemote = remoteIp.trim()
         val cleanPort = port.takeIf { it in 1..65535 } ?: 47890
-        val cleanFp = fingerprint.trim().lowercase()
-        val cleanP2p = p2pEndpointId.trim()
+        val (cleanFp, cleanP2p) = SavedVelaHost.sanitizeFingerprintAndP2p(fingerprint, p2pEndpointId)
         val cleanOs = hostOs.trim().lowercase()
         val cleanToken = pairingToken?.trim()
 
@@ -350,9 +381,19 @@ object VelaHostStore {
                 } else {
                     host.lastSessionOutcome
                 }
+                val extractedP2pFromFp = fingerprint?.let { SavedVelaHost.extractP2pEndpointIdFromPeerId(it) }
+                val resolvedFingerprint = when {
+                    extractedP2pFromFp != null -> host.fingerprint
+                    fingerprint != null && SavedVelaHost.isValidTlsFingerprintHex(fingerprint) ->
+                        fingerprint.trim().filter { !it.isWhitespace() && it != ':' }.lowercase()
+                    else -> host.fingerprint
+                }
+                val resolvedP2p = p2pEndpointId?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: extractedP2pFromFp?.takeIf { host.p2pEndpointId.isBlank() }
+                    ?: host.p2pEndpointId
                 host.copy(
-                    fingerprint = fingerprint?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: host.fingerprint,
-                    p2pEndpointId = p2pEndpointId?.trim()?.takeIf { it.isNotEmpty() } ?: host.p2pEndpointId,
+                    fingerprint = resolvedFingerprint,
+                    p2pEndpointId = resolvedP2p,
                     hostOs = hostOs?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: host.hostOs,
                     lanIp = lanIp?.trim()?.takeIf { it.isNotEmpty() } ?: host.lanIp,
                     rfbUsername = rfbUsername?.trim()?.takeIf { it.isNotEmpty() } ?: host.rfbUsername,
@@ -430,8 +471,10 @@ object VelaHostStore {
     private fun migrateLegacySingleHost(prefs: SharedPreferences): SavedVelaHost? {
         val lanIp = prefs.getString("lan_ip", "").orEmpty().trim()
         val remoteIp = prefs.getString("remote_ip", "").orEmpty().trim()
-        val p2p = prefs.getString("p2p_endpoint_id", "").orEmpty().trim()
-        val fp = prefs.getString("fingerprint", "").orEmpty().trim().lowercase()
+        val (fp, p2p) = SavedVelaHost.sanitizeFingerprintAndP2p(
+            prefs.getString("fingerprint", "").orEmpty(),
+            prefs.getString("p2p_endpoint_id", "").orEmpty()
+        )
         if (lanIp.isEmpty() && remoteIp.isEmpty() && p2p.isEmpty() && fp.isEmpty()) {
             return null
         }

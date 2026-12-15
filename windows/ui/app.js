@@ -437,19 +437,25 @@
     }
 
     if (s.config) {
-      document.getElementById("opt-launch").checked = !!s.config.launch_at_login;
-      document.getElementById("opt-clipboard").checked = !!s.config.clipboard_sync;
-      document.getElementById("opt-vdd").checked = !!s.config.prefer_virtual_display;
-      const optAutoDetach = document.getElementById("opt-auto-detach-vdd");
-      if (optAutoDetach) {
-        optAutoDetach.checked = s.config.auto_detach_virtual_display !== false;
-      }
-      document.getElementById("opt-audio").checked = !!s.config.audio_enabled;
-      document.getElementById("opt-p2p").checked = !!s.config.p2p_enabled;
-      document.getElementById("opt-relay").value = s.config.custom_relay_url || "";
-      document.getElementById("opt-port").value = String(s.config.port || 47890);
-      document.getElementById("opt-lang").value = s.config.language || "zh-Hans";
-      document.getElementById("opt-channel").value = s.config.update_channel || "stable";
+      const active = document.activeElement;
+      const syncChecked = (id, val) => {
+        const el = document.getElementById(id);
+        if (el && el !== active) el.checked = val;
+      };
+      const syncValue = (id, val) => {
+        const el = document.getElementById(id);
+        if (el && el !== active) el.value = val;
+      };
+      syncChecked("opt-launch", !!s.config.launch_at_login);
+      syncChecked("opt-clipboard", !!s.config.clipboard_sync);
+      syncChecked("opt-vdd", !!s.config.prefer_virtual_display);
+      syncChecked("opt-auto-detach-vdd", s.config.auto_detach_virtual_display !== false);
+      syncChecked("opt-audio", !!s.config.audio_enabled);
+      syncChecked("opt-p2p", !!s.config.p2p_enabled);
+      syncValue("opt-relay", s.config.custom_relay_url || "");
+      syncValue("opt-port", String(s.config.port || 47890));
+      syncValue("opt-lang", s.config.language || "zh-Hans");
+      syncValue("opt-channel", s.config.update_channel || "stable");
     }
   }
 
@@ -879,6 +885,26 @@
       postToHost({ type: "open_external_url", url });
     });
   }
+  // Auto-save toggle switches immediately so enabling launch-at-login or other options never
+  // silently resets on reboot or periodic state snapshots if the user forgets to click Save (Issue #19).
+  [
+    "opt-launch",
+    "opt-clipboard",
+    "opt-vdd",
+    "opt-auto-detach-vdd",
+    "opt-audio",
+    "opt-p2p",
+    "opt-lang",
+    "opt-channel",
+  ].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener("change", () => {
+        postToHost({ type: "save_config", config: collectConfig() });
+      });
+    }
+  });
+
   document.getElementById("btn-save-config").addEventListener("click", () => {
     postToHost({ type: "save_config", config: collectConfig() });
   });

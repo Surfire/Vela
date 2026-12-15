@@ -1225,7 +1225,19 @@ pub(crate) mod win32 {
                 );
             }
         }
-        let hbm_mask = unsafe { CreateBitmap(w_clamped as i32, h_clamped as i32, 1, 1, None) };
+        // Pass an explicit zeroed 1bpp monochrome AND mask (16-bit row-aligned per Win32 GDI)
+        // instead of `None` (uninitialized memory) so 32-bit ARGB remote cursors always render cleanly.
+        let mask_row_bytes = (w_clamped as usize).div_ceil(16) * 2;
+        let mask_bits = vec![0u8; mask_row_bytes * (h_clamped as usize)];
+        let hbm_mask = unsafe {
+            CreateBitmap(
+                w_clamped as i32,
+                h_clamped as i32,
+                1,
+                1,
+                Some(mask_bits.as_ptr().cast()),
+            )
+        };
         let ii = ICONINFO {
             fIcon: false.into(),
             xHotspot: u32::from(hot_x).min(w_clamped.saturating_sub(1)),

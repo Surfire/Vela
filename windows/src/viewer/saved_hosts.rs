@@ -76,6 +76,30 @@ pub fn generate_host_id() -> String {
 }
 
 impl SavedHost {
+    /// Returns `true` iff `raw` is a canonical 64-hex SHA-256 TLS certificate fingerprint
+    /// (excluding `"p2p:<64-hex>"` and colon-stripped 67-char `"p2p<64-hex>"` peer IDs).
+    pub fn is_valid_tls_fingerprint_hex(raw: &str) -> bool {
+        let clean: String = raw
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != ':')
+            .collect();
+        clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    /// Extracts the 64-hex `iroh` EndpointId if `raw` is `"p2p:<64-hex>"` or a legacy 67-char
+    /// colon-stripped `"p2p<64-hex>"` string (Issue #19).
+    pub fn extract_p2p_endpoint_id_from_peer_id(raw: &str) -> Option<String> {
+        let lower = raw.trim().to_ascii_lowercase();
+        let suffix = lower
+            .strip_prefix("p2p:")
+            .or_else(|| lower.strip_prefix("p2p"))?;
+        let clean: String = suffix
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != ':')
+            .collect();
+        (clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit())).then_some(clean)
+    }
+
     pub fn normalize(&mut self) {
         self.name = self.name.trim().to_string();
         if self.name.is_empty() {
@@ -100,13 +124,20 @@ impl SavedHost {
         if self.port == 0 {
             self.port = 47890;
         }
-        self.fingerprint = self
-            .fingerprint
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != ':')
-            .collect::<String>()
-            .to_ascii_lowercase();
         self.p2p_endpoint_id = self.p2p_endpoint_id.trim().to_string();
+        if let Some(recovered_p2p) = Self::extract_p2p_endpoint_id_from_peer_id(&self.fingerprint) {
+            if self.p2p_endpoint_id.is_empty() {
+                self.p2p_endpoint_id = recovered_p2p;
+            }
+            self.fingerprint.clear();
+        } else {
+            self.fingerprint = self
+                .fingerprint
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != ':')
+                .collect::<String>()
+                .to_ascii_lowercase();
+        }
         self.pairing_token = self.pairing_token.trim().to_string();
         self.preferred_display_target = self
             .preferred_display_target
@@ -641,5 +672,39 @@ mod tests {
             host.candidates_csv().as_deref(),
             Some("192.168.1.86:47890,100.97.36.39:47890")
         );
+    }
+
+    #[test]
+    fn normalize_self_heals_corrupted_67_char_p2p_fingerprint_from_v062() {
+        let p2p_hex = "c".repeat(64);
+        let corrupted_67 = format!("p2p{p2p_hex}");
+        assert_eq!(corrupted_67.len(), 67);
+
+        let mut h = SavedHost {
+            id: "host-1".into(),
+            name: "DESKTOP-0E3PMQ9".into(),
+            host_os: "windows".into(),
+            lan_ip: String::new(),
+            tailscale_ip: String::new(),
+            port: 47890,
+            fingerprint: corrupted_67,
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 0,
+            audio_enabled: true,
+            preferred_display_target: None,
+            last_connected_at: 0,
+        };
+        h.normalize();
+        assert!(h.fingerprint.is_empty());
+        assert_eq!(h.p2p_endpoint_id, p2p_hex);
+
+        // Also test 68-char "p2p:<64-hex>" with existing valid p2p_endpoint_id.
+        let mut h2 = h.clone();
+        h2.fingerprint = format!("p2p:{p2p_hex}");
+        h2.normalize();
+        assert!(h2.fingerprint.is_empty());
+        assert_eq!(h2.p2p_endpoint_id, p2p_hex);
     }
 }
