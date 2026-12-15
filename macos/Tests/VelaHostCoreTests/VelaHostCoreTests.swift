@@ -7469,4 +7469,234 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(pool.slot(for: open.slotId)?.savedHost.fingerprint, validTls)
         XCTAssertEqual(pool.slot(for: open.slotId)?.savedHost.p2pEndpointId, p2pId)
     }
+
+    func testSelfProcessAXPolicyExcludesOwnPidFromWindowListRefitReturnAndBackgroundAX() {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let otherPid = selfPid + 101
+
+        // 1. Pure PID & system-wide AX query guards
+        XCTAssertTrue(InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: selfPid, selfPid: selfPid))
+        XCTAssertFalse(InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: otherPid, selfPid: selfPid))
+        XCTAssertFalse(InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: 0, selfPid: selfPid))
+        XCTAssertFalse(InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: -1, selfPid: selfPid))
+        XCTAssertFalse(InputAndAXEngine.shouldQuerySystemWideAX(frontmostPid: selfPid, selfPid: selfPid))
+        XCTAssertTrue(InputAndAXEngine.shouldQuerySystemWideAX(frontmostPid: otherPid, selfPid: selfPid))
+        XCTAssertTrue(InputAndAXEngine.shouldQuerySystemWideAX(frontmostPid: 0, selfPid: selfPid))
+
+        // 2. Real AXUIElementGetPid self-process detection (no AppKit main-thread dispatch)
+        let selfAppElement = AXUIElementCreateApplication(selfPid)
+        let otherAppElement = AXUIElementCreateApplication(otherPid)
+        XCTAssertTrue(InputAndAXEngine.isSelfProcessAXElement(selfAppElement, selfPid: selfPid))
+        XCTAssertFalse(InputAndAXEngine.isSelfProcessAXElement(otherAppElement, selfPid: selfPid))
+
+        // 3. Managed window listing & filtering strictly exclude self-PID (both bundled & unbundled)
+        XCTAssertTrue(InputAndAXEngine.shouldExcludeManagedWindow(pid: selfPid, bundleId: "app.vela.host", selfPid: selfPid))
+        XCTAssertTrue(InputAndAXEngine.shouldExcludeManagedWindow(pid: selfPid, bundleId: "", selfPid: selfPid))
+        XCTAssertTrue(InputAndAXEngine.shouldExcludeManagedWindow(pid: otherPid, bundleId: "com.apple.WindowManager", selfPid: selfPid))
+        XCTAssertTrue(InputAndAXEngine.shouldExcludeManagedWindow(pid: otherPid, bundleId: "com.apple.dock", selfPid: selfPid))
+        XCTAssertFalse(InputAndAXEngine.shouldExcludeManagedWindow(pid: otherPid, bundleId: "com.apple.Safari", selfPid: selfPid))
+
+        let displayBoundsMap: [(UInt8, CGDirectDisplayID, CGRect)] = [
+            (1, 100, CGRect(x: 0, y: 0, width: 1920, height: 1080)),
+            (2, 200, CGRect(x: 1920, y: 0, width: 1200, height: 900)),
+        ]
+        let rawWindowList: [[String: Any]] = [
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowNumber as String: UInt32(101),
+                kCGWindowOwnerPID as String: selfPid,
+                kCGWindowOwnerName as String: "VelaHost",
+                kCGWindowName as String: "Vela 桌面控制",
+                kCGWindowBounds as String: ["X": CGFloat(40), "Y": CGFloat(40), "Width": CGFloat(1200), "Height": CGFloat(760)],
+            ],
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowNumber as String: UInt32(102),
+                kCGWindowOwnerPID as String: selfPid,
+                kCGWindowOwnerName as String: "vela-host",
+                kCGWindowName as String: "Settings",
+                kCGWindowBounds as String: ["X": CGFloat(200), "Y": CGFloat(200), "Width": CGFloat(640), "Height": CGFloat(480)],
+            ],
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowNumber as String: UInt32(103),
+                kCGWindowOwnerPID as String: otherPid,
+                kCGWindowOwnerName as String: "Safari",
+                kCGWindowName as String: "Docs",
+                kCGWindowBounds as String: ["X": CGFloat(1960), "Y": CGFloat(60), "Width": CGFloat(1000), "Height": CGFloat(700)],
+            ],
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowNumber as String: UInt32(104),
+                kCGWindowOwnerPID as String: otherPid + 1,
+                kCGWindowOwnerName as String: "Dock",
+                kCGWindowName as String: "Dock",
+                kCGWindowBounds as String: ["X": CGFloat(0), "Y": CGFloat(0), "Width": CGFloat(1920), "Height": CGFloat(1080)],
+            ],
+        ]
+        let bundleMap: [pid_t: String] = [
+            selfPid: "app.vela.host",
+            otherPid: "com.apple.Safari",
+            otherPid + 1: "com.apple.dock",
+        ]
+        let managed = InputAndAXEngine.buildManagedWindowList(
+            from: rawWindowList,
+            displayBoundsMap: displayBoundsMap,
+            virtualDisplayID: 200,
+            bundleIdForPid: { bundleMap[$0] ?? "" },
+            selfPid: selfPid
+        )
+        XCTAssertEqual(managed.map(\.windowId), [103])
+        XCTAssertEqual(managed.first?.isOnVirtualDisplay, true)
+
+        let filtered = InputAndAXEngine.filterManagedWindows([
+            VelaWindowInfo(windowId: 101, pid: selfPid, appName: "VelaHost", bundleId: "app.vela.host", title: "Viewer", displayIndex: 1, isOnVirtualDisplay: false),
+            VelaWindowInfo(windowId: 103, pid: otherPid, appName: "Safari", bundleId: "com.apple.Safari", title: "Docs", displayIndex: 2, isOnVirtualDisplay: true),
+        ], selfPid: selfPid)
+        XCTAssertEqual(filtered.map(\.windowId), [103])
+
+        // 4. Topmost point hit-test detects self-PID even behind WindowManager / invisible overlays,
+        //    and returns external PID when an external window is genuinely in front of VelaHost.
+        let hitList: [[String: Any]] = [
+            [
+                kCGWindowLayer as String: 25,
+                kCGWindowAlpha as String: 0.0,
+                kCGWindowOwnerPID as String: otherPid + 2,
+                kCGWindowBounds as String: ["X": CGFloat(0), "Y": CGFloat(0), "Width": CGFloat(1920), "Height": CGFloat(1080)],
+            ],
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowOwnerPID as String: otherPid + 3,
+                kCGWindowBounds as String: ["X": CGFloat(0), "Y": CGFloat(0), "Width": CGFloat(1920), "Height": CGFloat(1080)],
+            ],
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowOwnerPID as String: otherPid,
+                kCGWindowBounds as String: ["X": CGFloat(800), "Y": CGFloat(100), "Width": CGFloat(500), "Height": CGFloat(400)],
+            ],
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowOwnerPID as String: selfPid,
+                kCGWindowBounds as String: ["X": CGFloat(40), "Y": CGFloat(40), "Width": CGFloat(1200), "Height": CGFloat(760)],
+            ],
+        ]
+        let hitBundles: [pid_t: String] = [
+            otherPid + 3: "com.apple.WindowManager",
+            otherPid: "com.apple.Safari",
+            selfPid: "app.vela.host",
+        ]
+        XCTAssertEqual(
+            InputAndAXEngine.topmostWindowOwnerPid(at: CGPoint(x: 200, y: 200), in: hitList, bundleIdForPid: { hitBundles[$0] ?? "" }),
+            selfPid
+        )
+        XCTAssertEqual(
+            InputAndAXEngine.topmostWindowOwnerPid(at: CGPoint(x: 900, y: 200), in: hitList, bundleIdForPid: { hitBundles[$0] ?? "" }),
+            otherPid
+        )
+
+        // 5. Background AX primitives on `app.vela.ax.serial` bail out cleanly for self-PID without touching AppKit
+        let engine = InputAndAXEngine(hidIdleProvider: { 5.0 })
+        let axDone = expectation(description: "self-process AX guards complete on background axQueue without crashing")
+        engine.testEnqueueOnAxQueue {
+            let axSelfEl = AXUIElementCreateApplication(selfPid)
+            XCTAssertNil(engine.findAXWindow(pid: selfPid, windowId: 101, nearFrame: CGRect(x: 40, y: 40, width: 1200, height: 760)))
+            XCTAssertEqual(engine.setAXPosition(axSelfEl, CGPoint(x: 10, y: 20)), .cannotComplete)
+            XCTAssertEqual(engine.setAXSize(axSelfEl, CGSize(width: 800, height: 600)), .cannotComplete)
+            axDone.fulfill()
+        }
+        wait(for: [axDone], timeout: 2.0)
+
+        // 6. WindowPlacementLedger excludes self-PID from refit and returnAll even if pre-populated
+        var ledger = WindowPlacementLedger()
+        let primary = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let virtualBounds = CGRect(x: 1920, y: 0, width: 1200, height: 900)
+        _ = ledger.beginPull(
+            windowId: 101,
+            pid: selfPid,
+            currentFrame: CGRect(x: 40, y: 40, width: 1200, height: 760),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: [primary],
+            primaryDisplayBounds: primary
+        )
+        _ = ledger.beginPull(
+            windowId: 103,
+            pid: otherPid,
+            currentFrame: CGRect(x: 100, y: 100, width: 900, height: 600),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: [primary],
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(ledger.pulledWindowIds(excludingPid: selfPid), [103])
+        let returnPlan = ledger.beginReturnAll(
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: [primary],
+            primaryDisplayBounds: primary,
+            onVirtualCandidates: [
+                AutoFollowWindowCandidate(
+                    windowId: 101,
+                    pid: selfPid,
+                    appName: "VelaHost",
+                    bundleId: "app.vela.host",
+                    bounds: CGRect(x: 1920, y: 34, width: 1200, height: 860),
+                    isOnVirtualDisplay: true
+                ),
+            ],
+            liveSnapshotProvider: { wid in
+                wid == 101
+                    ? (selfPid, CGRect(x: 1920, y: 34, width: 1200, height: 860))
+                    : (otherPid, CGRect(x: 1920, y: 34, width: 1200, height: 860))
+            },
+            hostPid: selfPid,
+            includeInFlightReturns: true
+        )
+        XCTAssertEqual(returnPlan.map(\.windowId), [103])
+
+        // 7. injectUnicodeText skips AX query/insert when frontmost or focused PID is selfPid
+        final class SelfAxCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var axQueryCount = 0
+            var axInsertCount = 0
+            var cgEventCount = 0
+            var frontmostPid: pid_t = 0
+            var focusedPid: pid_t = 0
+            func incQuery() { lock.withLock { axQueryCount += 1 } }
+            func incInsert() { lock.withLock { axInsertCount += 1 } }
+            func incCGEvent() { lock.withLock { cgEventCount += 1 } }
+            func snapshot() -> (q: Int, ins: Int, cg: Int) { lock.withLock { (q: axQueryCount, ins: axInsertCount, cg: cgEventCount) } }
+        }
+        let counter = SelfAxCounter()
+        counter.frontmostPid = selfPid
+        let selfDeps = InputAndAXEngine.TextInjectionDependencies(
+            frontmostApp: { (counter.frontmostPid, "app.vela.host") },
+            queryFocusedAX: {
+                counter.incQuery()
+                return InputAndAXEngine.AXTextFocusSnapshot(
+                    focusedPid: counter.focusedPid,
+                    focusedBundleId: "app.vela.host",
+                    canUseAX: true,
+                    tryAXInsert: { _ in
+                        counter.incInsert()
+                        return true
+                    }
+                )
+            },
+            dispatchCGEventUnicode: { _, _ in counter.incCGEvent() },
+            dispatchTransientClipboardPaste: { _, _, _, _ in }
+        )
+        let textEngine = InputAndAXEngine(hidIdleProvider: { 5.0 }, textInjectionDeps: selfDeps)
+        let resFrontSelf = textEngine.injectUnicodeText("hello", bracketedPasteIfMultiline: true)
+        XCTAssertEqual(resFrontSelf, .injected(.cgEventUnicode(text: "hello")))
+        XCTAssertEqual(counter.snapshot().q, 0, "Must never query system-wide AX when selfPid is frontmost")
+        XCTAssertEqual(counter.snapshot().ins, 0, "Must never invoke AX insert on selfPid")
+        XCTAssertEqual(counter.snapshot().cg, 1)
+
+        // Even when frontmost is external, a focused AX element owned by selfPid must never be AX-inserted
+        counter.frontmostPid = otherPid
+        counter.focusedPid = selfPid
+        let resFocusedSelf = textEngine.injectUnicodeText("world", bracketedPasteIfMultiline: true)
+        XCTAssertEqual(resFocusedSelf, .injected(.cgEventUnicode(text: "world")))
+        XCTAssertEqual(counter.snapshot().q, 1)
+        XCTAssertEqual(counter.snapshot().ins, 0, "Must never invoke AX insert when focused element belongs to selfPid")
+        XCTAssertEqual(counter.snapshot().cg, 2)
+    }
 }

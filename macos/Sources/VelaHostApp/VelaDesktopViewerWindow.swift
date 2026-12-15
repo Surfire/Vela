@@ -86,6 +86,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private let inputLifecycleCoordinator: VelaViewerInputLifecycleCoordinator
     private let videoPipeline: VelaViewerVideoPipeline
     private let audioPlayer = VelaViewerAudioPlayer()
+    private let displaySleepAssertion = VelaViewerDisplaySleepAssertion()
     private let cursorCache = VelaRemoteCursorCache()
     private let lastCursorShapeLock = OSAllocatedUnfairLock(initialState: (hash: UInt64(0), visible: true))
     private let activeGamepadBridgeBox = WeakBridgeBox()
@@ -113,6 +114,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private var focusNoticeWorkItem: DispatchWorkItem?
     private var hudHideWorkItem: DispatchWorkItem?
     private var bonjourCancellable: AnyObject?
+    private var isViewerWindowVisible: Bool = false
 
     var onRequestToggleFullScreen: (() -> Void)?
 
@@ -189,7 +191,25 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         wireCanvasInputs()
     }
 
+    deinit {
+        displaySleepAssertion.release(resetVisibility: true)
+    }
+
+    func setViewerWindowVisible(_ visible: Bool) {
+        isViewerWindowVisible = visible
+        syncDisplaySleepAssertion()
+    }
+
+    private func syncDisplaySleepAssertion() {
+        displaySleepAssertion.sync(
+            hasConnectedSession: sessionPool.hasAnyConnectedSlot,
+            isWindowVisible: isViewerWindowVisible
+        )
+    }
+
     func shutdown() {
+        isViewerWindowVisible = false
+        displaySleepAssertion.release(resetVisibility: true)
         bonjourBrowser.stop()
         disconnect()
     }
@@ -902,6 +922,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             activeGamepadWarningMessage = nil
         }
         syncActiveGamepadBridgeTarget()
+        syncDisplaySleepAssertion()
     }
 
     // MARK: - Live Controls (Display Target, Display Mode, Refresh Rate, Audio, Clipboard, Focus Borrow)
@@ -1571,9 +1592,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             syncActiveGamepadBridgeTarget()
             syncGamepadsToActiveHost()
         }
+
+        syncDisplaySleepAssertion()
     }
 
     private func stopSessionSidecars() {
+        displaySleepAssertion.release(resetVisibility: false)
         pingTimer?.invalidate()
         pingTimer = nil
         resizeDebounceWorkItem?.cancel()
@@ -3191,8 +3215,12 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
         }
 
         if let window {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
             window.makeKeyAndOrderFront(nil)
             NSApplication.shared.activate(ignoringOtherApps: true)
+            viewModel?.setViewerWindowVisible(!window.isMiniaturized)
             return
         }
 
@@ -3229,6 +3257,7 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
         win.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
         self.window = win
+        vm.setViewerWindowVisible(true)
         installAppResignActiveObserver()
     }
 
@@ -3291,8 +3320,17 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
         viewModel?.requestAdaptiveResizeDebounced()
     }
 
+    func windowDidMiniaturize(_ notification: Notification) {
+        viewModel?.setViewerWindowVisible(false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        viewModel?.setViewerWindowVisible(true)
+    }
+
     func windowWillClose(_ notification: Notification) {
         removeAppResignActiveObserver()
+        viewModel?.setViewerWindowVisible(false)
         viewModel?.shutdown()
         viewModel = nil
         window = nil

@@ -2474,4 +2474,129 @@ final class VelaDesktopClientTests: XCTestCase {
             .cycleHostTab(forward: false)
         )
     }
+
+    func testViewerDisplaySleepAssertionLifecycleAndIdempotency() {
+        final class FakeToken: NSObject, @unchecked Sendable {
+            let id: Int
+            init(_ id: Int) { self.id = id }
+        }
+        final class Spy: @unchecked Sendable {
+            private let lock = NSLock()
+            var nextId = 0
+            var begun: [(id: Int, options: ProcessInfo.ActivityOptions, reason: String)] = []
+            var endedIds: [Int] = []
+
+            func begin(options: ProcessInfo.ActivityOptions, reason: String) -> any NSObjectProtocol {
+                lock.withLock {
+                    nextId += 1
+                    let id = nextId
+                    begun.append((id, options, reason))
+                    return FakeToken(id)
+                }
+            }
+
+            func end(_ token: any NSObjectProtocol) {
+                let id = (token as? FakeToken)?.id ?? -1
+                lock.withLock { endedIds.append(id) }
+            }
+
+            func snapshot() -> (begun: [(id: Int, options: ProcessInfo.ActivityOptions, reason: String)], endedIds: [Int]) {
+                lock.withLock { (begun: begun, endedIds: endedIds) }
+            }
+        }
+
+        // Pure predicate checks
+        XCTAssertFalse(VelaViewerDisplaySleepAssertion.shouldHoldAssertion(hasConnectedSession: false, isWindowVisible: false))
+        XCTAssertFalse(VelaViewerDisplaySleepAssertion.shouldHoldAssertion(hasConnectedSession: false, isWindowVisible: true))
+        XCTAssertFalse(VelaViewerDisplaySleepAssertion.shouldHoldAssertion(hasConnectedSession: true, isWindowVisible: false))
+        XCTAssertTrue(VelaViewerDisplaySleepAssertion.shouldHoldAssertion(hasConnectedSession: true, isWindowVisible: true))
+
+        let spy = Spy()
+        do {
+            let coordinator = VelaViewerDisplaySleepAssertion(
+                beginActivity: { opts, reason in spy.begin(options: opts, reason: reason) },
+                endActivity: { tok in spy.end(tok) }
+            )
+
+            // 1. Disconnected + visible or connected + hidden must NOT acquire
+            XCTAssertFalse(coordinator.sync(hasConnectedSession: false, isWindowVisible: true))
+            XCTAssertFalse(coordinator.isActive)
+            XCTAssertFalse(coordinator.sync(hasConnectedSession: true, isWindowVisible: false))
+            XCTAssertFalse(coordinator.isActive)
+            XCTAssertEqual(spy.snapshot().begun.count, 0)
+
+            // 2. Connected + visible -> acquires single token with exact options & reason
+            XCTAssertTrue(coordinator.sync(hasConnectedSession: true, isWindowVisible: true))
+            XCTAssertTrue(coordinator.isActive)
+            let afterAcquire = spy.snapshot()
+            XCTAssertEqual(afterAcquire.begun.count, 1)
+            XCTAssertEqual(afterAcquire.begun[0].options, [.idleDisplaySleepDisabled, .latencyCritical])
+            XCTAssertEqual(afterAcquire.begun[0].reason, "Vela Desktop Viewer active remote streaming session")
+            XCTAssertEqual(afterAcquire.endedIds, [])
+
+            // 3. Idempotent double-sync -> still strictly a single token (never double-acquires)
+            XCTAssertTrue(coordinator.sync(hasConnectedSession: true, isWindowVisible: true))
+            XCTAssertTrue(coordinator.setSessionConnected(true))
+            XCTAssertTrue(coordinator.setWindowVisible(true))
+            XCTAssertEqual(spy.snapshot().begun.count, 1)
+            XCTAssertEqual(spy.snapshot().endedIds, [])
+
+            // 4. Miniaturized while connected -> immediately releases token #1
+            XCTAssertFalse(coordinator.setWindowVisible(false))
+            XCTAssertFalse(coordinator.isActive)
+            XCTAssertEqual(spy.snapshot().endedIds, [1])
+
+            // Repeated miniaturize is a strict no-op (never double-ends)
+            XCTAssertFalse(coordinator.setWindowVisible(false))
+            XCTAssertEqual(spy.snapshot().endedIds, [1])
+
+            // 5. Deminiaturized while still connected -> cleanly re-acquires token #2
+            XCTAssertTrue(coordinator.setWindowVisible(true))
+            XCTAssertTrue(coordinator.isActive)
+            XCTAssertEqual(spy.snapshot().begun.count, 2)
+            XCTAssertEqual(spy.snapshot().endedIds, [1])
+
+            // 6. All sessions disconnect -> releases token #2
+            XCTAssertFalse(coordinator.setSessionConnected(false))
+            XCTAssertFalse(coordinator.isActive)
+            XCTAssertEqual(spy.snapshot().endedIds, [1, 2])
+
+            // 7. Reconnect while viewer window stays open -> acquires token #3
+            XCTAssertTrue(coordinator.setSessionConnected(true))
+            XCTAssertTrue(coordinator.isActive)
+            XCTAssertEqual(spy.snapshot().begun.count, 3)
+
+            // 8. stopSessionSidecars() -> release(resetVisibility: false) releases token #3,
+            //    and keeps window visibility so next connection in same window re-acquires cleanly.
+            coordinator.release(resetVisibility: false)
+            XCTAssertFalse(coordinator.isActive)
+            XCTAssertEqual(spy.snapshot().endedIds, [1, 2, 3])
+            coordinator.release(resetVisibility: false) // idempotent
+            XCTAssertEqual(spy.snapshot().endedIds, [1, 2, 3])
+            XCTAssertTrue(coordinator.setSessionConnected(true))
+            XCTAssertEqual(spy.snapshot().begun.count, 4)
+
+            // 9. Miniaturized -> disconnected while miniaturized -> deminiaturized stays released
+            XCTAssertFalse(coordinator.setWindowVisible(false))
+            XCTAssertEqual(spy.snapshot().endedIds, [1, 2, 3, 4])
+            XCTAssertFalse(coordinator.setSessionConnected(false))
+            XCTAssertFalse(coordinator.setWindowVisible(true))
+            XCTAssertFalse(coordinator.isActive)
+            XCTAssertEqual(spy.snapshot().begun.count, 4)
+
+            // 10. Acquire token #5 and verify deinit releases it automatically with zero leaks
+            XCTAssertTrue(coordinator.sync(hasConnectedSession: true, isWindowVisible: true))
+            XCTAssertEqual(spy.snapshot().begun.count, 5)
+            XCTAssertEqual(spy.snapshot().endedIds, [1, 2, 3, 4])
+        }
+        // `coordinator` has now deinitialized -> token #5 MUST have been ended cleanly!
+        XCTAssertEqual(spy.snapshot().endedIds, [1, 2, 3, 4, 5])
+
+        // 11. Live ProcessInfo.processInfo backend smoke test (acquire + clean release)
+        let liveAssertion = VelaViewerDisplaySleepAssertion()
+        XCTAssertTrue(liveAssertion.sync(hasConnectedSession: true, isWindowVisible: true))
+        XCTAssertTrue(liveAssertion.isActive)
+        liveAssertion.release(resetVisibility: true)
+        XCTAssertFalse(liveAssertion.isActive)
+    }
 }
