@@ -8,7 +8,7 @@
 ;   iscc /DMyAppVersion=0.5.0 /DMySourceExe=..\target\release\vela-win.exe /DMyOutputDir=..\dist vela.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.7.2"
+  #define MyAppVersion "0.7.3"
 #endif
 
 #ifndef MySourceExe

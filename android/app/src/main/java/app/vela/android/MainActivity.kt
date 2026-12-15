@@ -59,6 +59,7 @@ import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.KeepaliveHealthStatus
 import app.vela.android.service.VelaSessionService
 import app.vela.android.transport.DiscoveredVelaHost
+import app.vela.android.transport.UsbTransportMode
 import app.vela.android.transport.VelaMdnsBrowser
 import app.vela.android.transport.VelaPairingPayload
 import app.vela.android.transport.resolveEphemeralMdnsLanHints
@@ -238,6 +239,7 @@ private fun VelaHomeScreen(
     }
     var p2pEnabled by remember { mutableStateOf(homePrefs.p2pEnabled) }
     var customRelayUrl by remember { mutableStateOf(homePrefs.customRelayUrl) }
+    var usbTransportMode by remember { mutableStateOf(homePrefs.usbTransportMode) }
     var updateChannel by remember { mutableStateOf(VelaUpdateChannel.fromKey(homePrefs.updateChannelKey)) }
     var showAdvancedNetwork by remember { mutableStateOf(false) }
     var showManualHostForm by remember { mutableStateOf(false) }
@@ -265,6 +267,7 @@ private fun VelaHomeScreen(
         keepaliveHealth = loadedKeepalive
         p2pEnabled = loadedPrefs.p2pEnabled
         customRelayUrl = loadedPrefs.customRelayUrl
+        usbTransportMode = loadedPrefs.usbTransportMode
         updateChannel = VelaUpdateChannel.fromKey(loadedPrefs.updateChannelKey)
         userManuallySelectedHost = false
         manualSelectedHostId = loadedHosts.selectedHostId
@@ -1690,10 +1693,15 @@ private fun VelaHomeScreen(
                                     color = VelaColors.TextPrimary
                                 )
                                 Text(
-                                    text = if (p2pEnabled) {
-                                        if (customRelayUrl.isBlank()) "P2P 已开启 · 自动全球中继" else "P2P 已开启 · 自定义中继"
+                                    text = if (usbTransportMode == UsbTransportMode.USB_ONLY) {
+                                        "仅 USB 有线（ADB）· 不走 Wi-Fi / P2P"
                                     } else {
-                                        "仅使用局域网与 Tailscale 直连"
+                                        val wirelessSummary = if (p2pEnabled) {
+                                            if (customRelayUrl.isBlank()) "P2P 已开启 · 自动全球中继" else "P2P 已开启 · 自定义中继"
+                                        } else {
+                                            "仅局域网与 Tailscale 直连"
+                                        }
+                                        "${usbTransportMode.shortLabel} · $wirelessSummary"
                                     },
                                     fontSize = 12.sp,
                                     color = VelaColors.TextSecondary
@@ -1715,6 +1723,32 @@ private fun VelaHomeScreen(
                                     .padding(bottom = 14.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
+                                HorizontalDivider(color = VelaColors.Divider)
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "USB 有线传输（ADB）",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = VelaColors.TextPrimary
+                                    )
+                                    SegmentedPillSelector(
+                                        options = UsbTransportMode.entries,
+                                        selected = usbTransportMode,
+                                        labelOf = { it.shortLabel },
+                                        onSelect = { mode ->
+                                            usbTransportMode = mode
+                                            VelaAppPrefs.setUsbTransportMode(context, mode)
+                                        }
+                                    )
+                                    Text(
+                                        text = usbTransportMode.subtitle,
+                                        fontSize = 12.sp,
+                                        color = VelaColors.TextSecondary
+                                    )
+                                }
                                 HorizontalDivider(color = VelaColors.Divider)
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),

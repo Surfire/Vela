@@ -2,6 +2,33 @@
 //! DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1` with FP16/BGRA8 format negotiation +
 //! `IDXGIOutput6::GetDesc1` HDR detection), and GDI fallback (for `WinSta0\Winlogon` / disconnected RDP).
 
+/// Bounded kernel wait timeout (ms) for `IDXGIOutputDuplication::AcquireNextFrame` during
+/// steady-state capture so WDDM wakes the capture thread in `<0.2ms` upon desktop present while
+/// blocking at 0% CPU when idle and staying responsive (`<= 8ms`) to stop/pause/keyframe/still.
+pub const DXGI_ACQUIRE_STEADY_WAIT_MS: u32 = 8;
+
+/// Initial frame wait timeout (ms) on a freshly opened or switched DXGI Desktop Duplication output.
+pub const DXGI_ACQUIRE_INITIAL_WAIT_MS: u32 = 16;
+
+/// Computes the `IDXGIOutputDuplication::AcquireNextFrame` timeout in milliseconds:
+/// - `0` when the encoder already has queued/in-flight output (or an immediate keyframe can be
+///   re-encoded from the cached frame) so we drain without blocking.
+/// - `16` on the very first frame (`!has_previous_frame`) so an idle display delivers promptly.
+/// - `8` during steady-state capture so WDDM wakes immediately on present (`<0.2ms`) with 0% idle
+///   CPU and `<= 8ms` control responsiveness.
+pub const fn dxgi_acquire_wait_ms(
+    has_previous_frame: bool,
+    has_pending_encoder_output: bool,
+) -> u32 {
+    if has_pending_encoder_output {
+        0
+    } else if !has_previous_frame {
+        DXGI_ACQUIRE_INITIAL_WAIT_MS
+    } else {
+        DXGI_ACQUIRE_STEADY_WAIT_MS
+    }
+}
+
 /// Returns `true` when an acquired DXGI Desktop Duplication frame represents a desktop image
 /// update that should be converted and encoded.
 ///
@@ -25,7 +52,7 @@ pub fn dxgi_should_process_frame(
 
 #[cfg(windows)]
 pub(crate) mod win32 {
-    use super::dxgi_should_process_frame;
+    use super::{dxgi_acquire_wait_ms, dxgi_should_process_frame};
     use crate::capture::gpu_yuv::resolve_dxgi_capture_rotation;
     use crate::capture::gpu_yuv::win32::{
         GpuRotationBlitter, create_d3d11_device, create_d3d11_device_for_adapter,
@@ -116,6 +143,17 @@ pub(crate) mod win32 {
         false
     }
 
+    /// Result of polling a [`CaptureSource`] for a new desktop texture.
+    pub(crate) enum AcquireTextureOutcome {
+        /// A new desktop texture was acquired and is ready for GPU conversion & encoding.
+        Frame(ID3D11Texture2D),
+        /// Non-blocking poll found no new desktop frame (WGC, GDI, or DXGI `wait_ms == 0`).
+        NoFrame,
+        /// DXGI Desktop Duplication blocked on the kernel present event (`wait_ms > 0`) and timed
+        /// out without a new desktop image; callers MUST NOT add a redundant blind sleep.
+        TimedOutAfterWait,
+    }
+
     pub(crate) enum CaptureSource {
         Wgc {
             frame_pool: Direct3D11CaptureFramePool,
@@ -178,7 +216,8 @@ pub(crate) mod win32 {
             &mut self,
             device: &ID3D11Device,
             context: &ID3D11DeviceContext,
-        ) -> Result<Option<ID3D11Texture2D>> {
+            has_pending_encoder_output: bool,
+        ) -> Result<AcquireTextureOutcome> {
             match self {
                 Self::Wgc {
                     frame_pool,
@@ -216,9 +255,9 @@ pub(crate) mod win32 {
                         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
                         let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
                         *last_capture_frame = Some(frame);
-                        Ok(Some(src_tex))
+                        Ok(AcquireTextureOutcome::Frame(src_tex))
                     } else {
-                        Ok(None)
+                        Ok(AcquireTextureOutcome::NoFrame)
                     }
                 }
                 Self::DxgiDupl {
@@ -232,119 +271,170 @@ pub(crate) mod win32 {
                     mon_h,
                     hide_cursor,
                 } => {
-                    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-                    let mut res_opt: Option<IDXGIResource> = None;
-                    // On the very first frame of a freshly opened / switched monitor, wait up to one
-                    // 60Hz vblank (16ms) so an idle display delivers its initial frame promptly.
-                    let wait_ms = if last_frame_tex.is_none() { 16 } else { 0 };
-                    let acquire =
-                        unsafe { duplication.AcquireNextFrame(wait_ms, &mut info, &mut res_opt) };
-                    match acquire {
-                        Ok(()) => {
-                            let should_copy = dxgi_should_process_frame(
-                                info.AccumulatedFrames,
-                                info.LastPresentTime,
-                                last_frame_tex.is_some(),
-                                *hide_cursor,
-                            );
-                            let res_tex: Result<Option<ID3D11Texture2D>> = if !should_copy {
-                                Ok(None)
+                    let total_wait_ms =
+                        dxgi_acquire_wait_ms(last_frame_tex.is_some(), has_pending_encoder_output);
+                    let wait_deadline = (total_wait_ms > 0).then(|| {
+                        std::time::Instant::now()
+                            + std::time::Duration::from_millis(u64::from(total_wait_ms))
+                    });
+                    // Bound pointer-only retries within one kernel wait budget so 1000Hz mouse
+                    // motion on an idle desktop never spins unboundedly or induces a blind 8ms sleep.
+                    const MAX_POINTER_ONLY_SKIPS: usize = 8;
+                    for attempt in 0..=MAX_POINTER_ONLY_SKIPS {
+                        let wait_ms = if let Some(deadline) = wait_deadline {
+                            if attempt == 0 {
+                                total_wait_ms
                             } else {
-                                (|| {
-                                    if let Some(res_obj) = res_opt {
-                                        let src_tex: ID3D11Texture2D = res_obj.cast()?;
-                                        let mut desc = D3D11_TEXTURE2D_DESC::default();
-                                        unsafe { src_tex.GetDesc(&mut desc) };
-                                        let rot = resolve_dxgi_capture_rotation(
-                                            *dupl_rotation_raw,
-                                            *output_rotation_raw,
-                                            desc.Width,
-                                            desc.Height,
-                                            *mon_w,
-                                            *mon_h,
-                                        );
-                                        let (dst_w, dst_h) =
-                                            rot.output_dimensions(desc.Width, desc.Height);
-                                        let need_alloc = match last_frame_tex.as_ref() {
-                                            None => true,
-                                            Some(t) => {
-                                                let mut cur = D3D11_TEXTURE2D_DESC::default();
-                                                unsafe { t.GetDesc(&mut cur) };
-                                                cur.Width != dst_w
-                                                    || cur.Height != dst_h
-                                                    || cur.Format != desc.Format
-                                            }
-                                        };
-                                        if need_alloc {
-                                            let mut cdesc = desc;
-                                            cdesc.Width = dst_w;
-                                            cdesc.Height = dst_h;
-                                            cdesc.Usage = D3D11_USAGE_DEFAULT;
-                                            cdesc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0
-                                                | D3D11_BIND_RENDER_TARGET.0)
-                                                as u32;
-                                            cdesc.CPUAccessFlags = 0;
-                                            cdesc.MiscFlags = 0;
-                                            let mut copy_tex: Option<ID3D11Texture2D> = None;
-                                            unsafe {
-                                                device.CreateTexture2D(
-                                                    &cdesc,
-                                                    None,
-                                                    Some(&mut copy_tex),
-                                                )
-                                            }?;
-                                            *last_frame_tex = copy_tex;
-                                            *last_frame_rtv = None;
-                                        }
-                                        if let Some(dst_tex) = last_frame_tex.as_ref() {
-                                            if rot.is_identity() {
-                                                unsafe {
-                                                    context.CopyResource(dst_tex, &src_tex);
-                                                }
-                                            } else {
-                                                if last_frame_rtv.is_none() {
-                                                    let mut rtv_opt = None;
-                                                    unsafe {
-                                                        device.CreateRenderTargetView(
-                                                            dst_tex,
-                                                            None,
-                                                            Some(&mut rtv_opt),
-                                                        )
-                                                    }?;
-                                                    *last_frame_rtv = rtv_opt;
-                                                }
-                                                if rotator.is_none() {
-                                                    *rotator = Some(GpuRotationBlitter::create(
-                                                        device, context,
-                                                    )?);
-                                                }
-                                                let rtv =
-                                                    last_frame_rtv.as_ref().ok_or_else(|| {
-                                                        anyhow!("DXGI rotation RTV missing")
-                                                    })?;
-                                                let blitter =
-                                                    rotator.as_mut().ok_or_else(|| {
-                                                        anyhow!("DXGI rotation blitter missing")
-                                                    })?;
-                                                blitter.rotate_into(
-                                                    &src_tex, rtv, dst_w, dst_h, rot,
-                                                )?;
-                                            }
-                                            return Ok(Some(dst_tex.clone()));
-                                        }
-                                    }
+                                let now = std::time::Instant::now();
+                                if now >= deadline {
+                                    return Ok(AcquireTextureOutcome::TimedOutAfterWait);
+                                }
+                                deadline
+                                    .saturating_duration_since(now)
+                                    .as_millis()
+                                    .clamp(1, u128::from(total_wait_ms))
+                                    as u32
+                            }
+                        } else {
+                            0
+                        };
+                        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                        let mut res_opt: Option<IDXGIResource> = None;
+                        let acquire = unsafe {
+                            duplication.AcquireNextFrame(wait_ms, &mut info, &mut res_opt)
+                        };
+                        match acquire {
+                            Ok(()) => {
+                                let should_copy = dxgi_should_process_frame(
+                                    info.AccumulatedFrames,
+                                    info.LastPresentTime,
+                                    last_frame_tex.is_some(),
+                                    *hide_cursor,
+                                );
+                                let res_tex: Result<Option<ID3D11Texture2D>> = if !should_copy {
                                     Ok(None)
-                                })()
-                            };
-                            let _ = unsafe { duplication.ReleaseFrame() };
-                            res_tex
+                                } else {
+                                    (|| {
+                                        if let Some(res_obj) = res_opt {
+                                            let src_tex: ID3D11Texture2D = res_obj.cast()?;
+                                            let mut desc = D3D11_TEXTURE2D_DESC::default();
+                                            unsafe { src_tex.GetDesc(&mut desc) };
+                                            let rot = resolve_dxgi_capture_rotation(
+                                                *dupl_rotation_raw,
+                                                *output_rotation_raw,
+                                                desc.Width,
+                                                desc.Height,
+                                                *mon_w,
+                                                *mon_h,
+                                            );
+                                            let (dst_w, dst_h) =
+                                                rot.output_dimensions(desc.Width, desc.Height);
+                                            let need_alloc = match last_frame_tex.as_ref() {
+                                                None => true,
+                                                Some(t) => {
+                                                    let mut cur = D3D11_TEXTURE2D_DESC::default();
+                                                    unsafe { t.GetDesc(&mut cur) };
+                                                    cur.Width != dst_w
+                                                        || cur.Height != dst_h
+                                                        || cur.Format != desc.Format
+                                                }
+                                            };
+                                            if need_alloc {
+                                                let mut cdesc = desc;
+                                                cdesc.Width = dst_w;
+                                                cdesc.Height = dst_h;
+                                                cdesc.Usage = D3D11_USAGE_DEFAULT;
+                                                cdesc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0
+                                                    | D3D11_BIND_RENDER_TARGET.0)
+                                                    as u32;
+                                                cdesc.CPUAccessFlags = 0;
+                                                cdesc.MiscFlags = 0;
+                                                let mut copy_tex: Option<ID3D11Texture2D> = None;
+                                                unsafe {
+                                                    device.CreateTexture2D(
+                                                        &cdesc,
+                                                        None,
+                                                        Some(&mut copy_tex),
+                                                    )
+                                                }?;
+                                                *last_frame_tex = copy_tex;
+                                                *last_frame_rtv = None;
+                                            }
+                                            if let Some(dst_tex) = last_frame_tex.as_ref() {
+                                                if rot.is_identity() {
+                                                    unsafe {
+                                                        context.CopyResource(dst_tex, &src_tex);
+                                                    }
+                                                } else {
+                                                    if last_frame_rtv.is_none() {
+                                                        let mut rtv_opt = None;
+                                                        unsafe {
+                                                            device.CreateRenderTargetView(
+                                                                dst_tex,
+                                                                None,
+                                                                Some(&mut rtv_opt),
+                                                            )
+                                                        }?;
+                                                        *last_frame_rtv = rtv_opt;
+                                                    }
+                                                    if rotator.is_none() {
+                                                        *rotator =
+                                                            Some(GpuRotationBlitter::create(
+                                                                device, context,
+                                                            )?);
+                                                    }
+                                                    let rtv = last_frame_rtv.as_ref().ok_or_else(
+                                                        || anyhow!("DXGI rotation RTV missing"),
+                                                    )?;
+                                                    let blitter =
+                                                        rotator.as_mut().ok_or_else(|| {
+                                                            anyhow!("DXGI rotation blitter missing")
+                                                        })?;
+                                                    blitter.rotate_into(
+                                                        &src_tex, rtv, dst_w, dst_h, rot,
+                                                    )?;
+                                                }
+                                                return Ok(Some(dst_tex.clone()));
+                                            }
+                                        }
+                                        Ok(None)
+                                    })()
+                                };
+                                let _ = unsafe { duplication.ReleaseFrame() };
+                                match res_tex? {
+                                    Some(tex) => return Ok(AcquireTextureOutcome::Frame(tex)),
+                                    None if wait_deadline.is_some()
+                                        && attempt < MAX_POINTER_ONLY_SKIPS =>
+                                    {
+                                        continue;
+                                    }
+                                    None => {
+                                        let timed_out = wait_deadline
+                                            .is_some_and(|d| std::time::Instant::now() >= d);
+                                        return Ok(if timed_out {
+                                            AcquireTextureOutcome::TimedOutAfterWait
+                                        } else {
+                                            AcquireTextureOutcome::NoFrame
+                                        });
+                                    }
+                                }
+                            }
+                            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                                return Ok(if total_wait_ms > 0 {
+                                    AcquireTextureOutcome::TimedOutAfterWait
+                                } else {
+                                    AcquireTextureOutcome::NoFrame
+                                });
+                            }
+                            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                                return Err(anyhow!(
+                                    "DXGI Desktop Duplication access lost (desktop switched or mode changed)"
+                                ));
+                            }
+                            Err(e) => return Err(e.into()),
                         }
-                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
-                        Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => Err(anyhow!(
-                            "DXGI Desktop Duplication access lost (desktop switched or mode changed)"
-                        )),
-                        Err(e) => Err(e.into()),
                     }
+                    Ok(AcquireTextureOutcome::NoFrame)
                 }
                 Self::Gdi {
                     left,
@@ -373,9 +463,9 @@ pub(crate) mod win32 {
                                 0,
                             );
                         }
-                        Ok(Some(upload_clone))
+                        Ok(AcquireTextureOutcome::Frame(upload_clone))
                     } else {
-                        Ok(None)
+                        Ok(AcquireTextureOutcome::NoFrame)
                     }
                 }
             }

@@ -9,6 +9,7 @@ import app.vela.android.input.GamepadTargetKind
 import app.vela.android.input.TouchpadTuningConfig
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.service.KeepaliveHealthStatus
+import app.vela.android.transport.UsbTransportMode
 import app.vela.android.ui.VirtualGamepadConfig
 import org.json.JSONObject
 
@@ -268,6 +269,7 @@ data class SessionUiState(
     val swapCtrlAndCmd: Boolean = VelaAppPrefs.DEFAULT_SWAP_CTRL_CMD,
     val sessionAutoAcceptFiles: Boolean = VelaAppPrefs.DEFAULT_AUTO_ACCEPT_FILES,
     val remoteAudioEnabled: Boolean = VelaAppPrefs.DEFAULT_REMOTE_AUDIO_ENABLED,
+    val usbTransportMode: UsbTransportMode = VelaAppPrefs.DEFAULT_USB_TRANSPORT_MODE,
     val micStreamingEnabled: Boolean = false,
     val telemetryHudEnabled: Boolean = VelaAppPrefs.DEFAULT_TELEMETRY_HUD_ENABLED,
     val negotiatedColorPrimaries: String? = null,

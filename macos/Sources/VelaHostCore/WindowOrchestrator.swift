@@ -98,6 +98,13 @@ public struct WindowPlacementLedger: Sendable {
         Set(pulledFrames.keys)
     }
 
+    /// Returns tracked pulled window IDs excluding any window owned by `excludedPid` (e.g. VelaHost's own PID).
+    public func pulledWindowIds(excludingPid excludedPid: pid_t) -> Set<UInt32> {
+        Set(pulledFrames.compactMap { windowId, entry in
+            InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: entry.pid, selfPid: excludedPid) ? nil : windowId
+        })
+    }
+
     public func isPulled(_ windowId: UInt32) -> Bool {
         pulledFrames[windowId] != nil
     }
@@ -280,7 +287,15 @@ public struct WindowPlacementLedger: Sendable {
         planned.reserveCapacity(trackedPulled.count + onVirtualCandidates.count)
 
         for (windowId, saved) in trackedPulled {
+            guard !InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: saved.pid, selfPid: hostPid) else {
+                returningStates.removeValue(forKey: windowId)
+                continue
+            }
             let live = liveSnapshotProvider(windowId)
+            if let live, InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: live.pid, selfPid: hostPid) {
+                returningStates.removeValue(forKey: windowId)
+                continue
+            }
             let curFrame = live?.frame ?? saved.frame
             let isOnVirtual = hasValidVirtual && InputAndAXEngine.isWindowFrameOnDisplay(curFrame, displayBounds: virtualBounds!)
             let target = InputAndAXEngine.resolveReturnFrame(
@@ -300,7 +315,15 @@ public struct WindowPlacementLedger: Sendable {
 
         if includeInFlightReturns {
             for (windowId, ret) in returningStates where planned[windowId] == nil {
+                guard !InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: ret.pid, selfPid: hostPid) else {
+                    returningStates.removeValue(forKey: windowId)
+                    continue
+                }
                 guard let live = liveSnapshotProvider(windowId) else { continue }
+                guard !InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: live.pid, selfPid: hostPid) else {
+                    returningStates.removeValue(forKey: windowId)
+                    continue
+                }
                 let isOnVirtual = hasValidVirtual && InputAndAXEngine.isWindowFrameOnDisplay(live.frame, displayBounds: virtualBounds!)
                 let target = InputAndAXEngine.resolveReturnFrame(
                     savedFrame: ret.targetFrame,

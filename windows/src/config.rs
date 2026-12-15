@@ -599,6 +599,45 @@ pub fn open_log_file_hardened(dir: &Path, filename: &str) -> Result<fs::File> {
     Ok(file)
 }
 
+/// Maximum attempts for Windows `MoveFileExW` atomic replacement when a concurrent reader (e.g.
+/// companion tray UI polling `service-state.json`) briefly holds an open handle.
+pub const ATOMIC_REPLACE_MAX_ATTEMPTS: usize = 5;
+
+/// Backoff between transient Windows `MoveFileExW` atomic-replace retries.
+pub const ATOMIC_REPLACE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Returns `true` when a raw Windows `HRESULT` represents transient `ERROR_ACCESS_DENIED`
+/// (`0x8007_0005`) or `ERROR_SHARING_VIOLATION` (`0x8007_0020`, Win32 error 32).
+pub const fn is_transient_win32_replace_hresult(hresult_bits: u32) -> bool {
+    hresult_bits == 0x8007_0005 || hresult_bits == 0x8007_0020
+}
+
+/// Retries an atomic replace operation up to `max_attempts` times when `is_retryable(&err)` returns
+/// `true`, calling `sleep_fn(attempt)` between attempts and failing fast on non-retryable errors.
+pub fn retry_transient_atomic_replace<T, E, Op, Pred, Sleep>(
+    max_attempts: usize,
+    mut op: Op,
+    is_retryable: Pred,
+    mut sleep_fn: Sleep,
+) -> std::result::Result<T, E>
+where
+    Op: FnMut() -> std::result::Result<T, E>,
+    Pred: Fn(&E) -> bool,
+    Sleep: FnMut(usize),
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 1..=attempts {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if attempt < attempts && is_retryable(&err) => {
+                sleep_fn(attempt);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("attempts >= 1 always returns inside the loop")
+}
+
 /// Atomically replaces `dst` with `tmp` (`MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` on
 /// Windows, `fs::rename` on Unix) after rejecting symlinks/reparse points on both paths.
 pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> Result<()> {
@@ -1292,13 +1331,18 @@ mod windows_security {
     pub fn replace_file_atomic_win32(tmp: &Path, dst: &Path) -> Result<()> {
         let tmp_w = to_wide_null(&tmp.to_string_lossy());
         let dst_w = to_wide_null(&dst.to_string_lossy());
-        unsafe {
-            MoveFileExW(
-                PCWSTR::from_raw(tmp_w.as_ptr()),
-                PCWSTR::from_raw(dst_w.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        }
+        super::retry_transient_atomic_replace(
+            super::ATOMIC_REPLACE_MAX_ATTEMPTS,
+            || unsafe {
+                MoveFileExW(
+                    PCWSTR::from_raw(tmp_w.as_ptr()),
+                    PCWSTR::from_raw(dst_w.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            },
+            |err| super::is_transient_win32_replace_hresult(err.code().0 as u32),
+            |_| std::thread::sleep(super::ATOMIC_REPLACE_RETRY_DELAY),
+        )
         .with_context(|| {
             format!(
                 "MoveFileExW atomic replace failed ({} -> {})",
@@ -2053,5 +2097,67 @@ mod tests {
         assert!(!loaded.auto_detach_virtual_display);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_transient_atomic_replace_retries_access_denied_and_sharing_violation_only() {
+        assert!(is_transient_win32_replace_hresult(0x8007_0005));
+        assert!(is_transient_win32_replace_hresult(0x8007_0020));
+        assert!(!is_transient_win32_replace_hresult(0x8007_0002));
+        assert!(!is_transient_win32_replace_hresult(0x8007_0003));
+        assert!(!is_transient_win32_replace_hresult(0x8000_4005));
+
+        // 1. Succeeds on attempt 4 after transient ERROR_ACCESS_DENIED + ERROR_SHARING_VIOLATION.
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let seq = [0x8007_0005u32, 0x8007_0020u32, 0x8007_0005u32];
+        let res = retry_transient_atomic_replace(
+            ATOMIC_REPLACE_MAX_ATTEMPTS,
+            || {
+                attempts += 1;
+                if attempts <= seq.len() {
+                    Err(seq[attempts - 1])
+                } else {
+                    Ok("replaced")
+                }
+            },
+            |&hr| is_transient_win32_replace_hresult(hr),
+            |n| sleeps.push(n),
+        );
+        assert_eq!(res, Ok("replaced"));
+        assert_eq!(attempts, 4);
+        assert_eq!(sleeps, vec![1, 2, 3]);
+
+        // 2. Exhausts all 5 attempts when transient lock persists.
+        let mut attempts2 = 0usize;
+        let mut sleeps2 = 0usize;
+        let res2: std::result::Result<(), u32> = retry_transient_atomic_replace(
+            ATOMIC_REPLACE_MAX_ATTEMPTS,
+            || {
+                attempts2 += 1;
+                Err(0x8007_0005)
+            },
+            |&hr| is_transient_win32_replace_hresult(hr),
+            |_| sleeps2 += 1,
+        );
+        assert_eq!(res2, Err(0x8007_0005));
+        assert_eq!(attempts2, ATOMIC_REPLACE_MAX_ATTEMPTS);
+        assert_eq!(sleeps2, ATOMIC_REPLACE_MAX_ATTEMPTS - 1);
+
+        // 3. Fails immediately without sleeping on non-retryable errors (e.g. ERROR_FILE_NOT_FOUND).
+        let mut attempts3 = 0usize;
+        let mut sleeps3 = 0usize;
+        let res3: std::result::Result<(), u32> = retry_transient_atomic_replace(
+            ATOMIC_REPLACE_MAX_ATTEMPTS,
+            || {
+                attempts3 += 1;
+                Err(0x8007_0002)
+            },
+            |&hr| is_transient_win32_replace_hresult(hr),
+            |_| sleeps3 += 1,
+        );
+        assert_eq!(res3, Err(0x8007_0002));
+        assert_eq!(attempts3, 1);
+        assert_eq!(sleeps3, 0);
     }
 }

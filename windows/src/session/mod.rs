@@ -1271,6 +1271,42 @@ async fn handle_session_with_grace(
     .await
 }
 
+/// Selects the initial ABR bitrate (kbps) based on the remote peer's network class:
+/// - Loopback / USB ADB tunnel (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.1`): `45_000` kbps
+/// - RFC 1918 / link-local private LAN (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`,
+///   IPv6 ULA `fc00::/7`, IPv6 link-local `fe80::/10`): `35_000` kbps
+/// - Public WAN / Tailscale CGNAT (`100.64.0.0/10`) / relay: `20_000` kbps
+pub fn initial_bitrate_kbps_for_ip(ip: std::net::IpAddr) -> u32 {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                45_000
+            } else if v4.is_private() || v4.is_link_local() {
+                35_000
+            } else {
+                20_000
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return initial_bitrate_kbps_for_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            if v6.is_loopback() {
+                45_000
+            } else {
+                let seg0 = v6.segments()[0];
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                if is_ula || is_link_local {
+                    35_000
+                } else {
+                    20_000
+                }
+            }
+        }
+    }
+}
+
 async fn handle_session_with_options(
     session: Arc<VelaSession>,
     platform: Arc<dyn HostPlatform>,
@@ -1283,11 +1319,7 @@ async fn handle_session_with_options(
     let remote_addr = session.remote_label();
     let is_usb_loopback = remote_ip.is_loopback();
     let dedup = Arc::new(Mutex::new(ClipboardDedup::default()));
-    let initial_bitrate_kbps = if is_usb_loopback {
-        45_000u32
-    } else {
-        20_000u32
-    };
+    let initial_bitrate_kbps = initial_bitrate_kbps_for_ip(remote_ip);
     let abr = Arc::new(Mutex::new(AbrController::with_caps(
         initial_bitrate_kbps,
         ABR_HARD_MAX_KBPS,
@@ -8271,5 +8303,59 @@ mod tests {
             .unwrap();
         srv_task.await.unwrap();
         server.close();
+    }
+
+    #[test]
+    fn initial_bitrate_kbps_for_ip_tiers_loopback_private_lan_and_wan_cgnat() {
+        use std::net::IpAddr;
+
+        // Loopback / USB ADB tunnel -> 45 Mbps
+        for addr in ["127.0.0.1", "127.0.1.1", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(
+                initial_bitrate_kbps_for_ip(addr.parse::<IpAddr>().unwrap()),
+                45_000,
+                "expected 45_000 kbps for loopback {addr}"
+            );
+        }
+
+        // RFC1918 / link-local / IPv6 ULA & link-local private LAN -> 35 Mbps
+        for addr in [
+            "192.168.1.42",
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.254",
+            "169.254.10.20",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "::ffff:192.168.50.10",
+            "::ffff:10.0.0.9",
+        ] {
+            assert_eq!(
+                initial_bitrate_kbps_for_ip(addr.parse::<IpAddr>().unwrap()),
+                35_000,
+                "expected 35_000 kbps for private LAN {addr}"
+            );
+        }
+
+        // Tailscale CGNAT (100.64.0.0/10) and public WAN IPv4/IPv6 -> 20 Mbps
+        for addr in [
+            "100.64.0.1",
+            "100.100.100.100",
+            "100.127.255.254",
+            "::ffff:100.64.0.12",
+            "172.15.0.1",
+            "172.32.0.1",
+            "8.8.8.8",
+            "1.1.1.1",
+            "2001:db8::1",
+            "::ffff:8.8.8.8",
+        ] {
+            assert_eq!(
+                initial_bitrate_kbps_for_ip(addr.parse::<IpAddr>().unwrap()),
+                20_000,
+                "expected 20_000 kbps for WAN/CGNAT {addr}"
+            );
+        }
     }
 }

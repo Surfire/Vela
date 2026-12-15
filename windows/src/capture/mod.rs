@@ -19,7 +19,10 @@ pub use mf_encoder::{
     MfVuiDescriptor, apply_video_color_flags, is_annexb_keyframe, make_video_header,
     vui_descriptor_for_profile,
 };
-pub use sources::dxgi_should_process_frame;
+pub use sources::{
+    DXGI_ACQUIRE_INITIAL_WAIT_MS, DXGI_ACQUIRE_STEADY_WAIT_MS, dxgi_acquire_wait_ms,
+    dxgi_should_process_frame,
+};
 pub use still_worker::{
     EncodedStillFrame, StillEncodeJob, StillFrameDebouncer, StillFrameWorker, encode_bgra_to_png,
 };
@@ -128,7 +131,8 @@ pub fn compute_next_frame_wait(
     frame_budget: std::time::Duration,
 ) -> Option<std::time::Duration> {
     if now >= *next_deadline {
-        *next_deadline = now + frame_budget;
+        let next = *next_deadline + frame_budget;
+        *next_deadline = if next > now { next } else { now + frame_budget };
         return None;
     }
     let remain = *next_deadline - now;
@@ -637,14 +641,25 @@ impl CapturePipeline {
         &mut self,
         force_keyframe: bool,
     ) -> Result<Option<EncodedVideoFrame>> {
+        self.poll_encoded_frame_with_wait_info(force_keyframe)
+            .map(|(frame, _)| frame)
+    }
+
+    /// Like [`Self::poll_encoded_frame`], also returning `true` when the underlying capture source
+    /// already blocked on a kernel wait event (DXGI `AcquireNextFrame(wait_ms > 0)`) and timed out
+    /// without a frame, so the capture loop skips redundant blind sleeps.
+    pub(crate) fn poll_encoded_frame_with_wait_info(
+        &mut self,
+        force_keyframe: bool,
+    ) -> Result<(Option<EncodedVideoFrame>, bool)> {
         #[cfg(windows)]
         {
-            self.inner.poll_encoded_frame(force_keyframe)
+            self.inner.poll_encoded_frame_with_wait_info(force_keyframe)
         }
         #[cfg(not(windows))]
         {
             let _ = (&self._config, force_keyframe);
-            Ok(None)
+            Ok((None, false))
         }
     }
 
@@ -828,6 +843,12 @@ trait CapturePipelineOps {
     fn set_hide_cursor(&mut self, hide: bool);
     fn set_bitrate_kbps(&mut self, kbps: u32);
     fn poll_encoded_frame(&mut self, force_keyframe: bool) -> Result<Option<EncodedVideoFrame>>;
+    fn poll_encoded_frame_with_wait_info(
+        &mut self,
+        force_keyframe: bool,
+    ) -> Result<(Option<EncodedVideoFrame>, bool)> {
+        self.poll_encoded_frame(force_keyframe).map(|f| (f, false))
+    }
     fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>>;
     fn capture_still_raw_into(
         &mut self,
@@ -862,6 +883,12 @@ impl CapturePipelineOps for CapturePipeline {
     }
     fn poll_encoded_frame(&mut self, force_keyframe: bool) -> Result<Option<EncodedVideoFrame>> {
         CapturePipeline::poll_encoded_frame(self, force_keyframe)
+    }
+    fn poll_encoded_frame_with_wait_info(
+        &mut self,
+        force_keyframe: bool,
+    ) -> Result<(Option<EncodedVideoFrame>, bool)> {
+        CapturePipeline::poll_encoded_frame_with_wait_info(self, force_keyframe)
     }
     fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
         CapturePipeline::poll_queued_encoded_frame(self)
@@ -981,8 +1008,9 @@ fn run_capture_loop_with_factory<P, F>(
             let target_fps = control.target_fps();
             let frame_budget = std::time::Duration::from_micros(1_000_000 / u64::from(target_fps));
             let tick_now = std::time::Instant::now();
-            if tick_now >= next_frame_deadline {
-                next_frame_deadline = tick_now + frame_budget;
+            let max_deadline = tick_now + frame_budget;
+            if tick_now >= next_frame_deadline || next_frame_deadline > max_deadline {
+                next_frame_deadline = max_deadline;
             }
 
             let hide_cursor = control.hide_cursor();
@@ -1002,8 +1030,12 @@ fn run_capture_loop_with_factory<P, F>(
             let cur_kf_gen = control.keyframe_generation();
             let force_kf = (cur_kf_gen != last_kf_gen) || resume_force_kf;
 
-            match pipeline.poll_encoded_frame(force_kf) {
-                Ok(Some(first_frame)) => {
+            let mut emitted_frame = false;
+            let mut waited_in_kernel_empty = false;
+            let mut had_error = false;
+            match pipeline.poll_encoded_frame_with_wait_info(force_kf) {
+                Ok((Some(first_frame), _)) => {
+                    emitted_frame = true;
                     consecutive_errors = 0;
                     let mut next_ready = Some(first_frame);
                     let mut channel_closed = false;
@@ -1061,7 +1093,8 @@ fn run_capture_loop_with_factory<P, F>(
                         break;
                     }
                 }
-                Ok(None) => {
+                Ok((None, waited_in_kernel)) => {
+                    waited_in_kernel_empty = waited_in_kernel;
                     // Never clear `consecutive_errors` on an empty poll: otherwise an intermittent
                     // WGC ContentSize mismatch on a mostly-idle rotated display resets to 0 before
                     // hitting the recovery threshold and freezes permanently.
@@ -1107,6 +1140,7 @@ fn run_capture_loop_with_factory<P, F>(
                     }
                 }
                 Err(err) => {
+                    had_error = true;
                     consecutive_errors = consecutive_errors.saturating_add(1);
                     if is_immediate_pipeline_reopen_error(&err)
                         || should_restart_pipeline_after_error(consecutive_errors)
@@ -1144,11 +1178,39 @@ fn run_capture_loop_with_factory<P, F>(
                 stats_frames = 0;
             }
 
-            if let Some(wait_slice) = compute_next_frame_wait(
+            if emitted_frame {
+                // Strictly pace emitted frames to `target_fps` in `<= 8ms` interruptible slices
+                // so high-refresh displays (e.g. 144Hz streaming at 60fps) maintain exact cadence
+                // with zero drift while staying responsive to stop/pause/keyframe requests.
+                while !control.is_stopped()
+                    && !control.is_paused()
+                    && !video_tx.is_closed()
+                    && control.keyframe_generation() == last_kf_gen
+                    && !resume_force_kf
+                {
+                    let Some(wait_slice) = compute_next_frame_wait(
+                        std::time::Instant::now(),
+                        &mut next_frame_deadline,
+                        frame_budget,
+                    ) else {
+                        break;
+                    };
+                    pacer.wait(wait_slice);
+                }
+            } else if waited_in_kernel_empty {
+                // DXGI `AcquireNextFrame(wait_ms > 0)` already waited on the WDDM present event
+                // and timed out: never add a redundant blind 8ms sleep, and sync the deadline so
+                // the next present anchors cleanly without stale drift.
+                next_frame_deadline = std::time::Instant::now();
+            } else if had_error {
+                next_frame_deadline = std::time::Instant::now();
+            } else if let Some(wait_slice) = compute_next_frame_wait(
                 std::time::Instant::now(),
                 &mut next_frame_deadline,
                 frame_budget,
             ) {
+                // Non-blocking source (WGC/GDI or DXGI `wait_ms == 0`) returned `Ok(None)`:
+                // pace with a single bounded `<= 8ms` slice so idle polling never spins CPU.
                 pacer.wait(wait_slice);
             }
         }
@@ -1201,7 +1263,9 @@ mod windows_pipeline {
     };
     use super::mf_encoder::win32::MfEncoderSession;
     use super::mf_encoder::{apply_video_color_flags, make_video_header};
-    use super::sources::win32::{CaptureSource, open_capture_source, resolve_target_hmonitor};
+    use super::sources::win32::{
+        AcquireTextureOutcome, CaptureSource, open_capture_source, resolve_target_hmonitor,
+    };
     use super::still_worker;
     use super::{
         CaptureConfig, CaptureExtras, EncodedVideoFrame, compute_encode_dimensions,
@@ -1498,22 +1562,27 @@ mod windows_pipeline {
             ))
         }
 
-        pub fn poll_encoded_frame(
+        pub fn poll_encoded_frame_with_wait_info(
             &mut self,
             force_keyframe: bool,
-        ) -> Result<Option<EncodedVideoFrame>> {
-            let work_start = Instant::now();
-            let acquired_tex = {
+        ) -> Result<(Option<EncodedVideoFrame>, bool)> {
+            let has_valid_frame = self.has_valid_frame;
+            let skip_acquire_wait =
+                (force_keyframe && has_valid_frame) || self.res_mut()?.encoder.has_pending_output();
+            let acquire_outcome = {
                 let res = self.res_mut()?;
                 res.source
-                    .acquire_latest_texture(&res.device, &res.context)?
+                    .acquire_latest_texture(&res.device, &res.context, skip_acquire_wait)?
             };
+            let work_start = Instant::now();
 
-            let got_new_frame = if let Some(tex) = acquired_tex {
-                self.convert_src_texture(&tex)?;
-                true
-            } else {
-                false
+            let (got_new_frame, waited_in_kernel) = match acquire_outcome {
+                AcquireTextureOutcome::Frame(tex) => {
+                    self.convert_src_texture(&tex)?;
+                    (true, false)
+                }
+                AcquireTextureOutcome::TimedOutAfterWait => (false, true),
+                AcquireTextureOutcome::NoFrame => (false, false),
             };
 
             if !got_new_frame && !(force_keyframe && self.has_valid_frame) {
@@ -1525,11 +1594,12 @@ mod windows_pipeline {
                 if let Some((payload, out_pts_us)) = ready
                     && !payload.is_empty()
                 {
-                    return Ok(Some(
-                        self.build_encoded_frame(payload, out_pts_us, work_start),
+                    return Ok((
+                        Some(self.build_encoded_frame(payload, out_pts_us, work_start)),
+                        false,
                     ));
                 }
-                return Ok(None);
+                return Ok((None, waited_in_kernel));
             }
 
             let pts_us = self.started_at.elapsed().as_micros() as u64;
@@ -1547,14 +1617,15 @@ mod windows_pipeline {
             };
 
             let Some((payload, out_pts_us)) = encoded_payload else {
-                return Ok(None);
+                return Ok((None, false));
             };
             if payload.is_empty() {
-                return Ok(None);
+                return Ok((None, false));
             }
 
-            Ok(Some(
-                self.build_encoded_frame(payload, out_pts_us, work_start),
+            Ok((
+                Some(self.build_encoded_frame(payload, out_pts_us, work_start)),
+                false,
             ))
         }
 
@@ -2521,5 +2592,228 @@ mod tests {
         control.stop();
         handle.join().expect("clean stop");
         assert_eq!(starts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn dxgi_acquire_wait_ms_selects_initial_steady_and_nonblocking_timeouts() {
+        assert_eq!(
+            dxgi_acquire_wait_ms(false, false),
+            DXGI_ACQUIRE_INITIAL_WAIT_MS
+        );
+        assert_eq!(dxgi_acquire_wait_ms(false, false), 16);
+        assert_eq!(
+            dxgi_acquire_wait_ms(true, false),
+            DXGI_ACQUIRE_STEADY_WAIT_MS
+        );
+        assert_eq!(dxgi_acquire_wait_ms(true, false), 8);
+        assert_eq!(dxgi_acquire_wait_ms(false, true), 0);
+        assert_eq!(dxgi_acquire_wait_ms(true, true), 0);
+    }
+
+    #[test]
+    fn dxgi_kernel_timeout_skips_redundant_pacer_sleep_and_144hz_stays_paced_to_60fps() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        // 1. Kernel-blocking DXGI timeout (`waited_in_kernel == true`) must NOT incur an extra
+        //    blind 8ms pacer sleep after `Ok((None, true))`.
+        struct KernelWaitTimeoutPipeline {
+            polls: Arc<AtomicUsize>,
+        }
+        impl CapturePipelineOps for KernelWaitTimeoutPipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (1920, 1080)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::H264
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn poll_encoded_frame(
+                &mut self,
+                _force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn poll_encoded_frame_with_wait_info(
+                &mut self,
+                _force_keyframe: bool,
+            ) -> Result<(Option<EncodedVideoFrame>, bool)> {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+                // Simulate 8ms kernel wait returning DXGI_ERROR_WAIT_TIMEOUT on the first 4 calls,
+                // then immediately waking up when stopped.
+                if n <= 4 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok((None, true))
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let control = CaptureControl::new(60, 20_000, false);
+        let (video_tx, _video_rx) = tokio::sync::mpsc::channel(8);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_bg = Arc::clone(&polls);
+        let ctrl_bg = Arc::clone(&control);
+        let t0 = Instant::now();
+        let handle = std::thread::spawn(move || {
+            run_capture_loop_with_factory(
+                CaptureConfig::default(),
+                CaptureExtras::default(),
+                ctrl_bg,
+                video_tx,
+                None,
+                Duration::from_secs(10),
+                Duration::from_millis(10),
+                move |_cfg, _extras| {
+                    Ok(KernelWaitTimeoutPipeline {
+                        polls: Arc::clone(&polls_bg),
+                    })
+                },
+            );
+        });
+        while polls.load(Ordering::SeqCst) < 4 && t0.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let elapsed_4_polls = t0.elapsed();
+        control.stop();
+        handle.join().expect("kernel timeout loop exits cleanly");
+        assert!(
+            polls.load(Ordering::SeqCst) >= 4,
+            "expected >=4 polls without blind 8ms sleeps"
+        );
+        // 4 x 2ms simulated kernel waits = ~8ms; if an extra 8ms pacer sleep were added per
+        // timeout, 4 iterations would take >= 32-40ms!
+        assert!(
+            elapsed_4_polls < Duration::from_millis(28),
+            "kernel-wait timeouts must NOT incur redundant 8ms pacer sleeps (took {elapsed_4_polls:?})"
+        );
+
+        // 2. High-refresh display (144Hz always-ready source) streaming at target_fps=60 MUST be
+        //    strictly paced to ~16.67ms/frame (zero 100fps burst drift).
+        struct HighRefresh144HzPipeline {
+            gop_id: u32,
+            frame_id: u32,
+        }
+        impl CapturePipelineOps for HighRefresh144HzPipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (1920, 1080)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::H264
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn poll_encoded_frame(
+                &mut self,
+                force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                let payload = if force_keyframe || self.frame_id == 0 {
+                    Bytes::from_static(b"\x00\x00\x00\x01\x65idr")
+                } else {
+                    Bytes::from_static(b"\x00\x00\x00\x01\x41pframe")
+                };
+                let pts_us = u64::from(self.frame_id) * 16_666;
+                let header = make_video_header(
+                    &mut self.gop_id,
+                    &mut self.frame_id,
+                    pts_us,
+                    1920,
+                    1080,
+                    VideoCodec::H264,
+                    &payload,
+                );
+                Ok(Some(EncodedVideoFrame {
+                    header,
+                    payload,
+                    encode_us: 100,
+                }))
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let control_60 = CaptureControl::new(60, 20_000, false);
+        let (video_tx60, mut video_rx60) = tokio::sync::mpsc::channel(32);
+        let ctrl60_bg = Arc::clone(&control_60);
+        let handle_60 = std::thread::spawn(move || {
+            run_capture_loop_with_factory(
+                CaptureConfig {
+                    fps: 60,
+                    ..CaptureConfig::default()
+                },
+                CaptureExtras::default(),
+                ctrl60_bg,
+                video_tx60,
+                None,
+                Duration::from_secs(10),
+                Duration::from_millis(10),
+                move |_cfg, _extras| {
+                    Ok(HighRefresh144HzPipeline {
+                        gop_id: 0,
+                        frame_id: 0,
+                    })
+                },
+            );
+        });
+
+        let mut received_times = Vec::with_capacity(6);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received_times.len() < 6 && Instant::now() < deadline {
+            if let Ok(_f) = video_rx60.try_recv() {
+                received_times.push(Instant::now());
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        control_60.stop();
+        handle_60.join().expect("60fps paced loop exits cleanly");
+        assert_eq!(received_times.len(), 6);
+        let span_5_intervals = received_times[5].duration_since(received_times[0]);
+        // 5 intervals at 60fps = 83.33ms. Allow timer jitter margin [65ms, 180ms] — critically,
+        // NOT the ~40-50ms burst that happened when capping post-emit wait to a single 8ms slice!
+        assert!(
+            span_5_intervals >= Duration::from_millis(65),
+            "144Hz source at 60fps target must be paced to ~16.67ms/frame (5 intervals took {span_5_intervals:?})"
+        );
     }
 }

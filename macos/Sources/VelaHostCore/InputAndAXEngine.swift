@@ -60,6 +60,61 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return sz
     }
 
+    /// Pure testable policy returning `true` when `targetPid` is our own VelaHost process (`selfPid`).
+    /// Calling `AXUIElement*` APIs against our own PID from `app.vela.ax.serial` short-circuits
+    /// in-process inside HIServices and invokes AppKit off the main thread, causing macOS 27
+    /// `EXC_BREAKPOINT` (`Must only be used from the main thread`).
+    public static func shouldSkipSelfProcessAX(
+        targetPid: pid_t,
+        selfPid: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> Bool {
+        targetPid > 0 && selfPid > 0 && targetPid == selfPid
+    }
+
+    /// Pure testable policy determining whether it is safe to query `kAXFocusedUIElementAttribute`
+    /// on `AXUIElementCreateSystemWide()` from the background AX serial queue.
+    public static func shouldQuerySystemWideAX(
+        frontmostPid: pid_t,
+        selfPid: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> Bool {
+        !shouldSkipSelfProcessAX(targetPid: frontmostPid, selfPid: selfPid)
+    }
+
+    /// Returns `true` when `element` belongs to our own process (`selfPid`).
+    /// `AXUIElementGetPid` reads the PID locally from the `AXUIElementRef` without dispatching into AppKit.
+    public static func isSelfProcessAXElement(
+        _ element: AXUIElement,
+        selfPid: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> Bool {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success else { return false }
+        return shouldSkipSelfProcessAX(targetPid: pid, selfPid: selfPid)
+    }
+
+    /// Pure testable predicate determining whether a window must be excluded from window listing
+    /// and window management (`pull` / `refit` / `return` / `focus`).
+    /// Strictly excludes VelaHost's own process (`selfPid`, including Desktop Viewer and Settings windows)
+    /// as well as non-user macOS WindowManager/Dock chrome.
+    public static func shouldExcludeManagedWindow(
+        pid: pid_t,
+        bundleId: String,
+        selfPid: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> Bool {
+        if shouldSkipSelfProcessAX(targetPid: pid, selfPid: selfPid) {
+            return true
+        }
+        let trimmed = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "com.apple.WindowManager" || trimmed == "com.apple.dock"
+    }
+
+    /// Pure testable filter stripping self-process and system-chrome windows from a window list.
+    public static func filterManagedWindows(
+        _ windows: [VelaWindowInfo],
+        selfPid: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> [VelaWindowInfo] {
+        windows.filter { !shouldExcludeManagedWindow(pid: $0.pid, bundleId: $0.bundleId, selfPid: selfPid) }
+    }
+
     /// Routing decision produced by `planTextInjection(...)`.
     public enum TextInjectionRoute: Equatable, Sendable {
         case axSelectedText(text: String)
@@ -1592,7 +1647,17 @@ public final class InputAndAXEngine: @unchecked Sendable {
         // true focused PID rather than the underlying frontmostApplication.
         let axOutcome: AXPhaseOutcome = axQueue.sync {
             if let deps = textInjectionDeps {
-                let snap = deps.queryFocusedAX()
+                let snap: AXTextFocusSnapshot
+                if !Self.shouldQuerySystemWideAX(frontmostPid: frontmostPid) {
+                    snap = AXTextFocusSnapshot(focusedPid: 0, focusedBundleId: "", canUseAX: false)
+                } else {
+                    let rawSnap = deps.queryFocusedAX()
+                    if Self.shouldSkipSelfProcessAX(targetPid: rawSnap.focusedPid) {
+                        snap = AXTextFocusSnapshot(focusedPid: 0, focusedBundleId: "", canUseAX: false)
+                    } else {
+                        snap = rawSnap
+                    }
+                }
                 let effectiveBundleId = !snap.focusedBundleId.isEmpty ? snap.focusedBundleId : frontmostBundleId
                 let planned = Self.planTextInjection(
                     text: text,
@@ -1627,23 +1692,29 @@ public final class InputAndAXEngine: @unchecked Sendable {
             var focusedPid: pid_t = 0
             var focusedBundleId = ""
 
-            if AXIsProcessTrusted() {
+            if AXIsProcessTrusted() && Self.shouldQuerySystemWideAX(frontmostPid: frontmostPid) {
                 let sys = makeFusedSystemElement()
                 var focusedRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
                    let el = Self.safeAXUIElement(from: focusedRef) {
-                    AXUIElementSetMessagingTimeout(el, 0.08)
-                    focusedEl = el
                     AXUIElementGetPid(el, &focusedPid)
-                    if focusedPid > 0 {
-                        focusedBundleId = NSRunningApplication(processIdentifier: focusedPid)?.bundleIdentifier ?? ""
+                    if Self.shouldSkipSelfProcessAX(targetPid: focusedPid) {
+                        focusedPid = 0
+                    } else {
+                        AXUIElementSetMessagingTimeout(el, 0.08)
+                        focusedEl = el
+                        if focusedPid > 0 {
+                            focusedBundleId = NSRunningApplication(processIdentifier: focusedPid)?.bundleIdentifier ?? ""
+                        }
                     }
                 }
             }
 
             let effectiveBundleId = !focusedBundleId.isEmpty ? focusedBundleId : frontmostBundleId
             var canUseAX = false
-            if let el = focusedEl, !Self.shouldSkipAXTextInsert(bundleId: effectiveBundleId) {
+            if let el = focusedEl,
+               !Self.isSelfProcessAXElement(el),
+               !Self.shouldSkipAXTextInsert(bundleId: effectiveBundleId) {
                 var settable = DarwinBoolean(false)
                 if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
                    settable.boolValue {
@@ -1672,7 +1743,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 }
             }
 
-            if case let .axSelectedText(payload) = planned, let el = focusedEl {
+            if case let .axSelectedText(payload) = planned,
+               let el = focusedEl,
+               !Self.isSelfProcessAXElement(el) {
                 if AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, payload as CFTypeRef) == .success {
                     return .insertedViaAX(route: planned, effectiveBundleId: effectiveBundleId)
                 }
@@ -1864,10 +1937,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     private func performSemanticPressOnAxQueue(at pt: CGPoint) -> Bool {
+        if let hitPid = windowOwnerPidAtPoint(pt),
+           Self.shouldSkipSelfProcessAX(targetPid: hitPid) {
+            return false
+        }
         let sys = makeFusedSystemElement()
         var elOut: AXUIElement?
         guard AXUIElementCopyElementAtPosition(sys, Float(pt.x), Float(pt.y), &elOut) == .success,
               let el = elOut else { return false }
+        guard !Self.isSelfProcessAXElement(el) else { return false }
         AXUIElementSetMessagingTimeout(el, 0.08)
 
         var actionsRef: CFArray?
@@ -2115,7 +2193,52 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
+    /// Pure testable hit-test returning the owning PID of the topmost visible on-screen window
+    /// (any layer >= 0, skipping invisible alpha==0 overlays and non-interactive WindowManager/Wallpaper chrome)
+    /// containing `pt`. Used before `AXUIElementCopyElementAtPosition(sys, ...)` on `app.vela.ax.serial`
+    /// so hits over VelaHost's own windows/popovers/menus never short-circuit into AppKit off the main thread.
+    public static func topmostWindowOwnerPid(
+        at pt: CGPoint,
+        in windowList: [[String: Any]],
+        bundleIdForPid: (pid_t) -> String = { _ in "" }
+    ) -> pid_t? {
+        for info in windowList {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer >= 0 else { continue }
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0 { continue }
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid > 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let rect = CGRect(
+                x: boundsDict["X"] ?? 0,
+                y: boundsDict["Y"] ?? 0,
+                width: boundsDict["Width"] ?? 0,
+                height: boundsDict["Height"] ?? 0
+            )
+            guard rect.width > 0 && rect.height > 0, rect.contains(pt) else { continue }
+            let bundleId = bundleIdForPid(pid)
+            if bundleId == "com.apple.WindowManager" || bundleId.lowercased().hasPrefix("com.apple.wallpaper") {
+                continue
+            }
+            return pid
+        }
+        return nil
+    }
+
+    private func windowOwnerPidAtPoint(_ pt: CGPoint) -> pid_t? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var pidBundleCache: [pid_t: String] = [:]
+        return Self.topmostWindowOwnerPid(at: pt, in: list) { pid in
+            if let cached = pidBundleCache[pid] { return cached }
+            let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+            pidBundleCache[pid] = bid
+            return bid
+        }
+    }
+
     private func queryElementEditability(_ el: AXUIElement) -> (role: String, isEditable: Bool, rect: CGRect?) {
+        guard !Self.isSelfProcessAXElement(el) else { return ("", false, nil) }
         AXUIElementSetMessagingTimeout(el, 0.08)
 
         var roleRef: CFTypeRef?
@@ -2177,6 +2300,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 return
             }
             let hitPid = hit.pid
+            guard !Self.shouldSkipSelfProcessAX(targetPid: hitPid) else {
+                completion(false, clampedFallback)
+                return
+            }
             let windowBounds = hit.bounds
             let hitBundleId = NSRunningApplication(processIdentifier: hitPid)?.bundleIdentifier ?? ""
             let frontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
@@ -2189,23 +2316,28 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 return
             }
 
-            // 2. Query currently focused AX element (80ms fused).
-            let sys = self.makeFusedSystemElement()
+            // 2. Query currently focused AX element (80ms fused), skipping system-wide AX IPC
+            //    when VelaHost itself is frontmost so HIServices never dispatches AppKit off-main.
             var focusedPid: pid_t = 0
             var focusedRole = ""
             var focusedIsEditable = false
             var focusedRect: CGRect?
 
-            var focusedRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-               let el = Self.safeAXUIElement(from: focusedRef) {
-                AXUIElementSetMessagingTimeout(el, 0.08)
-                AXUIElementGetPid(el, &focusedPid)
-                if focusedPid == hitPid {
-                    let info = self.queryElementEditability(el)
-                    focusedRole = info.role
-                    focusedIsEditable = info.isEditable
-                    focusedRect = info.rect
+            if Self.shouldQuerySystemWideAX(frontmostPid: frontmostPid) {
+                let sys = self.makeFusedSystemElement()
+                var focusedRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+                   let el = Self.safeAXUIElement(from: focusedRef) {
+                    AXUIElementGetPid(el, &focusedPid)
+                    if Self.shouldSkipSelfProcessAX(targetPid: focusedPid) {
+                        focusedPid = 0
+                    } else if focusedPid == hitPid {
+                        AXUIElementSetMessagingTimeout(el, 0.08)
+                        let info = self.queryElementEditability(el)
+                        focusedRole = info.role
+                        focusedIsEditable = info.isEditable
+                        focusedRect = info.rect
+                    }
                 }
             }
 
@@ -2223,7 +2355,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 AXUIElementSetMessagingTimeout(appEl, 0.08)
                 var hitElRef: AXUIElement?
                 if AXUIElementCopyElementAtPosition(appEl, Float(clickPoint.x), Float(clickPoint.y), &hitElRef) == .success,
-                   let hitEl = hitElRef {
+                   let hitEl = hitElRef,
+                   !Self.isSelfProcessAXElement(hitEl) {
                     let info = self.queryElementEditability(hitEl)
                     directHitRole = info.role
                     directHitIsEditable = info.isEditable
@@ -2320,10 +2453,19 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 completion("NoPermission", "", "Grant Accessibility permission in System Settings", [])
                 return
             }
+            if let hitPid = self.windowOwnerPidAtPoint(pt),
+               Self.shouldSkipSelfProcessAX(targetPid: hitPid) {
+                completion("Unknown", "", "", [])
+                return
+            }
             let sys = self.makeFusedSystemElement()
             var elOut: AXUIElement?
             guard AXUIElementCopyElementAtPosition(sys, Float(pt.x), Float(pt.y), &elOut) == .success,
                   let el = elOut else {
+                completion("Unknown", "", "", [])
+                return
+            }
+            guard !Self.isSelfProcessAXElement(el) else {
                 completion("Unknown", "", "", [])
                 return
             }
@@ -2350,26 +2492,18 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     // MARK: - Multi-Display Window Listing, Pull to Phone Display & Safe Return
 
-    public func listWindows(virtualDisplayID: CGDirectDisplayID?) -> [VelaWindowInfo] {
-        var displayCount: UInt32 = 0
-        CGGetActiveDisplayList(0, nil, &displayCount)
-        var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
-        CGGetActiveDisplayList(displayCount, &displays, &displayCount)
-        let displayBoundsMap: [(UInt8, CGDirectDisplayID, CGRect)] = displays.enumerated().map { (UInt8($0.offset + 1), $0.element, CGDisplayBounds($0.element)) }
-
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
-
-        let runningApps = Dictionary(
-            NSWorkspace.shared.runningApplications
-                .filter { $0.processIdentifier > 0 }
-                .map { ($0.processIdentifier, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
+    /// Pure testable builder converting a `CGWindowListCopyWindowInfo` snapshot into manageable
+    /// `VelaWindowInfo` entries while strictly excluding our own process (`selfPid`) and system chrome.
+    public static func buildManagedWindowList(
+        from windowList: [[String: Any]],
+        displayBoundsMap: [(UInt8, CGDirectDisplayID, CGRect)],
+        virtualDisplayID: CGDirectDisplayID?,
+        bundleIdForPid: (pid_t) -> String,
+        selfPid: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> [VelaWindowInfo] {
         var result: [VelaWindowInfo] = []
 
-        for info in list {
+        for info in windowList {
             let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
             guard layer == 0 else { continue }
             guard let wid = info[kCGWindowNumber as String] as? UInt32,
@@ -2386,8 +2520,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
             let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
             let title = (info[kCGWindowName as String] as? String) ?? ownerName
-            let bundleId = runningApps[pid]?.bundleIdentifier ?? ""
-            if bundleId == "com.apple.WindowManager" || bundleId == "com.apple.dock" { continue }
+            let bundleId = bundleIdForPid(pid)
+            if shouldExcludeManagedWindow(pid: pid, bundleId: bundleId, selfPid: selfPid) { continue }
 
             let center = CGPoint(x: rect.midX, y: rect.midY)
             let anchor = CGPoint(x: rect.minX + min(24, rect.width * 0.25), y: rect.minY + min(40, rect.height * 0.25))
@@ -2412,6 +2546,31 @@ public final class InputAndAXEngine: @unchecked Sendable {
             ))
         }
         return result
+    }
+
+    public func listWindows(virtualDisplayID: CGDirectDisplayID?) -> [VelaWindowInfo] {
+        var displayCount: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &displayCount)
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        CGGetActiveDisplayList(displayCount, &displays, &displayCount)
+        let displayBoundsMap: [(UInt8, CGDirectDisplayID, CGRect)] = displays.enumerated().map { (UInt8($0.offset + 1), $0.element, CGDisplayBounds($0.element)) }
+
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+
+        let runningApps = Dictionary(
+            NSWorkspace.shared.runningApplications
+                .filter { $0.processIdentifier > 0 }
+                .map { ($0.processIdentifier, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return Self.buildManagedWindowList(
+            from: list,
+            displayBoundsMap: displayBoundsMap,
+            virtualDisplayID: virtualDisplayID,
+            bundleIdForPid: { runningApps[$0]?.bundleIdentifier ?? "" }
+        )
     }
 
     /// Extracts and caches crisp 48x48 PNG base64 app icons for the given bundle IDs.
@@ -2518,6 +2677,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard AXIsProcessTrusted() else { return }
         axQueue.async {
             guard let info = self.windowInfoSnapshot(windowId: windowId) else { return }
+            guard !Self.shouldSkipSelfProcessAX(targetPid: info.pid) else { return }
             let isInsideVirtual = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
 
             if !isInsideVirtual {
@@ -2552,6 +2712,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Short-circuits remaining AX IPC calls on `.cannotComplete` so a transiently busy app
     /// cannot stall `axQueue` for 6 x 80ms = 480ms+.
     private func bringWindowToFront(pid: pid_t, axWin: AXUIElement, checkMinimized: Bool = true) {
+        guard !Self.shouldSkipSelfProcessAX(targetPid: pid),
+              !Self.isSelfProcessAXElement(axWin) else { return }
         AXUIElementSetMessagingTimeout(axWin, 0.08)
         if checkMinimized {
             var minRef: CFTypeRef?
@@ -2724,15 +2886,17 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     public func recordPreConnectPhysicalFrames(_ frames: [UInt32: (pid: pid_t, frame: CGRect)]) {
+        let filtered = frames.filter { !Self.shouldSkipSelfProcessAX(targetPid: $0.value.pid) }
         stateLock.lock()
-        placementLedger.recordSessionPhysicalAnchors(frames, overwriteExisting: true)
+        placementLedger.recordSessionPhysicalAnchors(filtered, overwriteExisting: true)
         stateLock.unlock()
     }
 
     public func mergeSessionPhysicalAnchors(_ frames: [UInt32: (pid: pid_t, frame: CGRect)]) {
-        guard !frames.isEmpty else { return }
+        let filtered = frames.filter { !Self.shouldSkipSelfProcessAX(targetPid: $0.value.pid) }
+        guard !filtered.isEmpty else { return }
         stateLock.lock()
-        placementLedger.recordSessionPhysicalAnchors(frames, overwriteExisting: false)
+        placementLedger.recordSessionPhysicalAnchors(filtered, overwriteExisting: false)
         stateLock.unlock()
     }
 
@@ -2750,14 +2914,16 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     @discardableResult
-    private func setAXPosition(_ win: AXUIElement, _ point: CGPoint) -> AXError {
+    internal func setAXPosition(_ win: AXUIElement, _ point: CGPoint) -> AXError {
+        guard !Self.isSelfProcessAXElement(win) else { return .cannotComplete }
         var pt = point
         guard let val = AXValueCreate(.cgPoint, &pt) else { return .failure }
         return AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, val)
     }
 
     @discardableResult
-    private func setAXSize(_ win: AXUIElement, _ size: CGSize) -> AXError {
+    internal func setAXSize(_ win: AXUIElement, _ size: CGSize) -> AXError {
+        guard !Self.isSelfProcessAXElement(win) else { return .cannotComplete }
         var sz = size
         guard let val = AXValueCreate(.cgSize, &sz) else { return .failure }
         return AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, val)
@@ -2796,7 +2962,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// preserve the exact physical-display anchor and avoid redundant jitter when already fitted.
     private func pullWindowOnAxQueue(windowId: UInt32, virtualBounds: CGRect, forceRefit: Bool) {
         guard let info = windowInfoSnapshot(windowId: windowId) else { return }
-        guard let axWin = findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame) else { return }
+        guard !Self.shouldSkipSelfProcessAX(targetPid: info.pid) else {
+            VelaDiagnosticLog.log("window", level: "WARN", "Skipping pull/refit for self-process windowId=\(windowId) pid=\(info.pid)")
+            return
+        }
+        guard let axWin = findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame),
+              !Self.isSelfProcessAXElement(axWin) else { return }
 
         let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: virtualBounds)
         stateLock.lock()
@@ -2869,6 +3040,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         generation gen: UInt64,
         remainingAttempts: Int
     ) {
+        guard !Self.shouldSkipSelfProcessAX(targetPid: pid) else { return }
         axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self,
                   self.isCurrentWindowGeneration(gen, for: windowId),
@@ -2899,6 +3071,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
         virtualBounds: CGRect,
         generation gen: UInt64
     ) {
+        guard !Self.shouldSkipSelfProcessAX(targetPid: pid),
+              !Self.isSelfProcessAXElement(axWin) else { return }
         guard isCurrentWindowGeneration(gen, for: windowId), isWindowStillPulled(windowId) else { return }
         let handle = AXWindowHandle(element: axWin)
         // macOS menu bar is 30pt on virtual displays; reserve 34pt top + 2pt bottom safety margin
@@ -2932,7 +3106,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
                     guard let self,
                           self.isCurrentWindowGeneration(gen, for: windowId),
                           self.isWindowStillPulled(windowId),
-                          let post = self.windowInfoSnapshot(windowId: windowId) else { return }
+                          let post = self.windowInfoSnapshot(windowId: windowId),
+                          !Self.shouldSkipSelfProcessAX(targetPid: post.pid) else { return }
                     let offVirtual = !Self.isWindowFrameOnDisplay(post.frame, displayBounds: virtualBounds)
                     let originDrifted = abs(post.frame.origin.x - targetPos.x) > 24
                         || abs(post.frame.origin.y - targetPos.y) > 24
@@ -2976,6 +3151,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     private func returnWindowOnAxQueue(_ windowId: UInt32, virtualBounds: CGRect? = nil) {
         let liveSnapshot = windowInfoSnapshot(windowId: windowId)
+        if let live = liveSnapshot, Self.shouldSkipSelfProcessAX(targetPid: live.pid) {
+            return
+        }
         let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: virtualBounds)
 
         stateLock.lock()
@@ -3000,6 +3178,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             VelaDiagnosticLog.log("window", "Skipping return for windowId=\(windowId) (already settled at physical target)")
             return
         case let .restore(pid, targetFrame, tracked):
+            guard !Self.shouldSkipSelfProcessAX(targetPid: pid) else { return }
             VelaDiagnosticLog.log("window", "Returning windowId=\(windowId) tracked=\(tracked) to (\(Int(targetFrame.minX)),\(Int(targetFrame.minY)),\(Int(targetFrame.width))x\(Int(targetFrame.height)))")
             restoreWindowOnAxQueue(windowId: windowId, pid: pid, originalFrame: targetFrame, virtualBounds: virtualBounds)
         }
@@ -3027,8 +3206,13 @@ public final class InputAndAXEngine: @unchecked Sendable {
         targetFrame: CGRect,
         virtualBounds: CGRect? = nil
     ) {
+        guard !Self.shouldSkipSelfProcessAX(targetPid: pid) else { return }
+        let liveSnapshot = windowInfoSnapshot(windowId: windowId)
+        if let live = liveSnapshot, Self.shouldSkipSelfProcessAX(targetPid: live.pid) {
+            return
+        }
         let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: virtualBounds)
-        let curFrame = windowInfoSnapshot(windowId: windowId)?.frame ?? targetFrame
+        let curFrame = liveSnapshot?.frame ?? targetFrame
         let safeTarget = Self.resolveReturnFrame(
             savedFrame: targetFrame,
             currentFrame: curFrame,
@@ -3066,7 +3250,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
 
         stateLock.lock()
-        let planned = placementLedger.beginReturnAll(
+        let rawPlanned = placementLedger.beginReturnAll(
             virtualBounds: virtualBounds,
             physicalDisplayBounds: phys.all,
             primaryDisplayBounds: phys.primary,
@@ -3077,6 +3261,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         )
         stateLock.unlock()
 
+        let planned = rawPlanned.filter { !Self.shouldSkipSelfProcessAX(targetPid: $0.pid, selfPid: hostPid) }
         guard !planned.isEmpty else { return }
         let trackedCount = planned.filter(\.tracked).count
         VelaDiagnosticLog.log("window", "Returning all windows count=\(planned.count) tracked=\(trackedCount) sync=\(synchronous)")
@@ -3225,8 +3410,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     /// Refits all currently pulled windows whenever phone rotates between Portrait & Landscape.
     public func refitPulledWindows(to virtualBounds: CGRect) {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
         stateLock.lock()
-        let ids = Array(placementLedger.pulledWindowIds)
+        let ids = Array(placementLedger.pulledWindowIds(excludingPid: selfPid))
         stateLock.unlock()
         guard AXIsProcessTrusted() else { return }
         for wid in ids {
@@ -3247,6 +3433,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         originalFrame: CGRect,
         virtualBounds: CGRect? = nil
     ) {
+        guard !Self.shouldSkipSelfProcessAX(targetPid: pid) else { return }
         let gen = nextWindowGeneration(for: windowId)
         guard AXIsProcessTrusted() else {
             stateLock.lock()
@@ -3312,6 +3499,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         attemptIndex: Int,
         previousObservedSize: CGSize?
     ) {
+        guard !Self.shouldSkipSelfProcessAX(targetPid: pid) else { return }
         guard isCurrentWindowGeneration(gen, for: windowId) else { return }
         let stepDelay: TimeInterval = attemptIndex == 0 ? 0.10 : 0.13
         let verifyDelay: TimeInterval = attemptIndex == 0 ? 0.14 : 0.18
@@ -3461,7 +3649,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func findAXWindow(pid: pid_t, windowId: UInt32, nearFrame: CGRect?) -> AXUIElement? {
+    internal func findAXWindow(pid: pid_t, windowId: UInt32, nearFrame: CGRect?) -> AXUIElement? {
+        guard !Self.shouldSkipSelfProcessAX(targetPid: pid) else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.08)
         var winsRef: CFTypeRef?

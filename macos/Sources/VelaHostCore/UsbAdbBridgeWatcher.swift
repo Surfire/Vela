@@ -26,15 +26,57 @@ public final class UsbAdbBridgeWatcher: @unchecked Sendable {
             "/opt/homebrew/bin/adb",
             "/usr/local/bin/adb",
             (homeDirectory as NSString).appendingPathComponent("Library/Android/sdk/platform-tools/adb"),
+            (homeDirectory as NSString).appendingPathComponent("platform-tools/adb"),
         ]
     }
 
-    /// Locates an executable `adb` binary from standard macOS locations; returns `nil` when not installed.
+    /// Candidate `adb` executable paths combining `PATH` directories and standard macOS locations,
+    /// deduplicated while preserving search priority.
+    public static func candidateAdbPaths(
+        homeDirectory: String = NSHomeDirectory(),
+        pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"]
+    ) -> [String] {
+        var candidates: [String] = []
+        var seen: Set<String> = []
+
+        func appendUnique(_ rawPath: String) {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let normalized = (trimmed as NSString).standardizingPath
+            if seen.insert(normalized).inserted {
+                candidates.append(normalized)
+            }
+        }
+
+        if let pathEnv = pathEnvironment, !pathEnv.isEmpty {
+            for rawDir in pathEnv.split(separator: ":", omittingEmptySubsequences: true) {
+                let dir = String(rawDir).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !dir.isEmpty else { continue }
+                let expandedDir: String
+                if dir == "~" {
+                    expandedDir = homeDirectory
+                } else if dir.hasPrefix("~/") {
+                    expandedDir = (homeDirectory as NSString).appendingPathComponent(String(dir.dropFirst(2)))
+                } else {
+                    expandedDir = dir
+                }
+                appendUnique((expandedDir as NSString).appendingPathComponent("adb"))
+            }
+        }
+
+        for path in standardAdbPaths(homeDirectory: homeDirectory) {
+            appendUnique(path)
+        }
+        return candidates
+    }
+
+    /// Locates an executable `adb` binary from `PATH` or standard macOS locations; returns `nil` when not installed.
     public static func findAdbExecutable(
         homeDirectory: String = NSHomeDirectory(),
+        pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"],
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
     ) -> String? {
-        for path in standardAdbPaths(homeDirectory: homeDirectory) {
+        for path in candidateAdbPaths(homeDirectory: homeDirectory, pathEnvironment: pathEnvironment) {
             if isExecutable(path) {
                 return path
             }

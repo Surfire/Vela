@@ -80,6 +80,23 @@ internal interface VelaNativeBridge {
         callback: VelaNativeCallback
     ): Long
 
+    fun connect(
+        endpoints: Array<String>,
+        pinnedFingerprint: String,
+        p2pEndpointId: String,
+        p2pEnabled: Boolean,
+        customRelayUrl: String,
+        usbTransportMode: UsbTransportMode,
+        callback: VelaNativeCallback
+    ): Long = connect(
+        endpoints = endpoints,
+        pinnedFingerprint = pinnedFingerprint,
+        p2pEndpointId = p2pEndpointId,
+        p2pEnabled = p2pEnabled,
+        customRelayUrl = customRelayUrl,
+        callback = callback
+    )
+
     fun sendControlJson(handle: Long, jsonBytes: ByteArray): Boolean
     fun sendFile(handle: Long, transferId: Long, filePath: String): Boolean
     fun setDownloadDir(handle: Long, dirPath: String): Boolean
@@ -194,7 +211,8 @@ class VelaNativeClient internal constructor(
         p2pEndpointId: String,
         p2pEnabled: Boolean,
         customRelayUrl: String,
-        callback: VelaNativeCallback
+        callback: VelaNativeCallback,
+        usbTransportMode: UsbTransportMode = UsbTransportMode.AUTO
     ): Boolean {
         if (permanentlyClosed.get()) return false
         disconnect()
@@ -338,6 +356,7 @@ class VelaNativeClient internal constructor(
             p2pEndpointId = p2pEndpointId,
             p2pEnabled = p2pEnabled,
             customRelayUrl = customRelayUrl,
+            usbTransportMode = usbTransportMode,
             callback = wrapped
         )
         if (h == 0L) {
@@ -973,19 +992,49 @@ class VelaNativeClient internal constructor(
             p2pEnabled: Boolean,
             customRelayUrl: String,
             callback: VelaNativeCallback
+        ): Long = connect(
+            endpoints = endpoints,
+            pinnedFingerprint = pinnedFingerprint,
+            p2pEndpointId = p2pEndpointId,
+            p2pEnabled = p2pEnabled,
+            customRelayUrl = customRelayUrl,
+            usbTransportMode = UsbTransportMode.AUTO,
+            callback = callback
+        )
+
+        override fun connect(
+            endpoints: Array<String>,
+            pinnedFingerprint: String,
+            p2pEndpointId: String,
+            p2pEnabled: Boolean,
+            customRelayUrl: String,
+            usbTransportMode: UsbTransportMode,
+            callback: VelaNativeCallback
         ): Long {
             ensureNativeLoaded()
             return try {
-                nativeConnectEx(
+                nativeConnectWithMode(
                     endpoints,
                     pinnedFingerprint,
                     p2pEndpointId,
                     p2pEnabled,
                     customRelayUrl,
+                    usbTransportMode.jniCode,
                     callback
                 )
             } catch (_: UnsatisfiedLinkError) {
-                nativeConnect(endpoints, pinnedFingerprint, callback)
+                try {
+                    nativeConnectEx(
+                        endpoints,
+                        pinnedFingerprint,
+                        p2pEndpointId,
+                        p2pEnabled,
+                        customRelayUrl,
+                        callback
+                    )
+                } catch (_: UnsatisfiedLinkError) {
+                    nativeConnect(endpoints, pinnedFingerprint, callback)
+                }
             }
         }
 
@@ -1181,6 +1230,17 @@ class VelaNativeClient internal constructor(
             p2pEndpointId: String,
             p2pEnabled: Boolean,
             customRelayUrl: String,
+            callback: VelaNativeCallback
+        ): Long
+
+        @JvmStatic
+        private external fun nativeConnectWithMode(
+            endpoints: Array<String>,
+            pinnedFingerprint: String,
+            p2pEndpointId: String,
+            p2pEnabled: Boolean,
+            customRelayUrl: String,
+            usbMode: Int,
             callback: VelaNativeCallback
         ): Long
 
