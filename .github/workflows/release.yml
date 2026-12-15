@@ -29,6 +29,7 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       signed: ${{ steps.meta.outputs.signed }}
       has_homebrew_tap_deploy_key: ${{ steps.meta.outputs.has_homebrew_tap_deploy_key }}
@@ -98,7 +99,11 @@ jobs:
           if [ -n "$INPUT_NOTES" ]; then
             printf '%s\n' "$INPUT_NOTES" > /tmp/vela-notes.txt
           else
-            printf 'Vela %s (macOS 15+ Apple Silicon, Windows 10/11 x64 & Android 10+ arm64)\n' "$TAG" > /tmp/vela-notes.txt
+            python3 -B scripts/render-release-notes.py summary \
+              --changelog CHANGELOG.md \
+              --tag "$TAG" \
+              --fallback "Vela $TAG (macOS 15+ Apple Silicon, Windows 10/11 x64 & Android 10+ arm64)" \
+              --strict > /tmp/vela-notes.txt
           fi
           if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_ID" = "true" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
@@ -250,7 +255,11 @@ jobs:
           if [ -n "$INPUT_NOTES" ]; then
             printf '%s\n' "$INPUT_NOTES" > /tmp/vela-notes.txt
           else
-            printf 'Vela %s (Android 10+ arm64-v8a)\n' "$TAG" > /tmp/vela-notes.txt
+            python3 -B scripts/render-release-notes.py summary \
+              --changelog CHANGELOG.md \
+              --tag "$TAG" \
+              --fallback "Vela $TAG (Android 10+ arm64-v8a)" \
+              --strict > /tmp/vela-notes.txt
           fi
           if [ "$HAS_KS" = "true" ] && [ "$HAS_KS_PASS" = "true" ] && [ "$HAS_KEY_ALIAS" = "true" ] && [ "$HAS_KEY_PASS" = "true" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
@@ -360,7 +369,11 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
           $version = $tag.TrimStart('v')
-          $notes = if ($env:INPUT_NOTES) { $env:INPUT_NOTES } else { "Vela $tag (Windows 10/11 x64 Native Host)" }
+          $notes = if ($env:INPUT_NOTES) {
+            $env:INPUT_NOTES
+          } else {
+            (python -B scripts/render-release-notes.py summary --changelog CHANGELOG.md --tag $tag --fallback "Vela $tag (Windows 10/11 x64 Native Host)" --strict | Out-String).Trim()
+          }
 
           New-Item -ItemType Directory -Force -Path windows-dist | Out-Null
           $exe = Resolve-Path "windows/target/release/vela-win.exe"
@@ -440,6 +453,9 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     needs: [build-macos, build-android, build-windows]
+    concurrency:
+      group: vela-release-publish
+      cancel-in-progress: false
     if: ${{ always() && !cancelled() && needs.build-macos.result == 'success' && needs.build-android.result == 'success' && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') }}
     steps:
       - name: Verify required Ed25519 update signing secret
@@ -454,6 +470,7 @@ jobs:
       - name: Checkout repository for update-feed publisher
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.build-macos.outputs.tag }}
           path: repo
           fetch-depth: 1
 
@@ -540,44 +557,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.build-macos.outputs.tag }}
           VERSION: ${{ needs.build-macos.outputs.version }}
+          BUILD_NUM: ${{ needs.build-macos.outputs.build_number }}
           IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
           MACOS_SIGNED: ${{ needs.build-macos.outputs.signed }}
           ANDROID_SIGNED: ${{ needs.build-android.outputs.signed }}
           WINDOWS_INCLUDED: ${{ needs.build-windows.result == 'success' }}
           INPUT_NOTES: ${{ inputs.release_notes }}
         run: |
-          {
-            printf '### Vela %s (%s)\n\n' "$([ "$IS_PRERELEASE" = "true" ] && echo "Prerelease" || echo "Release")" "$TAG"
-            printf '🌐 **官网与概念短片 / Website & Teaser Film**：<https://surfire.github.io/Vela/> · 📋 **完整更新日志 / Changelog**：[CHANGELOG.md](https://github.com/%s/blob/%s/CHANGELOG.md)\n\n' "$GITHUB_REPOSITORY" "$TAG"
-            if [ -n "$INPUT_NOTES" ]; then
-              printf '%s\n\n' "$INPUT_NOTES"
-            fi
-            if [ "$IS_PRERELEASE" = "true" ]; then
-              printf '> **预发布版本 / Prerelease (`%s`)**：用于 `%s` 正式版发布前验证，不会自动同步至 Homebrew 稳定通道。\n> This release candidate is intended for pre-GA verification before `%s` and is not synced to Homebrew stable.\n\n' "$TAG" "${TAG%%-*}" "${TAG%%-*}"
-            fi
-            printf '#### macOS Host\n- **系统要求 / Requirements**：Apple Silicon (`arm64`), macOS 15.0+\n- **安装包 / Artifacts**：`Vela-macos-arm64.dmg`、`Vela-macos-arm64.zip`、`vela-update-macos.json`\n'
-            if [ "$MACOS_SIGNED" != "true" ]; then
-              cat <<'BODY'
-
-          > **首次启动说明（社区 Ad-hoc 构建） / First-launch note (Community ad-hoc build)**：
-          > 将 `VelaHost.app` 拖入 `/Applications` 后，在终端执行一次：
-          > ```sh
-          > xattr -dr com.apple.quarantine /Applications/VelaHost.app
-          > ```
-          > 若希望后续更新自动保留辅助功能与录屏权限并启用应用内一键更新，可运行仓库内 `./scripts/setup-local-signing.sh` 为本机创建持久本地签名证书。
-          BODY
-            fi
-            printf '\n#### Android Client\n- **系统要求 / Requirements**：Android 10+ (API 29+), `arm64-v8a`\n- **安装包 / Artifacts**：`Vela-android-arm64.apk`、`vela-update-android.json`\n'
-            if [ "$ANDROID_SIGNED" != "true" ]; then
-              printf '\n> **说明 / Note**：此预发布 APK 为未签名构建，如需直接安装请使用本地签名或等待配置正式签名密钥。\n'
-            fi
-            if [ "$WINDOWS_INCLUDED" = "true" ]; then
-              printf '\n#### Windows Host\n- **系统要求 / Requirements**：Windows 10 2004+ / Windows 11 (`x64`), Edge WebView2 Runtime\n- **安装包 / Artifacts**：`Vela-%s-win64-setup.exe`（推荐，可选安装 `VelaHostService` 锁屏解锁与 UAC 操控服务）、`Vela-windows-x64-portable.zip`（免安装便携版）、`vela-update-windows.json`\n- **自适应虚拟副屏 / Adaptive Virtual Display**：搭配 [Virtual Display Driver (MTT VDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 或 SudoVDA 即可获得与 macOS 一致的动态虚拟屏与横竖屏秒切。\n' "$VERSION"
-            else
-              printf '\n#### Windows Host\n- Skipped in this manual dispatch (`include_windows=false`).\n'
-            fi
-            printf '\n#### 完整性校验 / Verification\n```sh\nshasum -a 256 -c SHA256SUMS.txt\n```\n'
-          } > /tmp/release-body.md
+          RENDER_ARGS=(
+            body
+            --changelog repo/CHANGELOG.md
+            --tag "$TAG"
+            --build "$BUILD_NUM"
+            --repo "$GITHUB_REPOSITORY"
+            --input-notes "$INPUT_NOTES"
+            --strict
+            --output /tmp/release-body.md
+          )
+          [ "$IS_PRERELEASE" = "true" ] && RENDER_ARGS+=(--prerelease)
+          [ "$MACOS_SIGNED" = "true" ] && RENDER_ARGS+=(--macos-signed)
+          [ "$ANDROID_SIGNED" != "true" ] && RENDER_ARGS+=(--android-unsigned)
+          [ "$WINDOWS_INCLUDED" != "true" ] && RENDER_ARGS+=(--skip-windows)
+          python3 -B repo/scripts/render-release-notes.py "${RENDER_ARGS[@]}"
 
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber -R "$GITHUB_REPOSITORY"

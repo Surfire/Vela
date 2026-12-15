@@ -18,7 +18,7 @@ fn resolve_default_build_number() -> String {
             }
         }
     }
-    "22".to_string()
+    "23".to_string()
 }
 
 fn resolve_release_version() -> String {
@@ -28,7 +28,7 @@ fn resolve_release_version() -> String {
             return trimmed.to_string();
         }
     }
-    std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.7.0".to_string())
+    std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.7.1".to_string())
 }
 
 fn main() {
