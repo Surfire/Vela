@@ -323,6 +323,7 @@ fn run_service_companion_ui(
         let companion_state = Arc::new(RwLock::new(initial_state));
         let (host_clip_tx, _) = broadcast::channel::<String>(4);
         let (_status_tx, status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let _usb_watcher = UsbAdbBridgeWatcher::start(DEFAULT_USB_BRIDGE_PORT);
         windows_shell::run_service_companion_shell(
             rt.handle().clone(),
             companion_state,

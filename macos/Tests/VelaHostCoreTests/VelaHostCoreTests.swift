@@ -2000,6 +2000,102 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertFalse(VelaPairingInfo.isLikelyUsbEthernetIPv4("192.168.42.129", ifaceName: "utun3"))
     }
 
+    func testUsbAdbBridgeWatcherInventoryReverseListAndSelfHealingReconcile() {
+        let adbOutput = """
+        * daemon not running; starting now at tcp:5037
+        * daemon started successfully
+        List of devices attached
+        USBDEV0001\tdevice
+        192.168.1.50:5555\tdevice
+        192.168.1.51:5555\tunauthorized
+        192.168.1.52:5555\toffline
+        adb-wireless-test._adb-tls-connect._tcp\tdevice
+        adb-wireless-unauth._adb-tls-connect._tcp\tunauthorized
+        adb-wireless-offline._adb-tls-connect._tcp\toffline
+        USBDEV0002\toffline
+        USBDEV0003\tunauthorized
+        USBDEV0003\tunauthorized
+        USBDEV0004\tdevice
+        USBDEV0001\tdevice
+        """
+        let inventory = UsbAdbBridgeWatcher.parseUsbDeviceInventory(fromAdbDevicesOutput: adbOutput)
+        XCTAssertEqual(
+            inventory,
+            UsbAdbBridgeWatcher.UsbDeviceInventory(
+                readySerials: ["USBDEV0001", "USBDEV0004"],
+                unauthorizedSerials: ["USBDEV0003"],
+                offlineSerials: ["USBDEV0002"]
+            )
+        )
+
+        XCTAssertTrue(UsbAdbBridgeWatcher.reverseListContainsPort("UsbFfs tcp:47891 tcp:47891\n", bridgePort: 47891))
+        XCTAssertTrue(UsbAdbBridgeWatcher.reverseListContainsPort("host-123 tcp:47891 tcp:47891\r\n", bridgePort: 47891))
+        XCTAssertTrue(UsbAdbBridgeWatcher.reverseListContainsPort("tcp:47891 tcp:47891", bridgePort: 47891))
+        XCTAssertFalse(UsbAdbBridgeWatcher.reverseListContainsPort("", bridgePort: 47891))
+        XCTAssertFalse(UsbAdbBridgeWatcher.reverseListContainsPort("UsbFfs tcp:478910 tcp:478910\n", bridgePort: 47891))
+        XCTAssertFalse(UsbAdbBridgeWatcher.reverseListContainsPort("UsbFfs tcp:47891 tcp:47892\n", bridgePort: 47891))
+        XCTAssertFalse(UsbAdbBridgeWatcher.reverseListContainsPort("UsbFfs tcp:47890 tcp:47891\n", bridgePort: 47891))
+
+        // Verify self-healing behavior when adbd drops a reverse rule without detaching the serial,
+        // and verify state-change throttling for unauthorized/offline diagnostics.
+        let watcher = UsbAdbBridgeWatcher(bridgePort: 47891)
+        let devicesReply = "List of devices attached\nR52W700AAAA\tdevice\nUNAUTH01\tunauthorized\n"
+
+        var tick1Calls: [[String]] = []
+        var tick1Logs: [String] = []
+        watcher.reconcileOnce(
+            runAdb: { args in
+                tick1Calls.append(args)
+                if args == ["devices"] { return .success(devicesReply) }
+                if args == ["-s", "R52W700AAAA", "reverse", "--list"] { return .success("") }
+                if args == ["-s", "R52W700AAAA", "reverse", "tcp:47891", "tcp:47891"] { return .success("") }
+                XCTFail("Unexpected adb args in tick 1: \(args)")
+                return .failure("unexpected")
+            },
+            log: { tick1Logs.append($0) }
+        )
+        XCTAssertEqual(tick1Calls.count, 3)
+        XCTAssertTrue(tick1Logs.contains { $0.contains("unauthorized") })
+        XCTAssertTrue(tick1Logs.contains { $0.contains("Activated USB-C ADB reverse bridge") })
+
+        // Tick 2: rule present and unauthorized set unchanged -> no re-reverse and no log spam.
+        var tick2Calls: [[String]] = []
+        var tick2Logs: [String] = []
+        watcher.reconcileOnce(
+            runAdb: { args in
+                tick2Calls.append(args)
+                if args == ["devices"] { return .success(devicesReply) }
+                if args == ["-s", "R52W700AAAA", "reverse", "--list"] {
+                    return .success("UsbFfs tcp:47891 tcp:47891\n")
+                }
+                XCTFail("Unexpected adb args in tick 2: \(args)")
+                return .failure("unexpected")
+            },
+            log: { tick2Logs.append($0) }
+        )
+        XCTAssertEqual(tick2Calls.count, 2)
+        XCTAssertTrue(tick2Logs.isEmpty)
+
+        // Tick 3: reverse rule dropped silently while serial stays attached -> MUST auto-repair.
+        var tick3Calls: [[String]] = []
+        var tick3Logs: [String] = []
+        watcher.reconcileOnce(
+            runAdb: { args in
+                tick3Calls.append(args)
+                if args == ["devices"] { return .success(devicesReply) }
+                if args == ["-s", "R52W700AAAA", "reverse", "--list"] { return .success("") }
+                if args == ["-s", "R52W700AAAA", "reverse", "tcp:47891", "tcp:47891"] { return .success("") }
+                XCTFail("Unexpected adb args in tick 3: \(args)")
+                return .failure("unexpected")
+            },
+            log: { tick3Logs.append($0) }
+        )
+        XCTAssertEqual(tick3Calls.count, 3)
+        XCTAssertEqual(tick3Calls[2], ["-s", "R52W700AAAA", "reverse", "tcp:47891", "tcp:47891"])
+        XCTAssertTrue(tick3Logs.contains { $0.contains("Re-activated dropped USB-C ADB reverse bridge") })
+        XCTAssertFalse(tick3Logs.contains { $0.contains("unauthorized") })
+    }
+
     /// Regression test for defect #1: concurrent `Hello` (60Hz 8-bit) + `ClientCapabilities` (120Hz 10-bit)
     /// starts must serialize strictly, discard superseded starts, clean up any in-flight stream resource
     /// with zero leaks, and never let an older start overwrite a newer start or survive a `stop()`.
