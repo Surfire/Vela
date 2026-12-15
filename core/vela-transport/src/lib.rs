@@ -1666,13 +1666,35 @@ pub async fn connect_race_with_options(
     Err(TransportError::AllEndpointsFailed(errors.join("; ")))
 }
 
+fn usb_bridge_eof_error() -> TransportError {
+    TransportError::Io(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "USB ADB bridge closed by peer (EOF)",
+    ))
+}
+
 async fn connect_single_usb(
     bridge_port: u16,
     pinned: Option<[u8; 32]>,
     timeout: Duration,
 ) -> Result<(VelaSession, String, String), TransportError> {
     let (local_udp_addr, guard) = UsbBridgeClient::connect(bridge_port).await?;
-    let (mut session, _addr, fp_hex) = connect_single(local_udp_addr, pinned, timeout).await?;
+    let eof_notify = guard.eof_notify();
+    let eof_fut = eof_notify.notified();
+    tokio::pin!(eof_fut);
+    eof_fut.as_mut().enable();
+    if guard.is_eof() {
+        return Err(usb_bridge_eof_error());
+    }
+    let (mut session, _addr, fp_hex) = tokio::select! {
+        biased;
+        _ = &mut eof_fut => return Err(usb_bridge_eof_error()),
+        res = connect_single(local_udp_addr, pinned, timeout) => res?,
+    };
+    if guard.is_eof() {
+        session.close();
+        return Err(usb_bridge_eof_error());
+    }
     session.attach_usb_bridge(guard);
     Ok((session, "usb:wired".to_string(), fp_hex))
 }
@@ -2653,12 +2675,13 @@ impl VelaSession {
 
     fn attach_usb_bridge(&mut self, bridge: UsbBridgeClient) {
         let conn = self.conn.clone();
-        let eof_notify = bridge.eof_notify();
+        let mut eof_fut = Box::pin(bridge.eof_notify().notified_owned());
+        eof_fut.as_mut().enable();
         if bridge.is_eof() {
             conn.close_with_code(0, b"usb_bridge_eof");
         } else {
             let watcher = tokio::spawn(async move {
-                eof_notify.notified().await;
+                eof_fut.await;
                 conn.close_with_code(0, b"usb_bridge_eof");
             });
             self.usb_eof_task = Some(watcher.abort_handle());
@@ -7741,5 +7764,179 @@ mod tests {
         }
 
         live_server.close();
+    }
+
+    #[tokio::test]
+    async fn usb_priority_usb_only_fails_fast_on_tcp_eof_instead_of_handshake_timeout() {
+        tls::install_crypto_provider();
+        let _ = default_client_identity();
+
+        // Test both immediate FIN/EOF (0ms, adb reverse with no PC listener) and mid-handshake
+        // FIN/EOF (30ms, after QUIC Initial packets are in flight).
+        for drop_delay_ms in [0u64, 30u64] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let eof_port = listener.local_addr().unwrap().port();
+            let accept_and_drop = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                if drop_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(drop_delay_ms)).await;
+                }
+                drop(tcp);
+            });
+
+            let started = Instant::now();
+            let err = match connect_race_with_options(
+                &[],
+                None,
+                None,
+                false,
+                None,
+                Some(eof_port),
+                UsbTransportPriority::UsbOnly,
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                Ok((_, label, _)) => {
+                    panic!("UsbOnly against immediate-EOF TCP port must fail, got {label}")
+                }
+                Err(e) => e,
+            };
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "UsbOnly must fail fast on TCP EOF (drop_delay={drop_delay_ms}ms, timeout=5s), took {elapsed:?}"
+            );
+            match err {
+                TransportError::AllEndpointsFailed(msg) => {
+                    assert!(
+                        msg.starts_with(&format!("usb-only: usb:{eof_port}:")),
+                        "expected usb-only prefix, got: {msg}"
+                    );
+                    assert!(
+                        msg.contains("EOF"),
+                        "expected EOF error instead of handshake timeout, got: {msg}"
+                    );
+                    assert!(
+                        !msg.contains("handshake timed out"),
+                        "must NOT report misleading QUIC handshake timeout on TCP EOF: {msg}"
+                    );
+                }
+                other => panic!("expected TransportError::AllEndpointsFailed, got {other:?}"),
+            }
+            accept_and_drop.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn usb_priority_prefer_usb_wakes_lan_immediately_on_tcp_eof() {
+        tls::install_crypto_provider();
+        let _ = default_client_identity();
+
+        // 1. Live LAN server + accept-and-drop USB listener -> PreferUsb must wake LAN early on
+        //    TCP EOF instead of waiting the full 60ms USB head start or 5s handshake timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_usb_port = listener.local_addr().unwrap().port();
+        let accept_and_drop = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            drop(tcp);
+        });
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let lan_addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.expect("accept lan fallback session");
+            let ping = sess.recv_control().await.expect("recv ping");
+            assert!(matches!(ping, ControlMessage::Ping { ts_us: 7005 }));
+            sess.send_control(&ControlMessage::Pong {
+                ts_us: 7005,
+                rtt_us: 100,
+                fps: 120,
+                bitrate_kbps: 40_000,
+            })
+            .await
+            .expect("send pong");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            server.close();
+        });
+
+        let started = Instant::now();
+        let (client, label, observed_fp) = connect_race_with_options(
+            &[lan_addr],
+            Some(&fp),
+            None,
+            false,
+            None,
+            Some(eof_usb_port),
+            UsbTransportPriority::PreferUsb,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("PreferUsb must fall back immediately to LAN when USB bridge sends immediate EOF");
+        let elapsed = started.elapsed();
+
+        assert_eq!(label, lan_addr.to_string());
+        assert_eq!(observed_fp, fp);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "PreferUsb must wake LAN immediately on USB TCP EOF (<50ms, not waiting 60ms/5s), took {elapsed:?}"
+        );
+
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 7005 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::Pong { ts_us: 7005, .. }
+        ));
+        client.close();
+        srv_task.await.unwrap();
+        accept_and_drop.await.unwrap();
+
+        // 2. No LAN candidates + accept-and-drop USB listener -> PreferUsb must fail fast (<500ms)
+        //    with EOF instead of stalling for the full 5s connect_timeout.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_usb_port2 = listener2.local_addr().unwrap().port();
+        let accept_and_drop2 = tokio::spawn(async move {
+            let (tcp, _) = listener2.accept().await.unwrap();
+            drop(tcp);
+        });
+
+        let started2 = Instant::now();
+        let err = match connect_race_with_options(
+            &[],
+            None,
+            None,
+            false,
+            None,
+            Some(eof_usb_port2),
+            UsbTransportPriority::PreferUsb,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok((_, label, _)) => panic!("expected EOF failure, got {label}"),
+            Err(e) => e,
+        };
+        let elapsed2 = started2.elapsed();
+        assert!(
+            elapsed2 < Duration::from_millis(500),
+            "PreferUsb with only EOF USB candidate must fail in <500ms (timeout=5s), took {elapsed2:?}"
+        );
+        match err {
+            TransportError::AllEndpointsFailed(msg) => {
+                assert!(msg.contains("EOF"), "expected EOF in error, got: {msg}");
+                assert!(
+                    !msg.contains("handshake timed out"),
+                    "must NOT report handshake timeout: {msg}"
+                );
+            }
+            other => panic!("expected TransportError::AllEndpointsFailed, got {other:?}"),
+        }
+        accept_and_drop2.await.unwrap();
     }
 }

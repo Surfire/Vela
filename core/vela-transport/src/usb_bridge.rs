@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, watch};
@@ -28,6 +28,62 @@ pub const MAX_USB_BRIDGE_PACKET_BYTES: usize = 2048;
 
 /// Tight TCP connect timeout on `127.0.0.1` (unplugged USB returns `ECONNREFUSED` in <1ms).
 pub const USB_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Socket send/receive buffer target (4 MiB) for loopback UDP and TCP sockets on the USB ADB
+/// bridge so 45–50 Mbps / 120fps bursts do not overflow tiny OS defaults (~64 KiB on Windows).
+pub const USB_BRIDGE_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bounded TCP write timeout so a stalled/half-open `adb reverse` tunnel tears down cleanly
+/// instead of blocking `write_all` indefinitely until QUIC's 20s idle timeout.
+pub const USB_BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// TCP keepalive idle time on the loopback USB bridge tunnel.
+const USB_BRIDGE_KEEPALIVE_TIME: Duration = Duration::from_secs(5);
+
+/// TCP keepalive probe interval on the loopback USB bridge tunnel.
+const USB_BRIDGE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+
+fn set_socket_buffer_best_effort(
+    set_fn: impl Fn(usize) -> std::io::Result<()>,
+    target_bytes: usize,
+) {
+    for size in [target_bytes, 1024 * 1024, 512 * 1024] {
+        if size <= target_bytes && set_fn(size).is_ok() {
+            break;
+        }
+    }
+}
+
+fn configure_bridge_udp_socket(udp: &UdpSocket) {
+    let sock = SockRef::from(udp);
+    set_socket_buffer_best_effort(
+        |sz| sock.set_recv_buffer_size(sz),
+        USB_BRIDGE_SOCKET_BUFFER_BYTES,
+    );
+    set_socket_buffer_best_effort(
+        |sz| sock.set_send_buffer_size(sz),
+        USB_BRIDGE_SOCKET_BUFFER_BYTES,
+    );
+}
+
+fn configure_bridge_tcp_stream(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let sock = SockRef::from(tcp);
+    set_socket_buffer_best_effort(
+        |sz| sock.set_recv_buffer_size(sz),
+        USB_BRIDGE_SOCKET_BUFFER_BYTES,
+    );
+    set_socket_buffer_best_effort(
+        |sz| sock.set_send_buffer_size(sz),
+        USB_BRIDGE_SOCKET_BUFFER_BYTES,
+    );
+    // Only set `.with_time` + `.with_interval` (omit `.with_retries` which is unavailable on
+    // Windows MSVC in `socket2`) so this compiles cleanly on macOS, Linux/Android, and Windows.
+    let keepalive = TcpKeepalive::new()
+        .with_time(USB_BRIDGE_KEEPALIVE_TIME)
+        .with_interval(USB_BRIDGE_KEEPALIVE_INTERVAL);
+    let _ = sock.set_tcp_keepalive(&keepalive);
+}
 
 fn normalize_local_udp_target(addr: SocketAddr) -> SocketAddr {
     match addr.ip() {
@@ -100,7 +156,13 @@ impl UsbBridgeServer {
                     Ok((tcp, _peer)) => {
                         let conn_shutdown = shutdown_loop.clone();
                         tokio::spawn(async move {
-                            let _ = run_server_bridge_conn(tcp, target, conn_shutdown).await;
+                            let _ = run_server_bridge_conn(
+                                tcp,
+                                target,
+                                conn_shutdown,
+                                USB_BRIDGE_WRITE_TIMEOUT,
+                            )
+                            .await;
                         });
                     }
                     Err(e)
@@ -153,14 +215,16 @@ async fn run_server_bridge_conn(
     tcp: TcpStream,
     target_udp: SocketAddr,
     shutdown: Arc<Notify>,
+    write_timeout: Duration,
 ) -> Result<(), std::io::Error> {
-    let _ = tcp.set_nodelay(true);
+    configure_bridge_tcp_stream(&tcp);
     let local_bind: SocketAddr = if target_udp.is_ipv6() {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
     };
     let udp = Arc::new(UdpSocket::bind(local_bind).await?);
+    configure_bridge_udp_socket(&udp);
     udp.connect(target_udp).await?;
 
     let (tcp_r, mut tcp_w) = tcp.into_split();
@@ -210,7 +274,12 @@ async fn run_server_bridge_conn(
                     _ => break,
                 }
             }
-            if !batch.is_empty() && tcp_w.write_all(&batch).await.is_err() {
+            if !batch.is_empty()
+                && !matches!(
+                    tokio::time::timeout(write_timeout, tcp_w.write_all(&batch)).await,
+                    Ok(Ok(()))
+                )
+            {
                 break;
             }
         }
@@ -243,6 +312,13 @@ impl UsbBridgeClient {
     /// Connects to `127.0.0.1:{bridge_port}` with a tight 150ms timeout, binds an ephemeral
     /// local UDP socket, and starts bridging datagrams so `quinn` can dial `local_udp_addr`.
     pub async fn connect(bridge_port: u16) -> Result<(SocketAddr, Self), std::io::Error> {
+        Self::connect_with_write_timeout(bridge_port, USB_BRIDGE_WRITE_TIMEOUT).await
+    }
+
+    async fn connect_with_write_timeout(
+        bridge_port: u16,
+        write_timeout: Duration,
+    ) -> Result<(SocketAddr, Self), std::io::Error> {
         let target = SocketAddr::from(([127, 0, 0, 1], bridge_port));
         let tcp = tokio::time::timeout(USB_BRIDGE_CONNECT_TIMEOUT, TcpStream::connect(target))
             .await
@@ -252,9 +328,10 @@ impl UsbBridgeClient {
                     "USB bridge TCP connect timed out",
                 )
             })??;
-        let _ = tcp.set_nodelay(true);
+        configure_bridge_tcp_stream(&tcp);
 
         let udp = Arc::new(UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?);
+        configure_bridge_udp_socket(&udp);
         let local_udp_addr = udp.local_addr()?;
 
         let shutdown = Arc::new(Notify::new());
@@ -300,7 +377,12 @@ impl UsbBridgeClient {
                             _ => break,
                         }
                     }
-                    if !batch.is_empty() && tcp_w.write_all(&batch).await.is_err() {
+                    if !batch.is_empty()
+                        && !matches!(
+                            tokio::time::timeout(write_timeout, tcp_w.write_all(&batch)).await,
+                            Ok(Ok(()))
+                        )
+                    {
                         break;
                     }
                 }
@@ -415,5 +497,160 @@ mod tests {
         let srv2 = UsbBridgeServer::bind(port, udp_addr).unwrap();
         assert_eq!(srv2.port(), port);
         srv2.close();
+    }
+
+    #[tokio::test]
+    async fn usb_bridge_socket_helpers_configure_nodelay_keepalive_and_buffers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client_tcp = TcpStream::connect(addr).await.unwrap();
+        let _server_tcp = accept_task.await.unwrap();
+
+        configure_bridge_tcp_stream(&client_tcp);
+        assert!(client_tcp.nodelay().unwrap());
+        let tcp_ref = SockRef::from(&client_tcp);
+        assert!(tcp_ref.keepalive().unwrap());
+        assert!(tcp_ref.recv_buffer_size().unwrap() >= 64 * 1024);
+        assert!(tcp_ref.send_buffer_size().unwrap() >= 64 * 1024);
+
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        configure_bridge_udp_socket(&udp);
+        let udp_ref = SockRef::from(&udp);
+        assert!(udp_ref.recv_buffer_size().unwrap() >= 64 * 1024);
+        assert!(udp_ref.send_buffer_size().unwrap() >= 64 * 1024);
+    }
+
+    fn bind_small_recvbuf_listener() -> TcpListener {
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        let _ = sock.set_reuse_address(true);
+        let _ = sock.set_recv_buffer_size(4096);
+        let _ = sock.set_nonblocking(true);
+        sock.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        sock.listen(16).unwrap();
+        let std_listener: std::net::TcpListener = sock.into();
+        TcpListener::from_std(std_listener).unwrap()
+    }
+
+    #[tokio::test]
+    async fn usb_bridge_client_write_timeout_tears_down_stalled_tunnel_and_signals_eof() {
+        let listener = bind_small_recvbuf_listener();
+        let port = listener.local_addr().unwrap().port();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Accept TCP and hold it open without reading any bytes so the kernel TCP window fills.
+        let stalled_peer = tokio::spawn(async move {
+            let (peer_tcp, _) = listener.accept().await.unwrap();
+            let _ = SockRef::from(&peer_tcp).set_recv_buffer_size(4096);
+            let _ = release_rx.await;
+            drop(peer_tcp);
+        });
+
+        let write_timeout = Duration::from_millis(80);
+        let (local_udp_addr, client) =
+            UsbBridgeClient::connect_with_write_timeout(port, write_timeout)
+                .await
+                .unwrap();
+        let eof_notify = client.eof_notify();
+        let eof_fut = eof_notify.notified();
+        tokio::pin!(eof_fut);
+        eof_fut.as_mut().enable();
+
+        let feeder = tokio::spawn(async move {
+            let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let payload = [0xA5u8; 1200];
+            let mut sent = 0u64;
+            loop {
+                if sender.send_to(&payload, local_udp_addr).await.is_err() {
+                    break;
+                }
+                sent += 1;
+                if sent.is_multiple_of(32) {
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+
+        let started = std::time::Instant::now();
+        if !client.is_eof() {
+            tokio::time::timeout(Duration::from_secs(2), &mut eof_fut)
+                .await
+                .expect("UsbBridgeClient must signal EOF cleanly when TCP write times out");
+        }
+        let elapsed = started.elapsed();
+
+        assert!(client.is_eof());
+        assert!(
+            elapsed >= Duration::from_millis(65),
+            "expected EOF via configured ~80ms write timeout, fired too early in {elapsed:?}"
+        );
+
+        feeder.abort();
+        let _ = release_tx.send(());
+        stalled_peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn usb_bridge_server_write_timeout_tears_down_stalled_tunnel() {
+        let target_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_udp_addr = target_udp.local_addr().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = listener.local_addr().unwrap();
+
+        let shutdown = Arc::new(Notify::new());
+        let shutdown_srv = shutdown.clone();
+        let write_timeout = Duration::from_millis(80);
+        let server_task = tokio::spawn(async move {
+            let (server_tcp, _) = listener.accept().await.unwrap();
+            run_server_bridge_conn(server_tcp, target_udp_addr, shutdown_srv, write_timeout).await
+        });
+
+        // Connect a TCP peer with a tiny receive buffer set before SYN, send one frame to learn
+        // the bridge's ephemeral UDP port, then stop reading so `tcp_w.write_all` blocks.
+        let client_sock = tokio::net::TcpSocket::new_v4().unwrap();
+        let _ = SockRef::from(&client_sock).set_recv_buffer_size(4096);
+        let mut client_tcp = client_sock.connect(tcp_addr).await.unwrap();
+        let _ = SockRef::from(&client_tcp).set_recv_buffer_size(4096);
+
+        client_tcp.write_all(&[0, 4, 1, 2, 3, 4]).await.unwrap();
+        let mut probe = [0u8; 16];
+        let (n, bridge_udp_addr) =
+            tokio::time::timeout(Duration::from_secs(1), target_udp.recv_from(&mut probe))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&probe[..n], &[1, 2, 3, 4]);
+
+        let feeder = tokio::spawn(async move {
+            let payload = [0x5Au8; 1200];
+            let mut sent = 0u64;
+            loop {
+                if target_udp.send_to(&payload, bridge_udp_addr).await.is_err() {
+                    break;
+                }
+                sent += 1;
+                if sent.is_multiple_of(32) {
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("run_server_bridge_conn must exit cleanly on TCP write timeout")
+            .unwrap()
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(65),
+            "expected server exit via configured ~80ms write timeout, exited in {elapsed:?}"
+        );
+
+        feeder.abort();
+        drop(client_tcp);
+        shutdown.notify_waiters();
     }
 }

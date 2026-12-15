@@ -1,5 +1,9 @@
 package app.vela.android.transport
 
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketTimeoutException
+
 /**
  * User-selectable USB ADB wired transport priority mode.
  *
@@ -53,6 +57,68 @@ object UsbAutoSwitchPolicy {
     val USB_PROBE_DELAYS_MS: LongArray = longArrayOf(1500L, 4000L)
     const val USB_ONLY_CONNECT_FAILED_MESSAGE: String =
         "USB 有线连接失败：请确认数据线已插稳、手机已开启「USB 调试」并授权电脑、电脑端已安装 adb 且正在运行 Vela Host"
+    const val USB_ONLY_BRIDGE_INTERRUPTED_MESSAGE: String =
+        "USB 有线通道已中断或电脑端未响应：请重新插拔数据线（优先使用电脑主板原生 USB 口）并确认电脑端 Vela Host 正常运行"
+
+    /**
+     * Probes whether the local `adb reverse` TCP listener actually forwards to a live PC bridge.
+     *
+     * On Android, `adbd` accepts TCP on `127.0.0.1:47891` *before* forwarding over USB; if the
+     * PC-side bridge is dead or stalled, `adbd` accepts and immediately sends TCP FIN/EOF within
+     * 1-5ms. Reading with a short `soTimeout` distinguishes a stale tunnel (`read() == -1` or
+     * reset -> `false`) from a live QUIC-over-TCP bridge waiting for Client Initial
+     * (`SocketTimeoutException` -> `true`).
+     */
+    fun probeBridgeSocketAlive(
+        host: String = "127.0.0.1",
+        port: Int = USB_ADB_BRIDGE_PORT,
+        connectTimeoutMs: Int = 150,
+        eofCheckMs: Int = 35
+    ): Boolean = try {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(host, port), connectTimeoutMs.coerceAtLeast(1))
+            socket.soTimeout = eofCheckMs.coerceAtLeast(1)
+            try {
+                socket.getInputStream().read() >= 0
+            } catch (_: SocketTimeoutException) {
+                true
+            }
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * Maps raw transport/Rust errors in `USB_ONLY` mode to actionable Chinese diagnostics.
+     */
+    fun formatUsbOnlyFailureMessage(rawError: String?): String {
+        val normalized = rawError?.trim()?.lowercase().orEmpty()
+        if (normalized.isEmpty()) {
+            return USB_ONLY_CONNECT_FAILED_MESSAGE
+        }
+        val bridgeInterrupted =
+            normalized.contains("eof") ||
+                normalized.contains("closed by peer") ||
+                normalized.contains("broken pipe") ||
+                normalized.contains("reset") ||
+                normalized.contains("handshake timed out") ||
+                normalized.contains("timed out")
+        return if (bridgeInterrupted) {
+            USB_ONLY_BRIDGE_INTERRUPTED_MESSAGE
+        } else {
+            USB_ONLY_CONNECT_FAILED_MESSAGE
+        }
+    }
+
+    /**
+     * Debounces rapid manual retry taps while allowing immediate retry after `minIntervalMs`
+     * or monotonic clock rollback.
+     */
+    fun shouldThrottleManualRetry(
+        nowMs: Long,
+        lastManualRetryMs: Long,
+        minIntervalMs: Long = 600L
+    ): Boolean = lastManualRetryMs > 0L && (nowMs - lastManualRetryMs) in 0L until minIntervalMs
 
     fun shouldAutoSwitchToUsb(
         mode: UsbTransportMode,

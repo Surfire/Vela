@@ -5,6 +5,28 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.4-rc.1] - 2026-12-15
+
+> **彻底根治 USB 有线（ADB）60–90 秒假死断连与断后永不重连 · Windows 服务模式零 `adb` 密钥冲突与规则自愈 · 假死隧道毫秒快速失败与智能探活**
+
+### 核心更新（简体中文）
+
+- **核心传输（`vela-transport`）：根治 USB ADB 有线高码率 60–90 秒假死断连与握手干等 5 秒问题**
+  - **4 MiB 桥接缓冲 + TCP Keepalive + 4 秒写超时**：为服务端 `UsbBridgeServer` 与客户端 `UsbBridgeClient` 内部的本地 `UdpSocket` 与 `TcpStream` 统一配置最高 `4 MiB` 收发缓冲（自动分级降级）、跨平台 TCP Keepalive（`5s / 2s`）以及 `4s` 有界写超时，避免 Windows 默认 `64KB` 本地 UDP 缓冲在 45 Mbps / 120fps 下丢包或 `adb` 隧道半开卡死 20 秒。
+  - **握手期毫秒级检测桥接 EOF**：`connect_single_usb` 与 `VelaSession::attach_usb_bridge` 提前注册并 `tokio::select!` 监听 `UsbBridgeClient::eof_notify()`——当 `adbd` 先秒接本地 TCP 但 PC 侧桥接断开/未响应发送 `FIN` 时，不再干等 5 秒才报 `TLS error: QUIC handshake timed out`，而是 `<5ms` 快速失败并立刻唤醒回落或给出精准报错。
+- **Windows & macOS Host：USB ADB `reverse` 规则自动自愈，彻底消除 Windows 服务模式 `LocalSystem` 抢占 `adb`**
+  - **周期校验 `adb reverse --list` 自愈掉线规则**：Windows 与 macOS 两侧 `UsbAdbBridgeWatcher` 不再只依赖 `active_serials` 盲缓存；每次轮询都会对已连物理 USB 设备校验 `adb -s <serial> reverse --list`，一旦 `tcp:47891` 规则丢失立即自动重建，彻底解决 USB 瞬断或 `adbd` 重启后持续报 `Connection refused` 且永不恢复的问题。
+  - **Windows 服务模式改由交互用户托盘进程托管 ADB**：`VelaHostService`（`LocalSystem`）不再以隔离的 `systemprofile` 环境私自拉起用户目录 `adb.exe`（避免与用户态 `adb server` 互杀或触发设备 `unauthorized`），改为由交互桌面伴生进程统一托管，天然继承用户真实 `PATH` 与已授权 `.android\adbkey`；同时补充 `unauthorized` / `offline` / 缺 `adb` 的防刷屏诊断日志。
+- **Android 端：真实 USB 桥接探活、区分化排障提示与防连点重连**
+  - **防假活探测**：`UsbAutoSwitchPolicy.probeBridgeSocketAlive` 在 `connect()` 后追加短超时 `read()` EOF 校验，过滤掉「`adbd` 本地秒接但 PC 端已死」的半开端口，避免误切有线导致断流。
+  - **精准报错与重试防抖**：在「仅 USB」模式下明确区分「PC 端 `adb reverse` 未就绪（`Connection refused`）」与「有线隧道已中断/PC 无响应（`EOF` / 超时）」，并对手动点击重连增加 `600ms` 防抖（模式切换与插线自动切换不受防抖限制）。
+
+### Highlights (English)
+
+- **Core Transport (`vela-transport`): Eliminate 60–90s USB ADB Half-Open Stalls & 5s Dead-Tunnel Handshake Hangs**: Configured best-effort `4 MiB` socket send/receive buffers on both `UsbBridgeServer` and `UsbBridgeClient` local UDP/TCP sockets, enabled cross-platform TCP Keepalive (`5s / 2s`), and added a bounded `4s` TCP write timeout so stalled `adb reverse` tunnels tear down cleanly instead of hanging until QUIC's 20s idle timeout. Updated `connect_single_usb` and `attach_usb_bridge` to race handshake against pre-registered `eof_notify()`, failing fast in `<5ms` on immediate `adbd` EOF instead of waiting 5s for `TLS error: QUIC handshake timed out`.
+- **Windows & macOS Host: Self-Healing `adb reverse --list` Reconciliation & Clean Interactive-User ADB Ownership**: Upgraded both Windows and macOS `UsbAdbBridgeWatcher` to verify `adb -s <serial> reverse --list` on each poll and automatically re-apply dropped `tcp:47891` mappings while emitting state-change-throttled diagnostics for `unauthorized`/`offline`/missing `adb`. Delegated Windows USB ADB watching to interactive desktop processes (standalone + `run_service_companion_ui`) instead of `LocalSystem --session-agent`, eliminating `systemprofile` `adbkey` conflicts, `adb server` wars, and running user-writable `adb.exe` as `SYSTEM`.
+- **Android Client: Real EOF-Aware USB Bridge Liveness Probe, Specific `USB_ONLY` Errors & Manual Retry Debounce**: Upgraded `probeBridgeSocketAlive` to reject immediate `adbd` FIN/EOF sockets before triggering mid-session auto-switch, differentiated `USB_ONLY` failure guidance between `Connection refused` and bridge EOF/timeout, and added a `600ms` debounce on manual retry taps without throttling mode-change or plug-in auto-switch reconnects.
+
 ## [0.7.3] - 2026-12-15
 
 > **USB 有线（ADB）默认优先、插线自动切换与手动「仅 USB」模式 · 根治 macOS 27 后台 AX 闪退 · 串流/手柄畅玩自动防 Mac 熄屏 · Windows DXGI 事件驱动采集与 NVENC 同拍出帧**
