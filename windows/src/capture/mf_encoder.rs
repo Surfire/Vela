@@ -353,27 +353,50 @@ impl AsyncMftPipelineState {
             }
         }
 
-        // 3. Once input is submitted, harvest any immediately available events first. Only wait a
-        //    tiny bounded window (<= ASYNC_MFT_POST_SUBMIT_WAIT_MS) when BOTH output_queue is
-        //    empty AND the MFT has not already requested another pipelined input frame.
+        // 3. Once input is submitted, harvest any immediately available events first. If no output
+        //    has been queued yet, wait in a bounded deadline loop (<= ASYNC_MFT_POST_SUBMIT_WAIT_MS)
+        //    draining intervening `NeedInput` / `Other` events as they arrive so NVENC Async MFTs
+        //    that keep `pending_need_input >= 1` or emit `NeedInput` right before `HaveOutput`
+        //    deliver their freshly encoded frame on the SAME call (eliminating 1-frame output stall).
         if submitted {
             self.drain_ready_events(backend, input_pts_us)?;
-            if self.output_queue.is_empty() && self.pending_need_input == 0 {
+            if self.output_queue.is_empty() {
                 let post_wait_ms = async_timeout_ms.min(ASYNC_MFT_POST_SUBMIT_WAIT_MS);
-                if post_wait_ms > 0
-                    && let Some(ev) = backend.next_event(post_wait_ms)?
-                {
-                    match ev {
-                        AsyncMftEventKind::NeedInput => {
-                            self.pending_need_input = self.pending_need_input.saturating_add(1);
+                if post_wait_ms > 0 {
+                    let deadline = Instant::now() + Duration::from_millis(u64::from(post_wait_ms));
+                    for _ in 0..MAX_IMMEDIATE_ASYNC_EVENTS_PER_DRAIN {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
                         }
-                        AsyncMftEventKind::HaveOutput => {
-                            let drained = backend.drain_output()?;
-                            self.record_drained_output(drained, input_pts_us);
+                        let remain_ms = deadline
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .clamp(1, u128::from(post_wait_ms))
+                            as u32;
+                        let Some(ev) = backend.next_event(remain_ms)? else {
+                            break;
+                        };
+                        match ev {
+                            AsyncMftEventKind::NeedInput => {
+                                self.pending_need_input = self.pending_need_input.saturating_add(1);
+                            }
+                            AsyncMftEventKind::HaveOutput => {
+                                let drained = backend.drain_output()?;
+                                self.record_drained_output(drained, input_pts_us);
+                                if !self.output_queue.is_empty() {
+                                    self.drain_ready_events(backend, input_pts_us)?;
+                                    break;
+                                }
+                            }
+                            AsyncMftEventKind::Other(_) => {}
                         }
-                        AsyncMftEventKind::Other(_) => {}
                     }
-                    self.drain_ready_events(backend, input_pts_us)?;
+                    // Final non-blocking drain in case `HaveOutput` arrived right as the bounded
+                    // deadline expired or while handling an intervening `NeedInput`/`Other` event.
+                    if self.output_queue.is_empty() {
+                        self.drain_ready_events(backend, input_pts_us)?;
+                    }
                 }
             }
         }
@@ -1480,6 +1503,10 @@ pub(crate) mod win32 {
             self.dxgi_input_cache.clear();
         }
 
+        pub(crate) fn has_pending_output(&self) -> bool {
+            self.pipeline.has_queued_output() || self.pipeline.in_flight_count() > 0
+        }
+
         pub(crate) fn pop_queued_output(&mut self) -> Option<(Bytes, u64)> {
             self.pipeline.pop_queued_output()
         }
@@ -2040,16 +2067,23 @@ mod tests {
         let mut next_in_id = 100u32;
 
         // Tick 1: submits frame 1 (pts=10_000). MFT already queued a 2nd NeedInput and buffers
-        // output -> MUST return None in < 10ms (NOT 80ms!).
+        // output -> MUST return None within the bounded <= ASYNC_MFT_POST_SUBMIT_WAIT_MS window
+        // (NOT an 80ms stall!).
         let t1 = Instant::now();
         let out1 = pipeline
             .submit_and_poll(&mut mft, &10_000, 10_000, 80)
             .unwrap();
         let elapsed1 = t1.elapsed();
         assert!(out1.is_none());
+        let tick1_wait_ms: u32 = mft.event_wait_calls.iter().copied().sum();
         assert!(
-            elapsed1 < Duration::from_millis(10),
-            "pipelined Tick 1 must return in <10ms, took {elapsed1:?}"
+            tick1_wait_ms <= ASYNC_MFT_POST_SUBMIT_WAIT_MS,
+            "pipelined Tick 1 total wait budget must be <= {ASYNC_MFT_POST_SUBMIT_WAIT_MS}ms, got {tick1_wait_ms}ms ({:?})",
+            mft.event_wait_calls
+        );
+        assert!(
+            elapsed1 < Duration::from_millis(40),
+            "pipelined Tick 1 must never stall 80ms, took {elapsed1:?}"
         );
         assert_eq!(pipeline.pending_need_input(), 1);
         assert_eq!(pipeline.in_flight_count(), 1);
@@ -2157,6 +2191,114 @@ mod tests {
                 .iter()
                 .all(|&w| w <= ASYNC_MFT_POST_SUBMIT_WAIT_MS),
             "pipelined async ticks must never wait 80ms: {:?}",
+            mft.event_wait_calls
+        );
+    }
+
+    #[test]
+    fn async_mft_nvenc_harvests_same_tick_output_despite_pending_need_input_and_early_events() {
+        struct NvencLikeAsyncMft {
+            /// Simulated clock in microseconds so async arrival timing (0.2ms Other, 0.4ms
+            /// NeedInput, 2.0ms HaveOutput) is deterministic even on 15.6ms-tick Windows runners.
+            now_us: u64,
+            scheduled_events: VecDeque<(u64, AsyncMftEventKind)>,
+            encoded_outputs: VecDeque<(Bytes, Option<u64>)>,
+            event_wait_calls: Vec<u32>,
+        }
+
+        impl NvencLikeAsyncMft {
+            fn new() -> Self {
+                // NVENC advertises >=2 input tokens up front for pipelining so after ProcessInput
+                // `pending_need_input` is STILL >= 1!
+                let mut scheduled_events = VecDeque::new();
+                scheduled_events.push_back((0, AsyncMftEventKind::NeedInput));
+                scheduled_events.push_back((0, AsyncMftEventKind::NeedInput));
+                Self {
+                    now_us: 0,
+                    scheduled_events,
+                    encoded_outputs: VecDeque::new(),
+                    event_wait_calls: Vec::new(),
+                }
+            }
+        }
+
+        impl MftPipelineBackend for NvencLikeAsyncMft {
+            type Sample = u64;
+
+            fn is_async(&self) -> bool {
+                true
+            }
+
+            fn process_input(&mut self, sample: &Self::Sample) -> Result<()> {
+                let submitted_at = self.now_us;
+                // Simulate NVENC emitting an intervening Other (0.2ms) and NeedInput (0.4ms),
+                // followed by HaveOutput at 2.0ms — previously skipped when `pending_need_input >= 1`
+                // or when only a single `next_event` call ran!
+                self.scheduled_events
+                    .push_back((submitted_at + 200, AsyncMftEventKind::Other(0x9999)));
+                self.scheduled_events
+                    .push_back((submitted_at + 400, AsyncMftEventKind::NeedInput));
+                self.scheduled_events
+                    .push_back((submitted_at + 2_000, AsyncMftEventKind::HaveOutput));
+                self.encoded_outputs.push_back((
+                    Bytes::from(format!("\x00\x00\x00\x01\x41nvenc-frame-{sample}")),
+                    Some(*sample),
+                ));
+                Ok(())
+            }
+
+            fn drain_output(&mut self) -> Result<Option<(Bytes, Option<u64>)>> {
+                Ok(self.encoded_outputs.pop_front())
+            }
+
+            fn next_event(&mut self, timeout_ms: u32) -> Result<Option<AsyncMftEventKind>> {
+                self.event_wait_calls.push(timeout_ms);
+                let deadline_us = self.now_us + u64::from(timeout_ms) * 1_000;
+                if let Some(&(ready_at, _)) = self.scheduled_events.front()
+                    && ready_at <= deadline_us
+                {
+                    if ready_at > self.now_us {
+                        self.now_us = ready_at;
+                    }
+                    return Ok(self.scheduled_events.pop_front().map(|(_, ev)| ev));
+                }
+                self.now_us = deadline_us;
+                Ok(None)
+            }
+        }
+
+        let mut mft = NvencLikeAsyncMft::new();
+        let mut pipeline = AsyncMftPipelineState::new();
+
+        for i in 1..=5u64 {
+            let pts = i * 16_667;
+            let out = pipeline
+                .submit_and_poll(&mut mft, &pts, pts, 80)
+                .unwrap()
+                .expect("NVENC output arriving within 2ms MUST be harvested on the SAME call");
+            assert_eq!(out.1, pts);
+            assert_eq!(
+                out.0.as_ref(),
+                format!("\x00\x00\x00\x01\x41nvenc-frame-{pts}").as_bytes()
+            );
+            assert_eq!(pipeline.in_flight_count(), 0);
+            assert!(
+                pipeline.pending_need_input() >= 1,
+                "intervening NeedInput token must be preserved"
+            );
+        }
+
+        // Verify post-submit wait actually engaged (>0ms wait calls) and stayed strictly bounded.
+        assert!(
+            mft.event_wait_calls.iter().any(|&w| w > 0),
+            "post-submit wait loop must engage for async 2ms HaveOutput: {:?}",
+            mft.event_wait_calls
+        );
+        assert!(
+            mft.event_wait_calls
+                .iter()
+                .all(|&w| w <= ASYNC_MFT_POST_SUBMIT_WAIT_MS),
+            "post-submit waits must never exceed ASYNC_MFT_POST_SUBMIT_WAIT_MS: {:?}",
             mft.event_wait_calls
         );
     }
