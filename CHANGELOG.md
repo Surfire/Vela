@@ -5,6 +5,29 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-15
+
+> **修复 Windows 检查更新误弹“设置已保存”与 RC 升级漏检 · 统一 Windows/macOS 完整 RC 版本与 Build 号显示 · 升级双语直出 Release Notes 流水线**
+
+### 核心更新（简体中文）
+
+- **Windows Host：彻底修复「立即检查更新」交互与版本比对（#28）**
+  - **不再误弹「设置已保存」**：点击「立即检查更新」不再附带发送 `save_config`，改为直接在 `check_updates` 中携带当前更新通道（通道有变动时静默保存）；点击后立即切换按钮为「检查中…」并显示拉取进度，修复后台自动检查在途时吞掉手动点击结果提示的竞态，完成后清晰弹出「发现新版本 / 当前已是最新版本 / 失败原因」。
+  - **支持精确 `-rc.x` 版本与 Build 号比对**：通过 `windows/build.rs` 与发布流水线在编译期注入带 `-rc.x` 的精确 `VELA_APP_VERSION`（同步写入 Win32 `ProductVersion`）及单调递增的 `VELA_APP_BUILD`，`updater.rs` 全三层路线（GitHub 直连 / 签名 CDN / 签名镜像）全面升级为与 macOS / Android 一致的 `(SemVer, build)` 双重比较，彻底解决 RC 版本误判自己已是正式版而检不到更新的问题。
+  - **界面清晰显示完整版本与构建号**：侧栏与关于页徽章统一显示 `vX.Y.Z (build N)`（如 `v0.7.1 (build 30)` / `v0.7.2-rc.1 (build 31)`）。
+- **macOS Host：全界面清晰显示完整 `-rc.x` 版本与 Build 号（#28）**
+  - 菜单栏顶部版本胶囊禁止截断 `-rc.x` 后缀并补充完整 `build` 悬停提示；设置侧栏、关于页徽章与检查更新结果状态统一展示 `vX.Y.Z (build N)`，本地脚本在精确 `v*` 标签上构建时自动继承完整 tag 版本号。
+- **发布工程：GitHub Release 直出完整双语更新说明（对齐 Lumen 标准）**
+  - 新增 `scripts/render-release-notes.py` 并接入 CI 与 `release.yml` 强制门禁：每次发版自动将 `CHANGELOG.md` 对应版本节完整内嵌至 GitHub Release 正文，并将主题概要同步写入三端 `vela-update-*.json` 的 `notes` 字段，无需再跳转外部文件查阅更新内容；同时更新 `docs/RELEASING.md` 五阶段发版清单并给 `publish` 作业加上串行并发锁。
+
+### Highlights (English)
+
+- **Windows Updater & RC Version Tracking (#28)**: Fixed clicking *Check for Updates* spuriously firing `save_config` (toasting "Settings saved") with no loading state; the button now disables with *Checking…* feedback, passes the selected channel directly on `check_updates`, fixes an in-flight background-check notification drop, and shows an explicit outcome toast. Embedded exact `VELA_RELEASE_VERSION` (preserving `-rc.x`, also written to Win32 `ProductVersion`) and monotonic `VELA_BUILD_NUMBER` at build time, upgrading all three update tiers to `(SemVer, build)` comparison matching macOS and Android.
+- **macOS Full RC & Build Visibility (#28)**: Exposed `CFBundleVersion` (`build`) across Settings sidebar, About badge, and updater status messages, prevented `-rc.x` truncation in the menu bar pill, and made `scripts/build-macos-app.sh` auto-adopt exact `v*` git tags on local builds.
+- **Automated Bilingual Release Notes Pipeline**: Added `scripts/render-release-notes.py` (enforced by CI and `release.yml`) so every GitHub Release body and per-platform `vela-update-*.json` manifest automatically embeds structured bilingual highlights straight from `CHANGELOG.md`, aligned with Lumen's 5-stage releasing workflow.
+
+---
+
 ## [0.7.0] - 2026-12-15
 
 > **触控板手势 2.0 · 全平台手柄直通与虚拟手柄震动反馈 · 跨通道统一 Ed25519 身份 · 全端稳定性与更新可靠性大升级（正式版）**
@@ -36,6 +59,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 根治 macOS 虚拟副屏窗口归位失效与重连抢占窗口、Android 侧边返回手势劫持（#20）；
   - 根治外网 5G + FlClash/Clash TUN 代理下远程锁屏解锁 `RFB early eof`（#21）；
   - 根治国内更新检查被 `gcore.jsdelivr.net` 旧缓存抢跑导致检测不到新版本（#24）。
+
+### Highlights (English)
+
+- **Cross-Platform Gamepad & Virtual Controller with Dual-Motor Rumble**: Added low-latency QUIC Datagram hardware gamepad passthrough (Xbox, PlayStation DualSense/DualShock 4, Switch Pro) and customizable on-screen virtual gamepad with rumble fallback on Android; native macOS Desktop Viewer gamepad passthrough with `GameController` + `CoreHaptics` and driverless userspace `IOUSBHost` Xbox One USB GIP support (#26); and Windows `ViGEmBus` virtual Xbox 360 / DS4 injection with lock/disconnect safety zeroing.
+- **Android Touchpad Gestures 2.0 & Session UX**: Added 3 switchable gesture presets (Apple Native, Chorded Anchor with haptic confirmation, One-Handed Minimal), restored Android 10+ / Chinese ROM edge back gestures (#20), improved narrow-screen dock window switcher, added long-press auto-IME lock, and hardened foreground keepalive + biometric unlock.
+- **Unified Ed25519 Dual-Transport Auth**: Unified client `client_key.der` across LAN/Tailscale/USB mTLS and `iroh` P2P with single-record atomic revocation and automatic legacy backfill, eliminating unexpected 401 re-pairing prompts when roaming across transports.
+- **Key Cross-Platform Fixes**: Fixed macOS discrete mouse-wheel scrolling in Chrome/Chromium/Electron (#23); fixed Windows P2P 67-char fingerprint reconnect corruption (with v0.6.2 auto-healing), auto-start toggle reset, Win-to-Win Service cursor capture, CJK toolbar pill width measurement, and dark WebView2 scrollbars (#19); disabled macOS HEVC Open-GOP CRA frames on Tailscale/WAN (#16); plus all `v0.7.0-rc.1`–`rc.6` fixes (#18 stuck modifiers, #20 virtual display window return, #21 5G+TUN RFB early eof, #24 stale CDN updater race).
 
 ---
 

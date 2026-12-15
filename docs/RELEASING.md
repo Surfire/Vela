@@ -1,63 +1,101 @@
 # 发布与分发指南（Releasing Vela）
 
-Vela 通过统一的 GitHub Actions 流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）与 GitHub Pages 工作流（[`.github/workflows/pages.yml`](../.github/workflows/pages.yml)）完成 **macOS 15+ Apple Silicon**、**Windows 11/10 x64**、**Android 10+ (API 29+) arm64** 三端构建、Ed25519 更新清单签名、国内 `update-feed` 签名源发布、校验和合并、GitHub Release 发布与官网同步。
+Vela 通过统一的 GitHub Actions 流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）、发布说明渲染器（[`scripts/render-release-notes.py`](../scripts/render-release-notes.py)）与 GitHub Pages 工作流（[`.github/workflows/pages.yml`](../.github/workflows/pages.yml)）完成 **macOS 15+ Apple Silicon**、**Windows 11/10 x64**、**Android 10+ (API 29+) arm64** 三端构建、Ed25519 更新清单签名、国内 `update-feed` 签名源发布、校验和合并、**完整双语 GitHub Release 正文直出**、Homebrew Tap 自动同步与官网部署。
+
+> **强制铁律（对齐 Lumen 发布规范）**：
+> 1. 任何 **RC / GA 正式发布**打 tag 推送前，必须先通过全量自动化门禁校验并获得项目维护者明确 **「确认发布」** 授权，禁止未经确认自动打标发布。
+> 2. **禁止含糊模板式 Release 说明**：每个发布版本必须在 [`CHANGELOG.md`](../CHANGELOG.md) 顶部补齐结构化中文 + English Highlights 更新说明；`release.yml` 通过 `scripts/render-release-notes.py --strict` **自动将该版本完整更新内容直接渲染进 GitHub Release 正文与三端 `vela-update-*.json` 的 `notes` 字段**（缺节直接阻断发版），用户无需再跳转查 `CHANGELOG.md`。
 
 ---
 
-## 1. 发布前检查清单（Pre-Release Checklist）
+## 一、三端发版五阶段强门禁 Checklist（每次发版逐项打钩）
 
-在推送正式标签（如 `v0.6.1`）之前，逐项确认：
+### 阶段 1：代码、版本号与单调 Build 号全量对齐（RC & GA 必做）
+- [ ] **全部清单、UI、脚本与测试版本/构建号同步一致**：
+  - `core/Cargo.toml` & `core/Cargo.lock`
+  - `windows/Cargo.toml` & `windows/Cargo.lock`、`windows/installer/vela.iss`、`windows/build.rs`、`windows/ui/index.html`
+  - `scripts/build-macos-app.sh`（`VELA_VERSION` & `VELA_BUILD_NUMBER`）
+  - `macos/Sources/VelaHostCore/VelaUpdater.swift`（`defaultVersion` & `defaultBuild`）及 `VelaHostCoreTests.swift`
+  - `android/app/build.gradle.kts`（`versionName` & `versionCode`）
+  - `packaging/homebrew/Casks/vela.rb`
+  - `site/index.html` & `site/app.js`
+- [ ] **四端自动化门禁全绿**：
+  - Rust Core：`cargo fmt --manifest-path core/Cargo.toml --all --check`、`cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings`、`cargo test --manifest-path core/Cargo.toml --locked --workspace`
+  - macOS：`./scripts/build-rust-macos.sh` + `(cd macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors)`
+  - Windows：`cargo fmt --manifest-path windows/Cargo.toml --check`、`cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings`、`cargo test --manifest-path windows/Cargo.toml --locked` 及 `ISCC.exe windows/installer/vela.iss`
+  - Android：`./scripts/build-rust-android.sh` + `(cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease)`
+- [ ] **涉及桌面 GUI / 音视频 / 手柄 / 输入法交互改动时**，在真实 macOS + Windows + Android 硬件完成端到端实机复测，严格区分「已实现 / 已单测 / CI 已过 / 真机已验」。
 
-1. **三端版本与设计 Token 同步**：确认 `core/Cargo.toml`、`windows/Cargo.toml`、`windows/installer/vela.iss`、`scripts/build-macos-app.sh`、`android/app/build.gradle.kts`、`VelaUpdater.swift`（含 `defaultBuild`）、`packaging/homebrew/Casks/vela.rb`、`windows/ui/index.html` 与 `site/` 一致，且已递增 `versionCode` / `VELA_BUILD_NUMBER`：
-   ```sh
-   python3 -B scripts/check-version-sync.py --strict --tag v0.6.1
-   python3 -B scripts/check-design-tokens.py
-   cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
-   ```
-2. **隐私与凭据红线扫描**：确认零本机路径、IP、私钥、keystore 泄漏：
-   ```sh
-   ./scripts/privacy-scan.sh
-   ```
-3. **全平台自动化测试与 Lint 门禁**：
-   - Rust Core：`cargo fmt --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings`、`cargo test --locked --workspace`
-   - macOS：`./scripts/build-rust-macos.sh` + `(cd macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors)`
-   - Windows：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` 及 `ISCC.exe windows/installer/vela.iss`（在真实 Windows 10/11 MSVC 环境验证）
-   - Android：NDK `cargo clippy --manifest-path core/Cargo.toml -p vela-ffi --locked --target aarch64-linux-android -- -D warnings`、`./scripts/build-rust-android.sh` + `(cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease)`
-4. **文档与官网同步**：更新 `CHANGELOG.md`、`README.md`、`README.en.md` 与 `site/` 版本文案、下载链接及媒体资产，并在浏览器实测浅/深色及中/英文渲染。
+### 阶段 2：Release Notes、文档与官网同步（RC & GA 必做）
+- [ ] **[`CHANGELOG.md`](../CHANGELOG.md)**：在文件顶部新增 `## [<X.Y.Z>] - YYYY-MM-DD`（或 `## [<X.Y.Z-rc.N>] - YYYY-MM-DD`）小节，**必须包含**：
+  - 首行 `> **一句话版本主题概要**`（自动写入三端 `vela-update-*.json` 的 `notes` 字段）；
+  - 按 `Added` / `Fixed` / `Changed` 分类的清晰用户视角中文更新条目（说清解决什么痛点、体感变化是什么，不只堆文件名）；
+  - `### Highlights (English)` 简明英文亮点（GA 正式版必写）。
+- [ ] **本地预览验证 Release 正文渲染无误（0 报错）**：
+  ```sh
+  python3 -B scripts/render-release-notes.py body --changelog CHANGELOG.md --tag v<X.Y.Z> --build <N> --strict
+  ```
+- [ ] **文档与官网同步（GA 正式版）**：核对 [`README.md`](../README.md)、[`README.en.md`](../README.en.md)、[`site/index.html`](../site/index.html) 与 [`site/app.js`](../site/app.js) 版本号、功能亮点和安装文件名全部一致。
+
+### 阶段 3：发版前自动门禁 + 人工确认放行（不可跳过）
+- [ ] 运行全量发版前静态与安全门禁，**0 报错**：
+  ```sh
+  cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
+  python3 -B scripts/check-version-sync.py --strict --tag v<X.Y.Z>
+  python3 -B scripts/render-release-notes.py --self-test
+  python3 -B scripts/render-release-notes.py summary --changelog CHANGELOG.md --tag v<X.Y.Z> --strict
+  python3 -B scripts/check-design-tokens.py
+  python3 -B scripts/check-site-and-ui.py --require-node
+  ./scripts/privacy-scan.sh
+  ```
+- [ ] 将完整改动清单、测试与真机验证状态、Release Notes 预览呈交维护者确认并获得明确授权。
+
+### 阶段 4：合并 PR、避免 `macos-15` 槽位抢占与推送 Tag
+- [ ] 发起 PR 等待四端 CI（`verify-rust`、`verify-macos`、`verify-windows`、`verify-android`）全绿后 Squash 合并至 `main`。
+- [ ] **避免 `macos-15` 槽位抢占**：合并发布 PR 后若需立即打标，先取消该合并提交在 `main` 上重复触发的 `CI` push run（同一棵代码树刚通过 PR 四端 CI，且 `Release` 工作流紧接着会再次执行完整构建与门禁校验），立即释放 `macos-15` Runner 槽位：
+  ```sh
+  gh run list --workflow=ci.yml --branch main --limit 3
+  # 若合并提交触发的 CI 正在 queued/in_progress：
+  gh run cancel <run_id>
+  ```
+- [ ] 在合并后的 `origin/main` 提交上打附注标签并推送，触发 `.github/workflows/release.yml` 与 `.github/workflows/pages.yml`：
+  ```sh
+  git tag -a v<X.Y.Z> -m "Vela v<X.Y.Z> (build <N>)"
+  git push origin v<X.Y.Z>
+  ```
+- [ ] 监控 `Release` 工作流直至 `build-macos`、`build-android`、`build-windows` 与 `publish`（含 Ed25519 `.sig` 签名、`update-feed` 推送、jsDelivr CDN 刷新及 `Surfire/homebrew-tap` 自动同步）全部成功。
+
+### 阶段 5：发版后线上全链路复核（GA 正式版必做）
+- [ ] 核验线上 GitHub Release 页面（`gh release view v<X.Y.Z>`）：
+  - `isDraft == false`、`isPrerelease == false`（RC 为 `true`）；
+  - 正文直接包含完整结构化中英双语更新内容、安装与校验指令，无空洞模板；
+  - 12 个发布资产齐全（macOS `.dmg`/`.zip`、Windows `-setup.exe`/`-portable.zip`、Android `.apk`、3 端 `vela-update-*.json` 及 `.sig`、`SHA256SUMS.txt`）。
+- [ ] 核验 `Surfire/homebrew-tap/Casks/vela.rb` 已自动同步为新版本与真实 `sha256`（必要时顺手同步仓内 `packaging/homebrew/Casks/vela.rb` 保持一致）。
+- [ ] 验证 GitHub Pages（<https://surfire.github.io/Vela/>）已自动更新。
 
 ---
 
-## 2. 触发三平台自动发版
+## 二、三平台发布产物一览
 
-推送 `main` 并确认 CI 全绿后，打签名/附注标签并推送：
-
-```sh
-git tag -a v0.3.0 -m "Vela v0.3.0 (macOS, Windows & Android)"
-git push origin v0.3.0
-```
-
-`Release` 工作流将并行产出以下全部正式附件并自动生成合并的 **`SHA256SUMS.txt`**：
-
-| 平台 | 发布产物 | 签名状态 |
+| 平台 | 发布产物 | 签名与版本注入 |
 | :--- | :--- | :--- |
-| **macOS 15+ (`arm64`)** | `Vela-macos-arm64.dmg`、`Vela-macos-arm64.zip`、`vela-update-macos.json(.sig)` | Path B 社区 Ad-hoc（可搭配 `setup-local-signing.sh` 保留 TCC 权限）或 Path A Developer ID 公证 |
-| **Windows 11/10 (`x64`)** | `Vela-<version>-win64-setup.exe`、`Vela-windows-x64-portable.zip`、`vela-update-windows.json(.sig)` | Inno Setup 6 安装版 + 零残留便携版 |
-| **Android 10+ (`arm64-v8a`)** | `Vela-android-arm64.apk`、`vela-update-android.json(.sig)` | 已配置 Release Keystore 自动通过 `apksigner` 签名校验 |
+| **macOS 15+ (`arm64`)** | `Vela-macos-arm64.dmg`、`Vela-macos-arm64.zip`、`vela-update-macos.json(.sig)` | Path B 社区 Ad-hoc（搭配 `setup-local-signing.sh` 保留 TCC 权限）或 Path A Developer ID 公证；`Info.plist` 注入精确 tag 版本与单调 `CFBundleVersion` |
+| **Windows 11/10 (`x64`)** | `Vela-<version>-win64-setup.exe`、`Vela-windows-x64-portable.zip`、`vela-update-windows.json(.sig)` | Inno Setup 6 安装版 + 零残留便携版；编译期通过 `VELA_RELEASE_VERSION` / `VELA_BUILD_NUMBER` 注入精确 `-rc.x` 版本与单调 build 号至 `vela-win.exe` 与 Win32 `ProductVersion` |
+| **Android 10+ (`arm64-v8a`)** | `Vela-android-arm64.apk`、`vela-update-android.json(.sig)` | Release Keystore 自动通过 `apksigner` 校验；Gradle 注入精确 `versionName` 与单调 `versionCode` |
 
 ---
 
-## 3. 必需与可选签名密钥（GitHub Repository Secrets）
+## 三、必需与可选签名密钥（GitHub Repository Secrets）
 
 | 分组 | Secret 名称 | 说明 |
 | :--- | :--- | :--- |
-| **三端更新清单签名（必需，Fail-Closed）** | `VELA_UPDATE_SIGNING_KEY_PEM` | 脱机 Ed25519 私钥，自动签名三端（或按 `include_windows=false` 过滤后的活动平台）更新清单 `.sig`、推送 `update-feed` 孤儿分支并刷新 jsDelivr CDN；未配置时 `publish` 作业将立即失败以防止发布无 `.sig` 失效清单 |
-| **Android Release 签名（可选，无密钥时退回未签名预发布包）** | `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` | 自动签名 `Vela-android-arm64.apk` 并执行 `apksigner verify`；`VELA_VERSION_CODE` 按 `max(manifest_default, GITHUB_RUN_NUMBER)` 单调递增 |
-| **macOS Path A 公证（可选，无证书时走 Path B 社区 Ad-hoc）** | `APPLE_CERT_P12_BASE64`、`APPLE_CERT_PASSWORD`、`VELA_SIGN_IDENTITY`（及 `APPLE_NOTARY_*`） | 配置后自动切换为 Developer ID 签名与公证（更新清单统一由 `VELA_UPDATE_SIGNING_KEY_PEM` 生成 Ed25519 `.sig`，不再使用旧 `.cms`）；`VELA_BUILD_NUMBER` 按 `max(manifest_default, GITHUB_RUN_NUMBER)` 单调递增 |
-| **Homebrew Tap 自动同步（可选）** | `HOMEBREW_TAP_DEPLOY_KEY`（推荐，永不过期）或 `HOMEBREW_TAP_TOKEN` | 绑定到 `Surfire/homebrew-tap` 的只读/可写 SSH Deploy Key 私钥（或仅授 `Contents: Read and write` 的 Fine-grained PAT）；正式版（非 prerelease）发布后自动校验并更新 `Casks/vela.rb`（未配置时安全跳过）；发版时同步保持仓库内模板 [`packaging/homebrew/Casks/vela.rb`](../packaging/homebrew/Casks/vela.rb) 一致（可用 `ruby -c packaging/homebrew/Casks/vela.rb` 校验） |
+| **三端更新清单签名（必需，Fail-Closed）** | `VELA_UPDATE_SIGNING_KEY_PEM` | 脱机 Ed25519 私钥，自动签名三端更新清单 `.sig`、推送 `update-feed` 分支并刷新 jsDelivr CDN；未配置时 `publish` 作业立即阻断 |
+| **Android Release 签名（可选）** | `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` | 自动签名 `Vela-android-arm64.apk` 并执行 `apksigner verify`；`VELA_VERSION_CODE` 按 `max(manifest_default, GITHUB_RUN_NUMBER)` 单调递增 |
+| **macOS Path A 公证（可选）** | `APPLE_CERT_P12_BASE64`、`APPLE_CERT_PASSWORD`、`VELA_SIGN_IDENTITY`（及 `APPLE_NOTARY_*`） | 配置后自动切换为 Developer ID 签名与 `notarytool` 公证；未配置时走 Path B 社区构建 |
+| **Homebrew Tap 自动同步（可选）** | `HOMEBREW_TAP_DEPLOY_KEY`（推荐）或 `HOMEBREW_TAP_TOKEN` | 正式版（非 prerelease）发布后自动校验并更新 `Surfire/homebrew-tap/Casks/vela.rb` |
 
 ---
 
-## 4. 官网部署（GitHub Pages）
+## 四、官网部署（GitHub Pages）
 
 - 推送 `site/**`、`docs/brand/**`、`.github/workflows/pages.yml` 或发布新 GitHub Release 时，`.github/workflows/pages.yml` 自动打包发布至 <https://surfire.github.io/Vela/>。
-- 首次启用 Pages 时可在仓库 Settings → Pages 选择 **GitHub Actions** 作为构建来源。
