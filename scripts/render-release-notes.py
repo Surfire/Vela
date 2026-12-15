@@ -277,6 +277,7 @@ def main(argv: list[str]) -> int:
     p_sum.add_argument("--tag", required=True)
     p_sum.add_argument("--fallback", default="")
     p_sum.add_argument("--strict", action="store_true")
+    p_sum.add_argument("--output", type=Path, default=None)
 
     p_body = sub.add_parser("body", help="Render the full GitHub Release markdown body.")
     p_body.add_argument("--changelog", type=Path, required=True)
@@ -291,6 +292,8 @@ def main(argv: list[str]) -> int:
     p_body.add_argument("--strict", action="store_true")
     p_body.add_argument("--output", type=Path, default=None)
 
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     args = parser.parse_args(argv)
     if args.self_test:
         run_self_test()
@@ -311,7 +314,11 @@ def main(argv: list[str]) -> int:
 
     if args.cmd == "summary":
         fallback = args.fallback or f"Vela {args.tag}"
-        print(extract_short_summary(changelog_text, args.tag, fallback))
+        summary = extract_short_summary(changelog_text, args.tag, fallback)
+        if args.output:
+            args.output.write_text(summary + "\n", encoding="utf-8")
+        else:
+            print(summary)
         return 0
 
     rendered = render_github_release_body(

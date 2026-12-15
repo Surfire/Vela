@@ -369,10 +369,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
           $version = $tag.TrimStart('v')
-          $notes = if ($env:INPUT_NOTES) {
-            $env:INPUT_NOTES
+          if ($env:INPUT_NOTES) {
+            $notes = $env:INPUT_NOTES
           } else {
-            (python -B scripts/render-release-notes.py summary --changelog CHANGELOG.md --tag $tag --fallback "Vela $tag (Windows 10/11 x64 Native Host)" --strict | Out-String).Trim()
+            $notesFile = Join-Path $env:RUNNER_TEMP "vela-win-notes.txt"
+            python -B scripts/render-release-notes.py summary --changelog CHANGELOG.md --tag $tag --fallback "Vela $tag (Windows 10/11 x64 Native Host)" --strict --output $notesFile
+            $notes = (Get-Content -Raw -Encoding utf8 -Path $notesFile).Trim()
+            Remove-Item -Force -ErrorAction SilentlyContinue $notesFile
           }
 
           New-Item -ItemType Directory -Force -Path windows-dist | Out-Null
