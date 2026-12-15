@@ -176,6 +176,8 @@ import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.ConnectionPathKind
 import app.vela.android.transport.ReconnectBackoff
+import app.vela.android.transport.UsbAutoSwitchPolicy
+import app.vela.android.transport.UsbTransportMode
 import app.vela.android.transport.VelaFileTransferUtils
 import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
@@ -227,6 +229,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -1043,6 +1047,8 @@ internal fun flushActiveGamepadsToNeutralDirect(
 class SessionActivity : FragmentActivity() {
     companion object {
         const val EXTRA_EPHEMERAL_LAN_HINTS = "ephemeral_lan_hints"
+        internal const val ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE"
+        internal const val EXTRA_USB_CONNECTED = "connected"
         internal const val GEOMETRY_RESIZE_DEBOUNCE_MS = 250L
         internal const val UNLOCK_RETRY_WATCHDOG_MS = 5500L
         internal const val MAC_AUTO_BIOMETRIC_DELAY_MS = 180L
@@ -1331,6 +1337,11 @@ class SessionActivity : FragmentActivity() {
     private var connectHostId: String = ""
     private var connectHostName: String = "My Computer"
     private var disconnectReceiverRegistered = false
+    private var usbStateReceiverRegistered = false
+    private var lastUsbConnected = false
+    private var usbAttachEpoch = 0L
+    private var lastAutoSwitchedUsbEpoch = 0L
+    private var usbAutoSwitchJob: Job? = null
 
     private val disconnectReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -1347,6 +1358,28 @@ class SessionActivity : FragmentActivity() {
                         showToast("后台保活配额已到期，返回前台时将自动恢复", 2600L)
                     }
                 }
+            }
+        }
+    }
+
+    private val usbStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_USB_STATE) return
+            val connected = intent.getBooleanExtra(EXTRA_USB_CONNECTED, false)
+            if (isInitialStickyBroadcast) {
+                lastUsbConnected = connected
+                return
+            }
+            val wasConnected = lastUsbConnected
+            lastUsbConnected = connected
+            if (!connected) {
+                usbAutoSwitchJob?.cancel()
+                usbAutoSwitchJob = null
+                return
+            }
+            if (!wasConnected) {
+                val epoch = ++usbAttachEpoch
+                maybeScheduleUsbAutoSwitchProbe(epoch)
             }
         }
     }
@@ -1476,6 +1509,7 @@ class SessionActivity : FragmentActivity() {
         val initialGamepadRumbleIntensity = VelaAppPrefs.getGamepadRumbleIntensity(this)
         val initialGamepadPhoneRumbleFallback = VelaAppPrefs.isGamepadPhoneRumbleFallbackEnabled(this)
         val initialVirtualGamepadConfig = VelaAppPrefs.loadVirtualGamepadConfig(this)
+        val initialUsbTransportMode = VelaAppPrefs.getUsbTransportMode(this)
         val initialPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
         connectHostId = intent.getStringExtra("host_id").orEmpty().trim()
@@ -1553,7 +1587,8 @@ class SessionActivity : FragmentActivity() {
             gamepadSwapNintendoButtons = initialGamepadSwapNintendo,
             gamepadRumbleEnabled = initialGamepadRumbleEnabled,
             gamepadRumbleIntensity = initialGamepadRumbleIntensity,
-            gamepadPhoneRumbleFallback = initialGamepadPhoneRumbleFallback
+            gamepadPhoneRumbleFallback = initialGamepadPhoneRumbleFallback,
+            usbTransportMode = initialUsbTransportMode
         )
         refreshHostSummaries()
 
@@ -1612,6 +1647,15 @@ class SessionActivity : FragmentActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         disconnectReceiverRegistered = true
+
+        val initialUsbState = ContextCompat.registerReceiver(
+            this,
+            usbStateReceiver,
+            IntentFilter(ACTION_USB_STATE),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        lastUsbConnected = initialUsbState?.getBooleanExtra(EXTRA_USB_CONNECTED, false) ?: false
+        usbStateReceiverRegistered = true
 
         onBackPressedDispatcher.addCallback(
             this,
@@ -1865,7 +1909,13 @@ class SessionActivity : FragmentActivity() {
         }
         val p2pEnabled = VelaAppPrefs.isP2pEnabled(this@SessionActivity)
         val customRelayUrl = VelaAppPrefs.getCustomRelayUrl(this@SessionActivity)
+        val usbMode = VelaAppPrefs.getUsbTransportMode(this@SessionActivity)
         val endpoints = slot.spec.connectEndpoints
+        val (effectiveEndpoints, effectiveP2pEnabled) = UsbAutoSwitchPolicy.resolveConnectInputs(
+            mode = usbMode,
+            endpoints = endpoints,
+            p2pEnabled = p2pEnabled
+        )
         val port = slot.spec.port
         refreshHostSummaries()
 
@@ -1907,12 +1957,13 @@ class SessionActivity : FragmentActivity() {
                 return@launch
             }
             val ok = nativeClient.connectEx(
-                endpoints = endpoints,
+                endpoints = effectiveEndpoints,
                 pinnedFingerprint = effectiveFp,
                 p2pEndpointId = effectiveP2pId,
-                p2pEnabled = p2pEnabled,
+                p2pEnabled = effectiveP2pEnabled,
                 customRelayUrl = customRelayUrl,
-                callback = SlotNativeCallback(hostId, generation)
+                callback = SlotNativeCallback(hostId, generation),
+                usbTransportMode = usbMode
             )
             if (!ok) {
                 mainHandler.post {
@@ -1922,15 +1973,24 @@ class SessionActivity : FragmentActivity() {
                     if (isAutoReconnect) {
                         scheduleAutoReconnectForSlot(hostId)
                     } else {
+                        val usbOnlyFailure = usbMode == UsbTransportMode.USB_ONLY
+                        val failureText = if (usbOnlyFailure) {
+                            UsbAutoSwitchPolicy.USB_ONLY_CONNECT_FAILED_MESSAGE
+                        } else {
+                            "连接失败：请确认电脑已运行 Vela Host (UDP $port)"
+                        }
                         slot.status = HostSlotStatus.DISCONNECTED
                         slot.reconnectExhausted = true
-                        slot.statusText = "连接失败：请确认电脑已运行 Vela Host (UDP $port)"
+                        slot.statusText = failureText
                         persistHostMetadataAsync(
                             hostId = hostId,
                             lastSessionOutcome = HomeHostHierarchy.OUTCOME_OFFLINE
                         )
                         if (sessionHub.isActive(hostId)) {
-                            sessionStore.onInitialConnectFailed(port)
+                            sessionStore.onInitialConnectFailed(
+                                port = port,
+                                overrideStatusText = if (usbOnlyFailure) failureText else null
+                            )
                         }
                         refreshHostSummaries()
                         updateForegroundServiceNotification()
@@ -2004,6 +2064,68 @@ class SessionActivity : FragmentActivity() {
         activeSlot.statusText = "正在重新连接…"
         sessionStore.onManualReconnectStarted()
         initiateConnectForSlot(activeSlot.hostId, isAutoReconnect = false)
+    }
+
+    private fun maybeScheduleUsbAutoSwitchProbe(epoch: Long) {
+        if (intentionalDisconnect || isDestroyed || isFinishing) return
+        val state = sessionStore.current
+        val currentPath = ConnectionPathClassifier.classify(state.connectedAddr)
+        if (!UsbAutoSwitchPolicy.shouldAutoSwitchToUsb(
+                mode = state.usbTransportMode,
+                isConnected = state.isConnected,
+                currentPathKind = currentPath,
+                remoteScreenLocked = isMacLocked,
+                attachEpoch = epoch,
+                lastAutoSwitchedEpoch = lastAutoSwitchedUsbEpoch
+            )
+        ) {
+            return
+        }
+        usbAutoSwitchJob?.cancel()
+        usbAutoSwitchJob = lifecycleScope.launch(Dispatchers.IO) {
+            var elapsedMs = 0L
+            for (targetDelayMs in UsbAutoSwitchPolicy.USB_PROBE_DELAYS_MS) {
+                val waitMs = (targetDelayMs - elapsedMs).coerceAtLeast(0L)
+                if (waitMs > 0L) {
+                    delay(waitMs)
+                }
+                elapsedMs = targetDelayMs
+                if (!isActive || intentionalDisconnect || isDestroyed || isFinishing) return@launch
+                if (probeUsbAdbBridgePort()) {
+                    withContext(Dispatchers.Main) {
+                        if (intentionalDisconnect || isDestroyed || isFinishing) return@withContext
+                        val latest = sessionStore.current
+                        val latestPath = ConnectionPathClassifier.classify(latest.connectedAddr)
+                        if (UsbAutoSwitchPolicy.shouldAutoSwitchToUsb(
+                                mode = latest.usbTransportMode,
+                                isConnected = latest.isConnected,
+                                currentPathKind = latestPath,
+                                remoteScreenLocked = isMacLocked,
+                                attachEpoch = epoch,
+                                lastAutoSwitchedEpoch = lastAutoSwitchedUsbEpoch
+                            )
+                        ) {
+                            lastAutoSwitchedUsbEpoch = epoch
+                            showToast("检测到 USB 有线通道（ADB），正在切换至有线直连", 2400L)
+                            retryManualReconnect()
+                        }
+                    }
+                    return@launch
+                }
+            }
+        }
+    }
+
+    private fun probeUsbAdbBridgePort(
+        port: Int = UsbAutoSwitchPolicy.USB_ADB_BRIDGE_PORT,
+        timeoutMs: Int = 150
+    ): Boolean = try {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress("127.0.0.1", port), timeoutMs)
+            true
+        }
+    } catch (_: Throwable) {
+        false
     }
 
     private fun startSessionForegroundService(remoteAddr: String) {
@@ -5427,6 +5549,24 @@ class SessionActivity : FragmentActivity() {
                 onRetryReconnect = {
                     sessionStore.setShowMoreSheet(false)
                     retryManualReconnect()
+                },
+                onSelectUsbTransportMode = { mode ->
+                    VelaAppPrefs.setUsbTransportMode(this@SessionActivity, mode)
+                    sessionStore.setUsbTransportMode(mode)
+                    val state = sessionStore.current
+                    val currentPathKind = ConnectionPathClassifier.classify(state.connectedAddr)
+                    if (UsbAutoSwitchPolicy.shouldReconnectAfterModeChange(
+                            newMode = mode,
+                            isConnected = state.isConnected,
+                            currentPathKind = currentPathKind
+                        )
+                    ) {
+                        sessionStore.setShowMoreSheet(false)
+                        showToast("已切换为${mode.shortLabel}，正在重连…", 2000L)
+                        retryManualReconnect()
+                    } else {
+                        showToast("传输模式：${mode.shortLabel}", 1600L)
+                    }
                 },
                 onOpenQuickSwitcher = {
                     sessionStore.setShowMoreSheet(false)
@@ -9726,6 +9866,15 @@ class SessionActivity : FragmentActivity() {
         audioPlayer = null
         fileTransferRegistry.cleanupAll()
         heldHardwareInput.clear()
+        usbAutoSwitchJob?.cancel()
+        usbAutoSwitchJob = null
+        if (usbStateReceiverRegistered) {
+            usbStateReceiverRegistered = false
+            try {
+                unregisterReceiver(usbStateReceiver)
+            } catch (_: Throwable) {
+            }
+        }
         if (disconnectReceiverRegistered) {
             disconnectReceiverRegistered = false
             try {

@@ -8,6 +8,7 @@ import app.vela.android.input.GesturePreset
 import app.vela.android.input.HardwareGamepadConfig
 import app.vela.android.input.ThreeFingerRole
 import app.vela.android.input.TouchpadTuningConfig
+import app.vela.android.transport.UsbTransportMode
 import app.vela.android.ui.VirtualGamepadConfig
 
 /**
@@ -25,6 +26,7 @@ data class HomePreferencesSnapshot(
     val autoAcceptFilesEnabled: Boolean = VelaAppPrefs.DEFAULT_AUTO_ACCEPT_FILES,
     val p2pEnabled: Boolean = VelaAppPrefs.DEFAULT_P2P_ENABLED,
     val customRelayUrl: String = VelaAppPrefs.DEFAULT_CUSTOM_RELAY_URL,
+    val usbTransportMode: UsbTransportMode = VelaAppPrefs.DEFAULT_USB_TRANSPORT_MODE,
     val updateChannelKey: String = "stable",
     val preferredRefreshHz: Int = VelaAppPrefs.DEFAULT_PREFERRED_REFRESH_HZ,
     val videoColorMode: String = VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE,
@@ -45,6 +47,7 @@ object VelaAppPrefs {
     private const val KEY_CLIPBOARD_SYNC_ENABLED = "clipboard_sync_enabled"
     private const val KEY_P2P_ENABLED = "p2p_enabled"
     private const val KEY_CUSTOM_RELAY_URL = "custom_relay_url"
+    private const val KEY_USB_TRANSPORT_MODE = "usb_transport_mode"
     private const val KEY_UPDATE_CHANNEL = "update_channel"
     private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
     private const val KEY_PREFERRED_REFRESH_HZ = "preferred_refresh_hz"
@@ -79,6 +82,7 @@ object VelaAppPrefs {
     const val DEFAULT_CLIPBOARD_SYNC_ENABLED: Boolean = true
     const val DEFAULT_P2P_ENABLED: Boolean = true
     const val DEFAULT_CUSTOM_RELAY_URL: String = ""
+    val DEFAULT_USB_TRANSPORT_MODE: UsbTransportMode = UsbTransportMode.AUTO
     const val DEFAULT_PREFERRED_REFRESH_HZ: Int = 0
     const val DEFAULT_TABLET_DISPLAY_PLACEMENT: String = "right"
     const val DEFAULT_PHONE_DISPLAY_PLACEMENT: String = "corner"
@@ -239,6 +243,21 @@ object VelaAppPrefs {
 
     fun setCustomRelayUrl(context: Context, url: String) =
         setCustomRelayUrl(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), url)
+
+    internal fun getUsbTransportMode(prefs: SharedPreferences): UsbTransportMode =
+        UsbTransportMode.fromPrefKey(
+            prefs.getString(KEY_USB_TRANSPORT_MODE, DEFAULT_USB_TRANSPORT_MODE.prefKey)
+        )
+
+    internal fun setUsbTransportMode(prefs: SharedPreferences, mode: UsbTransportMode) {
+        prefs.edit().putString(KEY_USB_TRANSPORT_MODE, mode.prefKey).apply()
+    }
+
+    fun getUsbTransportMode(context: Context): UsbTransportMode =
+        getUsbTransportMode(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setUsbTransportMode(context: Context, mode: UsbTransportMode) =
+        setUsbTransportMode(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), mode)
 
     fun loadUpdateChannelKey(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -541,6 +560,7 @@ object VelaAppPrefs {
             autoAcceptFilesEnabled = isAutoAcceptFilesEnabled(prefs),
             p2pEnabled = isP2pEnabled(prefs),
             customRelayUrl = getCustomRelayUrl(prefs),
+            usbTransportMode = getUsbTransportMode(prefs),
             updateChannelKey = prefs.getString(KEY_UPDATE_CHANNEL, "stable") ?: "stable",
             preferredRefreshHz = getPreferredRefreshHz(prefs),
             videoColorMode = getVideoColorMode(prefs),

@@ -4,6 +4,7 @@ import app.vela.android.input.GamepadEmulationMode
 import app.vela.android.input.TouchpadTuningConfig
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.service.KeepaliveHealthStatus
+import app.vela.android.transport.UsbTransportMode
 import app.vela.android.ui.VirtualGamepadConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -92,7 +93,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         gamepadSwapNintendoButtons: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_SWAP_NINTENDO_BUTTONS,
         gamepadRumbleEnabled: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_ENABLED,
         gamepadRumbleIntensity: Float = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_INTENSITY,
-        gamepadPhoneRumbleFallback: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK
+        gamepadPhoneRumbleFallback: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK,
+        usbTransportMode: UsbTransportMode = VelaAppPrefs.DEFAULT_USB_TRANSPORT_MODE
     ) {
         rttWindow.reset()
         _state.update {
@@ -119,7 +121,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 gamepadSwapNintendoButtons = gamepadSwapNintendoButtons,
                 gamepadRumbleEnabled = gamepadRumbleEnabled,
                 gamepadRumbleIntensity = VelaAppPrefs.sanitizeGamepadRumbleIntensity(gamepadRumbleIntensity),
-                gamepadPhoneRumbleFallback = gamepadPhoneRumbleFallback
+                gamepadPhoneRumbleFallback = gamepadPhoneRumbleFallback,
+                usbTransportMode = usbTransportMode
             )
         }
     }
@@ -138,7 +141,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
-    fun onInitialConnectFailed(port: Int) {
+    fun onInitialConnectFailed(port: Int, overrideStatusText: String? = null) {
         _state.update {
             it.copy(
                 isConnected = false,
@@ -147,10 +150,10 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 waitingForFrameRecovery = false,
                 isReconnecting = false,
                 reconnectExhausted = true,
-                statusText = if (it.lastError.isEmpty()) {
-                    "连接失败：请确认电脑已运行 Vela Host (UDP $port)"
-                } else {
-                    it.statusText
+                statusText = when {
+                    !overrideStatusText.isNullOrBlank() -> overrideStatusText
+                    it.lastError.isEmpty() -> "连接失败：请确认电脑已运行 Vela Host (UDP $port)"
+                    else -> it.statusText
                 }
             )
         }
@@ -644,6 +647,12 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
 
     fun setRemoteAudioEnabled(enabled: Boolean) {
         _state.update { it.copy(remoteAudioEnabled = enabled) }
+    }
+
+    fun setUsbTransportMode(mode: UsbTransportMode) {
+        _state.update {
+            if (it.usbTransportMode == mode) it else it.copy(usbTransportMode = mode)
+        }
     }
 
     fun setMicStreamingEnabled(enabled: Boolean) {

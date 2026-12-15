@@ -86,6 +86,7 @@ import app.vela.android.session.SessionUiState
 import app.vela.android.session.StreamHealthKind
 import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.transport.ConnectionPathClassifier
+import app.vela.android.transport.UsbTransportMode
 import app.vela.android.transport.VelaFileTransferUtils
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -924,6 +925,7 @@ fun SessionMoreSheetContent(
     maxPanelRefreshHz: Int,
     onRequestKeyframe: () -> Unit = {},
     onRetryReconnect: () -> Unit = {},
+    onSelectUsbTransportMode: (UsbTransportMode) -> Unit = {},
     onOpenQuickSwitcher: () -> Unit = {},
     onToggleVoice: () -> Unit = {},
     onOpenWindowsOverview: () -> Unit = {},
@@ -1118,6 +1120,47 @@ fun SessionMoreSheetContent(
                                 color = VelaColors.AccentCyan,
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                             )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    UsbTransportMode.entries.forEach { mode ->
+                        val selected = uiState.usbTransportMode == mode
+                        Surface(
+                            color = if (selected) {
+                                VelaColors.AccentCyan.copy(alpha = 0.22f)
+                            } else {
+                                VelaColors.OledBlack.copy(alpha = 0.45f)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) VelaColors.AccentCyan.copy(alpha = 0.65f) else VelaColors.Hairline
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSelectUsbTransportMode(mode) }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.shortLabel,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) VelaColors.TextPrimary else VelaColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
