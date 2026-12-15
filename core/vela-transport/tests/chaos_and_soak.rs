@@ -69,8 +69,8 @@ impl FrameIntegrityTemplates {
         let mut banks = Vec::with_capacity(Self::BANK_COUNT);
         for _ in 0..Self::BANK_COUNT {
             let mut buf = vec![0u8; Self::MAX_FRAME_LEN];
-            for chunk in buf.chunks_exact_mut(8) {
-                chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+            for offset in (0..Self::MAX_FRAME_LEN).step_by(8) {
+                buf[offset..offset + 8].copy_from_slice(&rng.next_u64().to_le_bytes());
             }
             banks.push(buf);
         }

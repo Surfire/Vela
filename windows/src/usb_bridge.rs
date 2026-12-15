@@ -651,33 +651,33 @@ set \"LOG_FILE=%STATE_DIR%\\calls.log\"\r\n\
 >>\"%LOG_FILE%\" echo %*\r\n\
 set \"MODE=\"\r\n\
 if exist \"%MODE_FILE%\" set /p MODE=<\"%MODE_FILE%\"\r\n\
-if \"%~1\"==\"devices\" (\r\n\
-    if \"%MODE%\"==\"devices_error\" (\r\n\
-        >&2 echo adb: error: daemon not running on tcp:5037\r\n\
-        exit /b 1\r\n\
-    )\r\n\
-    echo List of devices attached\r\n\
-    echo 192.168.1.99:5555 device\r\n\
-    if \"%MODE%\"==\"unauthorized\" echo FAKEUSB001 unauthorized\r\n\
-    if \"%MODE%\"==\"device\" echo FAKEUSB001 device\r\n\
-    if \"%MODE%\"==\"reverse_list_error\" echo FAKEUSB001 device\r\n\
-    if \"%MODE%\"==\"offline\" echo FAKEUSB001 offline\r\n\
-    exit /b 0\r\n\
-)\r\n\
-if \"%~1\"==\"-s\" if \"%~3\"==\"reverse\" if \"%~4\"==\"--list\" (\r\n\
-    if \"%MODE%\"==\"reverse_list_error\" (\r\n\
-        >&2 echo adb: error: device '%~2' not found\r\n\
-        exit /b 1\r\n\
-    )\r\n\
-    if exist \"%REV_FILE%\" type \"%REV_FILE%\"\r\n\
-    exit /b 0\r\n\
-)\r\n\
-if \"%~1\"==\"-s\" if \"%~3\"==\"reverse\" (\r\n\
-    >\"%REV_FILE%\" echo UsbFfs %~4 %~5\r\n\
-    exit /b 0\r\n\
-)\r\n\
+if \"%~1\"==\"devices\" goto :cmd_devices\r\n\
+if \"%~1\"==\"-s\" if \"%~3\"==\"reverse\" if \"%~4\"==\"--list\" goto :cmd_rev_list\r\n\
+if \"%~1\"==\"-s\" if \"%~3\"==\"reverse\" goto :cmd_rev_set\r\n\
 >&2 echo adb: unsupported args: %*\r\n\
-exit /b 1\r\n"
+exit 1\r\n\
+:cmd_devices\r\n\
+if \"%MODE%\"==\"devices_error\" goto :err_devices\r\n\
+echo List of devices attached\r\n\
+echo 192.168.1.99:5555 device\r\n\
+if \"%MODE%\"==\"unauthorized\" echo FAKEUSB001 unauthorized\r\n\
+if \"%MODE%\"==\"device\" echo FAKEUSB001 device\r\n\
+if \"%MODE%\"==\"reverse_list_error\" echo FAKEUSB001 device\r\n\
+if \"%MODE%\"==\"offline\" echo FAKEUSB001 offline\r\n\
+exit 0\r\n\
+:err_devices\r\n\
+>&2 echo adb: error: daemon not running on tcp:5037\r\n\
+exit 1\r\n\
+:cmd_rev_list\r\n\
+if \"%MODE%\"==\"reverse_list_error\" goto :err_rev_list\r\n\
+if exist \"%REV_FILE%\" type \"%REV_FILE%\"\r\n\
+exit 0\r\n\
+:err_rev_list\r\n\
+>&2 echo adb: error: device '%~2' not found\r\n\
+exit 1\r\n\
+:cmd_rev_set\r\n\
+>\"%REV_FILE%\" echo UsbFfs %~4 %~5\r\n\
+exit 0\r\n"
         );
         std::fs::write(&script_path, script).unwrap();
         script_path
