@@ -5,6 +5,30 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.3] - 2026-12-15
+
+> **彻底修复 macOS 27 后台 AX 误操作本进程窗口崩溃 · 串流/手柄畅玩自动防 Mac 熄屏与防降频 · Windows DXGI 内核事件驱动零盲睡采集与 NVENC 同拍即时出帧大幅降延迟消抖动**
+
+### 核心更新（简体中文）
+
+- **macOS Host：根治 macOS 27 `app.vela.ax.serial` 后台线程主线程断言崩溃（`EXC_BREAKPOINT`）**
+  - **根因修复**：当 `VelaHost` 同进程身兼 Host 与桌面观看器时，后台 AX 队列对本进程自身全屏窗口调用 `AXUIElementSetAttributeValue` 会触发 `HIServices` 进程内短路，直接在后台线程执行 AppKit 退出全屏，从而触发 macOS 27 `NSWMWindowCoordinator: Must only be used from the main thread` 闪退。
+  - **全入口本进程拦截**：全面审计 `InputAndAXEngine` 与 `WindowOrchestrator` 所有窗口枚举、拉取、自适应重排、归位、焦点切换与全局 AX 查询入口，严格排除并拦截本进程（`selfPid`）窗口与后台进程内 AX 调用，同时保持 80ms 熔断超时与单座位专注仲裁纪律不变。
+- **macOS Desktop Viewer：串流与手柄游玩自动防止 Mac 熄屏及 App Nap 降频**
+  - 新增 `VelaViewerDisplaySleepAssertion` 生命周期协调器：只要存在已连接的远程串流会话且观看器窗口处于可见（未最小化、未关闭）状态，即持有系统原生 `ProcessInfo.beginActivity([.idleDisplaySleepDisabled, .latencyCritical])`——既彻底解决纯 Xbox/PS5 手柄畅玩 10 分钟后 Mac 自动黑屏的问题，又禁用 App Nap 定时器合并以保障 250Hz 手柄与解码低抖动；断连、最小化或关窗后立即释放，零省电负担。
+- **Windows Host：游戏串流大幅降低采集/编码延迟并消除帧节奏抖动**
+  - **DXGI 内核事件驱动唤醒**：将 `IDXGIOutputDuplication::AcquireNextFrame` 从 `0ms` 非阻塞轮询 + `8ms` 盲睡升级为有界内核事件等待（稳态 `8ms`、首帧 `16ms`、编码器有待取帧时 `0ms`），游戏交帧 `<0.2ms` 瞬间唤醒采集且桌面静止 `0% CPU`；超时无新帧时不再叠加二次 8ms 盲睡，消除 30–60fps 游戏与 8ms 轮询的拍频抖动，同时保持 144Hz→60fps 零漂移精确限帧。
+  - **NVENC 异步硬件编码同拍即时出帧**：修复 `mf_encoder.rs` 在 NVENC 流水线 `pending_need_input >= 1` 时跳过提交后等待导致编码完成帧多憋半帧到一帧的问题，改为有界事件循环（`<= 4ms`）跨越中间 `NeedInput` 事件第一时间取出 `HaveOutput` 发走，将编码滞留压至最低。
+  - **局域网起播即高码率 + 服务心跳抗冲突重试**：私网局域网非 USB 会话初始码率由 `20 Mbps` 提升至 `35 Mbps`（USB 环回保持 `45 Mbps`、公网/Tailscale 保持 `20 Mbps`），刚连上虚拟副屏即刻高清；`service-state.json` 的 `MoveFileExW` 原子替换增加对短暂 `0x80070005`/`0x80070020` 读锁冲突的 5×10ms 有界重试。
+
+### Highlights (English)
+
+- **macOS Host: Fix macOS 27 Background AX Main-Thread Crash (`EXC_BREAKPOINT`)**: Audited all `AXUIElement` and window-management entry points across `InputAndAXEngine` and `WindowOrchestrator` to strictly exclude and short-circuit self-PID (`VelaHost`) windows and in-process background AX calls on `app.vela.ax.serial`, eliminating the macOS 27 `NSWMWindowCoordinator: Must only be used from the main thread` crash while preserving 80ms timeouts.
+- **macOS Desktop Viewer: Automatic Display Keep-Awake & Latency-Critical Activity**: Added `VelaViewerDisplaySleepAssertion` holding `ProcessInfo.beginActivity([.idleDisplaySleepDisabled, .latencyCritical])` whenever a connected streaming session has a visible (non-minimized, non-closed) viewer window — preventing macOS display sleep during pure USB/Bluetooth gamepad play and disabling App Nap timer coalescing, while releasing cleanly on disconnect, minimize, or close.
+- **Windows Host: Event-Driven DXGI Capture, Same-Tick NVENC Drain & Fast LAN Start**: Upgraded DXGI Desktop Duplication from `0ms` polling + `8ms` blind sleep to kernel-event `AcquireNextFrame(wait_ms = 8)` (skipping redundant pacer sleeps on timeout while keeping drift-free `target_fps` pacing); fixed `AsyncMftPipeline` skipping post-submit `HaveOutput` waits when NVENC has `pending_need_input >= 1`; raised private-LAN initial bitrate to `35 Mbps` (keeping `45 Mbps` USB loopback and `20 Mbps` WAN/Tailscale); and added bounded transient `0x80070005`/`0x80070020` retries on `service-state.json` atomic replacement.
+
+---
+
 ## [0.7.2] - 2026-12-15
 
 > **彻底修复 macOS 初版 Xbox One 有线手柄（`045e:02d1`）重新插拔或休眠唤醒后处于未配置状态、无法被 Vela 识别的问题**
