@@ -1411,4 +1411,282 @@ class VelaUpdateCheckerTest {
         assertTrue(mirrorRescuesStaleCdn.isSuccess)
         assertEquals("0.7.0-rc.5", mirrorRescuesStaleCdn.getOrNull()?.version)
     }
+
+    @Test
+    fun loopbackServerSocketStaleCdnRaceEnforcesNoCacheFresherVersionAndSecurityFailClosed() =
+        kotlinx.coroutines.runBlocking {
+            val sha = "d".repeat(64)
+            fun manifestBytes(ver: String, code: Int): ByteArray = """
+                {
+                  "version": "$ver",
+                  "version_code": $code,
+                  "url": "https://github.com/Surfire/Vela/releases/download/v$ver/Vela-android-arm64.apk",
+                  "sha256": "$sha",
+                  "notes": "Loopback release $ver ($code)",
+                  "min_sdk": 29
+                }
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+
+            val rc2Manifest = manifestBytes("0.7.0-rc.2", 23)
+            val rc41Manifest = manifestBytes("0.7.4-rc.2", 41)
+            val rc42Manifest = manifestBytes("0.7.4-rc.2", 42)
+            val stable074Manifest = manifestBytes("0.7.4", 45)
+            val validSig = "loopback-valid-sig".toByteArray(Charsets.UTF_8)
+            val badSig = "loopback-tampered-sig".toByteArray(Charsets.UTF_8)
+
+            val directFresherUrl =
+                "https://github.com/Surfire/Vela/releases/download/v0.7.4-rc.2/vela-update-android.json"
+            val releasesApiJson = """
+                [
+                  {
+                    "tag_name": "v0.7.4-rc.2",
+                    "draft": false,
+                    "prerelease": true,
+                    "assets": [
+                      {"name": "vela-update-android.json", "browser_download_url": "$directFresherUrl"}
+                    ]
+                  }
+                ]
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+
+            data class LoopbackRoute(
+                val status: Int,
+                val body: ByteArray,
+                val delayMs: Long = 0L
+            )
+
+            val activeRoutes = java.util.concurrent.ConcurrentHashMap<String, LoopbackRoute>()
+            val observedCacheControls = java.util.concurrent.CopyOnWriteArrayList<Pair<String, String?>>()
+
+            val server = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+            val pool = java.util.concurrent.Executors.newCachedThreadPool()
+            val acceptThread = Thread {
+                while (!server.isClosed) {
+                    val sock = try {
+                        server.accept()
+                    } catch (_: Throwable) {
+                        break
+                    }
+                    pool.execute {
+                        sock.use { s ->
+                            val reader = s.getInputStream().bufferedReader(Charsets.US_ASCII)
+                            val reqLine = reader.readLine() ?: return@execute
+                            val path = reqLine.split(" ").getOrNull(1) ?: "/"
+                            var cacheControl: String? = null
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                                val colon = line.indexOf(':')
+                                if (colon > 0) {
+                                    val name = line.substring(0, colon).trim().lowercase()
+                                    if (name == "cache-control") {
+                                        cacheControl = line.substring(colon + 1).trim()
+                                    }
+                                }
+                            }
+                            observedCacheControls.add(path to cacheControl)
+
+                            val route = activeRoutes[path]
+                            val out = s.getOutputStream()
+                            if (route == null) {
+                                val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                out.write(resp.toByteArray(Charsets.US_ASCII))
+                                out.flush()
+                                return@execute
+                            }
+                            if (route.delayMs > 0L) {
+                                try {
+                                    Thread.sleep(route.delayMs)
+                                } catch (_: InterruptedException) {
+                                    return@execute
+                                }
+                            }
+                            val statusText = when (route.status) {
+                                200 -> "OK"
+                                503 -> "Service Unavailable"
+                                else -> "Error"
+                            }
+                            val header =
+                                "HTTP/1.1 ${route.status} $statusText\r\nContent-Length: ${route.body.size}\r\nConnection: close\r\n\r\n"
+                            try {
+                                out.write(header.toByteArray(Charsets.US_ASCII))
+                                out.write(route.body)
+                                out.flush()
+                            } catch (_: Throwable) {
+                                // Client cancelled/disconnected after winner resolved.
+                            }
+                        }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val httpGetBytesMethod = VelaUpdateChecker::class.java.getDeclaredMethod(
+                "httpGetBytes",
+                String::class.java,
+                String::class.java,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                kotlin.jvm.functions.Function1::class.java,
+                kotlin.jvm.functions.Function1::class.java
+            ).apply { isAccessible = true }
+
+            val port = server.localPort
+            val fastlyBase = VelaUpdateChecker.UPDATE_FEED_CDN_BASES[0]
+            val cdnBase = VelaUpdateChecker.UPDATE_FEED_CDN_BASES[1]
+
+            fun loopbackRouteFor(url: String): String? = when (url) {
+                VelaUpdateChecker.RELEASES_API_URL -> "/direct/releases"
+                directFresherUrl -> "/direct/manifest.json"
+                "$directFresherUrl.sig" -> "/direct/manifest.json.sig"
+                "${fastlyBase}android-prerelease.json" -> "/cdn-fastly/android-prerelease.json"
+                "${fastlyBase}android-prerelease.json.sig" -> "/cdn-fastly/android-prerelease.json.sig"
+                "${cdnBase}android-prerelease.json" -> "/cdn-jsdelivr/android-prerelease.json"
+                "${cdnBase}android-prerelease.json.sig" -> "/cdn-jsdelivr/android-prerelease.json.sig"
+                else -> null
+            }
+
+            val loopbackFetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, ua, accept, allow404, maxBytes, validator ->
+                assertTrue("Production allowlist validator must accept $url", validator(url))
+                val routePath = loopbackRouteFor(url) ?: return@UpdateHttpBytesFetcher null
+                val localUrl = "http://127.0.0.1:$port$routePath"
+                val loopbackValidator: (String) -> Boolean = { it.startsWith("http://127.0.0.1:$port/") }
+                try {
+                    httpGetBytesMethod.invoke(
+                        VelaUpdateChecker,
+                        localUrl,
+                        ua,
+                        accept,
+                        allow404,
+                        maxBytes,
+                        3_000,
+                        3_000,
+                        null,
+                        loopbackValidator
+                    ) as ByteArray?
+                } catch (ite: java.lang.reflect.InvocationTargetException) {
+                    throw ite.targetException
+                }
+            }
+
+            try {
+                // 1. Fast (<5ms) stale CDN (0.7.0-rc.2 / vc 23 <= installed 0.7.4-rc.1 / vc 40) vs
+                //    slower (120ms) authoritative Direct GitHub (0.7.4-rc.2 / vc 42): fresher Direct MUST win.
+                activeRoutes.clear()
+                observedCacheControls.clear()
+                activeRoutes["/cdn-fastly/android-prerelease.json"] = LoopbackRoute(200, rc2Manifest, 0L)
+                activeRoutes["/cdn-fastly/android-prerelease.json.sig"] = LoopbackRoute(200, validSig, 0L)
+                activeRoutes["/cdn-jsdelivr/android-prerelease.json"] = LoopbackRoute(200, rc2Manifest, 0L)
+                activeRoutes["/cdn-jsdelivr/android-prerelease.json.sig"] = LoopbackRoute(200, validSig, 0L)
+                activeRoutes["/direct/releases"] = LoopbackRoute(200, releasesApiJson, 120L)
+                activeRoutes["/direct/manifest.json"] = LoopbackRoute(200, rc42Manifest, 0L)
+                activeRoutes["/direct/manifest.json.sig"] = LoopbackRoute(200, validSig, 0L)
+
+                val directRes = VelaUpdateChecker.checkForUpdateInternal(
+                    channel = VelaUpdateChannel.PRERELEASE,
+                    currentVersion = "0.7.4-rc.1",
+                    currentVersionCode = 40,
+                    deviceSdk = 34,
+                    fetcher = loopbackFetcher,
+                    nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "loopback-valid-sig" },
+                    preferCdnRace = true,
+                    cdnFreshnessGraceMs = 450L,
+                    staleDirectWaitMs = 800L
+                )
+                assertTrue("Expected fresher Direct release to succeed: $directRes", directRes.isSuccess)
+                assertEquals("0.7.4-rc.2", directRes.getOrNull()?.version)
+                assertEquals(42, directRes.getOrNull()?.versionCode)
+                assertTrue("Expected real loopback HTTP requests to be recorded", observedCacheControls.isNotEmpty())
+                for ((reqPath, ccHeader) in observedCacheControls) {
+                    assertEquals(
+                        "HTTP fetch for $reqPath must send Cache-Control: no-cache",
+                        "no-cache",
+                        ccHeader?.lowercase()
+                    )
+                }
+
+                // 2. Direct blocked (HTTP 503) + fast (<5ms) CDN #1 returning (0.7.4-rc.2, vc 41) vs
+                //    slower (120ms) sibling CDN #2 returning same SemVer higher versionCode (0.7.4-rc.2, vc 42):
+                //    higher (SemVer, versionCode) MUST win!
+                activeRoutes.clear()
+                activeRoutes["/direct/releases"] = LoopbackRoute(503, ByteArray(0), 0L)
+                activeRoutes["/cdn-fastly/android-prerelease.json"] = LoopbackRoute(200, rc41Manifest, 0L)
+                activeRoutes["/cdn-fastly/android-prerelease.json.sig"] = LoopbackRoute(200, validSig, 0L)
+                activeRoutes["/cdn-jsdelivr/android-prerelease.json"] = LoopbackRoute(200, rc42Manifest, 120L)
+                activeRoutes["/cdn-jsdelivr/android-prerelease.json.sig"] = LoopbackRoute(200, validSig, 0L)
+
+                val siblingBuildRes = VelaUpdateChecker.checkForUpdateInternal(
+                    channel = VelaUpdateChannel.PRERELEASE,
+                    currentVersion = "0.7.4-rc.1",
+                    currentVersionCode = 40,
+                    deviceSdk = 34,
+                    fetcher = loopbackFetcher,
+                    nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "loopback-valid-sig" },
+                    preferCdnRace = true,
+                    cdnFreshnessGraceMs = 500L,
+                    staleDirectWaitMs = 800L
+                )
+                assertTrue(siblingBuildRes.isSuccess)
+                assertEquals("0.7.4-rc.2", siblingBuildRes.getOrNull()?.version)
+                assertEquals(42, siblingBuildRes.getOrNull()?.versionCode)
+
+                // 3. Direct blocked + fast (<5ms) CDN #1 returning older SemVer (0.7.0-rc.2, vc 23) vs
+                //    slower (120ms) sibling CDN #2 returning fresher SemVer (0.7.4, vc 45): higher SemVer MUST win!
+                activeRoutes.clear()
+                activeRoutes["/direct/releases"] = LoopbackRoute(503, ByteArray(0), 0L)
+                activeRoutes["/cdn-fastly/android-prerelease.json"] = LoopbackRoute(200, rc2Manifest, 0L)
+                activeRoutes["/cdn-fastly/android-prerelease.json.sig"] = LoopbackRoute(200, validSig, 0L)
+                activeRoutes["/cdn-jsdelivr/android-prerelease.json"] = LoopbackRoute(200, stable074Manifest, 120L)
+                activeRoutes["/cdn-jsdelivr/android-prerelease.json.sig"] = LoopbackRoute(200, validSig, 0L)
+
+                val siblingSemVerRes = VelaUpdateChecker.checkForUpdateInternal(
+                    channel = VelaUpdateChannel.PRERELEASE,
+                    currentVersion = "0.6.9",
+                    currentVersionCode = 10,
+                    deviceSdk = 34,
+                    fetcher = loopbackFetcher,
+                    nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "loopback-valid-sig" },
+                    preferCdnRace = true,
+                    cdnFreshnessGraceMs = 500L,
+                    staleDirectWaitMs = 800L
+                )
+                assertTrue(siblingSemVerRes.isSuccess)
+                assertEquals("0.7.4", siblingSemVerRes.getOrNull()?.version)
+                assertEquals(45, siblingSemVerRes.getOrNull()?.versionCode)
+
+                // 4. SecurityException fails closed: fast (<5ms) CDN returns valid signed update while
+                //    Direct serves a tampered Ed25519 signature at 40ms (within grace window) -> MUST fail closed!
+                activeRoutes.clear()
+                activeRoutes["/cdn-fastly/android-prerelease.json"] = LoopbackRoute(200, rc41Manifest, 0L)
+                activeRoutes["/cdn-fastly/android-prerelease.json.sig"] = LoopbackRoute(200, validSig, 0L)
+                activeRoutes["/cdn-jsdelivr/android-prerelease.json"] = LoopbackRoute(200, rc41Manifest, 0L)
+                activeRoutes["/cdn-jsdelivr/android-prerelease.json.sig"] = LoopbackRoute(200, validSig, 0L)
+                activeRoutes["/direct/releases"] = LoopbackRoute(200, releasesApiJson, 40L)
+                activeRoutes["/direct/manifest.json"] = LoopbackRoute(200, rc42Manifest, 0L)
+                activeRoutes["/direct/manifest.json.sig"] = LoopbackRoute(200, badSig, 0L)
+
+                val secFailRes = VelaUpdateChecker.checkForUpdateInternal(
+                    channel = VelaUpdateChannel.PRERELEASE,
+                    currentVersion = "0.7.4-rc.1",
+                    currentVersionCode = 40,
+                    deviceSdk = 34,
+                    fetcher = loopbackFetcher,
+                    nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "loopback-valid-sig" },
+                    preferCdnRace = true,
+                    cdnFreshnessGraceMs = 500L,
+                    staleDirectWaitMs = 800L
+                )
+                assertTrue("Tampered Direct signature must fail closed", secFailRes.isFailure)
+                assertTrue(
+                    "Expected SecurityException, got: ${secFailRes.exceptionOrNull()}",
+                    secFailRes.exceptionOrNull() is SecurityException
+                )
+            } finally {
+                server.close()
+                pool.shutdownNow()
+                acceptThread.interrupt()
+            }
+        }
 }

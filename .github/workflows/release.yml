@@ -165,6 +165,10 @@ jobs:
             VELA_ALLOW_UNSIGNED=1 scripts/package-macos-release.sh dist /tmp/vela-notes.txt
           fi
           (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          python3 -B scripts/verify-artifact-metadata.py macos \
+            --zip dist/Vela-macos-arm64.zip \
+            --expected-version "$VELA_VERSION" \
+            --expected-build "$VELA_BUILD_NUMBER"
           ls -lh dist
 
       - name: Cleanup temporary signing material
@@ -293,6 +297,11 @@ jobs:
             VELA_ALLOW_UNSIGNED=1 scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
           fi
           (cd android-dist && sha256sum -c SHA256SUMS.txt)
+          python3 -B scripts/verify-artifact-metadata.py android \
+            --apk android-dist/Vela-android-arm64.apk \
+            --expected-version "$VELA_VERSION" \
+            --expected-build "$VELA_VERSION_CODE" \
+            --require-aapt2
           ls -lh android-dist
 
       - name: Cleanup temporary keystore
@@ -422,6 +431,7 @@ jobs:
           $defaultBuild = if ($gradleText -match '\bversionCode\s*=\s*(\d+)') { [int]$Matches[1] } else { 8 }
           $runNum = if ($env:GITHUB_RUN_NUMBER) { [int]$env:GITHUB_RUN_NUMBER } else { 0 }
           $buildNum = [string]([Math]::Max($defaultBuild, $runNum))
+          python -B scripts/verify-artifact-metadata.py windows --exe "$exe" --installer "$installerPath" --expected-version "$version" --expected-build "$buildNum"
           $sha256 = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $sizeBytes = (Get-Item $installerPath).Length
           $repo = $env:GITHUB_REPOSITORY

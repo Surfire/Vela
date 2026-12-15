@@ -854,10 +854,17 @@ struct AcceptPipeline {
     pump_task: tokio::task::AbortHandle,
 }
 
+struct ActiveServerConnection {
+    peer_auth_id: Option<String>,
+    peer_ed25519_pubkey: Option<String>,
+    conn: QuicConn,
+}
+
 pub struct VelaServer {
     endpoint: Endpoint,
     identity: HostIdentity,
     auth: Arc<HostAuthManager>,
+    active_connections: Arc<std::sync::Mutex<Vec<ActiveServerConnection>>>,
     p2p_endpoint: Option<iroh::Endpoint>,
     usb_bridge: Option<UsbBridgeServer>,
     closed: Arc<AtomicBool>,
@@ -869,22 +876,27 @@ async fn accept_incoming_pair(
     endpoint: &Endpoint,
     p2p_endpoint: Option<&iroh::Endpoint>,
     auth: &Arc<HostAuthManager>,
+    active_connections: &Arc<std::sync::Mutex<Vec<ActiveServerConnection>>>,
 ) -> Option<IncomingClient> {
     let auth = auth.clone();
+    let active_connections = active_connections.clone();
     if let Some(p2p_ep) = p2p_endpoint {
         tokio::select! {
             direct = endpoint.accept() => direct.map(|inc| IncomingClient {
                 kind: IncomingKind::Direct(inc),
                 auth,
+                active_connections,
             }),
             p2p_inc = p2p_ep.accept() => match p2p_inc {
                 Some(inc) => Some(IncomingClient {
                     kind: IncomingKind::P2p(inc),
                     auth,
+                    active_connections,
                 }),
                 None => endpoint.accept().await.map(|inc| IncomingClient {
                     kind: IncomingKind::Direct(inc),
                     auth,
+                    active_connections,
                 }),
             },
         }
@@ -892,6 +904,7 @@ async fn accept_incoming_pair(
         endpoint.accept().await.map(|inc| IncomingClient {
             kind: IncomingKind::Direct(inc),
             auth,
+            active_connections,
         })
     }
 }
@@ -905,6 +918,7 @@ enum IncomingKind {
 pub struct IncomingClient {
     kind: IncomingKind,
     auth: Arc<HostAuthManager>,
+    active_connections: Arc<std::sync::Mutex<Vec<ActiveServerConnection>>>,
 }
 
 impl IncomingClient {
@@ -1027,6 +1041,34 @@ impl IncomingClient {
             }
         }
 
+        // Track this server connection for atomic revocation while pruning closed handles so
+        // memory stays strictly bounded with zero hot-path overhead.
+        {
+            let mut guard = self
+                .active_connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|entry| !entry.conn.is_closed());
+            guard.push(ActiveServerConnection {
+                peer_auth_id: peer_auth_id.clone(),
+                peer_ed25519_pubkey: peer_ed25519_pubkey.clone(),
+                conn: conn.clone(),
+            });
+        }
+        // Close any sub-millisecond TOCTOU window where revocation happened between auth check and
+        // registry insertion.
+        if self.auth.is_enforced()
+            && let Some(ref peer_id) = peer_auth_id
+            && !self
+                .auth
+                .is_authorized_identity(peer_id, peer_ed25519_pubkey.as_deref())
+        {
+            conn.close_with_code(401, b"revoked");
+            return Err(TransportError::Unauthorized(format!(
+                "peer {peer_id} was revoked during handshake"
+            )));
+        }
+
         Ok(VelaSession::new(
             conn,
             ctrl_send,
@@ -1074,6 +1116,7 @@ impl VelaServer {
             endpoint,
             identity,
             auth,
+            active_connections: Arc::new(std::sync::Mutex::new(Vec::new())),
             p2p_endpoint: None,
             usb_bridge,
             closed: Arc::new(AtomicBool::new(false)),
@@ -1125,13 +1168,66 @@ impl VelaServer {
     }
 
     pub fn revoke_authorized_peer(&self, peer_id: &str) -> Result<bool, TransportError> {
-        self.auth.revoke_peer(peer_id)
+        // Capture any unified Ed25519 public key linked to `peer_id` BEFORE removing the record so
+        // revoking a `tls:<fp>` record also closes any active `p2p:<pk>` or roamed session for the
+        // same cryptographic device identity.
+        let target_pk = self
+            .auth
+            .authorized_peers()
+            .into_iter()
+            .find(|rec| rec.peer_id == peer_id)
+            .and_then(|rec| rec.ed25519_pubkey)
+            .or_else(|| {
+                peer_id
+                    .strip_prefix("p2p:")
+                    .map(|s| s.trim().to_ascii_lowercase())
+            });
+        let removed = self.auth.revoke_peer(peer_id)?;
+        let to_close: Vec<QuicConn> = {
+            let mut guard = self
+                .active_connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut matched = Vec::new();
+            guard.retain(|entry| {
+                if entry.conn.is_closed() {
+                    return false;
+                }
+                let matches_id = entry.peer_auth_id.as_deref() == Some(peer_id);
+                let matches_pk = target_pk.is_some()
+                    && entry.peer_ed25519_pubkey.as_deref() == target_pk.as_deref();
+                if matches_id || matches_pk {
+                    matched.push(entry.conn.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            matched
+        };
+        for conn in to_close {
+            conn.close_with_code(401, b"revoked");
+        }
+        Ok(removed)
     }
 
     pub fn revoke_all_authorized_peers_and_rotate(
         &self,
     ) -> Result<(usize, String), TransportError> {
-        self.auth.revoke_all_peers_and_rotate()
+        let res = self.auth.revoke_all_peers_and_rotate()?;
+        let to_close: Vec<ActiveServerConnection> = {
+            let mut guard = self
+                .active_connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for entry in to_close {
+            if !entry.conn.is_closed() {
+                entry.conn.close_with_code(401, b"revoked");
+            }
+        }
+        Ok(res)
     }
 
     pub fn is_auth_enforced(&self) -> bool {
@@ -1164,7 +1260,13 @@ impl VelaServer {
     /// Races both direct `quinn` and `iroh` P2P endpoints when P2P is enabled.
     /// Returns `None` only when the server endpoint itself has been closed.
     pub async fn accept_incoming(&self) -> Option<IncomingClient> {
-        accept_incoming_pair(&self.endpoint, self.p2p_endpoint.as_ref(), &self.auth).await
+        accept_incoming_pair(
+            &self.endpoint,
+            self.p2p_endpoint.as_ref(),
+            &self.auth,
+            &self.active_connections,
+        )
+        .await
     }
 
     fn get_or_init_accept_pipeline(&self) -> Arc<AcceptPipeline> {
@@ -1179,6 +1281,7 @@ impl VelaServer {
         let endpoint = self.endpoint.clone();
         let p2p_endpoint = self.p2p_endpoint.clone();
         let auth = self.auth.clone();
+        let active_connections = self.active_connections.clone();
         let closed = self.closed.clone();
         let shutdown = self.shutdown.clone();
 
@@ -1207,7 +1310,12 @@ impl VelaServer {
                         drop(permit);
                         break;
                     }
-                    inc = accept_incoming_pair(&endpoint, p2p_endpoint.as_ref(), &auth) => match inc {
+                    inc = accept_incoming_pair(
+                        &endpoint,
+                        p2p_endpoint.as_ref(),
+                        &auth,
+                        &active_connections,
+                    ) => match inc {
                         Some(inc) => inc,
                         None => {
                             drop(permit);
@@ -1296,6 +1404,10 @@ impl VelaServer {
         if let Some(bridge) = &self.usb_bridge {
             bridge.close();
         }
+        self.active_connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.endpoint.close(0u32.into(), b"server shutdown");
         if let Some(p2p_ep) = &self.p2p_endpoint
             && !p2p_ep.is_closed()

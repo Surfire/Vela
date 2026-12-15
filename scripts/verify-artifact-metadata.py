@@ -1,0 +1,913 @@
+#!/usr/bin/env python3
+"""Verify release and CI artifact metadata across macOS, Windows, and Android.
+
+Zero external dependencies (Python 3 stdlib only).
+
+Subcommands:
+  macos    Verify VelaHost.app, Vela-macos-arm64.zip, or Vela-macos-arm64.dmg.
+  windows  Verify vela-win.exe Win32 VS_VERSION_INFO and optional Inno Setup installer.
+  android  Verify Android APK native JNI lib and manifest package/versionName/versionCode.
+
+Flags:
+  --self-test  Run synthetic positive and negative verification tests in a temp directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+EXPECTED_MACOS_BUNDLE_ID = "app.vela.host"
+EXPECTED_MACOS_EXECUTABLE = "VelaHost"
+EXPECTED_WINDOWS_PRODUCT_NAME = "Vela Host"
+EXPECTED_ANDROID_PACKAGE = "app.vela.android"
+EXPECTED_ANDROID_JNI_LIB = "lib/arm64-v8a/libvela_ffi.so"
+
+SEMVER_PREFIX_RE = re.compile(r"^(\d+\.\d+\.\d+)(?:[-+].*)?$")
+AAPT2_PACKAGE_RE = re.compile(
+    r"package:\s+name='([^']+)'\s+versionCode='(\d+)'\s+versionName='([^']*)'"
+)
+
+
+class MetadataVerificationError(RuntimeError):
+    """Raised when an artifact fails metadata verification."""
+
+
+def _parse_positive_int(raw: str, label: str) -> int:
+    text = str(raw).strip()
+    if not text.isdigit() or int(text) <= 0:
+        raise MetadataVerificationError(f"{label} must be a positive integer, got {raw!r}")
+    return int(text)
+
+
+def _extract_numeric_semver_prefix(version: str) -> str:
+    match = SEMVER_PREFIX_RE.match(version.strip())
+    if not match:
+        raise MetadataVerificationError(
+            f"Expected version {version!r} does not start with major.minor.patch"
+        )
+    return match.group(1)
+
+
+# ---------------------------------------------------------------------------
+# macOS verification
+# ---------------------------------------------------------------------------
+
+
+def _verify_macos_plist_bytes(
+    plist_bytes: bytes,
+    expected_version: str,
+    expected_build: int,
+    source_label: str,
+) -> dict[str, str]:
+    try:
+        info = plistlib.loads(plist_bytes)
+    except Exception as exc:  # noqa: BLE001
+        raise MetadataVerificationError(
+            f"{source_label}: failed to parse Info.plist: {exc}"
+        ) from exc
+
+    if not isinstance(info, dict):
+        raise MetadataVerificationError(f"{source_label}: Info.plist root is not a dict")
+
+    bundle_id = info.get("CFBundleIdentifier")
+    short_version = info.get("CFBundleShortVersionString")
+    bundle_version = info.get("CFBundleVersion")
+
+    errors: list[str] = []
+    if bundle_id != EXPECTED_MACOS_BUNDLE_ID:
+        errors.append(
+            f"CFBundleIdentifier={bundle_id!r}, expected {EXPECTED_MACOS_BUNDLE_ID!r}"
+        )
+    if short_version != expected_version:
+        errors.append(
+            f"CFBundleShortVersionString={short_version!r}, expected {expected_version!r}"
+        )
+
+    try:
+        actual_build = _parse_positive_int(str(bundle_version), "CFBundleVersion")
+    except MetadataVerificationError:
+        errors.append(
+            f"CFBundleVersion={bundle_version!r} is not a positive integer (expected {expected_build})"
+        )
+    else:
+        if actual_build != expected_build:
+            errors.append(f"CFBundleVersion={actual_build}, expected {expected_build}")
+
+    if errors:
+        raise MetadataVerificationError(f"{source_label}: " + "; ".join(errors))
+
+    return {
+        "bundle_id": str(bundle_id),
+        "version": str(short_version),
+        "build": str(bundle_version),
+    }
+
+
+def verify_macos_app(app_path: Path, expected_version: str, expected_build: int) -> dict[str, str]:
+    if not app_path.is_dir():
+        raise MetadataVerificationError(f"macOS app bundle not found: {app_path}")
+
+    plist_path = app_path / "Contents" / "Info.plist"
+    if not plist_path.is_file():
+        raise MetadataVerificationError(f"Missing Contents/Info.plist in {app_path}")
+
+    binary_path = app_path / "Contents" / "MacOS" / EXPECTED_MACOS_EXECUTABLE
+    if not binary_path.is_file() or binary_path.stat().st_size == 0:
+        raise MetadataVerificationError(
+            f"Missing or empty Contents/MacOS/{EXPECTED_MACOS_EXECUTABLE} in {app_path}"
+        )
+
+    return _verify_macos_plist_bytes(
+        plist_path.read_bytes(),
+        expected_version=expected_version,
+        expected_build=expected_build,
+        source_label=str(app_path),
+    )
+
+
+def verify_macos_zip(zip_path: Path, expected_version: str, expected_build: int) -> dict[str, str]:
+    if not zip_path.is_file():
+        raise MetadataVerificationError(f"macOS ZIP archive not found: {zip_path}")
+
+    try:
+        zf = zipfile.ZipFile(zip_path, "r")
+    except zipfile.BadZipFile as exc:
+        raise MetadataVerificationError(f"Invalid ZIP archive {zip_path}: {exc}") from exc
+
+    with zf:
+        infos = {info.filename: info for info in zf.infolist()}
+        plist_candidates = [
+            name for name in infos if name.endswith(".app/Contents/Info.plist")
+        ]
+        if not plist_candidates:
+            raise MetadataVerificationError(
+                f"{zip_path}: no *.app/Contents/Info.plist found in archive"
+            )
+        plist_member = sorted(plist_candidates)[0]
+        app_prefix = plist_member[: -len("Contents/Info.plist")]
+        binary_member = f"{app_prefix}Contents/MacOS/{EXPECTED_MACOS_EXECUTABLE}"
+        binary_info = infos.get(binary_member)
+        if binary_info is None or binary_info.file_size == 0:
+            raise MetadataVerificationError(
+                f"{zip_path}: missing or empty {binary_member}"
+            )
+        plist_bytes = zf.read(plist_member)
+
+    return _verify_macos_plist_bytes(
+        plist_bytes,
+        expected_version=expected_version,
+        expected_build=expected_build,
+        source_label=f"{zip_path}:{plist_member}",
+    )
+
+
+def verify_macos_dmg(dmg_path: Path, expected_version: str, expected_build: int) -> dict[str, str]:
+    if not dmg_path.is_file():
+        raise MetadataVerificationError(f"macOS DMG not found: {dmg_path}")
+    hdiutil = shutil.which("hdiutil")
+    if not hdiutil:
+        raise MetadataVerificationError(
+            f"Cannot inspect DMG {dmg_path}: hdiutil is only available on macOS"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="vela-dmg-verify-") as mount_dir:
+        attach = subprocess.run(
+            [
+                hdiutil,
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-mountpoint",
+                mount_dir,
+                str(dmg_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if attach.returncode != 0:
+            raise MetadataVerificationError(
+                f"Failed to mount DMG {dmg_path}: {attach.stderr.strip() or attach.stdout.strip()}"
+            )
+        try:
+            app_path = Path(mount_dir) / "VelaHost.app"
+            return verify_macos_app(app_path, expected_version, expected_build)
+        finally:
+            subprocess.run(
+                [hdiutil, "detach", mount_dir, "-force"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Windows PE / VS_VERSION_INFO pure-Python verification
+# ---------------------------------------------------------------------------
+
+
+def _align4(offset: int) -> int:
+    return (offset + 3) & ~3
+
+
+def _read_utf16le_z(data: bytes, offset: int, limit: int) -> tuple[str, int]:
+    pos = offset
+    while pos + 1 < limit:
+        if data[pos] == 0 and data[pos + 1] == 0:
+            return data[offset:pos].decode("utf-16-le", errors="replace"), pos + 2
+        pos += 2
+    raise MetadataVerificationError("Unterminated UTF-16LE string in VS_VERSION_INFO")
+
+
+def parse_vs_version_info_strings(data: bytes) -> dict[str, str]:
+    """Parse Win32 VS_VERSION_INFO StringFileInfo key/value pairs from PE or raw blob."""
+    marker = "VS_VERSION_INFO\x00".encode("utf-16-le")
+    search_pos = 0
+    last_error: str | None = None
+
+    while True:
+        idx = data.find(marker, search_pos)
+        if idx < 0:
+            break
+        search_pos = idx + 2
+        if idx < 6:
+            continue
+
+        root_start = idx - 6
+        w_length, w_val_len, w_type = struct.unpack_from("<HHH", data, root_start)
+        if w_length < 6 + len(marker) or root_start + w_length > len(data):
+            last_error = f"invalid VS_VERSION_INFO block length {w_length} at offset {root_start}"
+            continue
+        if w_type not in (0, 1):
+            continue
+
+        root_end = root_start + w_length
+        pos = root_start + _align4(6 + len(marker))
+
+        # Skip optional VS_FIXEDFILEINFO (52 bytes, signature 0xFEEF04BD)
+        if w_val_len > 0:
+            if pos + w_val_len > root_end:
+                last_error = "VS_FIXEDFILEINFO exceeds VS_VERSION_INFO bounds"
+                continue
+            if w_val_len >= 4:
+                sig = struct.unpack_from("<I", data, pos)[0]
+                if sig != 0xFEEF04BD:
+                    last_error = f"unexpected VS_FIXEDFILEINFO signature 0x{sig:08x}"
+                    continue
+            pos = root_start + _align4((pos - root_start) + w_val_len)
+
+        strings: dict[str, str] = {}
+        while pos + 6 <= root_end:
+            c_len, _c_val_len, _c_type = struct.unpack_from("<HHH", data, pos)
+            if c_len < 6 or pos + c_len > root_end:
+                break
+            c_end = pos + c_len
+            c_key, c_key_end = _read_utf16le_z(data, pos + 6, c_end)
+
+            if c_key == "StringFileInfo":
+                t_pos = root_start + _align4(c_key_end - root_start)
+                while t_pos + 6 <= c_end:
+                    t_len, _t_val_len, _t_type = struct.unpack_from("<HHH", data, t_pos)
+                    if t_len < 6 or t_pos + t_len > c_end:
+                        break
+                    t_end = t_pos + t_len
+                    _lang_cp, t_key_end = _read_utf16le_z(data, t_pos + 6, t_end)
+                    s_pos = root_start + _align4(t_key_end - root_start)
+                    while s_pos + 6 <= t_end:
+                        s_len, s_val_len, s_type = struct.unpack_from("<HHH", data, s_pos)
+                        if s_len < 6 or s_pos + s_len > t_end:
+                            break
+                        s_end = s_pos + s_len
+                        s_key, s_key_end = _read_utf16le_z(data, s_pos + 6, s_end)
+                        v_pos = root_start + _align4(s_key_end - root_start)
+                        if s_val_len > 0 and v_pos < s_end:
+                            byte_len = s_val_len * 2 if s_type == 1 else s_val_len
+                            v_slice = data[v_pos : min(v_pos + byte_len, s_end)]
+                            if len(v_slice) % 2 == 1:
+                                v_slice = v_slice[:-1]
+                            s_val = v_slice.decode("utf-16-le", errors="replace").rstrip("\x00")
+                        else:
+                            s_val = ""
+                        if s_key:
+                            strings[s_key] = s_val
+                        s_pos = root_start + _align4(s_end - root_start)
+                    t_pos = root_start + _align4(t_end - root_start)
+
+            pos = root_start + _align4(c_end - root_start)
+
+        if strings:
+            return strings
+
+    detail = f" ({last_error})" if last_error else ""
+    raise MetadataVerificationError(
+        f"Could not find valid Win32 VS_VERSION_INFO StringFileInfo resource{detail}"
+    )
+
+
+def verify_windows(
+    exe_path: Path,
+    expected_version: str,
+    expected_build: int | None = None,
+    installer_path: Path | None = None,
+) -> dict[str, str]:
+    if not exe_path.is_file() or exe_path.stat().st_size == 0:
+        raise MetadataVerificationError(f"Windows executable missing or empty: {exe_path}")
+
+    numeric_prefix = _extract_numeric_semver_prefix(expected_version)
+    if expected_build is not None:
+        _parse_positive_int(str(expected_build), "expected-build")
+
+    strings = parse_vs_version_info_strings(exe_path.read_bytes())
+    product_version = strings.get("ProductVersion")
+    file_version = strings.get("FileVersion")
+    product_name = strings.get("ProductName")
+
+    errors: list[str] = []
+    if product_version != expected_version:
+        errors.append(
+            f"ProductVersion={product_version!r}, expected {expected_version!r}"
+        )
+
+    if not file_version or not (
+        file_version == numeric_prefix or file_version.startswith(f"{numeric_prefix}.")
+    ):
+        errors.append(
+            f"FileVersion={file_version!r}, expected numeric prefix {numeric_prefix!r}"
+        )
+
+    if product_name is not None and product_name != EXPECTED_WINDOWS_PRODUCT_NAME:
+        errors.append(
+            f"ProductName={product_name!r}, expected {EXPECTED_WINDOWS_PRODUCT_NAME!r}"
+        )
+
+    if installer_path is not None:
+        if not installer_path.is_file() or installer_path.stat().st_size == 0:
+            errors.append(f"Installer missing or empty: {installer_path}")
+        elif expected_version not in installer_path.name:
+            errors.append(
+                f"Installer filename {installer_path.name!r} does not contain expected version {expected_version!r}"
+            )
+
+    if errors:
+        raise MetadataVerificationError(f"{exe_path}: " + "; ".join(errors))
+
+    return {
+        "product_version": str(product_version),
+        "file_version": str(file_version),
+        "product_name": str(product_name or ""),
+        "expected_build": str(expected_build) if expected_build is not None else "",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Android APK verification (aapt2 + pure-Python AXML fallback)
+# ---------------------------------------------------------------------------
+
+
+def _version_sort_key(path: Path) -> tuple[int, ...]:
+    parts = re.findall(r"\d+", path.parent.name)
+    return tuple(int(p) for p in parts) if parts else (0,)
+
+
+def find_aapt2() -> str | None:
+    direct = shutil.which("aapt2")
+    if direct:
+        return direct
+
+    sdk_roots: list[Path] = []
+    for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            sdk_roots.append(Path(val))
+    sdk_roots.extend(
+        [
+            Path.home() / "Library" / "Android" / "sdk",
+            Path("/usr/local/lib/android/sdk"),
+        ]
+    )
+
+    candidates: list[Path] = []
+    exe_name = "aapt2.exe" if os.name == "nt" else "aapt2"
+    for root in sdk_roots:
+        bt_dir = root / "build-tools"
+        if not bt_dir.is_dir():
+            continue
+        for child in bt_dir.iterdir():
+            tool = child / exe_name
+            if tool.is_file() and os.access(tool, os.X_OK):
+                candidates.append(tool)
+
+    if not candidates:
+        return None
+    candidates.sort(key=_version_sort_key)
+    return str(candidates[-1])
+
+
+def _read_axml_string_pool(data: bytes, chunk_start: int, chunk_size: int) -> list[str]:
+    string_count, _style_count, flags, strings_start, _styles_start = struct.unpack_from(
+        "<IIIII", data, chunk_start + 8
+    )
+    is_utf8 = bool(flags & (1 << 8))
+    offsets_base = chunk_start + 28
+    pool_base = chunk_start + strings_start
+    chunk_end = chunk_start + chunk_size
+
+    strings: list[str] = []
+    for i in range(string_count):
+        rel_off = struct.unpack_from("<I", data, offsets_base + i * 4)[0]
+        pos = pool_base + rel_off
+        if pos >= chunk_end:
+            strings.append("")
+            continue
+        if is_utf8:
+            # 1- or 2-byte UTF-16 char length, then 1- or 2-byte UTF-8 byte length
+            first = data[pos]
+            pos += 2 if (first & 0x80) else 1
+            b_len = data[pos]
+            if b_len & 0x80:
+                b_len = ((b_len & 0x7F) << 8) | data[pos + 1]
+                pos += 2
+            else:
+                pos += 1
+            raw = data[pos : min(pos + b_len, chunk_end)]
+            strings.append(raw.decode("utf-8", errors="replace"))
+        else:
+            u16_len = struct.unpack_from("<H", data, pos)[0]
+            pos += 2
+            if u16_len & 0x8000:
+                low = struct.unpack_from("<H", data, pos)[0]
+                u16_len = ((u16_len & 0x7FFF) << 16) | low
+                pos += 2
+            raw = data[pos : min(pos + u16_len * 2, chunk_end)]
+            strings.append(raw.decode("utf-16-le", errors="replace"))
+    return strings
+
+
+def parse_android_manifest_axml(data: bytes) -> dict[str, str]:
+    """Minimal pure-Python binary AndroidManifest.xml (AXML) parser for <manifest>."""
+    if len(data) < 8:
+        raise MetadataVerificationError("AndroidManifest.xml is truncated")
+    doc_type, header_size, doc_size = struct.unpack_from("<HHI", data, 0)
+    if doc_type != 0x0003:
+        raise MetadataVerificationError(
+            f"AndroidManifest.xml is not binary AXML (type=0x{doc_type:04x})"
+        )
+
+    limit = min(doc_size, len(data))
+    pos = header_size
+    string_pool: list[str] = []
+    manifest_attrs: dict[str, str] = {}
+
+    while pos + 8 <= limit:
+        chunk_type, chunk_hdr_size, chunk_size = struct.unpack_from("<HHI", data, pos)
+        if chunk_size < 8 or pos + chunk_size > limit:
+            break
+
+        if chunk_type == 0x0001:  # RES_STRING_POOL_TYPE
+            string_pool = _read_axml_string_pool(data, pos, chunk_size)
+        elif chunk_type == 0x0102:  # RES_XML_START_ELEMENT_TYPE
+            body_pos = pos + chunk_hdr_size
+            if body_pos + 20 <= pos + chunk_size:
+                _ns, name_idx, attr_start, attr_size, attr_count = struct.unpack_from(
+                    "<iiHHH", data, body_pos
+                )
+                elem_name = (
+                    string_pool[name_idx]
+                    if 0 <= name_idx < len(string_pool)
+                    else ""
+                )
+                if elem_name == "manifest":
+                    attrs_pos = body_pos + attr_start
+                    for i in range(attr_count):
+                        a_pos = attrs_pos + i * attr_size
+                        if a_pos + 20 > pos + chunk_size:
+                            break
+                        _a_ns, a_name_idx, a_raw_idx, _tv_size, _res0, data_type, attr_data = (
+                            struct.unpack_from("<iiiHBBI", data, a_pos)
+                        )
+                        if not (0 <= a_name_idx < len(string_pool)):
+                            continue
+                        attr_name = string_pool[a_name_idx]
+                        if attr_name in ("package", "versionName"):
+                            if 0 <= a_raw_idx < len(string_pool):
+                                manifest_attrs[attr_name] = string_pool[a_raw_idx]
+                            elif data_type == 0x03 and 0 <= attr_data < len(string_pool):
+                                manifest_attrs[attr_name] = string_pool[attr_data]
+                        elif attr_name == "versionCode":
+                            if data_type in (0x10, 0x11):  # TYPE_INT_DEC / TYPE_INT_HEX
+                                manifest_attrs[attr_name] = str(attr_data)
+                            elif 0 <= a_raw_idx < len(string_pool):
+                                manifest_attrs[attr_name] = string_pool[a_raw_idx]
+                    break
+        pos += chunk_size
+
+    if not manifest_attrs:
+        raise MetadataVerificationError(
+            "Failed to locate <manifest> attributes in binary AndroidManifest.xml"
+        )
+    return manifest_attrs
+
+
+def verify_android_apk(
+    apk_path: Path,
+    expected_version: str,
+    expected_build: int,
+    require_aapt2: bool = False,
+) -> dict[str, str]:
+    if not apk_path.is_file() or apk_path.stat().st_size == 0:
+        raise MetadataVerificationError(f"Android APK missing or empty: {apk_path}")
+
+    try:
+        zf = zipfile.ZipFile(apk_path, "r")
+    except zipfile.BadZipFile as exc:
+        raise MetadataVerificationError(f"Invalid APK/ZIP archive {apk_path}: {exc}") from exc
+
+    with zf:
+        infos = {info.filename: info for info in zf.infolist()}
+        jni_info = infos.get(EXPECTED_ANDROID_JNI_LIB)
+        if jni_info is None or jni_info.file_size == 0:
+            raise MetadataVerificationError(
+                f"{apk_path}: missing or empty native library {EXPECTED_ANDROID_JNI_LIB}"
+            )
+        manifest_info = infos.get("AndroidManifest.xml")
+        if manifest_info is None or manifest_info.file_size == 0:
+            raise MetadataVerificationError(
+                f"{apk_path}: missing or empty AndroidManifest.xml"
+            )
+        manifest_bytes = zf.read("AndroidManifest.xml")
+
+    aapt2 = find_aapt2()
+    parser_used = "axml-fallback"
+    pkg_name: str | None = None
+    ver_code_raw: str | None = None
+    ver_name: str | None = None
+
+    if aapt2:
+        proc = subprocess.run(
+            [aapt2, "dump", "badging", str(apk_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise MetadataVerificationError(
+                f"aapt2 dump badging failed for {apk_path}: {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        match = AAPT2_PACKAGE_RE.search(proc.stdout)
+        if not match:
+            raise MetadataVerificationError(
+                f"aapt2 dump badging did not contain package header for {apk_path}"
+            )
+        pkg_name, ver_code_raw, ver_name = match.group(1), match.group(2), match.group(3)
+        parser_used = f"aapt2 ({aapt2})"
+    else:
+        if require_aapt2:
+            raise MetadataVerificationError(
+                "aapt2 not found in PATH or Android SDK build-tools (--require-aapt2 set)"
+            )
+        attrs = parse_android_manifest_axml(manifest_bytes)
+        pkg_name = attrs.get("package")
+        ver_code_raw = attrs.get("versionCode")
+        ver_name = attrs.get("versionName")
+
+    errors: list[str] = []
+    if pkg_name != EXPECTED_ANDROID_PACKAGE:
+        errors.append(f"package={pkg_name!r}, expected {EXPECTED_ANDROID_PACKAGE!r}")
+    if ver_name != expected_version:
+        errors.append(f"versionName={ver_name!r}, expected {expected_version!r}")
+    try:
+        actual_code = _parse_positive_int(str(ver_code_raw), "versionCode")
+    except MetadataVerificationError:
+        errors.append(
+            f"versionCode={ver_code_raw!r} is not a positive integer (expected {expected_build})"
+        )
+    else:
+        if actual_code != expected_build:
+            errors.append(f"versionCode={actual_code}, expected {expected_build}")
+
+    if errors:
+        raise MetadataVerificationError(f"{apk_path}: " + "; ".join(errors))
+
+    return {
+        "package": str(pkg_name),
+        "version": str(ver_name),
+        "build": str(ver_code_raw),
+        "parser": parser_used,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Synthetic builders for --self-test
+# ---------------------------------------------------------------------------
+
+
+def _pad4(buf: bytes) -> bytes:
+    rem = len(buf) % 4
+    return buf if rem == 0 else buf + b"\x00" * (4 - rem)
+
+
+def _build_vs_string_block(key: str, value: str) -> bytes:
+    key_bytes = (key + "\x00").encode("utf-16-le")
+    val_bytes = (value + "\x00").encode("utf-16-le")
+    header_and_key = _pad4(struct.pack("<HHH", 0, len(value) + 1, 1) + key_bytes)
+    block = header_and_key + val_bytes
+    return struct.pack("<H", len(block)) + block[2:]
+
+
+def _build_vs_version_info_blob(entries: dict[str, str]) -> bytes:
+    string_blocks = b"".join(_pad4(_build_vs_string_block(k, v)) for k, v in entries.items())
+    table_key = ("040904b0\x00").encode("utf-16-le")
+    table_head = _pad4(struct.pack("<HHH", 0, 0, 1) + table_key)
+    table = table_head + string_blocks
+    table = struct.pack("<H", len(table)) + table[2:]
+
+    sfi_key = ("StringFileInfo\x00").encode("utf-16-le")
+    sfi_head = _pad4(struct.pack("<HHH", 0, 0, 1) + sfi_key)
+    sfi = sfi_head + table
+    sfi = struct.pack("<H", len(sfi)) + sfi[2:]
+
+    fixed = struct.pack("<13I", 0xFEEF04BD, 0x00010000, 0x00000007, 0x00040000, 0x00000007, 0x00040000, 0x3F, 0, 0x40004, 1, 0, 0, 0)
+    root_key = ("VS_VERSION_INFO\x00").encode("utf-16-le")
+    root_head = _pad4(struct.pack("<HHH", 0, len(fixed), 0) + root_key)
+    root = _pad4(root_head + fixed) + sfi
+    root = struct.pack("<H", len(root)) + root[2:]
+    return b"MZ" + b"\x00" * 62 + root
+
+
+def _build_synthetic_axml(package: str, version_name: str, version_code: int) -> bytes:
+    strings = ["manifest", "package", "versionName", "versionCode", package, version_name]
+    offsets: list[int] = []
+    blob = bytearray()
+    for s in strings:
+        offsets.append(len(blob))
+        raw = s.encode("utf-8")
+        blob.append(len(s))
+        blob.append(len(raw))
+        blob.extend(raw)
+        blob.append(0)
+    pool_bytes = _pad4(bytes(blob))
+    strings_start = 28 + 4 * len(strings)
+    sp_size = strings_start + len(pool_bytes)
+    sp_chunk = (
+        struct.pack("<HHI", 0x0001, 28, sp_size)
+        + struct.pack("<IIIII", len(strings), 0, 1 << 8, strings_start, 0)
+        + b"".join(struct.pack("<I", off) for off in offsets)
+        + pool_bytes
+    )
+
+    attrs = [
+        (-1, 1, 4, 8, 0, 0x03, 4),  # package
+        (-1, 2, 5, 8, 0, 0x03, 5),  # versionName
+        (-1, 3, -1, 8, 0, 0x10, version_code),  # versionCode
+    ]
+    attrs_bytes = b"".join(struct.pack("<iiiHBBI", *a) for a in attrs)
+    elem_body = struct.pack("<iiHHHHHH", -1, 0, 20, 20, len(attrs), 0, 0, 0) + attrs_bytes
+    elem_chunk = struct.pack("<HHIII", 0x0102, 16, 16 + len(elem_body), 1, 0xFFFFFFFF) + elem_body
+
+    total = 8 + len(sp_chunk) + len(elem_chunk)
+    return struct.pack("<HHI", 0x0003, 8, total) + sp_chunk + elem_chunk
+
+
+def _expect_fail(label: str, fn) -> None:
+    try:
+        fn()
+    except MetadataVerificationError:
+        return
+    raise AssertionError(f"Self-test case {label!r} unexpectedly passed")
+
+
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="vela-meta-selftest-") as tmp:
+        root = Path(tmp)
+
+        # 1. macOS .app & .zip positive + negative cases
+        def make_app(name: str, bundle_id: str, ver: str, build: str, with_bin: bool = True) -> Path:
+            app = root / name
+            (app / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+            plist_data = {
+                "CFBundleIdentifier": bundle_id,
+                "CFBundleShortVersionString": ver,
+                "CFBundleVersion": build,
+                "CFBundleExecutable": EXPECTED_MACOS_EXECUTABLE,
+            }
+            (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(plist_data))
+            if with_bin:
+                (app / "Contents" / "MacOS" / EXPECTED_MACOS_EXECUTABLE).write_bytes(b"#!/bin/sh\n")
+            return app
+
+        good_app = make_app("VelaHost.app", EXPECTED_MACOS_BUNDLE_ID, "0.7.4-rc.2", "26")
+        res = verify_macos_app(good_app, "0.7.4-rc.2", 26)
+        assert res["version"] == "0.7.4-rc.2" and res["build"] == "26"
+
+        good_zip = root / "Vela-macos-arm64.zip"
+        with zipfile.ZipFile(good_zip, "w") as zf:
+            for p in sorted(good_app.rglob("*")):
+                if p.is_file():
+                    zf.write(p, p.relative_to(root).as_posix())
+        res_zip = verify_macos_zip(good_zip, "0.7.4-rc.2", 26)
+        assert res_zip["bundle_id"] == EXPECTED_MACOS_BUNDLE_ID
+
+        bad_ver_app = make_app("BadVer.app", EXPECTED_MACOS_BUNDLE_ID, "0.7.4", "26")
+        _expect_fail("macos-version-mismatch", lambda: verify_macos_app(bad_ver_app, "0.7.4-rc.2", 26))
+
+        bad_id_app = make_app("BadId.app", "com.example.wrong", "0.7.4-rc.2", "26")
+        _expect_fail("macos-wrong-bundle-id", lambda: verify_macos_app(bad_id_app, "0.7.4-rc.2", 26))
+
+        no_bin_app = make_app("NoBin.app", EXPECTED_MACOS_BUNDLE_ID, "0.7.4-rc.2", "26", with_bin=False)
+        _expect_fail("macos-missing-binary", lambda: verify_macos_app(no_bin_app, "0.7.4-rc.2", 26))
+
+        # 2. Windows PE VS_VERSION_INFO positive + negative cases
+        good_exe = root / "vela-win.exe"
+        good_exe.write_bytes(
+            _build_vs_version_info_blob(
+                {
+                    "ProductName": EXPECTED_WINDOWS_PRODUCT_NAME,
+                    "ProductVersion": "0.7.4-rc.2",
+                    "FileVersion": "0.7.4.0",
+                }
+            )
+        )
+        good_installer = root / "Vela-0.7.4-rc.2-win64-setup.exe"
+        good_installer.write_bytes(b"setup-payload")
+        win_res = verify_windows(good_exe, "0.7.4-rc.2", expected_build=26, installer_path=good_installer)
+        assert win_res["product_version"] == "0.7.4-rc.2"
+
+        bad_exe = root / "vela-win-no-rc.exe"
+        bad_exe.write_bytes(
+            _build_vs_version_info_blob(
+                {
+                    "ProductName": EXPECTED_WINDOWS_PRODUCT_NAME,
+                    "ProductVersion": "0.7.4",
+                    "FileVersion": "0.7.4.0",
+                }
+            )
+        )
+        _expect_fail("windows-missing-rc-suffix", lambda: verify_windows(bad_exe, "0.7.4-rc.2"))
+
+        bad_installer = root / "Vela-0.7.4-win64-setup.exe"
+        bad_installer.write_bytes(b"setup-payload")
+        _expect_fail(
+            "windows-installer-name-mismatch",
+            lambda: verify_windows(good_exe, "0.7.4-rc.2", installer_path=bad_installer),
+        )
+
+        # 3. Android APK zip positive + negative cases (forcing pure-Python AXML fallback)
+        def make_apk(name: str, pkg: str, ver: str, code: int, with_so: bool = True) -> Path:
+            apk = root / name
+            with zipfile.ZipFile(apk, "w") as zf:
+                zf.writestr("AndroidManifest.xml", _build_synthetic_axml(pkg, ver, code))
+                if with_so:
+                    zf.writestr(EXPECTED_ANDROID_JNI_LIB, b"\x7fELFsynthetic")
+            return apk
+
+        good_apk = make_apk("good.apk", EXPECTED_ANDROID_PACKAGE, "0.7.4-rc.2", 26)
+        # Test AXML parser directly so synthetic APK doesn't depend on aapt2 accepting minimal manifest
+        with zipfile.ZipFile(good_apk, "r") as zf:
+            attrs = parse_android_manifest_axml(zf.read("AndroidManifest.xml"))
+        assert attrs == {
+            "package": EXPECTED_ANDROID_PACKAGE,
+            "versionName": "0.7.4-rc.2",
+            "versionCode": "26",
+        }
+
+        # Run verify_android_apk with find_aapt2 temporarily patched to None to verify full fallback flow
+        orig_find = globals()["find_aapt2"]
+        try:
+            globals()["find_aapt2"] = lambda: None
+            apk_res = verify_android_apk(good_apk, "0.7.4-rc.2", 26, require_aapt2=False)
+            assert apk_res["package"] == EXPECTED_ANDROID_PACKAGE
+            assert apk_res["version"] == "0.7.4-rc.2"
+            assert apk_res["build"] == "26"
+
+            no_so_apk = make_apk("no-so.apk", EXPECTED_ANDROID_PACKAGE, "0.7.4-rc.2", 26, with_so=False)
+            _expect_fail("android-missing-jni-lib", lambda: verify_android_apk(no_so_apk, "0.7.4-rc.2", 26))
+
+            bad_ver_apk = make_apk("bad-ver.apk", EXPECTED_ANDROID_PACKAGE, "0.7.4", 26)
+            _expect_fail("android-version-mismatch", lambda: verify_android_apk(bad_ver_apk, "0.7.4-rc.2", 26))
+
+            bad_pkg_apk = make_apk("bad-pkg.apk", "com.example.other", "0.7.4-rc.2", 26)
+            _expect_fail("android-wrong-package", lambda: verify_android_apk(bad_pkg_apk, "0.7.4-rc.2", 26))
+
+            _expect_fail(
+                "android-require-aapt2-missing",
+                lambda: verify_android_apk(good_apk, "0.7.4-rc.2", 26, require_aapt2=True),
+            )
+        finally:
+            globals()["find_aapt2"] = orig_find
+
+    print("[vela] verify-artifact-metadata.py self-test passed (macOS, Windows, Android).")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Verify release and CI artifact metadata for macOS, Windows, and Android."
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in synthetic verification tests and exit.",
+    )
+    sub = parser.add_subparsers(dest="platform")
+
+    mac = sub.add_parser("macos", help="Verify macOS .app, .zip, or .dmg artifact.")
+    mac_src = mac.add_mutually_exclusive_group(required=True)
+    mac_src.add_argument("--app", type=Path, help="Path to VelaHost.app bundle.")
+    mac_src.add_argument("--zip", type=Path, help="Path to Vela-macos-arm64.zip archive.")
+    mac_src.add_argument("--dmg", type=Path, help="Path to Vela-macos-arm64.dmg disk image.")
+    mac.add_argument("--expected-version", required=True, help="Expected CFBundleShortVersionString.")
+    mac.add_argument("--expected-build", required=True, type=int, help="Expected integer CFBundleVersion.")
+
+    win = sub.add_parser("windows", help="Verify Windows PE executable and optional installer.")
+    win.add_argument("--exe", required=True, type=Path, help="Path to vela-win.exe.")
+    win.add_argument("--expected-version", required=True, help="Expected ProductVersion (with -rc.x if any).")
+    win.add_argument("--expected-build", type=int, default=None, help="Optional expected build number.")
+    win.add_argument("--installer", type=Path, default=None, help="Optional path to Inno Setup installer .exe.")
+
+    and_p = sub.add_parser("android", help="Verify Android release APK metadata and native JNI library.")
+    and_p.add_argument("--apk", required=True, type=Path, help="Path to Android APK.")
+    and_p.add_argument("--expected-version", required=True, help="Expected android:versionName.")
+    and_p.add_argument("--expected-build", required=True, type=int, help="Expected integer android:versionCode.")
+    and_p.add_argument(
+        "--require-aapt2",
+        action="store_true",
+        help="Fail instead of falling back to pure-Python AXML parser if aapt2 is unavailable.",
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    if not args.platform:
+        parser.print_help(sys.stderr)
+        return 2
+
+    try:
+        if args.platform == "macos":
+            if args.app is not None:
+                res = verify_macos_app(args.app, args.expected_version, args.expected_build)
+            elif args.zip is not None:
+                res = verify_macos_zip(args.zip, args.expected_version, args.expected_build)
+            else:
+                res = verify_macos_dmg(args.dmg, args.expected_version, args.expected_build)
+            print(
+                f"[vela] macOS artifact metadata OK: bundle_id={res['bundle_id']} "
+                f"version={res['version']} build={res['build']}"
+            )
+            return 0
+
+        if args.platform == "windows":
+            res = verify_windows(
+                args.exe,
+                expected_version=args.expected_version,
+                expected_build=args.expected_build,
+                installer_path=args.installer,
+            )
+            print(
+                f"[vela] Windows artifact metadata OK: ProductVersion={res['product_version']} "
+                f"FileVersion={res['file_version']}"
+            )
+            return 0
+
+        if args.platform == "android":
+            res = verify_android_apk(
+                args.apk,
+                expected_version=args.expected_version,
+                expected_build=args.expected_build,
+                require_aapt2=args.require_aapt2,
+            )
+            print(
+                f"[vela] Android APK metadata OK ({res['parser']}): package={res['package']} "
+                f"versionName={res['version']} versionCode={res['build']}"
+            )
+            return 0
+
+        parser.error(f"Unsupported platform: {args.platform}")
+    except MetadataVerificationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
