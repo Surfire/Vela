@@ -43,7 +43,9 @@ jobs:
           diff -u core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
           cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
           sh -n scripts/package-macos-release.sh
-          bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh
+          bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh scripts/e2e-android-adb.sh scripts/e2e-windows-remote-smoke.sh
+          scripts/e2e-android-adb.sh --self-test
+          scripts/e2e-windows-remote-smoke.sh --self-test
           python3 -B -m py_compile scripts/*.py
           python3 -B scripts/publish-update-feed.py --self-test
           python3 -B scripts/render-release-notes.py --self-test
