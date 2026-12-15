@@ -92,6 +92,7 @@ public final class MacXboxUsbGipTransport: @unchecked Sendable {
     // Accessed strictly on `queue`.
     private var notifyPort: IONotificationPortRef?
     private var matchIterator: io_iterator_t = 0
+    private var deviceMatchIterator: io_iterator_t = 0
     private var activeDevices: [String: ActiveUsbDevice] = [:]
     private var pendingConflicts: [String: PendingConflict] = [:]
     private var retryTimer: DispatchSourceTimer?
@@ -169,7 +170,8 @@ public final class MacXboxUsbGipTransport: @unchecked Sendable {
         notifyPort = port
         IONotificationPortSetDispatchQueue(port, queue)
 
-        guard let matching = Self.makeGipInterfaceMatchingDictionary() else {
+        guard let ifaceMatching = Self.makeGipInterfaceMatchingDictionary(),
+              let deviceMatching = Self.makeGipDeviceMatchingDictionary() else {
             IONotificationPortDestroy(port)
             notifyPort = nil
             return
@@ -178,24 +180,44 @@ public final class MacXboxUsbGipTransport: @unchecked Sendable {
         let retainedSelf = Unmanaged.passRetained(self)
         refconBox = retainedSelf
 
-        var iterator: io_iterator_t = 0
-        let kr = IOServiceAddMatchingNotification(
+        // Register IOUSBHostInterface notification FIRST so any interface materialized when we
+        // send SET_CONFIGURATION(1) to an unconfigured IOUSBHostDevice immediately triggers
+        // `macXboxUsbGipMatchedCallback`.
+        var ifaceIter: io_iterator_t = 0
+        let ifaceKr = IOServiceAddMatchingNotification(
             port,
             kIOMatchedNotification,
-            matching,
+            ifaceMatching,
             macXboxUsbGipMatchedCallback,
             retainedSelf.toOpaque(),
-            &iterator
+            &ifaceIter
         )
-        guard kr == KERN_SUCCESS else {
+        guard ifaceKr == KERN_SUCCESS else {
             retainedSelf.release()
             refconBox = nil
             IONotificationPortDestroy(port)
             notifyPort = nil
             return
         }
-        matchIterator = iterator
-        drainMatchedIteratorOnQueue(iterator)
+        matchIterator = ifaceIter
+
+        var devIter: io_iterator_t = 0
+        let devKr = IOServiceAddMatchingNotification(
+            port,
+            kIOMatchedNotification,
+            deviceMatching,
+            macXboxUsbGipDeviceMatchedCallback,
+            retainedSelf.toOpaque(),
+            &devIter
+        )
+        if devKr == KERN_SUCCESS {
+            deviceMatchIterator = devIter
+        }
+
+        drainMatchedIteratorOnQueue(ifaceIter)
+        if deviceMatchIterator != 0 {
+            drainDeviceMatchedIteratorOnQueue(deviceMatchIterator)
+        }
     }
 
     private func stopOnQueue() {
@@ -204,6 +226,10 @@ public final class MacXboxUsbGipTransport: @unchecked Sendable {
         if matchIterator != 0 {
             IOObjectRelease(matchIterator)
             matchIterator = 0
+        }
+        if deviceMatchIterator != 0 {
+            IOObjectRelease(deviceMatchIterator)
+            deviceMatchIterator = 0
         }
         if let port = notifyPort {
             IONotificationPortSetDispatchQueue(port, nil)
@@ -235,20 +261,47 @@ public final class MacXboxUsbGipTransport: @unchecked Sendable {
         drainMatchedIteratorOnQueue(iterator)
     }
 
-    private func scanExistingGipInterfacesOnQueue() {
-        guard let matching = Self.makeGipInterfaceMatchingDictionary() else { return }
-        var iterator: io_iterator_t = 0
-        let kr = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator)
-        guard kr == KERN_SUCCESS else { return }
-        defer { IOObjectRelease(iterator) }
+    fileprivate func handleDeviceMatchedNotificationOnQueue(iterator: io_iterator_t) {
+        guard isRunningSafe else {
+            Self.drainAndDiscard(iterator)
+            return
+        }
+        drainDeviceMatchedIteratorOnQueue(iterator)
+    }
 
+    private func scanExistingGipInterfacesOnQueue() {
         var seenIds = Set<String>()
-        while true {
-            let service = IOIteratorNext(iterator)
-            if service == 0 { break }
-            defer { IOObjectRelease(service) }
-            if let deviceId = inspectAndTryAttachOnQueue(service: service) {
-                seenIds.insert(deviceId)
+
+        // 1. Ensure any unconfigured vendor-specific GIP IOUSBHostDevice (e.g. freshly plugged
+        //    or post-sleep original Xbox One 045e:02d1) gets SET_CONFIGURATION(1) first.
+        if let deviceMatching = Self.makeGipDeviceMatchingDictionary() {
+            var devIter: io_iterator_t = 0
+            if IOServiceGetMatchingServices(kIOMainPortDefault, deviceMatching, &devIter) == KERN_SUCCESS {
+                defer { IOObjectRelease(devIter) }
+                while true {
+                    let service = IOIteratorNext(devIter)
+                    if service == 0 { break }
+                    defer { IOObjectRelease(service) }
+                    if let deviceId = inspectAndConfigureDeviceOnQueue(service: service) {
+                        seenIds.insert(deviceId)
+                    }
+                }
+            }
+        }
+
+        // 2. Scan materialized IOUSBHostInterface nodes and attach Interface 0.
+        if let ifaceMatching = Self.makeGipInterfaceMatchingDictionary() {
+            var iterator: io_iterator_t = 0
+            if IOServiceGetMatchingServices(kIOMainPortDefault, ifaceMatching, &iterator) == KERN_SUCCESS {
+                defer { IOObjectRelease(iterator) }
+                while true {
+                    let service = IOIteratorNext(iterator)
+                    if service == 0 { break }
+                    defer { IOObjectRelease(service) }
+                    if let deviceId = inspectAndTryAttachOnQueue(service: service) {
+                        seenIds.insert(deviceId)
+                    }
+                }
             }
         }
 
@@ -259,6 +312,102 @@ public final class MacXboxUsbGipTransport: @unchecked Sendable {
             publishConflictsOnQueue()
         }
         updateRetryTimerOnQueue()
+    }
+
+    private func drainDeviceMatchedIteratorOnQueue(_ iterator: io_iterator_t) {
+        while true {
+            let service = IOIteratorNext(iterator)
+            if service == 0 { break }
+            defer { IOObjectRelease(service) }
+            _ = inspectAndConfigureDeviceOnQueue(service: service)
+        }
+        updateRetryTimerOnQueue()
+    }
+
+    /// Inspects a matched `IOUSBHostDevice`. If it is a supported vendor-specific Xbox GIP
+    /// controller that macOS left unconfigured (`kUSBCurrentConfiguration` missing or `0`),
+    /// sends `SET_CONFIGURATION` (`matchInterfaces: true`) and immediately releases the device
+    /// handle so macOS materializes its child `IOUSBHostInterface` services.
+    @discardableResult
+    private func inspectAndConfigureDeviceOnQueue(service: io_service_t) -> String? {
+        guard let vendorId = Self.directRegistryUInt16(service, key: "idVendor"),
+              let productId = Self.directRegistryUInt16(service, key: "idProduct"),
+              let devClass = Self.directRegistryUInt8(service, key: "bDeviceClass"),
+              let devSubClass = Self.directRegistryUInt8(service, key: "bDeviceSubClass"),
+              let devProtocol = Self.directRegistryUInt8(service, key: "bDeviceProtocol") else {
+            return nil
+        }
+
+        guard MacXboxGipCodec.isSupportedGipDevice(
+            vendorId: vendorId,
+            productId: productId,
+            deviceClass: devClass,
+            deviceSubClass: devSubClass,
+            deviceProtocol: devProtocol
+        ) else {
+            return nil
+        }
+
+        var entryId: UInt64 = 0
+        _ = IORegistryEntryGetRegistryEntryID(service, &entryId)
+        let locationId = Self.directRegistryUInt32(service, key: "locationID") ?? UInt32(truncatingIfNeeded: entryId)
+        let deviceId = String(format: "usb-gip:%04x:%04x:%08x", vendorId, productId, locationId)
+        if activeDevices[deviceId] != nil {
+            return deviceId
+        }
+
+        let currentConfig = Self.directRegistryUInt8(service, key: "kUSBCurrentConfiguration")
+        guard MacXboxGipCodec.needsUsbConfiguration(currentConfiguration: currentConfig) else {
+            return deviceId
+        }
+
+        let usbProductName = Self.directRegistryString(service, key: "USB Product Name")
+        let friendlyName = MacXboxGipCodec.friendlyProductName(
+            vendorId: vendorId,
+            productId: productId,
+            usbProductName: usbProductName
+        )
+
+        do {
+            let usbDevice = try IOUSBHostDevice(
+                __ioService: service,
+                options: [],
+                queue: queue,
+                interestHandler: nil
+            )
+            defer {
+                usbDevice.destroy()
+            }
+
+            let configValue: Int
+            if let desc = try? usbDevice.configurationDescriptor(with: 0),
+               desc.pointee.bConfigurationValue != 0 {
+                configValue = Int(desc.pointee.bConfigurationValue)
+            } else {
+                configValue = 1
+            }
+
+            try usbDevice.__configure(withValue: configValue, matchInterfaces: true)
+
+            if pendingConflicts.removeValue(forKey: deviceId) != nil {
+                publishConflictsOnQueue()
+            }
+            return deviceId
+        } catch {
+            let owner = Self.readExclusiveOwner(service: service)
+            let conflict = VelaGamepadAccessConflict(
+                id: deviceId,
+                name: friendlyName,
+                vendorId: vendorId,
+                productId: productId,
+                rawOwner: owner
+            )
+            if pendingConflicts[deviceId]?.conflict != conflict {
+                pendingConflicts[deviceId] = PendingConflict(conflict: conflict, entryId: entryId)
+                publishConflictsOnQueue()
+            }
+            return deviceId
+        }
     }
 
     private func drainMatchedIteratorOnQueue(_ iterator: io_iterator_t) {
@@ -567,6 +716,12 @@ public final class MacXboxUsbGipTransport: @unchecked Sendable {
         return IOServiceMatching("IOUSBHostInterface")
     }
 
+    private static func makeGipDeviceMatchingDictionary() -> CFMutableDictionary? {
+        // Bare `IOUSBHostDevice` matching with userspace filtering so we catch unconfigured
+        // vendor-specific Xbox GIP controllers (`bDeviceClass = 0xFF`) that macOS never auto-configures.
+        return IOServiceMatching("IOUSBHostDevice")
+    }
+
     private struct InterruptEndpoints {
         let inAddress: UInt8
         let inMaxPacketSize: Int
@@ -626,6 +781,25 @@ public final class MacXboxUsbGipTransport: @unchecked Sendable {
         return cfVal as? String
     }
 
+    private static func directRegistryNumber(_ service: io_registry_entry_t, key: String) -> NSNumber? {
+        guard let cfVal = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
+            return nil
+        }
+        return cfVal as? NSNumber
+    }
+
+    private static func directRegistryUInt8(_ service: io_registry_entry_t, key: String) -> UInt8? {
+        directRegistryNumber(service, key: key)?.uint8Value
+    }
+
+    private static func directRegistryUInt16(_ service: io_registry_entry_t, key: String) -> UInt16? {
+        directRegistryNumber(service, key: key)?.uint16Value
+    }
+
+    private static func directRegistryUInt32(_ service: io_registry_entry_t, key: String) -> UInt32? {
+        directRegistryNumber(service, key: key)?.uint32Value
+    }
+
     private static func registryString(_ service: io_service_t, key: String) -> String? {
         guard let cfVal = IORegistryEntrySearchCFProperty(
             service,
@@ -677,4 +851,10 @@ private func macXboxUsbGipMatchedCallback(refcon: UnsafeMutableRawPointer?, iter
     guard let refcon else { return }
     let transport = Unmanaged<MacXboxUsbGipTransport>.fromOpaque(refcon).takeUnretainedValue()
     transport.handleMatchedNotificationOnQueue(iterator: iterator)
+}
+
+private func macXboxUsbGipDeviceMatchedCallback(refcon: UnsafeMutableRawPointer?, iterator: io_iterator_t) {
+    guard let refcon else { return }
+    let transport = Unmanaged<MacXboxUsbGipTransport>.fromOpaque(refcon).takeUnretainedValue()
+    transport.handleDeviceMatchedNotificationOnQueue(iterator: iterator)
 }
