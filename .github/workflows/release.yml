@@ -324,6 +324,22 @@ jobs:
           key: ${{ runner.os }}-cargo-windows-release-${{ hashFiles('windows/Cargo.toml', 'windows/Cargo.lock', 'core/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-windows-release-
 
+      - name: Prepare Windows release metadata (version + monotonic build)
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          $version = $tag.TrimStart('v')
+          $gradleText = Get-Content -Raw -Path "android/app/build.gradle.kts"
+          $defaultBuild = if ($gradleText -match '\bversionCode\s*=\s*(\d+)') { [int]$Matches[1] } else { 8 }
+          $runNum = if ($env:GITHUB_RUN_NUMBER) { [int]$env:GITHUB_RUN_NUMBER } else { 0 }
+          $buildNum = [string]([Math]::Max($defaultBuild, $runNum))
+          "VELA_RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VELA_BUILD_NUMBER=$buildNum" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Prepared Windows build metadata: version=$version build=$buildNum"
+
       - name: Verify, test, and build Windows Host release binary
         shell: pwsh
         run: |

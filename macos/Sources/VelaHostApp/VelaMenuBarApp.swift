@@ -64,6 +64,7 @@ final class VelaMenuBarViewModel: ObservableObject {
     let port: UInt16
     let fingerprint: String
     let appVersion: String
+    let appBuild: String
     let isRunningFromAppBundle: Bool
     let updateStore: VelaUpdateStore
 
@@ -91,6 +92,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.port = port
         self.fingerprint = fingerprint
         self.appVersion = VelaUpdater.currentAppVersion()
+        self.appBuild = VelaUpdater.currentAppBuild()
         self.isRunningFromAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
 
         let hasPairedBefore = defaults.bool(forKey: Self.hasEverPairedKey)
@@ -158,6 +160,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         port: UInt16,
         fingerprint: String,
         appVersion: String,
+        appBuild: String = VelaUpdater.defaultBuild,
         lanIp: String,
         tailscaleIp: String,
         magicDNSSuffix: String?,
@@ -180,6 +183,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.port = port
         self.fingerprint = fingerprint
         self.appVersion = appVersion
+        self.appBuild = appBuild
         self.lanIp = lanIp
         self.tailscaleIp = tailscaleIp
         self.magicDNSSuffix = magicDNSSuffix
@@ -639,9 +643,12 @@ struct VelaMenuBarPopoverView: View {
                     Text("v\(model.appVersion)")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundStyle(palette.inkSecondary)
+                        .lineLimit(1)
+                        .fixedSize()
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
                         .background(palette.wellBg, in: Capsule(style: .continuous))
+                        .help("Vela v\(model.appVersion) (build \(model.appBuild))")
                 }
 
                 HStack(spacing: 5) {

@@ -3,7 +3,7 @@
 //! Serves embedded `windows/ui/{index.html,styles.css,app.js}` via `WebResourceRequested` with
 //! strict CSP and zero external network access inside the WebView2 surface.
 
-use crate::config::HostConfig;
+use crate::config::{HostConfig, UpdateChannel};
 use crate::display::DisplayModeStatus;
 use crate::display::vdd::VddDriverKind;
 use crate::gamepad::ActiveGamepadSummary;
@@ -43,6 +43,7 @@ pub fn format_vdd_driver_label(kind: VddDriverKind) -> &'static str {
 pub enum HostToUi {
     StateSnapshot {
         version: String,
+        build: String,
         host_name: String,
         lan_ip: String,
         tailscale_ip: String,
@@ -96,7 +97,10 @@ pub enum UiToHost {
     RotatePairingToken,
     RevokeAllAuthorizedPeers,
     RefreshDisplays,
-    CheckUpdates,
+    CheckUpdates {
+        #[serde(default)]
+        channel: Option<UpdateChannel>,
+    },
     InstallUpdate,
     ReturnAllWindows,
     DisconnectSession,
@@ -1170,7 +1174,8 @@ mod tests {
         );
 
         let snap = HostToUi::StateSnapshot {
-            version: "0.3.0".into(),
+            version: "0.7.0-rc.6".into(),
+            build: "27".into(),
             host_name: "WIN".into(),
             lan_ip: "192.168.1.2".into(),
             tailscale_ip: String::new(),
@@ -1221,6 +1226,7 @@ mod tests {
 
         let snap_without_token = HostToUi::StateSnapshot {
             version: "0.3.0".into(),
+            build: "22".into(),
             host_name: "WIN".into(),
             lan_ip: "192.168.1.2".into(),
             tailscale_ip: String::new(),
@@ -1258,7 +1264,15 @@ mod tests {
         let msg = decode_ui_message(r#"{"type":"request_state"}"#).unwrap();
         assert_eq!(msg, UiToHost::RequestState);
         let nested = decode_ui_message(r#""{\"type\":\"check_updates\"}""#).unwrap();
-        assert_eq!(nested, UiToHost::CheckUpdates);
+        assert_eq!(nested, UiToHost::CheckUpdates { channel: None });
+        let with_channel =
+            decode_ui_message(r#"{"type":"check_updates","channel":"prerelease"}"#).unwrap();
+        assert_eq!(
+            with_channel,
+            UiToHost::CheckUpdates {
+                channel: Some(UpdateChannel::Prerelease)
+            }
+        );
         assert_eq!(
             decode_ui_message(r#"{"type":"return_all_windows"}"#).unwrap(),
             UiToHost::ReturnAllWindows

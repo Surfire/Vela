@@ -139,9 +139,11 @@ struct VelaSettingsRootView: View {
                     Text("Vela")
                         .font(.system(size: 14.5, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
-                    Text("v\(model.appVersion)")
+                    Text("v\(model.appVersion) (\(model.appBuild))")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundStyle(palette.inkTertiary)
+                        .lineLimit(1)
+                        .help("Vela v\(model.appVersion) (build \(model.appBuild))")
                 }
             }
             .padding(.horizontal, 14)
@@ -912,7 +914,7 @@ struct VelaAboutSettingsTab: View {
                         .font(.system(size: 24, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
 
-                    Text("v\(model.appVersion)")
+                    Text("v\(model.appVersion) (build \(model.appBuild))")
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(palette.accent)
                         .padding(.horizontal, 10)
@@ -1025,7 +1027,11 @@ struct VelaAboutSettingsTab: View {
                 Image(systemName: "sparkles")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.amber)
-                Text("发现新版本 v\(release.version)")
+                Text(
+                    release.build.isEmpty
+                        ? "发现新版本 v\(release.version)"
+                        : "发现新版本 v\(release.version) (build \(release.build))"
+                )
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(palette.inkPrimary)
                 Button(updateStore.installableInPlace ? "立即更新" : "下载") {

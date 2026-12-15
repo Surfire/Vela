@@ -119,10 +119,11 @@
     markHydrated();
     const zh = isZh();
 
+    const verLabel = s.build ? `v${s.version} (build ${s.build})` : `v${s.version}`;
     const verMeta = document.getElementById("version-meta");
-    if (verMeta) verMeta.textContent = `v${s.version} · MIT`;
+    if (verMeta) verMeta.textContent = `${verLabel} · MIT`;
     const verPill = document.getElementById("about-version-pill");
-    if (verPill) verPill.textContent = `v${s.version}`;
+    if (verPill) verPill.textContent = verLabel;
 
     const hostBadge = document.getElementById("host-name-badge");
     if (hostBadge) hostBadge.textContent = s.host_name || "Windows PC";
@@ -701,20 +702,47 @@
     }
   }
 
+  function setUpdateCheckingUi(checking) {
+    const btnCheck = document.getElementById("btn-check-updates");
+    const el = document.getElementById("update-status");
+    const zh = isZh();
+    if (btnCheck) {
+      btnCheck.disabled = !!checking;
+      btnCheck.textContent = checking
+        ? (zh ? "检查中…" : "Checking…")
+        : (zh ? "立即检查更新" : "Check for Updates");
+    }
+    if (checking && el) {
+      el.textContent = zh
+        ? "正在检查更新（优先 GitHub 直连 + 国内签名加速源）…"
+        : "Checking for updates (GitHub Direct + signed CDN/mirror)…";
+    }
+  }
+
+  function startUpdateCheck() {
+    setUpdateCheckingUi(true);
+    const channelEl = document.getElementById("opt-channel");
+    const channel = (channelEl && channelEl.value) ? channelEl.value : "stable";
+    postToHost({ type: "check_updates", channel });
+  }
+
   function renderUpdateOutcome(outcome) {
+    setUpdateCheckingUi(false);
     const el = document.getElementById("update-status");
     const btnInstall = document.getElementById("btn-install-update");
     if (!el || !outcome) return;
     const zh = isZh();
     if (outcome.kind === "available" && outcome.manifest) {
+      const mBuild = outcome.manifest.build ? ` (build ${outcome.manifest.build})` : "";
       el.textContent = zh
-        ? `发现新版本 Vela v${outcome.manifest.version}（Ed25519 + SHA-256 校验就绪）`
-        : `Vela v${outcome.manifest.version} is available (Ed25519 + SHA-256 ready)`;
+        ? `发现新版本 Vela v${outcome.manifest.version}${mBuild}（Ed25519 + SHA-256 校验就绪）`
+        : `Vela v${outcome.manifest.version}${mBuild} is available (Ed25519 + SHA-256 ready)`;
       if (btnInstall) btnInstall.hidden = false;
     } else if (outcome.kind === "up_to_date") {
+      const curBuild = currentState && currentState.build ? ` · build ${currentState.build}` : "";
       el.textContent = zh
-        ? `当前已是最新版本 (v${outcome.current})`
-        : `Vela is up to date (v${outcome.current})`;
+        ? `当前已是最新版本 (v${outcome.current}${curBuild})`
+        : `Vela is up to date (v${outcome.current}${curBuild})`;
       if (btnInstall) btnInstall.hidden = true;
     } else {
       el.textContent = zh
@@ -754,7 +782,7 @@
   if (updatePillBtn) {
     updatePillBtn.addEventListener("click", () => {
       switchTab("about");
-      postToHost({ type: "check_updates" });
+      startUpdateCheck();
     });
   }
 
@@ -915,8 +943,7 @@
     });
   }
   document.getElementById("btn-check-updates").addEventListener("click", () => {
-    postToHost({ type: "save_config", config: collectConfig() });
-    postToHost({ type: "check_updates" });
+    startUpdateCheck();
   });
   const btnInstallUpdate = document.getElementById("btn-install-update");
   if (btnInstallUpdate) {
