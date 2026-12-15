@@ -5,7 +5,7 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.7.4] - 2026-12-15
+## [0.7.4-rc.1] - 2026-12-15
 
 > **彻底根治 USB 有线（ADB）60–90 秒假死断连与断后永不重连 · Windows 服务模式零 `adb` 密钥冲突与规则自愈 · 假死隧道毫秒快速失败与智能探活**
 
