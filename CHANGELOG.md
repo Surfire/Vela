@@ -5,6 +5,36 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.4-rc.2] - 2026-12-16
+
+> **全端四层抗回归质量体系落地（L2 故障注入 / L3 真系统边界 / L4 90 秒耐力压测 / 产物版本门禁）· `VelaServer` 原子撤销实时踢出与 `iroh` P2P 优雅关停 · 完整包含 `v0.7.4-rc.1` USB ADB 稳态与自愈修复**
+
+### 核心更新（简体中文）
+
+- **核心传输加固（`vela-transport`）：原子撤销实时断连 + `iroh` P2P 优雅关停**
+  - **服务端撤销授权实时踢出活跃会话**：在 `VelaServer` 内部维护零热路径开销的活跃连接注册表（带握手期 TOCTOU 二次鉴权重检），调用 `revoke_authorized_peer` / `revoke_all_authorized_peers_and_rotate` 时立即以 `401: revoked` 切断匹配的活跃会话，不再依赖外部宿主各自补断。
+  - **消除 Windows/macOS 退出时 `iroh` 非优雅丢弃报错**：修复宿主在非 Tokio 线程执行停服关闭（如 Windows `shutdown_host_cleanly` / macOS `vela_server_stop`）时跳过 `iroh::Endpoint::close()` 导致日志记录 `ERROR iroh::socket: Endpoint dropped without calling Endpoint::close` 的问题，现可在 `<=800ms` 有界时间内优雅收尾。
+- **L2 故障注入 + L4 耐力压测 + 产物元数据强门禁（全端 CI 永久生效）**
+  - **真实网络故障注入套件**：新增 `core/vela-transport/tests/chaos_and_soak.rs` 与 `core/vela-rfb/tests/chaos_rfb.rs`，覆盖 FlClash TUN 伪造 `SYN-ACK`/秒断 FIN/黑洞代理、`adbd` 瞬时 EOF/RST 快速回落、4 秒半开写阻塞熔断及 LAN↔USB 统一 Ed25519 身份漫游与原子撤销。
+  - **跨平台 Fake-`adb` 子进程与陈旧 CDN 抢跑集成测试**：Windows（`.cmd`）与 macOS（`.sh` + 256 KiB 并发 stdout/stderr `PipeDrain` 防死锁）落地真实子进程假 `adb` 状态机与 `reverse --list` 掉线自愈测试；三端补齐真实本地回环 TCP/HTTP 陈旧 CDN 抢跑测试。
+  - **90 秒高码率 USB + 60 秒 5% 丢包弱网 Soak 压测**：新增每晚自动与手动可触发的 `.github/workflows/soak.yml`（实测 90s 47.3 Mbps / 120fps 零断连、最大帧间隔 13.3ms；60s 5.08% 实丢包 + 抖动零死锁）。
+  - **发布产物元数据校验门禁**：新增 `scripts/verify-artifact-metadata.py` 并强制接入 `ci.yml` 与 `release.yml`，直接检验打包产出的 macOS `Info.plist`、Windows `vela-win.exe` PE `VS_VERSION_INFO`（精确 `-rc.x`）及 Android APK `versionName`/`versionCode`/`libvela_ffi.so`。
+- **L3 真实 OS 边界测试与实机冒烟体系**
+  - **macOS 真实 `CGEvent` 与后台自进程 AX 保护**：新增 `OsBoundaryIntegrationTests.swift` 直接回读 CoreGraphics 离散滚轮（`.line` 单位 `DeltaAxis` + `PointDeltaAxis`）、连续触控板相位、零修饰键粘滞与后台队列 `selfPid` AX 拦截。
+  - **Windows 真实 Win32 GDI 测宽、持久化回读与 UI IPC 契约**：新增 `#[cfg(windows)]` 96/144/192 DPI 下 36 组中英文悬浮胶囊 `DrawTextW(DT_CALCRECT)` 实测、`p2p:` 67 字符脏指纹重启自愈回读，以及 `scripts/test-windows-ui-ipc.mjs`（在 Node 沙箱直接执行真实 `windows/ui/app.js` 锁定检查更新仅发 `check_updates` 不误发 `save_config`）。
+  - **Android Robolectric 真框架测试**：引入 API 34 Robolectric 测试真实 `MotionEvent` 多指手势 2.0、关闭虚拟手柄时左右边缘 `systemGestureExclusionRects` 恒空、`VelaSessionService` 前台服务与 `VelaHostStore` 冷重启自愈。
+  - **两档可执行真机门禁、实机冒烟脚本与 6 条抗回归铁律**：新增零 PII `scripts/e2e-android-adb.sh` 与 `scripts/e2e-windows-remote-smoke.sh`（含 CI `--self-test`），升级 `docs/VERIFICATION_MATRIX.md`（5 分钟 Pre-RC / 15 分钟 Pre-GA 野生矩阵）并在 `AGENTS.md` 固化 6 条抗回归工程铁律。
+- **完整包含 `v0.7.4-rc.1` 全部 USB ADB 修复**：4 MiB 桥接缓冲 + TCP Keepalive + 4s 有界写超时、握手期 `<5ms` EOF 快速失败、Windows/macOS `adb reverse --list` 周期自愈、Windows 服务模式交互托盘托管 `adb` 与 Android EOF 感知探活。
+
+### Highlights (English)
+
+- **Core Transport Hardening (`vela-transport`)**: Added zero-hot-path atomic active-session revocation inside `VelaServer` (closing matching active sessions immediately with `401: revoked` and closing the handshake TOCTOU race), and fixed ungraceful `iroh::Endpoint` drops when `VelaServer::close()` / `OwnedP2pEndpoint::drop()` runs on synchronous non-Tokio shutdown threads (Windows `shutdown_host_cleanly` & macOS `vela_server_stop`, caught live by the new Windows hardware smoke script).
+- **L2 Chaos Proxy, Cross-Platform Fake-ADB/Stale-CDN Tests, L4 90s Soak & Artifact Metadata Gates**: Added real loopback TCP/UDP chaos integration suites (`chaos_and_soak.rs`, `chaos_rfb.rs`), cross-platform real-subprocess fake-`adb` self-heal tests (Windows `.cmd` & macOS `.sh` with 256 KiB concurrent `PipeDrain`), real loopback stale-CDN update races on all 3 platforms, nightly `.github/workflows/soak.yml` (90s 47.3 Mbps/120fps USB soak + 60s 5%-loss WAN soak), and `scripts/verify-artifact-metadata.py` enforcing exact `-rc.x`/GA versions & builds on real `.app`/`.exe`/`.apk` artifacts in `ci.yml` and `release.yml`.
+- **L3 Real OS-Boundary Suites, Hardware Smoke Tooling & Engineering Laws**: Added macOS real `CGEvent` & background `selfPid` AX integration tests (`OsBoundaryIntegrationTests.swift`), Windows real Win32 GDI `DrawTextW(DT_CALCRECT)` CJK pill tests across 96/144/192 DPI + Node VM UI IPC contract tests (`scripts/test-windows-ui-ipc.mjs`) + persistence round-trip tests, Android API 34 Robolectric tests (`AndroidOsBoundaryRobolectricTest.kt` for real `MotionEvent`, empty edge-back `systemGestureExclusionRects`, `VelaSessionService`, and `VelaHostStore` cold-restart self-heal), zero-PII `scripts/e2e-{android-adb,windows-remote-smoke}.sh` (CI self-tested), two-tier `docs/VERIFICATION_MATRIX.md` (5-min Pre-RC / 15-min Pre-GA), and 6 Anti-Regression Laws in `AGENTS.md`.
+- **Includes all `v0.7.4-rc.1` USB ADB fixes**: 4 MiB bridge buffers, TCP keepalive + 4s write timeout, `<5ms` EOF fail-fast, `adb reverse --list` auto-heal, interactive-user Windows ADB ownership, and EOF-aware Android USB bridge probing.
+
+---
+
 ## [0.7.4-rc.1] - 2026-12-15
 
 > **彻底根治 USB 有线（ADB）60–90 秒假死断连与断后永不重连 · Windows 服务模式零 `adb` 密钥冲突与规则自愈 · 假死隧道毫秒快速失败与智能探活**
