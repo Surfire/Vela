@@ -374,7 +374,7 @@ public final class UsbAdbBridgeWatcher: @unchecked Sendable {
         }
     }
 
-    private func runProcess(executable: String, arguments: [String]) -> AdbCommandResult {
+    internal func runProcess(executable: String, arguments: [String]) -> AdbCommandResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments

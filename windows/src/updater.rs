@@ -3376,4 +3376,301 @@ mod tests {
             UpdateCheckOutcome::Available { manifest } if manifest.version == "0.7.0-rc.5"
         ));
     }
+
+    #[test]
+    fn concurrent_loopback_tcp_stale_cdn_race_prefers_fresher_semver_build_and_fails_closed() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (signer, _) = vela_domain::Ed25519SigningKey::generate().unwrap();
+        let pub_hex = signer.public_key_hex();
+
+        let make_signed = |ver: &str, build: &str| -> (Vec<u8>, Vec<u8>) {
+            let body = format!(
+                r#"{{"version":"{ver}","build":"{build}","url":"https://github.com/Surfire/Vela/releases/download/v{ver}/Vela-{ver}-win64-setup.exe","sha256":"{}","size":4096,"notes":"Release {ver}"}}"#,
+                "a".repeat(64)
+            )
+            .into_bytes();
+            let sig = format!("{}\n", signer.sign_base64(&body)).into_bytes();
+            (body, sig)
+        };
+
+        let (stale_rc2_body, stale_rc2_sig) = make_signed("0.7.0-rc.2", "23");
+        let (mid_rc2_body, mid_rc2_sig) = make_signed("0.7.4-rc.2", "41");
+        let (fresher_rc2_body, fresher_rc2_sig) = make_signed("0.7.4-rc.2", "42");
+        let mut tampered_sig = fresher_rc2_sig.clone();
+        tampered_sig[0] = if tampered_sig[0] == b'A' { b'B' } else { b'A' };
+
+        let routes: Arc<std::collections::HashMap<String, (u64, Vec<u8>)>> =
+            Arc::new(std::collections::HashMap::from([
+                ("/cdn-stale/manifest.json".to_string(), (0, stale_rc2_body)),
+                (
+                    "/cdn-stale/manifest.json.sig".to_string(),
+                    (0, stale_rc2_sig),
+                ),
+                (
+                    "/cdn-mid-build/manifest.json".to_string(),
+                    (0, mid_rc2_body),
+                ),
+                (
+                    "/cdn-mid-build/manifest.json.sig".to_string(),
+                    (0, mid_rc2_sig),
+                ),
+                (
+                    "/fresher/manifest.json".to_string(),
+                    (120, fresher_rc2_body.clone()),
+                ),
+                (
+                    "/fresher/manifest.json.sig".to_string(),
+                    (0, fresher_rc2_sig),
+                ),
+                (
+                    "/direct-tampered/manifest.json".to_string(),
+                    (40, fresher_rc2_body),
+                ),
+                (
+                    "/direct-tampered/manifest.json.sig".to_string(),
+                    (0, tampered_sig),
+                ),
+            ]));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let routes_srv = Arc::clone(&routes);
+
+        let server_thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { break };
+                let routes_conn = Arc::clone(&routes_srv);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).is_err() {
+                        return;
+                    }
+                    let path = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let mut hdr = String::new();
+                    while reader.read_line(&mut hdr).is_ok() {
+                        if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                            break;
+                        }
+                        hdr.clear();
+                    }
+                    let mut stream = reader.into_inner();
+                    if let Some((delay_ms, body)) = routes_conn.get(&path) {
+                        if *delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(*delay_ms));
+                        }
+                        let resp_hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp_hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        let fetch_loopback = move |path: &str| -> Result<Vec<u8>> {
+            let mut stream = TcpStream::connect(addr)?;
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes())?;
+            stream.flush()?;
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw)?;
+            let sep = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .ok_or_else(|| anyhow::anyhow!("malformed HTTP response from loopback"))?;
+            let head = std::str::from_utf8(&raw[..sep])?;
+            if !head.starts_with("HTTP/1.1 200") {
+                bail!("loopback returned {head}");
+            }
+            Ok(raw[sep + 4..].to_vec())
+        };
+
+        let fetch_and_eval = move |prefix: &str,
+                                   current_ver: &str,
+                                   current_build: Option<&str>,
+                                   pk_hex: &str|
+              -> Result<UpdateCheckOutcome> {
+            let body = fetch_loopback(&format!("{prefix}/manifest.json"))?;
+            let sig = fetch_loopback(&format!("{prefix}/manifest.json.sig"))?;
+            let manifest = parse_and_verify_manifest(&body, Some(&sig), pk_hex, true, false)?;
+            Ok(evaluate_manifest_with_build(
+                current_ver,
+                current_build,
+                manifest,
+            ))
+        };
+
+        // 1. Fast (<5ms) stale CDN returning UpToDate (0.7.0-rc.2 <= current 0.7.4-rc.1) vs
+        //    slower (120ms) authoritative Direct GitHub returning 0.7.4-rc.2 (build 42): Direct MUST win.
+        {
+            let (tx, rx) = std::sync::mpsc::channel::<RaceMsg>();
+            let tx_cdn = tx.clone();
+            let tx_dir = tx.clone();
+            drop(tx);
+
+            let pk_cdn = pub_hex.clone();
+            let t_cdn = std::thread::spawn(move || {
+                let res = fetch_and_eval("/cdn-stale", "0.7.4-rc.1", Some("40"), &pk_cdn);
+                let _ = tx_cdn.send(RaceMsg::Cdn(res));
+            });
+            let pk_dir = pub_hex.clone();
+            let t_dir = std::thread::spawn(move || {
+                let res = fetch_and_eval("/fresher", "0.7.4-rc.1", Some("40"), &pk_dir)
+                    .map_err(DirectCheckFailure::Security);
+                let _ = tx_dir.send(RaceMsg::Direct(res));
+            });
+
+            let (outcome, via_direct) = race_update_check_channel(
+                &rx,
+                true,
+                1,
+                Duration::from_secs(3),
+                Duration::from_millis(450),
+                Duration::from_millis(700),
+            )
+            .unwrap();
+            let _ = t_cdn.join();
+            let _ = t_dir.join();
+            assert!(via_direct);
+            assert!(matches!(
+                outcome,
+                UpdateCheckOutcome::Available { manifest }
+                    if manifest.version == "0.7.4-rc.2" && manifest.build == "42"
+            ));
+        }
+
+        // 2. Direct blocked + fast (<5ms) CDN #1 returning older update (0.7.0-rc.2, build 23) +
+        //    fast (<5ms) CDN #2 returning same SemVer older build (0.7.4-rc.2, build 41) +
+        //    slower (120ms) CDN #3 returning fresher (0.7.4-rc.2, build 42): highest (SemVer, build) MUST win.
+        {
+            let (tx, rx) = std::sync::mpsc::channel::<RaceMsg>();
+            let tx_dir = tx.clone();
+            let tx_cdn1 = tx.clone();
+            let tx_cdn2 = tx.clone();
+            let tx_cdn3 = tx.clone();
+            drop(tx);
+
+            let t_dir = std::thread::spawn(move || {
+                let _ = tx_dir.send(RaceMsg::Direct(Err(DirectCheckFailure::Transport(
+                    anyhow::anyhow!("direct unreachable"),
+                ))));
+            });
+            let pk1 = pub_hex.clone();
+            let t_cdn1 = std::thread::spawn(move || {
+                let _ = tx_cdn1.send(RaceMsg::Cdn(fetch_and_eval(
+                    "/cdn-stale",
+                    "0.6.9",
+                    Some("10"),
+                    &pk1,
+                )));
+            });
+            let pk2 = pub_hex.clone();
+            let t_cdn2 = std::thread::spawn(move || {
+                let _ = tx_cdn2.send(RaceMsg::Cdn(fetch_and_eval(
+                    "/cdn-mid-build",
+                    "0.6.9",
+                    Some("10"),
+                    &pk2,
+                )));
+            });
+            let pk3 = pub_hex.clone();
+            let t_cdn3 = std::thread::spawn(move || {
+                let _ = tx_cdn3.send(RaceMsg::Cdn(fetch_and_eval(
+                    "/fresher",
+                    "0.6.9",
+                    Some("10"),
+                    &pk3,
+                )));
+            });
+
+            let (outcome, via_direct) = race_update_check_channel(
+                &rx,
+                true,
+                3,
+                Duration::from_secs(3),
+                Duration::from_millis(450),
+                Duration::from_millis(700),
+            )
+            .unwrap();
+            let _ = t_dir.join();
+            let _ = t_cdn1.join();
+            let _ = t_cdn2.join();
+            let _ = t_cdn3.join();
+            assert!(!via_direct);
+            assert!(matches!(
+                outcome,
+                UpdateCheckOutcome::Available { manifest }
+                    if manifest.version == "0.7.4-rc.2" && manifest.build == "42"
+            ));
+        }
+
+        // 3. Fast (<5ms) CDN returns valid signed older update while Direct returns tampered Ed25519
+        //    signature (40ms, inside grace window): race MUST fail closed immediately!
+        {
+            let (tx, rx) = std::sync::mpsc::channel::<RaceMsg>();
+            let tx_cdn = tx.clone();
+            let tx_dir = tx.clone();
+            drop(tx);
+
+            let pk_cdn = pub_hex.clone();
+            let t_cdn = std::thread::spawn(move || {
+                let _ = tx_cdn.send(RaceMsg::Cdn(fetch_and_eval(
+                    "/cdn-stale",
+                    "0.6.9",
+                    Some("10"),
+                    &pk_cdn,
+                )));
+            });
+            let pk_dir = pub_hex.clone();
+            let t_dir = std::thread::spawn(move || {
+                let res = fetch_and_eval("/direct-tampered", "0.6.9", Some("10"), &pk_dir)
+                    .map_err(DirectCheckFailure::Security);
+                let _ = tx_dir.send(RaceMsg::Direct(res));
+            });
+
+            let sec_res = race_update_check_channel(
+                &rx,
+                true,
+                1,
+                Duration::from_secs(3),
+                Duration::from_millis(450),
+                Duration::from_millis(700),
+            );
+            let _ = t_cdn.join();
+            let _ = t_dir.join();
+            let err = sec_res.expect_err("tampered Direct Ed25519 signature must fail closed");
+            assert!(
+                err.to_string().contains("Ed25519") || is_security_policy_error(&err),
+                "unexpected error for tampered Direct signature: {err:#}"
+            );
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        let _ = server_thread.join();
+    }
 }

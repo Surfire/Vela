@@ -566,4 +566,302 @@ ABC1234567\tdevice
             vec!["-s", "R52W700AAAA", "reverse", "tcp:47891", "tcp:47891"]
         );
     }
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_fake_adb_script(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script_path = dir.join("fake-adb.sh");
+        let escaped_dir = dir.to_string_lossy().replace('\'', "'\\''");
+        let script = format!(
+            r#"#!/bin/sh
+STATE_DIR='{escaped_dir}'
+MODE_FILE="$STATE_DIR/mode.txt"
+REV_FILE="$STATE_DIR/reverse.txt"
+LOG_FILE="$STATE_DIR/calls.log"
+printf '%s\n' "$*" >> "$LOG_FILE"
+MODE=""
+if [ -f "$MODE_FILE" ]; then
+    MODE=$(cat "$MODE_FILE")
+fi
+if [ "$1" = "devices" ]; then
+    if [ "$MODE" = "devices_error" ]; then
+        printf 'adb: error: daemon not running on tcp:5037\n' >&2
+        exit 1
+    fi
+    printf 'List of devices attached\n'
+    printf '192.168.1.99:5555\tdevice\n'
+    case "$MODE" in
+        unauthorized)
+            printf 'FAKEUSB001\tunauthorized\n'
+            ;;
+        device|reverse_list_error)
+            printf 'FAKEUSB001\tdevice\n'
+            ;;
+        offline)
+            printf 'FAKEUSB001\toffline\n'
+            ;;
+    esac
+    exit 0
+fi
+if [ "$1" = "-s" ] && [ "$3" = "reverse" ] && [ "$4" = "--list" ]; then
+    if [ "$MODE" = "reverse_list_error" ]; then
+        printf "adb: error: device '%s' not found\n" "$2" >&2
+        exit 1
+    fi
+    if [ -f "$REV_FILE" ]; then
+        cat "$REV_FILE"
+    fi
+    exit 0
+fi
+if [ "$1" = "-s" ] && [ "$3" = "reverse" ]; then
+    printf 'UsbFfs %s %s\n' "$4" "$5" > "$REV_FILE"
+    exit 0
+fi
+printf 'adb: unsupported args: %s\n' "$*" >&2
+exit 1
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+        script_path
+    }
+
+    #[cfg(windows)]
+    fn write_fake_adb_script(dir: &Path) -> PathBuf {
+        let script_path = dir.join("fake-adb.cmd");
+        let dir_str = dir.to_string_lossy();
+        let script = format!(
+            "@echo off\r\n\
+setlocal\r\n\
+set \"STATE_DIR={dir_str}\"\r\n\
+set \"MODE_FILE=%STATE_DIR%\\mode.txt\"\r\n\
+set \"REV_FILE=%STATE_DIR%\\reverse.txt\"\r\n\
+set \"LOG_FILE=%STATE_DIR%\\calls.log\"\r\n\
+>>\"%LOG_FILE%\" echo %*\r\n\
+set \"MODE=\"\r\n\
+if exist \"%MODE_FILE%\" set /p MODE=<\"%MODE_FILE%\"\r\n\
+if \"%~1\"==\"devices\" (\r\n\
+    if \"%MODE%\"==\"devices_error\" (\r\n\
+        >&2 echo adb: error: daemon not running on tcp:5037\r\n\
+        exit /b 1\r\n\
+    )\r\n\
+    echo List of devices attached\r\n\
+    echo 192.168.1.99:5555 device\r\n\
+    if \"%MODE%\"==\"unauthorized\" echo FAKEUSB001 unauthorized\r\n\
+    if \"%MODE%\"==\"device\" echo FAKEUSB001 device\r\n\
+    if \"%MODE%\"==\"reverse_list_error\" echo FAKEUSB001 device\r\n\
+    if \"%MODE%\"==\"offline\" echo FAKEUSB001 offline\r\n\
+    exit /b 0\r\n\
+)\r\n\
+if \"%~1\"==\"-s\" if \"%~3\"==\"reverse\" if \"%~4\"==\"--list\" (\r\n\
+    if \"%MODE%\"==\"reverse_list_error\" (\r\n\
+        >&2 echo adb: error: device '%~2' not found\r\n\
+        exit /b 1\r\n\
+    )\r\n\
+    if exist \"%REV_FILE%\" type \"%REV_FILE%\"\r\n\
+    exit /b 0\r\n\
+)\r\n\
+if \"%~1\"==\"-s\" if \"%~3\"==\"reverse\" (\r\n\
+    >\"%REV_FILE%\" echo UsbFfs %~4 %~5\r\n\
+    exit /b 0\r\n\
+)\r\n\
+>&2 echo adb: unsupported args: %*\r\n\
+exit /b 1\r\n"
+        );
+        std::fs::write(&script_path, script).unwrap();
+        script_path
+    }
+
+    #[test]
+    fn fake_adb_subprocess_integration_walks_full_state_lifecycle_and_self_heals() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vela-win-fake-adb-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let fake_adb = write_fake_adb_script(&dir);
+        let mode_file = dir.join("mode.txt");
+        let rev_file = dir.join("reverse.txt");
+        let log_file = dir.join("calls.log");
+
+        let read_calls = || -> Vec<String> {
+            std::fs::read_to_string(&log_file)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        };
+        let clear_calls = || {
+            let _ = std::fs::remove_file(&log_file);
+        };
+        let set_mode = |mode: &str| {
+            #[cfg(windows)]
+            let content = format!("{mode}\r\n");
+            #[cfg(not(windows))]
+            let content = format!("{mode}\n");
+            std::fs::write(&mode_file, content).unwrap();
+        };
+
+        let mut state = PollState::default();
+        let port = DEFAULT_USB_BRIDGE_PORT;
+
+        // (a) unauthorized device -> recorded in last_unauthorized, no `reverse` called.
+        set_mode("unauthorized");
+        clear_calls();
+        poll_once_with(
+            &mut state,
+            port,
+            || true,
+            |args| run_adb_hidden(&fake_adb, args),
+        );
+        assert_eq!(state.last_unauthorized, vec!["FAKEUSB001".to_string()]);
+        assert!(state.active_serials.is_empty());
+        assert!(state.last_devices_err.is_none());
+        assert_eq!(read_calls(), vec!["devices".to_string()]);
+        assert!(!rev_file.exists());
+
+        // (b) device becomes ready (`device`) with empty `reverse --list` -> calls `reverse` and updates fake state.
+        set_mode("device");
+        clear_calls();
+        poll_once_with(
+            &mut state,
+            port,
+            || true,
+            |args| run_adb_hidden(&fake_adb, args),
+        );
+        assert!(state.last_unauthorized.is_empty());
+        assert!(state.active_serials.contains("FAKEUSB001"));
+        assert_eq!(
+            read_calls(),
+            vec![
+                "devices".to_string(),
+                "-s FAKEUSB001 reverse --list".to_string(),
+                format!("-s FAKEUSB001 reverse tcp:{port} tcp:{port}"),
+            ]
+        );
+        let rev_content = std::fs::read_to_string(&rev_file).unwrap();
+        assert!(
+            reverse_list_has_port(&rev_content, port),
+            "expected fake reverse state to record tcp:{port}, got: {rev_content:?}"
+        );
+
+        // (c) next poll sees rule in `reverse --list` -> idempotent no-op (does NOT re-run `reverse`).
+        clear_calls();
+        poll_once_with(
+            &mut state,
+            port,
+            || true,
+            |args| run_adb_hidden(&fake_adb, args),
+        );
+        assert!(state.active_serials.contains("FAKEUSB001"));
+        assert_eq!(
+            read_calls(),
+            vec![
+                "devices".to_string(),
+                "-s FAKEUSB001 reverse --list".to_string(),
+            ]
+        );
+
+        // (d) external fault clears fake reverse state (`adbd` restart) -> next poll auto-heals by re-running `reverse`.
+        std::fs::remove_file(&rev_file).unwrap();
+        clear_calls();
+        poll_once_with(
+            &mut state,
+            port,
+            || true,
+            |args| run_adb_hidden(&fake_adb, args),
+        );
+        assert!(state.active_serials.contains("FAKEUSB001"));
+        assert_eq!(
+            read_calls(),
+            vec![
+                "devices".to_string(),
+                "-s FAKEUSB001 reverse --list".to_string(),
+                format!("-s FAKEUSB001 reverse tcp:{port} tcp:{port}"),
+            ]
+        );
+        assert!(reverse_list_has_port(
+            &std::fs::read_to_string(&rev_file).unwrap(),
+            port
+        ));
+
+        // (e1) device transitions to `offline` -> tracked in `last_offline`, cleared from `active_serials`, no `reverse`.
+        set_mode("offline");
+        clear_calls();
+        poll_once_with(
+            &mut state,
+            port,
+            || true,
+            |args| run_adb_hidden(&fake_adb, args),
+        );
+        assert_eq!(state.last_offline, vec!["FAKEUSB001".to_string()]);
+        assert!(state.active_serials.is_empty());
+        assert_eq!(read_calls(), vec!["devices".to_string()]);
+
+        // (e2) `reverse --list` exits non-zero with stderr -> clean error recorded in `last_reverse_errors` without panicking.
+        set_mode("reverse_list_error");
+        clear_calls();
+        poll_once_with(
+            &mut state,
+            port,
+            || true,
+            |args| run_adb_hidden(&fake_adb, args),
+        );
+        let rev_err = state
+            .last_reverse_errors
+            .get("FAKEUSB001")
+            .expect("expected reverse --list error to be captured");
+        assert!(
+            rev_err.contains("device 'FAKEUSB001' not found"),
+            "unexpected reverse error detail: {rev_err}"
+        );
+        assert_eq!(
+            read_calls(),
+            vec![
+                "devices".to_string(),
+                "-s FAKEUSB001 reverse --list".to_string(),
+            ]
+        );
+
+        // (e3) `adb devices` exits non-zero with stderr -> clean error recorded in `last_devices_err` without panicking.
+        set_mode("devices_error");
+        clear_calls();
+        poll_once_with(
+            &mut state,
+            port,
+            || true,
+            |args| run_adb_hidden(&fake_adb, args),
+        );
+        let dev_err = state
+            .last_devices_err
+            .as_deref()
+            .expect("expected devices error to be captured");
+        assert!(
+            dev_err.contains("daemon not running on tcp:5037"),
+            "unexpected devices error detail: {dev_err}"
+        );
+        assert_eq!(read_calls(), vec!["devices".to_string()]);
+
+        // Direct `run_adb_hidden` error check confirms stderr propagation.
+        let direct_err = run_adb_hidden(&fake_adb, &["devices"]).unwrap_err();
+        assert!(direct_err.contains("daemon not running on tcp:5037"));
+    }
 }
