@@ -212,6 +212,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
         case dockNotification(name: String)
     }
 
+    /// Thread-safe wrapper carrying a real CoreGraphics `CGEvent` into OS-boundary tests
+    /// without ever posting it onto the live macOS desktop.
+    internal struct CapturedCGEvent: @unchecked Sendable {
+        let event: CGEvent
+    }
+
     /// Standard macOS virtual keycodes for modifier keys (Command, Shift, Caps Lock, Option, Control, Fn).
     public static let modifierKeycodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
     /// Chord modifier keycodes that macOS delivers as `.flagsChanged` (Shift, Control, Option, Command).
@@ -261,6 +267,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
     private let hidIdleProvider: @Sendable () -> TimeInterval
     internal var syntheticEventInterceptorForTest: (@Sendable (PostedSyntheticEvent) -> Void)?
+    internal var syntheticCGEventInterceptorForTest: (@Sendable (CapturedCGEvent) -> Void)?
+    internal var windowInfoSnapshotProviderForTest: (@Sendable (UInt32) -> (pid: pid_t, frame: CGRect)?)?
     private let textInjectionDeps: TextInjectionDependencies?
 
     /// Idempotent per-window placement ledger preserving clean physical-display return anchors across
@@ -488,13 +496,21 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     private func postSyntheticKeyEvent(_ ev: CGEvent, targetPid: pid_t = 0) {
-        if let interceptor = stateLock.withLock({ syntheticEventInterceptorForTest }) {
+        let (cgInterceptor, summaryInterceptor) = stateLock.withLock {
+            (syntheticCGEventInterceptorForTest, syntheticEventInterceptorForTest)
+        }
+        if let cgInterceptor {
+            cgInterceptor(CapturedCGEvent(event: ev))
+        }
+        if let summaryInterceptor {
             let code = UInt16(clamping: ev.getIntegerValueField(.keyboardEventKeycode))
             if ev.type == .flagsChanged {
-                interceptor(.flagsChanged(keycode: code, flagsRaw: ev.flags.rawValue))
+                summaryInterceptor(.flagsChanged(keycode: code, flagsRaw: ev.flags.rawValue))
             } else {
-                interceptor(.key(keycode: code, down: ev.type == .keyDown, flagsRaw: ev.flags.rawValue))
+                summaryInterceptor(.key(keycode: code, down: ev.type == .keyDown, flagsRaw: ev.flags.rawValue))
             }
+        }
+        if cgInterceptor != nil || summaryInterceptor != nil {
             return
         }
         if targetPid > 0 {
@@ -521,9 +537,31 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     private func postSyntheticMouseEvent(_ ev: CGEvent, button: CGMouseButton) {
-        if let interceptor = stateLock.withLock({ syntheticEventInterceptorForTest }) {
+        let (cgInterceptor, summaryInterceptor) = stateLock.withLock {
+            (syntheticCGEventInterceptorForTest, syntheticEventInterceptorForTest)
+        }
+        if let cgInterceptor {
+            cgInterceptor(CapturedCGEvent(event: ev))
+        }
+        if let summaryInterceptor {
             let loc = ev.location
-            interceptor(.mouse(typeRaw: ev.type.rawValue, buttonRaw: button.rawValue, x: Double(loc.x), y: Double(loc.y), flagsRaw: ev.flags.rawValue))
+            summaryInterceptor(.mouse(typeRaw: ev.type.rawValue, buttonRaw: button.rawValue, x: Double(loc.x), y: Double(loc.y), flagsRaw: ev.flags.rawValue))
+        }
+        if cgInterceptor != nil || summaryInterceptor != nil {
+            return
+        }
+        ev.post(tap: .cgSessionEventTap)
+    }
+
+    private func postSyntheticScrollEvent(_ ev: CGEvent) {
+        let (cgInterceptor, hasSummaryInterceptor) = stateLock.withLock {
+            (syntheticCGEventInterceptorForTest, syntheticEventInterceptorForTest != nil)
+        }
+        if let cgInterceptor {
+            cgInterceptor(CapturedCGEvent(event: ev))
+            return
+        }
+        if hasSummaryInterceptor {
             return
         }
         ev.post(tap: .cgSessionEventTap)
@@ -637,7 +675,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard _velaInputCGCursorIsVisible() == 0 else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let shouldDispatch: Bool = stateLock.withLock {
-            guard (now - lastCursorUnhideUptime) >= 0.08 else { return false }
+            guard syntheticCGEventInterceptorForTest == nil,
+                  syntheticEventInterceptorForTest == nil,
+                  (now - lastCursorUnhideUptime) >= 0.08 else { return false }
             lastCursorUnhideUptime = now
             return true
         }
@@ -1152,11 +1192,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
         if shouldMoveCursor,
            let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             move.flags = activeFlags
-            move.post(tap: .cgSessionEventTap)
+            postSyntheticMouseEvent(move, button: .left)
         }
 
         if let scroll = Self.buildScrollCGEvent(source: source, spec: spec, activeFlags: activeFlags) {
-            scroll.post(tap: .cgSessionEventTap)
+            postSyntheticScrollEvent(scroll)
         }
     }
 
@@ -1413,6 +1453,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 let handled: Bool
                 if let interceptor = stateLock.withLock({ syntheticEventInterceptorForTest }) {
                     interceptor(.dockNotification(name: notificationName))
+                    handled = true
+                } else if stateLock.withLock({ syntheticCGEventInterceptorForTest != nil }) {
                     handled = true
                 } else {
                     handled = spaceSwitcher.triggerDockNotification(notificationName)
@@ -2711,7 +2753,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// are also asserted via our Accessibility-trusted connection.
     /// Short-circuits remaining AX IPC calls on `.cannotComplete` so a transiently busy app
     /// cannot stall `axQueue` for 6 x 80ms = 480ms+.
-    private func bringWindowToFront(pid: pid_t, axWin: AXUIElement, checkMinimized: Bool = true) {
+    internal func bringWindowToFront(pid: pid_t, axWin: AXUIElement, checkMinimized: Bool = true) {
         guard !Self.shouldSkipSelfProcessAX(targetPid: pid),
               !Self.isSelfProcessAXElement(axWin) else { return }
         AXUIElementSetMessagingTimeout(axWin, 0.08)
@@ -2751,6 +2793,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     private func windowInfoSnapshot(windowId: UInt32) -> (pid: pid_t, frame: CGRect)? {
+        if let provider = stateLock.withLock({ windowInfoSnapshotProviderForTest }) {
+            return provider(windowId)
+        }
         guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]],
               let info = list.first,
               let pid = info[kCGWindowOwnerPID as String] as? pid_t,
@@ -2913,6 +2958,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return ids
     }
 
+    internal func sessionPhysicalAnchorForTest(windowId: UInt32) -> (pid: pid_t, frame: CGRect)? {
+        stateLock.withLock { placementLedger.sessionPhysicalAnchor(for: windowId) }
+    }
+
     @discardableResult
     internal func setAXPosition(_ win: AXUIElement, _ point: CGPoint) -> AXError {
         guard !Self.isSelfProcessAXElement(win) else { return .cannotComplete }
@@ -2960,7 +3009,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// `AXSize` is written immediately or overflows the target display's visible height.
     /// Uses `WindowPlacementLedger` + per-window generation tokens so repeated or mid-return pulls
     /// preserve the exact physical-display anchor and avoid redundant jitter when already fitted.
-    private func pullWindowOnAxQueue(windowId: UInt32, virtualBounds: CGRect, forceRefit: Bool) {
+    internal func pullWindowOnAxQueue(windowId: UInt32, virtualBounds: CGRect, forceRefit: Bool) {
         guard let info = windowInfoSnapshot(windowId: windowId) else { return }
         guard !Self.shouldSkipSelfProcessAX(targetPid: info.pid) else {
             VelaDiagnosticLog.log("window", level: "WARN", "Skipping pull/refit for self-process windowId=\(windowId) pid=\(info.pid)")
@@ -3064,7 +3113,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func executePullPlacementSteps(
+    internal func executePullPlacementSteps(
         windowId: UInt32,
         pid: pid_t,
         axWin: AXUIElement,
@@ -3149,7 +3198,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func returnWindowOnAxQueue(_ windowId: UInt32, virtualBounds: CGRect? = nil) {
+    internal func returnWindowOnAxQueue(_ windowId: UInt32, virtualBounds: CGRect? = nil) {
         let liveSnapshot = windowInfoSnapshot(windowId: windowId)
         if let live = liveSnapshot, Self.shouldSkipSelfProcessAX(targetPid: live.pid) {
             return
@@ -3200,7 +3249,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func restoreWindowToFrameOnAxQueue(
+    internal func restoreWindowToFrameOnAxQueue(
         windowId: UInt32,
         pid: pid_t,
         targetFrame: CGRect,
@@ -3427,7 +3476,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Electron/Chromium/Qt windows returning to large negative-coordinate monitors never clamp
     /// width against an intermediate origin or leave a half-restored frame.
     /// Must be invoked on `axQueue`.
-    private func restoreWindowOnAxQueue(
+    internal func restoreWindowOnAxQueue(
         windowId: UInt32,
         pid: pid_t,
         originalFrame: CGRect,
