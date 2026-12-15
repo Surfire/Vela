@@ -5,6 +5,40 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-15
+
+> **触控板手势 2.0 · 全平台手柄直通与虚拟手柄震动反馈 · 跨通道统一 Ed25519 身份 · 全端稳定性与更新可靠性大升级（正式版）**
+
+### Added
+
+- **全平台游戏手柄直通 + 虚拟手柄 + 双马达震动回传**：
+  - **Android Client**：原生支持蓝牙/USB Xbox、PlayStation（DualSense / DualShock 4）、Switch Pro（含 A/B/X/Y 键位智能映射）等实体手柄低延迟 QUIC Datagram 直通，以及手机/平板屏幕可自定义布局的透明虚拟手柄（支持摇杆/视角模式、油门锁定、按键触感）；双马达震动反馈支持实体手柄与手机马达回退。
+  - **macOS Desktop Viewer（#26）**：支持在 macOS 桌面客户端接入游戏手柄并透传至 Windows/macOS 远端主机，同时内置 `GameController` + `CoreHaptics` 双马达震动与纯用户态 `IOUSBHost` Xbox One USB GIP 协议支持（免第三方驱动，兼容初版 Xbox One 有线手柄 `045e:02d1`）。
+  - **Windows Host**：通过 `ViGEmBus` 虚拟 Xbox 360 / DualShock 4 手柄注入与震动回调回传，锁屏或断连自动归零/卸载防卡键。
+- **Android 触控板手势 2.0 与会话交互升级**：
+  - 提供「苹果原生三指 / 修饰锚点（长按震动确认）/ 单手极简」三套手势方案自由切换，支持双指滚动惯性、双指前进/后退、三指拖拽与调度中心，彻底归还 Android 10+ 及国产 ROM 左右边缘返回手势。
+  - 底部悬浮控制栏优化窄屏入口排布（切窗口高频直达）、键盘按钮支持长按锁定禁止自动弹起、新增前台保活服务与锁屏指纹一键解锁可靠性修复。
+
+### Fixed
+
+- **Core（`vela-transport`）：统一局域网 mTLS 与 `iroh` P2P 的 Ed25519 身份，根治跨通道切换突然提示“配对失效 / 需重新绑定”**：
+  - 从 `client_key.der`（PKCS#8）与 `client_cert.der`（X.509 SPKI）严格解析并复用同一 32 字节 Ed25519 密钥对驱动直连 mTLS 与 `iroh` P2P，主机端 `AuthorizedClientRecord` 记录统一 `ed25519_pubkey`（单设备单记录、原子撤销、自动为旧版 `tls:` 授权记录回填），并补齐 `AcceptPipeline` 握手/401 拒绝日志。
+- **macOS Host：修复物理鼠标离散滚轮在 Chrome / Chromium / Electron 无法滚动（#23）**：
+  - 离散滚轮改用 `CGEvent(..., units: .line)` 同时填充 `DeltaAxis` 与 `PointDeltaAxis`，连续触控板手势保留 `units: .pixel` 与惯性相位。
+- **Windows Host & Viewer：根治 P2P 断连后无法重连（`got 67`）、自启动重置、Win↔Win 光标缺失及 UI 错位（#19）**：
+  - 四端禁止将 `p2p:<64位hex>` 写入 TLS 指纹字段并内置 v0.6.2 67 字符脏数据自动自愈；公网 P2P 空闲超时由 20s 放宽至 30s。
+  - 设置页开关变更即自动保存并保护焦点控件不被周期快照覆写，启动时与 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Vela` 注册表真实状态对齐。
+  - 系统服务模式光标轮询线程自动切换至交互输入桌面修复光标采集，接收端 `CreateBitmap` 显式提供清零 1bpp 遮罩；工具栏中文胶囊与重连按钮改用 GDI `DrawTextW(DT_CALCRECT)` 实测字宽；暗色 WebView2 定制 6px 细滚动条。
+- **macOS Host（HEVC 编码）：关闭 Open-GOP 与节能折衷以抑制 Tailscale / 公网偶发闪屏花屏（#16）**：
+  - 显式设置 `AllowOpenGOP = false`、`MaximizePowerEfficiency = false`，并收紧关键帧判定为 `!notSync && !dependsOnOthers`。
+- **完整包含 `v0.7.0-rc.1` ~ `v0.7.0-rc.6` 全部重要修复**：
+  - 根治 macOS 修饰键粘滞导致点击全变右键（#18）及原生 Dock 调度中心/App Exposé 触发；
+  - 根治 macOS 虚拟副屏窗口归位失效与重连抢占窗口、Android 侧边返回手势劫持（#20）；
+  - 根治外网 5G + FlClash/Clash TUN 代理下远程锁屏解锁 `RFB early eof`（#21）；
+  - 根治国内更新检查被 `gcore.jsdelivr.net` 旧缓存抢跑导致检测不到新版本（#24）。
+
+---
+
 ## [0.7.0-rc.6] - 2026-12-14
 
 > **根治国内更新检查被 jsDelivr 旧缓存抢跑导致检测不到新版本（预发布候选版）**——完整包含 `v0.7.0-rc.1` 触控板手势 2.0 / 后台保活、`v0.7.0-rc.2` 全手柄 + 虚拟手柄 + 震动、`v0.7.0-rc.3` 修饰键粘滞修复、`v0.7.0-rc.4` Android 边缘返回归还 + macOS 虚拟副屏窗口归位/防抢占修复，以及 `v0.7.0-rc.5` 外网 5G + TUN 远程锁屏解锁 `early eof` 根治。
