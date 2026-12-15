@@ -8,6 +8,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class UsbTransportModeTest {
 
@@ -400,6 +404,158 @@ class UsbTransportModeTest {
         )
         assertTrue(store.current.reconnectExhausted)
         assertEquals(UsbAutoSwitchPolicy.USB_ONLY_CONNECT_FAILED_MESSAGE, store.current.statusText)
+
+        // Bridge interruption error formats distinctly and overrides statusText cleanly.
+        val eofMessage = UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage("USB ADB bridge closed by peer (EOF)")
+        store.onConnectionError(eofMessage)
+        store.onInitialConnectFailed(
+            port = 47890,
+            overrideStatusText = eofMessage
+        )
+        assertEquals(UsbAutoSwitchPolicy.USB_ONLY_BRIDGE_INTERRUPTED_MESSAGE, store.current.statusText)
+    }
+
+    @Test
+    fun probeBridgeSocketAliveReturnsFalseWhenPortIsClosed() {
+        val closedPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        assertFalse(
+            "Closed TCP port must probe as not alive",
+            UsbAutoSwitchPolicy.probeBridgeSocketAlive(
+                host = "127.0.0.1",
+                port = closedPort,
+                connectTimeoutMs = 150,
+                eofCheckMs = 35
+            )
+        )
+    }
+
+    @Test
+    fun probeBridgeSocketAliveReturnsFalseOnImmediateAdbdEof() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val acceptedLatch = CountDownLatch(1)
+            val acceptThread = Thread {
+                try {
+                    // Simulate stale adbd: accept local TCP and immediately send FIN/EOF.
+                    server.accept().use {
+                        acceptedLatch.countDown()
+                    }
+                } catch (_: Throwable) {
+                    acceptedLatch.countDown()
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
+            try {
+                assertFalse(
+                    "Stale adbd reverse listener closing immediately with FIN/EOF must probe false",
+                    UsbAutoSwitchPolicy.probeBridgeSocketAlive(
+                        host = "127.0.0.1",
+                        port = server.localPort,
+                        connectTimeoutMs = 200,
+                        eofCheckMs = 100
+                    )
+                )
+                assertTrue("ServerSocket should have accepted probe connection", acceptedLatch.await(1, TimeUnit.SECONDS))
+            } finally {
+                acceptThread.join(1000)
+            }
+        }
+    }
+
+    @Test
+    fun probeBridgeSocketAliveReturnsTrueWhenBridgeStaysOpenPastEofWindow() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val releaseLatch = CountDownLatch(1)
+            val acceptThread = Thread {
+                try {
+                    // Simulate live QUIC-over-TCP bridge: accept and wait for client Initial without writing.
+                    server.accept().use {
+                        releaseLatch.await(2, TimeUnit.SECONDS)
+                    }
+                } catch (_: Throwable) {
+                    // Ignore teardown errors
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
+            try {
+                assertTrue(
+                    "Healthy bridge staying open past eofCheckMs must probe true",
+                    UsbAutoSwitchPolicy.probeBridgeSocketAlive(
+                        host = "127.0.0.1",
+                        port = server.localPort,
+                        connectTimeoutMs = 200,
+                        eofCheckMs = 40
+                    )
+                )
+            } finally {
+                releaseLatch.countDown()
+                acceptThread.join(1000)
+            }
+        }
+    }
+
+    @Test
+    fun formatUsbOnlyFailureMessageDistinguishesRefusedFromBridgeInterruption() {
+        assertEquals(
+            UsbAutoSwitchPolicy.USB_ONLY_CONNECT_FAILED_MESSAGE,
+            UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage("Connection refused (os error 111)")
+        )
+        assertEquals(
+            UsbAutoSwitchPolicy.USB_ONLY_CONNECT_FAILED_MESSAGE,
+            UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage(null)
+        )
+        assertEquals(
+            UsbAutoSwitchPolicy.USB_ONLY_CONNECT_FAILED_MESSAGE,
+            UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage("")
+        )
+        assertEquals(
+            UsbAutoSwitchPolicy.USB_ONLY_CONNECT_FAILED_MESSAGE,
+            UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage("   ")
+        )
+
+        assertEquals(
+            UsbAutoSwitchPolicy.USB_ONLY_BRIDGE_INTERRUPTED_MESSAGE,
+            UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage("USB ADB bridge closed by peer (EOF)")
+        )
+        assertEquals(
+            UsbAutoSwitchPolicy.USB_ONLY_BRIDGE_INTERRUPTED_MESSAGE,
+            UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage("TLS error: QUIC handshake timed out")
+        )
+        assertEquals(
+            UsbAutoSwitchPolicy.USB_ONLY_BRIDGE_INTERRUPTED_MESSAGE,
+            UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage("Broken pipe (os error 32)")
+        )
+        assertEquals(
+            UsbAutoSwitchPolicy.USB_ONLY_BRIDGE_INTERRUPTED_MESSAGE,
+            UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage("Connection RESET by peer")
+        )
+        assertEquals(
+            UsbAutoSwitchPolicy.USB_ONLY_BRIDGE_INTERRUPTED_MESSAGE,
+            UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage("unexpected eof while reading frame")
+        )
+    }
+
+    @Test
+    fun shouldThrottleManualRetryEnforcesDebounceWindowAndAllowsEdgeCases() {
+        // First tap (lastManualRetryMs == 0) is always allowed
+        assertFalse(UsbAutoSwitchPolicy.shouldThrottleManualRetry(nowMs = 1000L, lastManualRetryMs = 0L))
+
+        // Rapid burst taps within [0, 600) ms are throttled
+        assertTrue(UsbAutoSwitchPolicy.shouldThrottleManualRetry(nowMs = 1000L, lastManualRetryMs = 1000L))
+        assertTrue(UsbAutoSwitchPolicy.shouldThrottleManualRetry(nowMs = 1190L, lastManualRetryMs = 1000L))
+        assertTrue(UsbAutoSwitchPolicy.shouldThrottleManualRetry(nowMs = 1599L, lastManualRetryMs = 1000L))
+
+        // At and beyond 600ms is allowed
+        assertFalse(UsbAutoSwitchPolicy.shouldThrottleManualRetry(nowMs = 1600L, lastManualRetryMs = 1000L))
+        assertFalse(UsbAutoSwitchPolicy.shouldThrottleManualRetry(nowMs = 2500L, lastManualRetryMs = 1000L))
+
+        // Clock rollback (negative delta) is allowed
+        assertFalse(UsbAutoSwitchPolicy.shouldThrottleManualRetry(nowMs = 900L, lastManualRetryMs = 1000L))
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

@@ -229,8 +229,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -1342,6 +1340,7 @@ class SessionActivity : FragmentActivity() {
     private var usbAttachEpoch = 0L
     private var lastAutoSwitchedUsbEpoch = 0L
     private var usbAutoSwitchJob: Job? = null
+    private var lastManualRetryElapsedMs = 0L
 
     private val disconnectReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -1885,6 +1884,9 @@ class SessionActivity : FragmentActivity() {
         thumbnailBudgeter.invalidateHost(hostId)
         slot.isTransportConnected = false
         slot.helloAcked = false
+        if (!isAutoReconnect) {
+            slot.lastError = ""
+        }
         if (sessionHub.isActive(hostId)) {
             connectGeneration = generation
             helloAckedForCurrentConn = false
@@ -1975,7 +1977,7 @@ class SessionActivity : FragmentActivity() {
                     } else {
                         val usbOnlyFailure = usbMode == UsbTransportMode.USB_ONLY
                         val failureText = if (usbOnlyFailure) {
-                            UsbAutoSwitchPolicy.USB_ONLY_CONNECT_FAILED_MESSAGE
+                            UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage(slot.lastError)
                         } else {
                             "连接失败：请确认电脑已运行 Vela Host (UDP $port)"
                         }
@@ -2050,9 +2052,22 @@ class SessionActivity : FragmentActivity() {
         mainHandler.postDelayed(task, delayMs)
     }
 
-    private fun retryManualReconnect() {
+    private fun retryManualReconnect(bypassDebounce: Boolean = false) {
         if (intentionalDisconnect || isDestroyed || isFinishing) return
         val activeSlot = sessionHub.activeSlot ?: return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!bypassDebounce &&
+            UsbAutoSwitchPolicy.shouldThrottleManualRetry(
+                nowMs = nowMs,
+                lastManualRetryMs = lastManualRetryElapsedMs
+            )
+        ) {
+            VelaDiagnosticLog.i("Session", "retryManualReconnect throttled (debounce)")
+            return
+        }
+        if (!bypassDebounce) {
+            lastManualRetryElapsedMs = nowMs
+        }
         cancelResumeProbeTimeout()
         backgroundResumeProbe.reset()
         slotReconnectRunnables.remove(activeSlot.hostId)?.let { mainHandler.removeCallbacks(it) }
@@ -2107,7 +2122,7 @@ class SessionActivity : FragmentActivity() {
                         ) {
                             lastAutoSwitchedUsbEpoch = epoch
                             showToast("检测到 USB 有线通道（ADB），正在切换至有线直连", 2400L)
-                            retryManualReconnect()
+                            retryManualReconnect(bypassDebounce = true)
                         }
                     }
                     return@launch
@@ -2119,14 +2134,10 @@ class SessionActivity : FragmentActivity() {
     private fun probeUsbAdbBridgePort(
         port: Int = UsbAutoSwitchPolicy.USB_ADB_BRIDGE_PORT,
         timeoutMs: Int = 150
-    ): Boolean = try {
-        Socket().use { socket ->
-            socket.connect(InetSocketAddress("127.0.0.1", port), timeoutMs)
-            true
-        }
-    } catch (_: Throwable) {
-        false
-    }
+    ): Boolean = UsbAutoSwitchPolicy.probeBridgeSocketAlive(
+        port = port,
+        connectTimeoutMs = timeoutMs
+    )
 
     private fun startSessionForegroundService(remoteAddr: String) {
         updateForegroundServiceNotification(fallbackAddr = remoteAddr)
@@ -5563,7 +5574,7 @@ class SessionActivity : FragmentActivity() {
                     ) {
                         sessionStore.setShowMoreSheet(false)
                         showToast("已切换为${mode.shortLabel}，正在重连…", 2000L)
-                        retryManualReconnect()
+                        retryManualReconnect(bypassDebounce = true)
                     } else {
                         showToast("传输模式：${mode.shortLabel}", 1600L)
                     }
@@ -7416,9 +7427,15 @@ class SessionActivity : FragmentActivity() {
             slot.remoteLocked = false
             displayThumbnailWarmupRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
             fileTransferRegistry.cleanupHost(hostId)
+            val usbOnlyMode = VelaAppPrefs.getUsbTransportMode(this@SessionActivity) == UsbTransportMode.USB_ONLY
+            val displayError = if (usbOnlyMode) {
+                UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage(error)
+            } else {
+                error
+            }
             if (slot.status != HostSlotStatus.RECONNECTING) {
                 slot.status = HostSlotStatus.DISCONNECTED
-                slot.statusText = "连接错误: $error"
+                slot.statusText = if (usbOnlyMode) displayError else "连接错误: $error"
             }
             if (slot.surfaceAttached) {
                 slot.transport.detachVideoSurface()
@@ -7446,7 +7463,7 @@ class SessionActivity : FragmentActivity() {
                 stopNdkTelemetryPolling()
                 presenter?.resetFirstFrameNotification()
                 presenter?.clearStillOverlay()
-                sessionStore.onConnectionError(error)
+                sessionStore.onConnectionError(displayError)
                 updateCanvasSystemGestureExclusion()
                 if (launchPreviewBitmap == null) {
                     launchPreviewBitmap = previewThumbnails["host:$hostId"]
