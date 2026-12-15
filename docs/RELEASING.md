@@ -24,7 +24,11 @@ Vela 通过统一的 GitHub Actions 流水线（[`.github/workflows/release.yml`
   - macOS：`./scripts/build-rust-macos.sh` + `(cd macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors)`
   - Windows：`cargo fmt --manifest-path windows/Cargo.toml --check`、`cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings`、`cargo test --manifest-path windows/Cargo.toml --locked` 及 `ISCC.exe windows/installer/vela.iss`
   - Android：`./scripts/build-rust-android.sh` + `(cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease)`
-- [ ] **涉及桌面 GUI / 音视频 / 手柄 / 输入法交互改动时**，在真实 macOS + Windows + Android 硬件完成端到端实机复测，严格区分「已实现 / 已单测 / CI 已过 / 真机已验」。
+  - 跨端 IPC、产物元数据与 E2E 脚本自检：`python3 -B scripts/check-site-and-ui.py --require-node`（内置执行 `scripts/test-windows-ui-ipc.mjs`）、`python3 -B scripts/verify-artifact-metadata.py --self-test`（打包产物校验在 `ci.yml` & `release.yml` 强制执行）、`./scripts/e2e-android-adb.sh --self-test`、`./scripts/e2e-windows-remote-smoke.sh --self-test`
+- [ ] **真机分级验收与 Pre-GA L4 Soak**：
+  - RC 发版前完成 [`docs/VERIFICATION_MATRIX.md`](./VERIFICATION_MATRIX.md) 中的 **Tier A — 5 分钟 Pre-RC 快速门禁**（含改动路径针对性真机快检）；
+  - GA 正式版发版前完成 **Tier B — 15 分钟 Pre-GA 野生环境真机门禁（W1–W4）** 并跑通 L4 Soak 压测（`.github/workflows/soak.yml` 或本地执行 `cargo test --manifest-path core/Cargo.toml --locked --test chaos_and_soak -- --ignored --nocapture`）；
+  - 全程严格区分「已实现 / 自动化 CI 已过 / 真机已验」。
 
 ### 阶段 2：Release Notes、文档与官网同步（RC & GA 必做）
 - [ ] **[`CHANGELOG.md`](../CHANGELOG.md)**：在文件顶部新增 `## [<X.Y.Z>] - YYYY-MM-DD`（或 `## [<X.Y.Z-rc.N>] - YYYY-MM-DD`）小节，**必须包含**：
@@ -45,13 +49,16 @@ Vela 通过统一的 GitHub Actions 流水线（[`.github/workflows/release.yml`
   python3 -B scripts/render-release-notes.py --self-test
   python3 -B scripts/render-release-notes.py summary --changelog CHANGELOG.md --tag v<X.Y.Z> --strict
   python3 -B scripts/check-design-tokens.py
-  python3 -B scripts/check-site-and-ui.py --require-node
+  python3 -B scripts/check-site-and-ui.py --require-node   # 含 scripts/test-windows-ui-ipc.mjs 路由门禁
+  python3 -B scripts/verify-artifact-metadata.py --self-test  # 产物元数据门禁（ci.yml & release.yml 对三端实包强制执行）
+  ./scripts/e2e-android-adb.sh --self-test
+  ./scripts/e2e-windows-remote-smoke.sh --self-test
   ./scripts/privacy-scan.sh
   ```
 - [ ] 将完整改动清单、测试与真机验证状态、Release Notes 预览呈交维护者确认并获得明确授权。
 
 ### 阶段 4：合并 PR、避免 `macos-15` 槽位抢占与推送 Tag
-- [ ] 发起 PR 等待四端 CI（`verify-rust`、`verify-macos`、`verify-windows`、`verify-android`）全绿后 Squash 合并至 `main`。
+- [ ] 发起 PR 等待四端 CI（`verify-rust`、`verify-macos`、`verify-windows`、`verify-android`，含 `scripts/test-windows-ui-ipc.mjs` 与 `scripts/verify-artifact-metadata.py` 门禁）全绿后 Squash 合并至 `main`；GA 正式版同时确认 `.github/workflows/soak.yml` 最近一次 L4 Soak 运行为绿。
 - [ ] **避免 `macos-15` 槽位抢占**：合并发布 PR 后若需立即打标，先取消该合并提交在 `main` 上重复触发的 `CI` push run（同一棵代码树刚通过 PR 四端 CI，且 `Release` 工作流紧接着会再次执行完整构建与门禁校验），立即释放 `macos-15` Runner 槽位：
   ```sh
   gh run list --workflow=ci.yml --branch main --limit 3
@@ -63,7 +70,7 @@ Vela 通过统一的 GitHub Actions 流水线（[`.github/workflows/release.yml`
   git tag -a v<X.Y.Z> -m "Vela v<X.Y.Z> (build <N>)"
   git push origin v<X.Y.Z>
   ```
-- [ ] 监控 `Release` 工作流直至 `build-macos`、`build-android`、`build-windows` 与 `publish`（含 Ed25519 `.sig` 签名、`update-feed` 推送、jsDelivr CDN 刷新及 `Surfire/homebrew-tap` 自动同步）全部成功。
+- [ ] 监控 `Release` 工作流直至 `build-macos`、`build-android`、`build-windows`（均内置 `scripts/verify-artifact-metadata.py` 打包产物校验）与 `publish`（含 Ed25519 `.sig` 签名、`update-feed` 推送、jsDelivr CDN 刷新及 `Surfire/homebrew-tap` 自动同步）全部成功。
 
 ### 阶段 5：发版后线上全链路复核（GA 正式版必做）
 - [ ] 核验线上 GitHub Release 页面（`gh release view v<X.Y.Z>`）：

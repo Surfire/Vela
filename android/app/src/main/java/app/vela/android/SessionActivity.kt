@@ -248,6 +248,41 @@ data class MacWindowItem(
 )
 
 /**
+ * Computes the Android 10+ (API 29+) `View.systemGestureExclusionRects` list for `SessionActivity`'s
+ * video canvas root container.
+ *
+ * Always returns `emptyList()` across all [GesturePreset] modes so Android 10+ & Chinese ROM
+ * horizontal edge-Back gestures are never hijacked on the canvas; localized side-edge exclusion
+ * is owned solely by `VirtualGamepadOverlay` on its own Compose controls when explicitly enabled.
+ */
+internal fun computeCanvasSystemGestureExclusionRects(
+    preset: GesturePreset,
+    virtualGamepadVisible: Boolean
+): List<android.graphics.Rect> = when (preset) {
+    GesturePreset.MAC_NATIVE,
+    GesturePreset.CHORDED_MODIFIER,
+    GesturePreset.ONE_HANDED_CAPSULE -> {
+        if (!virtualGamepadVisible) emptyList() else emptyList()
+    }
+}
+
+/**
+ * Applies [computeCanvasSystemGestureExclusionRects] to a real Android [View] on API 29+.
+ */
+internal fun applyCanvasSystemGestureExclusion(
+    canvasRoot: View,
+    preset: GesturePreset,
+    virtualGamepadVisible: Boolean,
+    sdkInt: Int = Build.VERSION.SDK_INT
+) {
+    if (sdkInt < Build.VERSION_CODES.Q) return
+    canvasRoot.systemGestureExclusionRects = computeCanvasSystemGestureExclusionRects(
+        preset = preset,
+        virtualGamepadVisible = virtualGamepadVisible
+    )
+}
+
+/**
  * Pure JVM-testable pre-dial lifecycle gate ensuring `initiateConnectForSlot` NEVER calls
  * `nativeClient.connectEx` if the Activity or slot was torn down while awaiting serial teardown.
  */
@@ -2705,12 +2740,13 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun updateCanvasSystemGestureExclusion() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val root = videoRootContainer ?: return
-        // Preserve Android 10+ left/right edge Back gestures across all gesture presets.
-        // Side-edge exclusion is only applied locally by VirtualGamepadOverlay when the
-        // on-screen gamepad is explicitly enabled.
-        root.systemGestureExclusionRects = emptyList()
+        val state = sessionStore.current
+        applyCanvasSystemGestureExclusion(
+            canvasRoot = root,
+            preset = state.touchpadConfig.preset,
+            virtualGamepadVisible = state.virtualGamepadVisible
+        )
     }
 
     private fun refreshHostSummaries() {

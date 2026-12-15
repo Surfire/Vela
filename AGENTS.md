@@ -21,3 +21,12 @@ Vela is a MIT-licensed, non-intrusive Android → macOS remote desktop built wit
    - Every non-trivial feature, protocol change, or UI control must satisfy FR↔DP Independence, Zero Hot-Path Tax, Minimum Information Content, Real OS/Protocol Boundaries, and Real Verifiability.
 5. **Real Verification Only**:
    - Strictly distinguish compiled, unit-tested, and live-verified on real macOS + Android hardware.
+
+## Engineering Anti-Regression Laws (v0.7.4+)
+
+1. **Verify End-State, Never Intent**: Never report success or cancel fallback races on send, TCP `SYN-ACK`, or memory-cache hit; require protocol/OS end-state confirmation (RFB 12-byte banner, QUIC handshake/data, `HostDisplaysUpdate`, `onConfigurationChanged`, `CGWindowList`, `adb reverse --list`).
+2. **Respect Privilege & Session Boundaries**: Keep Windows `VelaHostService` (`LocalSystem`/Session 0) strictly limited to privileged OS duties (`SendSAS`, Winlogon, capture); keep user-environment tools, keys, and UI (`adb.exe`, tray, `HKCU`) in the interactive user process; guard all macOS AX/window calls against `targetPid == selfPid`.
+3. **Reconcile State & Bound Every I/O**: Treat external mappings (`adb reverse`, VDD, mDNS, USB config, auto-start) as periodic idempotent reconciliation loops against live OS truth, never stale caches; bound every external I/O with explicit timeouts and cancellation safety.
+4. **Survive All 6 Lifecycle Transitions**: Every new feature or hardware path must survive: (1) cold start / cold plug, (2) >=3 min sustained load or idle, (3) background / display sleep / wake, (4) transport roaming (`LAN <-> USB <-> P2P`), (5) abrupt disconnect & reconnect, and (6) in-place upgrade.
+5. **Ship-What-You-Test & Artifact Verification**: Validate packaged release artifacts (`scripts/verify-artifact-metadata.py`) and UI command routing (`scripts/test-windows-ui-ipc.mjs`), not just unit-tested internals.
+6. **Observability-Driven Regression**: Every field diagnostic log turns into both missing telemetry coverage and an L2/L3 automated regression test.

@@ -221,18 +221,43 @@ pub enum TransportError {
     Closed,
 }
 
-struct OwnedP2pEndpoint(iroh::Endpoint);
+fn close_p2p_endpoint(p2p_ep: &iroh::Endpoint, runtime: Option<&tokio::runtime::Handle>) {
+    if p2p_ep.is_closed() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let ep = p2p_ep.clone();
+        handle.spawn(async move {
+            ep.close().await;
+        });
+    } else if let Some(handle) = runtime {
+        // Synchronous caller outside a Tokio worker thread (e.g. Windows `shutdown_host_cleanly`
+        // or macOS `vela_server_stop`): close cleanly within a short bound before runtime teardown
+        // so `iroh::Endpoint` never logs an ungraceful abort on Drop.
+        let ep = p2p_ep.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(800), ep.close()).await;
+            });
+        }));
+    }
+}
+
+struct OwnedP2pEndpoint {
+    endpoint: iroh::Endpoint,
+    runtime: Option<tokio::runtime::Handle>,
+}
 
 impl OwnedP2pEndpoint {
-    fn close_async(&self) {
-        if !self.0.is_closed()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let ep = self.0.clone();
-            handle.spawn(async move {
-                ep.close().await;
-            });
+    fn new(endpoint: iroh::Endpoint) -> Self {
+        Self {
+            endpoint,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         }
+    }
+
+    fn close_async(&self) {
+        close_p2p_endpoint(&self.endpoint, self.runtime.as_ref());
     }
 }
 
@@ -447,7 +472,7 @@ impl QuicConn {
                 owned_endpoint: Some(ep),
                 ..
             } => {
-                ep.0.network_change().await;
+                ep.endpoint.network_change().await;
                 Ok(())
             }
             Self::P2p {
@@ -866,6 +891,7 @@ pub struct VelaServer {
     auth: Arc<HostAuthManager>,
     active_connections: Arc<std::sync::Mutex<Vec<ActiveServerConnection>>>,
     p2p_endpoint: Option<iroh::Endpoint>,
+    p2p_runtime: Option<tokio::runtime::Handle>,
     usb_bridge: Option<UsbBridgeServer>,
     closed: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
@@ -1118,6 +1144,7 @@ impl VelaServer {
             auth,
             active_connections: Arc::new(std::sync::Mutex::new(Vec::new())),
             p2p_endpoint: None,
+            p2p_runtime: tokio::runtime::Handle::try_current().ok(),
             usb_bridge,
             closed: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(Notify::new()),
@@ -1137,6 +1164,7 @@ impl VelaServer {
             match p2p::bind_p2p_server(cert_dir, custom_relay_url).await {
                 Ok(p2p_ep) => {
                     server.p2p_endpoint = Some(p2p_ep);
+                    server.p2p_runtime = tokio::runtime::Handle::try_current().ok();
                 }
                 Err(e) => {
                     server.close();
@@ -1409,14 +1437,8 @@ impl VelaServer {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.endpoint.close(0u32.into(), b"server shutdown");
-        if let Some(p2p_ep) = &self.p2p_endpoint
-            && !p2p_ep.is_closed()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let ep = p2p_ep.clone();
-            handle.spawn(async move {
-                ep.close().await;
-            });
+        if let Some(p2p_ep) = &self.p2p_endpoint {
+            close_p2p_endpoint(p2p_ep, self.p2p_runtime.as_ref());
         }
     }
 }
@@ -1433,14 +1455,8 @@ impl Drop for VelaServer {
         {
             pipeline.pump_task.abort();
         }
-        if let Some(p2p_ep) = &self.p2p_endpoint
-            && !p2p_ep.is_closed()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let ep = p2p_ep.clone();
-            handle.spawn(async move {
-                ep.close().await;
-            });
+        if let Some(p2p_ep) = &self.p2p_endpoint {
+            close_p2p_endpoint(p2p_ep, self.p2p_runtime.as_ref());
         }
     }
 }
@@ -1899,7 +1915,7 @@ async fn connect_single_p2p(
     let verified_peer_id = format!("p2p:{}", conn.remote_id());
     let qconn = QuicConn::P2p {
         conn,
-        owned_endpoint: Some(Arc::new(OwnedP2pEndpoint(ep))),
+        owned_endpoint: Some(Arc::new(OwnedP2pEndpoint::new(ep))),
     };
     let (ctrl_send, ctrl_recv) = qconn.open_bi().await?;
     Ok((
@@ -4986,7 +5002,7 @@ mod tests {
         let verified_peer_id = format!("p2p:{}", conn.remote_id());
         let qconn = QuicConn::P2p {
             conn,
-            owned_endpoint: Some(Arc::new(OwnedP2pEndpoint(ep))),
+            owned_endpoint: Some(Arc::new(OwnedP2pEndpoint::new(ep))),
         };
         let (ctrl_send, ctrl_recv) = qconn.open_bi().await?;
         Ok(VelaSession::new(
@@ -8050,5 +8066,39 @@ mod tests {
             other => panic!("expected TransportError::AllEndpointsFailed, got {other:?}"),
         }
         accept_and_drop2.await.unwrap();
+    }
+
+    #[test]
+    fn p2p_server_close_from_non_tokio_thread_closes_iroh_endpoint_cleanly() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let server = rt
+            .block_on(async {
+                VelaServer::bind_with_p2p("127.0.0.1:0".parse().unwrap(), None, true, None).await
+            })
+            .expect("bind p2p server");
+        let ep = server
+            .p2p_endpoint
+            .as_ref()
+            .expect("p2p endpoint should be present")
+            .clone();
+        assert!(!ep.is_closed(), "endpoint should be open before close()");
+
+        // Simulate Windows `shutdown_host_cleanly` / macOS `vela_server_stop` calling `close()`
+        // from an external non-Tokio OS thread right before tearing down the runtime.
+        let handle = std::thread::spawn(move || {
+            server.close();
+            server
+        });
+        let server = handle.join().expect("close thread panicked");
+        assert!(
+            ep.is_closed(),
+            "VelaServer::close() from non-Tokio thread must close iroh::Endpoint cleanly"
+        );
+        drop(server);
+        rt.shutdown_timeout(Duration::from_secs(2));
     }
 }

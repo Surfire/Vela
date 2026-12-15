@@ -1,0 +1,607 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency Node ESM contract test for Windows WebView2 UI (`windows/ui/app.js` + `windows/ui/index.html`).
+ *
+ * Parses real elements/attributes from `windows/ui/index.html`, runs the real `windows/ui/app.js`
+ * inside `node:vm` with a minimal DOM + `window.chrome.webview` bridge, and locks down:
+ *   1. Clicking "Check for Updates" posts EXACTLY ONE `{ type: "check_updates", channel }` and
+ *      ZERO `save_config` messages (#28), immediately disabling the button with checking feedback.
+ *   2. Delivering `update_result` (`available`, `up_to_date`, `error`) re-enables the button and
+ *      renders the final outcome cleanly without leaving stale checking state.
+ *   3. Changing a settings checkbox/select posts `{ type: "save_config", config }`, and incoming
+ *      periodic `state_snapshot` updates NEVER clobber the active `document.activeElement` (#19).
+ *   4. Rendering host status with RC version + build (`0.7.4-rc.2`, build `35`) preserves the
+ *      FULL `-rc.2` suffix and build number in both `#version-meta` and `#about-version-pill` (#28).
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const repoRoot = path.resolve(__dirname, "..");
+
+const indexHtmlPath = path.join(repoRoot, "windows", "ui", "index.html");
+const appJsPath = path.join(repoRoot, "windows", "ui", "app.js");
+
+const indexHtml = fs.readFileSync(indexHtmlPath, "utf8");
+const appJsSource = fs.readFileSync(appJsPath, "utf8");
+
+class ClassList {
+  constructor(owner) {
+    this._owner = owner;
+    this._set = new Set();
+  }
+
+  _syncFromString(str) {
+    this._set.clear();
+    for (const token of String(str || "").trim().split(/\s+/)) {
+      if (token) this._set.add(token);
+    }
+  }
+
+  add(...tokens) {
+    for (const t of tokens) {
+      if (t) this._set.add(t);
+    }
+  }
+
+  remove(...tokens) {
+    for (const t of tokens) {
+      this._set.delete(t);
+    }
+  }
+
+  toggle(token, force) {
+    if (force === undefined) {
+      if (this._set.has(token)) {
+        this._set.delete(token);
+        return false;
+      }
+      this._set.add(token);
+      return true;
+    }
+    if (force) {
+      this._set.add(token);
+      return true;
+    }
+    this._set.delete(token);
+    return false;
+  }
+
+  contains(token) {
+    return this._set.has(token);
+  }
+
+  toString() {
+    return Array.from(this._set).join(" ");
+  }
+}
+
+class MockElement {
+  constructor(tagName, attrs = {}) {
+    this.tagName = tagName.toUpperCase();
+    this._attrs = new Map();
+    this._listeners = new Map();
+    this.children = [];
+    this.classList = new ClassList(this);
+    this.textContent = "";
+    this.innerHTML = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.open = false;
+    this.value = "";
+    this.type = "";
+    this.id = "";
+
+    for (const [k, v] of Object.entries(attrs)) {
+      const key = k.toLowerCase();
+      this._attrs.set(key, v);
+      if (key === "id") this.id = v;
+      else if (key === "class") this.classList._syncFromString(v);
+      else if (key === "hidden") this.hidden = true;
+      else if (key === "disabled") this.disabled = true;
+      else if (key === "checked") this.checked = true;
+      else if (key === "open") this.open = true;
+      else if (key === "value") this.value = v;
+      else if (key === "type") this.type = v;
+    }
+  }
+
+  get className() {
+    return this.classList.toString();
+  }
+
+  set className(val) {
+    this.classList._syncFromString(val);
+    this._attrs.set("class", this.classList.toString());
+  }
+
+  getAttribute(name) {
+    const key = String(name).toLowerCase();
+    if (key === "class") return this.className;
+    return this._attrs.has(key) ? this._attrs.get(key) : null;
+  }
+
+  setAttribute(name, value) {
+    const key = String(name).toLowerCase();
+    const str = String(value);
+    this._attrs.set(key, str);
+    if (key === "id") this.id = str;
+    else if (key === "class") this.classList._syncFromString(str);
+  }
+
+  addEventListener(eventName, handler) {
+    if (!this._listeners.has(eventName)) {
+      this._listeners.set(eventName, []);
+    }
+    this._listeners.get(eventName).push(handler);
+  }
+
+  dispatchEvent(eventName, eventObj = {}) {
+    const handlers = this._listeners.get(eventName) || [];
+    for (const fn of handlers) {
+      fn({ type: eventName, target: this, ...eventObj });
+    }
+  }
+
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent("click");
+  }
+
+  replaceChildren(...nodes) {
+    this.children = [...nodes];
+  }
+
+  append(...nodes) {
+    this.children.push(...nodes);
+  }
+
+  appendChild(node) {
+    this.children.push(node);
+    return node;
+  }
+}
+
+function parseAttributes(attrText) {
+  const attrs = {};
+  const attrRe = /([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match;
+  while ((match = attrRe.exec(attrText)) !== null) {
+    const name = match[1];
+    const value = match[2] ?? match[3] ?? match[4] ?? "";
+    attrs[name] = value;
+  }
+  return attrs;
+}
+
+function parseHtmlElements(html) {
+  const withoutComments = html.replace(/<!--[\s\S]*?-->/g, "");
+  const elements = [];
+  const byId = new Map();
+  let bodyEl = new MockElement("body");
+  let activeSelect = null;
+
+  const tagRe = /<(\/?)([A-Za-z][A-Za-z0-9-]*)((?:\s+[^<>]*?)?)\s*(\/?)>/g;
+  let match;
+  while ((match = tagRe.exec(withoutComments)) !== null) {
+    const isClosing = match[1] === "/";
+    const tag = match[2].toLowerCase();
+    const attrText = match[3] || "";
+
+    if (isClosing) {
+      if (tag === "select") activeSelect = null;
+      continue;
+    }
+
+    const attrs = parseAttributes(attrText);
+    const el = new MockElement(tag, attrs);
+
+    if (tag === "body") {
+      bodyEl = el;
+    }
+    if (tag === "select") {
+      activeSelect = el;
+    } else if (tag === "option" && activeSelect && activeSelect.value === "") {
+      activeSelect.value = el.value;
+    }
+
+    elements.push(el);
+    if (el.id) {
+      byId.set(el.id, el);
+    }
+  }
+
+  return { bodyEl, elements, byId };
+}
+
+function createUiHarness() {
+  const { bodyEl, elements, byId } = parseHtmlElements(indexHtml);
+  const postedMessages = [];
+  const webviewListeners = new Map();
+  let nextTimerId = 1;
+  const timers = new Map();
+
+  const document = {
+    body: bodyEl,
+    activeElement: null,
+    getElementById(id) {
+      return byId.get(id) || null;
+    },
+    querySelectorAll(selector) {
+      if (selector.startsWith(".")) {
+        const cls = selector.slice(1);
+        return elements.filter((el) => el.classList.contains(cls));
+      }
+      const attrMatch = /^\[([A-Za-z0-9_-]+)\]$/.exec(selector);
+      if (attrMatch) {
+        const attr = attrMatch[1];
+        return elements.filter((el) => el.getAttribute(attr) !== null);
+      }
+      throw new Error(`Unsupported querySelectorAll selector in harness: ${selector}`);
+    },
+    createElement(tag) {
+      return new MockElement(tag);
+    },
+  };
+
+  const webview = {
+    postMessage(payload) {
+      postedMessages.push(JSON.parse(JSON.stringify(payload)));
+    },
+    addEventListener(eventName, handler) {
+      if (!webviewListeners.has(eventName)) {
+        webviewListeners.set(eventName, []);
+      }
+      webviewListeners.get(eventName).push(handler);
+    },
+  };
+
+  const windowObj = {
+    document,
+    chrome: { webview },
+  };
+
+  const sandbox = {
+    window: windowObj,
+    document,
+    console,
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+  };
+  windowObj.setTimeout = sandbox.setTimeout;
+  windowObj.clearTimeout = sandbox.clearTimeout;
+
+  vm.runInNewContext(appJsSource, sandbox, { filename: "windows/ui/app.js" });
+
+  function emitFromHost(msg) {
+    const handlers = webviewListeners.get("message") || [];
+    for (const fn of handlers) {
+      fn({ data: msg });
+    }
+  }
+
+  function clearPosted() {
+    postedMessages.length = 0;
+  }
+
+  return {
+    document,
+    byId,
+    postedMessages,
+    clearPosted,
+    emitFromHost,
+  };
+}
+
+function makeSnapshot(overrides = {}) {
+  const baseConfig = {
+    port: 47890,
+    launch_at_login: false,
+    clipboard_sync: true,
+    p2p_enabled: true,
+    custom_relay_url: "",
+    prefer_virtual_display: true,
+    auto_detach_virtual_display: true,
+    update_channel: "stable",
+    audio_enabled: true,
+    language: "zh-Hans",
+  };
+  return {
+    type: "state_snapshot",
+    version: "0.7.4-rc.2",
+    build: "35",
+    host_name: "WORKSTATION-WIN",
+    lan_ip: "192.168.1.50",
+    tailscale_ip: "100.64.0.12",
+    fingerprint: "ab".repeat(32),
+    pairing_token: "one-time-tok",
+    qr_svg: "<svg></svg>",
+    authorized_peer_count: 0,
+    can_rotate_pairing_token: true,
+    can_revoke_authorized_peers: true,
+    session_controls_available: true,
+    can_return_windows: false,
+    service_mode_active: false,
+    serving_display_mode: "primary",
+    control_mode: "full",
+    vdd_driver: "None (Mirror Mode)",
+    vigem_installed: false,
+    active_gamepads: [],
+    update_available_version: "",
+    display: {
+      active_monitor_name: "Primary Display",
+      width: 1920,
+      height: 1080,
+      scale: 1,
+      has_virtual_display: false,
+    },
+    session: {
+      connected: false,
+      client_name: "",
+      rtt_ms: 0,
+    },
+    active_viewer_slots: [],
+    saved_hosts: [],
+    discovered_hosts: [],
+    ...overrides,
+    config: {
+      ...baseConfig,
+      ...(overrides.config || {}),
+    },
+  };
+}
+
+let assertionsRun = 0;
+function check(label, fn) {
+  fn();
+  assertionsRun += 1;
+}
+
+// 1. Initial boot posts `request_state` and exposes required HTML elements.
+check("boot requests initial state and binds required DOM IDs", () => {
+  const ui = createUiHarness();
+  assert.deepEqual(ui.postedMessages, [{ type: "request_state" }]);
+  for (const id of [
+    "version-meta",
+    "about-version-pill",
+    "btn-check-updates",
+    "btn-install-update",
+    "update-status",
+    "update-pill",
+    "opt-channel",
+    "opt-launch",
+    "opt-clipboard",
+    "opt-relay",
+    "opt-port",
+    "opt-lang",
+  ]) {
+    assert.ok(ui.byId.has(id), `windows/ui/index.html missing required element #${id}`);
+  }
+});
+
+// 2. Clicking "Check for Updates" posts EXACTLY ONE `check_updates` and ZERO `save_config` (#28).
+check("check for updates posts single check_updates with zero save_config and enters checking UI", () => {
+  const ui = createUiHarness();
+  ui.emitFromHost(makeSnapshot({ config: { update_channel: "prerelease" } }));
+  ui.clearPosted();
+
+  const btnCheck = ui.byId.get("btn-check-updates");
+  const statusEl = ui.byId.get("update-status");
+  assert.equal(btnCheck.disabled, false);
+
+  btnCheck.click();
+
+  assert.equal(ui.postedMessages.length, 1, "must post exactly one IPC message");
+  assert.deepEqual(ui.postedMessages[0], {
+    type: "check_updates",
+    channel: "prerelease",
+  });
+  assert.equal(
+    ui.postedMessages.filter((m) => m.type === "save_config").length,
+    0,
+    "clicking Check for Updates must NEVER post save_config (#28)"
+  );
+  assert.equal(btnCheck.disabled, true, "button must be disabled while check is in flight");
+  assert.match(btnCheck.textContent, /检查中|Checking/);
+  assert.match(statusEl.textContent, /正在检查更新|Checking for updates/);
+
+  // Clicking the sidebar update pill must also route via check_updates with zero save_config.
+  ui.emitFromHost({ type: "update_result", outcome: { kind: "up_to_date", current: "0.7.4-rc.2" } });
+  ui.clearPosted();
+  ui.byId.get("update-pill").click();
+  assert.equal(ui.byId.get("panel-about").hidden, false);
+  assert.deepEqual(ui.postedMessages, [{ type: "check_updates", channel: "prerelease" }]);
+});
+
+// 3. Delivering `update_result` re-enables the button and renders every outcome cleanly.
+check("update_result re-enables button and renders available / up_to_date / error cleanly", () => {
+  const ui = createUiHarness();
+  ui.emitFromHost(makeSnapshot({ version: "0.7.4-rc.2", build: "35" }));
+  const btnCheck = ui.byId.get("btn-check-updates");
+  const btnInstall = ui.byId.get("btn-install-update");
+  const statusEl = ui.byId.get("update-status");
+
+  // 3a. Available update
+  btnCheck.click();
+  assert.equal(btnCheck.disabled, true);
+  ui.emitFromHost({
+    type: "update_result",
+    outcome: {
+      kind: "available",
+      manifest: { version: "0.7.5-rc.1", build: "42" },
+    },
+  });
+  assert.equal(btnCheck.disabled, false);
+  assert.equal(btnCheck.textContent, "立即检查更新");
+  assert.equal(btnInstall.hidden, false);
+  assert.ok(statusEl.textContent.includes("0.7.5-rc.1"));
+  assert.ok(statusEl.textContent.includes("build 42"));
+
+  // 3b. Up to date
+  btnCheck.click();
+  assert.equal(btnCheck.disabled, true);
+  ui.emitFromHost({
+    type: "update_result",
+    outcome: { kind: "up_to_date", current: "0.7.4-rc.2" },
+  });
+  assert.equal(btnCheck.disabled, false);
+  assert.equal(btnCheck.textContent, "立即检查更新");
+  assert.equal(btnInstall.hidden, true);
+  assert.ok(statusEl.textContent.includes("0.7.4-rc.2"));
+  assert.ok(statusEl.textContent.includes("build 35"));
+
+  // 3c. Error outcome
+  btnCheck.click();
+  assert.equal(btnCheck.disabled, true);
+  ui.emitFromHost({
+    type: "update_result",
+    outcome: { kind: "error", message: "HTTP 503 mirror unavailable" },
+  });
+  assert.equal(btnCheck.disabled, false);
+  assert.equal(btnCheck.textContent, "立即检查更新");
+  assert.equal(btnInstall.hidden, true);
+  assert.ok(statusEl.textContent.includes("HTTP 503 mirror unavailable"));
+});
+
+// 4. Settings change posts `save_config` and periodic status snapshots never clobber `activeElement` (#19).
+check("settings changes post save_config and snapshots never clobber document.activeElement", () => {
+  const ui = createUiHarness();
+  ui.emitFromHost(
+    makeSnapshot({
+      config: {
+        launch_at_login: false,
+        custom_relay_url: "https://saved.relay.example",
+        update_channel: "stable",
+        port: 47890,
+      },
+    })
+  );
+  ui.clearPosted();
+
+  // 4a. Toggling checkbox auto-saves immediately via save_config.
+  const optLaunch = ui.byId.get("opt-launch");
+  optLaunch.checked = true;
+  optLaunch.dispatchEvent("change");
+  assert.equal(ui.postedMessages.length, 1);
+  assert.equal(ui.postedMessages[0].type, "save_config");
+  assert.equal(ui.postedMessages[0].config.launch_at_login, true);
+
+  // 4b. Changing select auto-saves immediately via save_config.
+  ui.clearPosted();
+  const optChannel = ui.byId.get("opt-channel");
+  optChannel.value = "prerelease";
+  optChannel.dispatchEvent("change");
+  assert.equal(ui.postedMessages.length, 1);
+  assert.equal(ui.postedMessages[0].type, "save_config");
+  assert.equal(ui.postedMessages[0].config.update_channel, "prerelease");
+
+  // 4c. Active text input must NOT be clobbered by a periodic host status snapshot.
+  const optRelay = ui.byId.get("opt-relay");
+  optRelay.value = "https://editing-in-progress.example";
+  ui.document.activeElement = optRelay;
+  ui.emitFromHost(
+    makeSnapshot({
+      config: {
+        custom_relay_url: "https://saved.relay.example",
+        port: 47999,
+      },
+    })
+  );
+  assert.equal(
+    optRelay.value,
+    "https://editing-in-progress.example",
+    "active text input must not be overwritten by periodic state_snapshot"
+  );
+  assert.equal(
+    ui.byId.get("opt-port").value,
+    "47999",
+    "non-focused fields must continue syncing cleanly"
+  );
+
+  // 4d. Active select must NOT be clobbered by a periodic host status snapshot.
+  optChannel.value = "prerelease";
+  ui.document.activeElement = optChannel;
+  ui.emitFromHost(makeSnapshot({ config: { update_channel: "stable" } }));
+  assert.equal(
+    optChannel.value,
+    "prerelease",
+    "active select must not be overwritten by periodic state_snapshot"
+  );
+
+  // 4e. Active checkbox must NOT be clobbered by a periodic host status snapshot.
+  optLaunch.checked = true;
+  ui.document.activeElement = optLaunch;
+  ui.emitFromHost(makeSnapshot({ config: { launch_at_login: false } }));
+  assert.equal(
+    optLaunch.checked,
+    true,
+    "active checkbox must not be overwritten by periodic state_snapshot"
+  );
+
+  // 4f. Once unfocused, subsequent snapshots synchronize cleanly again.
+  ui.document.activeElement = null;
+  ui.emitFromHost(
+    makeSnapshot({
+      config: {
+        launch_at_login: false,
+        custom_relay_url: "https://synced-after-blur.example",
+        update_channel: "stable",
+      },
+    })
+  );
+  assert.equal(optLaunch.checked, false);
+  assert.equal(optRelay.value, "https://synced-after-blur.example");
+  assert.equal(optChannel.value, "stable");
+});
+
+// 5. RC version + build renders full `-rc.2` suffix and build number in sidebar & About badge (#28).
+check("RC version and build render completely in sidebar and About badge", () => {
+  const ui = createUiHarness();
+  ui.emitFromHost(
+    makeSnapshot({
+      version: "0.7.4-rc.2",
+      build: "35",
+      config: { language: "zh-Hans" },
+    })
+  );
+
+  assert.equal(ui.byId.get("version-meta").textContent, "v0.7.4-rc.2 (build 35) · MIT");
+  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.7.4-rc.2 (build 35)");
+
+  // Verify English locale also preserves the full RC suffix + build number and EN button copy.
+  ui.emitFromHost(
+    makeSnapshot({
+      version: "0.7.4-rc.2",
+      build: "35",
+      config: { language: "en" },
+    })
+  );
+  assert.equal(ui.byId.get("version-meta").textContent, "v0.7.4-rc.2 (build 35) · MIT");
+  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.7.4-rc.2 (build 35)");
+  assert.equal(ui.byId.get("btn-check-updates").textContent, "Check for Updates");
+
+  // Verify empty build omits parenthesized build suffix without dropping `-rc.2`.
+  ui.emitFromHost(
+    makeSnapshot({
+      version: "0.7.4-rc.2",
+      build: "",
+      config: { language: "en" },
+    })
+  );
+  assert.equal(ui.byId.get("version-meta").textContent, "v0.7.4-rc.2 · MIT");
+  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.7.4-rc.2");
+});
+
+console.log(`[vela] Windows UI IPC contract passed (${assertionsRun} contract suites verified).`);
