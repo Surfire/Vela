@@ -53,6 +53,7 @@ jobs:
           python3 -B scripts/check-design-tokens.py
           python3 -B scripts/check-site-and-ui.py --require-node
           python3 -B scripts/collect-baseline.py --self-test
+          python3 -B scripts/verify-artifact-metadata.py --self-test
           scripts/privacy-scan.sh
 
   verify-macos:
@@ -88,6 +89,15 @@ jobs:
           printf 'CI packaging dry-run\n' > /tmp/vela-ci-notes.txt
           VELA_ALLOW_UNSIGNED=1 scripts/package-macos-release.sh /tmp/vela-ci-dist /tmp/vela-ci-notes.txt
           (cd /tmp/vela-ci-dist && shasum -a 256 -c SHA256SUMS.txt)
+          EXPECTED_VERSION="$(python3 -c 'import pathlib, re; t = pathlib.Path("scripts/build-macos-app.sh").read_text(encoding="utf-8"); m = re.search(r"VELA_VERSION=\"\$\{VELA_VERSION:-([^}]+)\}\"", t); assert m; print(m.group(1))')"
+          if EXACT_TAG="$(git describe --tags --exact-match 2>/dev/null)" && [[ "$EXACT_TAG" == v* ]]; then
+            EXPECTED_VERSION="${EXACT_TAG#v}"
+          fi
+          EXPECTED_BUILD="$(python3 -c 'import pathlib, re; t = pathlib.Path("scripts/build-macos-app.sh").read_text(encoding="utf-8"); m = re.search(r"VELA_BUILD_NUMBER=\"\$\{VELA_BUILD_NUMBER:-(\d+)\}\"", t); assert m; print(m.group(1))')"
+          python3 -B scripts/verify-artifact-metadata.py macos \
+            --zip /tmp/vela-ci-dist/Vela-macos-arm64.zip \
+            --expected-version "$EXPECTED_VERSION" \
+            --expected-build "$EXPECTED_BUILD"
 
   verify-android:
     runs-on: ubuntu-latest
@@ -151,6 +161,18 @@ jobs:
 
       - name: Run Android unit tests and release assembly
         run: cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease
+
+      - name: Verify Android release APK metadata
+        run: |
+          APK_PATH="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          [ -f "$APK_PATH" ] || APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          EXPECTED_VERSION="$(python3 -c 'import pathlib, re; t = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8"); m = re.search(r"\bversionName\s*=\s*\"([^\"]+)\"", t); assert m; print(m.group(1))')"
+          EXPECTED_CODE="$(python3 -c 'import pathlib, re; t = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8"); m = re.search(r"\bversionCode\s*=\s*(\d+)", t); assert m; print(m.group(1))')"
+          python3 -B scripts/verify-artifact-metadata.py android \
+            --apk "$APK_PATH" \
+            --expected-version "$EXPECTED_VERSION" \
+            --expected-build "$EXPECTED_CODE" \
+            --require-aapt2
 
   verify-windows:
     runs-on: windows-latest
@@ -226,3 +248,4 @@ jobs:
           if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
             throw "Expected installer not produced: $installerPath"
           }
+          python -B scripts/verify-artifact-metadata.py windows --exe "windows/target/release/vela-win.exe" --installer "$installerPath" --expected-version "$version"

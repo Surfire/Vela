@@ -1,0 +1,48 @@
+name: Nightly Chaos & Soak
+
+on:
+  schedule:
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+    inputs:
+      test_filter:
+        description: 'Optional cargo test filter for chaos_and_soak (leave blank to run all)'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  chaos-soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/target
+          key: ${{ runner.os }}-cargo-soak-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-soak-
+
+      - name: Run ignored chaos and soak tests
+        env:
+          TEST_FILTER: ${{ inputs.test_filter }}
+        run: |
+          if [ -n "${TEST_FILTER:-}" ]; then
+            cargo test --manifest-path core/Cargo.toml --locked --test chaos_and_soak "$TEST_FILTER" -- --ignored --nocapture
+          else
+            cargo test --manifest-path core/Cargo.toml --locked --test chaos_and_soak -- --ignored --nocapture
+          fi
