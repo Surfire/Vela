@@ -23,7 +23,7 @@ use quinn::{Endpoint, EndpointConfig, IdleTimeout, TransportConfig};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use vela_protocol::{
     AssetFrameHeader, AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage,
     CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp,
@@ -1388,14 +1388,27 @@ pub async fn connect_race(
     Err(TransportError::AllEndpointsFailed(errors.join("; ")))
 }
 
+/// Priority policy for the USB-C wired ADB bridge (`127.0.0.1:47891`) during connection racing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UsbTransportPriority {
+    /// Default: dial USB ADB (`127.0.0.1:47891`) at `t = 0ms`; instant `<1ms` ECONNREFUSED
+    /// wakes LAN (`+60ms` cap), Tailscale (`+140ms`), and P2P (`+350ms`).
+    #[default]
+    PreferUsb,
+    /// Strictly dial ONLY the USB ADB bridge (`127.0.0.1:47891`); never touch LAN/Tailscale/P2P.
+    UsbOnly,
+    /// Prefer native UDP LAN at `t = 0ms`, starting USB ADB at `+100ms` (or immediately on LAN fail).
+    PreferLan,
+}
+
 /// 4-tier Happy Eyeballs concurrent QUIC race across USB-C wired bridge, LAN, Tailscale/secondary
-/// IPs, and pure-Rust `iroh` P2P NAT traversal:
+/// IPs, and pure-Rust `iroh` P2P NAT traversal (default [`UsbTransportPriority::PreferUsb`]):
 /// - `t = 0ms`: `127.0.0.1:47891` USB-C wired bridge (`adb reverse`); instant `ECONNREFUSED` when
 ///   unplugged wakes Tier 1 immediately. Returns `connected_label = "usb:wired"` when it wins.
 /// - `t = +60ms` (or immediate on USB fail): `candidates[0]` (LAN mDNS)
-/// - `t = +120ms`: `candidates[1..]` (Tailscale / secondary IPs)
+/// - `t = +140ms..260ms`: `candidates[1..]` (Tailscale / secondary IPs)
 /// - `t = +350ms`: `iroh` P2P dial (only when `p2p_enabled && p2p_endpoint_id` is non-empty;
-///   wakes early when all higher-priority direct candidates fail).
+///   wakes early when both USB and all higher-priority direct candidates fail).
 ///
 /// Returns `(VelaSession, connected_label, observed_fingerprint_hex)`.
 pub async fn connect_race_with_p2p(
@@ -1406,13 +1419,14 @@ pub async fn connect_race_with_p2p(
     custom_relay_url: Option<&str>,
     connect_timeout: Duration,
 ) -> Result<(VelaSession, String, String), TransportError> {
-    connect_race_with_p2p_and_usb(
+    connect_race_with_options(
         candidates,
         pinned_fp,
         p2p_endpoint_id,
         p2p_enabled,
         custom_relay_url,
         Some(DEFAULT_USB_BRIDGE_PORT),
+        UsbTransportPriority::PreferUsb,
         connect_timeout,
     )
     .await
@@ -1447,7 +1461,8 @@ fn parse_pinned_tls_or_legacy_p2p(
     Ok((Some(fp), None))
 }
 
-/// Same as `connect_race_with_p2p`, with configurable USB-C bridge port (useful for testing).
+/// Same as `connect_race_with_p2p`, with configurable USB-C bridge port (useful for testing
+/// and desktop clients that must disable local USB ADB bridge dialing via `None`).
 pub async fn connect_race_with_p2p_and_usb(
     candidates: &[SocketAddr],
     pinned_fp: Option<&str>,
@@ -1457,8 +1472,52 @@ pub async fn connect_race_with_p2p_and_usb(
     usb_bridge_port: Option<u16>,
     connect_timeout: Duration,
 ) -> Result<(VelaSession, String, String), TransportError> {
+    connect_race_with_options(
+        candidates,
+        pinned_fp,
+        p2p_endpoint_id,
+        p2p_enabled,
+        custom_relay_url,
+        usb_bridge_port,
+        UsbTransportPriority::PreferUsb,
+        connect_timeout,
+    )
+    .await
+}
+
+/// Configurable Happy Eyeballs concurrent QUIC race with explicit [`UsbTransportPriority`]:
+/// - [`UsbTransportPriority::PreferUsb`]: dial USB ADB at `t = 0ms`; `<1ms` `ECONNREFUSED` wakes
+///   LAN (`+60ms` cap), Tailscale (`+140ms..260ms`), and P2P (`+350ms`, waking early once both
+///   USB and all direct candidates fail).
+/// - [`UsbTransportPriority::UsbOnly`]: strictly dial ONLY the USB ADB bridge (`usb_bridge_port`);
+///   never spawn LAN, Tailscale, or P2P tasks.
+/// - [`UsbTransportPriority::PreferLan`]: dial native UDP LAN at `t = 0ms`, starting USB ADB at
+///   `+100ms` (or immediately on LAN fail) and P2P at `+350ms`.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_race_with_options(
+    candidates: &[SocketAddr],
+    pinned_fp: Option<&str>,
+    p2p_endpoint_id: Option<&str>,
+    p2p_enabled: bool,
+    custom_relay_url: Option<&str>,
+    usb_bridge_port: Option<u16>,
+    usb_priority: UsbTransportPriority,
+    connect_timeout: Duration,
+) -> Result<(VelaSession, String, String), TransportError> {
     tls::install_crypto_provider();
     let (pinned, recovered_p2p_id) = parse_pinned_tls_or_legacy_p2p(pinned_fp)?;
+
+    if usb_priority == UsbTransportPriority::UsbOnly {
+        let Some(port) = usb_bridge_port else {
+            return Err(TransportError::AllEndpointsFailed(
+                "usb-only: USB bridge port not configured".into(),
+            ));
+        };
+        return connect_single_usb(port, pinned, connect_timeout)
+            .await
+            .map_err(|e| TransportError::AllEndpointsFailed(format!("usb-only: usb:{port}: {e}")));
+    }
+
     let p2p_id_owned = p2p_endpoint_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1487,29 +1546,23 @@ pub async fn connect_race_with_p2p_and_usb(
     let (tx, mut rx) =
         tokio::sync::mpsc::channel::<Result<(VelaSession, String, String), String>>(total_attempts);
 
-    let usb_failed = Arc::new(Notify::new());
-    let usb_done = Arc::new(AtomicBool::new(!use_usb));
+    let (usb_failed_tx, usb_failed_rx) = watch::channel(!use_usb);
     let remaining_direct = Arc::new(AtomicUsize::new(candidates.len()));
-    let direct_all_failed = Arc::new(Notify::new());
+    let (direct_failed_tx, direct_failed_rx) = watch::channel(candidates.is_empty());
 
     if let Some(port) = usb_bridge_port {
         let tx = tx.clone();
         let has_direct = !candidates.is_empty();
-        let remaining_direct = remaining_direct.clone();
-        let direct_all_failed = direct_all_failed.clone();
-        let usb_failed = usb_failed.clone();
-        let usb_done = usb_done.clone();
+        let mut direct_failed_rx = direct_failed_rx.clone();
+        let usb_failed_tx = usb_failed_tx.clone();
         handles.push(tokio::spawn(async move {
-            // Prefer native UDP LAN / USB-NCM Ethernet at t=0ms (zero adbd TCP-over-TCP jitter;
-            // verified ~100fps vs ~64fps on USB 2.0 adb reverse). Start the adb USB-C bridge after
-            // +100ms (or immediately at t=0ms if no LAN candidates exist / all LAN candidates fail).
-            if has_direct && remaining_direct.load(Ordering::Acquire) > 0 {
-                let notified = direct_all_failed.notified();
-                if remaining_direct.load(Ordering::Acquire) > 0 {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                        _ = notified => {}
-                    }
+            if usb_priority == UsbTransportPriority::PreferLan && has_direct {
+                // Prefer native UDP LAN at t=0ms; start USB ADB bridge at +100ms
+                // (or immediately once all direct candidates fail).
+                tokio::select! {
+                    biased;
+                    _ = direct_failed_rx.wait_for(|&done| done) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
             }
             let res = connect_single_usb(port, pinned, connect_timeout).await;
@@ -1518,8 +1571,7 @@ pub async fn connect_race_with_p2p_and_usb(
                     let _ = tx.send(Ok(winner)).await;
                 }
                 Err(e) => {
-                    usb_done.store(true, Ordering::Release);
-                    usb_failed.notify_waiters();
+                    let _ = usb_failed_tx.send(true);
                     let _ = tx.send(Err(format!("usb:{port}: {e}"))).await;
                 }
             }
@@ -1529,10 +1581,20 @@ pub async fn connect_race_with_p2p_and_usb(
     for (idx, &addr) in candidates.iter().enumerate() {
         let tx = tx.clone();
         let remaining_direct = remaining_direct.clone();
-        let direct_all_failed = direct_all_failed.clone();
+        let direct_failed_tx = direct_failed_tx.clone();
+        let mut usb_failed_rx = usb_failed_rx.clone();
         handles.push(tokio::spawn(async move {
-            if idx > 0 {
-                // Tier 2: Tailscale / secondary IPs start at +140ms.
+            if idx == 0 {
+                if usb_priority == UsbTransportPriority::PreferUsb && use_usb {
+                    // Give USB ADB a 60ms head start; unplugged <1ms ECONNREFUSED wakes LAN immediately.
+                    tokio::select! {
+                        biased;
+                        _ = usb_failed_rx.wait_for(|&done| done) => {}
+                        _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+                    }
+                }
+            } else {
+                // Tier 2: Tailscale / secondary IPs start at +140ms..260ms.
                 let delay_ms = (140 + 30 * (idx as u64 - 1)).min(260);
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
@@ -1543,7 +1605,7 @@ pub async fn connect_race_with_p2p_and_usb(
                 }
                 Err(e) => {
                     if remaining_direct.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        direct_all_failed.notify_waiters();
+                        let _ = direct_failed_tx.send(true);
                     }
                     let _ = tx.send(Err(format!("{addr}: {e}"))).await;
                 }
@@ -1556,28 +1618,27 @@ pub async fn connect_race_with_p2p_and_usb(
     {
         let tx = tx.clone();
         let has_direct = !candidates.is_empty();
-        let usb_failed = usb_failed.clone();
-        let usb_done = usb_done.clone();
-        let direct_all_failed = direct_all_failed.clone();
-        let remaining_direct = remaining_direct.clone();
+        let mut usb_failed_rx = usb_failed_rx.clone();
+        let mut direct_failed_rx = direct_failed_rx.clone();
         handles.push(tokio::spawn(async move {
-            if has_direct && remaining_direct.load(Ordering::Acquire) > 0 {
-                // Tier 3: P2P starts at +350ms, or immediately if all direct candidates already failed.
-                let notified = direct_all_failed.notified();
-                if remaining_direct.load(Ordering::Acquire) > 0 {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(350)) => {}
-                        _ = notified => {}
-                    }
+            if has_direct {
+                // Tier 3: P2P starts at +350ms, waking early once BOTH USB and all direct
+                // candidates have failed.
+                let all_higher_failed = async {
+                    let _ = usb_failed_rx.wait_for(|&done| done).await;
+                    let _ = direct_failed_rx.wait_for(|&done| done).await;
+                };
+                tokio::select! {
+                    biased;
+                    _ = all_higher_failed => {}
+                    _ = tokio::time::sleep(Duration::from_millis(350)) => {}
                 }
             } else if use_usb {
                 // Empty LAN candidates: give USB-C wired bridge at most 60ms (wakes <1ms on ECONNREFUSED).
-                let notified = usb_failed.notified();
-                if !usb_done.load(Ordering::Acquire) {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(60)) => {}
-                        _ = notified => {}
-                    }
+                tokio::select! {
+                    biased;
+                    _ = usb_failed_rx.wait_for(|&done| done) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(60)) => {}
                 }
             }
             let res = connect_single_p2p(&p2p_id, relay_owned.as_deref(), connect_timeout).await;
@@ -1600,6 +1661,8 @@ pub async fn connect_race_with_p2p_and_usb(
             Err(err) => errors.push(err),
         }
     }
+    // Keep watch senders alive until the race completes so receivers only wake on explicit `true`.
+    drop((usb_failed_tx, direct_failed_tx));
     Err(TransportError::AllEndpointsFailed(errors.join("; ")))
 }
 
@@ -7391,5 +7454,292 @@ mod tests {
 
         client.close();
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn usb_priority_prefer_usb_picks_wired_over_live_lan_listener() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let lan_addr = server.local_addr().unwrap();
+        let bridge_port = server.usb_bridge_port().expect("ephemeral usb bridge");
+        let fp = server.fingerprint_hex();
+
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.expect("accept usb session");
+            let ping = sess.recv_control().await.expect("recv ping");
+            assert!(matches!(ping, ControlMessage::Ping { ts_us: 7001 }));
+            sess.send_control(&ControlMessage::Pong {
+                ts_us: 7001,
+                rtt_us: 100,
+                fps: 120,
+                bitrate_kbps: 40_000,
+            })
+            .await
+            .expect("send pong");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            server.close();
+        });
+
+        let (client, label, observed_fp) = connect_race_with_options(
+            &[lan_addr],
+            Some(&fp),
+            None,
+            false,
+            None,
+            Some(bridge_port),
+            UsbTransportPriority::PreferUsb,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("PreferUsb must connect over active USB bridge");
+        assert_eq!(label, "usb:wired");
+        assert_eq!(observed_fp, fp);
+
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 7001 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::Pong { ts_us: 7001, .. }
+        ));
+        client.close();
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn usb_priority_prefer_usb_wakes_lan_immediately_on_econnrefused() {
+        // Warm up TLS crypto provider and client identity so cold keygen doesn't skew latency.
+        tls::install_crypto_provider();
+        let _ = default_client_identity();
+
+        // Reserve and immediately release an ephemeral localhost TCP port so it returns ECONNREFUSED.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_usb_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let lan_addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.expect("accept lan session");
+            let ping = sess.recv_control().await.expect("recv ping");
+            assert!(matches!(ping, ControlMessage::Ping { ts_us: 7002 }));
+            sess.send_control(&ControlMessage::Pong {
+                ts_us: 7002,
+                rtt_us: 100,
+                fps: 120,
+                bitrate_kbps: 40_000,
+            })
+            .await
+            .expect("send pong");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            server.close();
+        });
+
+        let started = Instant::now();
+        let (client, label, observed_fp) = connect_race_with_options(
+            &[lan_addr],
+            Some(&fp),
+            None,
+            false,
+            None,
+            Some(closed_usb_port),
+            UsbTransportPriority::PreferUsb,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("PreferUsb must fall back immediately to LAN when USB port is refused");
+        let elapsed = started.elapsed();
+
+        assert_eq!(label, lan_addr.to_string());
+        assert_eq!(observed_fp, fp);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "PreferUsb must wake LAN immediately on ECONNREFUSED (<50ms, not waiting 60ms), took {elapsed:?}"
+        );
+
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 7002 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::Pong { ts_us: 7002, .. }
+        ));
+        client.close();
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn usb_priority_prefer_lan_lets_lan_win_over_usb_bridge() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let lan_addr = server.local_addr().unwrap();
+        let bridge_port = server.usb_bridge_port().expect("ephemeral usb bridge");
+        let fp = server.fingerprint_hex();
+
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.expect("accept lan session");
+            let ping = sess.recv_control().await.expect("recv ping");
+            assert!(matches!(ping, ControlMessage::Ping { ts_us: 7003 }));
+            sess.send_control(&ControlMessage::Pong {
+                ts_us: 7003,
+                rtt_us: 100,
+                fps: 120,
+                bitrate_kbps: 40_000,
+            })
+            .await
+            .expect("send pong");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            server.close();
+        });
+
+        let (client, label, observed_fp) = connect_race_with_options(
+            &[lan_addr],
+            Some(&fp),
+            None,
+            false,
+            None,
+            Some(bridge_port),
+            UsbTransportPriority::PreferLan,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("PreferLan must connect over LAN");
+        assert_eq!(label, lan_addr.to_string());
+        assert_eq!(observed_fp, fp);
+
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 7003 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::Pong { ts_us: 7003, .. }
+        ));
+        client.close();
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn usb_priority_usb_only_dials_usb_and_never_touches_live_lan_when_closed() {
+        // 1. Active USB bridge -> connects over "usb:wired".
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let lan_addr = server.local_addr().unwrap();
+        let bridge_port = server.usb_bridge_port().expect("ephemeral usb bridge");
+        let fp = server.fingerprint_hex();
+
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.expect("accept usb-only session");
+            let ping = sess.recv_control().await.expect("recv ping");
+            assert!(matches!(ping, ControlMessage::Ping { ts_us: 7004 }));
+            sess.send_control(&ControlMessage::Pong {
+                ts_us: 7004,
+                rtt_us: 100,
+                fps: 120,
+                bitrate_kbps: 40_000,
+            })
+            .await
+            .expect("send pong");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            server.close();
+        });
+
+        let (client, label, observed_fp) = connect_race_with_options(
+            &[lan_addr],
+            Some(&fp),
+            None,
+            false,
+            None,
+            Some(bridge_port),
+            UsbTransportPriority::UsbOnly,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("UsbOnly must connect when USB bridge is active");
+        assert_eq!(label, "usb:wired");
+        assert_eq!(observed_fp, fp);
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 7004 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::Pong { ts_us: 7004, .. }
+        ));
+        client.close();
+        srv_task.await.unwrap();
+
+        // 2. Closed USB bridge -> MUST fail cleanly with "usb-only: ..." WITHOUT touching a live LAN listener.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_usb_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let live_server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let live_lan_addr = live_server.local_addr().unwrap();
+        let live_fp = live_server.fingerprint_hex();
+        let udp_sentinel = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sentinel_addr = udp_sentinel.local_addr().unwrap();
+
+        let err = match connect_race_with_options(
+            &[sentinel_addr, live_lan_addr],
+            Some(&live_fp),
+            None,
+            false,
+            None,
+            Some(closed_usb_port),
+            UsbTransportPriority::UsbOnly,
+            Duration::from_secs(3),
+        )
+        .await
+        {
+            Ok((_, label, _)) => panic!(
+                "UsbOnly must fail when USB bridge is closed even with live LAN listeners, got {label}"
+            ),
+            Err(e) => e,
+        };
+        match err {
+            TransportError::AllEndpointsFailed(msg) => {
+                assert!(
+                    msg.starts_with("usb-only:"),
+                    "expected descriptive usb-only error, got: {msg}"
+                );
+            }
+            other => panic!("expected TransportError::AllEndpointsFailed, got {other:?}"),
+        }
+
+        // Verify zero packets hit the live UDP LAN sentinel.
+        let mut buf = [0u8; 64];
+        assert!(
+            udp_sentinel.try_recv(&mut buf).is_err(),
+            "UsbOnly MUST NEVER send UDP packets to LAN candidates"
+        );
+
+        // 3. Unconfigured USB bridge port -> clean usb-only error.
+        let missing_port_err = match connect_race_with_options(
+            &[live_lan_addr],
+            Some(&live_fp),
+            None,
+            false,
+            None,
+            None,
+            UsbTransportPriority::UsbOnly,
+            Duration::from_secs(3),
+        )
+        .await
+        {
+            Ok((_, label, _)) => {
+                panic!("UsbOnly with None usb_bridge_port must fail, got {label}")
+            }
+            Err(e) => e,
+        };
+        match missing_port_err {
+            TransportError::AllEndpointsFailed(msg) => {
+                assert!(msg.starts_with("usb-only:"), "got: {msg}");
+            }
+            other => panic!("expected TransportError::AllEndpointsFailed, got {other:?}"),
+        }
+
+        live_server.close();
     }
 }

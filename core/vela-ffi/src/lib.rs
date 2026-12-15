@@ -33,8 +33,23 @@ use vela_protocol::{
 use vela_transport::{
     AbrAction, AbrController, MAX_AUDIO_FRAME_BYTES, MAX_BINARY_ASSET_BYTES,
     MAX_CURSOR_IMAGE_BYTES, MAX_INCOMING_FILE_BYTES, ReceivedMedia, TransportStatsSample,
-    VelaServer, VelaSession, connect_race_with_p2p,
+    UsbTransportPriority, VelaServer, VelaSession, connect_race_with_p2p_and_usb,
 };
+
+/// Maps an FFI/JNI integer USB transport mode code to [`UsbTransportPriority`]:
+/// - `0` => [`UsbTransportPriority::PreferUsb`] (default)
+/// - `1` => [`UsbTransportPriority::UsbOnly`]
+/// - `2` => [`UsbTransportPriority::PreferLan`]
+/// - any other value => [`UsbTransportPriority::PreferUsb`]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn parse_usb_transport_priority(code: i32) -> UsbTransportPriority {
+    match code {
+        0 => UsbTransportPriority::PreferUsb,
+        1 => UsbTransportPriority::UsbOnly,
+        2 => UsbTransportPriority::PreferLan,
+        _ => UsbTransportPriority::PreferUsb,
+    }
+}
 
 pub const VELA_EVENT_CLIENT_CONNECTED: u32 = 1;
 pub const VELA_EVENT_CLIENT_DISCONNECTED: u32 = 2;
@@ -1865,11 +1880,14 @@ pub unsafe extern "C" fn vela_client_connect(
         };
 
         let connect_res = rt.block_on(async {
-            connect_race_with_p2p(
+            // Desktop Viewer runs in the same process as VelaHost (which listens locally on
+            // 127.0.0.1:47891 for Android USB ADB reverse), so never dial the local USB bridge.
+            connect_race_with_p2p_and_usb(
                 &candidates,
                 pinned_fp.as_deref(),
                 p2p_id.as_deref(),
                 p2p_enabled,
+                None,
                 None,
                 timeout,
             )
@@ -5405,5 +5423,29 @@ mod tests {
 
         unsafe { vela_client_disconnect(cli_handle) };
         unsafe { vela_server_stop(srv_handle) };
+    }
+
+    #[test]
+    fn parse_usb_transport_priority_maps_known_and_unknown_codes() {
+        assert_eq!(
+            parse_usb_transport_priority(0),
+            UsbTransportPriority::PreferUsb
+        );
+        assert_eq!(
+            parse_usb_transport_priority(1),
+            UsbTransportPriority::UsbOnly
+        );
+        assert_eq!(
+            parse_usb_transport_priority(2),
+            UsbTransportPriority::PreferLan
+        );
+        assert_eq!(
+            parse_usb_transport_priority(-1),
+            UsbTransportPriority::PreferUsb
+        );
+        assert_eq!(
+            parse_usb_transport_priority(99),
+            UsbTransportPriority::PreferUsb
+        );
     }
 }

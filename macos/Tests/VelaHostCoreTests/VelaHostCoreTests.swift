@@ -1960,13 +1960,38 @@ final class VelaHostCoreTests: XCTestCase {
         let usbSerials = UsbAdbBridgeWatcher.parseUsbDeviceSerials(fromAdbDevicesOutput: adbOutput)
         XCTAssertEqual(usbSerials, ["USBDEV0001", "USBDEV0004"])
 
-        XCTAssertNil(UsbAdbBridgeWatcher.findAdbExecutable(homeDirectory: "/Users/example", isExecutable: { _ in false }))
+        XCTAssertNil(UsbAdbBridgeWatcher.findAdbExecutable(homeDirectory: "/Users/example", pathEnvironment: "", isExecutable: { _ in false }))
         XCTAssertEqual(
             UsbAdbBridgeWatcher.findAdbExecutable(
                 homeDirectory: "/Users/example",
+                pathEnvironment: "",
                 isExecutable: { $0 == "/Users/example/Library/Android/sdk/platform-tools/adb" }
             ),
             "/Users/example/Library/Android/sdk/platform-tools/adb"
+        )
+        XCTAssertEqual(
+            UsbAdbBridgeWatcher.findAdbExecutable(
+                homeDirectory: "/Users/example",
+                pathEnvironment: "",
+                isExecutable: { $0 == "/Users/example/platform-tools/adb" }
+            ),
+            "/Users/example/platform-tools/adb"
+        )
+        XCTAssertEqual(
+            UsbAdbBridgeWatcher.findAdbExecutable(
+                homeDirectory: "/Users/example",
+                pathEnvironment: "/usr/bin:/opt/custom-android/platform-tools:/bin",
+                isExecutable: { $0 == "/opt/custom-android/platform-tools/adb" }
+            ),
+            "/opt/custom-android/platform-tools/adb"
+        )
+        XCTAssertEqual(
+            UsbAdbBridgeWatcher.findAdbExecutable(
+                homeDirectory: "/Users/example",
+                pathEnvironment: "~/custom-tools:/usr/bin",
+                isExecutable: { $0 == "/Users/example/custom-tools/adb" }
+            ),
+            "/Users/example/custom-tools/adb"
         )
 
         XCTAssertTrue(VelaPairingInfo.isLikelyUsbEthernetIPv4("192.168.42.129", ifaceName: "en7"))

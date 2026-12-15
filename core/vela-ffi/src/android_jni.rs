@@ -29,15 +29,15 @@ use vela_protocol::{
     AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputOp, FastInputPacket,
 };
 use vela_transport::{
-    MAX_AUDIO_FRAME_BYTES, MAX_INCOMING_FILE_BYTES, ReceivedMedia, VelaSession,
-    connect_race_with_p2p,
+    DEFAULT_USB_BRIDGE_PORT, MAX_AUDIO_FRAME_BYTES, MAX_INCOMING_FILE_BYTES, ReceivedMedia,
+    UsbTransportPriority, VelaSession, connect_race_with_options,
 };
 
 use crate::android_aaudio::{AaudioPcmSink, PCM16_RING_CAPACITY};
 use crate::android_ndk_codec::{
     NdkCallbacks, NdkDecoderSlot, NdkTelemetry, NdkVideoConfig, NdkVideoDecoder, SubmitOutcome,
 };
-use crate::{CallbackBarrier, SafeRuntime};
+use crate::{CallbackBarrier, SafeRuntime, parse_usb_transport_priority};
 
 fn jni_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
@@ -279,6 +279,7 @@ fn read_jstring_opt(env: &mut JNIEnv, jstr: &JString) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connect_impl(
     mut env: JNIEnv,
     endpoints_arr: JObjectArray,
@@ -286,6 +287,7 @@ fn connect_impl(
     p2p_endpoint_id: Option<JString>,
     p2p_enabled: bool,
     custom_relay_url: Option<JString>,
+    usb_priority: UsbTransportPriority,
     callback_obj: JObject,
 ) -> jlong {
     if callback_obj.is_null() {
@@ -345,19 +347,23 @@ fn connect_impl(
     let pin_opt = (!fp_str.trim().is_empty()).then_some(fp_str.as_str());
     let p2p_id_opt = (!p2p_id_str.trim().is_empty()).then_some(p2p_id_str.as_str());
     let relay_opt = (!relay_str.trim().is_empty()).then_some(relay_str.as_str());
-    let timeout = if p2p_enabled {
+    let timeout = if usb_priority == UsbTransportPriority::UsbOnly {
+        Duration::from_secs(3)
+    } else if p2p_enabled {
         Duration::from_secs(10)
     } else {
         Duration::from_secs(5)
     };
 
     let connect_res = rt.block_on(async {
-        connect_race_with_p2p(
+        connect_race_with_options(
             &candidates,
             pin_opt,
             p2p_id_opt,
             p2p_enabled,
             relay_opt,
+            Some(DEFAULT_USB_BRIDGE_PORT),
+            usb_priority,
             timeout,
         )
         .await
@@ -708,6 +714,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
             None,
             false,
             None,
+            UsbTransportPriority::PreferUsb,
             callback_obj,
         )
     })
@@ -732,6 +739,34 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
             Some(p2p_endpoint_id),
             p2p_enabled != JNI_FALSE,
             Some(custom_relay_url),
+            UsbTransportPriority::PreferUsb,
+            callback_obj,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeConnectWithMode(
+    env: JNIEnv,
+    _cls: JClass,
+    endpoints_arr: JObjectArray,
+    pinned_fp: JString,
+    p2p_endpoint_id: JString,
+    p2p_enabled: jboolean,
+    custom_relay_url: JString,
+    usb_mode: jint,
+    callback_obj: JObject,
+) -> jlong {
+    jni_guard(0, || {
+        connect_impl(
+            env,
+            endpoints_arr,
+            pinned_fp,
+            Some(p2p_endpoint_id),
+            p2p_enabled != JNI_FALSE,
+            Some(custom_relay_url),
+            parse_usb_transport_priority(usb_mode),
             callback_obj,
         )
     })
