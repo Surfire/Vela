@@ -1187,6 +1187,85 @@ impl ViewerSessionCoordinator {
     }
 }
 
+/// Rounds a 96-DPI logical pixel count to physical pixels for `dpi` (clamped at >= 96 DPI).
+pub(crate) fn scale_px(base: i32, dpi: u32) -> i32 {
+    ((base as i64 * i64::from(dpi.max(96)) + 48) / 96) as i32
+}
+
+/// Computes the horizontal padding inset (`left` and `right`) inside a toolbar pill button.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn toolbar_pill_text_inset_x(dpi: u32) -> i32 {
+    scale_px(6, dpi)
+}
+
+/// Computes the DPI-scaled toolbar pill width from a measured single-line text width `text_w`.
+///
+/// Mirrors `win32::paint_toolbar` so both Win32 GDI tests and cross-platform layout tests
+/// exercise the exact production arithmetic.
+pub(crate) fn toolbar_pill_width(text_w: i32, dpi: u32) -> i32 {
+    (text_w.max(0) + scale_px(22, dpi)).clamp(scale_px(52, dpi), scale_px(184, dpi))
+}
+
+/// Lays out right-side toolbar pills right-to-left and returns each pill's `(left, right)` span.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn layout_right_toolbar_pills(
+    client_right: i32,
+    dpi: u32,
+    text_widths: &[i32],
+) -> Vec<(i32, i32)> {
+    let pad = scale_px(8, dpi);
+    let gap = scale_px(6, dpi);
+    let mut rx = client_right - pad;
+    let mut spans = Vec::with_capacity(text_widths.len());
+    for &text_w in text_widths {
+        let w = toolbar_pill_width(text_w, dpi);
+        let left = rx - w;
+        spans.push((left, rx));
+        rx = left - gap;
+    }
+    spans
+}
+
+#[cfg(test)]
+const PRODUCTION_TOOLBAR_PILL_LABELS: &[&str] = &[
+    "实体主屏",
+    "虚拟副屏",
+    "声音开",
+    "声音关",
+    "静音",
+    "剪贴板",
+    "窗口",
+    "全屏",
+    "全屏 F11",
+    "退出全屏",
+    "退出全屏 F11",
+    "断开",
+    "断开连接",
+    "重新连接",
+    "匹配本机",
+    "自动 60Hz",
+    "自动 120Hz",
+    "Primary",
+    "Virtual",
+    "Audio",
+    "Muted",
+    "Clip",
+    "Full F11",
+    "Exit FS F11",
+    "End",
+    "Reconnect",
+    "Auto",
+    "Auto 60Hz",
+    "Auto 120Hz",
+    "1080p",
+    "1440p",
+    "4K",
+    "100%",
+    "200%",
+    "60Hz",
+    "120Hz",
+];
+
 #[cfg(windows)]
 mod win32 {
     use super::{
@@ -1194,7 +1273,8 @@ mod win32 {
         ViewerActiveSlotSummary, ViewerControlMsg, ViewerLockUiState, ViewerMediaCmd,
         ViewerMediaQueue, ViewerSessionCoordinator, flush_held_input_to_outgoing_slot,
         format_remote_lock_banner_text, handle_viewer_lock_or_file_control,
-        is_remote_lock_live_unlock_available, should_show_viewer_canvas,
+        is_remote_lock_live_unlock_available, scale_px, should_show_viewer_canvas,
+        toolbar_pill_text_inset_x, toolbar_pill_width,
     };
     use crate::clipboard;
     use crate::viewer::audio_player::ViewerAudioPlayer;
@@ -1240,7 +1320,7 @@ mod win32 {
         BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush, DT_CALCRECT,
         DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
         EndPaint, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_MEDIUM, FW_SEMIBOLD,
-        FillRect, GetMonitorInfoW, HDC, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+        FillRect, GetMonitorInfoW, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
         MONITORINFO, MonitorFromWindow, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode,
         SetTextColor, TRANSPARENT,
     };
@@ -1291,8 +1371,26 @@ mod win32 {
         COLORREF((u32::from(b) << 16) | (u32::from(g) << 8) | u32::from(r))
     }
 
-    fn scale_px(base: i32, dpi: u32) -> i32 {
-        ((base as i64 * i64::from(dpi.max(96)) + 48) / 96) as i32
+    fn create_toolbar_font(dpi: u32) -> HFONT {
+        let font_h = -scale_px(12, dpi);
+        unsafe {
+            CreateFontW(
+                font_h,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                FONT_CHARSET(0),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            )
+        }
     }
 
     fn now_unix_us() -> u64 {
@@ -3201,25 +3299,7 @@ mod win32 {
                 let _ = DeleteObject(HGDIOBJ(border_brush.0));
             }
 
-            let font_h = -scale_px(12, dpi);
-            let font = unsafe {
-                CreateFontW(
-                    font_h,
-                    0,
-                    0,
-                    0,
-                    FW_SEMIBOLD.0 as i32,
-                    0,
-                    0,
-                    0,
-                    FONT_CHARSET(0),
-                    FONT_OUTPUT_PRECISION(0),
-                    FONT_CLIP_PRECISION(0),
-                    CLEARTYPE_QUALITY,
-                    0,
-                    w!("Segoe UI"),
-                )
-            };
+            let font = create_toolbar_font(dpi);
             let font_small = unsafe {
                 CreateFontW(
                     -scale_px(11, dpi),
@@ -3392,7 +3472,8 @@ mod win32 {
                 // Measure real GDI glyph width so CJK labels (e.g. `实体主屏`, `声音开`, `剪贴板`)
                 // never overflow or collide with pill borders at any DPI (Issue #19).
                 let text_w = measure_text_width(hdc, label);
-                let w = (text_w + scale_px(22, dpi)).clamp(scale_px(52, dpi), scale_px(184, dpi));
+                let w = toolbar_pill_width(text_w, dpi);
+                let inset_x = toolbar_pill_text_inset_x(dpi);
                 let rc = RECT {
                     left: rx - w,
                     top: btn_y,
@@ -3401,9 +3482,9 @@ mod win32 {
                 };
                 draw_pill(hdc, rc, fill, border, scale_px(7, dpi));
                 let text_rc = RECT {
-                    left: rc.left + scale_px(6, dpi),
+                    left: rc.left + inset_x,
                     top: rc.top,
-                    right: rc.right - scale_px(6, dpi),
+                    right: rc.right - inset_x,
                     bottom: rc.bottom,
                 };
                 draw_text_aligned(
@@ -4711,6 +4792,165 @@ mod win32 {
                 LRESULT(0)
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    #[cfg(test)]
+    mod gdi_tests {
+        use super::super::{
+            PRODUCTION_TOOLBAR_PILL_LABELS, layout_right_toolbar_pills, scale_px,
+            toolbar_pill_text_inset_x, toolbar_pill_width,
+        };
+        use super::{create_toolbar_font, measure_text_width};
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, DeleteObject, HDC, HFONT, HGDIOBJ, SelectObject,
+        };
+
+        struct MemDcGuard(HDC);
+        impl Drop for MemDcGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = DeleteDC(self.0);
+                    }
+                }
+            }
+        }
+
+        struct FontGuard(HFONT);
+        impl Drop for FontGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = DeleteObject(HGDIOBJ(self.0.0));
+                    }
+                }
+            }
+        }
+
+        struct SelectObjectGuard {
+            dc: HDC,
+            old: HGDIOBJ,
+        }
+        impl Drop for SelectObjectGuard {
+            fn drop(&mut self) {
+                if !self.dc.is_invalid() && !self.old.is_invalid() {
+                    unsafe {
+                        let _ = SelectObject(self.dc, self.old);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn gdi_toolbar_cjk_and_english_pills_fit_without_truncation_across_dpis() {
+            let dpis = [96u32, 144, 192];
+            let mut widths_by_dpi = Vec::with_capacity(dpis.len());
+
+            for dpi in dpis {
+                let mem_dc = unsafe { CreateCompatibleDC(None) };
+                assert!(
+                    !mem_dc.is_invalid(),
+                    "CreateCompatibleDC(None) failed at {dpi} DPI"
+                );
+                let _dc_guard = MemDcGuard(mem_dc);
+
+                let font = create_toolbar_font(dpi);
+                assert!(
+                    !font.is_invalid(),
+                    "create_toolbar_font({dpi}) returned invalid HFONT"
+                );
+                let _font_guard = FontGuard(font);
+
+                let old_font = unsafe { SelectObject(mem_dc, HGDIOBJ(font.0)) };
+                let _sel_guard = SelectObjectGuard {
+                    dc: mem_dc,
+                    old: old_font,
+                };
+
+                assert_eq!(
+                    measure_text_width(mem_dc, ""),
+                    0,
+                    "empty string must measure 0px at {dpi} DPI"
+                );
+
+                let inset_x = toolbar_pill_text_inset_x(dpi);
+                let min_padding = scale_px(22, dpi);
+                let mut entries = Vec::with_capacity(PRODUCTION_TOOLBAR_PILL_LABELS.len());
+
+                for &label in PRODUCTION_TOOLBAR_PILL_LABELS {
+                    let text_w = measure_text_width(mem_dc, label);
+                    assert!(
+                        text_w > 0,
+                        "GDI DrawTextW(DT_CALCRECT) returned non-positive width ({text_w}) for '{label}' at {dpi} DPI"
+                    );
+                    let pill_w = toolbar_pill_width(text_w, dpi);
+                    assert!(
+                        pill_w >= text_w + min_padding,
+                        "pill width ({pill_w}px) hit upper clamp or lacks padding ({min_padding}px) for '{label}' (text_w={text_w}px) at {dpi} DPI"
+                    );
+                    let inner_text_w = pill_w - 2 * inset_x;
+                    assert!(
+                        inner_text_w > text_w,
+                        "inner text box ({inner_text_w}px) must strictly exceed measured glyph width ({text_w}px) for '{label}' at {dpi} DPI"
+                    );
+                    entries.push((label, text_w, pill_w));
+                }
+
+                // Verify a complete right-side Chinese toolbar row lays out with zero overlap.
+                let live_zh_row = [
+                    "断开",
+                    "退出全屏 F11",
+                    "剪贴板",
+                    "声音开",
+                    "自动 120Hz",
+                    "匹配本机",
+                    "虚拟副屏",
+                ];
+                let measured_row: Vec<i32> = live_zh_row
+                    .iter()
+                    .map(|label| measure_text_width(mem_dc, label))
+                    .collect();
+                let client_right = scale_px(1280, dpi);
+                let spans = layout_right_toolbar_pills(client_right, dpi, &measured_row);
+                let gap = scale_px(6, dpi);
+                let pad = scale_px(8, dpi);
+                assert_eq!(spans.len(), live_zh_row.len());
+                assert_eq!(spans[0].1, client_right - pad);
+                for (idx, &(left, right)) in spans.iter().enumerate() {
+                    assert!(
+                        left > 0 && right > left,
+                        "pill '{}' out of bounds ({left}..{right}) at {dpi} DPI",
+                        live_zh_row[idx]
+                    );
+                    if idx > 0 {
+                        let prev_left = spans[idx - 1].0;
+                        assert_eq!(
+                            right + gap,
+                            prev_left,
+                            "adjacent pills overlapped or lost gap at index {idx} ({dpi} DPI)"
+                        );
+                    }
+                }
+
+                widths_by_dpi.push((dpi, entries));
+            }
+
+            // Confirm DPI scaling is strictly monotonic between 100% (96 DPI) and 200% (192 DPI).
+            let (_, entries_96) = &widths_by_dpi[0];
+            let (_, entries_192) = &widths_by_dpi[2];
+            for ((label, tw_96, pw_96), (_, tw_192, pw_192)) in
+                entries_96.iter().zip(entries_192.iter())
+            {
+                assert!(
+                    tw_192 > tw_96,
+                    "measured GDI width for '{label}' must grow from 96 DPI ({tw_96}px) to 192 DPI ({tw_192}px)"
+                );
+                assert!(
+                    pw_192 > pw_96,
+                    "pill width for '{label}' must grow from 96 DPI ({pw_96}px) to 192 DPI ({pw_192}px)"
+                );
+            }
         }
     }
 }
@@ -6081,6 +6321,80 @@ mod host_tests {
                 assert!(!reason.trim().is_empty());
             }
             other => panic!("expected FileResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn toolbar_pill_width_clamping_and_right_to_left_layout_never_overlap_across_dpis() {
+        // 1. Sub-96 DPI floors safely to 96 DPI; 150% and 200% scale cleanly.
+        assert_eq!(scale_px(22, 72), 22);
+        assert_eq!(scale_px(22, 96), 22);
+        assert_eq!(scale_px(22, 144), 33);
+        assert_eq!(scale_px(22, 192), 44);
+
+        // Ensure production label catalogue stays non-empty and covers key CJK/EN controls.
+        assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"实体主屏"));
+        assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"虚拟副屏"));
+        assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"声音开"));
+        assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"剪贴板"));
+        assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"退出全屏 F11"));
+        assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"重新连接"));
+
+        for dpi in [96u32, 120, 144, 192] {
+            let min_w = scale_px(52, dpi);
+            let max_w = scale_px(184, dpi);
+            let pad_w = scale_px(22, dpi);
+            let inset_x = toolbar_pill_text_inset_x(dpi);
+
+            // Lower clamp protects tiny or negative measurements.
+            assert_eq!(toolbar_pill_width(-10, dpi), min_w);
+            assert_eq!(toolbar_pill_width(0, dpi), min_w);
+            assert_eq!(toolbar_pill_width(scale_px(10, dpi), dpi), min_w);
+
+            // Interior text widths get exact +scale_px(22, dpi) breathing room with >=9 logical px
+            // inner slack (accounting for half-up DPI rounding of the two 6px insets).
+            for logical_text_w in [36, 48, 64, 84, 120, 150] {
+                let text_w = scale_px(logical_text_w, dpi);
+                let pill_w = toolbar_pill_width(text_w, dpi);
+                assert_eq!(pill_w, text_w + pad_w);
+                assert_eq!(pill_w - 2 * inset_x, text_w + (pad_w - 2 * inset_x));
+                assert!(
+                    pill_w - 2 * inset_x >= text_w + scale_px(9, dpi),
+                    "inner text box must leave >=9 logical px slack at {dpi} DPI"
+                );
+            }
+
+            // Upper clamp caps pathological strings so one tab/button cannot starve the toolbar.
+            assert_eq!(toolbar_pill_width(scale_px(300, dpi), dpi), max_w);
+
+            // Right-to-left pill geometry across a full 7-button CJK toolbar stays strictly non-overlapping.
+            let simulated_cjk_widths: Vec<i32> = [28, 76, 38, 38, 66, 48, 48]
+                .into_iter()
+                .map(|w| scale_px(w, dpi))
+                .collect();
+            let client_right = scale_px(1280, dpi);
+            let spans = layout_right_toolbar_pills(client_right, dpi, &simulated_cjk_widths);
+            let gap = scale_px(6, dpi);
+            let right_pad = scale_px(8, dpi);
+
+            assert_eq!(spans.len(), simulated_cjk_widths.len());
+            assert_eq!(spans[0].1, client_right - right_pad);
+
+            for (idx, (&(left, right), &tw)) in
+                spans.iter().zip(simulated_cjk_widths.iter()).enumerate()
+            {
+                let expected_w = toolbar_pill_width(tw, dpi);
+                assert_eq!(right - left, expected_w);
+                assert!(left > 0, "pill {idx} overflowed left edge at {dpi} DPI");
+                if idx > 0 {
+                    let prev_left = spans[idx - 1].0;
+                    assert_eq!(
+                        right + gap,
+                        prev_left,
+                        "pill {idx} overlapped previous pill at {dpi} DPI"
+                    );
+                }
+            }
         }
     }
 }

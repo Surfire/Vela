@@ -2,7 +2,8 @@
 """Static CI gate for Vela website (site/), Windows UI JS (windows/ui/app.js), and README alignment.
 
 Checks:
-1. JS syntax check (`node --check site/app.js` and `node --check windows/ui/app.js`).
+1. JS syntax check (`node --check site/app.js` and `node --check windows/ui/app.js`) and Windows
+   WebView2 UI IPC contract tests (`node scripts/test-windows-ui-ipc.mjs`).
 2. Complete `data-i18n` key parity between `site/index.html` and both `zh` and `en` in `site/app.js`,
    plus verifying no plain HTTP(S) URL is placed inside a `<code>` shell command box.
 3. Version & truth-in-advertising guards across `site/` and `README*.md`:
@@ -29,6 +30,8 @@ JS_SYNTAX_TARGETS = (
     "site/app.js",
     "windows/ui/app.js",
 )
+
+WINDOWS_UI_IPC_TEST = "scripts/test-windows-ui-ipc.mjs"
 
 TRUTH_SCAN_FILES = (
     "site/index.html",
@@ -281,6 +284,33 @@ def check_node_syntax(root: Path, require_node: bool, failures: list[str]) -> tu
     return checked, True
 
 
+def check_windows_ui_ipc(root: Path, node_used: bool, failures: list[str]) -> bool:
+    if not node_used:
+        return False
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return False
+
+    script = root / WINDOWS_UI_IPC_TEST
+    if not script.is_file():
+        failures.append(f"node UI IPC test: missing file {WINDOWS_UI_IPC_TEST}")
+        return False
+
+    proc = subprocess.run(
+        [node_bin, str(script)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip().splitlines()
+        first = detail[0] if detail else f"exit code {proc.returncode}"
+        failures.append(f"{WINDOWS_UI_IPC_TEST} failed: {first}")
+        return False
+    return True
+
+
 def is_external_ref(ref: str) -> bool:
     lower = ref.lower()
     return (
@@ -323,8 +353,9 @@ def main(argv: list[str]) -> int:
     root = Path(__file__).resolve().parent.parent
     failures: list[str] = []
 
-    # 1. JS syntax verification
+    # 1. JS syntax verification & Windows UI IPC contract tests
     js_checked, node_used = check_node_syntax(root, args.require_node, failures)
+    ui_ipc_ok = check_windows_ui_ipc(root, node_used, failures)
 
     # 2. Parse site/index.html & site/app.js for i18n parity, code-box hygiene, and local assets
     index_path = root / "site/index.html"
@@ -433,7 +464,11 @@ def main(argv: list[str]) -> int:
             print(f"  - {item}", file=sys.stderr)
         return 1
 
-    node_status = f"{js_checked} JS syntax checks via node" if node_used else "node skipped"
+    if node_used:
+        ipc_suffix = " + Windows UI IPC contract" if ui_ipc_ok else ""
+        node_status = f"{js_checked} JS syntax checks{ipc_suffix} via node"
+    else:
+        node_status = "node skipped"
     print(
         f"[vela] Site & UI gate passed ({node_status}, {len(html_keys_unique)} HTML data-i18n keys "
         f"matched across zh/en, {local_assets_checked} local assets verified, "

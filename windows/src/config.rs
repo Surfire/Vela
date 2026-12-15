@@ -2160,4 +2160,143 @@ mod tests {
         assert_eq!(attempts3, 1);
         assert_eq!(sleeps3, 0);
     }
+
+    #[test]
+    fn auto_start_and_service_user_config_lifecycle_write_reload_reconcile_mutate() {
+        let dir = temp_config_path("autostart-lifecycle")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sys_path = dir.join("programdata-config.json");
+        let user_path = dir.join("appdata-config.json");
+
+        // 1. Write user config with `launch_at_login` (auto-start) enabled + dirty normalizable values.
+        let mut user_cfg = HostConfig {
+            port: 47910,
+            launch_at_login: true,
+            clipboard_sync: false,
+            p2p_enabled: false,
+            custom_relay_url: "  https://user-relay.example.com///  ".to_string(),
+            prefer_virtual_display: false,
+            auto_detach_virtual_display: false,
+            update_channel: UpdateChannel::Prerelease,
+            audio_enabled: false,
+            language: "en-US".to_string(),
+        };
+        user_cfg.save_to(&user_path).unwrap();
+
+        // 2. Reload user config directly: `launch_at_login` persists and dirty fields normalize.
+        let user_reloaded = HostConfig::load_from(&user_path).unwrap();
+        assert!(
+            user_reloaded.launch_at_login,
+            "launch_at_login (auto-start) must survive Write -> Reload without resetting"
+        );
+        assert_eq!(
+            user_reloaded.custom_relay_url,
+            "https://user-relay.example.com"
+        );
+        assert_eq!(user_reloaded.language, "en");
+        assert_eq!(user_reloaded.update_channel, UpdateChannel::Prerelease);
+
+        // 3. Write privileged system config with `launch_at_login: false` and reconcile via both
+        //    `merge_user_ux_preferences` and `load_for_service_agent_from`.
+        let mut sys_cfg = HostConfig {
+            port: 47890,
+            launch_at_login: false,
+            clipboard_sync: true,
+            p2p_enabled: true,
+            custom_relay_url: "https://corp-relay.internal/".to_string(),
+            prefer_virtual_display: true,
+            auto_detach_virtual_display: true,
+            update_channel: UpdateChannel::Stable,
+            audio_enabled: true,
+            language: "zh-Hans".to_string(),
+        };
+        sys_cfg.save_to(&sys_path).unwrap();
+
+        let direct_merged = sys_cfg.merge_user_ux_preferences(&user_reloaded);
+        let svc_loaded = HostConfig::load_for_service_agent_from_with_owner_check(
+            &sys_path,
+            Some(&user_path),
+            |_| true,
+        );
+        assert_eq!(direct_merged, svc_loaded);
+
+        // System-anchored fields (`launch_at_login`, `port`, `p2p_enabled`, `custom_relay_url`,
+        // `update_channel`) stay strictly governed by system config.
+        assert!(!svc_loaded.launch_at_login);
+        assert_eq!(svc_loaded.port, 47890);
+        assert!(svc_loaded.p2p_enabled);
+        assert_eq!(svc_loaded.custom_relay_url, "https://corp-relay.internal");
+        assert_eq!(svc_loaded.update_channel, UpdateChannel::Stable);
+        // User UX preferences flow cleanly across the service/user boundary.
+        assert!(!svc_loaded.clipboard_sync);
+        assert!(!svc_loaded.prefer_virtual_display);
+        assert!(!svc_loaded.auto_detach_virtual_display);
+        assert!(!svc_loaded.audio_enabled);
+        assert_eq!(svc_loaded.language, "en");
+
+        // Also exercise `load_for_service_agent_from` directly: regardless of whether the test
+        // process runs elevated (trusted owner) or as a standard user (falls back to default base),
+        // user-config security overrides must never leak and UX preferences must still reconcile.
+        let svc_direct = HostConfig::load_for_service_agent_from(&sys_path, Some(&user_path));
+        assert!(!svc_direct.launch_at_login);
+        assert_eq!(svc_direct.port, 47890);
+        assert_ne!(
+            svc_direct.custom_relay_url,
+            "https://user-relay.example.com"
+        );
+        assert_eq!(svc_direct.update_channel, UpdateChannel::Stable);
+        assert!(!svc_direct.clipboard_sync);
+        assert!(!svc_direct.audio_enabled);
+        assert_eq!(svc_direct.language, "en");
+
+        // 4. Mutate both configs (enable system `launch_at_login`, toggle user `launch_at_login`
+        //    off while changing UX prefs), re-serialize, and reload to verify reconciliation.
+        sys_cfg.launch_at_login = true;
+        sys_cfg.save_to(&sys_path).unwrap();
+
+        user_cfg.launch_at_login = false;
+        user_cfg.clipboard_sync = true;
+        user_cfg.audio_enabled = true;
+        user_cfg.language = "zh-CN".to_string();
+        user_cfg.save_to(&user_path).unwrap();
+
+        let user_after_mutate = HostConfig::load_from(&user_path).unwrap();
+        assert!(!user_after_mutate.launch_at_login);
+        assert_eq!(user_after_mutate.language, "zh-Hans");
+
+        let svc_after_mutate = HostConfig::load_for_service_agent_from_with_owner_check(
+            &sys_path,
+            Some(&user_path),
+            |_| true,
+        );
+        assert!(
+            svc_after_mutate.launch_at_login,
+            "system launch_at_login=true must survive user UX mutation and service reload"
+        );
+        assert!(svc_after_mutate.clipboard_sync);
+        assert!(svc_after_mutate.audio_enabled);
+        assert_eq!(svc_after_mutate.language, "zh-Hans");
+
+        // 5. Re-enable user `launch_at_login` and confirm zero leftover atomic temp files.
+        user_cfg.launch_at_login = true;
+        user_cfg.save_to(&user_path).unwrap();
+        assert!(HostConfig::load_from(&user_path).unwrap().launch_at_login);
+
+        let leftover_temps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "atomic saves must leave zero stray .tmp files: {leftover_temps:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

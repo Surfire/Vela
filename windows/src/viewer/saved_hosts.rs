@@ -707,4 +707,201 @@ mod tests {
         assert!(h2.fingerprint.is_empty());
         assert_eq!(h2.p2p_endpoint_id, p2p_hex);
     }
+
+    #[test]
+    fn dirty_v062_p2p_fingerprint_lifecycle_write_reload_reconcile_mutate_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-saved-hosts-dirty-lifecycle-{}-{}",
+            now_unix_secs(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("saved-hosts.json");
+
+        let p2p_legacy_67 = "a1".repeat(32);
+        let p2p_colon_68 = "b2".repeat(32);
+        let healthy_fp = "cd".repeat(32);
+        let learned_tls_fp = "ef".repeat(32);
+
+        // Verify validator strictly distinguishes real 64-hex TLS fingerprints from p2p peer IDs.
+        assert!(SavedHost::is_valid_tls_fingerprint_hex(&healthy_fp));
+        assert!(!SavedHost::is_valid_tls_fingerprint_hex(&format!(
+            "p2p{p2p_legacy_67}"
+        )));
+        assert!(!SavedHost::is_valid_tls_fingerprint_hex(&format!(
+            "p2p:{p2p_colon_68}"
+        )));
+
+        // 1. Write dirty v0.6.2 JSON directly to disk with:
+        //    - 67-char colon-stripped `p2p<64hex>` in `fingerprint`
+        //    - 68-char `p2p:<64hex>` in `fingerprint`
+        //    - healthy sibling peer with colon-delimited uppercase TLS fingerprint
+        let dirty_json = format!(
+            r#"{{
+  "version": 1,
+  "hosts": [
+    {{
+      "id": "legacy-67",
+      "name": "Office-Win",
+      "host_os": "Windows",
+      "lan_ip": "192.168.1.40",
+      "tailscale_ip": "",
+      "port": 47890,
+      "fingerprint": "p2p{p2p_legacy_67}",
+      "p2p_endpoint_id": "",
+      "pairing_token": "tok-legacy",
+      "display_mode": "auto",
+      "preferred_refresh_hz": 120,
+      "audio_enabled": true,
+      "preferred_display_target": "virtual",
+      "last_connected_at": 200
+    }},
+    {{
+      "id": "legacy-68",
+      "name": "Home-Mac",
+      "host_os": "macOS",
+      "lan_ip": "192.168.1.41",
+      "tailscale_ip": "100.64.0.9",
+      "port": 47890,
+      "fingerprint": "p2p:{p2p_colon_68}",
+      "p2p_endpoint_id": "",
+      "pairing_token": "",
+      "display_mode": "hd1080p",
+      "preferred_refresh_hz": 60,
+      "audio_enabled": false,
+      "preferred_display_target": "primary",
+      "last_connected_at": 150
+    }},
+    {{
+      "id": "healthy-peer",
+      "name": "Studio-Mac",
+      "host_os": "macos",
+      "lan_ip": "192.168.1.42",
+      "tailscale_ip": "",
+      "port": 47890,
+      "fingerprint": "CD:CD:{rest_fp}",
+      "p2p_endpoint_id": "",
+      "pairing_token": "",
+      "display_mode": "uhd4k",
+      "preferred_refresh_hz": 60,
+      "audio_enabled": true,
+      "preferred_display_target": null,
+      "last_connected_at": 100
+    }}
+  ]
+}}"#,
+            rest_fp = "CD".repeat(30),
+        );
+        std::fs::write(&store_path, dirty_json).unwrap();
+
+        // 2. Reload from disk: dirty p2p fingerprints auto-heal without losing any peer pairing.
+        let store = SavedHostsStore::open(store_path.clone());
+        assert_eq!(store.list().len(), 3);
+
+        let healed_67 = store.get("legacy-67").expect("legacy-67 preserved");
+        assert!(healed_67.fingerprint.is_empty());
+        assert_eq!(healed_67.p2p_endpoint_id, p2p_legacy_67);
+        assert_eq!(healed_67.host_os, "windows");
+        assert_eq!(healed_67.pairing_token, "tok-legacy");
+        assert_eq!(
+            healed_67.preferred_display_target.as_deref(),
+            Some("virtual")
+        );
+        assert_eq!(
+            store.find("", &p2p_legacy_67).map(|h| h.id),
+            Some("legacy-67".to_string())
+        );
+
+        let healed_68 = store.get("legacy-68").expect("legacy-68 preserved");
+        assert!(healed_68.fingerprint.is_empty());
+        assert_eq!(healed_68.p2p_endpoint_id, p2p_colon_68);
+        assert_eq!(healed_68.host_os, "macos");
+        assert_eq!(
+            store.find("", &p2p_colon_68).map(|h| h.id),
+            Some("legacy-68".to_string())
+        );
+
+        let healthy = store
+            .get("healthy-peer")
+            .expect("healthy sibling preserved");
+        assert_eq!(healthy.fingerprint, healthy_fp);
+
+        // 3. Reconcile & Mutate: reconnecting via P2P learns the real 64-hex TLS fingerprint
+        //    and deduplicates onto `legacy-67` by `p2p_endpoint_id`, preserving preferences.
+        let reconciled = store.upsert(SavedHost {
+            id: "transient-reconnect-id".into(),
+            name: "Office-Win".into(),
+            host_os: "windows".into(),
+            lan_ip: "192.168.1.90".into(),
+            tailscale_ip: String::new(),
+            port: 47890,
+            fingerprint: learned_tls_fp.clone(),
+            p2p_endpoint_id: p2p_legacy_67.clone(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Qhd1440p,
+            preferred_refresh_hz: 120,
+            audio_enabled: true,
+            preferred_display_target: None,
+            last_connected_at: 300,
+        });
+        assert_eq!(reconciled.id, "legacy-67");
+        assert_eq!(reconciled.fingerprint, learned_tls_fp);
+        assert_eq!(reconciled.p2p_endpoint_id, p2p_legacy_67);
+        assert_eq!(
+            reconciled.preferred_display_target.as_deref(),
+            Some("virtual")
+        );
+        assert_eq!(store.list().len(), 3, "reconcile must not duplicate host");
+
+        // 4. Verify persisted JSON on disk is sanitized and survives a second reload intact.
+        let persisted_raw = std::fs::read_to_string(&store_path).unwrap();
+        assert!(
+            !persisted_raw.contains(&format!("p2p{p2p_legacy_67}")),
+            "persisted JSON must no longer contain dirty 67-char p2p fingerprint"
+        );
+        assert!(
+            !persisted_raw.contains(&format!("p2p:{p2p_colon_68}")),
+            "persisted JSON must no longer contain dirty 68-char p2p: fingerprint"
+        );
+
+        let reloaded = SavedHostsStore::open(store_path.clone());
+        assert_eq!(reloaded.list().len(), 3);
+        let reloaded_67 = reloaded.get("legacy-67").unwrap();
+        assert_eq!(reloaded_67.fingerprint, learned_tls_fp);
+        assert_eq!(reloaded_67.p2p_endpoint_id, p2p_legacy_67);
+        assert_eq!(reloaded_67.lan_ip, "192.168.1.90");
+        assert_eq!(reloaded_67.display_mode, ViewerDisplayMode::Qhd1440p);
+        assert_eq!(
+            reloaded_67.preferred_display_target.as_deref(),
+            Some("virtual")
+        );
+        assert_eq!(
+            reloaded.get("legacy-68").unwrap().p2p_endpoint_id,
+            p2p_colon_68
+        );
+        assert_eq!(
+            reloaded.get("healthy-peer").unwrap().fingerprint,
+            healthy_fp
+        );
+
+        // 5. Also verify legacy raw array format (without SavedHostsEnvelope) heals and upgrades.
+        let legacy_array_path = dir.join("legacy-array.json");
+        let legacy_array_json =
+            format!(r#"[{{"id":"arr-1","name":"LegacyArr","fingerprint":"p2p{p2p_legacy_67}"}}]"#);
+        std::fs::write(&legacy_array_path, legacy_array_json).unwrap();
+        let arr_store = SavedHostsStore::open(legacy_array_path.clone());
+        let arr_host = arr_store.get("arr-1").expect("legacy array host loaded");
+        assert!(arr_host.fingerprint.is_empty());
+        assert_eq!(arr_host.p2p_endpoint_id, p2p_legacy_67);
+        assert!(arr_store.rename("arr-1", "LegacyArr Renamed"));
+        let upgraded = SavedHostsStore::open(legacy_array_path);
+        assert_eq!(upgraded.get("arr-1").unwrap().name, "LegacyArr Renamed");
+        assert_eq!(
+            upgraded.get("arr-1").unwrap().p2p_endpoint_id,
+            p2p_legacy_67
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
