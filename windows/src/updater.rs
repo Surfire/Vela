@@ -413,9 +413,27 @@ pub fn parse_semver(raw: &str) -> Result<SemVer> {
     SemVer::parse(raw).map_err(|err| anyhow::anyhow!("{err}"))
 }
 
+/// Returns `true` when `(candidate, candidate_build)` is strictly newer than
+/// `(current, current_build)` per shared `vela-domain` SemVer 2.0 + build-number tiebreak.
+pub fn is_newer_release(
+    candidate: &str,
+    candidate_build: Option<&str>,
+    current: &str,
+    current_build: Option<&str>,
+) -> bool {
+    let parse_build = |raw: Option<&str>| raw.and_then(|s| s.trim().parse::<u64>().ok());
+    vela_domain::is_newer_release(
+        current,
+        parse_build(current_build),
+        candidate,
+        parse_build(candidate_build),
+    )
+    .unwrap_or(false)
+}
+
 /// Returns `true` when `candidate` is strictly newer than `current` per shared `vela-domain` SemVer 2.0.
 pub fn is_newer_version(candidate: &str, current: &str) -> bool {
-    vela_domain::is_newer_release(current, None, candidate, None).unwrap_or(false)
+    is_newer_release(candidate, None, current, None)
 }
 
 /// Validated download URL parts for WinHTTP transport.
@@ -1163,12 +1181,28 @@ pub fn evaluate_manifest(
     current_version: &str,
     manifest: WindowsReleaseManifest,
 ) -> UpdateCheckOutcome {
+    evaluate_manifest_with_build(current_version, None, manifest)
+}
+
+/// Compares `(current_version, current_build)` against an already-fetched release manifest,
+/// aligning Windows with macOS and Android `(SemVer, build)` comparison rules.
+pub fn evaluate_manifest_with_build(
+    current_version: &str,
+    current_build: Option<&str>,
+    manifest: WindowsReleaseManifest,
+) -> UpdateCheckOutcome {
     if parse_semver(current_version).is_err() {
         return UpdateCheckOutcome::Error {
             message: format!("invalid current version '{current_version}'"),
         };
     }
-    if is_newer_version(&manifest.version, current_version) {
+    let cand_build = (!manifest.build.trim().is_empty()).then_some(manifest.build.as_str());
+    if is_newer_release(
+        &manifest.version,
+        cand_build,
+        current_version,
+        current_build,
+    ) {
         UpdateCheckOutcome::Available { manifest }
     } else {
         UpdateCheckOutcome::UpToDate {
@@ -1181,7 +1215,16 @@ pub fn evaluate_manifest(
 /// Checks GitHub Releases (with 3-tier domestic fallback: Direct GitHub -> Signed jsDelivr CDN
 /// -> Signed Mirrors) for a newer Windows host version using native WinHTTP on Windows.
 pub fn check_for_updates(current_version: &str, channel: UpdateChannel) -> UpdateCheckOutcome {
-    match check_for_updates_inner(current_version, channel) {
+    check_for_updates_with_build(current_version, None, channel)
+}
+
+/// Build-number-aware update check matching macOS/Android `(SemVer, build)` comparison.
+pub fn check_for_updates_with_build(
+    current_version: &str,
+    current_build: Option<&str>,
+    channel: UpdateChannel,
+) -> UpdateCheckOutcome {
+    match check_for_updates_inner(current_version, current_build, channel) {
         Ok(outcome) => outcome,
         Err(err) => UpdateCheckOutcome::Error {
             message: err.to_string(),
@@ -1379,6 +1422,7 @@ fn race_update_check_channel(
 
 fn check_for_updates_inner(
     current_version: &str,
+    current_build: Option<&str>,
     channel: UpdateChannel,
 ) -> Result<UpdateCheckOutcome> {
     // Concurrent freshness-aware race: Direct GitHub (authoritative) vs Ed25519-signed jsDelivr CDN nodes.
@@ -1386,17 +1430,26 @@ fn check_for_updates_inner(
     // typed security/policy or Ed25519 signature failure from Direct GitHub fails closed immediately.
     let (tx, rx) = std::sync::mpsc::channel::<RaceMsg>();
     let ver_direct = current_version.to_string();
+    let build_direct = current_build.map(str::to_string);
     let tx_direct = tx.clone();
     std::thread::spawn(move || {
-        let _ = tx_direct.send(RaceMsg::Direct(check_direct_github(&ver_direct, channel)));
+        let _ = tx_direct.send(RaceMsg::Direct(check_direct_github(
+            &ver_direct,
+            build_direct.as_deref(),
+            channel,
+        )));
     });
 
     for &base in UPDATE_FEED_CDN_BASES {
         let ver_cdn = current_version.to_string();
+        let build_cdn = current_build.map(str::to_string);
         let tx_cdn = tx.clone();
         std::thread::spawn(move || {
             let _ = tx_cdn.send(RaceMsg::Cdn(check_signed_cdn_feed_from_base(
-                base, &ver_cdn, channel,
+                base,
+                &ver_cdn,
+                build_cdn.as_deref(),
+                channel,
             )));
         });
     }
@@ -1421,7 +1474,8 @@ fn check_for_updates_inner(
                 guard.last_direct_succeeded = Some(false);
             }
             if matches!(outcome, UpdateCheckOutcome::UpToDate { .. })
-                && let Ok(mirror_outcome) = check_signed_mirrors(current_version, channel)
+                && let Ok(mirror_outcome) =
+                    check_signed_mirrors(current_version, current_build, channel)
             {
                 return Ok(merge_update_outcome(Some(outcome), mirror_outcome));
             }
@@ -1431,7 +1485,7 @@ fn check_for_updates_inner(
         Err(race_err) => {
             // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519,
             // channel-aware for both Stable and Prerelease `windows-prerelease.json`).
-            if let Ok(outcome) = check_signed_mirrors(current_version, channel) {
+            if let Ok(outcome) = check_signed_mirrors(current_version, current_build, channel) {
                 if let Ok(mut guard) = route_state().lock() {
                     guard.last_direct_succeeded = Some(false);
                 }
@@ -1455,6 +1509,7 @@ where
     // Tier 1: Direct GitHub Releases (strictly fail-closed Ed25519; zero silent unsigned fallback).
     match check_direct_github_with_fetcher(
         current_version,
+        None,
         channel,
         public_key_hex,
         &mut fetch_bytes,
@@ -1465,6 +1520,7 @@ where
             // Tier 2: jsDelivr CDN signed `update-feed` branch (strictly fail-closed Ed25519, freshest wins).
             let cdn_res = check_signed_cdn_feed_with_fetcher(
                 current_version,
+                None,
                 channel,
                 public_key_hex,
                 &mut fetch_bytes,
@@ -1475,6 +1531,7 @@ where
                 }
                 if let Ok(mirror_outcome) = check_signed_mirrors_with_fetcher(
                     current_version,
+                    None,
                     channel,
                     public_key_hex,
                     &mut fetch_bytes,
@@ -1486,6 +1543,7 @@ where
             // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519).
             if let Ok(outcome) = check_signed_mirrors_with_fetcher(
                 current_version,
+                None,
                 channel,
                 public_key_hex,
                 &mut fetch_bytes,
@@ -1499,6 +1557,7 @@ where
 
 fn check_direct_github(
     current_version: &str,
+    current_build: Option<&str>,
     channel: UpdateChannel,
 ) -> std::result::Result<UpdateCheckOutcome, DirectCheckFailure> {
     let mut fetcher = |url: &str, max_bytes: usize, policy: &FetchOriginPolicy| {
@@ -1506,6 +1565,7 @@ fn check_direct_github(
     };
     check_direct_github_with_fetcher(
         current_version,
+        current_build,
         channel,
         VELA_UPDATE_SIGNING_PUBKEY_HEX,
         &mut fetcher,
@@ -1514,6 +1574,7 @@ fn check_direct_github(
 
 fn check_direct_github_with_fetcher<F>(
     current_version: &str,
+    current_build: Option<&str>,
     channel: UpdateChannel,
     public_key_hex: &str,
     fetch_bytes: &mut F,
@@ -1589,12 +1650,17 @@ where
             "direct GitHub manifest download URL is not official GitHub release origin",
         )));
     }
-    Ok(evaluate_manifest(current_version, manifest))
+    Ok(evaluate_manifest_with_build(
+        current_version,
+        current_build,
+        manifest,
+    ))
 }
 
 fn check_signed_cdn_feed_from_base(
     base: &str,
     current_version: &str,
+    current_build: Option<&str>,
     channel: UpdateChannel,
 ) -> Result<UpdateCheckOutcome> {
     let file_name = format!("windows-{}.json", channel.as_str());
@@ -1624,12 +1690,17 @@ fn check_signed_cdn_feed_from_base(
             "CDN manifest download URL is not official GitHub",
         ));
     }
-    Ok(evaluate_manifest(current_version, manifest))
+    Ok(evaluate_manifest_with_build(
+        current_version,
+        current_build,
+        manifest,
+    ))
 }
 
 #[cfg(test)]
 fn check_signed_cdn_feed_with_fetcher<F>(
     current_version: &str,
+    current_build: Option<&str>,
     channel: UpdateChannel,
     public_key_hex: &str,
     fetch_bytes: &mut F,
@@ -1664,7 +1735,7 @@ where
             Ok(manifest) if is_official_github_release_url(&manifest.url) => {
                 best = Some(merge_update_outcome(
                     best,
-                    evaluate_manifest(current_version, manifest),
+                    evaluate_manifest_with_build(current_version, current_build, manifest),
                 ));
             }
             Ok(_) => {
@@ -1763,6 +1834,7 @@ pub fn resolve_github_mirrors() -> Vec<String> {
 
 fn check_signed_mirrors(
     current_version: &str,
+    current_build: Option<&str>,
     channel: UpdateChannel,
 ) -> Result<UpdateCheckOutcome> {
     let mirrors = resolve_github_mirrors();
@@ -1771,6 +1843,7 @@ fn check_signed_mirrors(
     };
     check_signed_mirrors_with_mirrors_and_fetcher(
         current_version,
+        current_build,
         channel,
         VELA_UPDATE_SIGNING_PUBKEY_HEX,
         &mirrors,
@@ -1781,6 +1854,7 @@ fn check_signed_mirrors(
 #[cfg(test)]
 fn check_signed_mirrors_with_fetcher<F>(
     current_version: &str,
+    current_build: Option<&str>,
     channel: UpdateChannel,
     public_key_hex: &str,
     fetch_bytes: &mut F,
@@ -1791,6 +1865,7 @@ where
     let mirrors = resolve_github_mirrors_with_fetcher(public_key_hex, fetch_bytes);
     check_signed_mirrors_with_mirrors_and_fetcher(
         current_version,
+        current_build,
         channel,
         public_key_hex,
         &mirrors,
@@ -1800,6 +1875,7 @@ where
 
 fn check_signed_mirrors_with_mirrors_and_fetcher<F>(
     current_version: &str,
+    current_build: Option<&str>,
     channel: UpdateChannel,
     public_key_hex: &str,
     mirrors: &[String],
@@ -1843,7 +1919,11 @@ where
             false,
         ) {
             Ok(manifest) if is_official_github_release_url(&manifest.url) => {
-                return Ok(evaluate_manifest(current_version, manifest));
+                return Ok(evaluate_manifest_with_build(
+                    current_version,
+                    current_build,
+                    manifest,
+                ));
             }
             Ok(_) => {
                 last_err = security_policy_err("mirror manifest URL is not official GitHub");
@@ -2407,6 +2487,14 @@ mod tests {
         assert!(parse_semver("v0.1.0").unwrap() < parse_semver("0.2.0-rc.1").unwrap());
         assert!(is_newer_version("0.2.0", "0.2.0-rc.1"));
         assert!(!is_newer_version("0.2.0-rc.1", "0.2.0"));
+        assert!(is_newer_release(
+            "0.7.0",
+            Some("29"),
+            "0.7.0-rc.6",
+            Some("27")
+        ));
+        assert!(is_newer_release("0.7.0", Some("29"), "0.7.0", Some("22")));
+        assert!(!is_newer_release("0.7.0", Some("29"), "0.7.0", Some("29")));
         assert!(parse_semver("01.0.0").is_err());
     }
 

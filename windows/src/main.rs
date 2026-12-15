@@ -55,7 +55,8 @@ use vela_win::windows_mgr::interaction::{
     FocusDecision, query_foreground_app,
 };
 
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_VERSION: &str = env!("VELA_APP_VERSION");
+const APP_BUILD: &str = env!("VELA_APP_BUILD");
 const SESSION_AGENT_MUTEX_NAME: &str = r"Global\VelaWinSessionAgent";
 const DESKTOP_HOST_MUTEX_NAME: &str = r"Local\VelaWinHost";
 const SERVICE_STATE_MAX_AGE_MS: u64 = 15_000;
@@ -1538,7 +1539,7 @@ fn main() -> Result<()> {
             .with_pairing_token(Some(smoke_token))
             .to_json();
         println!(
-            "vela-win {APP_VERSION} smoke OK: host={host_name} display={}x{} qr={qr}",
+            "vela-win {APP_VERSION} (build {APP_BUILD}) smoke OK: host={host_name} display={}x{} qr={qr}",
             disp.width, disp.height
         );
         return Ok(());
@@ -1983,7 +1984,7 @@ fn main() -> Result<()> {
 
 #[cfg(windows)]
 mod windows_shell {
-    use super::{APP_VERSION, SERVICE_STATE_MAX_AGE_MS};
+    use super::{APP_BUILD, APP_VERSION, SERVICE_STATE_MAX_AGE_MS};
     use anyhow::{Context, Result};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
@@ -2069,6 +2070,7 @@ mod windows_shell {
         host_clip_tx: broadcast::Sender<String>,
         status_rx: watch::Receiver<SessionStatusSnapshot>,
         update_check_in_flight: Arc<AtomicBool>,
+        update_check_notify_ui: Arc<AtomicBool>,
         update_install_in_flight: Arc<AtomicBool>,
         pending_update_result: Arc<Mutex<Option<(UpdateCheckOutcome, bool)>>>,
         pending_install_result: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>,
@@ -2210,6 +2212,7 @@ mod windows_shell {
             .to_string();
             HostToUi::StateSnapshot {
                 version: APP_VERSION.to_string(),
+                build: APP_BUILD.to_string(),
                 host_name: id.host_name,
                 lan_ip: id.lan_ip,
                 tailscale_ip: id.ts_ip,
@@ -2281,6 +2284,9 @@ mod windows_shell {
         }
 
         fn trigger_async_update_check(&self, notify_ui: bool) {
+            if notify_ui {
+                self.update_check_notify_ui.store(true, Ordering::SeqCst);
+            }
             if self.update_check_in_flight.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -2290,14 +2296,20 @@ mod windows_shell {
                 .map(|c| c.update_channel)
                 .unwrap_or_default();
             let in_flight = Arc::clone(&self.update_check_in_flight);
+            let notify_flag = Arc::clone(&self.update_check_notify_ui);
             let pending = Arc::clone(&self.pending_update_result);
             let hwnd_raw = self.host_hwnd.get();
             let spawn_res = std::thread::Builder::new()
                 .name("vela-win-updater".to_string())
                 .spawn(move || {
-                    let outcome = updater::check_for_updates(APP_VERSION, channel);
+                    let outcome = updater::check_for_updates_with_build(
+                        APP_VERSION,
+                        Some(APP_BUILD),
+                        channel,
+                    );
+                    let should_notify = notify_flag.swap(false, Ordering::SeqCst) || notify_ui;
                     if let Ok(mut guard) = pending.lock() {
-                        *guard = Some((outcome, notify_ui));
+                        *guard = Some((outcome, should_notify));
                     }
                     in_flight.store(false, Ordering::SeqCst);
                     if hwnd_raw != 0 {
@@ -2313,6 +2325,7 @@ mod windows_shell {
                     }
                 });
             if spawn_res.is_err() {
+                self.update_check_notify_ui.store(false, Ordering::SeqCst);
                 self.update_check_in_flight.store(false, Ordering::SeqCst);
             }
         }
@@ -2338,8 +2351,49 @@ mod windows_shell {
                 UpdateCheckOutcome::Error { .. } => {}
             }
             if notify_ui {
+                let is_zh = self
+                    .config
+                    .read()
+                    .map(|c| c.language != "en")
+                    .unwrap_or(true);
+                let (toast_msg, is_error) = match &outcome {
+                    UpdateCheckOutcome::Available { manifest } => (
+                        if is_zh {
+                            format!(
+                                "发现新版本 Vela v{} (build {})",
+                                manifest.version, manifest.build
+                            )
+                        } else {
+                            format!(
+                                "Vela v{} (build {}) is available",
+                                manifest.version, manifest.build
+                            )
+                        },
+                        false,
+                    ),
+                    UpdateCheckOutcome::UpToDate { current, .. } => (
+                        if is_zh {
+                            format!("当前已是最新版本 v{current} (build {APP_BUILD})")
+                        } else {
+                            format!("Vela is up to date (v{current} · build {APP_BUILD})")
+                        },
+                        false,
+                    ),
+                    UpdateCheckOutcome::Error { message } => (
+                        if is_zh {
+                            format!("检查更新失败: {message}")
+                        } else {
+                            format!("Update check failed: {message}")
+                        },
+                        true,
+                    ),
+                };
                 self.ui_window
                     .send_to_ui(&HostToUi::UpdateResult { outcome });
+                self.ui_window.send_to_ui(&HostToUi::Toast {
+                    message: toast_msg,
+                    is_error,
+                });
             }
             self.ui_window.send_to_ui(&self.build_snapshot());
             let menu_state = self.tray_menu_state();
@@ -2565,7 +2619,20 @@ mod windows_shell {
                         });
                     }
                 }
-                UiToHost::CheckUpdates => {
+                UiToHost::CheckUpdates { channel } => {
+                    if let Some(ch) = channel {
+                        let mut changed = false;
+                        if let Ok(mut guard) = self.config.write()
+                            && guard.update_channel != ch
+                        {
+                            guard.update_channel = ch;
+                            let _ = guard.save_default();
+                            changed = true;
+                        }
+                        if changed {
+                            self.ui_window.send_to_ui(&self.build_snapshot());
+                        }
+                    }
                     self.trigger_async_update_check(true);
                 }
                 UiToHost::InstallUpdate => {
@@ -3058,6 +3125,7 @@ mod windows_shell {
             host_clip_tx,
             status_rx,
             update_check_in_flight: Arc::new(AtomicBool::new(false)),
+            update_check_notify_ui: Arc::new(AtomicBool::new(false)),
             update_install_in_flight: Arc::new(AtomicBool::new(false)),
             pending_update_result: Arc::new(Mutex::new(None)),
             pending_install_result: Arc::new(Mutex::new(None)),
@@ -3351,7 +3419,7 @@ mod windows_shell {
                             WM_VELA_UI_MSG,
                             system_prefers_dark_mode(),
                         );
-                        state.handle_ui_command(UiToHost::CheckUpdates);
+                        state.handle_ui_command(UiToHost::CheckUpdates { channel: None });
                     }
                     CMD_TRAY_QUIT => unsafe {
                         PostQuitMessage(0);

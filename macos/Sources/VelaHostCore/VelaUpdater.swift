@@ -2702,6 +2702,7 @@ public final class VelaUpdateStore: ObservableObject {
     public let isAdHocBuild: Bool
     public let isLocalSignerBuild: Bool
     public let currentVersion: String
+    public let currentBuild: String
 
     private let defaults: UserDefaults
     private let updater: VelaUpdater
@@ -2711,11 +2712,13 @@ public final class VelaUpdateStore: ObservableObject {
     public init(
         defaults: UserDefaults = .standard,
         updater: VelaUpdater = VelaUpdater(),
-        currentVersion: String? = nil
+        currentVersion: String? = nil,
+        currentBuild: String? = nil
     ) {
         self.defaults = defaults
         self.updater = updater
         self.currentVersion = currentVersion ?? VelaUpdater.currentAppVersion()
+        self.currentBuild = currentBuild ?? VelaUpdater.currentAppBuild()
         let stablySigned = updater.isStablySignedApp()
         self.isAdHocBuild = !stablySigned
         self.isLocalSignerBuild = updater.isLocalSignerSigned()
@@ -2788,9 +2791,10 @@ public final class VelaUpdateStore: ObservableObject {
                 self.defaults.set(now.timeIntervalSince1970, forKey: Self.lastCheckKey)
                 self.errorMessage = nil
                 if let rel = result.release {
-                    self.statusMessage = "发现新版本 v\(rel.version)"
+                    let buildSuffix = rel.build.isEmpty ? "" : " (build \(rel.build))"
+                    self.statusMessage = "发现新版本 v\(rel.version)\(buildSuffix)"
                 } else {
-                    self.statusMessage = "已是最新版本 v\(self.currentVersion)"
+                    self.statusMessage = "已是最新版本 v\(self.currentVersion) (build \(self.currentBuild))"
                 }
             } catch {
                 guard let self else { return }
@@ -2866,11 +2870,12 @@ public final class VelaUpdateStore: ObservableObject {
     /// Preview helper for deterministic UI snapshot rendering without touching UserDefaults or network.
     public static func previewInstance(
         version: String = VelaUpdater.defaultVersion,
+        build: String = VelaUpdater.defaultBuild,
         availableRelease: VelaReleaseManifest? = nil,
-        statusMessage: String? = "已是最新版本 v\(VelaUpdater.defaultVersion)"
+        statusMessage: String? = "已是最新版本 v\(VelaUpdater.defaultVersion) (build \(VelaUpdater.defaultBuild))"
     ) -> VelaUpdateStore {
         let suite = UserDefaults(suiteName: "app.vela.preview.\(UUID().uuidString)") ?? .standard
-        let store = VelaUpdateStore(defaults: suite, currentVersion: version)
+        let store = VelaUpdateStore(defaults: suite, currentVersion: version, currentBuild: build)
         store.availableRelease = availableRelease
         store.statusMessage = statusMessage
         store.hasChecked = true
