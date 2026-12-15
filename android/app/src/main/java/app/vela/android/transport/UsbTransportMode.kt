@@ -4,7 +4,7 @@ package app.vela.android.transport
  * User-selectable USB ADB wired transport priority mode.
  *
  * `jniCode` is a cross-boundary ABI contract shared with Rust `vela-ffi` (`android_jni.rs`)
- * and `vela-transport` (`UsbPriorityMode`):
+ * and `vela-transport` (`UsbTransportPriority`):
  * - `0` = `PreferUsb` (AUTO)
  * - `1` = `UsbOnly` (USB_ONLY)
  * - `2` = `PreferLan` (WIRELESS_FIRST)
