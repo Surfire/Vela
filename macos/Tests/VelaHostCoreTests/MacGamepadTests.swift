@@ -159,6 +159,54 @@ final class MacGamepadTests: XCTestCase {
         ])
     }
 
+    func testXboxGipDeviceMatchingAndUnconfiguredDetection() {
+        // Original Xbox One (045e:02d1) exposes vendor-specific FF/47/D0 at the device descriptor level.
+        XCTAssertTrue(MacXboxGipCodec.isSupportedGipDevice(
+            vendorId: 0x045E,
+            productId: 0x02D1,
+            deviceClass: 0xFF,
+            deviceSubClass: 0x47,
+            deviceProtocol: 0xD0
+        ))
+        // Licensed third-party GIP controller declaring FF/47/D0 at device level.
+        XCTAssertTrue(MacXboxGipCodec.isSupportedGipDevice(
+            vendorId: 0x2DC8, // 8BitDo
+            productId: 0x2000,
+            deviceClass: 0xFF,
+            deviceSubClass: 0x47,
+            deviceProtocol: 0xD0
+        ))
+        // Non-GIP composite device (bDeviceClass = 0x00) is auto-configured by macOS and must not be reconfigured.
+        XCTAssertFalse(MacXboxGipCodec.isSupportedGipDevice(
+            vendorId: 0x045E,
+            productId: 0x02D1,
+            deviceClass: 0x00,
+            deviceSubClass: 0x00,
+            deviceProtocol: 0x00
+        ))
+        // Unrelated Microsoft vendor-specific USB device (e.g., dongle/camera) must never be touched.
+        XCTAssertFalse(MacXboxGipCodec.isSupportedGipDevice(
+            vendorId: 0x045E,
+            productId: 0x9999,
+            deviceClass: 0xFF,
+            deviceSubClass: 0x00,
+            deviceProtocol: 0x00
+        ))
+        // Unknown vendor must never be touched.
+        XCTAssertFalse(MacXboxGipCodec.isSupportedGipDevice(
+            vendorId: 0x1234,
+            productId: 0x02D1,
+            deviceClass: 0xFF,
+            deviceSubClass: 0x47,
+            deviceProtocol: 0xD0
+        ))
+
+        // Configuration state check: missing or 0 requires SET_CONFIGURATION; non-zero must be left alone.
+        XCTAssertTrue(MacXboxGipCodec.needsUsbConfiguration(currentConfiguration: nil))
+        XCTAssertTrue(MacXboxGipCodec.needsUsbConfiguration(currentConfiguration: 0))
+        XCTAssertFalse(MacXboxGipCodec.needsUsbConfiguration(currentConfiguration: 1))
+    }
+
     func testXboxGipInputPacketParsingCoversAllButtonsTriggersAndAxes() {
         // Construct a full 18-byte GIP 0x20 input report:
         // byte 4: Start(0x04) | Back(0x08) | A(0x10) | B(0x20) | X(0x40) | Y(0x80) = 0xFC

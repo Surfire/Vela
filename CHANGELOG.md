@@ -5,6 +5,23 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2026-12-15
+
+> **彻底修复 macOS 初版 Xbox One 有线手柄（`045e:02d1`）重新插拔或休眠唤醒后处于未配置状态、无法被 Vela 识别的问题**
+
+### 核心更新（简体中文）
+
+- **macOS Desktop Viewer：自动激活未配置的 Xbox USB GIP 手柄（免驱动即插即用）**
+  - **根因修复**：初版 Xbox One（`045e:02d1`）及部分微软/授权有线 GIP 手柄把 USB 设备类别声明为厂商私有（`bDeviceClass = 0xFF / 0x47 / 0xD0`），在没有第三方内核驱动的 macOS 上重新插拔、换口或休眠唤醒后，系统内核默认不会发送 USB `SET_CONFIGURATION(1)`，导致手柄停留在「未配置」状态且不会生成任何 `IOUSBHostInterface` 子接口，Vela 无法检测到手柄也不弹占用提示。
+  - **自动配置与即插即用**：`MacXboxUsbGipTransport` 现同时监听 `IOUSBHostDevice` 与 `IOUSBHostInterface`；发现受支持的未配置 Xbox GIP 设备（直接读取设备自身 `kUSBCurrentConfiguration`，避免误读上级 USB Hub 属性）时，由 Vela 主动发送 `SET_CONFIGURATION(1)` 并立即释放设备句柄，促使内核立刻创建 `IOUSBHostInterface` 并无缝走通 GIP 唤醒亮灯、低延迟按键/摇杆直通与双马达震动回传。
+  - **冲突提示与自动接管**：若设备级打开被其他程序独占，同样清晰提示占用进程名称并在后台每 2 秒自动重试接管；已配置手柄或非 GIP USB 外设完全零干扰。
+
+### Highlights (English)
+
+- **macOS Desktop Viewer: Auto-Configure Unconfigured Xbox USB GIP Controllers (`045e:02d1` & Licensed GIP)**: Fixed wired vendor-specific Xbox GIP controllers (`bDeviceClass = 0xFF / 0x47 / 0xD0`) failing to appear in Vela after a fresh plug-in, port change, or Mac sleep/wake. Because macOS does not attach `AppleUSBHostCompositeDevice` to driverless `0xFF` devices, they remain unconfigured (`kUSBCurrentConfiguration` absent/0) with zero `IOUSBHostInterface` children. `MacXboxUsbGipTransport` now watches `IOUSBHostDevice` alongside `IOUSBHostInterface`, sends `SET_CONFIGURATION(1)` (`matchInterfaces: true`) to unconfigured GIP controllers (using direct registry reads so parent hubs are never misread), immediately releases the device handle so `IOUSBHostInterface@0` materializes and powers on the controller, and surfaces exclusive-access conflicts with automatic 2s retry.
+
+---
+
 ## [0.7.1] - 2026-12-15
 
 > **修复 Windows 检查更新误弹“设置已保存”与 RC 升级漏检 · 统一 Windows/macOS 完整 RC 版本与 Build 号显示 · 升级双语直出 Release Notes 流水线**

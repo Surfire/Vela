@@ -418,6 +418,37 @@ public enum MacXboxGipCodec {
         return knownGipVendorIds.contains(vendorId)
     }
 
+    /// Returns `true` when an `IOUSBHostDevice` represents a vendor-specific Xbox GIP controller
+    /// (such as original Xbox One `045e:02d1` declaring `bDeviceClass = 0xFF / 0x47 / 0xD0`).
+    ///
+    /// macOS does not attach `AppleUSBHostCompositeDevice` to vendor-specific (`0xFF`) devices
+    /// without a kernel/DriverKit driver, leaving them unconfigured (`kUSBCurrentConfiguration`
+    /// absent or `0`) with zero `IOUSBHostInterface` children until a userspace client sends
+    /// USB `SET_CONFIGURATION(1)`.
+    public static func isSupportedGipDevice(
+        vendorId: UInt16,
+        productId: UInt16,
+        deviceClass: UInt8,
+        deviceSubClass: UInt8,
+        deviceProtocol: UInt8
+    ) -> Bool {
+        guard knownGipVendorIds.contains(vendorId) else { return false }
+        if deviceClass == gipInterfaceClass
+            && deviceSubClass == gipInterfaceSubClass
+            && deviceProtocol == gipInterfaceProtocol {
+            return true
+        }
+        return vendorId == vendorMicrosoft
+            && deviceClass == gipInterfaceClass
+            && knownMicrosoftGipProductIds.contains(productId)
+    }
+
+    /// Returns `true` when a USB device has no active configuration (`kUSBCurrentConfiguration`
+    /// missing or `0`) and therefore needs `SET_CONFIGURATION` before its interfaces appear.
+    public static func needsUsbConfiguration(currentConfiguration: UInt8?) -> Bool {
+        (currentConfiguration ?? 0) == 0
+    }
+
     public static func friendlyProductName(
         vendorId: UInt16,
         productId: UInt16,
