@@ -295,6 +295,7 @@ public final class HostSessionController: @unchecked Sendable {
         }
         let virtualBoundsForDeinit = displayManager.displayID.map { CGDisplayBounds($0) }
         inputEngine.returnAllPulledWindows(virtualBounds: virtualBoundsForDeinit, synchronous: true)
+        inputEngine.reclaimCursorFromVirtualDisplayBeforeTeardown(virtualBounds: virtualBoundsForDeinit)
         displayManager.teardownNow()
         workspaceProfileStore.flush()
 
@@ -585,12 +586,14 @@ public final class HostSessionController: @unchecked Sendable {
             self.clipboardSync?.stopMonitoring()
             self.inputEngine.resetPressedButtons()
             _ = self.capturePipeline?.enqueueStop()
+            let virtualBoundsBeforeTeardown = self.activeVirtualDisplayBounds()
             if self.autoReturnPulledWindows {
                 self.inputEngine.returnAllPulledWindows(
-                    virtualBounds: self.activeVirtualDisplayBounds(),
+                    virtualBounds: virtualBoundsBeforeTeardown,
                     synchronous: true
                 )
             }
+            self.inputEngine.reclaimCursorFromVirtualDisplayBeforeTeardown(virtualBounds: virtualBoundsBeforeTeardown)
             self.displayManager.teardownNow()
             self.inputEngine.clearPreConnectPhysicalFrames()
             self.updateCachedDisplayBounds()
@@ -617,7 +620,9 @@ public final class HostSessionController: @unchecked Sendable {
         cursorTracker.stop()
         cancelWarmPauseTeardown()
         _ = capturePipeline?.enqueueStop()
-        inputEngine.returnAllPulledWindows(virtualBounds: activeVirtualDisplayBounds(), synchronous: true)
+        let virtualBoundsBeforeTeardown = activeVirtualDisplayBounds()
+        inputEngine.returnAllPulledWindows(virtualBounds: virtualBoundsBeforeTeardown, synchronous: true)
+        inputEngine.reclaimCursorFromVirtualDisplayBeforeTeardown(virtualBounds: virtualBoundsBeforeTeardown)
         displayManager.teardownNow()
         inputEngine.clearPreConnectPhysicalFrames()
         updateCachedDisplayBounds()
@@ -649,7 +654,9 @@ public final class HostSessionController: @unchecked Sendable {
         }
         // Synchronously restore pulled windows on axQueue BEFORE tearing down CGVirtualDisplay
         // so CLI Ctrl+C / app exit never strands windows on a vanishing display.
-        inputEngine.returnAllPulledWindows(virtualBounds: activeVirtualDisplayBounds(), synchronous: true)
+        let virtualBoundsBeforeTeardown = activeVirtualDisplayBounds()
+        inputEngine.returnAllPulledWindows(virtualBounds: virtualBoundsBeforeTeardown, synchronous: true)
+        inputEngine.reclaimCursorFromVirtualDisplayBeforeTeardown(virtualBounds: virtualBoundsBeforeTeardown)
         displayManager.teardownNow()
         inputEngine.clearPreConnectPhysicalFrames()
         updateCachedDisplayBounds()
@@ -816,15 +823,17 @@ public final class HostSessionController: @unchecked Sendable {
                 let shouldAutoReturn = self.autoReturnPulledWindows
                 if wasExplicit {
                     VelaDiagnosticLog.log("session", "Client cleanly disconnected: \(remote); tearing down virtual display")
+                    let virtualBoundsBeforeTeardown = self.activeVirtualDisplayBounds()
                     if shouldAutoReturn {
                         print("[vela-host] Client cleanly disconnected: \(remote) (returning pulled windows & tearing down virtual display immediately)")
                         self.inputEngine.returnAllPulledWindows(
-                            virtualBounds: self.activeVirtualDisplayBounds(),
+                            virtualBounds: virtualBoundsBeforeTeardown,
                             synchronous: true
                         )
                     } else {
                         print("[vela-host] Client cleanly disconnected: \(remote) (tearing down virtual display immediately)")
                     }
+                    self.inputEngine.reclaimCursorFromVirtualDisplayBeforeTeardown(virtualBounds: virtualBoundsBeforeTeardown)
                     self.displayManager.teardownNow()
                     self.inputEngine.clearPreConnectPhysicalFrames()
                     self.updateCachedDisplayBounds()
@@ -849,12 +858,14 @@ public final class HostSessionController: @unchecked Sendable {
                         afterSeconds: 20,
                         beforeTeardown: { [weak self] in
                             guard let self else { return }
+                            let virtualBoundsBeforeTeardown = self.activeVirtualDisplayBounds()
                             if self.autoReturnPulledWindows {
                                 self.inputEngine.returnAllPulledWindows(
-                                    virtualBounds: self.activeVirtualDisplayBounds(),
+                                    virtualBounds: virtualBoundsBeforeTeardown,
                                     synchronous: true
                                 )
                             }
+                            self.inputEngine.reclaimCursorFromVirtualDisplayBeforeTeardown(virtualBounds: virtualBoundsBeforeTeardown)
                         },
                         afterTeardown: { [weak self] in
                             self?.inputEngine.clearPreConnectPhysicalFrames()
@@ -2643,6 +2654,9 @@ public final class HostSessionController: @unchecked Sendable {
             let virtualWasOffline = (displayManager.displayID == nil)
             let preConnectFrames: [UInt32: (pid: pid_t, frame: CGRect)]
             if virtualWasOffline && !Self.isScreenLocked() {
+                if let preCursor = CGEvent(source: nil)?.location {
+                    inputEngine.recordPreVirtualCursorPositionIfPhysical(preCursor)
+                }
                 preConnectFrames = WindowOrchestrator.capturePhysicalWindowFrames()
                 if !preConnectFrames.isEmpty {
                     inputEngine.recordPreConnectPhysicalFrames(preConnectFrames)

@@ -274,6 +274,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Idempotent per-window placement ledger preserving clean physical-display return anchors across
     /// repeated or overlapping pull/return operations and reconnect/unlock lifecycles.
     private var placementLedger = WindowPlacementLedger()
+    private var preVirtualCursorPosition: CGPoint?
     /// Per-window generation tokens cancelling overlapping pull/restore delayed timers cleanly.
     public let windowGenerations = WindowOperationGenerationTracker()
     private var virtualCursorPos: CGPoint = .zero
@@ -2948,7 +2949,93 @@ public final class InputAndAXEngine: @unchecked Sendable {
     public func clearPreConnectPhysicalFrames() {
         stateLock.lock()
         placementLedger.clearSessionPhysicalAnchors()
+        preVirtualCursorPosition = nil
         stateLock.unlock()
+    }
+
+    public func recordPreVirtualCursorPositionIfPhysical(_ point: CGPoint, excludingVirtualBounds virtualBounds: CGRect? = nil) {
+        if let vBounds = virtualBounds, vBounds.width > 1, vBounds.height > 1, vBounds.contains(point) {
+            return
+        }
+        stateLock.withLock {
+            preVirtualCursorPosition = point
+        }
+    }
+
+    /// Resolves a Hot-Corner-safe physical landing point when tearing down a virtual display whose
+    /// disappearance would otherwise clamp an orphaned cursor onto a screen corner (for example,
+    /// `.corner` placement at `(maxX-1, maxY-1)` slamming into `wvous-br-corner` Mission Control).
+    /// Returns `nil` when `currentCursor` is already off `virtualBounds` (never disturbs physical mouse).
+    public static func resolveSafeCursorLandingPoint(
+        currentCursor: CGPoint,
+        preVirtualCursor: CGPoint?,
+        virtualBounds: CGRect,
+        physicalDisplayBounds: [CGRect],
+        primaryDisplayBounds: CGRect,
+        cornerMargin: CGFloat = 48
+    ) -> CGPoint? {
+        guard virtualBounds.width > 1, virtualBounds.height > 1 else { return nil }
+        guard virtualBounds.contains(currentCursor) else { return nil }
+
+        func isSafeFromHotCorners(_ pt: CGPoint, in display: CGRect) -> Bool {
+            guard display.width > 1, display.height > 1, display.contains(pt) else { return false }
+            let mx = min(cornerMargin, display.width * 0.25)
+            let my = min(cornerMargin, display.height * 0.25)
+            let nearLeft = (pt.x - display.minX) < mx
+            let nearRight = (display.maxX - pt.x) < mx
+            let nearTop = (pt.y - display.minY) < my
+            let nearBottom = (display.maxY - pt.y) < my
+            return !((nearLeft || nearRight) && (nearTop || nearBottom))
+        }
+
+        if let saved = preVirtualCursor,
+           !virtualBounds.contains(saved),
+           physicalDisplayBounds.contains(where: { isSafeFromHotCorners(saved, in: $0) }) {
+            return saved
+        }
+
+        let targetDisplay: CGRect
+        if primaryDisplayBounds.width > 1 && primaryDisplayBounds.height > 1 && primaryDisplayBounds != virtualBounds {
+            targetDisplay = primaryDisplayBounds
+        } else if let firstPhysical = physicalDisplayBounds.first(where: {
+            $0.width > 1 && $0.height > 1 && $0 != virtualBounds
+        }) {
+            targetDisplay = firstPhysical
+        } else {
+            targetDisplay = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        }
+        return CGPoint(x: floor(targetDisplay.midX), y: floor(targetDisplay.midY))
+    }
+
+    /// Warps the system cursor off a vanishing virtual display onto a Hot-Corner-safe physical
+    /// coordinate BEFORE `CGVirtualDisplay` teardown so macOS WindowServer never clamps an
+    /// orphaned cursor into `(maxX-1, maxY-1)` and misfires Hot Corners (such as Mission Control).
+    public func reclaimCursorFromVirtualDisplayBeforeTeardown(virtualBounds: CGRect?) {
+        guard let vBounds = virtualBounds, vBounds.width > 1, vBounds.height > 1 else { return }
+        guard let currentCursor = CGEvent(source: nil)?.location else { return }
+        let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: vBounds)
+        let savedPreVirtual: CGPoint? = stateLock.withLock { preVirtualCursorPosition }
+        guard let safeLanding = Self.resolveSafeCursorLandingPoint(
+            currentCursor: currentCursor,
+            preVirtualCursor: savedPreVirtual,
+            virtualBounds: vBounds,
+            physicalDisplayBounds: phys.all,
+            primaryDisplayBounds: phys.primary
+        ) else {
+            return
+        }
+        let isIntercepted = stateLock.withLock {
+            syntheticCGEventInterceptorForTest != nil || syntheticEventInterceptorForTest != nil
+        }
+        stateLock.withLock {
+            virtualCursorPos = safeLanding
+        }
+        guard !isIntercepted else { return }
+        CGWarpMouseCursorPosition(safeLanding)
+        VelaDiagnosticLog.log(
+            "display",
+            "Reclaimed cursor off vanishing virtual display to (\(Int(safeLanding.x)),\(Int(safeLanding.y)))"
+        )
     }
 
     public func pulledWindowIds() -> Set<UInt32> {

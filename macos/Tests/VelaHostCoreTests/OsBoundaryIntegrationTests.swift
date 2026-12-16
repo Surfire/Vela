@@ -1045,4 +1045,67 @@ final class OsBoundaryIntegrationTests: XCTestCase {
         let seenAsync = probed.snapshot()
         XCTAssertTrue(seenAsync.contains(pulledWid))
     }
+
+    // MARK: - 7. Regression: Reclaim Cursor Off Vanishing Virtual Display (Avoid Hot Corner / Mission Control)
+
+    func testReclaimCursorLandingPointAvoidsHotCornersOnVirtualDisplayTeardown() {
+        let primary = CGRect(x: 0, y: 0, width: 1800, height: 1169)
+        let topMonitor = CGRect(x: 0, y: -1692, width: 3008, height: 1692)
+        let virtualBounds = CGRect(x: 1800, y: 1169, width: 528, height: 1120)
+        let allPhysicals = [primary, topMonitor]
+
+        // 1. Cursor already on a physical display -> strict no-op (nil).
+        XCTAssertNil(
+            InputAndAXEngine.resolveSafeCursorLandingPoint(
+                currentCursor: CGPoint(x: 755, y: -916),
+                preVirtualCursor: CGPoint(x: 500, y: 500),
+                virtualBounds: virtualBounds,
+                physicalDisplayBounds: allPhysicals,
+                primaryDisplayBounds: primary
+            )
+        )
+
+        // 2. Cursor stranded on corner-placed virtual display with safe pre-virtual cursor on top monitor -> restores it.
+        let cursorOnVirtual = CGPoint(x: 2050, y: 1700)
+        let savedSafe = CGPoint(x: 755, y: -916)
+        XCTAssertEqual(
+            InputAndAXEngine.resolveSafeCursorLandingPoint(
+                currentCursor: cursorOnVirtual,
+                preVirtualCursor: savedSafe,
+                virtualBounds: virtualBounds,
+                physicalDisplayBounds: allPhysicals,
+                primaryDisplayBounds: primary
+            ),
+            savedSafe
+        )
+
+        // 3. Pre-virtual cursor inside bottom-right Hot Corner (1799, 1168) -> rejected, falls back to primary center.
+        let hotCornerLanding = InputAndAXEngine.resolveSafeCursorLandingPoint(
+            currentCursor: cursorOnVirtual,
+            preVirtualCursor: CGPoint(x: 1799, y: 1168),
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: allPhysicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(hotCornerLanding, CGPoint(x: 900, y: 584))
+
+        // 4. Pre-virtual cursor on an unplugged monitor or nil -> falls back cleanly to primary center.
+        let unpluggedLanding = InputAndAXEngine.resolveSafeCursorLandingPoint(
+            currentCursor: cursorOnVirtual,
+            preVirtualCursor: savedSafe,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: [primary],
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(unpluggedLanding, CGPoint(x: 900, y: 584))
+
+        let nilPreLanding = InputAndAXEngine.resolveSafeCursorLandingPoint(
+            currentCursor: cursorOnVirtual,
+            preVirtualCursor: nil,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: allPhysicals,
+            primaryDisplayBounds: primary
+        )
+        XCTAssertEqual(nilPreLanding, CGPoint(x: 900, y: 584))
+    }
 }
