@@ -952,4 +952,97 @@ final class OsBoundaryIntegrationTests: XCTestCase {
             XCTFail("Expected .restore fallback onto primary display, got \(unpluggedReturn)")
         }
     }
+
+    // MARK: - 6. Regression: `returnAllPulledWindows` Must Never Self-Deadlock on `stateLock`
+
+    func testReturnAllPulledWindowsDoesNotDeadlockWithSnapshotProvider() {
+        // Reproduces the v0.7.4-rc.2/rc.3 P0 deadlock where `returnAllPulledWindowsOnAxQueue` held
+        // non-reentrant `stateLock` while invoking `windowInfoSnapshot` (which itself acquires
+        // `stateLock` and performs CoreGraphics IPC), freezing `axQueue` and `workQueue` forever on
+        // client disconnect whenever any pulled/in-flight window was tracked.
+        let primary = CGRect(x: 0, y: 0, width: 1800, height: 1169)
+        let topMonitor = CGRect(x: 0, y: -1692, width: 3008, height: 1692)
+        let virtualBounds = CGRect(x: 42_000, y: 42_000, width: 528, height: 1120)
+        let pulledWid: UInt32 = 910_001
+        let returningWid: UInt32 = 910_002
+        let externalPid: pid_t = ProcessInfo.processInfo.processIdentifier + 909
+        let origFrameA = CGRect(x: 1504, y: -1662, width: 1504, height: 1600)
+        let origFrameB = CGRect(x: 0, y: -1662, width: 1504, height: 1600)
+        let onVirtFrame = CGRect(x: 42_000, y: 42_034, width: 528, height: 1084)
+
+        let engine = InputAndAXEngine(hidIdleProvider: { 10.0 })
+        final class ProbedIdsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ids: [UInt32] = []
+            func append(_ id: UInt32) { lock.withLock { ids.append(id) } }
+            func clear() { lock.withLock { ids.removeAll() } }
+            func snapshot() -> Set<UInt32> { lock.withLock { Set(ids) } }
+        }
+        let probed = ProbedIdsBox()
+
+        engine.windowInfoSnapshotProviderForTest = { [weak engine] wid in
+            // Re-acquiring `stateLock` via `pulledWindowIds()` inside the snapshot provider proves
+            // deterministically that `stateLock` is NEVER held across `windowInfoSnapshot` / CG IPC.
+            _ = engine?.pulledWindowIds()
+            probed.append(wid)
+            if wid == pulledWid {
+                return (pid: externalPid, frame: onVirtFrame)
+            }
+            if wid == returningWid {
+                return (pid: externalPid, frame: onVirtFrame)
+            }
+            return nil
+        }
+
+        // 1. Synchronous returnAll (exact disconnect path: `workQueue -> axQueue.sync`)
+        engine.seedPulledWindowForTest(
+            windowId: pulledWid,
+            pid: externalPid,
+            originalFrame: origFrameA,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: [primary, topMonitor],
+            primaryDisplayBounds: primary
+        )
+        engine.seedInFlightReturnForTest(windowId: returningWid, pid: externalPid, targetFrame: origFrameB)
+
+        let syncDone = expectation(description: "returnAllPulledWindows(synchronous: true) completes without stateLock deadlock")
+        DispatchQueue.global(qos: .userInitiated).async {
+            engine.returnAllPulledWindows(virtualBounds: virtualBounds, synchronous: true)
+            syncDone.fulfill()
+        }
+        wait(for: [syncDone], timeout: 5.0)
+
+        XCTAssertTrue(engine.pulledWindowIds().isEmpty)
+        let seenSync = probed.snapshot()
+        XCTAssertTrue(seenSync.contains(pulledWid), "Sync returnAll must probe live snapshot of tracked pulled window outside stateLock")
+        XCTAssertTrue(seenSync.contains(returningWid), "Sync returnAll must probe live snapshot of in-flight returning window outside stateLock")
+
+        // 2. Async returnAll + direct restoreWindowOnAxQueue must also never re-enter `stateLock`.
+        probed.clear()
+        engine.seedPulledWindowForTest(
+            windowId: pulledWid,
+            pid: externalPid,
+            originalFrame: origFrameA,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: [primary, topMonitor],
+            primaryDisplayBounds: primary
+        )
+
+        let asyncDone = expectation(description: "returnAllPulledWindows(synchronous: false) and restoreWindowOnAxQueue complete without stateLock deadlock")
+        engine.returnAllPulledWindows(virtualBounds: virtualBounds, synchronous: false)
+        engine.testEnqueueOnAxQueue {
+            engine.restoreWindowOnAxQueue(
+                windowId: returningWid,
+                pid: externalPid,
+                originalFrame: origFrameB,
+                virtualBounds: virtualBounds
+            )
+            asyncDone.fulfill()
+        }
+        wait(for: [asyncDone], timeout: 5.0)
+
+        XCTAssertTrue(engine.pulledWindowIds().isEmpty)
+        let seenAsync = probed.snapshot()
+        XCTAssertTrue(seenAsync.contains(pulledWid))
+    }
 }
