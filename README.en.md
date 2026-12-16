@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Turn your Android phone or tablet into a 120Hz native wireless display &amp; remote desktop for Mac and Windows.</strong><br>
-  One shared Rust QUIC / iroh core wrapped in pure native OS shells for Apple Silicon macOS, Windows 11/10, and Android 10+—no black screen, no lock-out, instant portrait/landscape adaptation, 120Hz hardware streaming &amp; true 10-bit HDR PQ on Windows, flicker-free high-bitrate HEVC (with lossless 4:4:4 lock-screen/fallback overlays), native AAudio, mutual Ed25519 mTLS 1.3, macOS/Windows Desktop-to-Desktop Viewer, and biometric remote unlock.
+  One shared Rust QUIC / iroh core wrapped in pure native OS shells for Apple Silicon macOS, Windows 11/10, and Android 10+—no black screen, no lock-out, instant portrait/landscape adaptation, 120Hz hardware streaming &amp; event-driven DXGI / 10-bit HDR PQ on Windows, Touchpad Gestures 2.0, cross-platform hardware &amp; virtual gamepads with rumble, universal CJK/voice IME, USB-C ADB auto-priority &amp; self-heal, unified Ed25519 mTLS 1.3, macOS/Windows Desktop-to-Desktop Viewers, and biometric remote unlock.
 </p>
 
 <p align="center">
@@ -43,20 +43,20 @@
 
 | Scenario | Controller → Host | Capabilities & Operating Conditions | Recommended Channel |
 | :--- | :--- | :--- | :--- |
-| **Phone → PC** | Android 10+ Phone → macOS / Windows | Non-intrusive adaptive virtual display, instant portrait/landscape switching, direct CJK Unicode IME, and biometric lock-screen unlock (Windows virtual display requires MTT VDD / SudoVDA; unlock requires macOS Screen Sharing or Windows `VelaHostService`) | Stable `v0.6.0` GA or `v0.6.1-rc.2` |
-| **Tablet as Wireless Display** | Android 10+ Tablet / Foldable → macOS / Windows | Keeps physical monitors bright while extending at 60/90/120Hz (subject to screen & link bandwidth), with trackpad/mouse capture, stylus pressure/tilt, and optional wired USB-C (`adb reverse`) | Stable `v0.6.0` GA or `v0.6.1-rc.2` |
-| **Desktop → Desktop Viewer** | macOS / Windows → macOS / Windows | Native **Desktop-to-Desktop Viewer** with up to 4 hot-standby hosts, zero-copy hardware decode, low-latency audio, bidirectional clipboard, and live virtual ↔ physical display switching | macOS: `v0.6.0`+; **Windows Viewer: `v0.6.1-rc.2`+** |
+| **Phone → PC** | Android 10+ Phone → macOS / Windows | Non-intrusive adaptive virtual display, instant portrait/landscape switching, Mac-grade Touchpad Gestures 2.0 (preserving edge-back), hardware & on-screen virtual gamepads with rumble, universal CJK/voice IME, and biometric lock-screen unlock (Windows virtual display uses MTT VDD / SudoVDA, gamepads use ViGEmBus, unlock requires macOS Screen Sharing or Windows `VelaHostService`) | **Stable `v0.7.4` GA** |
+| **Tablet as Wireless Display** | Android 10+ Tablet / Foldable → macOS / Windows | Keeps physical monitors bright while extending at 60/90/120Hz (subject to screen & link bandwidth), with Touchpad Gestures 2.0, trackpad/mouse capture, Xbox/PS5/Switch Pro gamepads, stylus pressure/tilt, and USB-C plug-in auto-switch (`adb reverse`) | **Stable `v0.7.4` GA** |
+| **Desktop → Desktop Viewer** | macOS / Windows → macOS / Windows | Native **Desktop-to-Desktop Viewer** with up to 4 hot-standby hosts, zero-copy hardware decode, low-latency audio, bidirectional clipboard, automatic macOS keep-awake, driverless macOS Xbox One USB GIP gamepad passthrough, and live virtual ↔ physical display switching | **Stable `v0.7.4` GA (macOS & Windows built-in)** |
 
-- **Release Channels**: [**Stable (`v0.6.0` GA)**](https://github.com/Surfire/Vela/releases/latest) ships macOS/Windows Hosts, Android Client, multi-host hot switching, and the macOS Desktop Viewer; [**Prerelease (`v0.6.1-rc.2`)**](https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2) adds the **native Windows Desktop Viewer**, one-time rotating QR pairing tokens with privacy mask, single-seat input & backpressure IDR hardening, and cross-platform WCAG AA contrast compliance.
+- **Release Channels**: [**Stable (`v0.7.4` GA)**](https://github.com/Surfire/Vela/releases/latest) ships both macOS and Windows Hosts + native Desktop Viewers, Android Touchpad Gestures 2.0, cross-platform hardware & virtual gamepads with rumble, USB-C ADB auto-priority/self-heal, universal CJK/voice IME, and unified Ed25519 identity; switch to the [**Prerelease / RC Channel**](https://github.com/Surfire/Vela/releases) in-app anytime for early-access builds.
 
 | Workflow | What Vela Does Immediately |
 | :--- | :--- |
-| **1-Tap LAN Discovery & QR Pairing** | Automatic mDNS (`_vela._udp`) host discovery + privacy-masked one-time QR pairing, with instant multi-host switching across Macs and Windows PCs |
-| **Wired USB-C Ultra-Low Latency** | Optional `adb reverse tcp:47891 tcp:47890` wired tunnel saturates high-framerate low-latency streaming with zero Wi-Fi jitter |
+| **1-Tap LAN Discovery & QR Pairing** | Automatic mDNS (`_vela._udp`) host discovery + privacy-masked one-time QR pairing, unified cross-transport Ed25519 identity, and instant multi-host switching across Macs and Windows PCs |
+| **Wired USB-C Ultra-Low Latency** | Defaults to **Prefer USB** (plus **USB Only** & **Wireless First**) with plug-in auto-switch, 4 MiB bridge buffers, `<5ms` EOF fail-fast, and automatic host `adb reverse tcp:47891 tcp:47891` self-heal |
 | **Off-LAN Access Without VPN Conflict** | Transparently reuses existing **Tailscale / FlClash TUN** setups and races built-in **iroh P2P** NAT traversal via Happy Eyeballs |
-| **Non-Intrusive Virtual Display** | Dynamic virtual monitor on Mac (`CGVirtualDisplay`) and Windows (`MTT VDD` / `SudoVDA`); physical screens stay bright, rotation resizes in place, and new windows follow your active display |
-| **Biometric Remote Unlock** | Unlocks sleeping Macs via pure-Rust Apple RFB 3.889 4096-bit DH and locked Windows PCs via `VelaHostService` `SendSAS` + Winlogon hardware scancodes |
-| **Zero-Garble CJK Input & Stylus** | Sentinel-buffered Android `InputConnection` + native UTF-16 Unicode injection (no clipboard pollution), 120Hz local cursor, full stylus pressure/tilt, and terminal-safe voice capsules |
+| **Non-Intrusive Virtual Display** | Dynamic virtual monitor on Mac (`CGVirtualDisplay`) and Windows (`MTT VDD` / `SudoVDA`); physical screens stay bright, rotation resizes in place, new windows follow, and disconnect returns windows idempotently |
+| **Biometric Remote Unlock** | Unlocks sleeping Macs via pure-Rust Apple RFB 3.889 4096-bit DH (12-byte banner race) and locked Windows PCs via `VelaHostService` `SendSAS` + Winlogon hardware scancodes |
+| **Universal CJK/Voice IME, Gestures 2.0 & Gamepads** | Rolling-sentinel + standard `updateSelection` echo works cleanly across Metasequoia, WeType, Sogou, Jovi, and Gboard (zero double-backspace or clipboard pollution), alongside 3 Touchpad Gestures 2.0 presets, Xbox/PS5/Switch Pro & virtual gamepads with rumble, and stylus tilt/pressure |
 
 ---
 
@@ -71,10 +71,10 @@
 - **Fluid Motion**: Hardware HEVC (8/10-bit, 60/90/120Hz) via `VideoToolbox` (`MaxFrameDelayCount=0`) on macOS and 3-slot GPU ring `NVENC` / Media Foundation with HLSL `FP16 → 10-bit HDR PQ (BT.2020)` (230+ fps on RTX 4070 Ti SUPER) on Windows, decoded directly onto `SurfaceView` via `dlopen` zero-GC Android NDK `AMediaCodec` with native `dlopen("libaaudio.so")` audio and `baseline.prof`.
 - **Flicker-Free Color Accuracy & Lock-Screen Still Frames**: Active desktop sessions stream continuously over high-bitrate hardware HEVC (with calibrated BT.709 Studio-Range on Windows) for zero layer-swap flicker, while Winlogon lock-screen previews and Java fallback decoding automatically present crisp lossless still overlays (`BitmapOverlay`).
 
-### 03 · Zero-Garble CJK IME & Pro Peripherals
-- **Universal Android IME Compatibility**: Sentinel-buffered native `InputConnection` with 120Hz local composition preview works reliably across Gboard, Sogou, WeChat, and Jovi IMEs without dropped characters or broken empty-buffer backspaces.
+### 03 · Universal CJK/Voice IME, Touchpad Gestures 2.0 & Cross-Platform Gamepads
+- **Universal Android IME Compatibility**: Rolling zero-width sentinel pool + standard `InputMethodManager.updateSelection(...)` selection echoes with 120Hz local composition preview work cleanly across Metasequoia (MSIME), WeType, Sogou, Jovi, and Gboard—eliminating dropped characters, broken empty-buffer backspaces, and voice-input first-backspace double deletes.
 - **Direct UTF-16 Unicode Injection**: 3-tier macOS pipeline (`AXSelectedText → CGEventKeyboardSetUnicodeString → TransientType` atomic clipboard) and native Windows `SendInput(KEYEVENTF_UNICODE)` with terminal/IDE detection, Bracketed Paste (`\x1b[200~...\x1b[201~`), and terminal-safe voice preview capsules (never auto-appending Enter).
-- **120Hz Local Cursor & Stylus**: Dedicated binary fast-input (`0x05`) and delta cursor (`0x06`, FNV-1a dedup + 32-slot LRU cache) channels, plus Android `TOOL_TYPE_STYLUS` pressure, tilt, hover, and eraser mapping.
+- **Touchpad Gestures 2.0, Gamepads & Stylus**: 3 switchable Mac-grade gesture presets preserving Android 10+ edge-back gestures; Xbox / PlayStation DualSense & DS4 / Switch Pro hardware controllers, driverless macOS Xbox One USB GIP passthrough, Android on-screen virtual gamepads with dual-motor rumble (Windows `ViGEmBus`); plus 120Hz delta cursors (`0x06`) and full `TOOL_TYPE_STYLUS` pressure/tilt/hover/eraser mapping.
 
 ### 04 · Biometric Lock-Screen Unlock (Mac & Windows)
 - **macOS**: Built-in pure-Rust Apple RFB 3.8 / 3.889 (Security Type 30 4096-bit DH) with 30s display-wake assertion and zero-CPU keepalive so `screensharingd` never re-locks on handoff.
@@ -86,7 +86,7 @@
 - Races LAN mDNS, USB-C `adb reverse`, Tailscale, and `iroh` P2P automatically via Happy Eyeballs—**never embedding a conflicting VPN that steals Android's single `VpnService` slot**.
 
 ### 06 · Multi-Host Management & Desktop-to-Desktop Productivity Loop
-- Manage and switch between up to 4 paired Macs and Windows PCs (`VelaHostStore`) with **native Desktop-to-Desktop Viewers on both macOS and Windows (`v0.6.1-rc.2`+)** — macOS via `VTDecompressionSession + IOSurface`, Windows via Media Foundation `DXVA/D3D11` zero-copy decode + WASAPI Opus/PCM16 + 1:1 `WindowsNative` keymap — plus per-device `WorkspaceProfileStore`.
+- Manage and switch between up to 4 paired Macs and Windows PCs (`VelaHostStore`) with **native Desktop-to-Desktop Viewers built into both macOS and Windows** — macOS via `VTDecompressionSession + IOSurface` (+ automatic keep-awake & driverless Xbox USB GIP), Windows via Media Foundation `DXVA/D3D11` zero-copy decode + WASAPI Opus/PCM16 + 1:1 `WindowsNative` keymap — plus per-device `WorkspaceProfileStore`.
 - Includes low-latency system audio (macOS SCK / Windows WASAPI → native Android AAudio), opt-in bidirectional Virtual Mic (`0x08`), anti-loop clipboard sync, SHA-256-verified file transfer, Ed25519-signed Stable/RC updates with 3-tier CDN/mirror fallback, macOS persistent local signing (`setup-local-signing.sh` to preserve TCC permissions across updates), and unified Vela Design Language 2.0 (Abyssal Teal).
 
 ---
@@ -118,14 +118,14 @@ Download verified binaries (with `SHA256SUMS.txt`) from [GitHub Releases](https:
 - Open Vela from the menu bar and grant **Screen Recording** and **Accessibility** (optionally enable macOS **Screen Sharing** for biometric lock-screen unlock).
 
 ### 2. Windows Host & Desktop Viewer (Windows 11 / 10 2004+ · x64)
-- **Installer (Recommended)**: Download **`Vela-0.6.1-win64-setup.exe`** from [GitHub Releases](https://github.com/Surfire/Vela/releases/latest) (or [`v0.6.1-rc.2`](https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2) for the built-in Windows Desktop Viewer) — per-user by default, with optional **`VelaHostService`** installation (for Winlogon unlock & UAC control) and a link to install the Virtual Display Driver.
+- **Installer (Recommended)**: Download **`Vela-0.7.4-win64-setup.exe`** from [GitHub Releases](https://github.com/Surfire/Vela/releases/latest) — per-user by default, with optional **`VelaHostService`** installation (for Winlogon unlock & UAC control) and a link to install the Virtual Display Driver.
 - **Portable ZIP**: **`Vela-windows-x64-portable.zip`** — unzip and run with zero registry footprint.
-- **Desktop-to-Desktop Viewer (`v0.6.1-rc.2`+)**: Open "Control Other PCs" in the sidebar, use the tray menu, or launch with `--viewer` to control up to 4 hot-standby Windows or macOS hosts.
-- **Adaptive Virtual Display (Recommended)**: Install an open-source driver such as [Virtual Display Driver (MTT VDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) or SudoVDA; Vela auto-detects it for dynamic Mac-like virtual screens.
+- **Desktop-to-Desktop Viewer (Built into Stable GA)**: Open "Control Other PCs" in the sidebar, use the tray menu, or launch with `--viewer` to control up to 4 hot-standby Windows or macOS hosts.
+- **Adaptive Virtual Display & Gamepads (Optional)**: Install [Virtual Display Driver (MTT VDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) or SudoVDA for dynamic Mac-like virtual screens, and install `ViGEmBus` for cross-platform gamepad injection & rumble.
 
 ### 3. Android Client (Android 10+ · `arm64-v8a`)
 1. Install **`Vela-android-arm64.apk`** on any Android 10+ phone, tablet, or foldable.
-2. Tap a LAN-discovered computer or scan the host QR code to pair; optionally run `adb reverse tcp:47891 tcp:47890` over USB-C for wired low-latency streaming.
+2. Tap a LAN-discovered computer or scan the host QR code to pair. Android defaults to **Prefer USB** (with plug-in auto-switch and **USB Only** mode); hosts with `adb` installed automatically configure and self-heal `adb reverse tcp:47891 tcp:47891` (only run manually if your host lacks `adb` on `PATH`).
 
 ---
 

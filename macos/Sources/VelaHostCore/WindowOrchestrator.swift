@@ -98,6 +98,16 @@ public struct WindowPlacementLedger: Sendable {
         Set(pulledFrames.keys)
     }
 
+    /// Returns all window IDs whose live snapshots `beginReturnAll` will inspect so callers can
+    /// query CoreGraphics/WindowServer IPC strictly outside `stateLock`.
+    public func trackedWindowIdsForReturnAll(includeInFlightReturns: Bool) -> Set<UInt32> {
+        var ids = Set(pulledFrames.keys)
+        if includeInFlightReturns {
+            ids.formUnion(returningStates.keys)
+        }
+        return ids
+    }
+
     /// Returns tracked pulled window IDs excluding any window owned by `excludedPid` (e.g. VelaHost's own PID).
     public func pulledWindowIds(excludingPid excludedPid: pid_t) -> Set<UInt32> {
         Set(pulledFrames.compactMap { windowId, entry in

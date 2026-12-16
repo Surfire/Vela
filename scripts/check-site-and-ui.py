@@ -51,6 +51,14 @@ FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"releases/download/v0\.6\.0/"),
     ),
     (
+        "stale v0.6.1-rc reference",
+        re.compile(r"v0\.6\.1-rc\.\d+|Vela-0\.6\.1-[A-Za-z0-9._-]+"),
+    ),
+    (
+        "wrong USB ADB reverse port (must be tcp:47891 tcp:47891, not tcp:47890)",
+        re.compile(r"adb\s+reverse\s+tcp:47891\s+tcp:47890"),
+    ),
+    (
         "forbidden 1120 B QUIC MTU claim",
         re.compile(r"(?:\b1120\s*B\b|\bMTU\s*1120\b|queue_hevc_stream\([^)\n]*\b1120\b)", re.IGNORECASE),
     ),

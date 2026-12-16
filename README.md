@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>把手机和平板，变成 Mac 与 Windows 的 120Hz 原生无线副屏与远程桌面。</strong><br>
-  共享自研 Rust QUIC / iroh 传输核，原生覆盖 Apple Silicon macOS、Windows 11/10 与 Android 10+：不黑屏、不锁屏、横竖屏自适应、真 120Hz 硬编硬解与 Windows 10-bit HDR PQ、高码率零闪烁画质（锁屏/兼容 4:4:4 静态叠层）、原生 AAudio、国产中文输入法零吞字、双向 Ed25519 mTLS 1.3、macOS/Windows 桌面互控 Viewer 与刷指纹远程解锁。
+  共享自研 Rust QUIC / iroh 传输核，原生覆盖 Apple Silicon macOS、Windows 11/10 与 Android 10+：不黑屏、不锁屏、横竖屏自适应、真 120Hz 硬编硬解与 Windows 事件驱动 DXGI / 10-bit HDR PQ、触控板手势 2.0、全平台实体与虚拟手柄双马达震动、全输入法中文/语音零误删、USB-C ADB 自动优先与自愈、跨通道统一 Ed25519 mTLS 1.3、macOS/Windows 桌面互控 Viewer 与刷指纹远程解锁。
 </p>
 
 <p align="center">
@@ -43,20 +43,20 @@
 
 | 使用场景 | 控制端 → 被控端 | 核心能力与适用条件 | 推荐版本通道 |
 | :--- | :--- | :--- | :--- |
-| **手机控电脑** | Android 10+ 手机 → macOS / Windows | 默认按手机比例生成不黑屏虚拟副屏、横竖屏原位切换、国产中文输入法直注与刷指纹远程解锁；Windows 虚拟屏需搭配 MTT VDD / SudoVDA，锁屏解锁需按需开启 macOS 屏幕共享或 Windows `VelaHostService` | Stable `v0.6.0` GA 或 `v0.6.1-rc.2` |
-| **平板当副屏** | Android 10+ 平板/折叠屏 → macOS / Windows | 实体主屏全程亮屏，平板作为 60/90/120Hz 无线扩展副屏（实际帧率视屏幕与链路而定），支持触控板、硬件键鼠、手写笔压感倾角与 USB-C 有线直连（`adb reverse`） | Stable `v0.6.0` GA 或 `v0.6.1-rc.2` |
-| **电脑控电脑** | macOS / Windows → macOS / Windows | 内置原生 **Desktop-to-Desktop Viewer**，支持最多 4 台热待机主机秒切、硬件解码零拷贝渲染、低延迟音频、双向剪贴板与虚拟屏 ↔ 实体屏热切换 | macOS：`v0.6.0`+；**Windows 桌面客户端：`v0.6.1-rc.2`+** |
+| **手机控电脑** | Android 10+ 手机 → macOS / Windows | 默认按手机比例生成不黑屏虚拟副屏、横竖屏原位切换、Mac 级触控板手势 2.0（完整归还边缘返回）、屏幕虚拟/实体手柄双马达震动、全输入法中文与语音零误删、刷指纹远程解锁；Windows 虚拟屏需搭配 MTT VDD / SudoVDA、手柄需安装 ViGEmBus，锁屏解锁需按需开启 macOS 屏幕共享或 Windows `VelaHostService` | **Stable `v0.7.4` GA** |
+| **平板当副屏** | Android 10+ 平板/折叠屏 → macOS / Windows | 实体主屏全程亮屏，平板作为 60/90/120Hz 无线扩展副屏（实际帧率视屏幕与链路而定），支持触控板手势 2.0、硬件键鼠、Xbox/PS5/Switch Pro 手柄直通、手写笔压感倾角与 USB-C 插线自动切有线（`adb reverse`） | **Stable `v0.7.4` GA** |
+| **电脑控电脑** | macOS / Windows → macOS / Windows | 内置原生 **Desktop-to-Desktop Viewer**，支持最多 4 台热待机主机秒切、硬件解码零拷贝渲染、低延迟音频、双向剪贴板、macOS 观看器防熄屏与免驱 Xbox One USB GIP 手柄透传、虚拟屏 ↔ 实体屏热切换 | **Stable `v0.7.4` GA（双端全内置）** |
 
-- **发布通道说明**：[**Stable 正式版（`v0.6.0` GA）**](https://github.com/Surfire/Vela/releases/latest) 提供完整三端宿主/客户端与 macOS Desktop Viewer；[**Prerelease 候选版（`v0.6.1-rc.2`）**](https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2) 新增 **Windows 原生桌面客户端**、一次性配对码自动轮换与隐私遮罩、单席位输入与背压 IDR 加固及全端 WCAG AA 视觉升级。
+- **发布通道说明**：[**Stable 正式版（`v0.7.4` GA）**](https://github.com/Surfire/Vela/releases/latest) 已完整包含 macOS / Windows 原生宿主与桌面互控 Viewer、Android 触控板手势 2.0、全平台实体/虚拟手柄双马达震动、USB-C ADB 自动优先/插线自切与规则自愈、全输入法语音退格滚动哨兵及跨通道统一 Ed25519 身份；应用内亦支持随时切入 [**Prerelease / RC 预览通道**](https://github.com/Surfire/Vela/releases) 抢先体验新特性。
 
 | 常用工作流 | Vela 立刻为你搞定 |
 | :--- | :--- |
-| **同 Wi-Fi / 扫码秒连** | mDNS（`_vela._udp`）自动发现局域网内的 Mac 与 Windows，支持隐私遮蔽一次性二维码配对与首页多主机一键切换 |
-| **插上 USB-C 极限低延迟** | 支持 `adb reverse tcp:47891 tcp:47890` 有线直连，无需复杂网络配置即可跑满高帧率低延迟 |
+| **同 Wi-Fi / 扫码秒连** | mDNS（`_vela._udp`）自动发现局域网内的 Mac 与 Windows，支持隐私遮蔽一次性二维码配对、跨网统一 Ed25519 身份与首页多主机一键切换 |
+| **插上 USB-C 极限低延迟** | 默认「优先 USB」（另有「仅 USB / 优先无线」），支持插线自动切换与 4 MiB 缓冲 / `<5ms` EOF 快速失败；电脑已装 `adb` 时宿主自动配置并周期自愈 `adb reverse tcp:47891 tcp:47891` |
 | **外出远程连回家** | 自动透明复用你已有的 **Tailscale / FlClash TUN**，并内置 **iroh P2P** 公网打洞与 Happy Eyeballs 并发竞速 |
-| **当无线副屏 & 旋转秒切** | Mac（`CGVirtualDisplay`）与 Windows（`MTT VDD` / `SudoVDA`）实体屏不黑屏，横竖屏原位无缝切换，新开窗口智能跟随 |
-| **锁屏状态刷指纹解锁** | Mac 走纯 Rust Apple RFB 3.889 4096-bit DH，Windows 走 `VelaHostService` 原生 `SendSAS` + Winlogon 硬件扫描码直输 |
-| **手机/平板中文输入与外设** | 哨兵缓冲原生输入法 + UTF-16 Unicode 直注不污染剪贴板；支持 120Hz 独立本地光标、手写笔压感倾角、终端安全语音预览胶囊 |
+| **当无线副屏 & 旋转秒切** | Mac（`CGVirtualDisplay`）与 Windows（`MTT VDD` / `SudoVDA`）实体屏不黑屏，横竖屏原位无缝切换，新开窗口智能跟随、断开幂等精确归位 |
+| **锁屏状态刷指纹解锁** | Mac 走纯 Rust Apple RFB 3.889 4096-bit DH（12 字节 Banner 实测竞速），Windows 走 `VelaHostService` 原生 `SendSAS` + Winlogon 硬件扫描码直输 |
+| **中文语音输入、手势 2.0 与手柄** | 滚动哨兵 + 标准 `updateSelection` 选区回声兼容水杉/微信/搜狗/Jovi/Gboard（零退格双删、零剪贴板污染）；3 套无国产 ROM 冲突触控板手势；Xbox/PS5/Switch Pro 实体与屏幕虚拟手柄 + 双马达震动 |
 
 ---
 
@@ -71,10 +71,10 @@
 - **运动态极限丝滑**：macOS `ScreenCaptureKit + VideoToolbox`（`MaxFrameDelayCount=0`）、Windows `DXGI/WGC + NVENC / Media Foundation` 3 槽无锁 GPU 环与 HLSL `FP16 → 10-bit HDR PQ (BT.2020)`（RTX 4070 Ti SUPER 实测 230+ fps），Android 端基于 `dlopen` 零 GC NDK `AMediaCodec` 直出 `SurfaceView` 并搭配原生 `dlopen("libaaudio.so")` 低延迟音频与 `baseline.prof`，告别软件解码发烫。
 - **高码率零闪烁 + 锁屏/兼容静态帧**：桌面流统一采用高码率硬件 HEVC 直出并校准 Windows BT.709 Studio-Range 色彩矩阵，彻底消除静/动态切层闪烁；在 Windows 锁屏安全桌面与非 NDK 兼容解码路径自动提供高清 4:4:4 静态帧（`BitmapOverlay`）。
 
-### 03 · 国产中文输入法零吞字 & 专业外设满血支持
-- **全输入法兼容**：Android 端采用带哨兵缓冲区的原生 `InputConnection` + 120Hz 本地拼音组字预览，彻底解决搜狗、微信输入法、vivo Jovi、Gboard 吞字与空缓冲退格失效问题。
+### 03 · 全输入法中文/语音零误删、触控板手势 2.0 & 全平台手柄震动
+- **全输入法兼容**：Android 端采用滚动零宽哨兵池 + 标准 `InputMethodManager.updateSelection(...)` 选区回声与 120Hz 本地拼音组字预览，原生兼容水杉（Metasequoia）、微信输入法、搜狗、vivo Jovi 与 Gboard，彻底根治中文吞字、空缓冲退格失效及语音上屏首次退格连删 2 字问题。
 - **零剪贴板污染直注**：macOS 端采用 **Tier 1 `AXSelectedText` → Tier 2 `CGEventKeyboardSetUnicodeString` → Tier 3 `TransientType` 原子剪贴板**；Windows 端采用原生 `SendInput(KEYEVENTF_UNICODE)` 直注并自动检测 21 款终端/IDE，终端内支持安全语音预览胶囊（绝不自动补发回车）与 Bracketed Paste（`\x1b[200~...\x1b[201~`）。
-- **120Hz 本地光标 & 手写笔**：独立二进制快输入通道（`0x05`）与增量光标通道（`0x06`，FNV-1a 去重 + 32 槽 LRU 缓存）；完整映射 Android `TOOL_TYPE_STYLUS` 压感、倾角、悬停与橡皮擦。
+- **Mac 级触控板手势 2.0、手柄直通与手写笔**：提供「苹果原生三指 / 修饰锚点（长按震动确认）/ 单手极简」三套手势方案且完整归还系统侧边返回；支持 Xbox / PlayStation DualSense & DS4 / Switch Pro 实体手柄、macOS 免驱 Xbox One USB GIP 透传、Android 屏幕虚拟手柄与双马达震动回传（Windows 经 `ViGEmBus` 注入）；同时配备独立快输入（`0x05`）、120Hz 增量光标（`0x06`）与手写笔压感倾角。
 
 ### 04 · 刷指纹一键远程解锁 Mac & Windows
 - **macOS 远程解锁**：内置纯 Rust Apple RFB 3.8 / 3.889（Security Type 30 4096-bit DH 加密），自动唤醒睡眠屏幕并静默保活防系统回锁，解锁后无缝切回 120Hz 虚拟副屏。
@@ -86,7 +86,7 @@
 - 支持同 Wi-Fi mDNS、USB-C `adb reverse`、Tailscale 与 `iroh` P2P 公网打洞自动 Happy Eyeballs 并发竞速，**绝不内嵌 VPN 抢占 Android 唯一的 `VpnService` 通道**。
 
 ### 06 · 多主机管理 & 桌面互控完整生产力闭环
-- 首页 `VelaHostStore` 支持同时保存并秒切多台 Mac 与 Windows 主机（自动区分 OS 图标与锁屏策略）；**macOS 与 Windows（`v0.6.1-rc.2`+）均内置原生 Desktop-to-Desktop Viewer**（macOS 走 `VTDecompressionSession + IOSurface`，Windows 走 Media Foundation `DXVA/D3D11` 零拷贝硬解 + `WASAPI` Opus/PCM16 + 1:1 `WindowsNative` 键位直通，均支持最多 4 台热待机秒切）以及按设备记忆布局的 `WorkspaceProfileStore`。
+- 首页 `VelaHostStore` 支持同时保存并秒切多台 Mac 与 Windows 主机（自动区分 OS 图标与锁屏策略）；**macOS 与 Windows 均已内置原生 Desktop-to-Desktop Viewer**（macOS 走 `VTDecompressionSession + IOSurface` + 串流防熄屏 + 免驱 Xbox USB GIP，Windows 走 Media Foundation `DXVA/D3D11` 零拷贝硬解 + `WASAPI` Opus/PCM16 + 1:1 `WindowsNative` 键位直通，均支持最多 4 台热待机秒切）以及按设备记忆布局的 `WorkspaceProfileStore`。
 - 完整支持低延迟系统音频回传（macOS SCK / Windows WASAPI → Android 原生 AAudio）、按需双向虚拟麦克风（`0x08`）、防回环双向剪贴板同步、SHA-256 校验文件互传、三端 Ed25519 验签国内加速更新（直连 GitHub → jsDelivr CDN → 镜像代理，Stable / RC 双通道）、macOS 本地持久签名（更新免重授 TCC 权限）与 Vela Design Language 2.0 四端 Abyssal Teal 统一视觉。
 
 ---
@@ -118,17 +118,17 @@
 - 点击菜单栏 Vela 帆船图标，按引导开启「屏幕录制」与「辅助功能」（如需锁屏远程解锁，按需开启系统「屏幕共享」）。
 
 ### 2. Windows 宿主与桌面客户端（Windows 11 / 10 2004+ · x64）
-- **安装版（推荐）**：前往 [GitHub Releases](https://github.com/Surfire/Vela/releases/latest)（或体验含 Windows 桌面客户端的 [`v0.6.1-rc.2`](https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2)）下载 **`Vela-0.6.1-win64-setup.exe`** —— 默认免管理员安装，安装向导支持勾选安装 **`VelaHostService` 系统服务**（用于远程锁屏解锁与 UAC 管理员窗口控制）以及一键打开虚拟显示器驱动下载页。
+- **安装版（推荐）**：前往 [GitHub Releases](https://github.com/Surfire/Vela/releases/latest) 下载 **`Vela-0.7.4-win64-setup.exe`** —— 默认免管理员安装，安装向导支持勾选安装 **`VelaHostService` 系统服务**（用于远程锁屏解锁与 UAC 管理员窗口控制）以及一键打开虚拟显示器驱动下载页。
 - **便携版**：下载 **`Vela-windows-x64-portable.zip`** —— 解压即用，零注册表残留。
-- **桌面互控客户端（`v0.6.1-rc.2`+）**：安装后可在主界面侧边栏点击「控制其他电脑」或通过托盘菜单 / `--viewer` 启动 Windows 原生桌面客户端，直连其他 Windows 或 Mac 主机（最多 4 台热待机）。
-- **启用自适应虚拟副屏（推荐）**：安装开源虚拟显示器驱动（如 [Virtual Display Driver / MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 或 SudoVDA）后，Vela 会自动检测并启用与 Mac 同款的动态虚拟副屏与旋转秒切。
+- **桌面互控客户端（内置于正式版）**：安装后可在主界面侧边栏点击「控制其他电脑」或通过托盘菜单 / `--viewer` 启动 Windows 原生桌面客户端，直连其他 Windows 或 Mac 主机（最多 4 台热待机）。
+- **启用自适应虚拟副屏与手柄（可选推荐）**：安装开源虚拟显示器驱动（如 [Virtual Display Driver / MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 或 SudoVDA）即可获得 Mac 同款动态虚拟副屏；安装开源 `ViGEmBus` 驱动即可支持跨平台手柄与双马达震动。
 
 ### 3. Android 客户端（Android 10+ · `arm64-v8a`）
 1. 下载安装 **`Vela-android-arm64.apk`**（支持手机、平板与折叠屏）。
 2. 同 Wi-Fi 下直接点击「局域网发现的电脑」或扫描桌面端二维码即可配对；可同时配对多台 Mac 与 Windows 主机并在首页一键切换。
-3. 如需 USB-C 有线极速隧道，电脑连接手机后执行：
+3. **USB-C 有线极速隧道**：手机默认开启「优先 USB」（支持插线自动切换与「仅 USB」模式）；当 Mac / Windows 已安装 `adb` 时，Vela 宿主会自动配置并周期自愈转发规则。如需手动执行：
    ```sh
-   adb reverse tcp:47891 tcp:47890
+   adb reverse tcp:47891 tcp:47891
    ```
 
 ---

@@ -5,6 +5,38 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.4] - 2026-12-16
+
+> **根治 USB 有线（ADB）60–90 秒假死断连与规则自愈 · 修复 Android 语音输入首次退格误删 2 字符 · 根治 macOS 断连归还窗口 `stateLock` 自死锁 · 全端四层 L1–L4 抗回归质量门禁与 `v0.7.4` 官网焕新（正式版）**
+
+### 核心更新（简体中文）
+
+- **USB 有线（ADB）稳态、规则自愈与 Windows 服务模式零密钥冲突**
+  - **4 MiB 桥接缓冲 + TCP Keepalive + 4 秒写超时 + `<5ms` EOF 快速失败**：为服务端/客户端 USB 桥接内部 Socket 升级 4 MiB 收发缓冲、跨平台 Keepalive（`5s / 2s`）及 `4s` 写超时，并在握手期监听 `eof_notify()`，根治高码率 60–90 秒假死与死隧道干等 5 秒超时的问题。
+  - **跨平台 `adb reverse --list` 周期自愈 + Windows 托盘用户态托管 ADB**：macOS 与 Windows `UsbAdbBridgeWatcher` 每次轮询校验真实 `reverse --list` 规则，掉线秒级重建；Windows 服务模式改由交互桌面伴生进程统一托管 `adb.exe`，彻底杜绝 `LocalSystem` 抢占 `adb server` 与 `adbkey` 冲突。
+  - **Android 真实 EOF 探活与清晰排障**：`probeBridgeSocketAlive` 过滤「`adbd` 秒接但 PC 端已死」的半开假活端口，明确区分 `Connection refused` 与桥接 EOF/超时提示并防手动连点重连抖动。
+- **Android Client（`VelaImeBridge`）：彻底根治语音输入上屏后首次退格误删 2 个字符**
+  - 将静态 2 字符哨兵升级为**滚动零宽哨兵池（默认 16 / 下限 1 / 上限 256，自动换长重填）**，补齐标准 `InputMethodManager.updateSelection(...)` 选区回声与嵌套 `beginBatchEdit`/`endBatchEdit` 同步，彻底解决水杉输入法（Metasequoia IME）等编辑器委托退格类输入法在 500ms 后二次补删的问题，同时保留 Emoji `\u200D` 与失焦丢弃未上屏拼音。
+- **macOS Host（`InputAndAXEngine`）：根治断连归还窗口 `stateLock` 自死锁与多屏归位加固**
+  - **根因修复**：修复 `returnAllPulledWindowsOnAxQueue`（以及无辅助功能权限分支的 `restoreWindowOnAxQueue`）在持有非递归 `stateLock` 期间调用 `windowInfoSnapshot` 引发自身线程永久死锁的问题——此前只要会话内拉取过窗口（如 Antigravity），手机断连时 `axQueue` 与 `workQueue` 会直接卡死，导致窗口无法归还且虚拟副屏滞留不销毁；现改为先释放锁再统一执行 CoreGraphics 窗口快照查询。
+  - **跨屏同步归位加固**：同步归还（`synchronous: true`）复用已解析 `AXUIElement` 句柄并在调整窗口尺寸前校验 `originFarBeforeSize`（防止跨至负坐标副屏前在中间屏被系统夹紧高度），同时补齐防死锁并发回归测试。
+  - **销毁虚拟副屏前安全回收光标（防误触触发角 / 调度中心）**：修复对角拼接（`.corner`）虚拟副屏销毁时，滞留在虚拟屏内的系统光标被 macOS 强行夹回主屏右下角 `(maxX-1, maxY-1)` 误触「触发角（Hot Corners，如调度中心 / 锁屏 / 息屏）」的问题——销毁前若光标仍在虚拟副屏内，自动平滑迁回连前物理屏安全坐标或主屏正中央（已在物理屏则零干扰）。
+- **核心传输加固与全端四层 L1–L4 抗回归工程体系**
+  - **服务端原子撤销实时断连 + `iroh` 优雅关停**：`VelaServer` 撤销授权时立即以 `401: revoked` 切断活跃会话（消除握手 TOCTOU）；修复非 Tokio 停服线程丢弃 `iroh::Endpoint` 报错（`<=800ms` 有界优雅关闭）。
+  - **L2 故障注入 + L3 真 OS 边界 + L4 90 秒耐力压测 + 产物元数据门禁**：落地真实回环网络故障注入（`chaos_and_soak.rs`、`chaos_rfb.rs`）、跨平台真子进程 Fake-`adb` 与陈旧 CDN 抢跑测试、macOS 真实 `CGEvent` / 自进程 AX 守卫、Windows 真实 GDI `DrawTextW` 多 DPI 测宽与 Node VM UI IPC 路由测试、Android API 34 Robolectric 真实 `MotionEvent` / 边缘返回 / 前台服务测试、每晚 90s USB + 60s 5% 丢包 `.github/workflows/soak.yml`、实包 `scripts/verify-artifact-metadata.py` 门禁及 `AGENTS.md` 六条抗回归铁律。
+- **官网与文档全面同步完善（`site/`、`README.md`、`README.en.md`、`docs/RELEASING.md`）**
+  - 将 `v0.7.0–v0.7.4` 全系核心能力（Windows Desktop Viewer 正式版内置、触控板手势 2.0、全平台手柄与虚拟手柄震动、USB-C ADB 默认优先与自愈、全输入法语音零误删）同步上墙，修正历史 `adb reverse tcp:47891 tcp:47891` 端口与清理过期 `v0.6.1-rc.2` 文案，并在 `docs/RELEASING.md` 固化正式版官网同步强门禁；Android Gradle 新增 Google Maven Central 镜像缓解 CI 限流。
+
+### Highlights (English)
+
+- **USB ADB Stability, Self-Healing & Zero-Conflict Windows Service Ownership**: Upgraded USB bridge sockets to 4 MiB buffers with TCP keepalive (`5s/2s`), bounded `4s` write timeouts, and `<5ms` handshake EOF fail-fast; upgraded macOS & Windows `UsbAdbBridgeWatcher` to reconcile `adb reverse --list` and moved Windows ADB watching to interactive user desktop processes; added EOF-aware Android bridge probing and manual retry debounce.
+- **Android IME Voice-Input First-Backspace Fix (`VelaImeBridge`)**: Replaced the static 2-char sentinel with a rolling zero-width sentinel pool (16 default, 1–256 bounds) plus standard `InputMethodManager.updateSelection(...)` echoes and nested batch-edit deferral, fixing 500ms double-backspace deletes in editor-delegating IMEs such as Metasequoia IME while preserving Emoji ZWJ (`\u200D`) and focus-loss Pinyin discard.
+- **macOS Window-Return Self-Deadlock Fix, Multi-Monitor Sync Hardening & Hot-Corner-Safe Teardown (`InputAndAXEngine`)**: Fixed a P0 non-reentrant `stateLock` self-deadlock where `returnAllPulledWindowsOnAxQueue` invoked `windowInfoSnapshot` (which re-acquired `stateLock` and ran CoreGraphics IPC) while holding `stateLock`, freezing `axQueue`/`workQueue` on disconnect and stranding pulled windows and the virtual display. Hardened synchronous cross-display return with cached `AXUIElement` handles and `originFarBeforeSize` resizing guards, and added pre-teardown cursor reclamation off vanishing virtual displays so macOS never clamps an orphaned cursor onto `(maxX-1, maxY-1)` and misfires Hot Corners (e.g., Mission Control).
+- **Transport Hardening & 4-Layer L1–L4 Anti-Regression Suite**: Added atomic `VelaServer` active-session eviction (`401: revoked`), bounded `<=800ms` graceful `iroh::Endpoint` shutdown on non-Tokio threads, L2 TCP/UDP chaos & fake-`adb` / stale-CDN suites, L3 real OS-boundary tests on macOS (`CGEvent`/AX), Windows (GDI `DrawTextW`/Node VM UI IPC), and Android (API 34 Robolectric), nightly L4 90s USB + 60s 5%-loss soak CI (`.github/workflows/soak.yml`), and real-package `scripts/verify-artifact-metadata.py` gates.
+- **Website, README & Release Gate Refresh**: Updated `site/index.html`, `site/app.js` (zh/en), `README.md`, and `README.en.md` for `v0.7.4` GA (clearing stale `v0.6.1-rc.2` copy, fixing `adb reverse tcp:47891 tcp:47891`, and showcasing `v0.7.x` capabilities), codified mandatory GA website sync in `docs/RELEASING.md`, and added Google's Maven Central mirror to `android/settings.gradle.kts`.
+
+---
+
 ## [0.7.4-rc.3] - 2026-12-16
 
 > **根治 Android 输入法语音输入后首次退格误删 2 字符问题（水杉输入法 / 编辑器委托退格类 IME）· 升级滚动哨兵与 `updateSelection` 选区回声协议 · 补充 GA 正式版官网同步规范 · 完整包含 `v0.7.4-rc.1` / `rc.2` 全部更新**

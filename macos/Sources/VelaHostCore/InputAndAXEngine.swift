@@ -274,6 +274,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Idempotent per-window placement ledger preserving clean physical-display return anchors across
     /// repeated or overlapping pull/return operations and reconnect/unlock lifecycles.
     private var placementLedger = WindowPlacementLedger()
+    private var preVirtualCursorPosition: CGPoint?
     /// Per-window generation tokens cancelling overlapping pull/restore delayed timers cleanly.
     public let windowGenerations = WindowOperationGenerationTracker()
     private var virtualCursorPos: CGPoint = .zero
@@ -2948,7 +2949,93 @@ public final class InputAndAXEngine: @unchecked Sendable {
     public func clearPreConnectPhysicalFrames() {
         stateLock.lock()
         placementLedger.clearSessionPhysicalAnchors()
+        preVirtualCursorPosition = nil
         stateLock.unlock()
+    }
+
+    public func recordPreVirtualCursorPositionIfPhysical(_ point: CGPoint, excludingVirtualBounds virtualBounds: CGRect? = nil) {
+        if let vBounds = virtualBounds, vBounds.width > 1, vBounds.height > 1, vBounds.contains(point) {
+            return
+        }
+        stateLock.withLock {
+            preVirtualCursorPosition = point
+        }
+    }
+
+    /// Resolves a Hot-Corner-safe physical landing point when tearing down a virtual display whose
+    /// disappearance would otherwise clamp an orphaned cursor onto a screen corner (for example,
+    /// `.corner` placement at `(maxX-1, maxY-1)` slamming into `wvous-br-corner` Mission Control).
+    /// Returns `nil` when `currentCursor` is already off `virtualBounds` (never disturbs physical mouse).
+    public static func resolveSafeCursorLandingPoint(
+        currentCursor: CGPoint,
+        preVirtualCursor: CGPoint?,
+        virtualBounds: CGRect,
+        physicalDisplayBounds: [CGRect],
+        primaryDisplayBounds: CGRect,
+        cornerMargin: CGFloat = 48
+    ) -> CGPoint? {
+        guard virtualBounds.width > 1, virtualBounds.height > 1 else { return nil }
+        guard virtualBounds.contains(currentCursor) else { return nil }
+
+        func isSafeFromHotCorners(_ pt: CGPoint, in display: CGRect) -> Bool {
+            guard display.width > 1, display.height > 1, display.contains(pt) else { return false }
+            let mx = min(cornerMargin, display.width * 0.25)
+            let my = min(cornerMargin, display.height * 0.25)
+            let nearLeft = (pt.x - display.minX) < mx
+            let nearRight = (display.maxX - pt.x) < mx
+            let nearTop = (pt.y - display.minY) < my
+            let nearBottom = (display.maxY - pt.y) < my
+            return !((nearLeft || nearRight) && (nearTop || nearBottom))
+        }
+
+        if let saved = preVirtualCursor,
+           !virtualBounds.contains(saved),
+           physicalDisplayBounds.contains(where: { isSafeFromHotCorners(saved, in: $0) }) {
+            return saved
+        }
+
+        let targetDisplay: CGRect
+        if primaryDisplayBounds.width > 1 && primaryDisplayBounds.height > 1 && primaryDisplayBounds != virtualBounds {
+            targetDisplay = primaryDisplayBounds
+        } else if let firstPhysical = physicalDisplayBounds.first(where: {
+            $0.width > 1 && $0.height > 1 && $0 != virtualBounds
+        }) {
+            targetDisplay = firstPhysical
+        } else {
+            targetDisplay = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        }
+        return CGPoint(x: floor(targetDisplay.midX), y: floor(targetDisplay.midY))
+    }
+
+    /// Warps the system cursor off a vanishing virtual display onto a Hot-Corner-safe physical
+    /// coordinate BEFORE `CGVirtualDisplay` teardown so macOS WindowServer never clamps an
+    /// orphaned cursor into `(maxX-1, maxY-1)` and misfires Hot Corners (such as Mission Control).
+    public func reclaimCursorFromVirtualDisplayBeforeTeardown(virtualBounds: CGRect?) {
+        guard let vBounds = virtualBounds, vBounds.width > 1, vBounds.height > 1 else { return }
+        guard let currentCursor = CGEvent(source: nil)?.location else { return }
+        let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: vBounds)
+        let savedPreVirtual: CGPoint? = stateLock.withLock { preVirtualCursorPosition }
+        guard let safeLanding = Self.resolveSafeCursorLandingPoint(
+            currentCursor: currentCursor,
+            preVirtualCursor: savedPreVirtual,
+            virtualBounds: vBounds,
+            physicalDisplayBounds: phys.all,
+            primaryDisplayBounds: phys.primary
+        ) else {
+            return
+        }
+        let isIntercepted = stateLock.withLock {
+            syntheticCGEventInterceptorForTest != nil || syntheticEventInterceptorForTest != nil
+        }
+        stateLock.withLock {
+            virtualCursorPos = safeLanding
+        }
+        guard !isIntercepted else { return }
+        CGWarpMouseCursorPosition(safeLanding)
+        VelaDiagnosticLog.log(
+            "display",
+            "Reclaimed cursor off vanishing virtual display to (\(Int(safeLanding.x)),\(Int(safeLanding.y)))"
+        )
     }
 
     public func pulledWindowIds() -> Set<UInt32> {
@@ -2960,6 +3047,32 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     internal func sessionPhysicalAnchorForTest(windowId: UInt32) -> (pid: pid_t, frame: CGRect)? {
         stateLock.withLock { placementLedger.sessionPhysicalAnchor(for: windowId) }
+    }
+
+    internal func seedPulledWindowForTest(
+        windowId: UInt32,
+        pid: pid_t,
+        originalFrame: CGRect,
+        virtualBounds: CGRect,
+        physicalDisplayBounds: [CGRect],
+        primaryDisplayBounds: CGRect
+    ) {
+        stateLock.withLock {
+            _ = placementLedger.beginPull(
+                windowId: windowId,
+                pid: pid,
+                currentFrame: originalFrame,
+                virtualBounds: virtualBounds,
+                physicalDisplayBounds: physicalDisplayBounds,
+                primaryDisplayBounds: primaryDisplayBounds
+            )
+        }
+    }
+
+    internal func seedInFlightReturnForTest(windowId: UInt32, pid: pid_t, targetFrame: CGRect) {
+        stateLock.withLock {
+            placementLedger.markExternalReturnStarted(windowId: windowId, pid: pid, targetFrame: targetFrame)
+        }
     }
 
     @discardableResult
@@ -3061,6 +3174,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
 
         let gen = nextWindowGeneration(for: windowId)
+        VelaDiagnosticLog.log(
+            "window",
+            "Pulling windowId=\(windowId) alreadyPulled=\(alreadyPulled) forceRefit=\(forceRefit) from=(\(Int(info.frame.minX)),\(Int(info.frame.minY)),\(Int(info.frame.width))x\(Int(info.frame.height)))"
+        )
 
         if isMinimized {
             AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
@@ -3298,13 +3415,27 @@ public final class InputAndAXEngine: @unchecked Sendable {
             []
         }
 
+        // Snapshot tracked window IDs under `stateLock`, then fetch live CoreGraphics frames
+        // strictly OUTSIDE `stateLock` so neither `windowInfoSnapshotProviderForTest` (non-reentrant
+        // `stateLock`) nor WindowServer Mach IPC ever runs while holding `stateLock`.
+        let trackedIdsToProbe: Set<UInt32> = stateLock.withLock {
+            placementLedger.trackedWindowIdsForReturnAll(includeInFlightReturns: synchronous)
+        }
+        var liveSnapshots: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
+        liveSnapshots.reserveCapacity(trackedIdsToProbe.count)
+        for wid in trackedIdsToProbe {
+            if let snap = self.windowInfoSnapshot(windowId: wid) {
+                liveSnapshots[wid] = snap
+            }
+        }
+
         stateLock.lock()
         let rawPlanned = placementLedger.beginReturnAll(
             virtualBounds: virtualBounds,
             physicalDisplayBounds: phys.all,
             primaryDisplayBounds: phys.primary,
             onVirtualCandidates: onVirtualCandidates,
-            liveSnapshotProvider: { self.windowInfoSnapshot(windowId: $0) },
+            liveSnapshotProvider: { liveSnapshots[$0] },
             hostPid: hostPid,
             includeInFlightReturns: synchronous
         )
@@ -3319,11 +3450,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
             guard AXIsProcessTrusted() else {
                 for item in planned {
                     _ = nextWindowGeneration(for: item.windowId)
+                    let observedFrame = windowInfoSnapshot(windowId: item.windowId)?.frame
                     stateLock.lock()
                     placementLedger.finishReturn(
                         windowId: item.windowId,
                         converged: false,
-                        observedFrame: windowInfoSnapshot(windowId: item.windowId)?.frame,
+                        observedFrame: observedFrame,
                         virtualBounds: virtualBounds
                     )
                     stateLock.unlock()
@@ -3332,6 +3464,39 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
             let genMap = Dictionary(uniqueKeysWithValues: planned.map { ($0.windowId, nextWindowGeneration(for: $0.windowId)) })
             let targets = Dictionary(uniqueKeysWithValues: planned.map { ($0.windowId, (pid: $0.pid, frame: $0.targetFrame)) })
+            var cachedHandles: [UInt32: AXUIElement] = [:]
+            cachedHandles.reserveCapacity(targets.count)
+
+            func resolveHandle(windowId: UInt32, pid: pid_t, nearFrame: CGRect?) -> AXUIElement? {
+                if let cached = cachedHandles[windowId] {
+                    return cached
+                }
+                if let found = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: nearFrame) {
+                    cachedHandles[windowId] = found
+                    return found
+                }
+                return nil
+            }
+
+            func applyPosition(_ windowId: UInt32, pid: pid_t, nearFrame: CGRect?, to origin: CGPoint) {
+                guard let win = resolveHandle(windowId: windowId, pid: pid, nearFrame: nearFrame) else { return }
+                if self.setAXPosition(win, origin) == .invalidUIElement {
+                    cachedHandles.removeValue(forKey: windowId)
+                    if let refreshed = resolveHandle(windowId: windowId, pid: pid, nearFrame: nearFrame) {
+                        _ = self.setAXPosition(refreshed, origin)
+                    }
+                }
+            }
+
+            func applySize(_ windowId: UInt32, pid: pid_t, nearFrame: CGRect?, to size: CGSize) {
+                guard let win = resolveHandle(windowId: windowId, pid: pid, nearFrame: nearFrame) else { return }
+                if self.setAXSize(win, size) == .invalidUIElement {
+                    cachedHandles.removeValue(forKey: windowId)
+                    if let refreshed = resolveHandle(windowId: windowId, pid: pid, nearFrame: nearFrame) {
+                        _ = self.setAXSize(refreshed, size)
+                    }
+                }
+            }
 
             // Step 1: Pre-shrink windows taller/wider than target display before moving across displays
             // so short secondary monitors never reject a tall portrait virtual-display window.
@@ -3339,10 +3504,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
             for (windowId, target) in targets {
                 guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
                 let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
-                guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
                 if let cur = currentFrame,
                    cur.width > target.frame.width + 2 || cur.height > target.frame.height + 2 {
-                    self.setAXSize(win, CGSize(
+                    applySize(windowId, pid: target.pid, nearFrame: currentFrame, to: CGSize(
                         width: min(cur.width, target.frame.width),
                         height: min(cur.height, target.frame.height)
                     ))
@@ -3357,24 +3521,28 @@ public final class InputAndAXEngine: @unchecked Sendable {
             for (windowId, target) in targets {
                 guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
                 let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
-                guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
-                self.setAXPosition(win, target.frame.origin)
+                applyPosition(windowId, pid: target.pid, nearFrame: currentFrame, to: target.frame.origin)
             }
 
-            // Step 3 (t=+100ms): Restore size after target app settles scale/display transition
+            // Step 3 (t=+100ms): Restore size after target app settles scale/display transition.
+            // Guard against resizing while still on virtual display OR far from target origin
+            // (which causes macOS `constrainFrameRect` to clamp height/width on an intermediate display).
             Thread.sleep(forTimeInterval: 0.10)
             for (windowId, target) in targets {
                 guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
                 let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
-                guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
-                if let cur = currentFrame,
-                   let vBounds = virtualBounds,
-                   vBounds.width > 1 && vBounds.height > 1,
-                   Self.isWindowFrameOnDisplay(cur, displayBounds: vBounds) {
-                    self.setAXPosition(win, target.frame.origin)
-                    Thread.sleep(forTimeInterval: 0.06)
+                if let cur = currentFrame {
+                    let onVirt = virtualBounds.map {
+                        $0.width > 1 && $0.height > 1 && Self.isWindowFrameOnDisplay(cur, displayBounds: $0)
+                    } ?? false
+                    let originFar = abs(cur.origin.x - target.frame.origin.x) > 80
+                        || abs(cur.origin.y - target.frame.origin.y) > 80
+                    if onVirt || originFar {
+                        applyPosition(windowId, pid: target.pid, nearFrame: currentFrame, to: target.frame.origin)
+                        Thread.sleep(forTimeInterval: 0.06)
+                    }
                 }
-                self.setAXSize(win, target.frame.size)
+                applySize(windowId, pid: target.pid, nearFrame: currentFrame, to: target.frame.size)
             }
 
             // Step 4 (t=+200ms): Final position anchor to counter Qt6/WeChat/Electron stale-origin bounce
@@ -3382,8 +3550,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             for (windowId, target) in targets {
                 guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
                 let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
-                guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
-                self.setAXPosition(win, target.frame.origin)
+                applyPosition(windowId, pid: target.pid, nearFrame: currentFrame, to: target.frame.origin)
             }
 
             // Step 5: Bounded verification before CGVirtualDisplay teardown so WindowServer commits
@@ -3411,22 +3578,19 @@ public final class InputAndAXEngine: @unchecked Sendable {
                     for (windowId, target) in pending {
                         guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
                         let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
-                        guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
-                        self.setAXPosition(win, target.frame.origin)
+                        applyPosition(windowId, pid: target.pid, nearFrame: currentFrame, to: target.frame.origin)
                     }
                     Thread.sleep(forTimeInterval: 0.08)
                     for (windowId, target) in pending {
                         guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
                         let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
-                        guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
-                        self.setAXSize(win, target.frame.size)
+                        applySize(windowId, pid: target.pid, nearFrame: currentFrame, to: target.frame.size)
                     }
                     Thread.sleep(forTimeInterval: 0.08)
                     for (windowId, target) in pending {
                         guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
                         let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
-                        guard let win = self.findAXWindow(pid: target.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
-                        self.setAXPosition(win, target.frame.origin)
+                        applyPosition(windowId, pid: target.pid, nearFrame: currentFrame, to: target.frame.origin)
                     }
                 }
                 Thread.sleep(forTimeInterval: 0.04)
@@ -3449,6 +3613,16 @@ public final class InputAndAXEngine: @unchecked Sendable {
                     virtualBounds: virtualBounds
                 )
                 self.stateLock.unlock()
+                if !converged {
+                    let obsDesc = post.map {
+                        "(\(Int($0.minX)),\(Int($0.minY)),\(Int($0.width))x\(Int($0.height)))"
+                    } ?? "nil"
+                    VelaDiagnosticLog.log(
+                        "window",
+                        level: "WARN",
+                        "Sync return windowId=\(windowId) did not fully converge: observed=\(obsDesc) target=(\(Int(target.frame.minX)),\(Int(target.frame.minY)),\(Int(target.frame.width))x\(Int(target.frame.height)))"
+                    )
+                }
             }
             return
         }
@@ -3485,11 +3659,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard !Self.shouldSkipSelfProcessAX(targetPid: pid) else { return }
         let gen = nextWindowGeneration(for: windowId)
         guard AXIsProcessTrusted() else {
+            let observedFrame = windowInfoSnapshot(windowId: windowId)?.frame
             stateLock.lock()
             placementLedger.finishReturn(
                 windowId: windowId,
                 converged: false,
-                observedFrame: windowInfoSnapshot(windowId: windowId)?.frame,
+                observedFrame: observedFrame,
                 virtualBounds: virtualBounds
             )
             stateLock.unlock()

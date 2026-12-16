@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Vela — 把手机和平板变成 Mac 与 Windows 的 120Hz 原生无线副屏与桌面互控工具</title>
-  <meta name="description" content="Vela 是面向 Mac（Apple Silicon）、Windows 11/10 与 Android 10+ 打造的 MIT 开源原生无线副屏与跨平台桌面互控：不黑屏、不锁屏、高码率 120Hz 硬件 HEVC（解锁态零切层闪烁）+ 锁屏/兼容 4:4:4 无损静态叠层、国产中文输入法直注、刷指纹远程解锁与 RFC 9000 1200B QUIC/iroh 多路直连。">
+  <meta name="description" content="Vela 是面向 Mac（Apple Silicon）、Windows 11/10 与 Android 10+ 打造的 MIT 开源原生无线副屏与跨平台桌面互控：不黑屏、不锁屏、高码率 120Hz 硬件 HEVC（解锁态零切层闪烁）+ 锁屏/兼容 4:4:4 无损静态叠层、触控板手势 2.0、全平台手柄与虚拟手柄震动直通、全输入法中文/语音零误删、刷指纹远程解锁与 USB-C / LAN / Tailscale / iroh 多路直连。">
   <meta name="color-scheme" content="light dark">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Vela — 120Hz 原生无线副屏与跨平台桌面互控（macOS / Windows / Android）">
@@ -92,7 +92,7 @@
           </div>
 
           <h1 class="hero-title" data-i18n="heroTitle">手机控电脑、平板当副屏、电脑控电脑——三端原生的 120Hz 无线工作空间。</h1>
-          <p class="hero-subtitle" data-i18n="heroSubtitle">不黑屏、不锁屏、横竖屏原位自适应。解锁会话采用高码率硬件 HEVC 120Hz 零切层闪烁推流，锁屏与兼容路径自动叠加 4:4:4 无损静态帧；原生支持国产中文输入法直注、刷指纹远程解锁与多路低延迟直连。</p>
+          <p class="hero-subtitle" data-i18n="heroSubtitle">不黑屏、不锁屏、横竖屏原位自适应。解锁会话采用高码率硬件 HEVC 120Hz 零切层闪烁推流，锁屏与兼容路径自动叠加 4:4:4 无损静态帧；内置 Mac 级触控板手势 2.0、全平台实体/虚拟手柄双马达震动、全输入法中文与语音直注、刷指纹远程解锁与 USB-C 自动优先低延迟直连。</p>
 
           <div class="hero-ctas">
             <a class="btn btn-primary" href="https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg">
@@ -131,25 +131,25 @@
                   <h2 class="role-panel-title" id="role-title" data-i18n="rolePhoneTitle">Android 手机遥控 / 延伸 Mac 与 Windows</h2>
                   <span class="role-pair-pill" id="role-pair" data-i18n="rolePhonePair">控制端：Android 10+ 手机 → 被控端：macOS / Windows</span>
                 </div>
-                <p class="role-panel-desc" id="role-desc" data-i18n="rolePhoneDesc">默认按手机比例生成不打扰主屏的独立虚拟副屏，随时旋转切换竖屏/横屏，支持国产中文输入法直注、120Hz 硬件推流与刷指纹远程解锁。</p>
-                <p class="role-panel-cond" id="role-cond" data-i18n="rolePhoneCond">边界条件：60/90/120Hz 取决于屏幕刷新率与网络带宽；Windows 虚拟副屏需搭配开源驱动（MTT VDD / SudoVDA）；远程锁屏解锁需按需开启 macOS 屏幕共享或 Windows VelaHostService。</p>
+                <p class="role-panel-desc" id="role-desc" data-i18n="rolePhoneDesc">默认按手机比例生成不打扰主屏的独立虚拟副屏，随时旋转切换竖屏/横屏；支持 Mac 级触控板手势 2.0（不劫持系统侧边返回）、全输入法中文与语音直注、屏幕虚拟手柄与蓝牙/USB 手柄双马达震动、USB-C 插线自动切有线以及刷指纹远程解锁。</p>
+                <p class="role-panel-cond" id="role-cond" data-i18n="rolePhoneCond">边界条件：60/90/120Hz 取决于屏幕刷新率与网络带宽；Windows 虚拟副屏需搭配开源驱动（MTT VDD / SudoVDA），手柄注入需安装 ViGEmBus；远程锁屏解锁需按需开启 macOS 屏幕共享或 Windows VelaHostService。</p>
               </div>
             </div>
 
             <div class="channel-strip" aria-label="Release channels">
               <a class="channel-card" href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer">
                 <div class="channel-top">
-                  <span class="channel-pill channel-pill-stable" data-i18n="chanStableTag">Stable 正式版 · v0.6.0 GA</span>
+                  <span class="channel-pill channel-pill-stable" data-i18n="chanStableTag">Stable 正式版 · v0.7.4 GA</span>
                   <span class="channel-arrow" aria-hidden="true">↗</span>
                 </div>
-                <p class="channel-desc" data-i18n="chanStableDesc">最新稳定发行版（releases/latest）：覆盖 macOS/Windows 宿主、Android 客户端、多主机热切换与 macOS Desktop Viewer。</p>
+                <p class="channel-desc" data-i18n="chanStableDesc">最新稳定发行版（releases/latest）：完整覆盖 macOS/Windows 宿主与桌面互控 Viewer、Android 客户端、触控板手势 2.0、全平台实体/虚拟手柄震动、USB-C ADB 自动优先与自愈、统一 Ed25519 跨网身份及全输入法语音零误删。</p>
               </a>
-              <a class="channel-card channel-card-rc" href="https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2" target="_blank" rel="noopener noreferrer">
+              <a class="channel-card channel-card-rc" href="https://github.com/Surfire/Vela/releases" target="_blank" rel="noopener noreferrer">
                 <div class="channel-top">
-                  <span class="channel-pill channel-pill-rc" data-i18n="chanRcTag">Prerelease 候选版 · v0.6.1-rc.2</span>
+                  <span class="channel-pill channel-pill-rc" data-i18n="chanRcTag">Prerelease 预览通道 · RC</span>
                   <span class="channel-arrow" aria-hidden="true">↗</span>
                 </div>
-                <p class="channel-desc" data-i18n="chanRcDesc">新增 Windows 原生桌面客户端（Win ↔ Win / Mac 互控）、一次性配对码自动轮换与遮罩、单席位输入与背压 IDR 加固。</p>
+                <p class="channel-desc" data-i18n="chanRcDesc">提前体验下一阶段新特性与修复的候选构建（应用内可一键切换 Stable / RC 双通道，所有更新包均经 Ed25519 离线签名强校验）。</p>
               </a>
             </div>
 
@@ -180,8 +180,8 @@
                     <span class="install-download-files" data-i18n="winCardFiles">Vela-0.7.4-win64-setup.exe（推荐） · Vela-windows-x64-portable.zip（零残留便携版）</span>
                   </div>
                   <div class="install-download-actions">
-                    <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="winCardCtaStable">下载 Stable (Releases)</a>
-                    <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2" target="_blank" rel="noopener noreferrer" data-i18n="winCardCtaRc">体验 v0.6.1-rc.2 (含桌面客户端)</a>
+                    <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/latest/download/Vela-0.7.4-win64-setup.exe" target="_blank" rel="noopener noreferrer" data-i18n="winCardCtaStable">下载 Stable 安装包 (.exe)</a>
+                    <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="winCardCtaRc">便携版 ZIP / 全部版本</a>
                   </div>
                 </div>
 
@@ -447,7 +447,7 @@
               <span class="role-tag" data-i18n="platMacTag">Apple Silicon · macOS 15+</span>
             </div>
             <h3 data-i18n="platMacTitle">macOS 原生宿主 + 桌面客户端</h3>
-            <p data-i18n="platMacBody">自动创建不打扰主屏的 2x HiDPI 虚拟副屏，支持横竖屏原位切换、120fps 零延迟硬编、不污染剪贴板的中文直输、内置 Desktop-to-Desktop 桌面互控 Viewer（最多 4 台热待机）与远程锁屏解锁。</p>
+            <p data-i18n="platMacBody">自动创建不打扰主屏的 2x HiDPI 虚拟副屏，支持横竖屏原位切换、120fps 零延迟硬编、幂等窗口拉取/断开精确归位、不污染剪贴板的中文直输、ADB 隧道自动自愈，以及内置 Desktop Viewer（最多 4 台热待机、串流防熄屏、GameController 与免驱 Xbox One 有线 GIP 手柄透传）。</p>
           </article>
 
           <article class="platform-card platform-card-accent">
@@ -456,7 +456,7 @@
               <span class="role-tag role-accent" data-i18n="platWinTag">Windows 11 / 10 · x64</span>
             </div>
             <h3 data-i18n="platWinTitle">Windows 原生宿主 + 桌面客户端</h3>
-            <p data-i18n="platWinBody">3 槽无锁 GPU 采集与真 10-bit HDR PQ（BT.2020）硬编，内置 Desktop-to-Desktop 桌面互控 Viewer（v0.6.1-rc.2+ 支持 Win ↔ Win / Mac，DXVA/D3D11 零拷贝硬解、WASAPI Opus/PCM16 音频、1:1 原生键位与最多 4 台热待机），搭配虚拟副屏旋转秒切与 VelaHostService 锁屏及 UAC 操控。</p>
+            <p data-i18n="platWinBody">事件驱动 DXGI 3 槽无锁 GPU 采集与同拍出帧 NVENC 真 10-bit HDR PQ（BT.2020）硬编，内置 Desktop-to-Desktop 桌面互控 Viewer（支持 Win ↔ Win / Mac，DXVA/D3D11 零拷贝硬解、WASAPI Opus/PCM16 音频、1:1 原生键位与最多 4 台热待机），搭配虚拟副屏旋转秒切、ViGEmBus 手柄与双马达震动、托盘托管 ADB 自愈及 VelaHostService 锁屏与 UAC 操控。</p>
           </article>
 
           <article class="platform-card">
@@ -465,7 +465,7 @@
               <span class="role-tag" data-i18n="platAndroidTag">Android 10+ · 手机 / 平板 / 折叠屏</span>
             </div>
             <h3 data-i18n="platAndroidTitle">Android 沉浸式客户端</h3>
-            <p data-i18n="platAndroidBody">覆盖 Android 10+，120Hz 零拷贝硬件解码 + 原生 AAudio 低延迟音频、MacBook 级触控板与硬件鼠标捕捉、手写笔压感倾角、多台主机 CoverFlow 秒切与指纹解锁保险库。</p>
+            <p data-i18n="platAndroidBody">覆盖 Android 10+，120Hz 零拷贝硬件解码 + 原生 AAudio 低延迟音频、三套可切 MacBook 级触控板手势 2.0（完整归还边缘返回）、Xbox/PS5/Switch Pro 实体与屏幕虚拟手柄及震动回传、滚动哨兵全输入法中文/语音直注、USB-C 插线自动切有线、多主机 CoverFlow 秒切与指纹解锁保险库。</p>
           </article>
         </div>
       </div>
@@ -508,8 +508,8 @@
                 <path d="M7 10h.01M10.5 10h.01M14 10h.01M17.5 10h.01M7 14h10"/>
               </svg>
             </div>
-            <h3 data-i18n="pillar3Title">国产中文输入法 &amp; 专业外设满血支持</h3>
-            <p data-i18n="pillar3Body">原生兼容搜狗、微信输入法、Jovi 与 Gboard，中文与 Emoji 直输不污染剪贴板；终端语音安全预览绝不误发回车，多行粘贴自动启用 Bracketed Paste，完整支持手写笔压感倾角。</p>
+            <h3 data-i18n="pillar3Title">全输入法中文直注、手势 2.0 与手柄外设满血</h3>
+            <p data-i18n="pillar3Body">滚动哨兵 + 标准选区回声原生兼容水杉、微信、搜狗、Jovi 与 Gboard（中文与语音上屏退格零误删、不污染剪贴板）；提供 3 套无国产 ROM 冲突的 Mac 触控板手势 2.0，以及 Xbox/PS5/Switch Pro 实体与屏幕虚拟手柄双马达震动、手写笔压感倾角。</p>
           </article>
 
           <article class="pillar">
@@ -531,8 +531,8 @@
                 <path d="M3.5 12h17M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/>
               </svg>
             </div>
-            <h3 data-i18n="pillar5Title">多路并发直连：LAN / USB / Tailscale / iroh</h3>
-            <p data-i18n="pillar5Body">同 Wi-Fi 自动发现秒连；插上 USB-C 线可跑极速有线直连；外网透明复用手机已有的 Tailscale / FlClash 代理，并内置 iroh P2P 自动打洞竞速（RFC 9000 1200 B 下限、关闭 PMTUD）。</p>
+            <h3 data-i18n="pillar5Title">多路并发直连：USB-C / LAN / Tailscale / iroh</h3>
+            <p data-i18n="pillar5Body">默认 USB-C ADB 优先（支持插线自动切换与「仅 USB」模式、4 MiB 桥接缓冲、毫秒级 EOF 快速失败与宿主 adb reverse 自动自愈）；同 Wi-Fi 自动发现秒连；外网透明复用 Tailscale / FlClash TUN 与 iroh P2P 打洞竞速（RFC 9000 1200 B 下限、关闭 PMTUD）。</p>
           </article>
 
           <article class="pillar">
@@ -592,19 +592,19 @@
             <article class="deep-dive-item">
               <div class="boundary-tag">quinn · BBR3 · RFC 9000 1200B · PMTUD Off</div>
               <h3 data-i18n="dd1Title">QUIC Stream-per-Frame + 不可靠数据报混合调度</h3>
-              <p data-i18n="dd1Body">视频帧走独立单向流并配合 gop_id 纪元围栏（绝不静默丢弃参考 P 帧，仅丢弃非参考帧或整代无缝切新 IDR）；严格遵守 RFC 9000 §14 1200 B QUIC UDP 载荷地板并禁用 PMTUD 防止 1280B IPv6/VPN 黑洞（对内层有效载荷不足 1200 B 的双层隧道诚实回退至 USB / 直连 IPv6 / iroh 中继）。高频指针/滚轮/手写笔（0x05 FastInput）与 120Hz 光标（0x06 CursorPosition）走 QUIC Unreliable Datagram，Opus 音频走独立单向流（0x03），ABR 2.0 结合滑动窗口 min-RTT 与 BBR3 平滑调档。</p>
+              <p data-i18n="dd1Body">视频帧走独立单向流并配合 gop_id 纪元围栏（绝不静默丢弃参考 P 帧，仅丢弃非参考帧或整代无缝切新 IDR）；严格遵守 RFC 9000 §14 1200 B QUIC UDP 载荷地板并禁用 PMTUD 防止 1280B IPv6/VPN 黑洞（对内层有效载荷不足 1200 B 的双层隧道诚实回退至 USB / 直连 IPv6 / iroh 中继）。USB-C 桥接配备 4 MiB 缓冲、TCP Keepalive、4s 写超时与 &lt;5ms EOF 快速失败；高频指针/滚轮/手写笔/手柄（0x05 FastInput）与 120Hz 光标（0x06）走 QUIC Unreliable Datagram，Opus 音频走独立单向流（0x03），ABR 2.0 结合滑动窗口 min-RTT 与 BBR3 平滑调档。</p>
             </article>
 
             <article class="deep-dive-item">
               <div class="boundary-tag">NDK AMediaCodec · DXGI 3-Slot · DXVA D3D11</div>
-              <h3 data-i18n="dd2Title">零 GC 解码、高码率 HEVC 与锁屏/兼容 4:4:4 叠图</h3>
-              <p data-i18n="dd2Body">Android 通过 dlopen 直接驱动 NDK AMediaCodec（16KB 页对齐 arm64 JNI）零拷贝直出 SurfaceView；Windows 宿主机采用 WGC → 零拷贝 DXGI Duplication → GDI 与 NVENC 3 槽环缓冲，Windows 桌面客户端采用 Media Foundation DXVA/D3D11 零拷贝硬件解码。解锁态常规会话采用高码率硬件 HEVC 消除切层闪烁；Winlogon 锁屏、Apple RFB 与非 NDK 兼容路径自动叠加 4:4:4 无损 BitmapOverlay。</p>
+              <h3 data-i18n="dd2Title">零 GC 解码、事件驱动 GPU 管线与锁屏/兼容 4:4:4 叠图</h3>
+              <p data-i18n="dd2Body">Android 通过 dlopen 直接驱动 NDK AMediaCodec（16KB 页对齐 arm64 JNI）零拷贝直出 SurfaceView；Windows 宿主机采用事件驱动 DXGI Duplication（&lt;0.2ms 交帧唤醒、静止 0% CPU）与同拍即时出帧 NVENC 3 槽环缓冲，Windows 桌面客户端采用 Media Foundation DXVA/D3D11 零拷贝硬件解码。解锁态常规会话采用高码率硬件 HEVC 消除切层闪烁；Winlogon 锁屏、Apple RFB 与非 NDK 兼容路径自动叠加 4:4:4 无损 BitmapOverlay。</p>
             </article>
 
             <article class="deep-dive-item">
               <div class="boundary-tag">mTLS 1.3 · AuthorizedClientsStore · Apple DH</div>
-              <h3 data-i18n="dd3Title">双向 Ed25519 认证、一次性配对码与加固远程解锁</h3>
-              <p data-i18n="dd3Body">TLS 1.3 握手校验双向 Ed25519 证书，并在 Stream 0 通过 AuthorizedClientsStore 白名单或用后即焚的一次性 Hello.pairing_token（新设备入网即 CSPRNG 自动轮换 + 隐私遮罩 + 一键撤销全部授权）执行准入控制，未授权以 QUIC 401 拒绝；macOS 锁屏解锁通过纯 Rust vela-rfb 加固 Apple DH（128–4096-bit 模数上界），Windows 通过加固的 VelaHostService（LocalSystem）派生 --session-agent 并执行原生 SendSAS 与 Winlogon 硬件扫描码直输。</p>
+              <h3 data-i18n="dd3Title">跨通道统一 Ed25519 身份、原子撤销与加固远程解锁</h3>
+              <p data-i18n="dd3Body">局域网 mTLS 1.3 与 iroh P2P 严格复用同一 32 字节 Ed25519 身份密钥（跨网切换不再误报失效），Stream 0 通过 AuthorizedClientsStore 或用后即焚的一次性 Hello.pairing_token（新设备入网即 CSPRNG 自动轮换 + 隐私遮罩 + 服务端原子撤销实时 401 踢出）执行准入控制；macOS 锁屏解锁通过纯 Rust vela-rfb 加固 Apple DH（128–4096-bit 模数上界 + 12 字节 Banner 实测竞速），Windows 通过加固的 VelaHostService（LocalSystem）派生 --session-agent 执行原生 SendSAS 与 Winlogon 硬件扫描码直输。</p>
             </article>
 
             <article class="deep-dive-item">
