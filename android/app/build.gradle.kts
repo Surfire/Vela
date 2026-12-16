@@ -12,8 +12,8 @@ android {
         applicationId = "app.vela.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 26
-        versionName = "0.7.4"
+        versionCode = 27
+        versionName = "0.7.5"
 
         ((project.findProperty("VELA_VERSION_CODE") as String?)?.takeIf { it.isNotBlank() }
             ?: System.getenv("VELA_VERSION_CODE")?.takeIf { it.isNotBlank() })
@@ -86,6 +86,15 @@ android {
     }
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            // Route Robolectric's runtime android-all-instrumented JAR fetch through Google's
+            // Maven Central mirror to avoid intermittent HTTP 429 rate limits on GitHub runners.
+            it.systemProperty(
+                "robolectric.dependency.repo.url",
+                "https://maven-central.storage-download.googleapis.com/maven2/"
+            )
+            it.systemProperty("robolectric.dependency.repo.id", "google-maven-central")
+        }
     }
 }
 

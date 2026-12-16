@@ -957,6 +957,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
         public let wheelCount: UInt32
         public let wheel1: Int32
         public let wheel2: Int32
+        public let fixedPtDelta1: Double
+        public let fixedPtDelta2: Double
         public let nowGestureActive: Bool
         public let nowMomentum: Bool
     }
@@ -969,6 +971,16 @@ public final class InputAndAXEngine: @unchecked Sendable {
             return rounded
         }
         return clamped > 0 ? 1 : -1
+    }
+
+    /// Converts Vela's wire pixel-scaled scroll delta (`10.0` wire units = `1.0` macOS line)
+    /// into the exact CoreGraphics 16.16 fixed-point line delta (`scrollWheelEventFixedPtDeltaAxis*`)
+    /// so sub-line physical mouse wheel clicks (e.g. `0.1`..`0.3` lines on macOS) are preserved 1:1
+    /// instead of being amplified up to whole integer lines.
+    private static func sanitizedFixedPtLineDelta(_ delta: Double) -> Double {
+        guard delta.isFinite, abs(delta) > 0.01 else { return 0.0 }
+        let clamped = max(-10_000.0, min(10_000.0, delta))
+        return clamped / 10.0
     }
 
     /// Maps `VelaScrollPhase` onto macOS CoreGraphics `CGScrollPhase` and `CGMomentumScrollPhase`
@@ -1004,6 +1016,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
     ) -> ScrollEventSpec {
         let wheel1 = quantizedScrollDelta(dy)
         let wheel2 = quantizedScrollDelta(dx)
+        let fixedPtDelta1 = sanitizedFixedPtLineDelta(dy)
+        let fixedPtDelta2 = sanitizedFixedPtLineDelta(dx)
         let wheelCount: UInt32 = (wheel2 == 0) ? 1 : 2
 
         switch phase {
@@ -1015,6 +1029,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 wheelCount: wheelCount,
                 wheel1: wheel1,
                 wheel2: wheel2,
+                fixedPtDelta1: fixedPtDelta1,
+                fixedPtDelta2: fixedPtDelta2,
                 nowGestureActive: true,
                 nowMomentum: false
             )
@@ -1027,6 +1043,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
                     wheelCount: wheelCount,
                     wheel1: wheel1,
                     wheel2: wheel2,
+                    fixedPtDelta1: fixedPtDelta1,
+                    fixedPtDelta2: fixedPtDelta2,
                     nowGestureActive: true,
                     nowMomentum: false
                 )
@@ -1041,6 +1059,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 wheelCount: wheelCount,
                 wheel1: wheel1,
                 wheel2: wheel2,
+                fixedPtDelta1: fixedPtDelta1,
+                fixedPtDelta2: fixedPtDelta2,
                 nowGestureActive: false,
                 nowMomentum: false
             )
@@ -1053,6 +1073,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
                     wheelCount: wheelCount,
                     wheel1: wheel1,
                     wheel2: wheel2,
+                    fixedPtDelta1: fixedPtDelta1,
+                    fixedPtDelta2: fixedPtDelta2,
                     nowGestureActive: false,
                     nowMomentum: false
                 )
@@ -1065,6 +1087,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
                     wheelCount: wheelCount,
                     wheel1: wheel1,
                     wheel2: wheel2,
+                    fixedPtDelta1: fixedPtDelta1,
+                    fixedPtDelta2: fixedPtDelta2,
                     nowGestureActive: false,
                     nowMomentum: false
                 )
@@ -1076,6 +1100,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 wheelCount: wheelCount,
                 wheel1: wheel1,
                 wheel2: wheel2,
+                fixedPtDelta1: fixedPtDelta1,
+                fixedPtDelta2: fixedPtDelta2,
                 nowGestureActive: false,
                 nowMomentum: false
             )
@@ -1088,6 +1114,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 wheelCount: wheelCount,
                 wheel1: wheel1,
                 wheel2: wheel2,
+                fixedPtDelta1: fixedPtDelta1,
+                fixedPtDelta2: fixedPtDelta2,
                 nowGestureActive: false,
                 nowMomentum: true
             )
@@ -1151,10 +1179,19 @@ public final class InputAndAXEngine: @unchecked Sendable {
         scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
         scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
         scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
-        scroll.setIntegerValueField(
-            .scrollWheelEventScrollCount,
-            value: Int64(max(abs(line1), abs(line2)))
-        )
+        // Leave `scrollWheelEventScrollCount` at 0 (matching native macOS `CGEvent(units: .line)`);
+        // writing line magnitude here inflates AppKit's consecutive-scroll acceleration multiplier.
+        scroll.setIntegerValueField(.scrollWheelEventScrollCount, value: 0)
+        // Preserve the exact sub-line / fractional scroll magnitude (Issue #37) while keeping the
+        // non-zero integer `DeltaAxis1/2` created by `units: .line` (Issue #23 for Chrome/Electron).
+        // AppKit (`NSEvent.scrollingDeltaY`/`deltaY`) reads `FixedPtDeltaAxis*`, and Safari/WebKit
+        // reads `PointDeltaAxis*`; restoring both avoids 3.3x-10x amplification on macOS mice.
+        scroll.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(spec.wheel1))
+        scroll.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: spec.fixedPtDelta1)
+        if wheelCount >= 2 {
+            scroll.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(spec.wheel2))
+            scroll.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: spec.fixedPtDelta2)
+        }
         return scroll
     }
 

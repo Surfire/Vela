@@ -102,6 +102,7 @@ final class VelaViewerCanvasNSView: NSView {
         didSet {
             if !isRemoteConnected {
                 clearPendingPointerMove()
+                cancelSyntheticScrollIdleEnd(resetNormalizer: true)
                 heldInputs.clearWithoutEmitting()
                 remoteCursor = nil
                 remoteCursorVisible = true
@@ -128,6 +129,9 @@ final class VelaViewerCanvasNSView: NSView {
     private var lastPointerSendTime: CFAbsoluteTime = 0
     private var pendingPointerNorm: (Float, Float)?
     private var pointerFlushWorkItem: DispatchWorkItem?
+    /// Normalizes phased trackpad, phaseless smooth-scroll, and discrete physical mouse wheels.
+    private let scrollNormalizer = VelaViewerScrollNormalizer()
+    private var syntheticScrollIdleWorkItem: DispatchWorkItem?
     /// Tracks held regular keys, modifier keys, Command-chord keys, and mouse buttons for the active slot.
     let heldInputs = VelaViewerHeldInputTracker()
 
@@ -176,6 +180,7 @@ final class VelaViewerCanvasNSView: NSView {
     override var acceptsFirstResponder: Bool { true }
 
     override func resignFirstResponder() -> Bool {
+        flushSyntheticScrollGestureIfActive()
         if let onResignFirstResponderFlush {
             onResignFirstResponderFlush()
         } else {
@@ -184,7 +189,47 @@ final class VelaViewerCanvasNSView: NSView {
         return super.resignFirstResponder()
     }
 
+    func flushSyntheticScrollGestureIfActive() {
+        cancelSyntheticScrollIdleEnd(resetNormalizer: false)
+        guard isRemoteConnected else {
+            scrollNormalizer.resetWithoutEmitting()
+            return
+        }
+        if let closing = scrollNormalizer.finishSyntheticGestureIfActive() {
+            onScroll?(closing.xNorm, closing.yNorm, closing.dx, closing.dy, closing.phaseFlag)
+        }
+    }
+
+    private func cancelSyntheticScrollIdleEnd(resetNormalizer: Bool) {
+        syntheticScrollIdleWorkItem?.cancel()
+        syntheticScrollIdleWorkItem = nil
+        if resetNormalizer {
+            scrollNormalizer.resetWithoutEmitting()
+        }
+    }
+
+    private func scheduleSyntheticScrollIdleEnd() {
+        syntheticScrollIdleWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.syntheticScrollIdleWorkItem = nil
+            guard self.isRemoteConnected else {
+                self.scrollNormalizer.resetWithoutEmitting()
+                return
+            }
+            if let closing = self.scrollNormalizer.finishSyntheticGestureIfActive() {
+                self.onScroll?(closing.xNorm, closing.yNorm, closing.dx, closing.dy, closing.phaseFlag)
+            }
+        }
+        syntheticScrollIdleWorkItem = item
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + VelaViewerScrollNormalizer.syntheticIdleEndDelaySec,
+            execute: item
+        )
+    }
+
     func flushHeldInputsToActiveCallbacks() {
+        flushSyntheticScrollGestureIfActive()
         guard isRemoteConnected else {
             heldInputs.clearWithoutEmitting()
             return
@@ -483,28 +528,35 @@ final class VelaViewerCanvasNSView: NSView {
         onMouseButton?(x, y, .middle, false)
     }
 
+    private static func scrollPhaseKind(for phase: NSEvent.Phase) -> VelaViewerScrollNormalizer.PhaseKind {
+        if phase == [] { return .none }
+        if phase == .began { return .began }
+        if phase == .ended || phase == .cancelled { return .ended }
+        return .changed
+    }
+
     override func scrollWheel(with event: NSEvent) {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
-        let phaseFlag: UInt8
-        if event.momentumPhase != [] {
-            phaseFlag = (event.momentumPhase == .ended || event.momentumPhase == .cancelled) ? 2 : 1
-        } else if event.phase == .began {
-            phaseFlag = 3
-        } else if event.phase == .ended || event.phase == .cancelled {
-            phaseFlag = 2
-        } else {
-            phaseFlag = 0
-        }
-        let wheelScale: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 10.0
-        onScroll?(
-            Float(x),
-            Float(y),
-            Float(event.scrollingDeltaX * wheelScale),
-            Float(event.scrollingDeltaY * wheelScale),
-            phaseFlag
+        let result = scrollNormalizer.normalize(
+            xNorm: Float(x),
+            yNorm: Float(y),
+            scrollingDeltaX: Double(event.scrollingDeltaX),
+            scrollingDeltaY: Double(event.scrollingDeltaY),
+            hasPreciseScrollingDeltas: event.hasPreciseScrollingDeltas,
+            phase: Self.scrollPhaseKind(for: event.phase),
+            momentumPhase: Self.scrollPhaseKind(for: event.momentumPhase)
         )
+        if result.shouldCancelSyntheticEndTimer {
+            cancelSyntheticScrollIdleEnd(resetNormalizer: false)
+        }
+        for pkt in result.packets {
+            onScroll?(pkt.xNorm, pkt.yNorm, pkt.dx, pkt.dy, pkt.phaseFlag)
+        }
+        if result.shouldScheduleSyntheticEndTimer {
+            scheduleSyntheticScrollIdleEnd()
+        }
     }
 
     override func magnify(with event: NSEvent) {

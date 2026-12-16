@@ -3234,7 +3234,7 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testVelaUpdaterHostAllowlistDefaultVersionAndBundleBuildVerification() throws {
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.7.4")
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.7.5")
 
         // Strict GitHub host allowlist
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.4.0/Vela.zip")!))
@@ -6492,9 +6492,9 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {
-        // 1. defaultVersion & defaultBuild synced to "0.7.4" / "26"
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.7.4")
-        XCTAssertEqual(VelaUpdater.defaultBuild, "26")
+        // 1. defaultVersion & defaultBuild synced to "0.7.5" / "27"
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.7.5")
+        XCTAssertEqual(VelaUpdater.defaultBuild, "27")
 
         // 2. github.com pinned to /surfire/vela/releases/ in isAllowedDownloadURL
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-macos-arm64.zip")!))
@@ -7541,10 +7541,32 @@ final class VelaHostCoreTests: XCTestCase {
         ))
         XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventIsContinuous), 0)
         XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventDeltaAxis1), -3)
-        XCTAssertNotEqual(discreteEvent.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), 0)
+        XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), -30)
+        XCTAssertEqual(discreteEvent.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1), -3.0, accuracy: 0.002)
         XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventScrollPhase), 0)
         XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventMomentumPhase), 0)
-        XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventScrollCount), 3)
+        XCTAssertEqual(discreteEvent.getIntegerValueField(.scrollWheelEventScrollCount), 0)
+
+        // Issue #37: sub-line discrete mouse wheel tick (`dy = -1`, i.e. macOS `scrollingDeltaY = -0.1`)
+        // MUST keep non-zero `DeltaAxis1 = -1` for Chrome while preserving `-1` pt / `-0.1` fixedPt
+        // instead of amplifying 10x to `-10` pt / `-1.0` lines.
+        let subLineSpec = InputAndAXEngine.scrollEventSpec(
+            for: .changed,
+            dx: 0,
+            dy: -1,
+            wasGestureActive: false,
+            wasMomentum: false
+        )
+        let subLineEvent = try XCTUnwrap(InputAndAXEngine.buildScrollCGEvent(
+            source: nil,
+            spec: subLineSpec,
+            activeFlags: []
+        ))
+        XCTAssertEqual(subLineEvent.getIntegerValueField(.scrollWheelEventIsContinuous), 0)
+        XCTAssertEqual(subLineEvent.getIntegerValueField(.scrollWheelEventDeltaAxis1), -1)
+        XCTAssertEqual(subLineEvent.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), -1)
+        XCTAssertEqual(subLineEvent.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1), -0.1, accuracy: 0.002)
+        XCTAssertEqual(subLineEvent.getIntegerValueField(.scrollWheelEventScrollCount), 0)
 
         // Continuous trackpad gesture (`.began` -> `.changed`) stays `.pixel` with `isContinuous == 1`.
         let trackpadSpec = InputAndAXEngine.scrollEventSpec(

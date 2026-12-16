@@ -1364,6 +1364,180 @@ public final class VelaViewerHeldInputTracker: @unchecked Sendable {
     }
 }
 
+/// Wire payload emitted by `VelaViewerScrollNormalizer` for `FastInputOp.scroll`.
+public struct VelaViewerScrollPacket: Equatable, Sendable {
+    public let xNorm: Float
+    public let yNorm: Float
+    public let dx: Float
+    public let dy: Float
+    /// FastInput scroll phase flag (`0=Changed`, `1=Momentum`, `2=Ended`, `3=Began`).
+    public let phaseFlag: UInt8
+
+    public init(xNorm: Float, yNorm: Float, dx: Float, dy: Float, phaseFlag: UInt8) {
+        self.xNorm = xNorm
+        self.yNorm = yNorm
+        self.dx = dx
+        self.dy = dy
+        self.phaseFlag = phaseFlag
+    }
+}
+
+/// Normalized viewer-side scroll event outcome.
+public struct VelaViewerScrollNormalizationResult: Equatable, Sendable {
+    public let packets: [VelaViewerScrollPacket]
+    /// When `true`, caller should (re)arm a short idle timer to close the synthetic continuous
+    /// scroll gesture emitted for phaseless high-precision mice / smooth-scroll utilities.
+    public let shouldScheduleSyntheticEndTimer: Bool
+    /// When `true`, caller should cancel any pending synthetic idle-end timer.
+    public let shouldCancelSyntheticEndTimer: Bool
+
+    public init(
+        packets: [VelaViewerScrollPacket],
+        shouldScheduleSyntheticEndTimer: Bool,
+        shouldCancelSyntheticEndTimer: Bool
+    ) {
+        self.packets = packets
+        self.shouldScheduleSyntheticEndTimer = shouldScheduleSyntheticEndTimer
+        self.shouldCancelSyntheticEndTimer = shouldCancelSyntheticEndTimer
+    }
+}
+
+/// Normalizes macOS AppKit `NSEvent.scrollWheel` inputs into `FastInputOp.scroll` packets while
+/// distinguishing three real device classes without any protocol change:
+/// 1. Phased trackpad / Magic Mouse gestures (`phase != []` or `momentumPhase != []`): forwarded
+///    verbatim with native `.began -> .changed -> .ended -> .momentum -> .ended` lifecycle.
+/// 2. Phaseless precise/smooth-scroll streams (`hasPreciseScrollingDeltas == true`, `phase == []`,
+///    `momentumPhase == []`, e.g. Mos / LinearMouse / Mac Mouse Fix / high-resolution wheels):
+///    wrapped in a synthetic `.began` + idle `.ended` continuous gesture so the host preserves 1:1
+///    pixel deltas instead of misclassifying each 60-120Hz micro-step as a discrete line notch.
+/// 3. Discrete mechanical mouse wheels (`hasPreciseScrollingDeltas == false`, `phase == []`,
+///    `momentumPhase == []`): closes any active synthetic continuous session first, then forwards
+///    isolated `.changed` packets scaled by `10.0` (where `10.0` wire units = `1.0` macOS line).
+public final class VelaViewerScrollNormalizer: @unchecked Sendable {
+    public enum PhaseKind: Equatable, Sendable {
+        case none
+        case began
+        case changed
+        case ended
+    }
+
+    public static let syntheticIdleEndDelaySec: TimeInterval = 0.12
+
+    private let lock = NSLock()
+    private var syntheticPreciseActive: Bool = false
+    private var lastScrollNorm: (x: Float, y: Float) = (0.5, 0.5)
+
+    public init() {}
+
+    public var isSyntheticPreciseGestureActive: Bool {
+        lock.withLock { syntheticPreciseActive }
+    }
+
+    public func normalize(
+        xNorm: Float,
+        yNorm: Float,
+        scrollingDeltaX: Double,
+        scrollingDeltaY: Double,
+        hasPreciseScrollingDeltas: Bool,
+        phase: PhaseKind,
+        momentumPhase: PhaseKind
+    ) -> VelaViewerScrollNormalizationResult {
+        lock.withLock {
+            let scale = hasPreciseScrollingDeltas ? 1.0 : 10.0
+            let dx = Float(scrollingDeltaX * scale)
+            let dy = Float(scrollingDeltaY * scale)
+            lastScrollNorm = (xNorm, yNorm)
+
+            // 1. Explicit momentum phase (trackpad / Magic Mouse inertia).
+            if momentumPhase != .none {
+                let wasSynthetic = syntheticPreciseActive
+                syntheticPreciseActive = false
+                let flag: UInt8 = (momentumPhase == .ended) ? 2 : 1
+                return VelaViewerScrollNormalizationResult(
+                    packets: [VelaViewerScrollPacket(xNorm: xNorm, yNorm: yNorm, dx: dx, dy: dy, phaseFlag: flag)],
+                    shouldScheduleSyntheticEndTimer: false,
+                    shouldCancelSyntheticEndTimer: wasSynthetic
+                )
+            }
+
+            // 2. Explicit touch/trackpad gesture phase.
+            if phase != .none {
+                let wasSynthetic = syntheticPreciseActive
+                syntheticPreciseActive = false
+                let flag: UInt8
+                switch phase {
+                case .began: flag = 3
+                case .ended: flag = 2
+                case .changed, .none: flag = 0
+                }
+                return VelaViewerScrollNormalizationResult(
+                    packets: [VelaViewerScrollPacket(xNorm: xNorm, yNorm: yNorm, dx: dx, dy: dy, phaseFlag: flag)],
+                    shouldScheduleSyntheticEndTimer: false,
+                    shouldCancelSyntheticEndTimer: wasSynthetic
+                )
+            }
+
+            // 3. Phaseless precise/smooth-scroll stream (Mos / LinearMouse / Mac Mouse Fix / high-res mouse).
+            if hasPreciseScrollingDeltas {
+                guard abs(scrollingDeltaX) > 1e-6 || abs(scrollingDeltaY) > 1e-6 else {
+                    return VelaViewerScrollNormalizationResult(
+                        packets: [],
+                        shouldScheduleSyntheticEndTimer: false,
+                        shouldCancelSyntheticEndTimer: false
+                    )
+                }
+                let flag: UInt8 = syntheticPreciseActive ? 0 : 3
+                syntheticPreciseActive = true
+                return VelaViewerScrollNormalizationResult(
+                    packets: [VelaViewerScrollPacket(xNorm: xNorm, yNorm: yNorm, dx: dx, dy: dy, phaseFlag: flag)],
+                    shouldScheduleSyntheticEndTimer: true,
+                    shouldCancelSyntheticEndTimer: false
+                )
+            }
+
+            // 4. Phaseless discrete physical mouse wheel: close any lingering synthetic continuous
+            //    session first so the host treats this packet strictly as discrete (`isContinuous = 0`).
+            var out: [VelaViewerScrollPacket] = []
+            let wasSynthetic = syntheticPreciseActive
+            if syntheticPreciseActive {
+                syntheticPreciseActive = false
+                out.append(VelaViewerScrollPacket(xNorm: xNorm, yNorm: yNorm, dx: 0, dy: 0, phaseFlag: 2))
+            }
+            if abs(scrollingDeltaX) > 1e-6 || abs(scrollingDeltaY) > 1e-6 {
+                out.append(VelaViewerScrollPacket(xNorm: xNorm, yNorm: yNorm, dx: dx, dy: dy, phaseFlag: 0))
+            }
+            return VelaViewerScrollNormalizationResult(
+                packets: out,
+                shouldScheduleSyntheticEndTimer: false,
+                shouldCancelSyntheticEndTimer: wasSynthetic
+            )
+        }
+    }
+
+    /// Closes an active synthetic phaseless-precise gesture (on idle timeout or focus loss) and
+    /// returns the `.ended` packet to emit while still connected.
+    public func finishSyntheticGestureIfActive() -> VelaViewerScrollPacket? {
+        lock.withLock {
+            guard syntheticPreciseActive else { return nil }
+            syntheticPreciseActive = false
+            return VelaViewerScrollPacket(
+                xNorm: lastScrollNorm.x,
+                yNorm: lastScrollNorm.y,
+                dx: 0,
+                dy: 0,
+                phaseFlag: 2
+            )
+        }
+    }
+
+    /// Resets state without emitting (used on disconnect / slot teardown).
+    public func resetWithoutEmitting() {
+        lock.withLock {
+            syntheticPreciseActive = false
+        }
+    }
+}
+
 /// Coordinates held-input release strictly BEFORE `VelaViewerSessionPool` active-slot mutations,
 /// disconnects, and focus loss, and computes whether an incoming switched slot needs adaptive resize.
 public final class VelaViewerInputLifecycleCoordinator: @unchecked Sendable {

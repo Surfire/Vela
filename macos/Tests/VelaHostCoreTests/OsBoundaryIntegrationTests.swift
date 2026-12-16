@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -46,12 +47,18 @@ final class OsBoundaryIntegrationTests: XCTestCase {
         let bounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
 
         // 1a. Direct builder contract for vertical down (-30px -> -3 lines), up (+10px -> +1 line),
-        //     and sub-notch fractional clamping (-4px -> -1 line, +4px -> +1 line).
-        let verticalCases: [(dy: Double, expectedLines: Int64, expectedSign: Int64)] = [
-            (-30.0, -3, -1),
-            (10.0, 1, 1),
-            (-4.0, -1, -1),
-            (4.0, 1, 1),
+        //     and sub-line macOS wheel ticks (-1px -> -0.1 lines, -3px -> -0.3 lines, -4px -> -0.4 lines,
+        //     +4px -> +0.4 lines, -15px -> -1.5 lines) verifying BOTH Chrome non-zero `DeltaAxis1`
+        //     (Issue #23) AND exact unamplified `PointDeltaAxis1` / `FixedPtDeltaAxis1` / `NSEvent.scrollingDeltaY`
+        //     (Issue #37 — no 3.3x-10x boost on sub-line macOS physical mice).
+        let verticalCases: [(dy: Double, expectedLines: Int64, expectedPointDelta: Int64, expectedFixedPt: Double)] = [
+            (-30.0, -3, -30, -3.0),
+            (-15.0, -1, -15, -1.5),
+            (10.0, 1, 10, 1.0),
+            (-4.0, -1, -4, -0.4),
+            (4.0, 1, 4, 0.4),
+            (-3.0, -1, -3, -0.3),
+            (-1.0, -1, -1, -0.1),
         ]
         for tc in verticalCases {
             let spec = InputAndAXEngine.scrollEventSpec(
@@ -76,18 +83,32 @@ final class OsBoundaryIntegrationTests: XCTestCase {
             XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventMomentumPhase), 0)
             XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventDeltaAxis1), tc.expectedLines)
             XCTAssertNotEqual(ev.getIntegerValueField(.scrollWheelEventDeltaAxis1), 0)
-            let pointAxis1 = ev.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
-            XCTAssertNotEqual(pointAxis1, 0, "Safari/AppKit point delta must be non-zero for dy=\(tc.dy)")
-            XCTAssertEqual(pointAxis1 > 0 ? 1 : -1, tc.expectedSign)
+            XCTAssertEqual(
+                ev.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+                tc.expectedPointDelta,
+                "PointDeltaAxis1 must match unamplified dy=\(tc.dy)"
+            )
+            XCTAssertEqual(
+                ev.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1),
+                tc.expectedFixedPt,
+                accuracy: 0.002,
+                "FixedPtDeltaAxis1 must preserve exact sub-line magnitude for dy=\(tc.dy)"
+            )
             XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventDeltaAxis2), 0)
-            XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventScrollCount), abs(tc.expectedLines))
+            XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventScrollCount), 0)
             XCTAssertEqual(ev.flags, [])
+
+            let ns = try XCTUnwrap(NSEvent(cgEvent: ev))
+            XCTAssertFalse(ns.hasPreciseScrollingDeltas)
+            XCTAssertEqual(Double(ns.scrollingDeltaY), tc.expectedFixedPt, accuracy: 0.002)
+            XCTAssertEqual(Double(ns.deltaY), tc.expectedFixedPt, accuracy: 0.002)
         }
 
-        // 1b. Horizontal discrete wheel (-20px -> -2 lines on axis 2, +30px -> +3 lines on axis 2).
-        let horizontalCases: [(dx: Double, expectedLines: Int64, expectedSign: Int64)] = [
-            (-20.0, -2, -1),
-            (30.0, 3, 1),
+        // 1b. Horizontal discrete wheel (-20px -> -2 lines, +30px -> +3 lines, +2px -> +0.2 sub-line on axis 2).
+        let horizontalCases: [(dx: Double, expectedLines: Int64, expectedPointDelta: Int64, expectedFixedPt: Double)] = [
+            (-20.0, -2, -20, -2.0),
+            (30.0, 3, 30, 3.0),
+            (2.0, 1, 2, 0.2),
         ]
         for tc in horizontalCases {
             let spec = InputAndAXEngine.scrollEventSpec(
@@ -107,19 +128,22 @@ final class OsBoundaryIntegrationTests: XCTestCase {
             XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventScrollPhase), 0)
             XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventMomentumPhase), 0)
             XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventDeltaAxis1), 0)
+            XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), 0)
             XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventDeltaAxis2), tc.expectedLines)
-            let pointAxis2 = ev.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
-            XCTAssertNotEqual(pointAxis2, 0, "Horizontal point delta must be non-zero for dx=\(tc.dx)")
-            XCTAssertEqual(pointAxis2 > 0 ? 1 : -1, tc.expectedSign)
-            XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventScrollCount), abs(tc.expectedLines))
+            XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventPointDeltaAxis2), tc.expectedPointDelta)
+            XCTAssertEqual(ev.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2), tc.expectedFixedPt, accuracy: 0.002)
+            XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventScrollCount), 0)
             XCTAssertEqual(ev.flags, [])
+            let ns = try XCTUnwrap(NSEvent(cgEvent: ev))
+            XCTAssertFalse(ns.hasPreciseScrollingDeltas)
+            XCTAssertEqual(Double(ns.scrollingDeltaX), tc.expectedFixedPt, accuracy: 0.002)
         }
 
-        // 1c. Simultaneous vertical + horizontal discrete wheel populates BOTH axes.
+        // 1c. Simultaneous vertical + horizontal discrete wheel populates BOTH axes without amplification.
         let diagSpec = InputAndAXEngine.scrollEventSpec(
             for: .changed,
-            dx: 20,
-            dy: -30,
+            dx: 2,
+            dy: -3,
             wasGestureActive: false,
             wasMomentum: false
         )
@@ -129,11 +153,13 @@ final class OsBoundaryIntegrationTests: XCTestCase {
             activeFlags: []
         ))
         XCTAssertEqual(diagEv.getIntegerValueField(.scrollWheelEventIsContinuous), 0)
-        XCTAssertEqual(diagEv.getIntegerValueField(.scrollWheelEventDeltaAxis1), -3)
-        XCTAssertLessThan(diagEv.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), 0)
-        XCTAssertEqual(diagEv.getIntegerValueField(.scrollWheelEventDeltaAxis2), 2)
-        XCTAssertGreaterThan(diagEv.getIntegerValueField(.scrollWheelEventPointDeltaAxis2), 0)
-        XCTAssertEqual(diagEv.getIntegerValueField(.scrollWheelEventScrollCount), 3)
+        XCTAssertEqual(diagEv.getIntegerValueField(.scrollWheelEventDeltaAxis1), -1)
+        XCTAssertEqual(diagEv.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), -3)
+        XCTAssertEqual(diagEv.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1), -0.3, accuracy: 0.002)
+        XCTAssertEqual(diagEv.getIntegerValueField(.scrollWheelEventDeltaAxis2), 1)
+        XCTAssertEqual(diagEv.getIntegerValueField(.scrollWheelEventPointDeltaAxis2), 2)
+        XCTAssertEqual(diagEv.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2), 0.2, accuracy: 0.002)
+        XCTAssertEqual(diagEv.getIntegerValueField(.scrollWheelEventScrollCount), 0)
 
         // 1d. Zero-delta orphan discrete scroll emits no CGEvent.
         let zeroSpec = InputAndAXEngine.scrollEventSpec(
@@ -182,6 +208,140 @@ final class OsBoundaryIntegrationTests: XCTestCase {
         let afterReleaseScroll = try XCTUnwrap(collector.events(ofType: .scrollWheel).first)
         XCTAssertEqual(afterReleaseScroll.flags, [])
         XCTAssertEqual(afterReleaseScroll.getIntegerValueField(.scrollWheelEventDeltaAxis1), -1)
+    }
+
+    func testViewerToHostScrollRoundTripPreserves1To1SensitivityAcrossMouseAndSmoothScroll() throws {
+        // Issue #37 end-to-end macOS Viewer -> macOS Host regression test:
+        // Verifies that (A) standard macOS physical mice emitting sub-line ticks (`-0.1`, `-0.3`)
+        // round-trip 1:1 without 3.3x-10x amplification while still keeping non-zero `DeltaAxis1`
+        // for Chrome/Electron, AND (B) phaseless high-precision smooth-scroll mice/utilities
+        // (`hasPreciseScrollingDeltas == true, phase == []`, e.g. Mos / LinearMouse / Mac Mouse Fix)
+        // stay on the continuous `.pixel` channel and cleanly close when switching back to discrete.
+        let collector = RealCGEventCollector()
+        let engine = makeTestEngine(collector: collector)
+        let normalizer = VelaViewerScrollNormalizer()
+        let bounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+
+        func replay(_ packets: [VelaViewerScrollPacket]) {
+            for pkt in packets {
+                let phase = VelaScrollPhase.fromFastInputFlag(pkt.phaseFlag)
+                engine.handleScroll(
+                    xNorm: Double(pkt.xNorm),
+                    yNorm: Double(pkt.yNorm),
+                    dx: Double(pkt.dx),
+                    dy: Double(pkt.dy),
+                    phase: phase,
+                    displayBounds: bounds
+                )
+            }
+        }
+
+        // (A) Physical discrete mouse wheel (`hasPreciseScrollingDeltas == false`): slow & medium ticks.
+        let discreteInputLines: [Double] = [-0.1, -0.3, -1.0, -1.5]
+        for localLineDelta in discreteInputLines {
+            collector.clear()
+            let norm = normalizer.normalize(
+                xNorm: 0.5,
+                yNorm: 0.5,
+                scrollingDeltaX: 0,
+                scrollingDeltaY: localLineDelta,
+                hasPreciseScrollingDeltas: false,
+                phase: .none,
+                momentumPhase: .none
+            )
+            XCTAssertEqual(norm.packets.count, 1)
+            XCTAssertFalse(norm.shouldScheduleSyntheticEndTimer)
+            replay(norm.packets)
+
+            let ev = try XCTUnwrap(collector.events(ofType: .scrollWheel).first)
+            XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventIsContinuous), 0)
+            XCTAssertNotEqual(ev.getIntegerValueField(.scrollWheelEventDeltaAxis1), 0)
+            XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventScrollCount), 0)
+            let ns = try XCTUnwrap(NSEvent(cgEvent: ev))
+            XCTAssertFalse(ns.hasPreciseScrollingDeltas)
+            XCTAssertEqual(Double(ns.scrollingDeltaY), localLineDelta, accuracy: 0.002)
+            XCTAssertEqual(Double(ns.deltaY), localLineDelta, accuracy: 0.002)
+        }
+
+        // (B) Phaseless precise smooth-scroll stream (`hasPreciseScrollingDeltas == true, phase == []`):
+        //     5 micro-steps (`-1, -2, -3, -2, -1` px) must stay continuous `.pixel` (`isContinuous == 1`),
+        //     summing to `-9` px instead of exploding into `-5` full lines (`-50` px / `-200` px Chrome).
+        collector.clear()
+        let smoothPixels: [Double] = [-1, -2, -3, -2, -1]
+        for px in smoothPixels {
+            let norm = normalizer.normalize(
+                xNorm: 0.5,
+                yNorm: 0.5,
+                scrollingDeltaX: 0,
+                scrollingDeltaY: px,
+                hasPreciseScrollingDeltas: true,
+                phase: .none,
+                momentumPhase: .none
+            )
+            XCTAssertEqual(norm.packets.count, 1)
+            XCTAssertTrue(norm.shouldScheduleSyntheticEndTimer)
+            replay(norm.packets)
+        }
+        XCTAssertTrue(normalizer.isSyntheticPreciseGestureActive)
+        let smoothEvents = collector.events(ofType: .scrollWheel)
+        XCTAssertEqual(smoothEvents.count, 5)
+        XCTAssertEqual(smoothEvents[0].getIntegerValueField(.scrollWheelEventScrollPhase), Int64(CGScrollPhase.began.rawValue))
+        for (idx, ev) in smoothEvents.enumerated() {
+            XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventIsContinuous), 1, "index \(idx)")
+            XCTAssertEqual(ev.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), Int64(smoothPixels[idx]), "index \(idx)")
+            let ns = try XCTUnwrap(NSEvent(cgEvent: ev))
+            XCTAssertTrue(ns.hasPreciseScrollingDeltas, "index \(idx)")
+            XCTAssertEqual(Double(ns.scrollingDeltaY), smoothPixels[idx], accuracy: 0.001, "index \(idx)")
+        }
+
+        // (C) Immediate discrete mouse wheel before the 120ms idle timer expires MUST first emit a
+        //     closing `.ended` packet so the host resets `isScrollGestureActive` before processing discrete.
+        collector.clear()
+        let switchToDiscrete = normalizer.normalize(
+            xNorm: 0.5,
+            yNorm: 0.5,
+            scrollingDeltaX: 0,
+            scrollingDeltaY: -0.2,
+            hasPreciseScrollingDeltas: false,
+            phase: .none,
+            momentumPhase: .none
+        )
+        XCTAssertFalse(normalizer.isSyntheticPreciseGestureActive)
+        XCTAssertTrue(switchToDiscrete.shouldCancelSyntheticEndTimer)
+        XCTAssertEqual(switchToDiscrete.packets.count, 2)
+        XCTAssertEqual(switchToDiscrete.packets[0].phaseFlag, 2) // synthetic .ended
+        XCTAssertEqual(switchToDiscrete.packets[1].phaseFlag, 0) // discrete .changed
+        replay(switchToDiscrete.packets)
+
+        let postSwitch = collector.events(ofType: .scrollWheel)
+        XCTAssertEqual(postSwitch.count, 2)
+        XCTAssertEqual(postSwitch[0].getIntegerValueField(.scrollWheelEventIsContinuous), 1)
+        XCTAssertEqual(postSwitch[0].getIntegerValueField(.scrollWheelEventScrollPhase), Int64(CGScrollPhase.ended.rawValue))
+        XCTAssertEqual(postSwitch[1].getIntegerValueField(.scrollWheelEventIsContinuous), 0)
+        XCTAssertEqual(postSwitch[1].getIntegerValueField(.scrollWheelEventDeltaAxis1), -1)
+        XCTAssertEqual(postSwitch[1].getIntegerValueField(.scrollWheelEventPointDeltaAxis1), -2)
+        XCTAssertEqual(postSwitch[1].getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1), -0.2, accuracy: 0.002)
+
+        // (D) Idle timer closure cleanly emits `.ended` and clears state; subsequent calls return nil.
+        let reopen = normalizer.normalize(
+            xNorm: 0.4,
+            yNorm: 0.6,
+            scrollingDeltaX: 0,
+            scrollingDeltaY: -2,
+            hasPreciseScrollingDeltas: true,
+            phase: .none,
+            momentumPhase: .none
+        )
+        replay(reopen.packets)
+        let closing = try XCTUnwrap(normalizer.finishSyntheticGestureIfActive())
+        XCTAssertEqual(closing.phaseFlag, 2)
+        XCTAssertEqual(closing.xNorm, 0.4, accuracy: 0.001)
+        XCTAssertEqual(closing.yNorm, 0.6, accuracy: 0.001)
+        XCTAssertNil(normalizer.finishSyntheticGestureIfActive())
+        collector.clear()
+        replay([closing])
+        let endEv = try XCTUnwrap(collector.events(ofType: .scrollWheel).first)
+        XCTAssertEqual(endEv.getIntegerValueField(.scrollWheelEventScrollPhase), Int64(CGScrollPhase.ended.rawValue))
     }
 
     // MARK: - 2. Continuous Trackpad Scroll Real CGEvent Contract

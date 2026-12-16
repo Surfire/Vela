@@ -129,6 +129,7 @@ jobs:
             core/target
             ~/.gradle/caches
             ~/.gradle/wrapper
+            ~/.m2/repository
           key: ${{ runner.os }}-android-${{ hashFiles('core/Cargo.lock', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/app/build.gradle.kts') }}
           restore-keys: |
             ${{ runner.os }}-android-
