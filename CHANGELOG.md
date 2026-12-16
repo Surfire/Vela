@@ -5,6 +5,27 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.5-rc.1] - 2026-12-16
+
+> **修复 macOS 鼠标滚轮敏感度暴涨 3.3x–10x 回归（Issue #37）· 完整保留 Chrome/Chromium/Electron 滚轮兼容并还原 1:1 亚行精度 · 原生兼容 Mos / LinearMouse / 高分辨率平滑滚轮鼠标**
+
+### 核心更新（简体中文）
+
+- **macOS Host（`InputAndAXEngine`）：修复物理鼠标滚轮敏感度过高（3.3x–10x 放大）问题（#37）**
+  - **问题根因**：自 `v0.7.0` 为兼容 Chrome 改用 `CGEvent(..., units: .line)` 构造离散滚轮以来，`discreteLineNotches` 将 macOS 物理鼠标慢/中速滚轮常见的亚行增量（`scrollingDeltaY = ±0.1 ~ ±0.3` 行，即线上 `±1 ~ ±3` 像素单位）强行向上保底为 `±1` 整行，同时连带覆盖了 `PointDeltaAxis`（`±10`）与 `FixedPtDeltaAxis`（`±1.0`），导致 AppKit、Safari 与 Chrome 的实际滚动距离被放大 3.3x–10x，且将多行幅度写入 `scrollWheelEventScrollCount` 干扰了系统连发滚轮加速。
+  - **1:1 精度修复**：继续用 `units: .line` 保持 `DeltaAxis1/2` 非零（完整保留 Chrome / Chromium / Electron 的 Issue #23 修复），同时将精确原始亚行幅度写回 `PointDeltaAxis1/2` 与 `FixedPtDeltaAxis1/2` 并将 `scrollWheelEventScrollCount` 保持为原生 `0`，在不改协议的前提下同时还原所有应用的 1:1 原始滚轮手感（Windows 高分辨率滚轮发往 macOS Host 亦同步受益）。
+- **macOS Desktop Viewer（`VelaViewerScrollNormalizer`）：兼容无阶段高精度/平滑滚轮工具（Mos / LinearMouse / Mac Mouse Fix 等）**
+  - 对发出 `hasPreciseScrollingDeltas == true` 但 `phase == [] && momentumPhase == []` 的高频平滑微步滚轮流，客户端自动补发合成 `.began` 并配合 `120ms` 空闲超时补发 `.ended`（切回离散滚轮、失焦、切标签或断连时立即安全收尾/清理），确保 Host 始终走原生连续 `.pixel`（`isContinuous = 1`）1:1 像素通道，不再将 60–120Hz 微步误判放大为整行离散滚轮。
+- **真实 CoreGraphics + AppKit 边界回归测试**：在 `OsBoundaryIntegrationTests` 与 `VelaHostCoreTests` 新增亚行垂直/水平/斜向 `CGEvent → NSEvent(cgEvent:)` 读回校验与 Viewer→Host 物理鼠标/平滑滚轮切换端到端回归测试。
+
+### Highlights (English)
+
+- **macOS Host (`InputAndAXEngine`): Fix 3.3x–10x Mouse Scroll Wheel Oversensitivity Regression (#37)**: Keep constructing discrete wheel `CGEvent`s with `units: .line` so `DeltaAxis1/2` remains non-zero for Chrome/Chromium/Electron (preserving Issue #23), while restoring the exact unamplified sub-line/fractional magnitudes into `PointDeltaAxis1/2` and `FixedPtDeltaAxis1/2` (and leaving `scrollWheelEventScrollCount` at native `0`) so AppKit, Safari, and Chrome all scroll 1:1 with local macOS physical mice and Windows high-resolution wheels.
+- **macOS Desktop Viewer (`VelaViewerScrollNormalizer`): Native 1:1 Support for Phaseless High-Precision / Smooth-Scroll Mice**: Automatically wrap phaseless `hasPreciseScrollingDeltas == true` scroll streams (e.g., Mos, LinearMouse, Mac Mouse Fix, and high-resolution wheels) in a synthetic `.began` + `120ms` idle `.ended` continuous gesture (flushed cleanly on discrete-wheel switch, focus loss, tab switch, or disconnect) without any wire-protocol changes.
+- **OS-Boundary Regression Coverage**: Added real `CGEvent` → `NSEvent(cgEvent:)` sub-line readback assertions and full Viewer → Host round-trip tests in `OsBoundaryIntegrationTests` and `VelaHostCoreTests`.
+
+---
+
 ## [0.7.4] - 2026-12-16
 
 > **根治 USB 有线（ADB）60–90 秒假死断连与规则自愈 · 修复 Android 语音输入首次退格误删 2 字符 · 根治 macOS 断连归还窗口 `stateLock` 自死锁 · 全端四层 L1–L4 抗回归质量门禁与 `v0.7.4` 官网焕新（正式版）**

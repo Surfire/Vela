@@ -636,6 +636,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     func flushHeldInputsForFocusLoss() {
+        canvasView.flushSyntheticScrollGestureIfActive()
         inputLifecycleCoordinator.flushActiveSlotForFocusLoss { [weak self] slotId, release in
             self?.sendReleasedInput(release, toSlotId: slotId)
         }
