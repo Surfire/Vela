@@ -159,4 +159,39 @@ class SentinelImeStateTest {
         assertEquals("", state.currentComposing)
         assertEquals(2, resets)
     }
+
+    @Test
+    fun delKeyDownConsumesOneSentinelAndVoiceCommitAdvancesBufferWhileFilteringPureSentinel() {
+        val committed = mutableListOf<String>()
+        val backspaces = mutableListOf<Int>()
+        val commitAdvances = mutableListOf<Int>()
+        val backspaceConsumes = mutableListOf<Int>()
+
+        val state = SentinelImeState(
+            onComposingChanged = {},
+            onCommitText = { committed.add(it) },
+            onBackspace = { backspaces.add(it) },
+            onEnter = {},
+            onResetBuffer = {},
+            onAfterCommitBuffer = { commitAdvances.add(it) },
+            onAfterBackspaceBuffer = { backspaceConsumes.add(it) }
+        )
+
+        // Voice dictation commit advances buffer by committed UTF-16 length (6 chars)
+        state.onCommitTextInput("今天天气真好")
+        assertEquals(listOf("今天天气真好"), committed)
+        assertEquals(listOf(6), commitAdvances)
+
+        // First KEYCODE_DEL emits exactly 1 backspace AND notifies buffer to shrink by 1
+        assertTrue(state.onDelKeyDown())
+        assertEquals(listOf(1), backspaces)
+        assertEquals(listOf(1), backspaceConsumes)
+
+        // Synthetic ZWSP scrub-undo commit MUST NOT leak to remote host; ZWJ emoji MUST pass
+        state.onCommitTextInput("\u200B")
+        state.onCommitTextInput("\u200B\u200B")
+        state.onCommitTextInput("👨‍👩‍👧‍👦")
+        assertEquals(listOf("今天天气真好", "👨‍👩‍👧‍👦"), committed)
+        assertEquals(listOf(6, 0, 0, "👨‍👩‍👧‍👦".length), commitAdvances)
+    }
 }

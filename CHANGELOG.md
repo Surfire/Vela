@@ -5,6 +5,28 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.4-rc.3] - 2026-12-16
+
+> **根治 Android 输入法语音输入后首次退格误删 2 字符问题（水杉输入法 / 编辑器委托退格类 IME）· 升级滚动哨兵与 `updateSelection` 选区回声协议 · 补充 GA 正式版官网同步规范 · 完整包含 `v0.7.4-rc.1` / `rc.2` 全部更新**
+
+### 核心更新（简体中文）
+
+- **Android Client（`VelaImeBridge`）：彻底根治语音输入上屏后首次退格误删 2 个字符**
+  - **问题根因**：部分现代开源及第三方输入法（如水杉输入法 Metasequoia IME v0.9.0、Gboard/Fcitx5 编辑器委托路径）默认发送 `KEYCODE_DEL` 让编辑器自行退格，并等待 `InputMethodManager.updateSelection(...)` 回报及光标前文本变化校验；此前 `VelaImeProxyView` 未调用 `updateSelection` 且 `KEYCODE_DEL` 后本地 2 字符哨兵 `"\u200B\u200B"` 原封不动，导致输入法在 500ms 后误判编辑器“忽略了按键”并补发一次 `deleteSurroundingText(1, 0)`，造成语音上屏后的第 1 下退格连删 2 字。
+  - **标准 Android 选区回声 + 滚动哨兵缓冲**：将固定 2 字符哨兵升级为**滚动零宽哨兵池（默认 16 字符、下限 1、上限 256，触底/触顶自动换长重填确保选区必变化）**，并补齐标准 `InputMethodManager.updateSelection(...)` 通知与嵌套 `beginBatchEdit`/`endBatchEdit` 批量同步：语音/候选 `commitText` 按上屏 UTF-16 长度推进哨兵并回报精确选区；`KEYCODE_DEL`（含 `ACTION_UP` 返回 `true`）与 `deleteSurroundingText*` 真实扣减哨兵并在 ~2ms 内回报确认，既彻底消除 500ms 二次补删，又消除输入法 100ms 退格等待，同时过滤纯 `\u200B` 误回写（完整保留 Emoji `\u200D` 与失焦丢弃未上屏拼音）。
+  - **自动化回归保护**：在 `SentinelImeStateTest` 与 API 34 Robolectric `AndroidOsBoundaryRobolectricTest` 新增完整水杉 `KEYCODE_DEL` 500ms 兜底复现、连续 40 次跨重填边界退格、嵌套 `beginBatchEdit` 与失焦取消回归测试。
+- **发布工程（`docs/RELEASING.md`）：补充 GA 正式版官网内容同步与完善强门禁**
+  - 明确每次正式版发布前必须同步更新并完善官网（`site/index.html`、`site/app.js` 中英双语）及中英文 README 的核心亮点、场景卡片、渠道文案与边界说明，清理历史过期 RC 残留并在发版后复核线上 GitHub Pages。
+- **完整包含 `v0.7.4-rc.1` 与 `v0.7.4-rc.2` 全部修复**：USB 有线（ADB）4 MiB 缓冲 / 4s 写超时 / `<5ms` EOF 快速失败 / `adb reverse --list` 自愈 / Windows 交互托盘托管 ADB、`VelaServer` 原子撤销实时踢出与 `iroh` 优雅关停，以及全端四层 L1–L4 抗回归测试与产物元数据门禁。
+
+### Highlights (English)
+
+- **Android Client (`VelaImeBridge`): Fix Voice-Input First Backspace Deleting 2 Characters**: Upgraded `VelaImeProxyView` / `SentinelInputConnection` from a static 2-char sentinel with no selection notifications to a rolling zero-width sentinel pool (default 16, min 1, max 256, collision-avoiding refill) emitting standard `InputMethodManager.updateSelection(...)` echoes and proper nested `beginBatchEdit`/`endBatchEdit` deferral. `commitText` advances sentinel length by the committed UTF-16 length, and `KEYCODE_DEL` / `deleteSurroundingText*` genuinely decrement the sentinel and emit immediate selection confirmation — eliminating the 500ms fallback second delete in editor-delegating IMEs such as Metasequoia IME (MSIME v0.9.0) while preserving OEM empty-state backspace, Emoji ZWJ (`\u200D`), and focus-loss Pinyin discard. Added unit + API 34 Robolectric regression suites (`SentinelImeStateTest`, `AndroidOsBoundaryRobolectricTest`).
+- **Release Engineering (`docs/RELEASING.md`)**: Codified mandatory website (`site/index.html`, `site/app.js` zh/en) & README content synchronization and stale-RC copy cleanup on every GA release.
+- **Includes all `v0.7.4-rc.1` & `v0.7.4-rc.2` fixes**: USB ADB stability/self-heal/EOF fail-fast, interactive-user Windows ADB ownership, atomic `VelaServer` revocation, graceful `iroh` P2P shutdown, and the 4-layer L1–L4 anti-regression CI & artifact verification suite.
+
+---
+
 ## [0.7.4-rc.2] - 2026-12-16
 
 > **全端四层抗回归质量体系落地（L2 故障注入 / L3 真系统边界 / L4 90 秒耐力压测 / 产物版本门禁）· `VelaServer` 原子撤销实时踢出与 `iroh` P2P 优雅关停 · 完整包含 `v0.7.4-rc.1` USB ADB 稳态与自愈修复**

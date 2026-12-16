@@ -5,6 +5,7 @@ Vela 通过统一的 GitHub Actions 流水线（[`.github/workflows/release.yml`
 > **强制铁律（对齐 Lumen 发布规范）**：
 > 1. 任何 **RC / GA 正式发布**打 tag 推送前，必须先通过全量自动化门禁校验并获得项目维护者明确 **「确认发布」** 授权，禁止未经确认自动打标发布。
 > 2. **禁止含糊模板式 Release 说明**：每个发布版本必须在 [`CHANGELOG.md`](../CHANGELOG.md) 顶部补齐结构化中文 + English Highlights 更新说明；`release.yml` 通过 `scripts/render-release-notes.py --strict` **自动将该版本完整更新内容直接渲染进 GitHub Release 正文与三端 `vela-update-*.json` 的 `notes` 字段**（缺节直接阻断发版），用户无需再跳转查 `CHANGELOG.md`。
+> 3. **每次 GA 正式版必须同步更新与完善官网**：严禁只改版本号就发 GA；每次发布正式版前，必须同步审核并更新 [`site/index.html`](../site/index.html)、[`site/app.js`](../site/app.js)（中英双语 `zh` / `en`）、[`README.md`](../README.md) 与 [`README.en.md`](../README.en.md) 的核心功能亮点、渠道卡片、场景说明、安装文件名与边界条件，清理过时旧版本提示（如历史 `-rc` 专属说明），并在发版后线上复核 GitHub Pages 实际渲染内容。
 
 ---
 
@@ -39,7 +40,12 @@ Vela 通过统一的 GitHub Actions 流水线（[`.github/workflows/release.yml`
   ```sh
   python3 -B scripts/render-release-notes.py body --changelog CHANGELOG.md --tag v<X.Y.Z> --build <N> --strict
   ```
-- [ ] **文档与官网同步（GA 正式版）**：核对 [`README.md`](../README.md)、[`README.en.md`](../README.en.md)、[`site/index.html`](../site/index.html) 与 [`site/app.js`](../site/app.js) 版本号、功能亮点和安装文件名全部一致。
+- [ ] **官网内容与 README 同步完善（每次 GA 正式版必做，不可仅改版本号）**：
+  - 核对并更新 [`site/index.html`](../site/index.html)、[`site/app.js`](../site/app.js)（`zh` / `en` 双语全量同步）、[`README.md`](../README.md) 与 [`README.en.md`](../README.en.md)：
+    1. **版本号与下载产物一致**：Hero 徽章、页脚版本号、Windows 安装包文件名（`Vela-<X.Y.Z>-win64-setup.exe`）及下载按钮链接全部对齐新版本；
+    2. **新增重大能力与场景同步上墙**：将本周期新增的核心能力（例如手柄/虚拟手柄、手势 2.0、USB 有线自愈、输入法/音视频架构升级等）补充进官网核心亮点、场景卡片与架构深潜，保持中英双语 `data-i18n` 键值 1:1 对齐；
+    3. **清理过时历史文案**：移除已被正式版内置的旧版 Prerelease/RC 专属提示与过期标签（如历史 `v0.6.1-rc.2` 残留引用），避免误导新用户；
+    4. **实事求是边界核对**：所有性能/协议/系统边界表述与代码实现严格一致，通过 `python3 -B scripts/check-site-and-ui.py --require-node` 全部门禁。
 
 ### 阶段 3：发版前自动门禁 + 人工确认放行（不可跳过）
 - [ ] 运行全量发版前静态与安全门禁，**0 报错**：
@@ -78,7 +84,7 @@ Vela 通过统一的 GitHub Actions 流水线（[`.github/workflows/release.yml`
   - 正文直接包含完整结构化中英双语更新内容、安装与校验指令，无空洞模板；
   - 12 个发布资产齐全（macOS `.dmg`/`.zip`、Windows `-setup.exe`/`-portable.zip`、Android `.apk`、3 端 `vela-update-*.json` 及 `.sig`、`SHA256SUMS.txt`）。
 - [ ] 核验 `Surfire/homebrew-tap/Casks/vela.rb` 已自动同步为新版本与真实 `sha256`（必要时顺手同步仓内 `packaging/homebrew/Casks/vela.rb` 保持一致）。
-- [ ] 验证 GitHub Pages（<https://surfire.github.io/Vela/>）已自动更新。
+- [ ] 验证 GitHub Pages 官网（<https://surfire.github.io/Vela/>）已自动部署成功，且页面中英双语版本号、下载链接、核心亮点、渠道卡片与本版 GA 正式版完全一致（无过期旧版 RC 文案残留）。
 
 ---
 

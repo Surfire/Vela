@@ -11,7 +11,10 @@ import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
 import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
 import app.vela.android.applyCanvasSystemGestureExclusion
@@ -23,6 +26,7 @@ import app.vela.android.input.ThreeFingerRole
 import app.vela.android.input.TouchpadGestureEngine
 import app.vela.android.input.TouchpadHapticKind
 import app.vela.android.input.TouchpadTuningConfig
+import app.vela.android.input.VelaImeProxyView
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VelaHostStore
 import app.vela.android.service.VelaSessionService
@@ -1066,6 +1070,167 @@ class AndroidOsBoundaryRobolectricTest {
         assertEquals(p2pHex, rawHostPrefs.getString("p2p_endpoint_id", ""))
         assertNotNull(rawHostPrefs.getString("hosts_json", null))
         assertEquals(UsbTransportMode.WIRELESS_FIRST, VelaAppPrefs.getUsbTransportMode(app))
+    }
+
+    // =========================================================================
+    // 5. Real Android IME InputConnection + updateSelection echo (v0.7.4 voice backspace fix)
+    // =========================================================================
+
+    @Test
+    fun velaImeProxyViewVoiceCommitAndEditorDelegatedDelKeyConfirmSelectionWithoutDoubleDelete() {
+        val committed = mutableListOf<String>()
+        val backspaces = mutableListOf<Int>()
+        val composing = mutableListOf<String>()
+        val selectionUpdates = mutableListOf<List<Int>>()
+
+        val imeView = VelaImeProxyView(
+            context = app,
+            onComposingChanged = { composing.add(it) },
+            onCommitText = { committed.add(it) },
+            onBackspace = { backspaces.add(it) },
+            onEnter = {}
+        ).apply {
+            selectionUpdateObserverForTest = { s, e, cs, ce ->
+                selectionUpdates.add(listOf(s, e, cs, ce))
+            }
+        }
+
+        val attrs = EditorInfo()
+        val ic = imeView.onCreateInputConnection(attrs)
+        val initialSel = attrs.initialSelStart
+        assertEquals(VelaImeProxyView.SENTINEL_DEFAULT_LENGTH, initialSel)
+        assertEquals(initialSel, attrs.initialSelEnd)
+
+        // 1. Voice input commits a 6-char Chinese utterance -> remote receives text once,
+        //    local rolling sentinel advances by 6, and updateSelection echoes exact post-commit caret.
+        assertTrue(ic.commitText("今天天气真好", 1))
+        assertEquals(listOf("今天天气真好"), committed)
+        val expectedAfterVoice = initialSel + 6
+        assertEquals(listOf(expectedAfterVoice, expectedAfterVoice, -1, -1), selectionUpdates.last())
+
+        // 2. Simulate editor-delegating IME (e.g. Metasequoia MSIME v0.9.0 ImeEditorDelete):
+        //    reads before-cursor text, sends KEYCODE_DEL DOWN+UP, and checks BOTH immediate
+        //    onUpdateSelection echo AND whether getTextBeforeCursor changed before deciding to
+        //    fire its 500ms fallback deleteSurroundingText(1, 0).
+        val beforeDel1 = ic.getTextBeforeCursor(1024, 0)?.toString().orEmpty()
+        assertEquals(expectedAfterVoice, beforeDel1.length)
+        val updatesBeforeDel1 = selectionUpdates.size
+
+        val down1 = KeyEvent(
+            0L, 0L, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL, 0, 0,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+            KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_KEEP_TOUCH_MODE
+        )
+        val up1 = KeyEvent(
+            0L, 0L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL, 0, 0,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+            KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_KEEP_TOUCH_MODE
+        )
+        assertTrue(ic.sendKeyEvent(down1))
+        assertTrue(ic.sendKeyEvent(up1))
+
+        val afterDel1 = ic.getTextBeforeCursor(1024, 0)?.toString().orEmpty()
+        val gotSelectionEcho = selectionUpdates.size > updatesBeforeDel1
+        // Mirror MSIME ImeEditorDelete.checkIgnored(): only falls back to deleteSurroundingText
+        // if NO updateSelection echo arrived AND getTextBeforeCursor stayed identical.
+        if (!gotSelectionEcho && beforeDel1 == afterDel1) {
+            ic.deleteSurroundingText(1, 0)
+        }
+
+        assertTrue("KEYCODE_DEL must immediately emit imm.updateSelection echo", gotSelectionEcho)
+        assertEquals(
+            listOf(expectedAfterVoice - 1, expectedAfterVoice - 1, -1, -1),
+            selectionUpdates.last()
+        )
+        assertEquals(
+            "Buffer text before cursor must visibly shrink on KEYCODE_DEL",
+            expectedAfterVoice - 1,
+            afterDel1.length
+        )
+        assertEquals(
+            "First backspace after voice input MUST emit exactly 1 remote backspace (not 2)",
+            listOf(1),
+            backspaces
+        )
+
+        // 3. Sustained 40 consecutive KEYCODE_DEL taps (crossing sentinel refill boundary!)
+        //    must NEVER look empty, must ALWAYS emit a changed selection echo, and must emit
+        //    exactly 1 remote backspace per tap.
+        for (tap in 2..40) {
+            val prevBefore = ic.getTextBeforeCursor(1024, 0)?.toString().orEmpty()
+            assertTrue("Sentinel buffer must never become empty (tap=$tap)", prevBefore.isNotEmpty())
+            val prevSel = selectionUpdates.last()[0]
+            val prevCount = selectionUpdates.size
+
+            assertTrue(ic.sendKeyEvent(down1))
+            assertTrue(ic.sendKeyEvent(up1))
+
+            assertTrue("Tap #$tap must emit changed selection echo", selectionUpdates.size > prevCount)
+            val newSel = selectionUpdates.last()[0]
+            assertTrue("Tap #$tap selection must change (prev=$prevSel, new=$newSel)", newSel != prevSel)
+            val afterTap = ic.getTextBeforeCursor(1024, 0)?.toString().orEmpty()
+            assertTrue("Buffer text must change on tap #$tap", afterTap != prevBefore)
+        }
+        assertEquals(40, backspaces.size)
+        assertTrue(backspaces.all { it == 1 })
+    }
+
+    @Test
+    fun velaImeProxyViewComposingBatchEditFocusLossAndDeleteSurroundingPreserveAllInvariants() {
+        val committed = mutableListOf<String>()
+        val backspaces = mutableListOf<Int>()
+        val composing = mutableListOf<String>()
+        val selectionUpdates = mutableListOf<List<Int>>()
+
+        val imeView = VelaImeProxyView(
+            context = app,
+            onComposingChanged = { composing.add(it) },
+            onCommitText = { committed.add(it) },
+            onBackspace = { backspaces.add(it) },
+            onEnter = {}
+        ).apply {
+            selectionUpdateObserverForTest = { s, e, cs, ce ->
+                selectionUpdates.add(listOf(s, e, cs, ce))
+            }
+        }
+
+        val attrs = EditorInfo()
+        val ic = imeView.onCreateInputConnection(attrs)
+        val base = attrs.initialSelStart
+
+        // Batch edit defers updateSelection until outermost endBatchEdit (matching real TextView)
+        assertTrue(ic.beginBatchEdit())
+        assertTrue(ic.beginBatchEdit())
+        assertTrue(ic.setComposingText("nihao", 1))
+        assertEquals("Should defer updateSelection inside nested batch edit", 0, selectionUpdates.size)
+        assertTrue("Inner endBatchEdit returns true while outer batch remains active", ic.endBatchEdit())
+        assertEquals("Should still defer until outer batch ends", 0, selectionUpdates.size)
+        assertFalse("Outermost endBatchEdit returns false when batch finishes", ic.endBatchEdit())
+        assertEquals(listOf(listOf(base + 5, base + 5, base, base + 5)), selectionUpdates)
+
+        // Updating composing to "niha" shrinks composing span cleanly with zero remote backspace
+        assertTrue(ic.setComposingText("niha", 1))
+        assertTrue(backspaces.isEmpty())
+        assertEquals(listOf(base + 4, base + 4, base, base + 4), selectionUpdates.last())
+
+        // AOSP BaseInputConnection.deleteSurroundingText excludes composing text (shifts span left)
+        assertTrue(ic.deleteSurroundingText(1, 0))
+        assertTrue(backspaces.isEmpty())
+        assertEquals(listOf(base + 3, base + 3, base - 1, base + 3), selectionUpdates.last())
+
+        // Focus loss discards raw uncommitted Pinyin without committing to remote host
+        imeView.discardUncommittedComposing()
+        assertTrue("Uncommitted Pinyin must NOT leak on focus loss", committed.isEmpty())
+        assertEquals(listOf(base - 1, base - 1, -1, -1), selectionUpdates.last())
+
+        // Subsequent commit + deleteSurroundingTextInCodePoints (WeType/Gboard Emoji path)
+        assertTrue(ic.commitText("你好👋", 1))
+        assertEquals(listOf("你好👋"), committed)
+        assertEquals(listOf(base + 3, base + 3, -1, -1), selectionUpdates.last())
+
+        assertTrue(ic.deleteSurroundingTextInCodePoints(1, 0))
+        assertEquals(listOf(1), backspaces)
+        assertEquals(listOf(base + 2, base + 2, -1, -1), selectionUpdates.last())
     }
 
     companion object {
