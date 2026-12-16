@@ -4,39 +4,53 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  verify-rust:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      rust_core: ${{ steps.classify.outputs.rust_core }}
+      macos: ${{ steps.classify.outputs.macos }}
+      windows: ${{ steps.classify.outputs.windows }}
+      android: ${{ steps.classify.outputs.android }}
+      full_release_check: ${{ steps.classify.outputs.full_release_check }}
+      scripts_site: ${{ steps.classify.outputs.scripts_site }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Classify changed paths
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -B scripts/check-ci-scope.py \
+            --event-name "$EVENT_NAME" \
+            --ref "$GITHUB_REF_FULL" \
+            --base-sha "$PR_BASE_SHA" \
+            --head-sha "$PR_HEAD_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+  verify-scripts:
+    needs: [scope]
+    if: needs.scope.outputs.scripts_site == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            core/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('core/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
-
-      - name: Verify Rust formatting, lints, and tests
-        run: |
-          cargo fmt --manifest-path core/Cargo.toml --all --check
-          cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
-          cargo test --manifest-path core/Cargo.toml --locked --workspace
 
       - name: Verify scripts, design tokens, site/UI gates, FFI header parity, version sync, and privacy scan
         run: |
@@ -47,6 +61,8 @@ jobs:
           scripts/e2e-android-adb.sh --self-test
           scripts/e2e-windows-remote-smoke.sh --self-test
           python3 -B -m py_compile scripts/*.py
+          python3 -B scripts/check-ci-scope.py --self-test
+          python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
           python3 -B scripts/publish-update-feed.py --self-test
           python3 -B scripts/render-release-notes.py --self-test
           python3 -B scripts/check-version-sync.py --self-test
@@ -58,7 +74,34 @@ jobs:
           python3 -B scripts/verify-artifact-metadata.py --self-test
           scripts/privacy-scan.sh
 
+  verify-rust:
+    needs: [scope]
+    if: needs.scope.outputs.rust_core == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust workspace dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core -> target
+          shared-key: "rust-core"
+
+      - name: Verify Rust formatting, lints, and tests
+        run: |
+          cargo fmt --manifest-path core/Cargo.toml --all --check
+          cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
+          cargo test --manifest-path core/Cargo.toml --locked --workspace
+
   verify-macos:
+    needs: [scope]
+    if: needs.scope.outputs.macos == 'true'
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -69,24 +112,44 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
-      - name: Cache Cargo dependencies
+      - name: Cache Rust workspace dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core -> target
+          shared-key: "macos-ffi"
+
+      - name: Resolve Swift toolchain fingerprint
+        id: swift_env
+        run: |
+          SWIFT_VER="$(swift --version | head -n 1)"
+          echo "Swift: $SWIFT_VER"
+          SWIFT_HASH="$(printf '%s' "$SWIFT_VER" | shasum -a 256 | cut -c1-12)"
+          echo "hash=$SWIFT_HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Swift build artifacts
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            core/target
-          key: ${{ runner.os }}-cargo-macos-${{ hashFiles('core/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-macos-
+          path: macos/.build
+          key: ${{ runner.os }}-swift-${{ steps.swift_env.outputs.hash }}-${{ needs.scope.outputs.full_release_check == 'true' && 'full' || 'pr' }}-${{ hashFiles('macos/Package.swift', 'macos/Sources/**/*.swift', 'macos/Sources/**/*.m', 'macos/Sources/**/*.h', 'macos/Tests/**/*.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-swift-${{ steps.swift_env.outputs.hash }}-${{ needs.scope.outputs.full_release_check == 'true' && 'full' || 'pr' }}-
+            ${{ runner.os }}-swift-${{ steps.swift_env.outputs.hash }}-
 
       - name: Build Rust vela-ffi for macOS arm64
-        run: ./scripts/build-rust-macos.sh
+        env:
+          FULL_RELEASE_CHECK: ${{ needs.scope.outputs.full_release_check }}
+        run: |
+          if [ "${FULL_RELEASE_CHECK:-false}" != "true" ]; then
+            export CARGO_PROFILE_RELEASE_LTO=off
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
+          ./scripts/build-rust-macos.sh
 
       - name: Build and test Swift packages (warnings as errors)
         run: cd macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors
 
       - name: Verify macOS DMG/ZIP/SHA256 packaging pipeline
+        if: needs.scope.outputs.full_release_check == 'true'
         run: |
           printf 'CI packaging dry-run\n' > /tmp/vela-ci-notes.txt
           VELA_ALLOW_UNSIGNED=1 scripts/package-macos-release.sh /tmp/vela-ci-dist /tmp/vela-ci-notes.txt
@@ -102,7 +165,11 @@ jobs:
             --expected-build "$EXPECTED_BUILD"
 
   verify-android:
+    needs: [scope]
+    if: needs.scope.outputs.android == 'true'
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -113,26 +180,27 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache Robolectric Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-robolectric-m2-${{ hashFiles('android/app/build.gradle.kts') }}
+          restore-keys: ${{ runner.os }}-robolectric-m2-
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
           targets: aarch64-linux-android
 
-      - name: Cache Cargo and Gradle dependencies
-        uses: actions/cache@v4
+      - name: Cache Rust workspace dependencies
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            core/target
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-            ~/.m2/repository
-          key: ${{ runner.os }}-android-${{ hashFiles('core/Cargo.lock', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/app/build.gradle.kts') }}
-          restore-keys: |
-            ${{ runner.os }}-android-
+          workspaces: core -> target
+          shared-key: "android-ffi"
 
       - name: Ensure Android NDK
         run: |
@@ -160,12 +228,25 @@ jobs:
           cargo clippy --manifest-path core/Cargo.toml -p vela-ffi --locked --target aarch64-linux-android -- -D warnings
 
       - name: Build Rust vela-ffi for Android arm64-v8a
-        run: ./scripts/build-rust-android.sh
+        env:
+          FULL_RELEASE_CHECK: ${{ needs.scope.outputs.full_release_check }}
+        run: |
+          if [ "${FULL_RELEASE_CHECK:-false}" != "true" ]; then
+            export CARGO_PROFILE_RELEASE_LTO=off
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
+          ./scripts/build-rust-android.sh
 
-      - name: Run Android unit tests and release assembly
+      - name: Run Android unit tests and debug assembly (PR fast path)
+        if: needs.scope.outputs.full_release_check != 'true'
+        run: cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug
+
+      - name: Run Android unit tests and release assembly (full release check)
+        if: needs.scope.outputs.full_release_check == 'true'
         run: cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease
 
       - name: Verify Android release APK metadata
+        if: needs.scope.outputs.full_release_check == 'true'
         run: |
           APK_PATH="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           [ -f "$APK_PATH" ] || APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
@@ -178,6 +259,8 @@ jobs:
             --require-aapt2
 
   verify-windows:
+    needs: [scope]
+    if: needs.scope.outputs.windows == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -188,29 +271,32 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+      - name: Cache Rust workspace dependencies
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            windows/target
-          key: ${{ runner.os }}-cargo-windows-${{ hashFiles('windows/Cargo.toml', 'windows/Cargo.lock', 'core/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-windows-
+          workspaces: windows -> target
+          shared-key: "windows-host"
 
-      - name: Verify Windows Host formatting, lints, tests, and release build
+      - name: Verify Windows Host formatting, lints, tests, and build
         shell: pwsh
+        env:
+          FULL_RELEASE_CHECK: ${{ needs.scope.outputs.full_release_check }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt --manifest-path windows/Cargo.toml --check
           cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path windows/Cargo.toml --locked
-          cargo build --manifest-path windows/Cargo.toml --locked --release
-          .\windows\target\release\vela-win.exe --smoke
+          if ($env:FULL_RELEASE_CHECK -eq 'true') {
+            cargo build --manifest-path windows/Cargo.toml --locked --release
+            .\windows\target\release\vela-win.exe --smoke
+          } else {
+            cargo build --manifest-path windows/Cargo.toml --locked
+            .\windows\target\debug\vela-win.exe --smoke
+          }
 
       - name: Verify Windows Inno Setup installer compilation
+        if: needs.scope.outputs.full_release_check == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -252,3 +338,48 @@ jobs:
             throw "Expected installer not produced: $installerPath"
           }
           python -B scripts/verify-artifact-metadata.py windows --exe "windows/target/release/vela-win.exe" --installer "$installerPath" --expected-version "$version"
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [scope, verify-scripts, verify-rust, verify-macos, verify-android, verify-windows]
+    steps:
+      - name: Evaluate CI job results
+        env:
+          RES_SCOPE: ${{ needs.scope.result }}
+          RES_SCRIPTS: ${{ needs.verify-scripts.result }}
+          RES_RUST: ${{ needs.verify-rust.result }}
+          RES_MACOS: ${{ needs.verify-macos.result }}
+          RES_ANDROID: ${{ needs.verify-android.result }}
+          RES_WINDOWS: ${{ needs.verify-windows.result }}
+        run: |
+          echo "scope=$RES_SCOPE"
+          echo "verify-scripts=$RES_SCRIPTS"
+          echo "verify-rust=$RES_RUST"
+          echo "verify-macos=$RES_MACOS"
+          echo "verify-android=$RES_ANDROID"
+          echo "verify-windows=$RES_WINDOWS"
+
+          failed=0
+          if [ "$RES_SCOPE" != "success" ]; then
+            echo "::error::scope job did not succeed ($RES_SCOPE)"
+            failed=1
+          fi
+          if [ "$RES_SCRIPTS" != "success" ]; then
+            echo "::error::verify-scripts job did not succeed ($RES_SCRIPTS)"
+            failed=1
+          fi
+          for pair in \
+            "verify-rust:$RES_RUST" \
+            "verify-macos:$RES_MACOS" \
+            "verify-android:$RES_ANDROID" \
+            "verify-windows:$RES_WINDOWS"; do
+            name="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "::error::$name job failed or was cancelled ($res)"
+              failed=1
+            fi
+          done
+          exit "$failed"
