@@ -30,14 +30,16 @@ internal class SentinelImeState(
     private val onCommitText: (String) -> Unit,
     private val onBackspace: (count: Int) -> Unit,
     private val onEnter: () -> Unit,
-    private val onResetBuffer: () -> Unit
+    private val onResetBuffer: () -> Unit,
+    private val onAfterCommitBuffer: (committedLength: Int) -> Unit = { onResetBuffer() },
+    private val onAfterBackspaceBuffer: (deletedCount: Int) -> Unit = { onResetBuffer() }
 ) {
     var currentComposing: String = ""
         private set
 
     /**
      * Handles setComposingText(text, ...). Returns true when composing was cleared to empty
-     * so the InputConnection can immediately re-arm the sentinel buffer.
+     * so the InputConnection can immediately ensure the sentinel buffer stays armed.
      */
     fun onSetComposingText(text: String): Boolean {
         currentComposing = text
@@ -46,14 +48,21 @@ internal class SentinelImeState(
     }
 
     fun onCommitTextInput(text: String) {
-        if (text.isNotEmpty()) {
-            if (text == "\n") {
+        val bufferAdvanceLength = when {
+            text.isEmpty() -> 0
+            text == "\n" -> {
                 onEnter()
-            } else {
+                1
+            }
+            // Never leak synthetic sentinel ZWSPs back to the remote host if an IME scrub-undo
+            // attempts to re-insert a deleted sentinel character. (ZWJ \u200D is untouched.)
+            text.all { it == VelaImeProxyView.SENTINEL_CHAR } -> 0
+            else -> {
                 onCommitText(text)
+                text.length
             }
         }
-        reset()
+        clearComposingAfterBufferOp { onAfterCommitBuffer(bufferAdvanceLength) }
     }
 
     /**
@@ -65,8 +74,10 @@ internal class SentinelImeState(
         val pending = currentComposing
         if (allowCommit && pending.isNotEmpty()) {
             onCommitText(pending)
+            clearComposingAfterBufferOp { onAfterCommitBuffer(pending.length) }
+        } else {
+            reset()
         }
-        reset()
     }
 
     /**
@@ -82,7 +93,7 @@ internal class SentinelImeState(
         }
         if (beforeLength > 0) {
             onBackspace(beforeLength)
-            reset()
+            clearComposingAfterBufferOp { onAfterBackspaceBuffer(beforeLength) }
             return SentinelDeleteDecision.BACKSPACE_AND_RESET
         }
         return SentinelDeleteDecision.NO_OP
@@ -101,6 +112,7 @@ internal class SentinelImeState(
     fun onDelKeyDown(): Boolean {
         if (currentComposing.isEmpty()) {
             onBackspace(1)
+            clearComposingAfterBufferOp { onAfterBackspaceBuffer(1) }
             return true
         }
         return false
@@ -111,10 +123,15 @@ internal class SentinelImeState(
             onFinishComposing(allowCommit = true)
         }
         onEnter()
+        clearComposingAfterBufferOp { onAfterCommitBuffer(1) }
     }
 
     fun reset() {
-        onResetBuffer()
+        clearComposingAfterBufferOp(onResetBuffer)
+    }
+
+    private inline fun clearComposingAfterBufferOp(bufferOp: () -> Unit) {
+        bufferOp()
         if (currentComposing.isNotEmpty()) {
             currentComposing = ""
             onComposingChanged("")
@@ -146,6 +163,7 @@ class VelaImeProxyView(
     private var activeConnection: SentinelInputConnection? = null
     @Volatile
     private var suppressFinishCommit: Boolean = false
+    internal var selectionUpdateObserverForTest: ((Int, Int, Int, Int) -> Unit)? = null
 
     init {
         isFocusable = true
@@ -209,23 +227,32 @@ class VelaImeProxyView(
         suppressFinishCommit = false
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
-        outAttrs.initialSelStart = SENTINEL.length
-        outAttrs.initialSelEnd = SENTINEL.length
+        outAttrs.initialSelStart = SENTINEL_DEFAULT_LENGTH
+        outAttrs.initialSelEnd = SENTINEL_DEFAULT_LENGTH
         return SentinelInputConnection(this).also { activeConnection = it }
     }
 
     private inner class SentinelInputConnection(targetView: View) : BaseInputConnection(targetView, true) {
-        private val buffer = SpannableStringBuilder(SENTINEL)
+        private val buffer = SpannableStringBuilder(sentinelOf(SENTINEL_DEFAULT_LENGTH))
+        private var batchEditDepth: Int = 0
+        private var pendingSelectionNotify: Boolean = false
+        private var lastReportedSelStart: Int = SENTINEL_DEFAULT_LENGTH
+        private var lastReportedSelEnd: Int = SENTINEL_DEFAULT_LENGTH
+        private var lastReportedCompStart: Int = -1
+        private var lastReportedCompEnd: Int = -1
+
         private val state = SentinelImeState(
             onComposingChanged = onComposingChanged,
             onCommitText = onCommitText,
             onBackspace = onBackspace,
             onEnter = onEnter,
-            onResetBuffer = ::resetBuffer
+            onResetBuffer = ::discardComposingAndEnsureSentinel,
+            onAfterCommitBuffer = ::advanceBufferForCommit,
+            onAfterBackspaceBuffer = ::consumeSentinelBeforeCursor
         )
 
         init {
-            Selection.setSelection(buffer, SENTINEL.length)
+            Selection.setSelection(buffer, SENTINEL_DEFAULT_LENGTH)
         }
 
         fun isComposing(): Boolean = state.currentComposing.isNotEmpty()
@@ -236,10 +263,117 @@ class VelaImeProxyView(
 
         override fun getEditable(): Editable = buffer
 
-        private fun resetBuffer() {
+        private fun notifySelectionChanged() {
+            if (batchEditDepth > 0) {
+                pendingSelectionNotify = true
+                return
+            }
+            val selStart = Selection.getSelectionStart(buffer).coerceIn(0, buffer.length)
+            val selEnd = Selection.getSelectionEnd(buffer).coerceIn(0, buffer.length)
+            val compStart = getComposingSpanStart(buffer)
+            val compEnd = getComposingSpanEnd(buffer)
+            if (selStart == lastReportedSelStart &&
+                selEnd == lastReportedSelEnd &&
+                compStart == lastReportedCompStart &&
+                compEnd == lastReportedCompEnd
+            ) {
+                return
+            }
+            lastReportedSelStart = selStart
+            lastReportedSelEnd = selEnd
+            lastReportedCompStart = compStart
+            lastReportedCompEnd = compEnd
+            selectionUpdateObserverForTest?.invoke(selStart, selEnd, compStart, compEnd)
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.updateSelection(this@VelaImeProxyView, selStart, selEnd, compStart, compEnd)
+        }
+
+        private fun refillBufferAvoiding(prevSel: Int) {
+            val refillLen = refillLengthAvoiding(prevSel)
             removeComposingSpans(buffer)
-            buffer.replace(0, buffer.length, SENTINEL)
-            Selection.setSelection(buffer, SENTINEL.length)
+            buffer.replace(0, buffer.length, sentinelOf(refillLen))
+            Selection.setSelection(buffer, refillLen)
+        }
+
+        /**
+         * Discards any active composing span without disturbing surrounding rolling sentinel
+         * length unless the buffer would become empty or exceed [SENTINEL_MAX_LENGTH].
+         */
+        private fun discardComposingAndEnsureSentinel() {
+            val prevSel = Selection.getSelectionEnd(buffer).coerceIn(0, buffer.length)
+            val compStart = getComposingSpanStart(buffer)
+            val compEnd = getComposingSpanEnd(buffer)
+            removeComposingSpans(buffer)
+            if (compStart >= 0 && compEnd > compStart && compEnd <= buffer.length) {
+                buffer.delete(compStart, compEnd)
+                Selection.setSelection(buffer, compStart.coerceIn(0, buffer.length))
+            }
+            if (buffer.length < SENTINEL_MIN_LENGTH || buffer.length > SENTINEL_MAX_LENGTH) {
+                refillBufferAvoiding(prevSel)
+            } else {
+                val sel = Selection.getSelectionEnd(buffer).coerceIn(0, buffer.length)
+                Selection.setSelection(buffer, sel)
+            }
+            notifySelectionChanged()
+        }
+
+        /**
+         * Advances the rolling sentinel buffer by [committedLength] UTF-16 code units (replacing
+         * any active composing/selection range) and emits `imm.updateSelection(...)`, matching
+         * standard Android `EditText` selection-echo semantics for voice/candidate commits.
+         */
+        private fun advanceBufferForCommit(committedLength: Int) {
+            val prevSel = Selection.getSelectionEnd(buffer).coerceIn(0, buffer.length)
+            val compStart = getComposingSpanStart(buffer)
+            val compEnd = getComposingSpanEnd(buffer)
+            val selStart = Selection.getSelectionStart(buffer).coerceIn(0, buffer.length)
+            val selEnd = Selection.getSelectionEnd(buffer).coerceIn(0, buffer.length)
+            val replaceStart = if (compStart >= 0 && compEnd >= compStart && compEnd <= buffer.length) {
+                compStart
+            } else {
+                minOf(selStart, selEnd)
+            }
+            val replaceEnd = if (compStart >= 0 && compEnd >= compStart && compEnd <= buffer.length) {
+                compEnd
+            } else {
+                maxOf(selStart, selEnd)
+            }
+            removeComposingSpans(buffer)
+            val advance = committedLength.coerceAtLeast(0)
+            val targetLen = replaceStart + advance + (buffer.length - replaceEnd)
+            if (targetLen in SENTINEL_MIN_LENGTH..SENTINEL_MAX_LENGTH) {
+                buffer.replace(replaceStart, replaceEnd, sentinelOf(advance))
+                val newCaret = (replaceStart + advance).coerceIn(0, buffer.length)
+                Selection.setSelection(buffer, newCaret)
+            } else {
+                refillBufferAvoiding(prevSel)
+            }
+            notifySelectionChanged()
+        }
+
+        /**
+         * Shrinks the rolling sentinel buffer by [deletedCount] UTF-16 code units on Backspace
+         * (`KEYCODE_DEL` or `deleteSurroundingText*`) and reports the moved selection via
+         * `imm.updateSelection(...)` so editor-delegating IMEs (e.g. Metasequoia MSIME, Gboard,
+         * Fcitx5) receive immediate confirmation instead of firing a 500ms fallback second delete.
+         */
+        private fun consumeSentinelBeforeCursor(deletedCount: Int) {
+            val prevSel = Selection.getSelectionEnd(buffer).coerceIn(0, buffer.length)
+            removeComposingSpans(buffer)
+            val deleteCount = deletedCount.coerceAtLeast(1)
+            val selStart = Selection.getSelectionStart(buffer).coerceIn(0, buffer.length)
+            val selEnd = Selection.getSelectionEnd(buffer).coerceIn(0, buffer.length)
+            val caret = minOf(selStart, selEnd)
+            val tailLen = buffer.length - maxOf(selStart, selEnd)
+            val remaining = (caret - deleteCount) + tailLen
+            if (caret >= deleteCount && remaining in SENTINEL_MIN_LENGTH..SENTINEL_MAX_LENGTH) {
+                buffer.delete(caret - deleteCount, maxOf(selStart, selEnd))
+                val newCaret = (caret - deleteCount).coerceIn(0, buffer.length)
+                Selection.setSelection(buffer, newCaret)
+            } else {
+                refillBufferAvoiding(prevSel)
+            }
+            notifySelectionChanged()
         }
 
         private fun syncComposingFromBuffer() {
@@ -251,6 +385,29 @@ class VelaImeProxyView(
                 ""
             }
             state.onComposingSynced(updated)
+            notifySelectionChanged()
+        }
+
+        override fun beginBatchEdit(): Boolean {
+            batchEditDepth++
+            return true
+        }
+
+        override fun endBatchEdit(): Boolean {
+            if (batchEditDepth > 0) {
+                batchEditDepth--
+            }
+            if (batchEditDepth == 0 && pendingSelectionNotify) {
+                pendingSelectionNotify = false
+                notifySelectionChanged()
+            }
+            return batchEditDepth > 0
+        }
+
+        override fun setSelection(start: Int, end: Int): Boolean {
+            val handled = super.setSelection(start, end)
+            notifySelectionChanged()
+            return handled
         }
 
         override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
@@ -259,7 +416,9 @@ class VelaImeProxyView(
             val cleared = state.onSetComposingText(s)
             val handled = super.setComposingText(text, newCursorPosition)
             if (cleared) {
-                resetBuffer()
+                discardComposingAndEnsureSentinel()
+            } else {
+                notifySelectionChanged()
             }
             return handled
         }
@@ -306,9 +465,9 @@ class VelaImeProxyView(
         }
 
         override fun sendKeyEvent(event: KeyEvent): Boolean {
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                when (event.keyCode) {
-                    KeyEvent.KEYCODE_DEL -> {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DEL -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
                         if (state.onDelKeyDown()) {
                             return true
                         }
@@ -316,8 +475,16 @@ class VelaImeProxyView(
                         syncComposingFromBuffer()
                         return handled
                     }
-                    KeyEvent.KEYCODE_ENTER -> {
+                    if (event.action == KeyEvent.ACTION_UP && state.currentComposing.isEmpty()) {
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_ENTER -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
                         state.onEnterKeyDown()
+                        return true
+                    }
+                    if (event.action == KeyEvent.ACTION_UP) {
                         return true
                     }
                 }
@@ -327,7 +494,18 @@ class VelaImeProxyView(
     }
 
     companion object {
-        // Two zero-width spaces give OEM IMEs a non-empty cursor context for reliable Backspace.
-        private const val SENTINEL = "\u200B\u200B"
+        // Rolling zero-width-space sentinel pool gives OEM IMEs a non-empty cursor context for
+        // Backspace while allowing genuine cursor decrement + `imm.updateSelection(...)` echo
+        // confirmations on `KEYCODE_DEL` and `commitText`.
+        internal const val SENTINEL_CHAR: Char = '\u200B'
+        internal const val SENTINEL_DEFAULT_LENGTH: Int = 16
+        internal const val SENTINEL_MIN_LENGTH: Int = 1
+        internal const val SENTINEL_MAX_LENGTH: Int = 256
+
+        internal fun sentinelOf(length: Int): String =
+            if (length <= 0) "" else SENTINEL_CHAR.toString().repeat(length)
+
+        internal fun refillLengthAvoiding(prevSel: Int): Int =
+            if (prevSel == SENTINEL_DEFAULT_LENGTH) SENTINEL_DEFAULT_LENGTH + 1 else SENTINEL_DEFAULT_LENGTH
     }
 }
