@@ -82,11 +82,16 @@ final class VelaHostCoreTests: XCTestCase {
         // Terminals & Electron/IDE/Chromium apps must skip Level-1 AXSelectedText
         XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.apple.Terminal"))
         XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.googlecode.iterm2"))
+        XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.stablyai.orca"))
         XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.microsoft.VSCode"))
         XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.microsoft.VSCodeInsiders"))
         XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.todesktop.230313mzl4w4u92"))
         XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.jetbrains.intellij"))
         XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.google.Chrome"))
+        // Generic Electron app detected via framework probe skips AX even with an unknown bundle ID
+        XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.acme.customchat", isElectronApp: true))
+        XCTAssertTrue(InputAndAXEngine.isIntegratedTerminalIdeBundleId("com.stablyai.orca"))
+        XCTAssertTrue(InputAndAXEngine.isElectronBundleId("com.stablyai.orca"))
 
         // Native AppKit apps must keep Level-1 AXSelectedText enabled
         XCTAssertFalse(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.apple.Notes"))
@@ -2874,8 +2879,14 @@ final class VelaHostCoreTests: XCTestCase {
         let deps = InputAndAXEngine.TextInjectionDependencies(
             frontmostApp: { state.readFrontmost() },
             queryFocusedAX: { state.runAxQuery() },
-            dispatchCGEventUnicode: { text, pid in state.recordCGEvent(text, pid) },
-            dispatchTransientClipboardPaste: { text, pid, force, expPid in state.recordClipboard(text, pid, force, expPid) }
+            dispatchCGEventUnicode: { text, pid in
+                state.recordCGEvent(text, pid)
+                return true
+            },
+            dispatchTransientClipboardPaste: { text, pid, force, expPid in
+                state.recordClipboard(text, pid, force, expPid)
+                return .injected(.transientClipboardPaste(text: text))
+            }
         )
         let engine = InputAndAXEngine(hidIdleProvider: { state.readIdle() }, textInjectionDeps: deps)
 
@@ -6314,7 +6325,8 @@ final class VelaHostCoreTests: XCTestCase {
                 "Expected multiline paste in \(bid) to use transient clipboard paste"
             )
         }
-        // Single-line VS Code remains Tier-2 CGEventUnicode (zero clipboard churn)
+        // Electron apps (VS Code, Orca, etc.) bypass unreliable Tier-1 AX and Tier-2 CGEventUnicode
+        // and route directly to Tier-3 transient clipboard Cmd+V.
         XCTAssertEqual(
             InputAndAXEngine.planTextInjection(
                 text: "echo hi",
@@ -6322,9 +6334,8 @@ final class VelaHostCoreTests: XCTestCase {
                 bracketedPasteIfMultiline: true,
                 canUseAX: false
             ),
-            .cgEventUnicode(text: "echo hi")
+            .transientClipboardPaste(text: "echo hi")
         )
-        // Explicit bracketedPasteIfMultiline == false keeps CGEventUnicode for short text
         XCTAssertEqual(
             InputAndAXEngine.planTextInjection(
                 text: "a\nb",
@@ -6332,8 +6343,191 @@ final class VelaHostCoreTests: XCTestCase {
                 bracketedPasteIfMultiline: false,
                 canUseAX: false
             ),
-            .cgEventUnicode(text: "a\nb")
+            .transientClipboardPaste(text: "a\nb")
         )
+    }
+
+    func testOrcaAndGenericElectronRouteToTransientClipboardWithZeroPiiLogsAndSafeRestore() throws {
+        // 1. Orca (com.stablyai.orca) bypasses Tier-1 AX & Tier-2 CGEventUnicode for all commits
+        XCTAssertEqual(
+            InputAndAXEngine.planTextInjection(
+                text: "你好",
+                bundleId: "com.stablyai.orca",
+                bracketedPasteIfMultiline: true,
+                canUseAX: true
+            ),
+            .transientClipboardPaste(text: "你好")
+        )
+        XCTAssertEqual(
+            InputAndAXEngine.planTextInjection(
+                text: "hello\r\nworld",
+                bundleId: "com.stablyai.orca",
+                bracketedPasteIfMultiline: true,
+                canUseAX: true
+            ),
+            .transientClipboardPaste(text: "hello\nworld")
+        )
+        // Chromium browser non-ASCII text (Chinese/voice) routes to Tier-3 transient clipboard
+        XCTAssertEqual(
+            InputAndAXEngine.planTextInjection(
+                text: "语音输入测试",
+                bundleId: "com.google.Chrome",
+                bracketedPasteIfMultiline: true,
+                canUseAX: true
+            ),
+            .transientClipboardPaste(text: "语音输入测试")
+        )
+
+        // 2. isElectronAppBundle(at:) detects Electron Framework without touching real user apps
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("vela-electron-probe-\(UUID().uuidString)", isDirectory: true)
+        let fakeElectronApp = tmpRoot.appendingPathComponent("FakeElectron.app", isDirectory: true)
+        let fakeNativeApp = tmpRoot.appendingPathComponent("FakeNative.app", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+        try fm.createDirectory(
+            at: fakeElectronApp.appendingPathComponent("Contents/Frameworks/Electron Framework.framework", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try fm.createDirectory(at: fakeNativeApp.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        XCTAssertTrue(InputAndAXEngine.isElectronAppBundle(at: fakeElectronApp))
+        XCTAssertFalse(InputAndAXEngine.isElectronAppBundle(at: fakeNativeApp))
+        XCTAssertFalse(InputAndAXEngine.isElectronAppBundle(at: nil))
+
+        // 3. Generic Electron app routes directly to Tier-3 even if AX claims settable/success,
+        //    propagates real paste failure honestly, and emits zero-PII diagnostic logs.
+        final class LogSink: @unchecked Sendable {
+            private let lock = NSLock()
+            var entries: [(level: String, message: String)] = []
+            var axInsertCount = 0
+            var cgEventCount = 0
+            var clipboardCount = 0
+            var nextPasteResult: InputAndAXEngine.TextInjectionResult = .injected(.transientClipboardPaste(text: ""))
+
+            func log(_ level: String, _ message: String) { lock.withLock { entries.append((level, message)) } }
+            func incAx() { lock.withLock { axInsertCount += 1 } }
+            func incCg() { lock.withLock { cgEventCount += 1 } }
+            func takePasteResult(for text: String) -> InputAndAXEngine.TextInjectionResult {
+                lock.withLock {
+                    clipboardCount += 1
+                    if case .injected = nextPasteResult {
+                        return .injected(.transientClipboardPaste(text: text))
+                    }
+                    return nextPasteResult
+                }
+            }
+            func setNextPasteResult(_ r: InputAndAXEngine.TextInjectionResult) { lock.withLock { nextPasteResult = r } }
+        }
+
+        let sink = LogSink()
+        let secretInput = "绝密语音口令_NEVER_LOG_THIS_12345"
+        let deps = InputAndAXEngine.TextInjectionDependencies(
+            frontmostApp: { (9001, "com.acme.customchat") },
+            queryFocusedAX: {
+                InputAndAXEngine.AXTextFocusSnapshot(
+                    focusedPid: 9001,
+                    focusedBundleId: "com.acme.customchat",
+                    canUseAX: true,
+                    tryAXInsert: { _ in
+                        sink.incAx()
+                        return true
+                    }
+                )
+            },
+            dispatchCGEventUnicode: { _, _ in
+                sink.incCg()
+                return true
+            },
+            dispatchTransientClipboardPaste: { text, _, _, _ in
+                sink.takePasteResult(for: text)
+            },
+            isElectronBundle: { _, bundleId in bundleId == "com.acme.customchat" },
+            diagnosticLogger: { level, msg in sink.log(level, msg) }
+        )
+        let engine = InputAndAXEngine(hidIdleProvider: { 5.0 }, textInjectionDeps: deps)
+        let okRes = engine.injectUnicodeText(secretInput, bracketedPasteIfMultiline: true)
+        XCTAssertEqual(okRes, .injected(.transientClipboardPaste(text: secretInput)))
+        XCTAssertEqual(sink.axInsertCount, 0, "Electron app must bypass Tier-1 AXSelectedText")
+        XCTAssertEqual(sink.cgEventCount, 0, "Electron app must bypass Tier-2 CGEventUnicode")
+        XCTAssertEqual(sink.clipboardCount, 1)
+
+        // Propagate Cmd+V failure honestly instead of falsely reporting .injected
+        sink.setNextPasteResult(.failed(reason: "cmd_v_event_failed"))
+        let failRes = engine.injectUnicodeText(secretInput, bracketedPasteIfMultiline: true)
+        XCTAssertEqual(failRes, .failed(reason: "cmd_v_event_failed"))
+        XCTAssertFalse(failRes.didInject)
+        XCTAssertFalse(failRes.shouldNotifyFocusRequired)
+
+        // Propagate main-thread HID block honestly
+        sink.setNextPasteResult(.blockedByLocalHid)
+        let hidRes = engine.injectUnicodeText(secretInput, bracketedPasteIfMultiline: true)
+        XCTAssertEqual(hidRes, .blockedByLocalHid)
+        XCTAssertTrue(hidRes.shouldNotifyFocusRequired)
+
+        // Zero-PII assertion: no diagnostic log line may contain user plaintext
+        XCTAssertEqual(sink.entries.count, 3)
+        XCTAssertTrue(sink.entries[0].message.contains("tier=TransientClipboard"))
+        XCTAssertTrue(sink.entries[0].message.contains("bundleId=com.acme.customchat"))
+        XCTAssertTrue(sink.entries[0].message.contains("electron=true"))
+        XCTAssertTrue(sink.entries[0].message.contains("utf16=\(secretInput.utf16.count)"))
+        XCTAssertTrue(sink.entries[0].message.contains("result=injected"))
+        XCTAssertEqual(sink.entries[1].level, "WARN")
+        XCTAssertTrue(sink.entries[1].message.contains("result=failed:cmd_v_event_failed"))
+        XCTAssertEqual(sink.entries[2].level, "WARN")
+        XCTAssertTrue(sink.entries[2].message.contains("result=blockedByLocalHid"))
+        for entry in sink.entries {
+            XCTAssertFalse(entry.message.contains(secretInput), "Diagnostic logs must never contain user input text")
+            XCTAssertFalse(entry.message.contains("NEVER_LOG_THIS"))
+        }
+
+        // 4. TransientClipboardCoordinator preserves original clipboard across rapid chained pastes
+        //    and respects external user copies.
+        let coord = InputAndAXEngine.TransientClipboardCoordinator<String>()
+        var pbValue = "ORIG"
+        var pbChange = 10
+
+        let t1 = coord.beginPaste(
+            currentChangeCount: pbChange,
+            readItems: { [pbValue] },
+            writeTransient: {
+                pbValue = "你好"
+                pbChange += 1
+                return pbChange
+            }
+        )
+        // Rapid second IME commit before t1 restores: must preserve "ORIG", NOT "你好"!
+        let t2 = coord.beginPaste(
+            currentChangeCount: pbChange,
+            readItems: { [pbValue] },
+            writeTransient: {
+                pbValue = "世界"
+                pbChange += 1
+                return pbChange
+            }
+        )
+        let staleRestore = coord.takeItemsForRestore(generation: t1.generation, expectedChangeCount: t1.expectedChangeCount, currentChangeCount: pbChange)
+        XCTAssertFalse(staleRestore.shouldRestore, "Superseded paste generation must not restore")
+        let finalRestore = coord.takeItemsForRestore(generation: t2.generation, expectedChangeCount: t2.expectedChangeCount, currentChangeCount: pbChange)
+        XCTAssertTrue(finalRestore.shouldRestore)
+        XCTAssertEqual(finalRestore.items, ["ORIG"], "Chained transient pastes must restore the user's original clipboard")
+
+        // External copy during transient paste window cancels restore (user's new copy wins)
+        pbValue = "ORIG2"
+        let t3 = coord.beginPaste(
+            currentChangeCount: pbChange,
+            readItems: { [pbValue] },
+            writeTransient: {
+                pbValue = "TRANSIENT"
+                pbChange += 1
+                return pbChange
+            }
+        )
+        pbValue = "USER_NEW_COPY"
+        pbChange += 1
+        let externalConflict = coord.takeItemsForRestore(generation: t3.generation, expectedChangeCount: t3.expectedChangeCount, currentChangeCount: pbChange)
+        XCTAssertFalse(externalConflict.shouldRestore, "External clipboard copy must cancel restore")
+
+        // Restore delay must give Electron/Chromium enough read window (>= 300ms)
+        XCTAssertGreaterThanOrEqual(InputAndAXEngine.transientClipboardRestoreDelaySec, 0.3)
     }
 
     func testR2CapturePipelineWarmPauseAbrSyncZeroCopyAndHostSessionControllerUpgrades() async throws {
@@ -8275,8 +8469,11 @@ final class VelaHostCoreTests: XCTestCase {
                     }
                 )
             },
-            dispatchCGEventUnicode: { _, _ in counter.incCGEvent() },
-            dispatchTransientClipboardPaste: { _, _, _, _ in }
+            dispatchCGEventUnicode: { _, _ in
+                counter.incCGEvent()
+                return true
+            },
+            dispatchTransientClipboardPaste: { text, _, _, _ in .injected(.transientClipboardPaste(text: text)) }
         )
         let textEngine = InputAndAXEngine(hidIdleProvider: { 5.0 }, textInjectionDeps: selfDeps)
         let resFrontSelf = textEngine.injectUnicodeText("hello", bracketedPasteIfMultiline: true)

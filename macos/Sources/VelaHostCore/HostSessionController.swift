@@ -2277,6 +2277,8 @@ public final class HostSessionController: @unchecked Sendable {
                 ) {
                     sendControl(notice)
                 }
+            } else if case let .failed(reason) = injectionResult {
+                VelaDiagnosticLog.log("input", level: "WARN", "TextCommit injection failed reason=\(reason) utf16=\(text.utf16.count)")
             }
 
         case let .semanticTap(x, y):
