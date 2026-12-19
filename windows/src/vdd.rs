@@ -14,7 +14,7 @@
 use crate::config;
 use crate::display::{
     MonitorDescriptor, VIRTUAL_DISPLAY_GUIDE_URL, enumerate_monitors, find_primary_monitor,
-    is_monitor_capture_ready, is_rdp_session,
+    is_rdp_session,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -950,7 +950,6 @@ pub fn collect_vdd_probe_evidence(checked_generation: u64) -> VddProbeEvidence {
     }
     #[cfg(not(windows))]
     {
-        let _ = is_monitor_capture_ready;
         VddProbeEvidence {
             checked_generation,
             is_rdp,
@@ -4123,8 +4122,10 @@ mod windows_impl {
             return String::new();
         }
         let u16_slice: Vec<u16> = buf
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         if prop == SPDRP_HARDWAREID {
             parse_utf16_multi_sz(&u16_slice).join(" ")
