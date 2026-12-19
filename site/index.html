@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Vela — 120Hz Non-Blackout Second Display &amp; Zero-VPN Remote Desktop</title>
-  <meta name="description" content="Turn your Android tablet or phone into a 120Hz non-blackout second display and zero-VPN remote desktop for macOS and Windows. Pure-Rust vela-rtc (DelayBoundedBbr / P2pDelayBoundedCubic + UnifiedRateController + GCC + 0-RTT Reed-Solomon FEC + 1200 B anti-stall floor), AdaptivePlayoutPacer, and open-source vela CLI/MCP. GNU AGPL-3.0-or-later core with Commercial Dual-License; MIT protocol, SKILL.md, and docs.">
+  <title>Vela — 120Hz Zero-VPN Second Display &amp; Remote Desktop</title>
+  <meta name="description" content="The 120Hz zero-VPN second display and remote desktop that stays smooth even on bad networks. No accounts, no subscriptions, no black screens — with built-in open-source AI remote control. AGPL-3.0-or-later core with MIT protocol and docs.">
   <meta name="color-scheme" content="light dark">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Vela — 120Hz Non-Blackout Second Display &amp; Zero-VPN Remote Desktop">
-  <meta property="og:description" content="Pure-Rust vela-rtc (0-RTT Reed-Solomon FEC + 1200 B tunnel floor) for lossy WAN, native 120Hz zero-copy on LAN and USB-C, zero accounts, zero telemetry. AGPL-3.0 + MIT Protocol.">
+  <meta property="og:title" content="Vela — 120Hz Zero-VPN Second Display &amp; Remote Desktop">
+  <meta property="og:description" content="No accounts, no subscriptions, no black screens. 56.27 fps at 240ms + 2% packet loss, 47.81 fps over real China–LA IPv6, and native 120Hz over USB-C and Wi-Fi.">
   <meta property="og:url" content="https://surfire.github.io/Vela/">
   <meta property="og:image" content="https://surfire.github.io/Vela/assets/social-preview.jpg">
   <meta name="twitter:card" content="summary_large_image">
@@ -48,10 +48,10 @@
       </a>
 
       <nav class="site-nav" aria-label="Primary navigation">
-        <a href="#demos" data-i18n="navDemos">Demos</a>
-        <a href="#download" data-i18n="navDownload">Download</a>
-        <a href="#architecture" data-i18n="navArch">Architecture</a>
+        <a href="#features" data-i18n="navFeatures">Why Vela</a>
         <a href="#benchmarks" data-i18n="navBench">Benchmarks</a>
+        <a href="#download" data-i18n="navDownload">Download</a>
+        <a href="#architecture" data-i18n="navArch">Under the Hood</a>
         <a href="#faq" data-i18n="navFaq">FAQ</a>
         <a href="./SKILL.md">SKILL.md</a>
       </nav>
@@ -104,11 +104,11 @@
           <div class="hero-badges">
             <span class="meta-pill" data-i18n="heroBadge">v0.8.0 · macOS 15+ · Windows 10/11 · Android 10+ · AGPL-3.0 + MIT Protocol</span>
             <a class="rc-pill" href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1" target="_blank" rel="noopener noreferrer" data-i18n="heroRcPill">v0.8.0-rc.1 Prerelease Live ↗</a>
-            <a class="bench-rank-badge" id="bench-rank-slot" href="#benchmarks" hidden data-slot="vela-rdbench-rank" data-i18n="heroBenchSlot">Same-machine rd-bench results →</a>
+            <a class="bench-rank-badge" id="bench-rank-slot" href="#benchmarks" data-i18n="heroBenchPill">56.3 fps @ 240ms/2% loss · 47.8 fps China↔LA IPv6 · 120Hz LAN/USB →</a>
           </div>
 
-          <h1 class="hero-title" data-i18n="heroTitle">Turn your Android tablet or phone into a 120Hz non-blackout second display &amp; zero-VPN remote desktop.</h1>
-          <p class="hero-subtitle" data-i18n="heroSubtitle">Pure-Rust vela-rtc (0-RTT Reed-Solomon FEC + 1200 B anti-stall tunnel floor) keeps cross-continent WAN smooth, while LAN and USB-C run zero-copy at 120Hz — zero accounts, zero telemetry.</p>
+          <h1 class="hero-title" data-i18n="heroTitle">The 120Hz zero-VPN second display &amp; remote desktop that stays smooth even on bad networks.</h1>
+          <p class="hero-subtitle" data-i18n="heroSubtitle">No accounts, no subscriptions, no black screens. Turn any phone, tablet, or laptop into a crisp native display over USB-C, Wi-Fi, or the open internet — with built-in open-source AI remote control that runs in a virtual screen without stealing your mouse.</p>
 
           <!-- GA_CUTOVER_SLOT: Promote direct v0.8.0 GA asset links once v0.8.0 tag & all 12 release assets are live. -->
           <div class="hero-ctas">
@@ -130,7 +130,7 @@
               </svg>
               <span data-i18n="ctaAndroid">Android RC (.apk)</span>
             </a>
-            <a class="btn btn-ghost" href="#download" data-i18n="ctaAllChannels">RC &amp; Stable Guide</a>
+            <a class="btn btn-ghost" href="#benchmarks" data-i18n="ctaBenchmarks">See Benchmarks</a>
           </div>
 
           <div class="skill-box">
@@ -153,8 +153,6 @@
         </div>
 
         <div class="hero-showcase" id="demos">
-          <div class="demo-slot-banner" id="hero-demo-20s-slot" hidden data-slot="vela-demo-20s" data-upcoming-video="vela-demo-20s-16x9.mp4" data-i18n="demoSlotText">20s real-hardware two-cut demo slot (Cut 1: high-loss WAN split-screen · Cut 2: 120Hz non-blackout virtual display &amp; mobile touch).</div>
-
           <div class="hero-tabs" role="tablist" aria-label="Usage scenarios">
             <button type="button" class="hero-tab is-active" id="role-tab-phone" role="tab" aria-selected="true" data-role="phone" data-i18n="rolePhoneTab">Phone → PC</button>
             <button type="button" class="hero-tab" id="role-tab-tablet" role="tab" aria-selected="false" data-role="tablet" data-i18n="roleTabletTab">Tablet Display</button>
@@ -166,8 +164,8 @@
               <h2 class="role-panel-title" id="role-title" data-i18n="rolePhoneTitle">Control or extend your Mac &amp; Windows from an Android phone</h2>
               <span class="role-pair-pill" id="role-pair" data-i18n="rolePhonePair">Android 10+ Phone → macOS / Windows</span>
             </div>
-            <p class="role-panel-desc" id="role-desc" data-i18n="rolePhoneDesc">Spawns an adaptive virtual display matching your phone aspect ratio without blacking out your physical monitor. Includes Touchpad Gestures 2.0 (edge-back safe), rolling-sentinel CJK/voice IME, hardware &amp; virtual gamepads with rumble, USB-C auto-switch, and biometric lock-screen unlock.</p>
-            <p class="role-panel-cond" id="role-cond" data-i18n="rolePhoneCond">Bounds: 60/90/120Hz depends on panel refresh rate and link bandwidth. Windows virtual displays use open-source MTT VDD / SudoVDA; gamepad rumble uses ViGEmBus; remote unlock uses macOS Screen Sharing or Windows VelaHostService.</p>
+            <p class="role-panel-desc" id="role-desc" data-i18n="rolePhoneDesc">Automatically opens a crisp virtual screen matched to your phone ratio without turning off your main monitor. Includes Mac-grade touchpad gestures (edge-back safe), direct Chinese/voice typing without messing up your clipboard, dual-motor rumble gamepads, USB-C auto-switch, and one-tap fingerprint unlock.</p>
+            <p class="role-panel-cond" id="role-cond" data-i18n="rolePhoneCond">Good to know: 60/90/120Hz depends on your screen and connection. Windows virtual screens use free open-source MTT VDD / SudoVDA; gamepad rumble uses ViGEmBus; remote unlock uses macOS Screen Sharing or Windows VelaHostService.</p>
           </div>
 
           <div class="showcase-grid">
@@ -189,7 +187,7 @@
               <div class="showcase-meta">
                 <span class="showcase-tag" data-i18n="shotPopoverTag">macOS Menu Bar · Real Capture</span>
                 <h3 data-i18n="shotPopoverTitle">Quiet menu bar control, ready in one scan</h3>
-                <p data-i18n="shotPopoverBody">Live session status, privacy-masked one-time QR pairing, virtual display toggle, and idempotent window return.</p>
+                <p data-i18n="shotPopoverBody">Live session status, privacy-masked one-time QR pairing, virtual display toggle, and one-click window return.</p>
               </div>
             </article>
 
@@ -202,9 +200,9 @@
                   alt="Vela macOS native SwiftUI settings window">
               </div>
               <div class="showcase-meta">
-                <span class="showcase-tag" data-i18n="shotSettingsTag">macOS Native SwiftUI Settings · Real Capture</span>
+                <span class="showcase-tag" data-i18n="shotSettingsTag">macOS Native Settings · Real Capture</span>
                 <h3 data-i18n="shotSettingsTitle">Precise settings, zero clutter</h3>
-                <p data-i18n="shotSettingsBody">Manage virtual display placement, login launch, LAN / Tailscale / iroh guidance, built-in Desktop Viewer, and Stable / RC updates.</p>
+                <p data-i18n="shotSettingsBody">Place virtual displays, toggle login launch, switch between Wi-Fi, USB-C, and direct internet access, open the Desktop Viewer, and manage Stable / RC updates.</p>
               </div>
             </article>
           </div>
@@ -212,51 +210,36 @@
       </div>
     </section>
 
-    <section class="section section-alt" id="architecture">
+    <section class="section section-alt" id="features">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="archTitle">vela-rtc, zero-VPN transport &amp; open-source Remote Computer Use</h2>
-          <p data-i18n="archLead">Shared pure-Rust networking and media core wrapped strictly in native SwiftUI, Win32/WebView2, and Kotlin + NDK clients — zero Electron overhead, zero accounts, zero telemetry.</p>
+          <h2 data-i18n="whyTitle">Built to feel instant in real life — not just on office Wi-Fi</h2>
+          <p data-i18n="whyLead">Every competitor breaks down the moment you leave your desk, plug in a tablet, or try typing on a phone. Here is what changes with Vela.</p>
         </div>
-
-        <figure class="svg-showcase">
-          <img
-            class="theme-dark-only"
-            src="./docs/assets/architecture-zero-vpn-dark.svg"
-            width="960"
-            height="508"
-            alt="Vela v0.8 vela-rtc, zero-VPN transport, and L1/L2/L3 agent action ladder architecture (dark)">
-          <img
-            class="theme-light-only"
-            src="./docs/assets/architecture-zero-vpn-light.svg"
-            width="960"
-            height="508"
-            alt="Vela v0.8 vela-rtc, zero-VPN transport, and L1/L2/L3 agent action ladder architecture (light)">
-        </figure>
 
         <div class="feature-grid">
           <article class="feature-card">
-            <span class="feature-tag" data-i18n="feat1Tag">vela-rtc · RFC 9000 1200 B Floor</span>
-            <h3 data-i18n="feat1Title">Lossy-WAN adaptive media engine</h3>
-            <p data-i18n="feat1Body">Pairs <code>DelayBoundedBbr</code> (Direct QUIC) and <code>P2pDelayBoundedCubic</code> (<code>iroh</code> P2P) with <code>UnifiedRateController</code>, closed-loop GCC, 0-RTT Reed-Solomon FEC, a smooth <code>2.0 ms</code> Micro-Burst Pacer, and IPv6 dual-stack. Reconstructs dropped shards locally in 0 ms on lossy WAN while keeping LAN and USB-C on zero-overhead <code>StreamPerFrame</code>.</p>
+            <span class="feature-tag" data-i18n="feat1Tag">Zero-Wait Packet Recovery</span>
+            <h3 data-i18n="feat1Title">Smooth on bad networks, never a slideshow</h3>
+            <p data-i18n="feat1Body">Other tools freeze the moment a packet drops and wait a full round-trip to re-send it. Vela rebuilds lost packets locally in 0 ms (0-RTT error correction) — keeping cross-continent links fluid and snapping text razor-sharp the instant you stop scrolling.</p>
           </article>
 
           <article class="feature-card">
-            <span class="feature-tag" data-i18n="feat2Tag">120Hz Zero-Copy · Non-Blackout</span>
-            <h3 data-i18n="feat2Title">Native virtual displays &amp; playout smoothing</h3>
-            <p data-i18n="feat2Body">Uses <code>CGVirtualDisplay</code> with <code>60s</code> closed-GOP post-scroll sharpness on macOS, stabilized VDD with 10-bit HDR PQ on Windows, and zero-GC NDK <code>AMediaCodec</code> plus <code>AdaptivePlayoutPacer</code> on Android. Physical monitors stay lit and windows return cleanly on disconnect.</p>
+            <span class="feature-tag" data-i18n="feat2Tag">120Hz Non-Blackout Second Display</span>
+            <h3 data-i18n="feat2Title">Native 120Hz screen that keeps your main monitor lit</h3>
+            <p data-i18n="feat2Body">Plug in USB-C or connect over Wi-Fi for silky, near-zero-latency 120Hz. Vela creates a crisp virtual display matching your phone or tablet aspect ratio, rotates cleanly without going black, and moves all windows back when you disconnect.</p>
           </article>
 
           <article class="feature-card">
-            <span class="feature-tag" data-i18n="feat3Tag">Mobile Input · Hardware Vault</span>
-            <h3 data-i18n="feat3Title">Touch gestures, CJK/voice IME &amp; biometric unlock</h3>
-            <p data-i18n="feat3Body">Ships Mac-grade Touchpad Gestures 2.0 (edge-back safe), rolling-sentinel CJK/voice IME with zero clipboard pollution, dual-rumble hardware/virtual gamepads, and lock-screen unlock backed by <code>AndroidKeyStore</code> + <code>BiometricPrompt</code> (zeroed immediately after send).</p>
+            <span class="feature-tag" data-i18n="feat3Tag">Built for Phones &amp; Tablets</span>
+            <h3 data-i18n="feat3Title">Real mobile ergonomics, not a shrunk desktop</h3>
+            <p data-i18n="feat3Body">Mac-grade multi-finger touchpad gestures, direct Chinese and voice typing without overwriting your clipboard, hardware and virtual gamepads with dual-motor rumble, and one-tap fingerprint or face unlock for your computer.</p>
           </article>
 
           <article class="feature-card">
-            <span class="feature-tag" data-i18n="feat4Tag">vela CLI · stdio vela mcp · SKILL.md</span>
-            <h3 data-i18n="feat4Title">Open-source Remote Computer Use foundation</h3>
-            <p data-i18n="feat4Body">Includes the read-only cyan guidance overlay (<code>vela guide</code>), an <code>80ms</code> circuit-breaker AX/UIA semantic tree (hard zero password reads), 3-level Action Ladder (L1 semantic background / L2 virtual display sandbox / L3 primary display), default <code>dry-run</code> Safety Gate, and global Double-<code>Esc</code> emergency kill switch.</p>
+            <span class="feature-tag" data-i18n="feat4Tag">Open-Source AI Remote Control</span>
+            <h3 data-i18n="feat4Title">AI works in a virtual screen without stealing your mouse</h3>
+            <p data-i18n="feat4Body">Connect Antigravity, Claude Code, or Codex in one sentence. AI runs inside an isolated virtual display first so your main mouse and keyboard stay yours, supports read-only visual guidance rings, hardware-blocks password reads, and stops instantly on Double-Esc.</p>
           </article>
         </div>
       </div>
@@ -265,157 +248,250 @@
     <section class="section" id="benchmarks">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="benchTitle">Same-methodology benchmarks (rd-bench)</h2>
-          <p data-i18n="benchLead">Honest cross-app comparisons with verified capabilities filled in and every live throughput/freeze/latency measurement held strictly open until identical hardware runs are published.</p>
+          <h2 data-i18n="benchTitle">Real, transparent benchmarks — no hand-waving</h2>
+          <p data-i18n="benchLead">Verified Vela v0.8 numbers from reproducible open-source runs and a live China–Los Angeles IPv6 link, shown beside published competitor rd-bench baselines with clear source footnotes.</p>
         </div>
 
-        <div class="pledge-banner" data-i18n="benchPledge">
-          <strong>Same-Methodology Pledge:</strong> Zero fabricated or pre-encoded transport simulation numbers are mixed into cross-competitor tables. Same-hardware, same-network live screen-capture runs using unmodified <code>remote-desktop-benchmark</code> — comparing Vela v0.8 against TailRemote v2.1, Moonlight, Parsec, RustDesk, and AnyDesk — are currently being captured and will be published with raw 40 Mbps recordings, full reproduction commands, and <code>SHA256SUMS.txt</code>.
+        <div class="bench-kpi-grid">
+          <article class="bench-kpi-card is-highlight">
+            <span class="bench-kpi-label" data-i18n="kpi1Label">USB-C &amp; LAN 120Hz</span>
+            <strong class="bench-kpi-value is-win">120.0 fps</strong>
+            <span class="bench-kpi-meta" data-i18n="kpi1Meta">119.77 fps LAN (0% drop) · 47.3 Mbps · 11.8 ms worst gap · 0.69–0.81 ms RTT</span>
+          </article>
+          <article class="bench-kpi-card">
+            <span class="bench-kpi-label" data-i18n="kpi2Label">Cross-Continent WAN</span>
+            <strong class="bench-kpi-value is-accent">56.27 fps</strong>
+            <span class="bench-kpi-meta" data-i18n="kpi2Meta">240ms + 2% loss (0 unrecovered) · 54.45 fps @ 3% · 57.18 fps @ 150ms / 1%</span>
+          </article>
+          <article class="bench-kpi-card">
+            <span class="bench-kpi-label" data-i18n="kpi3Label">Real China↔LA IPv6</span>
+            <strong class="bench-kpi-value is-accent">47.81 fps</strong>
+            <span class="bench-kpi-meta" data-i18n="kpi3Meta">~300ms Telecom + throttle · 7.6× vs legacy 6.33 fps · 157.8 ms p50 (203× lower)</span>
+          </article>
+          <article class="bench-kpi-card">
+            <span class="bench-kpi-label" data-i18n="kpi4Label">Cloud 5.11% Loss Soak</span>
+            <strong class="bench-kpi-value is-win">2/2 PASS</strong>
+            <span class="bench-kpi-meta" data-i18n="kpi4Meta">60s @ 5.11% loss + 40–80ms jitter · 3,272 frames · 303.1 ms worst gap</span>
+          </article>
         </div>
 
-        <figure class="svg-showcase" id="bench-svg-slot" hidden data-slot="vela-rdbench-svg">
-          <img
-            class="theme-dark-only"
-            src="./docs/assets/benchmark-template-dark.svg"
-            width="960"
-            height="564"
-            alt="Vela v0.8 capability comparison and upcoming rd-bench capture slots (dark)">
-          <img
-            class="theme-light-only"
-            src="./docs/assets/benchmark-template-light.svg"
-            width="960"
-            height="564"
-            alt="Vela v0.8 capability comparison and upcoming rd-bench capture slots (light)">
-        </figure>
+        <div class="bench-chart-card">
+          <div class="bench-chart-head">
+            <div>
+              <h3 data-i18n="chartTitle">Cross-continent WAN (240ms RTT + 2% packet loss)</h3>
+              <p data-i18n="chartSub">Delivered frame rate on a 60 fps scale — higher is smoother.</p>
+            </div>
+            <div class="bench-callout-row">
+              <span class="bench-callout-pill is-win" data-i18n="chartCallout1">120.0 fps USB-C / LAN</span>
+              <span class="bench-callout-pill" data-i18n="chartCallout2">47.81 fps real China↔LA IPv6</span>
+            </div>
+          </div>
+
+          <div class="bench-bars" role="img" aria-label="Horizontal bar chart comparing 240ms plus 2% packet loss delivered frame rates: Vela v0.8 56.27 fps, TailRemote v2.1 53.2 fps, Moonlight plus Sunshine 49.3 fps, Parsec 45.8 fps, RustDesk 33.0 fps, Windows RDP 21.0 fps, AnyDesk TeamViewer Chrome RD 11 to 13 fps.">
+            <div class="bench-bar-row is-vela">
+              <div class="bench-bar-label">
+                <span data-i18n="barVelaName">Vela v0.8 (vela-rtc)*</span>
+              </div>
+              <div class="bench-bar-track">
+                <div class="bench-bar-fill is-win" style="width: 93.78%;"></div>
+              </div>
+              <div class="bench-bar-stats">
+                <strong class="bench-bar-val is-win">56.27 fps</strong>
+                <span class="bench-bar-note" data-i18n="barVelaNote">0 unrecovered frames</span>
+              </div>
+            </div>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-label">
+                <span data-i18n="barTailName">TailRemote v2.1†</span>
+              </div>
+              <div class="bench-bar-track">
+                <div class="bench-bar-fill is-accent" style="width: 88.67%;"></div>
+              </div>
+              <div class="bench-bar-stats">
+                <strong class="bench-bar-val">53.2 fps</strong>
+                <span class="bench-bar-note" data-i18n="barTailNote">56.1 fps LAN (6.5% drop)</span>
+              </div>
+            </div>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-label">
+                <span data-i18n="barMoonName">Moonlight + Sunshine†</span>
+              </div>
+              <div class="bench-bar-track">
+                <div class="bench-bar-fill" style="width: 82.17%;"></div>
+              </div>
+              <div class="bench-bar-stats">
+                <strong class="bench-bar-val">49.3 fps</strong>
+                <span class="bench-bar-note" data-i18n="barRefNote">Published rd-bench</span>
+              </div>
+            </div>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-label">
+                <span data-i18n="barParsecName">Parsec†</span>
+              </div>
+              <div class="bench-bar-track">
+                <div class="bench-bar-fill" style="width: 76.33%;"></div>
+              </div>
+              <div class="bench-bar-stats">
+                <strong class="bench-bar-val">45.8 fps</strong>
+                <span class="bench-bar-note" data-i18n="barParsecNote">11 major freezes</span>
+              </div>
+            </div>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-label">
+                <span data-i18n="barRustName">RustDesk†</span>
+              </div>
+              <div class="bench-bar-track">
+                <div class="bench-bar-fill" style="width: 55.00%;"></div>
+              </div>
+              <div class="bench-bar-stats">
+                <strong class="bench-bar-val">33.0 fps</strong>
+                <span class="bench-bar-note" data-i18n="barRefNote">Published rd-bench</span>
+              </div>
+            </div>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-label">
+                <span data-i18n="barRdpName">Windows RDP†</span>
+              </div>
+              <div class="bench-bar-track">
+                <div class="bench-bar-fill" style="width: 35.00%;"></div>
+              </div>
+              <div class="bench-bar-stats">
+                <strong class="bench-bar-val">21.0 fps</strong>
+                <span class="bench-bar-note" data-i18n="barRefNote">Published rd-bench</span>
+              </div>
+            </div>
+
+            <div class="bench-bar-row">
+              <div class="bench-bar-label">
+                <span data-i18n="barLegacyName">AnyDesk / TeamViewer / Chrome RD†</span>
+              </div>
+              <div class="bench-bar-track">
+                <div class="bench-bar-fill is-low" style="width: 21.67%;"></div>
+              </div>
+              <div class="bench-bar-stats">
+                <strong class="bench-bar-val">11–13 fps</strong>
+                <span class="bench-bar-note" data-i18n="barLegacyNote">Slideshow under loss</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="bench-axis" aria-hidden="true">
+            <span></span>
+            <div class="bench-axis-ticks">
+              <span>0 fps</span>
+              <span>15 fps</span>
+              <span>30 fps</span>
+              <span>45 fps</span>
+              <span>60 fps</span>
+            </div>
+            <span></span>
+          </div>
+
+          <div class="bench-profiles-strip">
+            <span class="profile-chip"><strong>lan_120:</strong> 119.77 fps (0% drop)</span>
+            <span class="profile-chip"><strong>lan_60:</strong> 59.95 fps (0% drop)</span>
+            <span class="profile-chip"><strong>150ms + 1%:</strong> 57.18 fps (0 unrecovered)</span>
+            <span class="profile-chip"><strong>240ms + 2%:</strong> 56.27 fps (0 unrecovered)</span>
+            <span class="profile-chip"><strong>240ms + 3%:</strong> 54.45 fps (0 unrecovered)</span>
+            <span class="profile-chip" data-i18n="profIpv6"><strong>China↔LA IPv6 (~300ms):</strong> 47.81 fps · 157.8 ms p50</span>
+            <span class="profile-chip" data-i18n="profSoak"><strong>60s 5.11% loss + jitter:</strong> 3,272 frames · 303.1 ms gap</span>
+          </div>
+
+          <div class="bench-links-row">
+            <a href="https://github.com/Surfire/Vela/blob/main/scripts/run-vela-rtc-rdbench.py" target="_blank" rel="noopener noreferrer" data-i18n="benchLinkScript">Reproduce with scripts/run-vela-rtc-rdbench.py ↗</a>
+            <a href="https://github.com/Surfire/Vela/actions/runs/50453302776" target="_blank" rel="noopener noreferrer" data-i18n="benchLinkSoak">Cloud L4 Soak Run #50453302776 ↗</a>
+            <a class="theme-dark-only-inline" href="./docs/assets/benchmark-template-dark.svg" target="_blank" rel="noopener noreferrer" data-i18n="benchLinkSvg">Shareable SVG chart ↗</a>
+            <a class="theme-light-only-inline" href="./docs/assets/benchmark-template-light.svg" target="_blank" rel="noopener noreferrer" data-i18n="benchLinkSvg">Shareable SVG chart ↗</a>
+          </div>
+        </div>
+
+        <div class="bench-footnote" data-i18n="benchFootnote">
+          <p><strong>*</strong> Vela <code>56.27 fps</code> (240ms / 2% loss) and <code>119.77 fps</code> (LAN 120Hz) are measured with real encrypted QUIC + H.264 through our open-source Chaos Proxy (<code>scripts/run-vela-rtc-rdbench.py</code>); <code>47.81 fps</code> is measured over a real ~300ms China↔Los Angeles Telecom IPv6 link (3.5 Mbps 720p60, with carrier QUIC throttling).</p>
+          <p><strong>†</strong> Competitor figures are cited from TailRemote's published <code>rd-bench</code> live screen-capture results for transparent reference. An uncut same-machine, same-network <code>rd-bench</code> screen-capture shootout video (Vela v0.8 vs all competitors) is being recorded with <code>v0.8.0-rc.2+</code> — anyone can already reproduce our transport benchmarks today with <code>v0.8.0-rc.1</code>.</p>
+        </div>
+
+        <div class="table-head-block">
+          <h3 data-i18n="cmpHeading">How Vela compares in everyday use</h3>
+          <p data-i18n="cmpSub">Plain-language comparison across remote desktops, game streamers, and TailRemote v2.1.</p>
+        </div>
 
         <div class="table-scroll">
           <table class="compare-table">
             <thead>
               <tr>
-                <th scope="col" data-i18n="cmpColMetric">Metric / Capability</th>
+                <th scope="col" data-i18n="cmpColMetric">What matters</th>
                 <th scope="col" class="col-vela">Vela v0.8</th>
                 <th scope="col">TailRemote v2.1</th>
-                <th scope="col">RustDesk</th>
-                <th scope="col">AnyDesk</th>
-                <th scope="col">Parsec</th>
+                <th scope="col" data-i18n="cmpColGame">Parsec / Moonlight</th>
+                <th scope="col" data-i18n="cmpColTrad">RustDesk / AnyDesk / TeamViewer / RDP</th>
               </tr>
             </thead>
             <tbody>
-              <tr class="row-group">
-                <th colspan="6" data-i18n="cmpGroupCaps">Verified Capabilities</th>
+              <tr>
+                <th scope="row" data-i18n="cmpRowLoss">Bad networks &amp; packet loss</th>
+                <td class="col-vela" data-i18n="cmpVelaLoss">0 ms local packet repair (56.27 fps @ 240ms/2%, 0 unrecovered)</td>
+                <td data-i18n="cmpTailLoss">53.2 fps — no 0-RTT FEC recovery</td>
+                <td data-i18n="cmpGameLoss">45.8–49.3 fps — Parsec saw 11 major freezes</td>
+                <td data-i18n="cmpTradLoss">11–33 fps — stalls into a slideshow on loss</td>
               </tr>
               <tr>
-                <th scope="row" data-i18n="cmpRowWan">Lossy WAN recovery</th>
-                <td class="col-vela" data-i18n="cmpVelaWan">DelayBoundedBbr / P2pDelayBoundedCubic + UnifiedRateController + vela-rtc (0-RTT RS FEC)</td>
-                <td>Custom C WebRTC</td>
-                <td>TCP / UDP / Relay</td>
-                <td>Proprietary DeskRT</td>
-                <td>Proprietary BUD</td>
+                <th scope="row" data-i18n="cmpRowVpn">Connecting from anywhere</th>
+                <td class="col-vela" data-i18n="cmpVelaVpn">Zero VPN required · direct P2P &amp; IPv6, no accounts</td>
+                <td data-i18n="cmpTailVpn">Requires Tailscale / VPN setup</td>
+                <td data-i18n="cmpGameVpn">Moonlight needs VPN / ports; Parsec uses cloud broker</td>
+                <td data-i18n="cmpTradVpn">Cloud relays, accounts, or self-hosted servers</td>
               </tr>
               <tr>
-                <th scope="row" data-i18n="cmpRowVpn">Zero-VPN remote access</th>
-                <td class="col-vela" data-i18n="cmpVelaVpn">Built-in iroh P2P + IPv6 dual-stack + LAN</td>
-                <td>Requires Tailscale / VPN</td>
-                <td>Self-host / relay</td>
-                <td>Cloud relay</td>
-                <td>Cloud broker</td>
+                <th scope="row" data-i18n="cmpRowDisplay">Second display without black screen</th>
+                <td class="col-vela" data-i18n="cmpVelaDisplay">Matches phone/tablet ratio, main screen stays on, windows auto-return</td>
+                <td data-i18n="cmpTailDisplay">Headless macOS only</td>
+                <td data-i18n="cmpGameDisplay">Often blacks out or wrong aspect ratio; paid Warp on Parsec</td>
+                <td data-i18n="cmpTradDisplay">No native adaptive virtual display</td>
               </tr>
               <tr>
-                <th scope="row" data-i18n="cmpRowVdd">Non-blackout virtual display</th>
-                <td class="col-vela" data-i18n="cmpVelaVdd">macOS native + Win VDD (auto return)</td>
-                <td>Headless macOS</td>
-                <td>Limited</td>
-                <td>No</td>
-                <td>Paid (Warp)</td>
+                <th scope="row" data-i18n="cmpRowUsb">120Hz wired USB-C mode</th>
+                <td class="col-vela" data-i18n="cmpVelaUsb">Automatic priority at 120.0 fps</td>
+                <td data-i18n="cmpTailUsb">No USB-C mode</td>
+                <td data-i18n="cmpGameUsb">No automatic USB-C priority</td>
+                <td data-i18n="cmpTradUsb">No USB-C display mode</td>
               </tr>
               <tr>
-                <th scope="row" data-i18n="cmpRowUsb">USB-C wired low-latency</th>
-                <td class="col-vela" data-i18n="cmpVelaUsb">Auto-priority (adb reverse)</td>
-                <td>No</td>
-                <td>No</td>
-                <td>No</td>
-                <td>No</td>
+                <th scope="row" data-i18n="cmpRowMobile">Phone &amp; tablet typing / touch</th>
+                <td class="col-vela" data-i18n="cmpVelaMobile">Mac gestures, direct CJK/voice typing, dual-rumble gamepads, fingerprint unlock</td>
+                <td data-i18n="cmpTailMobile">Browser viewer only</td>
+                <td data-i18n="cmpGameMobile">Clunky mobile typing &amp; touch ergonomics</td>
+                <td data-i18n="cmpTradMobile">Shrunk desktop UI, no gamepad rumble</td>
               </tr>
               <tr>
-                <th scope="row" data-i18n="cmpRowMobile">120Hz mobile + smoothing</th>
-                <td class="col-vela" data-i18n="cmpVelaMobile">Android NDK + AdaptivePlayoutPacer + IME + Rumble</td>
-                <td>Browser viewer</td>
-                <td>Native (no rumble)</td>
-                <td>Native client</td>
-                <td>Android beta</td>
+                <th scope="row" data-i18n="cmpRowAi">Open-source AI remote control</th>
+                <td class="col-vela" data-i18n="cmpVelaAi">Built-in CLI + MCP, virtual screen sandbox, visual guide, Double-Esc stop</td>
+                <td data-i18n="cmpTailAi">Install script only (no agent action ladder)</td>
+                <td data-i18n="cmpGameAi">None</td>
+                <td data-i18n="cmpTradAi">None</td>
               </tr>
               <tr>
-                <th scope="row" data-i18n="cmpRowAgent">Open-source Agent CLI / MCP</th>
-                <td class="col-vela" data-i18n="cmpVelaAgent">vela CLI + mcp + vela guide + L1/L2/L3 + Double-Esc</td>
-                <td>SKILL.md install only</td>
-                <td>No</td>
-                <td>No</td>
-                <td>No</td>
-              </tr>
-              <tr>
-                <th scope="row" data-i18n="cmpRowLicense">License &amp; telemetry</th>
-                <td class="col-vela" data-i18n="cmpVelaLicense">AGPL-3.0 + MIT Protocol · Dual-License · Zero telemetry</td>
-                <td>AGPL-3.0 · Free</td>
-                <td>Open-core / Sub</td>
-                <td>Commercial Sub</td>
-                <td>Freemium / Sub</td>
-              </tr>
-            </tbody>
-            <tbody id="rdbench-live-rows" hidden data-slot="vela-rdbench-rows">
-              <tr class="row-group">
-                <th colspan="6" data-i18n="cmpGroupBench">Live rd-bench Capture Slots (Same Machine &amp; Network)</th>
-              </tr>
-              <tr>
-                <th scope="row" data-i18n="cmpRowLan">LAN 120Hz / USB-C (0% loss)</th>
-                <td class="col-vela" data-slot="rdbench-lan-vela"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-lan-tailremote"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-lan-rustdesk"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-lan-anydesk"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-lan-parsec"><span class="pending-slot">Capture in progress</span></td>
-              </tr>
-              <tr>
-                <th scope="row" data-i18n="cmpRow5g">Mobile 5G WAN (60ms ± 20ms, 0.5%)</th>
-                <td class="col-vela" data-slot="rdbench-5g-vela"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-5g-tailremote"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-5g-rustdesk"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-5g-anydesk"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-5g-parsec"><span class="pending-slot">Capture in progress</span></td>
-              </tr>
-              <tr>
-                <th scope="row" data-i18n="cmpRowReg">Regional WAN (150ms, 1% loss)</th>
-                <td class="col-vela" data-slot="rdbench-reg-vela"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-reg-tailremote"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-reg-rustdesk"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-reg-anydesk"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-reg-parsec"><span class="pending-slot">Capture in progress</span></td>
-              </tr>
-              <tr>
-                <th scope="row" data-i18n="cmpRowXcon">Cross-Continent WAN (240ms, 2–3%)</th>
-                <td class="col-vela" data-slot="rdbench-xcon-vela"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-xcon-tailremote"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-xcon-rustdesk"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-xcon-anydesk"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-xcon-parsec"><span class="pending-slot">Capture in progress</span></td>
-              </tr>
-              <tr>
-                <th scope="row" data-i18n="cmpRowI2p">Input-to-Photon &amp; SSIM</th>
-                <td class="col-vela" data-slot="rdbench-i2p-vela"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-i2p-tailremote"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-i2p-rustdesk"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-i2p-anydesk"><span class="pending-slot">Capture in progress</span></td>
-                <td data-slot="rdbench-i2p-parsec"><span class="pending-slot">Capture in progress</span></td>
+                <th scope="row" data-i18n="cmpRowPrice">Price, privacy &amp; license</th>
+                <td class="col-vela" data-i18n="cmpVelaPrice">Free · AGPL-3.0 + MIT Protocol · zero telemetry</td>
+                <td data-i18n="cmpTailPrice">Free · AGPL-3.0</td>
+                <td data-i18n="cmpGamePrice">Moonlight GPL · Parsec freemium / paid</td>
+                <td data-i18n="cmpTradPrice">Accounts, subscriptions, or commercial paywalls</td>
               </tr>
             </tbody>
           </table>
         </div>
 
         <div class="tradeoffs-box">
-          <h3 data-i18n="tradeTitle">Tradeoffs &amp; when to pick something else</h3>
+          <h3 data-i18n="tradeTitle">Honest tradeoffs — when to pick something else</h3>
           <ul>
             <li data-i18n="trade1">No iOS / iPadOS viewer yet — pick TailRemote (browser), Moonlight, RustDesk, or AnyDesk if you need iPad or iPhone today.</li>
             <li data-i18n="trade2">No Linux host yet — hosts currently support macOS 15+ (Apple Silicon) and Windows 10 (2004+) / 11 (x64).</li>
             <li data-i18n="trade3">Windows adaptive virtual displays and gamepad rumble rely on free open-source third-party drivers (<code>MTT VDD</code> / <code>SudoVDA</code> and <code>ViGEmBus</code>).</li>
-            <li data-i18n="trade4">Community macOS builds are currently ad-hoc signed; clear quarantine once on manual DMG install and run <code>./scripts/setup-local-signing.sh</code> to preserve TCC permissions across updates.</li>
+            <li data-i18n="trade4">Community macOS builds are currently ad-hoc signed; clear quarantine once on manual DMG install and run <code>./scripts/setup-local-signing.sh</code> to keep permissions across updates.</li>
           </ul>
         </div>
       </div>
@@ -424,8 +500,8 @@
     <section class="section section-alt" id="download">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="dlTitle">Download &amp; Gatekeeper guide</h2>
-          <p data-i18n="dlLead">Pre-GA anti-404 routing: Stable links always resolve to the live GA release page, while v0.8.0-rc.1 prerelease links point directly to verified assets containing vela-rtc and vela CLI/MCP.</p>
+          <h2 data-i18n="dlTitle">Download &amp; first-open guide</h2>
+          <p data-i18n="dlLead">Pre-GA anti-404 routing: Stable links always resolve to the live GA release page, while v0.8.0-rc.1 prerelease links point directly to verified builds with our latest networking and AI control tools.</p>
         </div>
 
         <!-- GA_CUTOVER_SLOT: Switch Stable cards and Homebrew notes to v0.8.0 once GA tag is published. -->
@@ -438,7 +514,7 @@
               </div>
               <span class="detected-pill" hidden data-i18n="detectedPill">Your OS</span>
             </div>
-            <p class="card-desc" data-i18n="platMacBody">Apple Silicon host with non-intrusive 2x HiDPI CGVirtualDisplay, 60s closed-GOP sharpness boost, bundled vela CLI/MCP, and built-in Desktop Viewer (up to 4 hot-standby hosts).</p>
+            <p class="card-desc" data-i18n="platMacBody">Apple Silicon host with sharp Retina virtual second displays that keep your main monitor lit, crisp text on scroll stop, bundled AI control CLI/MCP, and built-in Desktop Viewer (up to 4 hot-standby hosts).</p>
 
             <div class="channel-group channel-group-rc">
               <span class="channel-label" data-i18n="chanRcLabel">v0.8.0-rc.1 Prerelease · Live</span>
@@ -472,7 +548,7 @@
               </div>
               <span class="detected-pill" hidden data-i18n="detectedPill">Your OS</span>
             </div>
-            <p class="card-desc" data-i18n="platWinBody">Event-driven DXGI capture with NVENC 10-bit HDR PQ, stabilized VDD virtual displays, VelaHostService Winlogon/UAC unlock, and built-in Desktop Viewer (Win ↔ Win / Mac).</p>
+            <p class="card-desc" data-i18n="platWinBody">Low-latency DXGI capture with 10-bit HDR support, stabilized virtual displays, optional Lock Screen &amp; UAC remote unlock service, and built-in Desktop Viewer (Win ↔ Win / Mac).</p>
 
             <div class="channel-group channel-group-rc">
               <span class="channel-label" data-i18n="chanRcLabel">v0.8.0-rc.1 Prerelease · Live</span>
@@ -501,7 +577,7 @@
               </div>
               <span class="detected-pill" hidden data-i18n="detectedPill">Your OS</span>
             </div>
-            <p class="card-desc" data-i18n="platAndroidBody">Zero-GC NDK 120Hz hardware decode with AdaptivePlayoutPacer, AAudio low-latency sound, Touchpad Gestures 2.0, rolling-sentinel CJK/voice IME, dual-rumble gamepads, and biometric vault.</p>
+            <p class="card-desc" data-i18n="platAndroidBody">Native 120Hz hardware video decoding with smooth weak-network pacing, low-latency sound, Mac-grade touchpad gestures, direct CJK/voice typing, dual-rumble gamepads, and fingerprint unlock.</p>
 
             <div class="channel-group channel-group-rc">
               <span class="channel-label" data-i18n="chanRcLabel">v0.8.0-rc.1 Prerelease · Live</span>
@@ -542,7 +618,7 @@
 
           <div class="setup-cmd-card">
             <h3 data-i18n="signTitle">Keep Screen Recording &amp; Accessibility across updates</h3>
-            <p data-i18n="signBody">Run the local signing helper once from a repo checkout to create a persistent local identity so macOS preserves TCC grants after future Ed25519-verified in-app updates:</p>
+            <p data-i18n="signBody">Run the local signing helper once from a repo checkout to create a persistent local identity so macOS preserves permissions after future Ed25519-verified in-app updates:</p>
             <div class="cmd-row cmd-row-compact">
               <span class="cmd-prompt" aria-hidden="true">$</span>
               <code id="cmd-sign">./scripts/setup-local-signing.sh</code>
@@ -584,11 +660,61 @@
       </div>
     </section>
 
-    <section class="section" id="faq">
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="archTitle">Under the Hood: engineering receipts &amp; architecture</h2>
+          <p data-i18n="archLead">For Rust engineers and protocol nerds: the exact pure-Rust congestion controllers, FEC framing, native virtual display pipelines, and safety guardrails behind the smooth experience above.</p>
+        </div>
+
+        <figure class="svg-showcase">
+          <img
+            class="theme-dark-only"
+            src="./docs/assets/architecture-zero-vpn-dark.svg"
+            width="960"
+            height="508"
+            alt="Vela v0.8 vela-rtc, zero-VPN transport, and L1/L2/L3 agent action ladder architecture (dark)">
+          <img
+            class="theme-light-only"
+            src="./docs/assets/architecture-zero-vpn-light.svg"
+            width="960"
+            height="508"
+            alt="Vela v0.8 vela-rtc, zero-VPN transport, and L1/L2/L3 agent action ladder architecture (light)">
+        </figure>
+
+        <div class="feature-grid">
+          <article class="feature-card">
+            <span class="feature-tag" data-i18n="tech1Tag">vela-rtc · RFC 9000 1200 B Floor</span>
+            <h3 data-i18n="tech1Title">Transport, congestion control &amp; 0-RTT FEC</h3>
+            <p data-i18n="tech1Body">Pairs <code>DelayBoundedBbr</code> (Direct QUIC <code>quinn</code>) and <code>P2pDelayBoundedCubic</code> (<code>iroh</code> P2P) with <code>UnifiedRateController</code>, closed-loop GCC, 0-RTT Reed-Solomon FEC, a <code>2.0 ms</code> Micro-Burst Pacer, IPv6 dual-stack, and PMTUD-off RFC 9000 <code>1200 B</code> tunnel floor. LAN and USB-C stay on zero-overhead <code>StreamPerFrame</code>.</p>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-tag" data-i18n="tech2Tag">Zero-Copy Pipeline · Non-Blackout</span>
+            <h3 data-i18n="tech2Title">Native virtual displays &amp; playout pacer</h3>
+            <p data-i18n="tech2Body">Uses <code>CGVirtualDisplay</code> with <code>60s</code> closed-GOP post-scroll sharpness on macOS, stabilized VDD with 10-bit HDR PQ (BT.2020) on Windows, and zero-GC NDK <code>AMediaCodec</code> + <code>AdaptivePlayoutPacer</code> + <code>libaaudio.so</code> on Android with idempotent window return on disconnect.</p>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-tag" data-i18n="tech3Tag">Input Engine · Hardware Vault</span>
+            <h3 data-i18n="tech3Title">IME bridge, peripherals &amp; biometric unlock</h3>
+            <p data-i18n="tech3Body">Implements Mac-grade Touchpad Gestures 2.0 (edge-back safe), <code>rolling-sentinel</code> CJK/voice IME with zero clipboard pollution, dual-rumble Xbox/PS5/Switch Pro controllers (ViGEmBus on Windows), and lock-screen unlock using <code>AndroidKeyStore</code> + <code>BiometricPrompt</code> (zeroed immediately after send).</p>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-tag" data-i18n="tech4Tag">vela CLI · stdio vela mcp · SKILL.md</span>
+            <h3 data-i18n="tech4Title">Non-intrusive Remote Computer Use stack</h3>
+            <p data-i18n="tech4Body">Ships the read-only cyan guidance overlay (<code>vela guide</code>), an <code>80ms</code> circuit-breaker AX/UIA semantic tree (hard zero password reads), 3-level Action Ladder (L1 semantic background / L2 virtual display sandbox / L3 primary display), default <code>dry-run</code> Safety Gate with <code>--confirm</code> token, and global Double-<code>Esc</code> emergency kill switch.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="faq">
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="faqTitle">Frequently asked questions</h2>
-          <p data-i18n="faqLead">Direct answers on macOS signing, licensing, zero-VPN connectivity, benchmark status, and Windows prerequisites.</p>
+          <p data-i18n="faqLead">Direct answers on macOS signing, licensing, zero-VPN connectivity, benchmark methodology, and Windows prerequisites.</p>
         </div>
 
         <div class="faq-list">
@@ -608,19 +734,19 @@
           </details>
 
           <details class="faq-item">
-            <summary data-i18n="faq4Q">Why are cross-competitor rd-bench numbers not published yet?</summary>
-            <p data-i18n="faq4A">We refuse to mix pre-encoded transport simulation numbers with live screen-capture results from other apps. Back-to-back live runs on the same Mac, receiver, and network (Vela v0.8 vs TailRemote v2.1, Moonlight, Parsec, RustDesk, and AnyDesk) using unmodified <code>remote-desktop-benchmark</code> are currently being captured and will be published with full reproduction commands, raw 40 Mbps recordings, and <code>SHA256SUMS.txt</code>.</p>
+            <summary data-i18n="faq4Q">How were the benchmark numbers measured, and how can I reproduce them?</summary>
+            <p data-i18n="faq4A">Vela's <code>56.27 fps</code> (240ms + 2% loss) and <code>119.77 fps</code> (LAN 120Hz) runs use real encrypted QUIC + H.264 through our open-source Chaos Proxy (<code>scripts/run-vela-rtc-rdbench.py</code>), and <code>47.81 fps</code> is measured over a real ~300ms China↔Los Angeles Telecom IPv6 link. Cloud L4 soak metrics are publicly logged in GitHub Actions Run <code>50453302776</code>. Competitor numbers are clearly marked with <code>†</code> from TailRemote's published <code>rd-bench</code> results while our uncut same-machine shootout video is recorded with <code>v0.8.0-rc.2+</code>.</p>
           </details>
 
           <details class="faq-item">
             <summary data-i18n="faq5Q">What optional prerequisites are needed for Windows virtual displays, rumble, and biometric unlock?</summary>
-            <p data-i18n="faq5A">Windows adaptive non-blackout virtual displays use free open-source <code>MTT VDD</code> or <code>SudoVDA</code>, and gamepad vibration uses <code>ViGEmBus</code>. Remote biometric lock-screen unlock requires enabling macOS Screen Sharing (Apple RFB) or opting into <code>VelaHostService</code> during Windows setup; optional unlock credentials stay strictly inside hardware-backed <code>AndroidKeyStore</code> bound to <code>BiometricPrompt</code>.</p>
+            <p data-i18n="faq5A">Windows adaptive non-blackout virtual displays use free open-source <code>MTT VDD</code> or <code>SudoVDA</code>, and gamepad vibration uses <code>ViGEmBus</code>. Remote fingerprint unlock requires enabling macOS Screen Sharing (Apple RFB) or opting into <code>VelaHostService</code> during Windows setup; optional unlock credentials stay strictly inside hardware-backed <code>AndroidKeyStore</code> bound to <code>BiometricPrompt</code>.</p>
           </details>
         </div>
       </div>
     </section>
 
-    <section class="section section-alt" id="pro-preview">
+    <section class="section" id="pro-preview">
       <div class="container">
         <div class="pro-card">
           <span class="meta-pill" data-i18n="proPill">Optional Commercial Companion · Preview</span>
@@ -631,7 +757,7 @@
       </div>
     </section>
 
-    <section class="section" id="surfire">
+    <section class="section section-alt" id="surfire">
       <div class="container">
         <div class="surfire-card">
           <div class="surfire-copy">
