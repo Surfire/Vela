@@ -11,6 +11,330 @@
   let revokeArmed = false;
   let lastConnectedState = null;
   let editingSavedHostId = null;
+  let lastVddGeneration = 0;
+  let vddCheckInFlight = false;
+  let vddGuidePendingRecheck = false;
+
+  const MTT_VDD_RELEASES_URL =
+    "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
+  const SUDOVDA_RELEASES_URL = "https://github.com/SudoMaker/SudoVDA/releases";
+  const ALLOWED_VDD_GUIDE_URLS = new Set([MTT_VDD_RELEASES_URL, SUDOVDA_RELEASES_URL]);
+
+  function resolveSafeVddGuideUrl(candidate) {
+    if (typeof candidate === "string") {
+      const trimmed = candidate.trim();
+      if (ALLOWED_VDD_GUIDE_URLS.has(trimmed)) {
+        return trimmed;
+      }
+    }
+    return MTT_VDD_RELEASES_URL;
+  }
+
+  function formatVddDriverKind(kind, zh) {
+    if (kind === "sudo_vda") return "SudoVDA";
+    if (kind === "mtt_vdd") return "MTT VDD";
+    if (kind === "parsec_vdd") return "Parsec VDD";
+    if (kind === "generic_idd") {
+      return zh ? "虚拟显示器驱动" : "Virtual Display Driver";
+    }
+    return zh ? "虚拟副屏驱动：未安装（可选）" : "Virtual Driver: Not Installed (Optional)";
+  }
+
+  function setRefreshDisplayUi(checking, zh) {
+    const btnRefresh = document.getElementById("btn-refresh-display");
+    if (btnRefresh) {
+      btnRefresh.disabled = !!checking;
+      btnRefresh.textContent = checking
+        ? (zh ? "检测中…" : "Checking…")
+        : (zh ? "重新检测显示器" : "Re-scan Displays");
+    }
+  }
+
+  function requestVddRefresh() {
+    if (vddCheckInFlight) return false;
+    vddCheckInFlight = true;
+    setRefreshDisplayUi(true, isZh());
+    postToHost({ type: "refresh_displays" });
+    return true;
+  }
+
+  function renderVddHealth(s, zh) {
+    const card = document.getElementById("vdd-health-card");
+    const healthBadge = document.getElementById("vdd-health-state");
+    const vddBadge = document.getElementById("vdd-badge");
+    const dispName = document.getElementById("display-name");
+    const dispRes = document.getElementById("display-res");
+    const dispDriver = document.getElementById("display-driver");
+    const vddHint = document.getElementById("vdd-hint");
+    const remBox = document.getElementById("vdd-remediation");
+    const remText = document.getElementById("vdd-remediation-text");
+    const btnGuide = document.getElementById("btn-vdd-guide");
+    const disc = document.getElementById("vdd-evidence-disclosure");
+    const reasonEl = document.getElementById("vdd-reason-code");
+    const evList = document.getElementById("vdd-evidence-list");
+
+    const h = (s && typeof s.vdd_health === "object" && s.vdd_health) ? s.vdd_health : null;
+    if (h) {
+      const gen = Number(h.checked_generation || 0);
+      if (gen > 0 && gen < lastVddGeneration) {
+        return; // Drop stale out-of-order response.
+      }
+      if (gen > lastVddGeneration) {
+        lastVddGeneration = gen;
+      }
+
+      const st = String(h.state || "unknown");
+      const reason = String(h.reason_code || "probe_pending");
+      const kind = String(h.driver_kind || "none");
+      const hasKind = kind !== "none";
+      const driverLabel = hasKind
+        ? formatVddDriverKind(kind, zh)
+        : humanizeDriverLabel(s.vdd_driver || "None (Mirror Mode)", zh);
+
+      vddCheckInFlight = st === "checking";
+      setRefreshDisplayUi(vddCheckInFlight, zh);
+      if (card) card.setAttribute("data-vdd-state", st);
+
+      if (dispDriver) {
+        if (st === "active" || st === "installed") {
+          dispDriver.textContent = driverLabel;
+          dispDriver.className = "badge green";
+        } else if (st === "need-reboot" || st === "admin-required") {
+          dispDriver.textContent = hasKind
+            ? driverLabel
+            : (zh ? "虚拟副屏驱动：待处理" : "Virtual Driver: Action Needed");
+          dispDriver.className = "badge amber";
+        } else if (st === "checking") {
+          dispDriver.textContent = zh ? "虚拟副屏驱动：检测中…" : "Virtual Driver: Checking…";
+          dispDriver.className = "badge subtle";
+        } else if (st === "unknown") {
+          dispDriver.textContent = hasKind
+            ? `${driverLabel} · ${zh ? "待确认" : "Unverified"}`
+            : (zh ? "虚拟副屏驱动：状态未知" : "Virtual Driver: Unknown");
+          dispDriver.className = "badge amber";
+        } else {
+          dispDriver.textContent = zh
+            ? "虚拟副屏驱动：未安装（可选）"
+            : "Virtual Driver: Not Installed (Optional)";
+          dispDriver.className = "badge subtle";
+        }
+      }
+
+      if (s.display) {
+        if (dispName) dispName.textContent = s.display.active_monitor_name;
+        if (dispRes) dispRes.textContent = `${s.display.width} × ${s.display.height} · ${s.display.scale}×`;
+        if (vddBadge) {
+          if (s.display.has_virtual_display) {
+            vddBadge.className = "badge green";
+            vddBadge.textContent = zh ? "虚拟副屏在线" : "Virtual Display Online";
+          } else {
+            vddBadge.className = "badge";
+            vddBadge.textContent = zh ? "主显示器" : "Primary Display";
+          }
+        }
+      }
+
+      let stateLabel = zh ? "状态未知" : "Unknown";
+      let stateClass = "badge subtle";
+      let hintText = "";
+      let remediation = "";
+      let warn = false;
+
+      if (st === "checking") {
+        stateLabel = zh ? "检测中…" : "Checking…";
+        stateClass = "badge";
+        hintText = zh
+          ? "正在后台只读检测虚拟副屏驱动与显示器拓扑，请稍候…"
+          : "Running read-only background check for virtual display drivers and topology…";
+      } else if (st === "active") {
+        stateLabel = zh ? "已在线（几何就绪）" : "Active (Geometry Ready)";
+        stateClass = "badge green";
+        hintText = zh
+          ? `虚拟副屏已在线且通过几何就绪检查（${driverLabel}）。此状态仅代表监视器拓扑就绪，不代表已捕获首帧或当前会话已使用虚拟屏。`
+          : `Virtual display is online and passed geometry readiness (${driverLabel}). This indicates monitor topology readiness only — not that a first frame was captured or bound to the active session.`;
+      } else if (st === "installed") {
+        stateLabel = zh ? "已安装（未启用）" : "Installed (Detached)";
+        stateClass = "badge green";
+        if (reason === "driver_hidden_by_rdp") {
+          hintText = zh
+            ? `已检测到 ${driverLabel}，但当前为 Windows 远程桌面 (RDP) 会话，控制台虚拟副屏被暂时隐藏。`
+            : `${driverLabel} is installed, but Windows RDP temporarily hides console virtual displays.`;
+          remediation = zh
+            ? "建议：退出 RDP 并在本机桌面重新检测，虚拟副屏将自动恢复。"
+            : "Recommended: Disconnect RDP and re-scan on the local console session.";
+          warn = true;
+        } else if (reason === "virtual_monitor_not_ready") {
+          hintText = zh
+            ? `已检测到 ${driverLabel} 的虚拟监视器节点，但尚未通过几何或抓屏就绪检查。`
+            : `${driverLabel} monitor node was detected, but geometry/capture readiness checks have not passed yet.`;
+          remediation = zh
+            ? "建议：等待数秒后点击「重新检测显示器」。"
+            : "Recommended: Wait a few seconds and click Re-scan Displays.";
+          warn = true;
+        } else {
+          hintText = zh
+            ? `已检测到 ${driverLabel}，当前未挂载虚拟副屏；连接设备后将按偏好自动启用。`
+            : `${driverLabel} is installed and currently detached; it will attach automatically when a client connects if preferred.`;
+          remediation = zh
+            ? "当前可直接镜像主显示器；如需立即测试独立画布，可连接客户端后查看。"
+            : "Primary display mirroring works now; connect a client to attach the isolated canvas.";
+        }
+      } else if (st === "missing") {
+        stateLabel = zh ? "未安装（可选）" : "Missing (Optional)";
+        stateClass = "badge subtle";
+        hintText = zh
+          ? "未检测到虚拟副屏驱动。你仍可直接镜像并完整控制主显示器（无需安装驱动）。"
+          : "No virtual display driver detected. You can still mirror and control your primary display without installing any driver.";
+        remediation = zh
+          ? "如需手机/平板独立分辨率与横竖屏画布，推荐安装 VirtualDrivers 维护的 MTT Virtual Display Driver（官方 Releases），安装后返回本窗口将自动重新检测。"
+          : "For an isolated phone/tablet canvas, we recommend MTT Virtual Display Driver (official VirtualDrivers Releases). Returning here will re-scan automatically.";
+      } else if (st === "need-reboot") {
+        stateLabel = zh ? "需要重启" : "Restart Required";
+        stateClass = "badge amber";
+        hintText = zh
+          ? "系统报告虚拟副屏驱动有待完成的安装或更新操作，需要重启 Windows 后生效。"
+          : "Windows reports pending driver installation or update changes requiring a restart.";
+        remediation = zh
+          ? "建议：保存工作并重启 Windows，登录后点击「重新检测显示器」。"
+          : "Recommended: Save your work, restart Windows, then click Re-scan Displays.";
+        warn = true;
+      } else if (st === "admin-required") {
+        stateLabel = zh ? "需要管理员权限" : "Admin Required";
+        stateClass = "badge amber";
+        hintText = zh
+          ? "只读检测被系统权限拒绝（ACCESS_DENIED），无法确认虚拟副屏驱动状态。Vela 不会自动提权。"
+          : "Read-only driver inspection was denied by Windows permissions (ACCESS_DENIED). Vela will not auto-elevate.";
+        remediation = zh
+          ? "建议：如需排查驱动状态，请以管理员身份运行诊断或检查设备管理器。"
+          : "Recommended: Inspect Device Manager or re-check with administrator privileges.";
+        warn = true;
+      } else {
+        stateLabel = zh ? "状态未知" : "Unknown";
+        stateClass = "badge amber";
+        warn = true;
+        if (reason === "probe_timeout") {
+          hintText = zh
+            ? "后台只读检测超时，当前未将状态误判为未安装或已就绪。"
+            : "Read-only probe timed out; status is kept unknown rather than reported as missing or active.";
+          remediation = zh
+            ? "建议：点击「重新检测显示器」重试。"
+            : "Recommended: Click Re-scan Displays to try again.";
+        } else if (reason === "driver_registry_residue") {
+          hintText = zh
+            ? `仅检测到 ${driverLabel} 的注册表残留项，未找到对应的在线监视器或健康显示设备。`
+            : `Only leftover ${driverLabel} registry entries were found without a healthy display device.`;
+          remediation = zh
+            ? "建议：如不需要请忽略；如需使用虚拟副屏，请安装官方 MTT Virtual Display Driver 后重新检测。"
+            : "Recommended: Ignore if unused, or install the official MTT Virtual Display Driver and re-scan.";
+        } else if (reason === "rdp_hides_topology") {
+          hintText = zh
+            ? "当前处于 Windows RDP 会话，部分显示拓扑被隐藏，无法确认虚拟副屏驱动是否已安装。"
+            : "Windows RDP is hiding part of the display topology, so virtual driver status cannot be confirmed.";
+          remediation = zh
+            ? "建议：退出 RDP 后在本机桌面重新检测。"
+            : "Recommended: Disconnect RDP and re-scan on the local desktop.";
+        } else if (reason === "devnode_problem") {
+          hintText = zh
+            ? `检测到 ${driverLabel} 设备节点，但 Windows 报告设备异常（如已禁用或启动失败）。`
+            : `${driverLabel} device node was found, but Windows reports a device problem (disabled or failed to start).`;
+          remediation = zh
+            ? "建议：打开设备管理器检查该显示适配器状态，或重启后再检测。"
+            : "Recommended: Check the display adapter in Device Manager or restart and re-scan.";
+        } else if (reason === "probe_unsupported_platform") {
+          hintText = zh
+            ? "当前平台不支持 Windows 虚拟副屏驱动探测。"
+            : "Windows virtual display probing is not supported on this platform.";
+        } else {
+          hintText = zh
+            ? "尚未完成虚拟副屏驱动只读检测，请勿将其视为未安装。"
+            : "Read-only virtual display detection has not completed conclusively yet.";
+          remediation = zh
+            ? "建议：点击「重新检测显示器」重试。"
+            : "Recommended: Click Re-scan Displays to retry.";
+        }
+      }
+
+      if (healthBadge) {
+        healthBadge.textContent = stateLabel;
+        healthBadge.className = stateClass;
+      }
+      if (vddHint) vddHint.textContent = hintText;
+      if (remBox && remText) {
+        remBox.hidden = !remediation;
+        remBox.classList.toggle("is-warn", warn);
+        remText.textContent = remediation;
+      }
+      if (btnGuide) {
+        const isExistingSudoVda = kind === "sudo_vda" && (st === "installed" || st === "active");
+        btnGuide.textContent = isExistingSudoVda
+          ? (zh ? "SudoVDA 发布页（已安装）" : "SudoVDA Releases (Installed)")
+          : (zh ? "下载 MTT 虚拟副屏驱动（可选）" : "Get MTT Virtual Display Driver (Optional)");
+      }
+      if (disc && reasonEl && evList) {
+        const lines = Array.isArray(h.evidence) ? h.evidence : [];
+        const hasDiag = gen > 0 || lines.length > 0;
+        disc.hidden = !hasDiag;
+        reasonEl.textContent = reason;
+        evList.replaceChildren();
+        const meta = document.createElement("div");
+        meta.textContent = `gen=${gen} · rdp=${h.is_rdp ? "true" : "false"} · capture_ready=${h.capture_ready ? "true" : "false"} · monitor=${h.active_monitor || "none"}`;
+        evList.appendChild(meta);
+        lines.forEach((line) => {
+          const item = document.createElement("div");
+          item.textContent = String(line);
+          evList.appendChild(item);
+        });
+      }
+      return;
+    }
+
+    // Legacy snapshot fallback (when `vdd_health` is absent).
+    vddCheckInFlight = false;
+    setRefreshDisplayUi(false, zh);
+    const rawDriverLabel = s.vdd_driver || "None (Mirror Mode)";
+    const hasDriver = rawDriverLabel !== "None (Mirror Mode)";
+    const driverLabel = humanizeDriverLabel(rawDriverLabel, zh);
+    if (dispDriver) {
+      dispDriver.textContent = driverLabel;
+      dispDriver.className = hasDriver ? "badge green" : "badge subtle";
+    }
+    if (remBox) remBox.hidden = true;
+    if (disc) disc.hidden = true;
+    if (s.display) {
+      if (dispName) dispName.textContent = s.display.active_monitor_name;
+      if (dispRes) dispRes.textContent = `${s.display.width} × ${s.display.height} · ${s.display.scale}×`;
+      if (s.display.has_virtual_display) {
+        if (vddBadge) {
+          vddBadge.className = "badge green";
+          vddBadge.textContent = zh ? "虚拟副屏在线" : "Virtual Display Online";
+        }
+        if (vddHint) {
+          vddHint.textContent = zh
+            ? `虚拟副屏已在线（${driverLabel}），拓扑已就绪。`
+            : `Virtual display is online (${driverLabel}) and topology is ready.`;
+        }
+      } else {
+        const isRdpAdapter = /remote display|rdp/i.test(s.display.active_monitor_name || "");
+        if (vddBadge) {
+          vddBadge.className = "badge";
+          vddBadge.textContent = zh ? "主显示器" : "Primary Display";
+        }
+        if (vddHint) {
+          vddHint.textContent = hasDriver
+            ? (isRdpAdapter
+              ? (zh
+                ? `当前正在服务主显示器。已检测到 ${driverLabel}，但 Windows 远程桌面 (RDP) 会话会暂时隐藏虚拟副屏；退出 RDP 后将自动恢复虚拟副屏。`
+                : `Serving your primary display. ${driverLabel} is installed, but Windows RDP temporarily hides console virtual displays; disconnect RDP to use the virtual display.`)
+              : (zh
+                ? `当前正在服务主显示器。已检测到 ${driverLabel}，连接设备后将按偏好自动启用独立虚拟副屏。`
+                : `Serving your primary display. ${driverLabel} is installed and ready to activate an isolated virtual display when a client connects.`))
+            : (zh
+              ? "当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。"
+              : "Available now: ready to mirror and fully control your primary display — no extra driver required. A virtual display driver is optional if you want an isolated phone/tablet canvas.");
+        }
+      }
+    }
+  }
 
   function armQrAutoShield() {
     clearTimeout(qrAutoShieldTimer);
@@ -348,52 +672,7 @@
       }
     }
 
-    const vddBadge = document.getElementById("vdd-badge");
-    const dispName = document.getElementById("display-name");
-    const dispRes = document.getElementById("display-res");
-    const dispDriver = document.getElementById("display-driver");
-    const vddHint = document.getElementById("vdd-hint");
-    const rawDriverLabel = s.vdd_driver || "None (Mirror Mode)";
-    const hasDriver = rawDriverLabel !== "None (Mirror Mode)";
-    const driverLabel = humanizeDriverLabel(rawDriverLabel, zh);
-    if (dispDriver) {
-      dispDriver.textContent = driverLabel;
-      dispDriver.className = hasDriver ? "badge green" : "badge subtle";
-    }
-    if (s.display) {
-      if (dispName) dispName.textContent = s.display.active_monitor_name;
-      if (dispRes) dispRes.textContent = `${s.display.width} × ${s.display.height} · ${s.display.scale}×`;
-      if (s.display.has_virtual_display) {
-        if (vddBadge) {
-          vddBadge.className = "badge green";
-          vddBadge.textContent = zh ? "虚拟副屏" : "Virtual Secondary Display";
-        }
-        if (vddHint) {
-          vddHint.textContent = zh
-            ? `当前正在服务独立虚拟副屏（${driverLabel}），连接后会自动匹配手机或平板的分辨率与横竖屏切换。`
-            : `Currently serving an isolated virtual secondary display (${driverLabel}) with automatic client resolution and rotation.`;
-        }
-      } else {
-        const isRdpAdapter = /remote display|rdp/i.test(s.display.active_monitor_name || "");
-        if (vddBadge) {
-          vddBadge.className = "badge";
-          vddBadge.textContent = zh ? "主显示器" : "Primary Display";
-        }
-        if (vddHint) {
-          vddHint.textContent = hasDriver
-            ? (isRdpAdapter
-              ? (zh
-                ? `当前正在服务主显示器。已检测到 ${driverLabel}，但 Windows 远程桌面 (RDP) 会话会暂时隐藏虚拟副屏；退出 RDP 后将自动恢复虚拟副屏。`
-                : `Serving your primary display. ${driverLabel} is installed, but Windows RDP temporarily hides console virtual displays; disconnect RDP to use the virtual display.`)
-              : (zh
-                ? `当前正在服务主显示器。已检测到 ${driverLabel}，连接设备后将按偏好自动启用独立虚拟副屏。`
-                : `Serving your primary display. ${driverLabel} is installed and ready to activate an isolated virtual display when a client connects.`))
-            : (zh
-              ? "当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。"
-              : "Available now: ready to mirror and fully control your primary display — no extra driver required. A virtual display driver is optional if you want an isolated phone/tablet canvas.");
-        }
-      }
-    }
+    renderVddHealth(s, zh);
 
     const vigemBadge = document.getElementById("vigem-badge");
     const vigemActivePill = document.getElementById("vigem-active-pill");
@@ -892,13 +1171,26 @@
     });
   }
   document.getElementById("btn-refresh-display").addEventListener("click", () => {
-    postToHost({ type: "refresh_displays" });
+    requestVddRefresh();
   });
   document.getElementById("btn-vdd-guide").addEventListener("click", () => {
-    const url = (currentState && currentState.virtual_display_guide_url)
-      || "https://github.com/VirtualDrivers/Virtual-Display-Driver";
+    const url = resolveSafeVddGuideUrl(currentState && currentState.virtual_display_guide_url);
+    vddGuidePendingRecheck = true;
     postToHost({ type: "open_external_url", url });
   });
+  function handleGuideReturnFocus() {
+    if (!vddGuidePendingRecheck) return;
+    vddGuidePendingRecheck = false;
+    requestVddRefresh();
+  }
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("focus", handleGuideReturnFocus);
+  }
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) handleGuideReturnFocus();
+    });
+  }
   const btnRefreshVigem = document.getElementById("btn-refresh-vigem");
   if (btnRefreshVigem) {
     btnRefreshVigem.addEventListener("click", () => {

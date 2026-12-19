@@ -227,11 +227,20 @@ function createUiHarness() {
   let nextTimerId = 1;
   const timers = new Map();
 
+  const windowListeners = new Map();
+  const documentListeners = new Map();
   const document = {
     body: bodyEl,
     activeElement: null,
+    hidden: false,
     getElementById(id) {
       return byId.get(id) || null;
+    },
+    addEventListener(eventName, handler) {
+      if (!documentListeners.has(eventName)) {
+        documentListeners.set(eventName, []);
+      }
+      documentListeners.get(eventName).push(handler);
     },
     querySelectorAll(selector) {
       if (selector.startsWith(".")) {
@@ -265,6 +274,12 @@ function createUiHarness() {
   const windowObj = {
     document,
     chrome: { webview },
+    addEventListener(eventName, handler) {
+      if (!windowListeners.has(eventName)) {
+        windowListeners.set(eventName, []);
+      }
+      windowListeners.get(eventName).push(handler);
+    },
   };
 
   const sandbox = {
@@ -292,6 +307,13 @@ function createUiHarness() {
     }
   }
 
+  function emitWindowEvent(eventName) {
+    const handlers = windowListeners.get(eventName) || [];
+    for (const fn of handlers) {
+      fn({ type: eventName });
+    }
+  }
+
   function clearPosted() {
     postedMessages.length = 0;
   }
@@ -302,6 +324,7 @@ function createUiHarness() {
     postedMessages,
     clearPosted,
     emitFromHost,
+    emitWindowEvent,
   };
 }
 
@@ -602,6 +625,247 @@ check("RC version and build render completely in sidebar and About badge", () =>
   );
   assert.equal(ui.byId.get("version-meta").textContent, "v0.7.4-rc.2 · MIT");
   assert.equal(ui.byId.get("about-version-pill").textContent, "v0.7.4-rc.2");
+});
+
+// 6. VDD health states render accurately in zh-Hans & en, coalesce duplicate clicks, drop stale
+//    generations, keep active copy honest, and trigger re-scan on post-guide focus return.
+check("VDD health states render bilingually with honest copy, coalescing, stale-drop, and focus recheck", () => {
+  const MTT_URL = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
+  const SUDOVDA_URL = "https://github.com/SudoMaker/SudoVDA/releases";
+  const ui = createUiHarness();
+
+  const card = ui.byId.get("vdd-health-card");
+  const badge = ui.byId.get("vdd-health-state");
+  const hint = ui.byId.get("vdd-hint");
+  const remBox = ui.byId.get("vdd-remediation");
+  const remText = ui.byId.get("vdd-remediation-text");
+  const btnRefresh = ui.byId.get("btn-refresh-display");
+  const btnGuide = ui.byId.get("btn-vdd-guide");
+  const disc = ui.byId.get("vdd-evidence-disclosure");
+  const reasonCode = ui.byId.get("vdd-reason-code");
+
+  // 6a. Duplicate clicks coalesce while checking.
+  ui.clearPosted();
+  btnRefresh.click();
+  btnRefresh.click();
+  assert.equal(btnRefresh.disabled, true);
+  assert.deepEqual(ui.postedMessages, [{ type: "refresh_displays" }]);
+
+  // 6b. Host emits checking gen=2; stale missing gen=1 must be dropped.
+  ui.emitFromHost(makeSnapshot({
+    vdd_health: {
+      driver_kind: "none",
+      state: "checking",
+      reason_code: "probe_pending",
+      evidence: ["probe_started:gen=2"],
+      is_rdp: false,
+      capture_ready: false,
+      checked_generation: 2,
+      recommended_action: "none",
+    },
+  }));
+  assert.equal(card.getAttribute("data-vdd-state"), "checking");
+  assert.equal(btnRefresh.disabled, true);
+
+  ui.emitFromHost(makeSnapshot({
+    vdd_health: {
+      driver_kind: "none",
+      state: "missing",
+      reason_code: "no_driver_found",
+      evidence: ["scan_complete:no_vdd_found"],
+      is_rdp: false,
+      capture_ready: false,
+      checked_generation: 1,
+      recommended_action: "install_driver",
+    },
+  }));
+  assert.equal(card.getAttribute("data-vdd-state"), "checking", "stale gen=1 must be dropped");
+
+  // 6c. All states render clearly in Chinese and English.
+  const matrix = [
+    {
+      state: "active",
+      driver_kind: "mtt_vdd",
+      reason_code: "virtual_monitor_ready",
+      capture_ready: true,
+      zhBadge: /已在线/,
+      enBadge: /Active/,
+      expectRemHidden: true,
+    },
+    {
+      state: "installed",
+      driver_kind: "mtt_vdd",
+      reason_code: "driver_hidden_by_rdp",
+      is_rdp: true,
+      zhBadge: /已安装/,
+      enBadge: /Installed/,
+      expectRemHidden: false,
+    },
+    {
+      state: "installed",
+      driver_kind: "mtt_vdd",
+      reason_code: "driver_installed_detached",
+      zhBadge: /已安装/,
+      enBadge: /Installed/,
+      expectRemHidden: false,
+    },
+    {
+      state: "missing",
+      driver_kind: "none",
+      reason_code: "no_driver_found",
+      zhBadge: /未安装/,
+      enBadge: /Missing/,
+      expectRemHidden: false,
+    },
+    {
+      state: "need-reboot",
+      driver_kind: "mtt_vdd",
+      reason_code: "devnode_need_restart",
+      zhBadge: /需要重启/,
+      enBadge: /Restart Required/,
+      expectRemHidden: false,
+    },
+    {
+      state: "admin-required",
+      driver_kind: "none",
+      reason_code: "access_denied",
+      zhBadge: /管理员权限/,
+      enBadge: /Admin Required/,
+      expectRemHidden: false,
+    },
+    {
+      state: "unknown",
+      driver_kind: "sudo_vda",
+      reason_code: "driver_registry_residue",
+      zhBadge: /状态未知/,
+      enBadge: /Unknown/,
+      expectRemHidden: false,
+    },
+    {
+      state: "unknown",
+      driver_kind: "none",
+      reason_code: "probe_timeout",
+      zhBadge: /状态未知/,
+      enBadge: /Unknown/,
+      expectRemHidden: false,
+    },
+  ];
+
+  let nextGen = 3;
+  for (const row of matrix) {
+    ui.emitFromHost(makeSnapshot({
+      config: { language: "zh-Hans" },
+      vdd_health: {
+        driver_kind: row.driver_kind,
+        state: row.state,
+        reason_code: row.reason_code,
+        evidence: [`test:${row.reason_code}`],
+        active_monitor: row.state === "active" ? "\\\\.\\DISPLAY3" : null,
+        is_rdp: !!row.is_rdp,
+        capture_ready: !!row.capture_ready,
+        checked_generation: nextGen++,
+        recommended_action: "none",
+      },
+    }));
+    assert.equal(card.getAttribute("data-vdd-state"), row.state);
+    assert.match(badge.textContent, row.zhBadge);
+    assert.equal(remBox.hidden, row.expectRemHidden);
+    assert.equal(btnRefresh.disabled, false);
+    assert.equal(disc.hidden, false);
+    assert.equal(reasonCode.textContent, row.reason_code);
+    if (row.state === "active") {
+      assert.match(hint.textContent, /不代表已捕获首帧或当前会话已使用虚拟屏/);
+    }
+    if (row.state === "missing") {
+      assert.match(remText.textContent, /MTT Virtual Display Driver/);
+    }
+
+    ui.emitFromHost(makeSnapshot({
+      config: { language: "en" },
+      vdd_health: {
+        driver_kind: row.driver_kind,
+        state: row.state,
+        reason_code: row.reason_code,
+        evidence: [`test:${row.reason_code}`],
+        active_monitor: row.state === "active" ? "\\\\.\\DISPLAY3" : null,
+        is_rdp: !!row.is_rdp,
+        capture_ready: !!row.capture_ready,
+        checked_generation: nextGen++,
+        recommended_action: "none",
+      },
+    }));
+    assert.match(badge.textContent, row.enBadge);
+    if (row.state === "active") {
+      assert.match(hint.textContent, /not that a first frame was captured or bound/i);
+    }
+  }
+
+  // 6d. Guide button enforces trusted official URLs and re-scans on window focus return.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "zh-Hans" },
+    virtual_display_guide_url: "https://evil.example/fake-vdd",
+    vdd_health: {
+      driver_kind: "none",
+      state: "missing",
+      reason_code: "no_driver_found",
+      evidence: ["scan_complete:no_vdd_found"],
+      is_rdp: false,
+      capture_ready: false,
+      checked_generation: nextGen++,
+      recommended_action: "install_driver",
+    },
+  }));
+  ui.clearPosted();
+  btnGuide.click();
+  assert.deepEqual(ui.postedMessages, [{ type: "open_external_url", url: MTT_URL }]);
+
+  // Returning focus triggers one refresh_displays re-probe.
+  ui.clearPosted();
+  ui.emitWindowEvent("focus");
+  assert.deepEqual(ui.postedMessages, [{ type: "refresh_displays" }]);
+
+  // Existing SudoVDA installed keeps SudoVDA Releases link without forced migration.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "en" },
+    virtual_display_guide_url: SUDOVDA_URL,
+    vdd_health: {
+      driver_kind: "sudo_vda",
+      state: "installed",
+      reason_code: "driver_installed_detached",
+      evidence: ["adapter:SudoVDA"],
+      is_rdp: false,
+      capture_ready: false,
+      checked_generation: nextGen++,
+      recommended_action: "attach_or_connect",
+    },
+  }));
+  assert.match(btnGuide.textContent, /SudoVDA/);
+  ui.clearPosted();
+  btnGuide.click();
+  assert.deepEqual(ui.postedMessages, [{ type: "open_external_url", url: SUDOVDA_URL }]);
+});
+
+// 7. Windows Inno Setup installer copy, URL, default-unchecked task, and skipifsilent stay aligned.
+check("windows/installer/vela.iss aligns MTT Virtual Display Driver copy with releases URL", () => {
+  const issPath = path.join(repoRoot, "windows", "installer", "vela.iss");
+  const iss = fs.readFileSync(issPath, "utf8");
+  assert.match(
+    iss,
+    /en\.VddGuideTask=.*MTT Virtual Display Driver/
+  );
+  assert.match(
+    iss,
+    /zh_Hans\.VddGuideTask=.*MTT 虚拟显示器驱动/
+  );
+  assert.doesNotMatch(iss, /VddGuideTask=.*SudoVDA/);
+  assert.match(
+    iss,
+    /Name:\s*"vddguide";[^\r\n]*Flags:\s*unchecked/
+  );
+  assert.match(
+    iss,
+    /Filename:\s*"https:\/\/github\.com\/VirtualDrivers\/Virtual-Display-Driver\/releases";[^\r\n]*skipifsilent;\s*Tasks:\s*vddguide/
+  );
 });
 
 console.log(`[vela] Windows UI IPC contract passed (${assertionsRun} contract suites verified).`);
