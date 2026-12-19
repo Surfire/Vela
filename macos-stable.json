@@ -1,0 +1,8 @@
+{
+  "version": "0.7.4",
+  "build": "37",
+  "sha256": "37dd1561e1e9e8cfddaa416cd25915d92bae62d4cce72241661065a704ca79b3",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.7.4/Vela-macos-arm64.zip",
+  "notes": "根治 USB 有线（ADB）60–90 秒假死断连与规则自愈 · 修复 Android 语音输入首次退格误删 2 字符 · 根治 macOS 断连归还窗口 stateLock 自死锁 · 全端四层 L1–L4 抗回归质量门禁与 v0.7.4 官网焕新（正式版）",
+  "min_macos": "15.0"
+}

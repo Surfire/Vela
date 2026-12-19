@@ -1,0 +1,8 @@
+{
+  "version": "0.7.4",
+  "version_code": 37,
+  "sha256": "df8b2c575fd07d306396dcca8fb83bc8a55bec3501133f1c9f00f6c0a8089be0",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.7.4/Vela-android-arm64.apk",
+  "notes": "根治 USB 有线（ADB）60–90 秒假死断连与规则自愈 · 修复 Android 语音输入首次退格误删 2 字符 · 根治 macOS 断连归还窗口 stateLock 自死锁 · 全端四层 L1–L4 抗回归质量门禁与 v0.7.4 官网焕新（正式版）",
+  "min_sdk": 29
+}

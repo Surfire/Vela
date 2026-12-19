@@ -1,0 +1,9 @@
+{
+  "version": "0.7.4",
+  "build": "37",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.7.4/Vela-0.7.4-win64-setup.exe",
+  "sha256": "cd5daf99d968725d22daef189d98b6f573787aede99397cd01f8bcfc59226e8d",
+  "size": 7505940,
+  "notes": "根治 USB 有线（ADB）60–90 秒假死断连与规则自愈 · 修复 Android 语音输入首次退格误删 2 字符 · 根治 macOS 断连归还窗口 stateLock 自死锁 · 全端四层 L1–L4 抗回归质量门禁与 v0.7.4 官网焕新（正式版）",
+  "min_windows": "10.0.19041"
+}

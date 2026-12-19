@@ -1,0 +1,8 @@
+{
+  "version": "0.8.0-rc.1",
+  "version_code": 39,
+  "sha256": "a141c209a7f47e9009f05869c6655d6a510dfeb7739ae787d3c71130b7f6393b",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-android-arm64.apk",
+  "notes": "vela-rtc 弱网自适应实时媒体引擎与跨洲公网实测验证 · 软键盘鼠标防跳动、非输入框防误弹、切后台瞬时恢复与丝滑旋屏过渡 · 开源 Remote Computer Use 底座（vela CLI + stdio vela mcp + SKILL.md）· v0.8 分层开源协议升级（GNU AGPL-3.0-or-later 核心 + MIT 协议/插件层 + 商业双许可）",
+  "min_sdk": 29
+}
