@@ -4,8 +4,116 @@ import CoreGraphics
 import Darwin
 import Foundation
 import IOKit.pwr_mgt
+import Network
 import os
 import UserNotifications
+
+/// Cohesive lifecycle state for active-session host sidecar resources (`sessionDisplayAssertionID`,
+/// `cursorTracker`, and `clipboardSync`).
+public enum SessionResourceState: String, Sendable, Equatable {
+    case inactive
+    case active
+    case warmPaused
+}
+
+/// Dependency-injected lifecycle hooks owned by `SessionResourceScope` so transitions can be
+/// unit-tested deterministically without touching WindowServer, IOKit, or CGVirtualDisplay.
+public struct SessionResourceHooks: Sendable {
+    public let acquireDisplayAssertion: @Sendable () -> Void
+    public let releaseDisplayAssertion: @Sendable () -> Void
+    public let syncCursorTracker: @Sendable () -> Void
+    public let stopCursorTracker: @Sendable () -> Void
+    public let startClipboardSync: @Sendable () -> Void
+    public let stopClipboardSync: @Sendable () -> Void
+
+    public init(
+        acquireDisplayAssertion: @escaping @Sendable () -> Void,
+        releaseDisplayAssertion: @escaping @Sendable () -> Void,
+        syncCursorTracker: @escaping @Sendable () -> Void,
+        stopCursorTracker: @escaping @Sendable () -> Void,
+        startClipboardSync: @escaping @Sendable () -> Void,
+        stopClipboardSync: @escaping @Sendable () -> Void
+    ) {
+        self.acquireDisplayAssertion = acquireDisplayAssertion
+        self.releaseDisplayAssertion = releaseDisplayAssertion
+        self.syncCursorTracker = syncCursorTracker
+        self.stopCursorTracker = stopCursorTracker
+        self.startClipboardSync = startClipboardSync
+        self.stopClipboardSync = stopClipboardSync
+    }
+}
+
+/// Thread-safe, single-owner state machine transitioning `sessionDisplayAssertionID`,
+/// `cursorTracker`, and `clipboardSync` deterministically across
+/// connect, disconnect, screen lock/unlock, `VideoStreamControl(paused:)`, and host `stop()`.
+public final class SessionResourceScope: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _state: SessionResourceState = .inactive
+    private var _displayAssertionHeld: Bool = false
+    private var _clipboardMonitoringActive: Bool = false
+    private var _lastTransitionReason: String = "init"
+    private let hooks: SessionResourceHooks
+
+    public init(hooks: SessionResourceHooks) {
+        self.hooks = hooks
+    }
+
+    public var state: SessionResourceState {
+        lock.withLock { _state }
+    }
+
+    public var isDisplayAssertionHeld: Bool {
+        lock.withLock { _displayAssertionHeld }
+    }
+
+    public var isClipboardMonitoringActive: Bool {
+        lock.withLock { _clipboardMonitoringActive }
+    }
+
+    public var lastTransitionReason: String {
+        lock.withLock { _lastTransitionReason }
+    }
+
+    /// Transitions session resources deterministically to `next` and returns the prior state.
+    @discardableResult
+    public func apply(
+        _ next: SessionResourceState,
+        reason: String
+    ) -> SessionResourceState {
+        let previous: SessionResourceState = lock.withLock {
+            let prev = _state
+            _state = next
+            _lastTransitionReason = reason
+
+            switch next {
+            case .active:
+                if !_displayAssertionHeld {
+                    hooks.acquireDisplayAssertion()
+                    _displayAssertionHeld = true
+                }
+                if !_clipboardMonitoringActive {
+                    hooks.startClipboardSync()
+                    _clipboardMonitoringActive = true
+                }
+                hooks.syncCursorTracker()
+
+            case .warmPaused, .inactive:
+                if _displayAssertionHeld {
+                    hooks.releaseDisplayAssertion()
+                    _displayAssertionHeld = false
+                }
+                hooks.stopCursorTracker()
+                if _clipboardMonitoringActive {
+                    hooks.stopClipboardSync()
+                    _clipboardMonitoringActive = false
+                }
+            }
+            return prev
+        }
+
+        return previous
+    }
+}
 
 /// Lightweight snapshot of a layer-0 on-screen macOS window used by pure auto-follow filtering.
 public struct AutoFollowWindowCandidate: Sendable, Equatable {
@@ -71,6 +179,11 @@ public final class HostSessionController: @unchecked Sendable {
     public let clientMicReceiver = ClientMicReceiver()
     private let cursorTracker = CursorOverlayTracker()
     private let usbAdbWatcher = UsbAdbBridgeWatcher()
+    private let networkMonitorLock = NSLock()
+    private let networkMonitorQueue = DispatchQueue(label: "app.vela.host.netmonitor", qos: .utility)
+    private var networkPathMonitor: NWPathMonitor?
+    private var boundServerPort: UInt16 = 0
+    private var lastPublishedDirectEndpointsJSON: String = ""
     private var capturePipeline: CapturePipeline?
     private var clipboardSync: ClipboardSyncManager?
     private var currentClientDeviceKey: String?
@@ -85,8 +198,21 @@ public final class HostSessionController: @unchecked Sendable {
     private let workQueue = DispatchQueue(label: "app.vela.host.ctrl", qos: .userInitiated)
     private let inputFastQueue = DispatchQueue(label: "app.vela.host.input.fast", qos: .userInteractive)
     private let fastControlQueue = DispatchQueue(label: "app.vela.host.ctrl.fast", qos: .userInteractive)
+    private static let workQueueKey = DispatchSpecificKey<UInt8>()
     private static let fastControlQueueKey = DispatchSpecificKey<UInt8>()
     private static let inputFastQueueKey = DispatchSpecificKey<UInt8>()
+    private let audioSendLock = NSLock()
+    private var outboundAudioSeq: UInt32 = 0
+    private var droppedOutboundAudioFrames: UInt64 = 0
+    private var lastAudioDropWarnUptime: TimeInterval = 0
+    private var lastLoggedAbrMode: String = ""
+    private var lastLoggedAbrPath: String = ""
+    private var lastLoggedAbrKbps: UInt32 = 0
+    private var lastLoggedAbrFps: UInt8 = 0
+    private var lastVideoSendErrWarnUptime: TimeInterval = 0
+    private let audioRoutingLock = NSLock()
+    private var desktopAudioRequestedByClient: Bool = true
+    private var standaloneMicEnabled: Bool = false
     private let iconQueue = DispatchQueue(label: "app.vela.host.icons", qos: .utility)
     private let fileQueue = DispatchQueue(label: "app.vela.host.files", qos: .utility)
     private let displayBoundsLock = NSLock()
@@ -102,12 +228,19 @@ public final class HostSessionController: @unchecked Sendable {
     private var isClientConnected = false
     private let screenNamesLock = NSLock()
     private var cachedScreenNames: [CGDirectDisplayID: String] = [:]
+    private var cachedScreenVisibleQuartz: [CGDirectDisplayID: CGRect] = [:]
     private var screenParamsObserver: NSObjectProtocol?
-    private var activeDisplayTargetId: String = "virtual"
+    private var _activeDisplayTargetId: String = "virtual"
+    private var activeDisplayTargetId: String {
+        get { displayBoundsLock.withLock { _activeDisplayTargetId } }
+        set { displayBoundsLock.withLock { _activeDisplayTargetId = newValue } }
+    }
     private var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private var isVideoStreamPaused: Bool = false
     private var isCaptureWarmPaused: Bool = false
     private var warmPauseTeardownItem: DispatchWorkItem?
+    private var clientFormFactor: String = ""
+    private let axTreeEngine = AxTreeSnapshotEngine()
     private var requestedVirtualSpec: (width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation) = (1920, 1080, 2, .landscape)
     private var activeStreamTarget: (displayID: CGDirectDisplayID, width: UInt16, height: UInt16, codec: VelaVideoCodec)?
     private var activeDisplayScale: UInt8 = 2
@@ -118,6 +251,7 @@ public final class HostSessionController: @unchecked Sendable {
     internal var fileSha256ProviderForTest: (@Sendable (URL) throws -> String)?
     internal var onCaptureStartInvokedForTest: (@Sendable (Int) -> Void)?
     internal var onControlSentForTest: (@Sendable (Data) -> Void)?
+    internal var onAudioSentForTest: (@Sendable (_ seq: UInt32, _ ptsUs: UInt64, _ sampleRate: UInt32, _ channels: UInt8, _ codec: UInt8, _ data: Data) -> Void)?
     private var captureStartInvocationCount: Int = 0
     private var cachedScreenSharingAvailable: Bool = true
     private var lastLeftDownPoint: CGPoint?
@@ -126,8 +260,10 @@ public final class HostSessionController: @unchecked Sendable {
     private var antiSnatchWorkItems: [DispatchWorkItem] = []
     private let unlockAssertionLock = NSLock()
     private var unlockDisplayAssertionID: IOPMAssertionID = 0
+    private var sessionDisplayAssertionID: IOPMAssertionID = 0
     private var unlockDisplayAssertionTimer: DispatchWorkItem?
     private var unlockAssertionGeneration: UInt64 = 0
+    private var sessionResourceScope: SessionResourceScope?
     private var nextFileTransferId: UInt64 = 1
     private var incomingFiles: [UInt64: (filename: String, sizeBytes: UInt64, sha256Hex: String)] = [:]
     private var outgoingFiles: [UInt64: URL] = [:]
@@ -138,6 +274,9 @@ public final class HostSessionController: @unchecked Sendable {
     private var videoBackpressureDroppedDisposableFrames: UInt64 = 0
     private var _onStatusChange: (@Sendable (_ connectedClient: String?) -> Void)?
     private var _onFileTransferNotice: (@Sendable (_ message: String) -> Void)?
+    private var _onAgentSessionChanged: (@Sendable (_ isAgent: Bool, _ tier: VelaClientPermissionTier, _ peerId: String?) -> Void)?
+    private var _onGuideOverlay: (@Sendable (_ annotations: [VelaGuideAnnotation], _ clear: Bool, _ displayBoundsCG: CGRect) -> Void)?
+    private var _protectedScreenRectsProvider: (@Sendable () -> [CGRect])?
     private var _autoReturnPulledWindows: Bool = true
     private var _clipboardSyncEnabled: Bool = true
     private var _pairingToken: String = ""
@@ -183,6 +322,309 @@ public final class HostSessionController: @unchecked Sendable {
         set { statusLock.withLock { _onFileTransferNotice = newValue } }
     }
 
+    /// Optional callback invoked when an AI agent session connects, changes tier, or disconnects.
+    public var onAgentSessionChanged: (@Sendable (_ isAgent: Bool, _ tier: VelaClientPermissionTier, _ peerId: String?) -> Void)? {
+        get { statusLock.withLock { _onAgentSessionChanged } }
+        set { statusLock.withLock { _onAgentSessionChanged = newValue } }
+    }
+
+    /// Optional callback invoked when a client sends read-only Guide overlay annotations (`GuideOverlay`).
+    public var onGuideOverlay: (@Sendable (_ annotations: [VelaGuideAnnotation], _ clear: Bool, _ displayBoundsCG: CGRect) -> Void)? {
+        get { statusLock.withLock { _onGuideOverlay } }
+        set { statusLock.withLock { _onGuideOverlay = newValue } }
+    }
+
+    /// Helper encoding and sending `LiveSessionEvent (55)` to the connected QUIC client.
+    public func sendLiveSessionEvent(eventJSON: String) {
+        guard let payload = ProtocolCodec.liveSessionEventJSON(eventJSON: eventJSON) else { return }
+        sendControl(payload)
+    }
+
+    public var currentActiveDisplayTargetId: String { activeDisplayTargetId }
+
+    /// Switches the connected remote client display target (emitting `DisplayChanged` + `HostDisplaysUpdate`
+    /// and hot-switching `CapturePipeline` when active).
+    public func switchRemoteDisplayTarget(_ target: String) {
+        if DispatchQueue.getSpecific(key: Self.workQueueKey) != nil {
+            handleDisplayTargetControl(target)
+        } else {
+            workQueue.async { [weak self] in
+                self?.handleDisplayTargetControl(target)
+            }
+        }
+    }
+
+    /// Thread-safe provider returning protected Vela HUD rectangles in Quartz global coordinates
+    /// (origin top-left of main display). Pointer clicks landing inside any protected rect are blocked cleanly.
+    public var protectedScreenRectsProvider: (@Sendable () -> [CGRect])? {
+        get { statusLock.withLock { _protectedScreenRectsProvider } }
+        set { statusLock.withLock { _protectedScreenRectsProvider = newValue } }
+    }
+
+    /// Pure testable check returning `true` when `point` (Quartz global points) lands inside any
+    /// non-empty protected Vela HUD rectangle.
+    public static func isPointProtected(_ point: CGPoint, protectedRects: [CGRect]) -> Bool {
+        for rect in protectedRects where !rect.isNull && !rect.isEmpty && rect.width > 0 && rect.height > 0 {
+            if rect.contains(point) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Resolves Quartz global bounds for `"primary"`, `"physical:<id>"`, or `"virtual"` (falling back to active bounds).
+    public func displayBoundsCG(for targetId: String?) -> CGRect {
+        resolveSnapshotDisplayTarget(targetId)?.bounds ?? snapshotDisplayBounds()
+    }
+
+    /// Single host-level pointer button injection entry point enforcing Vela HUD self-click immunity
+    /// before delegating to `inputEngine.dispatchPointerButton`.
+    @discardableResult
+    public func handlePointerButton(
+        xNorm: Double,
+        yNorm: Double,
+        button: VelaMouseButton,
+        down: Bool,
+        useCurrentPos: Bool,
+        displayBounds: CGRect,
+        forceBorrow: Bool = false,
+        onAsyncSemanticResult: (@Sendable (_ succeeded: Bool) -> Void)? = nil
+    ) -> InputAndAXEngine.PointerButtonDispatchResult {
+        let pt = useCurrentPos
+            ? inputEngine.currentVirtualCursorPoint(in: displayBounds)
+            : inputEngine.mapNormalized(xNorm, yNorm, in: displayBounds)
+        if let rects = protectedScreenRectsProvider?(), Self.isPointProtected(pt, protectedRects: rects) {
+            print("[safety] Blocked self-click on Vela Live HUD at (\(Int(pt.x)), \(Int(pt.y)))")
+            VelaDiagnosticLog.log("safety", level: "WARN", "Blocked self-click on Vela Live HUD at (\(Int(pt.x)), \(Int(pt.y)))")
+            return .blockedByProtectedHud
+        }
+        return inputEngine.dispatchPointerButton(
+            xNorm: xNorm,
+            yNorm: yNorm,
+            button: button,
+            down: down,
+            useCurrentPos: useCurrentPos,
+            displayBounds: displayBounds,
+            forceBorrow: forceBorrow,
+            onAsyncSemanticResult: onAsyncSemanticResult
+        )
+    }
+
+    /// Checks whether a normalized coordinate lands inside a protected Vela HUD rect without posting input.
+    public func isNormalizedPointProtected(xNorm: Double, yNorm: Double, displayBounds: CGRect) -> Bool {
+        let pt = inputEngine.mapNormalized(xNorm, yNorm, in: displayBounds)
+        guard let rects = protectedScreenRectsProvider?() else { return false }
+        return Self.isPointProtected(pt, protectedRects: rects)
+    }
+
+    /// Host-level semantic tap enforcing Vela HUD self-click immunity before dispatching `AXPress`.
+    @discardableResult
+    public func handleSemanticTap(
+        xNorm: Double,
+        yNorm: Double,
+        displayBounds: CGRect,
+        onResult: (@Sendable (_ succeeded: Bool) -> Void)? = nil
+    ) -> InputAndAXEngine.PointerButtonDispatchResult {
+        let pt = inputEngine.mapNormalized(xNorm, yNorm, in: displayBounds)
+        if let rects = protectedScreenRectsProvider?(), Self.isPointProtected(pt, protectedRects: rects) {
+            print("[safety] Blocked self-click on Vela Live HUD at (\(Int(pt.x)), \(Int(pt.y)))")
+            VelaDiagnosticLog.log("safety", level: "WARN", "Blocked self-click on Vela Live HUD at (\(Int(pt.x)), \(Int(pt.y)))")
+            return .blockedByProtectedHud
+        }
+        inputEngine.trySemanticPressAsync(at: pt) { succeeded in
+            onResult?(succeeded)
+        }
+        return .deferredSemanticPress
+    }
+
+    private func processPointerButtonControl(
+        x: Double,
+        y: Double,
+        button btn: VelaMouseButton,
+        down: Bool,
+        useCurrentPos useCur: Bool,
+        bounds: CGRect,
+        dispatchWorkToWorkQueue: Bool
+    ) {
+        if down && !inputEngine.isAccessibilityTrusted() {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastAccessibilityWarnUptime >= 3.0 {
+                lastAccessibilityWarnUptime = now
+                print("[vela-host] Warning: Accessibility permission not granted; CGEvent clicks will be dropped by macOS")
+                if let notice = ProtocolCodec.focusRequiredNotice(
+                    reason: "Mac 缺少辅助功能权限：请在系统设置 → 隐私与安全性 → 辅助功能 中重新勾选 Vela Host",
+                    xNorm: -1.0,
+                    yNorm: -1.0
+                ) {
+                    sendControl(notice)
+                }
+            }
+            return
+        }
+        if down {
+            if dispatchWorkToWorkQueue {
+                workQueue.async { [weak self] in
+                    self?.baselineKnownWindowsIfRemoteWasIdle()
+                }
+            } else {
+                baselineKnownWindowsIfRemoteWasIdle()
+            }
+        }
+        let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
+        let dispatchOutcome = handlePointerButton(
+            xNorm: x,
+            yNorm: y,
+            button: btn,
+            down: down,
+            useCurrentPos: useCur,
+            displayBounds: bounds,
+            forceBorrow: false,
+            onAsyncSemanticResult: { [weak self] succeeded in
+                guard let self else { return }
+                if succeeded {
+                    self.workQueue.async { [weak self] in
+                        self?.recordRemoteInput(scheduleAutoFollow: true)
+                    }
+                } else if let notice = ProtocolCodec.focusRequiredNotice(
+                    reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
+                    xNorm: targetNorm.xNorm,
+                    yNorm: targetNorm.yNorm
+                ) {
+                    self.sendControl(notice)
+                }
+            }
+        )
+        switch dispatchOutcome {
+        case .blockedByProtectedHud:
+            if btn == .left {
+                lastLeftDownPoint = nil
+            }
+        case .deferredSemanticPress:
+            lastLeftDownPoint = nil
+        case .rejectedByActiveHid:
+            if down {
+                if let notice = ProtocolCodec.focusRequiredNotice(
+                    reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
+                    xNorm: targetNorm.xNorm,
+                    yNorm: targetNorm.yNorm
+                ) {
+                    sendControl(notice)
+                }
+            } else if !down && btn == .left {
+                lastLeftDownPoint = nil
+            }
+        case .handled:
+            cursorTracker.notifyPointerMoved()
+            let pt = useCur
+                ? inputEngine.currentVirtualCursorPoint(in: bounds)
+                : inputEngine.mapNormalized(x, y, in: bounds)
+            var probeAfterRelease: (pt: CGPoint, fallbackY: Double)? = nil
+            if btn == .left {
+                if down {
+                    lastLeftDownPoint = pt
+                } else {
+                    let draggedDistance: CGFloat
+                    if let downPt = lastLeftDownPoint {
+                        draggedDistance = hypot(pt.x - downPt.x, pt.y - downPt.y)
+                    } else {
+                        draggedDistance = 0
+                    }
+                    lastLeftDownPoint = nil
+                    if draggedDistance <= 8.0 {
+                        let fallbackY = useCur ? inputEngine.currentCursorYNorm(in: bounds) : y
+                        probeAfterRelease = (pt, fallbackY)
+                    }
+                }
+            }
+            if dispatchWorkToWorkQueue {
+                let probeSnapshot = probeAfterRelease
+                workQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.recordRemoteInput(scheduleAutoFollow: !down)
+                    if let probe = probeSnapshot {
+                        self.scheduleEditableFocusProbe(clickPoint: probe.pt, fallbackYNorm: probe.fallbackY, displayBounds: bounds)
+                    }
+                }
+            } else {
+                recordRemoteInput(scheduleAutoFollow: !down)
+                if let probe = probeAfterRelease {
+                    scheduleEditableFocusProbe(clickPoint: probe.pt, fallbackYNorm: probe.fallbackY, displayBounds: bounds)
+                }
+            }
+        }
+    }
+
+    private func processConfirmFocusBorrowControl(
+        x: Double,
+        y: Double,
+        button btn: VelaMouseButton,
+        bounds: CGRect,
+        dispatchWorkToWorkQueue: Bool
+    ) {
+        if dispatchWorkToWorkQueue {
+            workQueue.async { [weak self] in
+                self?.baselineKnownWindowsIfRemoteWasIdle()
+            }
+        } else {
+            baselineKnownWindowsIfRemoteWasIdle()
+        }
+        let downOutcome = handlePointerButton(
+            xNorm: x, yNorm: y, button: btn, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: true
+        )
+        guard downOutcome != .blockedByProtectedHud else { return }
+        _ = handlePointerButton(
+            xNorm: x, yNorm: y, button: btn, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: true
+        )
+        let clickPt = (btn == .left) ? inputEngine.mapNormalized(x, y, in: bounds) : nil
+        if dispatchWorkToWorkQueue {
+            workQueue.async { [weak self] in
+                guard let self else { return }
+                self.recordRemoteInput(scheduleAutoFollow: true)
+                if let clickPt {
+                    self.scheduleEditableFocusProbe(clickPoint: clickPt, fallbackYNorm: y, displayBounds: bounds)
+                }
+            }
+        } else {
+            recordRemoteInput(scheduleAutoFollow: true)
+            if let clickPt {
+                scheduleEditableFocusProbe(clickPoint: clickPt, fallbackYNorm: y, displayBounds: bounds)
+            }
+        }
+    }
+
+    /// Returns the verified `peer_id` of the currently active session, if enrolled.
+    public func activeClientPeerId() -> String? {
+        guard let handle = currentServerHandle() else { return nil }
+        var buf = [CChar](repeating: 0, count: 160)
+        let n = vela_server_active_client_peer_id(handle, &buf, buf.count)
+        guard n > 0 else { return nil }
+        let len = min(n, buf.count - 1)
+        let bytes = buf.prefix(len).map { UInt8(bitPattern: $0) }
+        let s = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
+    }
+
+    /// Live host-enforced permission tier for the currently connected client.
+    public func currentActiveClientPermissionTier() -> VelaClientPermissionTier {
+        activeClientPermissionTier()
+    }
+
+    /// Live-updates the persisted permission tier for the currently connected peer without reconnecting.
+    @discardableResult
+    public func setActiveClientPermissionTier(_ tier: VelaClientPermissionTier) -> Bool {
+        guard let handle = currentServerHandle(), let peerId = activeClientPeerId() else {
+            return false
+        }
+        let ok = peerId.withCString { cPeer in
+            vela_server_set_peer_permission_tier(handle, cPeer, tier.rawValue)
+        }
+        if ok {
+            let isAgent = workQueue.sync { self.clientFormFactor == "agent" }
+            self.onAgentSessionChanged?(isAgent, tier, peerId)
+        }
+        return ok
+    }
+
     /// Whether pulled windows automatically return to physical displays when the Android client disconnects.
     public var autoReturnPulledWindows: Bool {
         get {
@@ -222,6 +664,7 @@ public final class HostSessionController: @unchecked Sendable {
         resolvedTelemetry.setTargetRefreshHz(60)
         self.workspaceProfileStore = workspaceProfileStore
         self.telemetry = resolvedTelemetry
+        self.workQueue.setSpecific(key: Self.workQueueKey, value: 1)
         self.fastControlQueue.setSpecific(key: Self.fastControlQueueKey, value: 1)
         self.inputFastQueue.setSpecific(key: Self.inputFastQueueKey, value: 1)
         self.capturePipeline = CapturePipeline(callbacks: EncodedVideoCallback(
@@ -235,6 +678,19 @@ public final class HostSessionController: @unchecked Sendable {
                 self?.sendAudioFrame(seq: seq, ptsUs: ptsUs, sampleRate: sampleRate, channels: channels, codec: codec, data: data)
             }
         ), telemetry: resolvedTelemetry)
+        self.capturePipeline?.onObservedDimensionMismatch = { [weak self] displayID, observedWidth, observedHeight in
+            self?.workQueue.async { [weak self] in
+                self?.handleObservedCaptureDimensionMismatch(
+                    displayID: displayID,
+                    observedWidth: observedWidth,
+                    observedHeight: observedHeight
+                )
+            }
+        }
+        self.capturePipeline?.pacerQueueDelayMsProvider = { [weak self] in
+            guard let h = self?.currentServerHandle() else { return 0 }
+            return vela_server_video_queue_delay_ms(h)
+        }
         self.clipboardSync = ClipboardSyncManager(enabled: true) { [weak self] payload in
             guard let self else { return }
             self.workQueue.async { [weak self] in
@@ -251,21 +707,48 @@ public final class HostSessionController: @unchecked Sendable {
                 }
             }
         }
+        self.sessionResourceScope = SessionResourceScope(
+            hooks: SessionResourceHooks(
+                acquireDisplayAssertion: { [weak self] in
+                    self?.holdSessionDisplayAwakeAssertion()
+                },
+                releaseDisplayAssertion: { [weak self] in
+                    self?.releaseSessionDisplayAwakeAssertion()
+                },
+                syncCursorTracker: { [weak self] in
+                    self?.syncCursorTrackerState()
+                },
+                stopCursorTracker: { [weak self] in
+                    self?.cursorTracker.stop()
+                },
+                startClipboardSync: { [weak self] in
+                    self?.clipboardSync?.startMonitoring()
+                },
+                stopClipboardSync: { [weak self] in
+                    self?.clipboardSync?.stopMonitoring()
+                }
+            )
+        )
     }
 
     deinit {
         // NEVER call `stop()` or form `[weak self]` inside `deinit` (forming a weak reference
         // during deallocation triggers a fatal Swift runtime trap). Tear down owned handles,
         // timers, observers, capture, display, and CallbackBox directly using owned values.
-        let idToRelease: IOPMAssertionID = unlockAssertionLock.withLock {
+        let (unlockIdToRelease, sessionIdToRelease): (IOPMAssertionID, IOPMAssertionID) = unlockAssertionLock.withLock {
             unlockDisplayAssertionTimer?.cancel()
             unlockDisplayAssertionTimer = nil
-            let id = unlockDisplayAssertionID
+            let uid = unlockDisplayAssertionID
+            let sid = sessionDisplayAssertionID
             unlockDisplayAssertionID = 0
-            return id
+            sessionDisplayAssertionID = 0
+            return (uid, sid)
         }
-        if idToRelease != 0 {
-            IOPMAssertionRelease(idToRelease)
+        if unlockIdToRelease != 0 {
+            IOPMAssertionRelease(unlockIdToRelease)
+        }
+        if sessionIdToRelease != 0 {
+            IOPMAssertionRelease(sessionIdToRelease)
         }
         autoFollowWorkItem?.cancel()
         pendingWindowReturnItem?.cancel()
@@ -273,6 +756,14 @@ public final class HostSessionController: @unchecked Sendable {
         for item in antiSnatchWorkItems { item.cancel() }
         antiSnatchWorkItems.removeAll()
         usbAdbWatcher.stop()
+        let monitorToCancel: NWPathMonitor? = networkMonitorLock.withLock {
+            let m = networkPathMonitor
+            networkPathMonitor = nil
+            boundServerPort = 0
+            lastPublishedDirectEndpointsJSON = ""
+            return m
+        }
+        monitorToCancel?.cancel()
         cursorTracker.stop()
         clipboardSync?.stopMonitoring()
 
@@ -371,6 +862,44 @@ public final class HostSessionController: @unchecked Sendable {
         snapshotDisplayTarget().bounds
     }
 
+    /// Returns a lightweight, zero-shell build identity string (`<version> (<build>)`) read from
+    /// `Info.plist` (`CFBundleShortVersionString` / `CFBundleVersion`, plus optional commit key)
+    /// for startup self-verification logging without spawning any subprocesses.
+    public static func buildVersionSummary(bundle: Bundle = .main) -> String {
+        let info = bundle.infoDictionary
+        let rawVersion = (info?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let version = (rawVersion?.isEmpty == false)
+            ? rawVersion!
+            : VelaUpdater.currentAppVersion(bundle: bundle)
+        let rawBuild = (info?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let build = (rawBuild?.isEmpty == false)
+            ? rawBuild!
+            : VelaUpdater.currentAppBuild(bundle: bundle)
+        let rawCommit = (info?["VelaGitCommit"] as? String ?? info?["GitCommit"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let commit = rawCommit, !commit.isEmpty {
+            return "\(version) (\(build), \(commit.prefix(12)))"
+        }
+        return "\(version) (\(build))"
+    }
+
+    @discardableResult
+    internal func applySessionResourceState(
+        _ next: SessionResourceState,
+        reason: String
+    ) -> SessionResourceState {
+        if next == .inactive {
+            inputEngine.releaseSessionManualAccessibility()
+        }
+        return sessionResourceScope?.apply(next, reason: reason) ?? .inactive
+    }
+
+    internal var sessionResourceState: SessionResourceState {
+        sessionResourceScope?.state ?? .inactive
+    }
+
     /// Computes host Ping->Pong processing latency in microseconds from monotonic uptime timestamps.
     public static func computePingProcessingUs(arrivedNs: UInt64, respondedNs: UInt64) -> UInt32 {
         guard respondedNs >= arrivedNs else { return 1 }
@@ -434,8 +963,81 @@ public final class HostSessionController: @unchecked Sendable {
         let fpLen = vela_server_fingerprint(handle, &fpBuf, fpBuf.count)
         let fp = String(decoding: fpBuf.prefix(fpLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
         let port = vela_server_port(handle)
-        VelaDiagnosticLog.log("host", "Host started on port=\(port) enableP2P=\(enableP2P)")
+        networkMonitorLock.withLock {
+            self.boundServerPort = port
+            self.lastPublishedDirectEndpointsJSON = ""
+        }
+        publishCurrentDirectEndpoints(force: true)
+        installNetworkPathMonitor()
+        let buildInfo = Self.buildVersionSummary()
+        VelaDiagnosticLog.log("host", "Host started on port=\(port) enableP2P=\(enableP2P) build=\(buildInfo)")
         return (port, fp)
+    }
+
+    private func installNetworkPathMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            self?.publishCurrentDirectEndpoints(force: false)
+        }
+        let prior: NWPathMonitor? = networkMonitorLock.withLock {
+            let old = networkPathMonitor
+            networkPathMonitor = monitor
+            return old
+        }
+        prior?.cancel()
+        monitor.start(queue: networkMonitorQueue)
+    }
+
+    private func removeNetworkPathMonitor() {
+        let prior: NWPathMonitor? = networkMonitorLock.withLock {
+            let old = networkPathMonitor
+            networkPathMonitor = nil
+            boundServerPort = 0
+            lastPublishedDirectEndpointsJSON = ""
+            return old
+        }
+        prior?.cancel()
+    }
+
+    /// Refreshes and publishes live host LAN IPv4, Tailscale IP, and global IPv6 endpoints
+    /// to Rust `vela_server_set_direct_endpoints` on server start and whenever `NWPathMonitor` fires.
+    @discardableResult
+    internal func publishCurrentDirectEndpoints(
+        force: Bool = false,
+        detectedIPv4s: (lan: String, tailscale: String)? = nil,
+        detectedGlobalIPv6s: [String]? = nil,
+        overridePort: UInt16? = nil
+    ) -> Bool {
+        let handle = currentServerHandle()
+        let port: UInt16 = overridePort ?? networkMonitorLock.withLock { boundServerPort }
+        guard port > 0 else { return false }
+        let hasOverride = p2pBridge.setDirectEndpointsOverrideForTest != nil
+        guard handle != nil || hasOverride else { return false }
+
+        let ipv4s = detectedIPv4s ?? VelaPairingInfo.detectLocalIPv4s()
+        let ipv6s = detectedGlobalIPv6s ?? VelaPairingInfo.detectLocalGlobalIPv6s()
+        let json = VelaP2PBridge.encodeDirectEndpointsJSON(
+            lanIpv4: ipv4s.lan,
+            tailscaleIp: ipv4s.tailscale,
+            globalIpv6s: ipv6s,
+            port: port
+        )
+
+        let shouldPublish: Bool = networkMonitorLock.withLock {
+            if !force && json == lastPublishedDirectEndpointsJSON {
+                return false
+            }
+            lastPublishedDirectEndpointsJSON = json
+            return true
+        }
+        guard shouldPublish else { return false }
+
+        let ok = p2pBridge.setDirectEndpoints(handle: handle, json: json)
+        VelaDiagnosticLog.log(
+            "host",
+            "Published direct endpoints lan=\(ipv4s.lan) ts=\(ipv4s.tailscale) ipv6=\(ipv6s.joined(separator: ",")) port=\(port) ok=\(ok)"
+        )
+        return ok
     }
 
     private static func readPairingToken(handle: OpaquePointer) -> String {
@@ -565,6 +1167,10 @@ public final class HostSessionController: @unchecked Sendable {
             }
             self.explicitDisconnectReceived = true
             self.isClientConnected = false
+            self.clientFormFactor = ""
+            self.axTreeEngine.resetSession()
+            self.onGuideOverlay?([], true, .zero)
+            self.onAgentSessionChanged?(false, .fullControl, nil)
             self.activeStreamTarget = nil
             self.activeDisplayTargetId = "virtual"
             self.activeDisplayID = CGMainDisplayID()
@@ -577,13 +1183,18 @@ public final class HostSessionController: @unchecked Sendable {
             self.pendingWindowReturnItem = nil
             self.currentClientDeviceKey = nil
             self.restoredSavedWorkspaceProfile = false
+            self.audioRoutingLock.withLock {
+                self.desktopAudioRequestedByClient = true
+                self.standaloneMicEnabled = false
+            }
             self.windowOrchestrator.resetSessionState(clearIconCache: false)
+            self.clientMicReceiver.setFrameHandler(nil)
             self.clientMicReceiver.reset()
+            self.capturePipeline?.setAudioEnabled(true)
             self.releaseUnlockDisplayAwakeAssertion()
+            self.applySessionResourceState(.inactive, reason: "host_disconnected")
             self.incomingFiles.removeAll()
             self.outgoingFiles.removeAll()
-            self.cursorTracker.stop()
-            self.clipboardSync?.stopMonitoring()
             self.inputEngine.resetPressedButtons()
             _ = self.capturePipeline?.enqueueStop()
             let virtualBoundsBeforeTeardown = self.activeVirtualDisplayBounds()
@@ -631,6 +1242,7 @@ public final class HostSessionController: @unchecked Sendable {
     public func stop() {
         VelaDiagnosticLog.log("host", "Host stopping")
         releaseUnlockDisplayAwakeAssertion()
+        applySessionResourceState(.inactive, reason: "host_stopped")
         autoFollowWorkItem?.cancel()
         autoFollowWorkItem = nil
         workQueue.async { [weak self] in
@@ -638,8 +1250,7 @@ public final class HostSessionController: @unchecked Sendable {
             self?.cancelAntiSnatchChecks()
         }
         usbAdbWatcher.stop()
-        cursorTracker.stop()
-        clipboardSync?.stopMonitoring()
+        removeNetworkPathMonitor()
         removeAppActivationObserver()
         removeScreenLockObservers()
         removeScreenParamsObserver()
@@ -714,7 +1325,49 @@ public final class HostSessionController: @unchecked Sendable {
                 if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let kbps = (obj["target_bitrate_kbps"] as? NSNumber)?.uint32Value,
                    let fps = (obj["target_fps"] as? NSNumber)?.uint8Value {
-                    self.capturePipeline?.updateBitrate(kbps: kbps, fps: fps)
+                    let changed = self.capturePipeline?.updateBitrate(kbps: kbps, fps: fps) ?? false
+                    let mode = (obj["mode"] as? String) ?? "stream"
+                    let path = (obj["path"] as? String) ?? ""
+                    let rttMs = (obj["rtt_ms"] as? NSNumber)?.doubleValue ?? 0.0
+                    let modeChanged = (mode != self.lastLoggedAbrMode)
+                    let pathChanged = (!path.isEmpty && path != self.lastLoggedAbrPath)
+                    if modeChanged || pathChanged || (changed && (abs(Int(kbps) - Int(self.lastLoggedAbrKbps)) >= 2_000 || fps != self.lastLoggedAbrFps)) {
+                        self.lastLoggedAbrMode = mode
+                        if !path.isEmpty {
+                            self.lastLoggedAbrPath = path
+                        }
+                        self.lastLoggedAbrKbps = kbps
+                        self.lastLoggedAbrFps = fps
+                        let cwndKib = ((obj["cwnd_bytes"] as? NSNumber)?.uint64Value ?? 0) / 1024
+                        let sendKbps = (obj["actual_send_kbps"] as? NSNumber)?.uint32Value ?? 0
+                        let lostDelta = (obj["lost_delta"] as? NSNumber)?.uint64Value ?? 0
+                        let sentDelta = (obj["sent_delta"] as? NSNumber)?.uint64Value ?? 0
+                        let congDelta = (obj["cong_delta"] as? NSNumber)?.uint64Value ?? 0
+                        let encActualKbps = self.capturePipeline?.currentActualEncodedBitrateKbps ?? 0
+                        let encEffKbps = self.capturePipeline?.currentEffectiveBitrateKbps ?? kbps
+                        var extras: [String] = []
+                        if !path.isEmpty {
+                            extras.append("path=\(path)")
+                        }
+                        if let reason = obj["reason"] as? String, !reason.isEmpty {
+                            extras.append("reason=\(reason)")
+                        }
+                        if let rtcLossPct = (obj["rtc_loss_pct"] as? NSNumber)?.doubleValue {
+                            let rtcAcked = (obj["rtc_acked_kbps"] as? NSNumber)?.uint32Value ?? 0
+                            let rtcFec = (obj["rtc_fec_pct"] as? NSNumber)?.uint32Value ?? 0
+                            let rtcRtx = (obj["rtc_rtx"] as? NSNumber)?.uint64Value ?? 0
+                            let rtcPli = (obj["rtc_pli"] as? NSNumber)?.uint64Value ?? 0
+                            let rtcLocked = (obj["rtc_locked"] as? NSNumber)?.boolValue ?? false
+                            extras.append(
+                                "rtc(loss=\(String(format: "%.2f", rtcLossPct))% acked=\(rtcAcked)k fec=\(rtcFec)% rtx=\(rtcRtx) pli=\(rtcPli) locked=\(rtcLocked))"
+                            )
+                        }
+                        let extraSuffix = extras.isEmpty ? "" : " " + extras.joined(separator: " ")
+                        VelaDiagnosticLog.log(
+                            "abr",
+                            "mode=\(mode) target=\(kbps)kbps eff=\(encEffKbps)k encActualKbps=\(encActualKbps)k \(fps)fps rtt=\(String(format: "%.1f", rttMs))ms send=\(sendKbps)k cwnd=\(cwndKib)K loss=\(lostDelta)/\(sentDelta) cong=\(congDelta)\(extraSuffix)"
+                        )
+                    }
                 }
             }
             return
@@ -782,14 +1435,27 @@ public final class HostSessionController: @unchecked Sendable {
                 self.isVideoStreamPaused = false
                 self.cancelWarmPauseTeardown()
                 self.sendVideoDropKeyframeLock.withLock { $0 = 0 }
+                self.audioRoutingLock.withLock {
+                    self.desktopAudioRequestedByClient = true
+                    self.standaloneMicEnabled = false
+                }
+                self.audioSendLock.withLock {
+                    self.outboundAudioSeq = 0
+                    self.droppedOutboundAudioFrames = 0
+                    self.lastAudioDropWarnUptime = 0
+                }
                 self.windowOrchestrator.resetSessionState(clearIconCache: true)
+                self.clientMicReceiver.setFrameHandler(nil)
                 self.clientMicReceiver.reset()
-                self.cursorTracker.stop()
                 self.capturePipeline?.resetAbrTarget()
                 self.capturePipeline?.setWarmPaused(false)
                 self.capturePipeline?.dynamicMaxBitrateKbps = CapturePipeline.maxBitrateKbps
                 self.capturePipeline?.setAudioEnabled(true)
-                self.clipboardSync?.startMonitoring()
+                let initialResourceState: SessionResourceState = Self.isScreenLocked() ? .warmPaused : .active
+                self.applySessionResourceState(
+                    initialResourceState,
+                    reason: "client_reconnected"
+                )
                 self.onStatusChange?(remote)
 
             case UInt32(VELA_EVENT_CLIENT_DISCONNECTED):
@@ -797,6 +1463,10 @@ public final class HostSessionController: @unchecked Sendable {
                 let wasExplicit = self.explicitDisconnectReceived
                 self.explicitDisconnectReceived = false
                 self.isClientConnected = false
+                self.clientFormFactor = ""
+                self.axTreeEngine.resetSession()
+                self.onGuideOverlay?([], true, .zero)
+                self.onAgentSessionChanged?(false, .fullControl, nil)
                 self.activeStreamTarget = nil
                 self.lastStartedCaptureConfig = nil
                 self.activeDisplayTargetId = "virtual"
@@ -809,13 +1479,18 @@ public final class HostSessionController: @unchecked Sendable {
                 self.cancelAntiSnatchChecks()
                 self.currentClientDeviceKey = nil
                 self.restoredSavedWorkspaceProfile = false
+                self.audioRoutingLock.withLock {
+                    self.desktopAudioRequestedByClient = true
+                    self.standaloneMicEnabled = false
+                }
                 self.windowOrchestrator.resetSessionState(clearIconCache: false)
+                self.clientMicReceiver.setFrameHandler(nil)
                 self.clientMicReceiver.reset()
+                self.capturePipeline?.setAudioEnabled(true)
                 self.releaseUnlockDisplayAwakeAssertion()
+                self.applySessionResourceState(.inactive, reason: "client_disconnected")
                 self.incomingFiles.removeAll()
                 self.outgoingFiles.removeAll()
-                self.cursorTracker.stop()
-                self.clipboardSync?.stopMonitoring()
                 self.inputEngine.resetPressedButtons()
                 self.onStatusChange?(nil)
                 self.capturePipeline?.resetAbrTarget()
@@ -888,11 +1563,11 @@ public final class HostSessionController: @unchecked Sendable {
         let bounds = snapshotDisplayBounds()
         switch pkt.op {
         case .pointerMove:
-            inputEngine.movePointerAbsolute(xNorm: Double(pkt.f0), yNorm: Double(pkt.f1), displayBounds: bounds)
-            cursorTracker.notifyPointerMoved()
+            let pt = inputEngine.movePointerAbsolute(xNorm: Double(pkt.f0), yNorm: Double(pkt.f1), displayBounds: bounds)
+            cursorTracker.notifyPointerMoved(targetPoint: pt, inputSeq: pkt.aux)
         case .pointerDelta:
-            inputEngine.movePointerDelta(dx: Double(pkt.f0), dy: Double(pkt.f1), displayBounds: bounds)
-            cursorTracker.notifyPointerMoved()
+            let pt = inputEngine.movePointerDelta(dx: Double(pkt.f0), dy: Double(pkt.f1), displayBounds: bounds)
+            cursorTracker.notifyPointerMoved(targetPoint: pt, inputSeq: pkt.aux)
         case .scroll:
             let phase = VelaScrollPhase.fromFastInputFlag(pkt.flags)
             inputEngine.handleScroll(
@@ -905,7 +1580,7 @@ public final class HostSessionController: @unchecked Sendable {
             )
         case .stylus:
             let isContact = (pkt.flags & VelaStylusFlags.down) != 0
-            inputEngine.handleStylus(
+            let handled = inputEngine.handleStylus(
                 xNorm: Double(pkt.f0),
                 yNorm: Double(pkt.f1),
                 pressure: pkt.f2,
@@ -914,7 +1589,8 @@ public final class HostSessionController: @unchecked Sendable {
                 flags: pkt.flags,
                 displayBounds: bounds
             )
-            cursorTracker.notifyPointerMoved()
+            let pt = handled ? inputEngine.mapNormalized(Double(pkt.f0), Double(pkt.f1), in: bounds) : nil
+            cursorTracker.notifyPointerMoved(targetPoint: pt, inputSeq: pkt.aux)
             if isContact {
                 workQueue.async { [weak self] in
                     guard let self else { return }
@@ -936,114 +1612,22 @@ public final class HostSessionController: @unchecked Sendable {
         let bounds = snapshotDisplayBounds()
         switch msg {
         case let .pointerMove(x, y):
-            inputEngine.movePointerAbsolute(xNorm: x, yNorm: y, displayBounds: bounds)
-            cursorTracker.notifyPointerMoved()
+            let pt = inputEngine.movePointerAbsolute(xNorm: x, yNorm: y, displayBounds: bounds)
+            cursorTracker.notifyPointerMoved(targetPoint: pt)
 
         case let .pointerDelta(dx, dy):
-            inputEngine.movePointerDelta(dx: dx, dy: dy, displayBounds: bounds)
-            cursorTracker.notifyPointerMoved()
+            let pt = inputEngine.movePointerDelta(dx: dx, dy: dy, displayBounds: bounds)
+            cursorTracker.notifyPointerMoved(targetPoint: pt)
 
         case let .pointerButton(x, y, btn, down, useCur):
-            if down && !inputEngine.isAccessibilityTrusted() {
-                let now = ProcessInfo.processInfo.systemUptime
-                if now - lastAccessibilityWarnUptime >= 3.0 {
-                    lastAccessibilityWarnUptime = now
-                    print("[vela-host] Warning: Accessibility permission not granted; CGEvent clicks will be dropped by macOS")
-                    if let notice = ProtocolCodec.focusRequiredNotice(
-                        reason: "Mac 缺少辅助功能权限：请在系统设置 → 隐私与安全性 → 辅助功能 中重新勾选 Vela Host",
-                        xNorm: -1.0,
-                        yNorm: -1.0
-                    ) {
-                        sendControl(notice)
-                    }
-                }
-                return
-            }
-            if down {
-                workQueue.async { [weak self] in
-                    self?.baselineKnownWindowsIfRemoteWasIdle()
-                }
-            }
-            let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
-            let dispatchOutcome = inputEngine.dispatchPointerButton(
-                xNorm: x, yNorm: y, button: btn, down: down, useCurrentPos: useCur,
-                displayBounds: bounds, forceBorrow: false,
-                onAsyncSemanticResult: { [weak self] succeeded in
-                    guard let self else { return }
-                    if succeeded {
-                        self.workQueue.async { [weak self] in
-                            self?.recordRemoteInput(scheduleAutoFollow: true)
-                        }
-                    } else if let notice = ProtocolCodec.focusRequiredNotice(
-                        reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
-                        xNorm: targetNorm.xNorm,
-                        yNorm: targetNorm.yNorm
-                    ) {
-                        self.sendControl(notice)
-                    }
-                }
+            processPointerButtonControl(
+                x: x, y: y, button: btn, down: down, useCurrentPos: useCur, bounds: bounds, dispatchWorkToWorkQueue: true
             )
-            switch dispatchOutcome {
-            case .deferredSemanticPress:
-                lastLeftDownPoint = nil
-            case .rejectedByActiveHid:
-                if down {
-                    if let notice = ProtocolCodec.focusRequiredNotice(
-                        reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
-                        xNorm: targetNorm.xNorm,
-                        yNorm: targetNorm.yNorm
-                    ) {
-                        sendControl(notice)
-                    }
-                } else if !down && btn == .left {
-                    lastLeftDownPoint = nil
-                }
-            case .handled:
-                let pt = useCur
-                    ? inputEngine.currentVirtualCursorPoint(in: bounds)
-                    : inputEngine.mapNormalized(x, y, in: bounds)
-                var probeAfterRelease: (pt: CGPoint, fallbackY: Double)? = nil
-                if btn == .left {
-                    if down {
-                        lastLeftDownPoint = pt
-                    } else {
-                        let draggedDistance: CGFloat
-                        if let downPt = lastLeftDownPoint {
-                            draggedDistance = hypot(pt.x - downPt.x, pt.y - downPt.y)
-                        } else {
-                            draggedDistance = 0
-                        }
-                        lastLeftDownPoint = nil
-                        if draggedDistance <= 8.0 {
-                            let fallbackY = useCur ? inputEngine.currentCursorYNorm(in: bounds) : y
-                            probeAfterRelease = (pt, fallbackY)
-                        }
-                    }
-                }
-                let probeSnapshot = probeAfterRelease
-                workQueue.async { [weak self] in
-                    guard let self else { return }
-                    self.recordRemoteInput(scheduleAutoFollow: !down)
-                    if let probe = probeSnapshot {
-                        self.scheduleEditableFocusProbe(clickPoint: probe.pt, fallbackYNorm: probe.fallbackY, displayBounds: bounds)
-                    }
-                }
-            }
 
         case let .confirmFocusBorrow(x, y, btn):
-            workQueue.async { [weak self] in
-                self?.baselineKnownWindowsIfRemoteWasIdle()
-            }
-            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
-            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
-            let clickPt = (btn == .left) ? inputEngine.mapNormalized(x, y, in: bounds) : nil
-            workQueue.async { [weak self] in
-                guard let self else { return }
-                self.recordRemoteInput(scheduleAutoFollow: true)
-                if let clickPt {
-                    self.scheduleEditableFocusProbe(clickPoint: clickPt, fallbackYNorm: y, displayBounds: bounds)
-                }
-            }
+            processConfirmFocusBorrowControl(
+                x: x, y: y, button: btn, bounds: bounds, dispatchWorkToWorkQueue: true
+            )
 
         case let .scroll(x, y, dx, dy, phase):
             inputEngine.handleScroll(xNorm: x, yNorm: y, dx: dx, dy: dy, phase: phase, displayBounds: bounds)
@@ -1129,6 +1713,144 @@ public final class HostSessionController: @unchecked Sendable {
         } else {
             cursorTracker.stop()
         }
+    }
+
+    /// Verifies that live display dimensions actually match the requested portrait/landscape orientation
+    /// (rejecting stale landscape dimensions after a portrait switch request, and vice versa).
+    public static func doesDisplaySizeMatchOrientation(
+        width: UInt16,
+        height: UInt16,
+        orientation: VelaOrientation
+    ) -> Bool {
+        guard width > 0, height > 0 else { return false }
+        switch orientation {
+        case .portrait:
+            return height >= width
+        case .landscape:
+            return width >= height
+        }
+    }
+
+    private func applyVirtualOrientationChange(
+        ori: VelaOrientation,
+        width w: UInt16,
+        height h: UInt16,
+        scale: UInt8,
+        retryRemaining: Int
+    ) {
+        guard isClientConnected, activeDisplayTargetId == "virtual" else { return }
+        guard let vd = displayManager.ensureDisplay(
+            physWidth: w,
+            physHeight: h,
+            scale: scale,
+            orientation: ori,
+            refreshHz: targetRefreshHz,
+            placement: displayPlacement
+        ) else {
+            VelaDiagnosticLog.log("display", level: "WARN", "SetOrientation ensureDisplay failed for \(w)x\(h) @\(scale)x")
+            return
+        }
+        if !Self.doesDisplaySizeMatchOrientation(width: vd.1, height: vd.2, orientation: ori),
+           retryRemaining > 0
+        {
+            VelaDiagnosticLog.log(
+                "display",
+                level: "WARN",
+                "SetOrientation live mode did not settle to \(ori.rawValue) (live=\(vd.1)x\(vd.2)); retrying (\(retryRemaining) left)"
+            )
+            workQueue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+                guard let self,
+                      self.isClientConnected,
+                      self.activeDisplayTargetId == "virtual",
+                      self.requestedVirtualSpec.width == w,
+                      self.requestedVirtualSpec.height == h,
+                      self.requestedVirtualSpec.scale == scale,
+                      self.requestedVirtualSpec.orientation == ori
+                else { return }
+                self.applyVirtualOrientationChange(
+                    ori: ori,
+                    width: w,
+                    height: h,
+                    scale: scale,
+                    retryRemaining: retryRemaining - 1
+                )
+            }
+            return
+        }
+        let resolvedOrientation: VelaOrientation = vd.2 >= vd.1 ? .portrait : .landscape
+        self.activeDisplayID = vd.0
+        let bounds = displayManager.currentBounds
+        updateCachedDisplayBounds(bounds)
+        inputEngine.refitPulledWindows(to: bounds)
+        self.activeDisplayScale = vd.3
+        self.activeDisplayOrientation = resolvedOrientation
+        emitDisplayChanged(width: vd.1, height: vd.2, scale: vd.3, orientation: resolvedOrientation)
+        VelaDiagnosticLog.log("display", "DisplayChanged displayID=\(vd.0) \(vd.1)x\(vd.2) @\(vd.3)x \(resolvedOrientation.rawValue)")
+        let codec = self.currentCodec
+        self.activeStreamTarget = (vd.0, vd.1, vd.2, codec)
+        emitHostDisplaysUpdate()
+        if isCaptureWarmPaused {
+            cancelWarmPauseTeardown()
+            lastStartedCaptureConfig = nil
+            _ = capturePipeline?.enqueueStop()
+        }
+        startActiveCaptureStream()
+    }
+
+    private func handleObservedCaptureDimensionMismatch(
+        displayID: CGDirectDisplayID,
+        observedWidth: UInt16,
+        observedHeight: UInt16
+    ) {
+        guard isClientConnected, !isVideoStreamPaused, activeDisplayID == displayID else { return }
+        if activeDisplayTargetId == "virtual" {
+            let spec = requestedVirtualSpec
+            let targetW: UInt16
+            let targetH: UInt16
+            let targetScale: UInt8
+            if let vd = displayManager.ensureDisplay(
+                physWidth: spec.width,
+                physHeight: spec.height,
+                scale: spec.scale,
+                orientation: spec.orientation,
+                refreshHz: targetRefreshHz,
+                placement: displayPlacement
+            ), Self.doesDisplaySizeMatchOrientation(width: vd.1, height: vd.2, orientation: spec.orientation) {
+                targetW = vd.1
+                targetH = vd.2
+                targetScale = vd.3
+            } else {
+                targetW = observedWidth
+                targetH = observedHeight
+                targetScale = activeDisplayScale
+            }
+            let resolvedOrientation: VelaOrientation = targetH >= targetW ? .portrait : .landscape
+            let bounds = displayManager.currentBounds
+            updateCachedDisplayBounds(bounds)
+            inputEngine.refitPulledWindows(to: bounds)
+            self.activeDisplayScale = targetScale
+            self.activeDisplayOrientation = resolvedOrientation
+            emitDisplayChanged(width: targetW, height: targetH, scale: targetScale, orientation: resolvedOrientation)
+            VelaDiagnosticLog.log(
+                "display",
+                "Recovered capture dimension mismatch displayID=\(displayID) -> \(targetW)x\(targetH) @\(targetScale)x \(resolvedOrientation.rawValue)"
+            )
+            self.activeStreamTarget = (displayID, targetW, targetH, self.currentCodec)
+            emitHostDisplaysUpdate()
+            startActiveCaptureStream(forceRestart: true)
+            return
+        }
+
+        let resolvedOrientation: VelaOrientation = observedHeight >= observedWidth ? .portrait : .landscape
+        self.activeDisplayOrientation = resolvedOrientation
+        emitDisplayChanged(width: observedWidth, height: observedHeight, scale: activeDisplayScale, orientation: resolvedOrientation)
+        VelaDiagnosticLog.log(
+            "display",
+            "Recovered physical capture dimension mismatch displayID=\(displayID) -> \(observedWidth)x\(observedHeight) \(resolvedOrientation.rawValue)"
+        )
+        self.activeStreamTarget = (displayID, observedWidth, observedHeight, self.currentCodec)
+        emitHostDisplaysUpdate()
+        startActiveCaptureStream(forceRestart: true)
     }
 
     private func startActiveCaptureStream(forceRestart: Bool = false, preferHotSwitch: Bool = false) {
@@ -1227,11 +1949,118 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    /// Pure testable host-boundary permission tier gate enforcing `observe_only`, `virtual_only`,
+    /// and `full_control` from `AuthorizedClientsStore`. Returns `nil` if allowed, else a denial reason.
+    public static func checkPermissionTier(
+        _ tier: VelaClientPermissionTier,
+        for msg: IncomingControl,
+        activeDisplayTargetId: String
+    ) -> String? {
+        switch tier {
+        case .fullControl:
+            return nil
+
+        case .observeOnly:
+            switch msg {
+            case .hello, .windowListRequest, .windowThumbnailsRequest, .displayThumbnailsRequest,
+                 .windowLocationsRequest,
+                 .axInspectRequest, .snapshotRequest, .axTreeRequest, .guideOverlay,
+                 .videoStreamControl, .clientCapabilities, .rtcMediaCapabilities, .requestKeyframe, .ping, .disconnect,
+                 .audioControl, .audioMicControl, .refreshRateControl, .videoQualityControl:
+                return nil
+            case let .liveSessionControl(ctrl):
+                if let mode = ctrl.controlMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   mode == "live" || mode == "execute" || mode == "live_execute" {
+                    return "client permission tier observe_only blocks live control mode"
+                }
+                return nil
+            default:
+                return "client permission tier observe_only blocks write/control operations"
+            }
+
+        case .virtualOnly:
+            switch msg {
+            case .confirmFocusBorrow:
+                return "client permission tier virtual_only blocks ConfirmFocusBorrow"
+            case let .displayTargetControl(rawTarget):
+                let norm = Self.normalizeDisplayTarget(rawTarget)
+                return norm == "virtual" ? nil : "client permission tier virtual_only restricts display target to virtual"
+            case let .moveWindowToDisplay(_, _, targetDisplay, _):
+                return Self.parseStrictDisplayTarget(targetDisplay) == "virtual"
+                    ? nil
+                    : "client permission tier virtual_only restricts MoveWindowToDisplay to virtual"
+            case .pointerMove, .pointerDelta, .pointerButton, .scroll, .key, .textCommit,
+                 .semanticTap, .axActionRequest, .switchSpace, .pinchZoom:
+                return activeDisplayTargetId == "virtual"
+                    ? nil
+                    : "client permission tier virtual_only blocks input while active display is '\(activeDisplayTargetId)'"
+            default:
+                return nil
+            }
+        }
+    }
+
+    private static func requestId(for msg: IncomingControl) -> UInt32 {
+        switch msg {
+        case let .snapshotRequest(requestId, _, _, _, _): return requestId
+        case let .axTreeRequest(requestId, _, _, _, _): return requestId
+        case let .axActionRequest(requestId, _, _, _): return requestId
+        case let .windowLocationsRequest(requestId, _): return requestId
+        case let .moveWindowToDisplay(requestId, _, _, _): return requestId
+        default: return 0
+        }
+    }
+
+    private func activeClientPermissionTier() -> VelaClientPermissionTier {
+        guard let handle = currentServerHandle() else { return .fullControl }
+        return VelaClientPermissionTier.fromCode(vela_server_active_client_permission_tier(handle))
+    }
+
+    private func resolveSnapshotDisplayTarget(_ displayId: String?) -> (displayID: CGDirectDisplayID, bounds: CGRect)? {
+        guard let raw = displayId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return (activeDisplayID, snapshotDisplayBounds())
+        }
+        let norm = Self.normalizeDisplayTarget(raw)
+        if norm == "virtual" {
+            guard let vd = displayManager.displayID else { return nil }
+            return (vd, CGDisplayBounds(vd))
+        }
+        guard let phys = resolvePhysicalDisplaySpec(for: norm) else { return nil }
+        return (phys.displayID, phys.bounds)
+    }
+
     private func handleControl(_ msg: IncomingControl) {
+        let liveTier = activeClientPermissionTier()
+        if let denial = Self.checkPermissionTier(liveTier, for: msg, activeDisplayTargetId: activeDisplayTargetId) {
+            let reqId = Self.requestId(for: msg)
+            print("[vela-host] Permission tier \(liveTier.wireName) blocked control message: \(denial)")
+            if case .moveWindowToDisplay = msg {
+                if let err = ProtocolCodec.axActionResponseJSON(
+                    requestId: reqId,
+                    ok: false,
+                    errorCode: "TIER_DENIED",
+                    message: denial,
+                    retryable: false
+                ) {
+                    sendControl(err)
+                }
+            } else if let err = ProtocolCodec.agentErrorJSON(
+                requestId: reqId,
+                code: "TIER_DENIED",
+                message: denial,
+                retryable: false
+            ) {
+                sendControl(err)
+            }
+            return
+        }
+
         switch msg {
         case let .hello(clientName, w, h, scale, ori, preferCodec, _, clientId):
             print("[vela-host] Hello from \(clientName): \(w)x\(h) @\(scale)x \(ori.rawValue) codec=\(preferCodec.rawValue)")
             VelaDiagnosticLog.log("session", "Hello: \(w)x\(h) @\(scale)x \(ori.rawValue) codec=\(preferCodec.rawValue)")
+            self.clientFormFactor = ""
+            self.axTreeEngine.resetSession()
             let trimmedClientName = clientName.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedClientName.isEmpty {
                 self.onStatusChange?(trimmedClientName)
@@ -1398,133 +2227,27 @@ public final class HostSessionController: @unchecked Sendable {
             }
             print("[vela-host] Orientation change -> \(ori.rawValue) (\(w)x\(h) @\(scale)x)")
             VelaDiagnosticLog.log("display", "SetOrientation -> \(ori.rawValue) \(w)x\(h) @\(scale)x")
-            guard let vd = displayManager.ensureDisplay(
-                physWidth: w,
-                physHeight: h,
-                scale: scale,
-                orientation: ori,
-                refreshHz: targetRefreshHz,
-                placement: displayPlacement
-            ) else {
-                VelaDiagnosticLog.log("display", level: "WARN", "SetOrientation ensureDisplay failed for \(w)x\(h) @\(scale)x")
-                return
-            }
-            self.activeDisplayID = vd.0
-            let bounds = displayManager.currentBounds
-            updateCachedDisplayBounds(bounds)
-            inputEngine.refitPulledWindows(to: bounds)
-            self.activeDisplayScale = vd.3
-            self.activeDisplayOrientation = ori
-            emitDisplayChanged(width: vd.1, height: vd.2, scale: vd.3, orientation: ori)
-            VelaDiagnosticLog.log("display", "DisplayChanged displayID=\(vd.0) \(vd.1)x\(vd.2) @\(vd.3)x \(ori.rawValue)")
-            let codec = self.currentCodec
-            self.activeStreamTarget = (vd.0, vd.1, vd.2, codec)
-            emitHostDisplaysUpdate()
-            if isCaptureWarmPaused {
-                cancelWarmPauseTeardown()
-                lastStartedCaptureConfig = nil
-                _ = capturePipeline?.enqueueStop()
-            }
-            startActiveCaptureStream()
+            applyVirtualOrientationChange(ori: ori, width: w, height: h, scale: scale, retryRemaining: 2)
 
         case let .pointerMove(x, y):
-            inputEngine.movePointerAbsolute(xNorm: x, yNorm: y, displayBounds: snapshotDisplayBounds())
-            cursorTracker.notifyPointerMoved()
+            let pt = inputEngine.movePointerAbsolute(xNorm: x, yNorm: y, displayBounds: snapshotDisplayBounds())
+            cursorTracker.notifyPointerMoved(targetPoint: pt)
 
         case let .pointerDelta(dx, dy):
-            inputEngine.movePointerDelta(dx: dx, dy: dy, displayBounds: snapshotDisplayBounds())
-            cursorTracker.notifyPointerMoved()
+            let pt = inputEngine.movePointerDelta(dx: dx, dy: dy, displayBounds: snapshotDisplayBounds())
+            cursorTracker.notifyPointerMoved(targetPoint: pt)
 
         case let .pointerButton(x, y, btn, down, useCur):
             let bounds = snapshotDisplayBounds()
-            if down && !inputEngine.isAccessibilityTrusted() {
-                let now = ProcessInfo.processInfo.systemUptime
-                if now - lastAccessibilityWarnUptime >= 3.0 {
-                    lastAccessibilityWarnUptime = now
-                    print("[vela-host] Warning: Accessibility permission not granted; CGEvent clicks will be dropped by macOS")
-                    if let notice = ProtocolCodec.focusRequiredNotice(
-                        reason: "Mac 缺少辅助功能权限：请在系统设置 → 隐私与安全性 → 辅助功能 中重新勾选 Vela Host",
-                        xNorm: -1.0,
-                        yNorm: -1.0
-                    ) {
-                        sendControl(notice)
-                    }
-                }
-                return
-            }
-            if down {
-                baselineKnownWindowsIfRemoteWasIdle()
-            }
-            let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
-            let dispatchOutcome = inputEngine.dispatchPointerButton(
-                xNorm: x, yNorm: y, button: btn, down: down, useCurrentPos: useCur,
-                displayBounds: bounds, forceBorrow: false,
-                onAsyncSemanticResult: { [weak self] succeeded in
-                    guard let self else { return }
-                    if succeeded {
-                        self.workQueue.async { [weak self] in
-                            self?.recordRemoteInput(scheduleAutoFollow: true)
-                        }
-                    } else if let notice = ProtocolCodec.focusRequiredNotice(
-                        reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
-                        xNorm: targetNorm.xNorm,
-                        yNorm: targetNorm.yNorm
-                    ) {
-                        self.sendControl(notice)
-                    }
-                }
+            processPointerButtonControl(
+                x: x, y: y, button: btn, down: down, useCurrentPos: useCur, bounds: bounds, dispatchWorkToWorkQueue: false
             )
-            switch dispatchOutcome {
-            case .deferredSemanticPress:
-                lastLeftDownPoint = nil
-            case .rejectedByActiveHid:
-                if down {
-                    if let notice = ProtocolCodec.focusRequiredNotice(
-                        reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
-                        xNorm: targetNorm.xNorm,
-                        yNorm: targetNorm.yNorm
-                    ) {
-                        sendControl(notice)
-                    }
-                } else if !down && btn == .left {
-                    // Suppress recordRemoteInput & scheduleEditableFocusProbe on mouse-up when mouse-down was rejected.
-                    lastLeftDownPoint = nil
-                }
-            case .handled:
-                recordRemoteInput(scheduleAutoFollow: !down)
-                if btn == .left {
-                    let pt = useCur
-                        ? inputEngine.currentVirtualCursorPoint(in: bounds)
-                        : inputEngine.mapNormalized(x, y, in: bounds)
-                    if down {
-                        lastLeftDownPoint = pt
-                    } else {
-                        let draggedDistance: CGFloat
-                        if let downPt = lastLeftDownPoint {
-                            draggedDistance = hypot(pt.x - downPt.x, pt.y - downPt.y)
-                        } else {
-                            draggedDistance = 0
-                        }
-                        lastLeftDownPoint = nil
-                        // Never summon the Android keyboard after dragging a window or selecting text (>8pt).
-                        if draggedDistance <= 8.0 {
-                            let fallbackY = useCur ? inputEngine.currentCursorYNorm(in: bounds) : y
-                            scheduleEditableFocusProbe(clickPoint: pt, fallbackYNorm: fallbackY, displayBounds: bounds)
-                        }
-                    }
-                }
-            }
 
         case let .confirmFocusBorrow(x, y, btn):
             let bounds = snapshotDisplayBounds()
-            baselineKnownWindowsIfRemoteWasIdle()
-            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
-            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
-            recordRemoteInput(scheduleAutoFollow: true)
-            if btn == .left {
-                let clickPt = inputEngine.mapNormalized(x, y, in: bounds)
-                scheduleEditableFocusProbe(clickPoint: clickPt, fallbackYNorm: y, displayBounds: bounds)
-            }
+            processConfirmFocusBorrowControl(
+                x: x, y: y, button: btn, bounds: bounds, dispatchWorkToWorkQueue: false
+            )
 
         case let .scroll(x, y, dx, dy, phase):
             inputEngine.handleScroll(xNorm: x, yNorm: y, dx: dx, dy: dy, phase: phase, displayBounds: snapshotDisplayBounds())
@@ -1557,8 +2280,13 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .semanticTap(x, y):
-            baselineKnownWindowsIfRemoteWasIdle()
             let pt = inputEngine.mapNormalized(x, y, in: snapshotDisplayBounds())
+            if let rects = protectedScreenRectsProvider?(), Self.isPointProtected(pt, protectedRects: rects) {
+                print("[safety] Blocked self-click on Vela Live HUD at (\(Int(pt.x)), \(Int(pt.y)))")
+                VelaDiagnosticLog.log("safety", level: "WARN", "Blocked self-click on Vela Live HUD at (\(Int(pt.x)), \(Int(pt.y)))")
+                return
+            }
+            baselineKnownWindowsIfRemoteWasIdle()
             inputEngine.trySemanticPressAsync(at: pt) { [weak self] succeeded in
                 guard let self else { return }
                 if succeeded {
@@ -1654,10 +2382,12 @@ public final class HostSessionController: @unchecked Sendable {
             inputEngine.pinchZoom(scaleDelta: delta, xNorm: x, yNorm: y, displayBounds: snapshotDisplayBounds())
 
         case let .audioControl(enabled):
+            audioRoutingLock.withLock { desktopAudioRequestedByClient = enabled }
             capturePipeline?.setAudioEnabled(enabled)
             print("[vela-host] AudioControl updated (enabled=\(enabled))")
 
         case let .audioMicControl(micEnabled):
+            audioRoutingLock.withLock { standaloneMicEnabled = micEnabled }
             clientMicReceiver.setMicEnabled(micEnabled)
             print("[vela-host] AudioMicControl updated (micEnabled=\(micEnabled))")
 
@@ -1767,9 +2497,21 @@ public final class HostSessionController: @unchecked Sendable {
             targetRefreshHz = newHz
             telemetry.setTargetRefreshHz(newHz)
             displayPlacement = newPlacement
+            clientFormFactor = formFactor.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             clientSupportsHevc10Bit = supportsHevc10Bit
             clientSupportsHevc444 = supportsHevc444
             clientSupportsCursor = supportsClientCursor
+
+            if clientFormFactor == "agent" && isVideoStreamPaused {
+                cancelWarmPauseTeardown()
+                lastStartedCaptureConfig = nil
+                _ = capturePipeline?.enqueueStop()
+            }
+            self.onAgentSessionChanged?(
+                clientFormFactor == "agent",
+                activeClientPermissionTier(),
+                activeClientPeerId()
+            )
 
             print("[vela-host] ClientCapabilities form=\(formFactor) hz=\(newHz) placement=\(newPlacement.wireValue) 10bit=\(supportsHevc10Bit) 444=\(supportsHevc444) cursor=\(supportsClientCursor) stylus=\(supportsStylus) mic=\(supportsClientMic) primaries=\(colorPrimaries ?? "none") transfer=\(colorTransfer ?? "none") restoredProfile=\(restoredSavedWorkspaceProfile)")
 
@@ -1895,6 +2637,151 @@ public final class HostSessionController: @unchecked Sendable {
         case .gamepadDisconnect:
             break
 
+        case let .snapshotRequest(reqId, displayId, windowId, maxWidth, format):
+            let gen = self.sessionGeneration
+            let resolvedDisplay: CGDirectDisplayID?
+            if windowId != nil {
+                resolvedDisplay = nil
+            } else if let target = self.resolveSnapshotDisplayTarget(displayId) {
+                resolvedDisplay = target.displayID
+            } else {
+                if let err = ProtocolCodec.agentErrorJSON(
+                    requestId: reqId,
+                    code: "TARGET_NOT_FOUND",
+                    message: "Requested display target '\(displayId ?? "")' is not active",
+                    retryable: true
+                ) {
+                    sendControl(err)
+                }
+                return
+            }
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let result = await CapturePipeline.captureOnDemandSnapshot(
+                    displayID: resolvedDisplay,
+                    windowId: windowId,
+                    maxWidth: maxWidth,
+                    format: format
+                )
+                guard let self else { return }
+                self.workQueue.async { [weak self] in
+                    guard let self, self.sessionGeneration == gen, self.isClientConnected else { return }
+                    switch result {
+                    case let .success(snap):
+                        // Reserved `gop_id = UInt32.max` (`SNAPSHOT_GOP_ID`) + `frame_id = reqId`
+                        // reuses `StillFrame (0x02)` raw binary streaming with zero base64 bloat.
+                        self.sendStill(
+                            gopId: UInt32.max,
+                            frameId: reqId,
+                            width: snap.width,
+                            height: snap.height,
+                            format: snap.formatWire,
+                            data: snap.data
+                        )
+                    case let .failure(errPayload):
+                        if let err = ProtocolCodec.agentErrorJSON(
+                            requestId: reqId,
+                            code: errPayload.code,
+                            message: errPayload.message,
+                            retryable: errPayload.retryable
+                        ) {
+                            self.sendControl(err)
+                        }
+                    }
+                }
+            }
+
+        case let .axTreeRequest(reqId, displayId, windowId, maxDepth, maxNodes):
+            let gen = self.sessionGeneration
+            let bounds = self.resolveSnapshotDisplayTarget(displayId)?.bounds ?? self.snapshotDisplayBounds()
+            self.axTreeEngine.captureTree(
+                windowId: windowId,
+                displayBounds: bounds,
+                maxDepth: maxDepth,
+                maxNodes: maxNodes
+            ) { [weak self] result in
+                guard let self else { return }
+                self.workQueue.async { [weak self] in
+                    guard let self, self.sessionGeneration == gen, self.isClientConnected else { return }
+                    switch result {
+                    case let .success(tree):
+                        if let resp = ProtocolCodec.axTreeResponseJSON(
+                            requestId: reqId,
+                            generation: tree.generation,
+                            windowId: tree.windowId,
+                            truncated: tree.truncated,
+                            elapsedMs: tree.elapsedMs,
+                            elements: tree.elements
+                        ) {
+                            self.sendControl(resp)
+                        }
+                    case let .failure(errPayload):
+                        if let err = ProtocolCodec.agentErrorJSON(
+                            requestId: reqId,
+                            code: errPayload.code,
+                            message: errPayload.message,
+                            retryable: errPayload.retryable
+                        ) {
+                            self.sendControl(err)
+                        }
+                    }
+                }
+            }
+
+        case let .axActionRequest(reqId, token, action, text):
+            let gen = self.sessionGeneration
+            self.axTreeEngine.performAction(token: token, action: action, text: text) { [weak self] result in
+                guard let self else { return }
+                self.workQueue.async { [weak self] in
+                    guard let self, self.sessionGeneration == gen, self.isClientConnected else { return }
+                    if result.ok {
+                        self.recordRemoteInput(scheduleAutoFollow: true)
+                    }
+                    if let resp = ProtocolCodec.axActionResponseJSON(
+                        requestId: reqId,
+                        ok: result.ok,
+                        errorCode: result.errorCode,
+                        message: result.message,
+                        retryable: result.retryable
+                    ) {
+                        self.sendControl(resp)
+                    }
+                }
+            }
+
+        case let .guideOverlay(annotations, clear):
+            let bounds = snapshotDisplayBounds()
+            self.onGuideOverlay?(annotations, clear, bounds)
+
+        case let .liveSessionControl(control):
+            if control.active {
+                sendLiveSessionEvent(
+                    eventJSON: #"{"type":"error","code":"FEATURE_UNAVAILABLE","message":"Vela Live requires Vela-Pro."}"#
+                )
+            }
+
+        case let .windowLocationsRequest(reqId, appFilter):
+            let names = screenNamesLock.withLock { cachedScreenNames }
+            let windows = inputEngine.listWindowLocations(
+                virtualDisplayID: displayManager.displayID,
+                screenNames: names,
+                appFilter: appFilter
+            )
+            if let resp = ProtocolCodec.windowLocationsResponseJSON(requestId: reqId, windows: windows) {
+                sendControl(resp)
+            }
+
+        case let .moveWindowToDisplay(reqId, windowId, targetDisplay, fitToDisplay):
+            handleMoveWindowToDisplay(
+                requestId: reqId,
+                windowId: windowId,
+                targetDisplay: targetDisplay,
+                fitToDisplay: fitToDisplay
+            )
+
+        case let .rtcMediaCapabilities(version, maxDatagramBytes, fecSchemes, adaptiveEnabled):
+            // Transport-layer `vela-transport` handles RtcMediaCapabilities negotiation natively.
+            print("[vela-host] Peer RtcMediaCapabilities v\(version) maxDatagram=\(maxDatagramBytes)B fec=0x\(String(fecSchemes, radix: 16)) adaptive=\(adaptiveEnabled)")
+
         case let .ping(tsUs):
             let currentKbps = capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps
             let currentFps = UInt8(clamping: capturePipeline?.currentTargetFps ?? Int(targetRefreshHz))
@@ -1904,12 +2791,24 @@ public final class HostSessionController: @unchecked Sendable {
 
         case .disconnect:
             self.explicitDisconnectReceived = true
+            self.clientFormFactor = ""
+            self.audioRoutingLock.withLock {
+                self.desktopAudioRequestedByClient = true
+                self.standaloneMicEnabled = false
+            }
+            self.clientMicReceiver.setFrameHandler(nil)
+            self.clientMicReceiver.reset()
+            self.capturePipeline?.setAudioEnabled(true)
+            self.axTreeEngine.resetSession()
+            self.onGuideOverlay?([], true, .zero)
+            self.onAgentSessionChanged?(false, .fullControl, nil)
             self.pendingWindowReturnItem?.cancel()
             self.pendingWindowReturnItem = nil
             self.autoFollowWorkItem?.cancel()
             self.autoFollowWorkItem = nil
             self.cancelAntiSnatchChecks()
             self.releaseUnlockDisplayAwakeAssertion()
+            self.applySessionResourceState(.inactive, reason: "client_disconnected")
             if self.autoReturnPulledWindows {
                 self.inputEngine.returnAllPulledWindows(
                     virtualBounds: self.activeVirtualDisplayBounds(),
@@ -2253,6 +3152,38 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    /// Holds an active IOKit `kIOPMAssertionTypePreventUserIdleDisplaySleep` assertion while a
+    /// remote client is actively connected and unlocked so macOS does not unexpectedly lock the
+    /// screen mid-session while the user is working from Android.
+    private func holdSessionDisplayAwakeAssertion() {
+        unlockAssertionLock.withLock {
+            guard sessionDisplayAssertionID == 0 else { return }
+            var newID: IOPMAssertionID = 0
+            let status = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "Vela Active Remote Session Display Keep-Awake" as CFString,
+                &newID
+            )
+            if status == kIOReturnSuccess && newID != 0 {
+                sessionDisplayAssertionID = newID
+            }
+        }
+    }
+
+    /// Releases the active-session display keep-awake `IOPMAssertionID` (on disconnect, warm pause,
+    /// screen lock, or host stop) so normal macOS display sleep resumes when no client is active.
+    private func releaseSessionDisplayAwakeAssertion() {
+        let idToRelease: IOPMAssertionID = unlockAssertionLock.withLock {
+            let id = sessionDisplayAssertionID
+            sessionDisplayAssertionID = 0
+            return id
+        }
+        if idToRelease != 0 {
+            IOPMAssertionRelease(idToRelease)
+        }
+    }
+
     /// Returns true if the current macOS GUI session is locked (`loginwindow` active).
     public static func isScreenLocked() -> Bool {
         guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
@@ -2325,10 +3256,13 @@ public final class HostSessionController: @unchecked Sendable {
                 print("[vela-host] Screen locked; pausing capture & notifying connected client")
                 self.autoFollowWorkItem?.cancel()
                 self.autoFollowWorkItem = nil
-                self.cursorTracker.stop()
                 self.cancelWarmPauseTeardown()
                 self.lastStartedCaptureConfig = nil
                 _ = self.capturePipeline?.enqueueStop()
+                self.applySessionResourceState(
+                    self.isClientConnected ? .warmPaused : .inactive,
+                    reason: "screen_locked"
+                )
                 if self.isClientConnected {
                     self.holdDisplayAwakeForUnlock()
                     Self.wakeDisplayNatively()
@@ -2347,6 +3281,9 @@ public final class HostSessionController: @unchecked Sendable {
                 print("[vela-host] Screen unlocked; releasing keep-awake assertion & resuming virtual display capture")
                 self.releaseUnlockDisplayAwakeAssertion()
                 guard self.isClientConnected else { return }
+                if !self.isVideoStreamPaused {
+                    self.applySessionResourceState(.active, reason: "screen_unlocked")
+                }
                 self.emitHostCapabilities()
                 self.emitHostDisplaysUpdate()
                 self.emitCurrentScreenLockStateImmediate(locked: false)
@@ -2509,6 +3446,18 @@ public final class HostSessionController: @unchecked Sendable {
         return "virtual"
     }
 
+    /// Strict parser that returns `"virtual"`, `"primary"`, or `"physical:<id>"`, or `nil` for unknown strings.
+    public static func parseStrictDisplayTarget(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "virtual" || trimmed == "primary" {
+            return trimmed
+        }
+        if let id = parsePhysicalDisplayID(from: trimmed) {
+            return "physical:\(id)"
+        }
+        return nil
+    }
+
     public static func parsePhysicalDisplayID(from target: String) -> CGDirectDisplayID? {
         let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("physical:") else { return nil }
@@ -2568,6 +3517,8 @@ public final class HostSessionController: @unchecked Sendable {
     @MainActor
     private func refreshScreenNamesCacheOnMain() {
         var names: [CGDirectDisplayID: String] = [:]
+        var visibleQuartz: [CGDirectDisplayID: CGRect] = [:]
+        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
         for screen in NSScreen.screens {
             if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
                 let did = CGDirectDisplayID(num.uint32Value)
@@ -2575,10 +3526,206 @@ public final class HostSessionController: @unchecked Sendable {
                 if !localized.isEmpty {
                     names[did] = localized
                 }
+                let vf = screen.visibleFrame
+                visibleQuartz[did] = CGRect(x: vf.origin.x, y: mainHeight - vf.maxY, width: vf.width, height: vf.height)
             }
         }
         screenNamesLock.withLock {
             cachedScreenNames = names
+            cachedScreenVisibleQuartz = visibleQuartz
+        }
+    }
+
+    // MARK: - Spatial Window Orchestration & Local Live Executor Helpers
+
+    public func currentScreenNames() -> [CGDirectDisplayID: String] {
+        screenNamesLock.withLock { cachedScreenNames }
+    }
+
+    public func currentScreenVisibleBounds() -> [CGDirectDisplayID: CGRect] {
+        screenNamesLock.withLock { cachedScreenVisibleQuartz }
+    }
+
+    public func ensureVirtualDisplayReady() -> (displayID: CGDirectDisplayID, bounds: CGRect)? {
+        if let existingID = displayManager.displayID {
+            return (existingID, displayManager.currentBounds)
+        }
+        let spec = workQueue.sync { self.requestedVirtualSpec }
+        guard let vd = displayManager.ensureDisplay(
+            physWidth: spec.width,
+            physHeight: spec.height,
+            scale: spec.scale,
+            orientation: spec.orientation,
+            refreshHz: targetRefreshHz,
+            placement: displayPlacement
+        ) else {
+            return nil
+        }
+        return (vd.0, displayManager.currentBounds)
+    }
+
+    public func resolveDisplayTargetDetails(
+        _ rawTarget: String,
+        createVirtualIfNeeded: Bool
+    ) -> (targetId: String, displayID: CGDirectDisplayID, label: String, bounds: CGRect, visibleBounds: CGRect?)? {
+        guard let parsed = Self.parseStrictDisplayTarget(rawTarget) else {
+            return nil
+        }
+        if parsed == "virtual" {
+            let virtualInfo: (displayID: CGDirectDisplayID, bounds: CGRect)?
+            if createVirtualIfNeeded {
+                virtualInfo = ensureVirtualDisplayReady()
+            } else if let vd = displayManager.displayID {
+                virtualInfo = (vd, displayManager.currentBounds)
+            } else {
+                virtualInfo = nil
+            }
+            guard let virtualInfo else { return nil }
+            return ("virtual", virtualInfo.displayID, "虚拟副屏", virtualInfo.bounds, nil)
+        }
+        guard let phys = resolvePhysicalDisplaySpec(for: parsed) else {
+            return nil
+        }
+        // `resolvePhysicalDisplaySpec` falls back to `primary` for legacy callers; strict display
+        // targeting (e.g. MoveWindowToDisplay / switch_display) must reject missing physical IDs.
+        if let requestedID = Self.parsePhysicalDisplayID(from: parsed), phys.displayID != requestedID {
+            return nil
+        }
+        let names = currentScreenNames()
+        let vis = currentScreenVisibleBounds()[phys.displayID]
+        let label = names[phys.displayID].flatMap { $0.isEmpty ? nil : $0 }
+            ?? (phys.targetId == "primary" ? "Built-in Display" : "External Display")
+        return (phys.targetId, phys.displayID, label, phys.bounds, vis)
+    }
+
+    public func liveSelectableDisplays() -> (displays: [VelaHostDisplayInfo], virtualSupported: Bool) {
+        workQueue.sync {
+            enumerateSelectableDisplays()
+        }
+    }
+
+    public func liveListWindowLocations(appFilter: String? = nil) -> [VelaWindowLocation] {
+        inputEngine.listWindowLocations(
+            virtualDisplayID: displayManager.displayID,
+            screenNames: currentScreenNames(),
+            appFilter: appFilter
+        )
+    }
+
+    public func triggerGuideOverlay(annotations: [VelaGuideAnnotation], clear: Bool, displayBoundsCG: CGRect) {
+        onGuideOverlay?(annotations, clear, displayBoundsCG)
+    }
+
+    public func captureAxTreeForLocalExecutor(
+        displayBounds: CGRect,
+        windowId: UInt32?,
+        maxDepth: UInt8,
+        maxNodes: UInt16,
+        completion: @escaping @Sendable (Result<VelaAxTreeResult, VelaAgentErrorPayload>) -> Void
+    ) {
+        axTreeEngine.captureTree(
+            windowId: windowId,
+            displayBounds: displayBounds,
+            maxDepth: maxDepth,
+            maxNodes: maxNodes,
+            completion: completion
+        )
+    }
+
+    public func performAxActionForLocalExecutor(
+        token: String,
+        action: String,
+        text: String?,
+        completion: @escaping @Sendable (VelaAxActionResult) -> Void
+    ) {
+        axTreeEngine.performAction(token: token, action: action, text: text, completion: completion)
+    }
+
+    private func handleMoveWindowToDisplay(
+        requestId: UInt32,
+        windowId: UInt32,
+        targetDisplay: String,
+        fitToDisplay: Bool
+    ) {
+        guard let resolved = resolveDisplayTargetDetails(targetDisplay, createVirtualIfNeeded: true) else {
+            if let err = ProtocolCodec.axActionResponseJSON(
+                requestId: requestId,
+                ok: false,
+                errorCode: "TARGET_NOT_FOUND",
+                message: "Target display '\(targetDisplay)' is unavailable",
+                retryable: true
+            ) {
+                sendControl(err)
+            }
+            return
+        }
+
+        let names = currentScreenNames()
+        let vBounds = displayManager.displayID.map { CGDisplayBounds($0) }
+        let descriptors = InputAndAXEngine.enumerateDisplayDescriptors(
+            virtualDisplayID: displayManager.displayID,
+            screenNames: names
+        )
+        let preLocations = inputEngine.listWindowLocations(
+            virtualDisplayID: displayManager.displayID,
+            screenNames: names,
+            appFilter: nil
+        )
+        let preMatch = preLocations.first(where: { $0.windowId == windowId })
+        let appName = preMatch?.appName ?? ""
+        let preOriginId = preMatch?.originalDisplayId ?? preMatch?.displayId ?? "primary"
+        let gen = self.sessionGeneration
+
+        inputEngine.moveWindow(
+            windowId: windowId,
+            toTargetBounds: resolved.bounds,
+            targetDisplayId: resolved.targetId,
+            fitToDisplay: fitToDisplay,
+            targetVisibleBounds: resolved.visibleBounds,
+            virtualBounds: vBounds,
+            displayDescriptors: descriptors
+        ) { [weak self] result in
+            guard let self else { return }
+            self.workQueue.async { [weak self] in
+                guard let self,
+                      self.sessionGeneration == gen,
+                      self.isClientConnected || self.onControlSentForTest != nil else { return }
+                if result.ok {
+                    let trackedOrigin = self.inputEngine.trackedWindowOrigin(windowId: windowId)?.originalDisplayId ?? preOriginId
+                    let msgDict: [String: Any] = [
+                        "window_id": windowId,
+                        "app_name": appName,
+                        "display_id": resolved.targetId,
+                        "original_display_id": trackedOrigin,
+                        "moved_by_vela": true,
+                    ]
+                    let msgJSON: String
+                    if let d = try? JSONSerialization.data(withJSONObject: msgDict, options: []),
+                       let s = String(data: d, encoding: .utf8) {
+                        msgJSON = s
+                    } else {
+                        msgJSON = "{\"window_id\":\(windowId),\"display_id\":\"\(resolved.targetId)\",\"moved_by_vela\":true}"
+                    }
+                    if let resp = ProtocolCodec.axActionResponseJSON(
+                        requestId: requestId,
+                        ok: true,
+                        errorCode: nil,
+                        message: msgJSON,
+                        retryable: false
+                    ) {
+                        self.sendControl(resp)
+                    }
+                    self.scheduleWindowListRefresh()
+                } else if let resp = ProtocolCodec.axActionResponseJSON(
+                    requestId: requestId,
+                    ok: false,
+                    errorCode: result.errorCode ?? "AX_ACTION_FAILED",
+                    message: result.message,
+                    retryable: result.retryable
+                ) {
+                    self.sendControl(resp)
+                }
+            }
         }
     }
 
@@ -2900,8 +4047,16 @@ public final class HostSessionController: @unchecked Sendable {
         let wasPaused = isVideoStreamPaused
         isVideoStreamPaused = paused
         if paused {
+            applySessionResourceState(.warmPaused, reason: "video_stream_paused")
+            if clientFormFactor == "agent" {
+                print("[vela-host] VideoStreamControl paused=true for agent client (immediate 0-footprint capture stop)")
+                cancelWarmPauseTeardown()
+                isCaptureWarmPaused = false
+                lastStartedCaptureConfig = nil
+                _ = capturePipeline?.enqueueStop()
+                return
+            }
             print("[vela-host] VideoStreamControl paused=true (entering 30s warm standby)")
-            cursorTracker.stop()
             capturePipeline?.setWarmPaused(true)
             isCaptureWarmPaused = true
             cancelWarmPauseTeardown(resetFlag: false)
@@ -2918,6 +4073,9 @@ public final class HostSessionController: @unchecked Sendable {
             warmPauseTeardownItem = item
             workQueue.asyncAfter(deadline: .now() + 30.0, execute: item)
         } else {
+            if isClientConnected && !Self.isScreenLocked() {
+                applySessionResourceState(.active, reason: "video_stream_resumed")
+            }
             cancelWarmPauseTeardown(resetFlag: false)
             if isCaptureWarmPaused,
                let target = activeStreamTarget,
@@ -3099,6 +4257,20 @@ public final class HostSessionController: @unchecked Sendable {
               let base = annexB.baseAddress,
               annexB.count > 0 else { return }
         let status = vela_server_send_video_ex(h, gopId, frameId, ptsUs, width, height, codec.wireId, flags, base, annexB.count)
+        if status != VELA_SEND_OK && status != VELA_SEND_QUEUE_FULL {
+            let now = ProcessInfo.processInfo.systemUptime
+            let shouldLog: Bool = videoBackpressureLock.withLock {
+                if now - lastVideoSendErrWarnUptime >= 5.0 {
+                    lastVideoSendErrWarnUptime = now
+                    return true
+                }
+                return false
+            }
+            if shouldLog {
+                VelaDiagnosticLog.log("capture", level: "WARN", "vela_server_send_video_ex returned status=\(status) gop=\(gopId) frame=\(frameId) bytes=\(annexB.count)")
+            }
+            return
+        }
         guard status == VELA_SEND_QUEUE_FULL else { return }
 
         let isDisposable = (flags & 0x02) != 0
@@ -3234,6 +4406,15 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    internal func testHandleFfiEventSync(kind: UInt32, data: Data = Data()) {
+        handleFfiEvent(kind: kind, data: data)
+        workQueue.sync {}
+    }
+
+    internal func testWaitForWorkQueueSync() {
+        workQueue.sync {}
+    }
+
     internal struct TestSessionSnapshot: Sendable {
         let currentClientDeviceKey: String?
         let targetRefreshHz: UInt16
@@ -3274,11 +4455,35 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    private func sendAudioFrame(seq: UInt32, ptsUs: UInt64, sampleRate: UInt32, channels: UInt8, codec: UInt8, data: Data) {
+    private func sendAudioFrame(seq _: UInt32, ptsUs: UInt64, sampleRate: UInt32, channels: UInt8, codec: UInt8, data: Data) {
+        let wireSeq: UInt32 = audioSendLock.withLock {
+            outboundAudioSeq &+= 1
+            return outboundAudioSeq
+        }
+        onAudioSentForTest?(wireSeq, ptsUs, sampleRate, channels, codec, data)
         guard let h = currentServerHandle() else { return }
-        data.withUnsafeBytes { buf in
-            guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            _ = vela_server_send_audio_frame(h, seq, ptsUs, sampleRate, channels, codec, base, data.count)
+        let accepted: Bool = data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            return vela_server_send_audio_frame(h, wireSeq, ptsUs, sampleRate, channels, codec, base, data.count)
+        }
+        if !accepted {
+            let now = ProcessInfo.processInfo.systemUptime
+            let warnCount: UInt64? = audioSendLock.withLock {
+                droppedOutboundAudioFrames &+= 1
+                let count = droppedOutboundAudioFrames
+                if count == 1 || count % 25 == 0 || (now - lastAudioDropWarnUptime) >= 1.0 {
+                    lastAudioDropWarnUptime = now
+                    return count
+                }
+                return nil
+            }
+            if let count = warnCount {
+                VelaDiagnosticLog.log(
+                    "audio",
+                    level: "WARN",
+                    "Dropped outbound 0x03 audio frame (queue full or disconnected) seq=\(wireSeq) sr=\(sampleRate) ch=\(channels) codec=\(codec) bytes=\(data.count) totalDrops=\(count)"
+                )
+            }
         }
     }
 }

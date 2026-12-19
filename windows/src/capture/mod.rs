@@ -20,8 +20,10 @@ pub use mf_encoder::{
     vui_descriptor_for_profile,
 };
 pub use sources::{
-    DXGI_ACQUIRE_INITIAL_WAIT_MS, DXGI_ACQUIRE_STEADY_WAIT_MS, dxgi_acquire_wait_ms,
-    dxgi_should_process_frame,
+    DXGI_ACQUIRE_INITIAL_WAIT_MS, DXGI_ACQUIRE_STEADY_WAIT_MS,
+    DXGI_STATIC_BOOTSTRAP_TIMEOUT_THRESHOLD, dxgi_acquire_wait_ms,
+    dxgi_should_bootstrap_initial_frame, dxgi_should_process_frame,
+    resolve_target_monitor_from_list,
 };
 pub use still_worker::{
     EncodedStillFrame, StillEncodeJob, StillFrameDebouncer, StillFrameWorker, encode_bgra_to_png,
@@ -139,6 +141,36 @@ pub fn compute_next_frame_wait(
     Some(remain.min(std::time::Duration::from_millis(8)))
 }
 
+/// Advances the frame pacing deadline after a frame acquired at `frame_acquired_at` has been
+/// encoded and enqueued.
+///
+/// - When `waited_for_frame` is `false` (the capture source already had a frame ready, e.g. a
+///   144Hz monitor capped to 60fps or catching up after a brief encode spike), advance strictly
+///   by `next_deadline + frame_budget` (clamped to `frame_acquired_at + frame_budget` if more
+///   than one full frame behind) to preserve exact drift-free `target_fps` cadence.
+/// - When `waited_for_frame` is `true` (DXGI `AcquireNextFrame` blocked or timed out waiting
+///   for a VSync/present edge, e.g. a 60Hz / 59.94Hz virtual display or a 33–55fps 3D game),
+///   phase-lock to `frame_acquired_at + frame_budget - early_margin` so the capture thread wakes
+///   ~1–2ms before the next VSync edge instead of double-sleeping a full `frame_budget` after
+///   kernel timeouts or drifting into a `59.94Hz` timeout beat.
+pub fn advance_deadline_after_frame_emit(
+    next_deadline: std::time::Instant,
+    frame_acquired_at: std::time::Instant,
+    frame_budget: std::time::Duration,
+    waited_for_frame: bool,
+) -> std::time::Instant {
+    if waited_for_frame {
+        let early_margin = (frame_budget / 8).min(std::time::Duration::from_millis(2));
+        return frame_acquired_at + frame_budget.saturating_sub(early_margin);
+    }
+    let candidate = next_deadline + frame_budget;
+    if candidate > frame_acquired_at {
+        candidate
+    } else {
+        frame_acquired_at + frame_budget
+    }
+}
+
 /// Reusable high-resolution frame pacer backed by Win32 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
 /// on Windows (achieving sub-ms deterministic 8.33ms 120Hz pacing without OS 15.6ms tick jitter)
 /// and `std::thread::sleep` on non-Windows.
@@ -215,6 +247,26 @@ impl Drop for HighResPacer {
     }
 }
 
+/// Structured notification emitted by the capture loop when live display recovery rebinds to a
+/// renumbered virtual display or falls back honestly to the primary physical display.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureTargetEvent {
+    /// The virtual display remained available under a newly enumerated Win32 device name.
+    ReboundVirtual {
+        device_name: String,
+        width: u16,
+        height: u16,
+    },
+    /// The requested virtual display became unavailable after bounded recovery retries; capture
+    /// fell back cleanly to the host's physical display without terminating the session.
+    FallbackPhysical {
+        device_name: Option<String>,
+        width: u16,
+        height: u16,
+        reason: String,
+    },
+}
+
 /// Optional extended capture parameters (color profile & exact Windows display device targeting)
 /// kept separate from [`CaptureConfig`] for backwards-compatible struct initialization.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -222,6 +274,12 @@ pub struct CaptureExtras {
     pub color_mode: VideoColorMode,
     /// Exact Windows display device name (e.g. `r"\\.\DISPLAY2"`) to bind WGC/DXGI directly.
     pub target_device_name: Option<String>,
+    /// Permits rebinding to a renumbered live virtual display if `target_device_name` vanished
+    /// across a Windows PnP/IddCx reset after bounded retries.
+    pub allow_virtual_rebind: bool,
+    /// Permits falling back cleanly to the primary physical display after sustained virtual
+    /// display unavailability instead of freezing capture forever.
+    pub allow_physical_fallback: bool,
 }
 
 /// Video capture & encoder configuration.
@@ -527,6 +585,172 @@ pub fn capture_gdi_still_frame(gop_id: u32, frame_id: u32) -> Result<EncodedStil
     )
 }
 
+/// Computes even, aspect-preserving on-demand snapshot dimensions (`>= 16px`, `<= 3840px`).
+pub fn compute_snapshot_dimensions(src_w: u32, src_h: u32, max_width: u16) -> (u16, u16) {
+    let sw = src_w.max(16);
+    let sh = src_h.max(16);
+    let cap_w = if max_width == 0 {
+        sw.min(vela_protocol::SNAPSHOT_MAX_WIDTH as u32)
+    } else {
+        u32::from(max_width).clamp(64, vela_protocol::SNAPSHOT_MAX_WIDTH as u32)
+    };
+    let scale = (f64::from(cap_w) / f64::from(sw)).min(1.0);
+    let rw = (((f64::from(sw) * scale).round() as u32) & !1).max(16);
+    let rh = (((f64::from(sh) * scale).round() as u32) & !1).max(16);
+    (
+        rw.min(u32::from(u16::MAX)) as u16,
+        rh.min(u32::from(u16::MAX)) as u16,
+    )
+}
+
+/// Captures a single on-demand high-resolution snapshot for `ControlMessage::SnapshotRequest`,
+/// targeting either a specific window (`window_id`) or a monitor rectangle (`monitor_bounds`).
+/// Works with zero persistent WGC/NVENC encoder overhead even when live video is paused.
+pub fn capture_on_demand_snapshot(
+    request_id: u32,
+    monitor_bounds: (i32, i32, i32, i32),
+    window_id: Option<u32>,
+    max_width: u16,
+) -> Result<EncodedStillFrame> {
+    #[cfg(windows)]
+    {
+        let (src_w, src_h, bgra) = capture_region_or_window_bgra_win32(monitor_bounds, window_id)?;
+        let (dst_w, dst_h) = compute_snapshot_dimensions(src_w, src_h, max_width);
+        let max_edge = u32::from(dst_w.max(dst_h));
+        still_worker::build_still_frame_png(
+            vela_protocol::SNAPSHOT_GOP_ID,
+            request_id,
+            &bgra,
+            src_w,
+            src_h,
+            (src_w as usize) * 4,
+            max_edge,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (request_id, monitor_bounds, window_id, max_width);
+        anyhow::bail!("on-demand snapshot capture is only available on Windows")
+    }
+}
+
+#[cfg(windows)]
+fn capture_region_or_window_bgra_win32(
+    monitor_bounds: (i32, i32, i32, i32),
+    window_id: Option<u32>,
+) -> Result<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, CreateCompatibleBitmap,
+        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HDC,
+        ReleaseDC, SRCCOPY, SelectObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
+    use windows_core::BOOL;
+
+    // `user32!PrintWindow` is declared directly via Rust 2024 `unsafe extern "system"` because
+    // `Win32_Storage_Xps` is not in `windows/Cargo.toml`'s feature list (matching `windows_mgr.rs`).
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> BOOL;
+    }
+
+    let (cap_x, cap_y, cap_w, cap_h, target_hwnd) = if let Some(wid) = window_id
+        && wid != 0
+    {
+        let hwnd = HWND(wid as usize as *mut core::ffi::c_void);
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() {
+            anyhow::bail!("Window #{wid} not found");
+        }
+        let w = (wr.right - wr.left).max(16);
+        let h = (wr.bottom - wr.top).max(16);
+        (wr.left, wr.top, w, h, Some(hwnd))
+    } else {
+        let (l, t, w, h) = monitor_bounds;
+        (l, t, w.max(16), h.max(16), None)
+    };
+
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            anyhow::bail!("GetDC(None) failed");
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            anyhow::bail!("CreateCompatibleDC failed");
+        }
+        let bmp = CreateCompatibleBitmap(screen_dc, cap_w, cap_h);
+        if bmp.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            anyhow::bail!("CreateCompatibleBitmap failed");
+        }
+        let old = SelectObject(mem_dc, bmp.into());
+
+        let mut captured = false;
+        if let Some(hwnd) = target_hwnd {
+            // PW_RENDERFULLCONTENT (0x00000002) captures DWM/Electron/Chromium windows cleanly.
+            captured = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
+        }
+        if !captured {
+            captured = windows::Win32::Graphics::Gdi::BitBlt(
+                mem_dc,
+                0,
+                0,
+                cap_w,
+                cap_h,
+                Some(screen_dc),
+                cap_x,
+                cap_y,
+                SRCCOPY | CAPTUREBLT,
+            )
+            .is_ok();
+        }
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: cap_w,
+                biHeight: -cap_h, // top-down BGRA
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra = vec![0u8; (cap_w as usize) * (cap_h as usize) * 4];
+        let lines = if captured {
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                cap_h as u32,
+                Some(bgra.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+
+        if lines == 0 {
+            anyhow::bail!("GDI/PrintWindow snapshot readback failed");
+        }
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Ok((cap_w as u32, cap_h as u32, bgra))
+    }
+}
+
 /// Native WGC/DXGI + D3D11 VideoProcessor + Media Foundation capture session wrapper.
 pub struct CapturePipeline {
     #[cfg(windows)]
@@ -613,6 +837,23 @@ impl CapturePipeline {
 
     pub fn is_ten_bit(&self) -> bool {
         self.active_color_profile().is_ten_bit()
+    }
+
+    pub fn active_target_info(&self) -> (Option<String>, bool) {
+        #[cfg(windows)]
+        {
+            (
+                self.inner.resolved_device_name.clone(),
+                self.inner.resolved_is_virtual,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            (
+                self._extras.target_device_name.clone(),
+                self._config.prefer_virtual_display,
+            )
+        }
     }
 
     pub fn set_hide_cursor(&mut self, hide: bool) {
@@ -720,6 +961,8 @@ impl CapturePipeline {
 pub const CAPTURE_START_FAST_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_millis(80);
 pub const CAPTURE_START_FAST_RETRY_ATTEMPTS: u32 = 6;
+pub const CAPTURE_TARGET_REBIND_ATTEMPT: u32 = 6;
+pub const CAPTURE_PHYSICAL_FALLBACK_ATTEMPT: u32 = 12;
 pub const CAPTURE_START_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 pub const CAPTURE_RECOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 pub const CAPTURE_RETRY_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
@@ -732,6 +975,39 @@ pub fn capture_start_retry_delay(attempt: u32) -> std::time::Duration {
     } else {
         CAPTURE_START_RETRY_DELAY
     }
+}
+
+/// Computes bounded progressive recovery backoff for display-switch DXGI/WGC pipeline reopens
+/// (`80ms -> 150ms -> 250ms -> base_recover_delay`), capped at `base_recover_delay` so unit tests
+/// with small delays stay fast and live switches recover in sub-100ms on first transient loss.
+pub fn capture_recover_delay(
+    consecutive_reopens: u32,
+    base_recover_delay: std::time::Duration,
+) -> std::time::Duration {
+    let step_ms = match consecutive_reopens {
+        0 | 1 => 80,
+        2 => 150,
+        3 => 250,
+        _ => 300,
+    };
+    std::time::Duration::from_millis(step_ms).min(base_recover_delay)
+}
+
+/// Returns `(allow_virtual_rebind, allow_physical_fallback)` for a given `start_failures` count.
+///
+/// Preserves strict target device binding during short mode-set transitions (`< 6` attempts / ~480ms),
+/// then allows rebinding to a renumbered live virtual display (`>= 6`), and finally permits clean
+/// primary physical fallback (`>= 12`) if the virtual display truly disappeared.
+pub const fn capture_target_fallback_stage(
+    start_failures: u32,
+    prefer_virtual: bool,
+    has_explicit_target: bool,
+) -> (bool, bool) {
+    let allow_virtual_rebind =
+        prefer_virtual && has_explicit_target && start_failures >= CAPTURE_TARGET_REBIND_ATTEMPT;
+    let allow_physical_fallback =
+        prefer_virtual && start_failures >= CAPTURE_PHYSICAL_FALLBACK_ATTEMPT;
+    (allow_virtual_rebind, allow_physical_fallback)
 }
 
 pub fn should_log_capture_retry(attempt: u32) -> bool {
@@ -755,12 +1031,34 @@ pub fn fallback_mft_encode_dimensions(enc_w: u16, enc_h: u16) -> Option<(u16, u1
     }
 }
 
-/// Returns `true` when a capture poll error represents an irreversible desktop topology or WGC
-/// surface size transition that requires immediate pipeline reopening rather than waiting through
-/// multi-frame retry ticks.
+/// Returns `true` when a capture poll error represents a transient or structural desktop topology,
+/// GPU/DXGI output loss, or WGC surface size transition that requires immediate pipeline reopening
+/// rather than waiting through multi-frame retry ticks.
 pub fn is_immediate_pipeline_reopen_error(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}");
-    msg.contains("ContentSize changed") || msg.contains("Desktop Duplication access lost")
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    const REOPEN_MARKERS: &[&str] = &[
+        "contentsize changed",
+        "desktop duplication access lost",
+        "dxgi_error_access_lost",
+        "0x887a0026",
+        "dxgi_error_device_removed",
+        "0x887a0005",
+        "dxgi_error_device_reset",
+        "0x887a0007",
+        "dxgi_error_not_found",
+        "0x887a0002",
+        "dxgi_error_not_currently_available",
+        "0x887a0022",
+        "dxgi_error_invalid_call",
+        "0x887a0001",
+        "dxgi_error_session_disconnected",
+        "0x887a0028",
+        "dxgi_error_unsupported",
+        "0x887a0004",
+        "e_accessdenied",
+        "0x80070005",
+    ];
+    REOPEN_MARKERS.iter().any(|marker| msg.contains(marker))
 }
 
 pub fn should_restart_pipeline_after_error(consecutive_errors: u32) -> bool {
@@ -840,6 +1138,9 @@ trait CapturePipelineOps {
     fn is_ten_bit(&self) -> bool;
     fn is_hardware_encoder(&self) -> bool;
     fn is_gpu_zero_copy(&self) -> bool;
+    fn active_target_info(&self) -> (Option<String>, bool) {
+        (None, false)
+    }
     fn set_hide_cursor(&mut self, hide: bool);
     fn set_bitrate_kbps(&mut self, kbps: u32);
     fn poll_encoded_frame(&mut self, force_keyframe: bool) -> Result<Option<EncodedVideoFrame>>;
@@ -875,6 +1176,9 @@ impl CapturePipelineOps for CapturePipeline {
     fn is_gpu_zero_copy(&self) -> bool {
         CapturePipeline::is_gpu_zero_copy(self)
     }
+    fn active_target_info(&self) -> (Option<String>, bool) {
+        CapturePipeline::active_target_info(self)
+    }
     fn set_hide_cursor(&mut self, hide: bool) {
         CapturePipeline::set_hide_cursor(self, hide);
     }
@@ -909,6 +1213,7 @@ pub fn spawn_capture_loop(
     spawn_capture_loop_with_still(config, CaptureExtras::default(), control, tx, None)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_capture_loop_with_factory<P, F>(
     config: CaptureConfig,
@@ -918,18 +1223,50 @@ fn run_capture_loop_with_factory<P, F>(
     still_tx: Option<tokio::sync::mpsc::Sender<EncodedStillFrame>>,
     still_idle_delay: std::time::Duration,
     recover_delay: std::time::Duration,
+    start_pipeline: F,
+) where
+    P: CapturePipelineOps,
+    F: FnMut(CaptureConfig, CaptureExtras) -> Result<P>,
+{
+    run_capture_loop_with_factory_and_events(
+        config,
+        extras,
+        control,
+        video_tx,
+        still_tx,
+        None,
+        still_idle_delay,
+        recover_delay,
+        start_pipeline,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_capture_loop_with_factory_and_events<P, F>(
+    config: CaptureConfig,
+    extras: CaptureExtras,
+    control: Arc<CaptureControl>,
+    video_tx: tokio::sync::mpsc::Sender<EncodedVideoFrame>,
+    still_tx: Option<tokio::sync::mpsc::Sender<EncodedStillFrame>>,
+    target_event_tx: Option<tokio::sync::mpsc::UnboundedSender<CaptureTargetEvent>>,
+    still_idle_delay: std::time::Duration,
+    recover_delay: std::time::Duration,
     mut start_pipeline: F,
 ) where
     P: CapturePipelineOps,
     F: FnMut(CaptureConfig, CaptureExtras) -> Result<P>,
 {
+    let _capture_priority_guard = crate::service::CaptureThreadPriorityGuard::enter();
     let pacer = HighResPacer::new();
     let mut still_worker = still_tx
         .as_ref()
         .map(|stx| still_worker::StillFrameWorker::spawn(stx.clone()));
+    let mut active_config = config;
+    let mut active_extras = extras;
     let mut sent_frames: u64 = 0;
     let mut sent_stills: u64 = 0;
     let mut start_failures: u32 = 0;
+    let mut consecutive_reopens: u32 = 0;
     let mut last_kf_gen: u64 = 0;
     let mut id_tracker = MonotonicCaptureIdTracker::new();
 
@@ -940,7 +1277,15 @@ fn run_capture_loop_with_factory<P, F>(
         }
 
         id_tracker.begin_pipeline_epoch();
-        let mut pipeline = match start_pipeline(config.clone(), extras.clone()) {
+        let (allow_rebind, allow_fallback) = capture_target_fallback_stage(
+            start_failures,
+            active_config.prefer_virtual_display,
+            active_extras.target_device_name.is_some(),
+        );
+        let mut attempt_extras = active_extras.clone();
+        attempt_extras.allow_virtual_rebind = allow_rebind;
+        attempt_extras.allow_physical_fallback = allow_fallback;
+        let mut pipeline = match start_pipeline(active_config.clone(), attempt_extras) {
             Ok(p) => {
                 if start_failures > 0 {
                     tracing::info!(
@@ -967,6 +1312,51 @@ fn run_capture_loop_with_factory<P, F>(
         };
 
         let (ew, eh) = pipeline.active_dimensions();
+        let (resolved_dev, resolved_is_virtual) = pipeline.active_target_info();
+        if active_config.prefer_virtual_display
+            && (allow_rebind || allow_fallback)
+            && resolved_dev.is_some()
+        {
+            if !resolved_is_virtual {
+                tracing::warn!(
+                    "[vela-win-capture] virtual display unavailable after bounded retries; fell back cleanly to physical display {:?} ({}x{})",
+                    resolved_dev,
+                    ew,
+                    eh
+                );
+                active_config.prefer_virtual_display = false;
+                active_extras.target_device_name = resolved_dev.clone();
+                if let Some(tx) = target_event_tx.as_ref() {
+                    let _ = tx.send(CaptureTargetEvent::FallbackPhysical {
+                        device_name: resolved_dev,
+                        width: ew,
+                        height: eh,
+                        reason: "virtual display became unavailable during capture recovery"
+                            .to_string(),
+                    });
+                }
+            } else if let Some(ref dev) = resolved_dev
+                && active_extras
+                    .target_device_name
+                    .as_deref()
+                    .is_none_or(|prev| !prev.eq_ignore_ascii_case(dev))
+            {
+                tracing::info!(
+                    "[vela-win-capture] rebound capture target to live virtual display '{}' ({}x{})",
+                    dev,
+                    ew,
+                    eh
+                );
+                active_extras.target_device_name = Some(dev.clone());
+                if let Some(tx) = target_event_tx.as_ref() {
+                    let _ = tx.send(CaptureTargetEvent::ReboundVirtual {
+                        device_name: dev.clone(),
+                        width: ew,
+                        height: eh,
+                    });
+                }
+            }
+        }
         tracing::info!(
             "[vela-win-capture] started {}x{} codec={:?} profile={} ten_bit={} hw={} gpu_zero_copy={} still_overlay={} target_fps={}",
             ew,
@@ -980,16 +1370,23 @@ fn run_capture_loop_with_factory<P, F>(
             control.target_fps()
         );
 
-        let mut last_hide_cursor = config.hide_cursor;
-        let mut last_bitrate_kbps = config.bitrate_kbps;
+        let mut last_hide_cursor = active_config.hide_cursor;
+        let mut last_bitrate_kbps = active_config.bitrate_kbps;
         let mut stats_window_start = std::time::Instant::now();
         let mut stats_frames: u64 = 0;
+        let mut info_stats_window_start = std::time::Instant::now();
+        let mut info_stats_frames: u64 = 0;
+        let mut info_encode_us_sum: u64 = 0;
+        let mut info_encode_us_max: u64 = 0;
+        let mut info_dropped_disp: u64 = 0;
+        let mut info_dropped_ref: u64 = 0;
         let mut still_debouncer = StillFrameDebouncer::with_delay(still_idle_delay);
         let mut consecutive_errors: u32 = 0;
         let mut needs_recovery = false;
         let mut was_paused = false;
         let mut resume_force_kf = false;
         let mut next_frame_deadline = std::time::Instant::now();
+        let mut waited_since_last_emit = false;
 
         while !control.is_stopped() && !video_tx.is_closed() {
             if control.is_paused() {
@@ -1001,15 +1398,26 @@ fn run_capture_loop_with_factory<P, F>(
                 was_paused = false;
                 resume_force_kf = true;
                 next_frame_deadline = std::time::Instant::now();
+                waited_since_last_emit = false;
                 stats_window_start = std::time::Instant::now();
                 stats_frames = 0;
+                info_stats_window_start = std::time::Instant::now();
+                info_stats_frames = 0;
+                info_encode_us_sum = 0;
+                info_encode_us_max = 0;
+                info_dropped_disp = 0;
+                info_dropped_ref = 0;
             }
 
             let target_fps = control.target_fps();
             let frame_budget = std::time::Duration::from_micros(1_000_000 / u64::from(target_fps));
             let tick_now = std::time::Instant::now();
             let max_deadline = tick_now + frame_budget;
-            if tick_now >= next_frame_deadline || next_frame_deadline > max_deadline {
+            // Only clamp downward when target_fps increases (shrinking frame_budget). Never
+            // pre-push `next_frame_deadline` forward before acquiring a frame: doing so after a
+            // DXGI `AcquireNextFrame(8ms)` timeout pre-charges up to a full `frame_budget` dead
+            // sleep onto the next 60Hz / variable-FPS frame.
+            if next_frame_deadline > max_deadline {
                 next_frame_deadline = max_deadline;
             }
 
@@ -1030,13 +1438,14 @@ fn run_capture_loop_with_factory<P, F>(
             let cur_kf_gen = control.keyframe_generation();
             let force_kf = (cur_kf_gen != last_kf_gen) || resume_force_kf;
 
-            let mut emitted_frame = false;
+            let mut first_frame_timing: Option<(std::time::Instant, u64)> = None;
             let mut waited_in_kernel_empty = false;
             let mut had_error = false;
             match pipeline.poll_encoded_frame_with_wait_info(force_kf) {
                 Ok((Some(first_frame), _)) => {
-                    emitted_frame = true;
+                    first_frame_timing = Some((std::time::Instant::now(), first_frame.encode_us));
                     consecutive_errors = 0;
+                    consecutive_reopens = 0;
                     let mut next_ready = Some(first_frame);
                     let mut channel_closed = false;
                     while let Some(mut frame) = next_ready {
@@ -1053,6 +1462,9 @@ fn run_capture_loop_with_factory<P, F>(
                         );
                         sent_frames += 1;
                         stats_frames += 1;
+                        info_stats_frames += 1;
+                        info_encode_us_sum = info_encode_us_sum.saturating_add(frame.encode_us);
+                        info_encode_us_max = info_encode_us_max.max(frame.encode_us);
                         if sent_frames == 1 {
                             tracing::info!(
                                 "[vela-win-capture] first frame emitted: gop={} id={} keyframe={} ten_bit={} encode_us={} bytes={}",
@@ -1073,9 +1485,11 @@ fn run_capture_loop_with_factory<P, F>(
                             CaptureEnqueueOutcome::Sent => {}
                             CaptureEnqueueOutcome::DroppedDisposable => {
                                 control.record_dropped_disposable();
+                                info_dropped_disp += 1;
                             }
                             CaptureEnqueueOutcome::DroppedReferenceNeedsIdr => {
                                 control.record_dropped_reference();
+                                info_dropped_ref += 1;
                                 resume_force_kf = true;
                             }
                             CaptureEnqueueOutcome::InterruptedByControl => {
@@ -1145,9 +1559,12 @@ fn run_capture_loop_with_factory<P, F>(
                     if is_immediate_pipeline_reopen_error(&err)
                         || should_restart_pipeline_after_error(consecutive_errors)
                     {
+                        consecutive_reopens = consecutive_reopens.saturating_add(1);
+                        let reopen_delay =
+                            capture_recover_delay(consecutive_reopens, recover_delay);
                         tracing::warn!(
-                            "[vela-win-capture] recycling pipeline after error (consecutive={consecutive_errors}) in {}ms: {err:#}",
-                            recover_delay.as_millis()
+                            "[vela-win-capture] recycling pipeline after error (consecutive={consecutive_errors}, reopen=#{consecutive_reopens}) in {}ms: {err:#}",
+                            reopen_delay.as_millis()
                         );
                         last_kf_gen = 0;
                         needs_recovery = true;
@@ -1178,7 +1595,47 @@ fn run_capture_loop_with_factory<P, F>(
                 stats_frames = 0;
             }
 
-            if emitted_frame {
+            if info_stats_window_start.elapsed() >= std::time::Duration::from_secs(10) {
+                if info_stats_frames > 0 {
+                    let secs = info_stats_window_start.elapsed().as_secs_f64();
+                    let measured_fps = info_stats_frames as f64 / secs;
+                    let enc_avg_us = info_encode_us_sum / info_stats_frames;
+                    tracing::info!(
+                        "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps enc_avg={}us enc_max={}us drops=disp:{}/ref:{} total={} stills={})",
+                        measured_fps,
+                        target_fps,
+                        last_bitrate_kbps,
+                        enc_avg_us,
+                        info_encode_us_max,
+                        info_dropped_disp,
+                        info_dropped_ref,
+                        sent_frames,
+                        sent_stills
+                    );
+                }
+                info_stats_window_start = std::time::Instant::now();
+                info_stats_frames = 0;
+                info_encode_us_sum = 0;
+                info_encode_us_max = 0;
+                info_dropped_disp = 0;
+                info_dropped_ref = 0;
+            }
+
+            if let Some((first_emit_done, first_encode_us)) = first_frame_timing {
+                let frame_acquired_at = first_emit_done
+                    .checked_sub(std::time::Duration::from_micros(first_encode_us))
+                    .unwrap_or(first_emit_done)
+                    .max(tick_now);
+                let acquire_wait = frame_acquired_at.saturating_duration_since(tick_now);
+                let waited_for_frame =
+                    waited_since_last_emit || acquire_wait > std::time::Duration::from_millis(1);
+                waited_since_last_emit = false;
+                next_frame_deadline = advance_deadline_after_frame_emit(
+                    next_frame_deadline,
+                    frame_acquired_at,
+                    frame_budget,
+                    waited_for_frame,
+                );
                 // Strictly pace emitted frames to `target_fps` in `<= 8ms` interruptible slices
                 // so high-refresh displays (e.g. 144Hz streaming at 60fps) maintain exact cadence
                 // with zero drift while staying responsive to stop/pause/keyframe requests.
@@ -1188,36 +1645,37 @@ fn run_capture_loop_with_factory<P, F>(
                     && control.keyframe_generation() == last_kf_gen
                     && !resume_force_kf
                 {
-                    let Some(wait_slice) = compute_next_frame_wait(
-                        std::time::Instant::now(),
-                        &mut next_frame_deadline,
-                        frame_budget,
-                    ) else {
+                    let now = std::time::Instant::now();
+                    let Some(remain) = next_frame_deadline.checked_duration_since(now) else {
                         break;
                     };
-                    pacer.wait(wait_slice);
+                    if remain.is_zero() {
+                        break;
+                    }
+                    pacer.wait(remain.min(std::time::Duration::from_millis(8)));
                 }
             } else if waited_in_kernel_empty {
                 // DXGI `AcquireNextFrame(wait_ms > 0)` already waited on the WDDM present event
-                // and timed out: never add a redundant blind 8ms sleep, and sync the deadline so
-                // the next present anchors cleanly without stale drift.
-                next_frame_deadline = std::time::Instant::now();
+                // and timed out: never add a redundant blind sleep and never push
+                // `next_frame_deadline` forward onto the upcoming frame.
+                waited_since_last_emit = true;
             } else if had_error {
+                waited_since_last_emit = true;
                 next_frame_deadline = std::time::Instant::now();
-            } else if let Some(wait_slice) = compute_next_frame_wait(
-                std::time::Instant::now(),
-                &mut next_frame_deadline,
-                frame_budget,
-            ) {
+            } else {
                 // Non-blocking source (WGC/GDI or DXGI `wait_ms == 0`) returned `Ok(None)`:
-                // pace with a single bounded `<= 8ms` slice so idle polling never spins CPU.
-                pacer.wait(wait_slice);
+                // sleep a short bounded slice so idle polling never spins CPU without stalling
+                // arrival of the next desktop frame.
+                waited_since_last_emit = true;
+                let idle_slice = (frame_budget / 2).min(std::time::Duration::from_millis(4));
+                pacer.wait(idle_slice);
             }
         }
 
         drop(pipeline);
         if needs_recovery && !control.is_stopped() && !video_tx.is_closed() {
-            sleep_interruptible(recover_delay, CAPTURE_RETRY_SLICE, || {
+            let reopen_delay = capture_recover_delay(consecutive_reopens, recover_delay);
+            sleep_interruptible(reopen_delay, CAPTURE_RETRY_SLICE, || {
                 control.is_stopped() || video_tx.is_closed()
             });
         }
@@ -1238,15 +1696,34 @@ pub fn spawn_capture_loop_with_still(
     video_tx: tokio::sync::mpsc::Sender<EncodedVideoFrame>,
     still_tx: Option<tokio::sync::mpsc::Sender<EncodedStillFrame>>,
 ) -> std::thread::JoinHandle<()> {
+    spawn_capture_loop_with_events(config, extras, control, video_tx, still_tx, None)
+}
+
+pub fn spawn_capture_loop_with_events(
+    config: CaptureConfig,
+    extras: CaptureExtras,
+    control: Arc<CaptureControl>,
+    video_tx: tokio::sync::mpsc::Sender<EncodedVideoFrame>,
+    still_tx: Option<tokio::sync::mpsc::Sender<EncodedStillFrame>>,
+    target_event_tx: Option<tokio::sync::mpsc::UnboundedSender<CaptureTargetEvent>>,
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("vela-win-capture".to_string())
         .spawn(move || {
-            run_capture_loop_with_factory(
+            #[cfg(windows)]
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetThreadPriority(
+                    windows::Win32::System::Threading::GetCurrentThread(),
+                    windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+                );
+            }
+            run_capture_loop_with_factory_and_events(
                 config,
                 extras,
                 control,
                 video_tx,
                 still_tx,
+                target_event_tx,
                 still_worker::STILL_IDLE_DELAY,
                 CAPTURE_RECOVER_DELAY,
                 CapturePipeline::start_with_extras,
@@ -1261,10 +1738,11 @@ mod windows_pipeline {
     use super::gpu_yuv::{
         CaptureColorProfile, bgra_to_nv12_bt709_studio, wants_fp16_surface_capture,
     };
-    use super::mf_encoder::win32::MfEncoderSession;
+    use super::mf_encoder::win32::{MfEncoderSession, ensure_mf_platform_started};
     use super::mf_encoder::{apply_video_color_flags, make_video_header};
     use super::sources::win32::{
-        AcquireTextureOutcome, CaptureSource, open_capture_source, resolve_target_hmonitor,
+        AcquireTextureOutcome, CaptureSource, open_capture_source,
+        resolve_target_hmonitor_with_rebind,
     };
     use super::still_worker;
     use super::{
@@ -1273,6 +1751,7 @@ mod windows_pipeline {
     };
     use anyhow::{Context, Result, anyhow};
     use bytes::Bytes;
+    use std::sync::Mutex;
     use std::time::Instant;
     use vela_protocol::VideoCodec;
     use windows::Win32::Graphics::Direct3D11::{
@@ -1282,12 +1761,14 @@ mod windows_pipeline {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
     };
-    use windows::Win32::Media::MediaFoundation::{
-        MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
-    };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
     use windows::core::Interface;
+
+    /// Serializes `WgcMfPipeline::start` and `WgcMfPipeline::drop` across worker threads (zero
+    /// lock tax during steady-state frame capture) so a detached teardown can never overlap with
+    /// a newly spawned NVENC/DXGI pipeline initialization.
+    static PIPELINE_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 
     /// Holds every COM, WinRT/WGC, D3D11, DXGI, and Media Foundation object inside an explicit
     /// inner struct so `WgcMfPipeline::drop` releases ALL interfaces cleanly BEFORE invoking
@@ -1313,15 +1794,19 @@ mod windows_pipeline {
         pub enc_width: u16,
         pub enc_height: u16,
         pub codec: VideoCodec,
+        pub resolved_device_name: Option<String>,
+        pub resolved_is_virtual: bool,
         started_at: Instant,
         gop_id: u32,
         frame_id: u32,
-        mf_started: bool,
         com_initialized: bool,
     }
 
     impl WgcMfPipeline {
         pub fn start(config: CaptureConfig, extras: CaptureExtras) -> Result<Self> {
+            let _lifecycle_guard = PIPELINE_LIFECYCLE_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let is_system = crate::service::is_running_as_system();
             if is_system {
                 let _ = crate::lock_screen::switch_current_thread_to_input_desktop();
@@ -1329,30 +1814,26 @@ mod windows_pipeline {
             let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
             struct ShutdownGuard {
                 com_initialized: bool,
-                mf_started: bool,
             }
             impl Drop for ShutdownGuard {
                 fn drop(&mut self) {
                     unsafe {
-                        if self.mf_started {
-                            let _ = MFShutdown();
-                        }
                         if self.com_initialized {
                             CoUninitialize();
                         }
                     }
                 }
             }
-            let mut shutdown_guard = ShutdownGuard {
-                com_initialized,
-                mf_started: false,
-            };
+            let mut shutdown_guard = ShutdownGuard { com_initialized };
 
-            let hmonitor = resolve_target_hmonitor(
-                config.prefer_virtual_display,
-                extras.target_device_name.as_deref(),
-            )
-            .ok_or_else(|| anyhow!("no active target monitor found for capture"))?;
+            let (hmonitor, resolved_device_name, resolved_is_virtual) =
+                resolve_target_hmonitor_with_rebind(
+                    config.prefer_virtual_display,
+                    extras.target_device_name.as_deref(),
+                    extras.allow_virtual_rebind,
+                    extras.allow_physical_fallback,
+                )
+                .ok_or_else(|| anyhow!("no active target monitor found for capture"))?;
 
             let want_fp16 = wants_fp16_surface_capture(config.codec, extras.color_mode, false);
             let opened = open_capture_source(hmonitor, is_system, config.hide_cursor, want_fp16)
@@ -1363,8 +1844,7 @@ mod windows_pipeline {
             let (mut enc_width, mut enc_height) =
                 compute_encode_dimensions(opened.mon_w, opened.mon_h, config.width, config.height);
 
-            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.context("MFStartup failed")?;
-            shutdown_guard.mf_started = true;
+            ensure_mf_platform_started()?;
 
             let fps = u32::from(config.fps.clamp(15, 120));
             let bitrate_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
@@ -1432,9 +1912,7 @@ mod windows_pipeline {
                 device: opened.device,
             };
 
-            let mf_started = shutdown_guard.mf_started;
             let com_initialized = shutdown_guard.com_initialized;
-            shutdown_guard.mf_started = false;
             shutdown_guard.com_initialized = false;
 
             Ok(Self {
@@ -1447,10 +1925,11 @@ mod windows_pipeline {
                 enc_width,
                 enc_height,
                 codec: active_codec,
+                resolved_device_name,
+                resolved_is_virtual,
                 started_at: Instant::now(),
                 gop_id: 0,
                 frame_id: 0,
-                mf_started,
                 com_initialized,
             })
         }
@@ -1880,17 +2359,18 @@ mod windows_pipeline {
 
     impl Drop for WgcMfPipeline {
         fn drop(&mut self) {
+            let _lifecycle_guard = PIPELINE_LIFECYCLE_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(mut res) = self.resources.take() {
-                res.encoder.flush();
+                res.encoder.shutdown();
                 res.source.close_wgc();
                 // Drop EVERY COM, WinRT/WGC, D3D11, DXGI, and Media Foundation interface
-                // strictly BEFORE `MFShutdown()` and `CoUninitialize()`.
+                // strictly BEFORE `CoUninitialize()`. Process-global Media Foundation remains
+                // initialized (`ensure_mf_platform_started`) to prevent MF work-queue teardown races.
                 drop(res);
             }
             unsafe {
-                if self.mf_started {
-                    let _ = MFShutdown();
-                }
                 if self.com_initialized {
                     CoUninitialize();
                 }
@@ -1899,9 +2379,143 @@ mod windows_pipeline {
     }
 }
 
+/// Nearest-neighbor BGRA scaler for snapshot/live thumbnail frames.
+pub fn resize_bgra_nearest(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        anyhow::bail!("resize_bgra_nearest requires non-zero source and destination dimensions");
+    }
+    let expected_src = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("source BGRA dimensions overflow"))?;
+    if bgra.len() < expected_src {
+        anyhow::bail!(
+            "source BGRA buffer too small: got {} bytes, expected at least {}",
+            bgra.len(),
+            expected_src
+        );
+    }
+    let out_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("destination BGRA dimensions overflow"))?;
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(bgra[..out_len].to_vec());
+    }
+    let src_stride = (src_w as usize) * 4;
+    let dst_stride = (dst_w as usize) * 4;
+    let mut out = vec![0u8; out_len];
+    for dy in 0..(dst_h as usize) {
+        let sy = ((dy as u64) * (src_h as u64) / (dst_h as u64)).min((src_h - 1) as u64) as usize;
+        let src_row = sy * src_stride;
+        let dst_row = dy * dst_stride;
+        for dx in 0..(dst_w as usize) {
+            let sx =
+                ((dx as u64) * (src_w as u64) / (dst_w as u64)).min((src_w - 1) as u64) as usize;
+            let s = src_row + sx * 4;
+            let d = dst_row + dx * 4;
+            out[d] = bgra[s];
+            out[d + 1] = bgra[s + 1];
+            out[d + 2] = bgra[s + 2];
+            out[d + 3] = 255;
+        }
+    }
+    Ok(out)
+}
+
+/// Testable display JPEG capture pipeline accepting pluggable BGRA capture and JPEG encoder closures.
+pub fn capture_display_jpeg_with<C, E>(
+    monitor_bounds: (i32, i32, i32, i32),
+    max_width: u16,
+    quality: f32,
+    capture_fn: C,
+    encode_fn: E,
+) -> Result<(u16, u16, Vec<u8>)>
+where
+    C: FnOnce((i32, i32, i32, i32)) -> Result<(u32, u32, Vec<u8>)>,
+    E: FnOnce(&[u8], u32, u32, usize, f32) -> Result<Vec<u8>>,
+{
+    let effective_max_w = if max_width == 0 {
+        1280
+    } else {
+        max_width.clamp(64, 3840)
+    };
+    let clamped_quality = crate::png_util::clamp_jpeg_quality(quality);
+    let (src_w, src_h, bgra) = capture_fn(monitor_bounds)?;
+    let (dst_w, dst_h) = compute_snapshot_dimensions(src_w, src_h, effective_max_w);
+    let encoded = if dst_w as u32 != src_w || dst_h as u32 != src_h {
+        let scaled = resize_bgra_nearest(&bgra, src_w, src_h, dst_w as u32, dst_h as u32)?;
+        encode_fn(
+            &scaled,
+            dst_w as u32,
+            dst_h as u32,
+            (dst_w as usize) * 4,
+            clamped_quality,
+        )?
+    } else {
+        encode_fn(&bgra, src_w, src_h, (src_w as usize) * 4, clamped_quality)?
+    };
+    if encoded.is_empty() {
+        anyhow::bail!("display JPEG encoder returned empty bytes");
+    }
+    Ok((dst_w, dst_h, encoded))
+}
+
+/// Captures a bounded JPEG screenshot of `monitor_bounds` directly in memory.
+pub fn capture_display_jpeg_in_memory(
+    monitor_bounds: (i32, i32, i32, i32),
+    max_width: u16,
+    quality: f32,
+) -> Result<(u16, u16, Vec<u8>)> {
+    #[cfg(windows)]
+    {
+        capture_display_jpeg_with(
+            monitor_bounds,
+            max_width,
+            quality,
+            |bounds| capture_region_or_window_bgra_win32(bounds, None),
+            crate::png_util::encode_bgra_to_jpeg,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (monitor_bounds, max_width, quality);
+        anyhow::bail!("display JPEG capture is only available on Windows")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_display_jpeg_with_scales_and_clamps_quality() {
+        let mut seen_stride = 0usize;
+        let mut seen_quality = 0.0f32;
+        let (w, h, bytes) = capture_display_jpeg_with(
+            (0, 0, 1920, 1080),
+            0,
+            2.5,
+            |_bounds| Ok((1920, 1080, vec![0xAA; 1920 * 1080 * 4])),
+            |buf, w, h, stride, q| {
+                seen_stride = stride;
+                seen_quality = q;
+                assert_eq!(buf.len(), (w as usize) * (h as usize) * 4);
+                Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])
+            },
+        )
+        .expect("capture helper");
+        assert_eq!((w, h), (1280, 720));
+        assert_eq!(seen_stride, 1280 * 4);
+        assert!((0.9..=1.0).contains(&seen_quality));
+        assert_eq!(bytes, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+    }
 
     #[test]
     fn compute_encode_dimensions_preserves_aspect_and_caps_4k_cleanly() {
@@ -2815,5 +3429,557 @@ mod tests {
             span_5_intervals >= Duration::from_millis(65),
             "144Hz source at 60fps target must be paced to ~16.67ms/frame (5 intervals took {span_5_intervals:?})"
         );
+    }
+
+    #[test]
+    fn advance_deadline_after_frame_emit_locks_60hz_vsync_and_preserves_144hz_cap() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let budget_60 = Duration::from_micros(16_666);
+
+        // 1. 144Hz always-ready source capped at 60fps (`waited_for_frame = false`):
+        //    even with 1ms timer wake jitter, advance strictly by `next_deadline + budget_60`.
+        let next_1 = advance_deadline_after_frame_emit(
+            t0 + budget_60,
+            t0 + budget_60 + Duration::from_millis(1),
+            budget_60,
+            false,
+        );
+        assert_eq!(next_1, t0 + budget_60 * 2);
+
+        // If the thread stalled > 1 full frame, clamp forward instead of bursting back-to-back.
+        let stalled_at = t0 + budget_60 * 3;
+        let next_stalled =
+            advance_deadline_after_frame_emit(t0 + budget_60, stalled_at, budget_60, false);
+        assert_eq!(next_stalled, stalled_at + budget_60);
+
+        // 2. 60Hz / 59.94Hz DXGI VSync source after a kernel wait or timeout (`waited_for_frame = true`):
+        //    phase-lock to `frame_acquired_at + budget - 2ms` so the capture thread wakes ~2ms before
+        //    the next VSync edge instead of double-sleeping or drifting into repeated 8ms timeouts.
+        let acquired_after_timeout = t0 + Duration::from_millis(25);
+        let next_vsync_wake = advance_deadline_after_frame_emit(
+            t0 + budget_60,
+            acquired_after_timeout,
+            budget_60,
+            true,
+        );
+        assert_eq!(
+            next_vsync_wake,
+            acquired_after_timeout + budget_60 - Duration::from_millis(2)
+        );
+
+        // 3. 120Hz budget scales early margin to `budget / 8` (~1.04ms < 2ms).
+        let budget_120 = Duration::from_micros(8_333);
+        let next_120 = advance_deadline_after_frame_emit(t0, t0, budget_120, true);
+        assert_eq!(next_120, t0 + budget_120 - (budget_120 / 8));
+    }
+
+    #[test]
+    fn dxgi_60hz_vsync_after_kernel_timeout_holds_near_60fps_without_double_pacing() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        // Simulate a 60Hz virtual display (16.667ms VSync period, 3ms NVENC encode) whose first
+        // VSync starts 11ms after loop start — guaranteeing an initial 8ms `TimedOutAfterWait`
+        // followed by steady 60Hz presents.
+        struct Virtual60HzDxgiPipeline {
+            first_vsync: Instant,
+            emitted_idx: u32,
+            gop_id: u32,
+            frame_id: u32,
+            timeouts: Arc<AtomicUsize>,
+        }
+
+        impl CapturePipelineOps for Virtual60HzDxgiPipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (2560, 1440)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::Hevc
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn poll_encoded_frame(
+                &mut self,
+                _force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn poll_encoded_frame_with_wait_info(
+                &mut self,
+                force_keyframe: bool,
+            ) -> Result<(Option<EncodedVideoFrame>, bool)> {
+                let vsync_at =
+                    self.first_vsync + Duration::from_micros(u64::from(self.emitted_idx) * 16_667);
+                let now = Instant::now();
+                if let Some(until_vsync) = vsync_at.checked_duration_since(now) {
+                    if until_vsync > Duration::from_millis(8) {
+                        std::thread::sleep(Duration::from_millis(8));
+                        self.timeouts.fetch_add(1, Ordering::SeqCst);
+                        return Ok((None, true));
+                    }
+                    std::thread::sleep(until_vsync);
+                }
+                let encode_start = Instant::now();
+                std::thread::sleep(Duration::from_millis(3));
+                let encode_us = encode_start.elapsed().as_micros() as u64;
+                self.emitted_idx += 1;
+
+                let payload = if force_keyframe || self.frame_id == 0 {
+                    Bytes::from_static(b"\x00\x00\x00\x01\x26\x01idr")
+                } else {
+                    Bytes::from_static(b"\x00\x00\x00\x01\x02\x01pframe")
+                };
+                let pts_us = u64::from(self.emitted_idx) * 16_667;
+                let header = make_video_header(
+                    &mut self.gop_id,
+                    &mut self.frame_id,
+                    pts_us,
+                    2560,
+                    1440,
+                    VideoCodec::Hevc,
+                    &payload,
+                );
+                Ok((
+                    Some(EncodedVideoFrame {
+                        header,
+                        payload,
+                        encode_us,
+                    }),
+                    false,
+                ))
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let control = CaptureControl::new(60, 50_000, false);
+        let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(32);
+        let timeouts = Arc::new(AtomicUsize::new(0));
+        let timeouts_bg = Arc::clone(&timeouts);
+        let ctrl_bg = Arc::clone(&control);
+        let first_vsync = Instant::now() + Duration::from_millis(11);
+        let handle = std::thread::spawn(move || {
+            run_capture_loop_with_factory(
+                CaptureConfig {
+                    fps: 60,
+                    ..CaptureConfig::default()
+                },
+                CaptureExtras::default(),
+                ctrl_bg,
+                video_tx,
+                None,
+                Duration::from_secs(10),
+                Duration::from_millis(10),
+                move |_cfg, _extras| {
+                    Ok(Virtual60HzDxgiPipeline {
+                        first_vsync,
+                        emitted_idx: 0,
+                        gop_id: 0,
+                        frame_id: 0,
+                        timeouts: Arc::clone(&timeouts_bg),
+                    })
+                },
+            );
+        });
+
+        let mut received_times = Vec::with_capacity(10);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received_times.len() < 10 && Instant::now() < deadline {
+            if let Ok(_f) = video_rx.try_recv() {
+                received_times.push(Instant::now());
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        control.stop();
+        handle
+            .join()
+            .expect("60Hz VSync capture loop exits cleanly");
+
+        assert_eq!(received_times.len(), 10);
+        let span_9_intervals = received_times[9].duration_since(received_times[0]);
+        // 9 intervals at 60Hz = 150ms. Double-pacing after timeout would stall into ~240-300ms.
+        assert!(
+            span_9_intervals < Duration::from_millis(220),
+            "60Hz VSync loop must stay near 60fps after initial kernel timeout (9 intervals took {span_9_intervals:?}, timeouts={})",
+            timeouts.load(Ordering::SeqCst)
+        );
+        assert!(
+            timeouts.load(Ordering::SeqCst) <= 2,
+            "60Hz VSync phase-lock should not suffer recurring 8ms kernel timeouts (got {})",
+            timeouts.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn capture_reopen_policy_classifies_transient_dxgi_switch_errors_and_target_resolution() {
+        use crate::display::MonitorDescriptor;
+        use std::time::Duration;
+
+        // 1. All transient DXGI / WGC display-switch errors trigger immediate pipeline reopen.
+        for msg in [
+            "WGC capture ContentSize changed from 1920x1080 to 1080x1920",
+            "DXGI_ERROR_ACCESS_LOST: DXGI Desktop Duplication access lost",
+            "DXGI_ERROR_DEVICE_REMOVED: GPU/IddCx adapter removed",
+            "DXGI_ERROR_DEVICE_RESET: adapter reset",
+            "DXGI_ERROR_NOT_FOUND: output disappeared during display switch",
+            "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: output transiently busy",
+            "DXGI_ERROR_INVALID_CALL: duplication invalidated",
+            "DXGI_ERROR_SESSION_DISCONNECTED: desktop switched",
+            "DXGI_ERROR_UNSUPPORTED: format transition",
+            "E_ACCESSDENIED: desktop access transiently denied",
+            "HRESULT 0x887A0026 during acquire",
+            "HRESULT 0x80070005 during switch",
+        ] {
+            let err = anyhow::anyhow!(msg);
+            assert!(
+                is_immediate_pipeline_reopen_error(&err),
+                "expected immediate reopen classification for: {msg}"
+            );
+        }
+        assert!(!is_immediate_pipeline_reopen_error(&anyhow::anyhow!(
+            "transient encoder queue busy"
+        )));
+
+        // 2. Progressive bounded reopen delay ramps 80 -> 150 -> 250 -> 300ms and respects base cap.
+        assert_eq!(
+            capture_recover_delay(1, CAPTURE_RECOVER_DELAY),
+            Duration::from_millis(80)
+        );
+        assert_eq!(
+            capture_recover_delay(2, CAPTURE_RECOVER_DELAY),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            capture_recover_delay(3, CAPTURE_RECOVER_DELAY),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            capture_recover_delay(5, CAPTURE_RECOVER_DELAY),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            capture_recover_delay(1, Duration::from_millis(10)),
+            Duration::from_millis(10)
+        );
+
+        // 3. Static DXGI initial-frame bootstrap triggers ONLY when no first frame exists yet.
+        assert!(!dxgi_should_bootstrap_initial_frame(false, 0));
+        assert!(!dxgi_should_bootstrap_initial_frame(
+            false,
+            DXGI_STATIC_BOOTSTRAP_TIMEOUT_THRESHOLD - 1
+        ));
+        assert!(dxgi_should_bootstrap_initial_frame(
+            false,
+            DXGI_STATIC_BOOTSTRAP_TIMEOUT_THRESHOLD
+        ));
+        assert!(!dxgi_should_bootstrap_initial_frame(
+            true,
+            DXGI_STATIC_BOOTSTRAP_TIMEOUT_THRESHOLD + 50
+        ));
+
+        // 4. Target resolution state machine: strict no-leak -> virtual rebind -> physical fallback.
+        let primary = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY1".into(),
+            adapter_string: "Primary Physical".into(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: 2560,
+            height: 1440,
+            scale: 1,
+            refresh_hz: 144,
+        };
+        let virt_renumbered = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY3".into(),
+            adapter_string: "SudoMaker Virtual Display".into(),
+            is_primary: false,
+            is_virtual: true,
+            left: 2560,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            refresh_hz: 120,
+        };
+        // Strict window while DISPLAY2 is missing: returns None (never leaks DISPLAY1!).
+        assert_eq!(
+            resolve_target_monitor_from_list(
+                &[primary.clone(), virt_renumbered.clone()],
+                true,
+                Some(r"\\.\DISPLAY2"),
+                false,
+                false,
+            ),
+            None
+        );
+        // Rebind stage picks live renumbered DISPLAY3.
+        assert_eq!(
+            resolve_target_monitor_from_list(
+                &[primary.clone(), virt_renumbered],
+                true,
+                Some(r"\\.\DISPLAY2"),
+                true,
+                false,
+            ),
+            Some((r"\\.\DISPLAY3".to_string(), true))
+        );
+        // Physical fallback stage when all virtual displays vanished picks primary DISPLAY1.
+        assert_eq!(
+            resolve_target_monitor_from_list(
+                std::slice::from_ref(&primary),
+                true,
+                Some(r"\\.\DISPLAY2"),
+                true,
+                true,
+            ),
+            Some((r"\\.\DISPLAY1".to_string(), false))
+        );
+        assert_eq!(capture_target_fallback_stage(5, true, true), (false, false));
+        assert_eq!(
+            capture_target_fallback_stage(CAPTURE_TARGET_REBIND_ATTEMPT, true, true),
+            (true, false)
+        );
+        assert_eq!(
+            capture_target_fallback_stage(CAPTURE_PHYSICAL_FALLBACK_ATTEMPT, true, true),
+            (true, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_loop_recovers_from_dxgi_loss_rebinds_vdd_and_falls_back_to_physical() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        struct SwitchRecoveryPipeline {
+            phase: usize,
+            step: usize,
+            dev_name: String,
+            is_virtual: bool,
+            dims: (u16, u16),
+            gop_id: u32,
+            frame_id: u32,
+        }
+
+        impl CapturePipelineOps for SwitchRecoveryPipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                self.dims
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::H264
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                false
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                false
+            }
+            fn active_target_info(&self) -> (Option<String>, bool) {
+                (Some(self.dev_name.clone()), self.is_virtual)
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn poll_encoded_frame(
+                &mut self,
+                force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                self.step += 1;
+                if self.step == 1 {
+                    assert!(
+                        force_keyframe,
+                        "phase {} pipeline start/recovery must force an immediate IDR keyframe",
+                        self.phase
+                    );
+                    let payload = Bytes::from_static(b"\x00\x00\x00\x01\x65idr-frame");
+                    let header = make_video_header(
+                        &mut self.gop_id,
+                        &mut self.frame_id,
+                        (self.phase as u64) * 100_000,
+                        self.dims.0,
+                        self.dims.1,
+                        VideoCodec::H264,
+                        &payload,
+                    );
+                    return Ok(Some(EncodedVideoFrame {
+                        header,
+                        payload,
+                        encode_us: 100,
+                    }));
+                }
+                match self.phase {
+                    1 => anyhow::bail!(
+                        "DXGI_ERROR_DEVICE_REMOVED: virtual display reset during switch"
+                    ),
+                    2 => anyhow::bail!("DXGI_ERROR_NOT_FOUND: virtual display detached"),
+                    _ => Ok(None),
+                }
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let control = CaptureControl::new(60, 20_000, false);
+        let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(16);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let phase_counter = Arc::new(AtomicUsize::new(0));
+        let phase_bg = Arc::clone(&phase_counter);
+        let ctrl_bg = Arc::clone(&control);
+
+        let handle = std::thread::spawn(move || {
+            run_capture_loop_with_factory_and_events(
+                CaptureConfig {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    bitrate_kbps: 20_000,
+                    codec: VideoCodec::H264,
+                    prefer_virtual_display: true,
+                    hide_cursor: false,
+                },
+                CaptureExtras {
+                    target_device_name: Some(r"\\.\DISPLAY2".to_string()),
+                    ..CaptureExtras::default()
+                },
+                ctrl_bg,
+                video_tx,
+                None,
+                Some(event_tx),
+                Duration::from_secs(10),
+                Duration::from_millis(5),
+                move |_cfg, extras| {
+                    let cur = phase_bg.load(Ordering::SeqCst);
+                    match cur {
+                        0 => {
+                            // Initial start on DISPLAY2 succeeds.
+                            phase_bg.store(1, Ordering::SeqCst);
+                            Ok(SwitchRecoveryPipeline {
+                                phase: 1,
+                                step: 0,
+                                dev_name: r"\\.\DISPLAY2".to_string(),
+                                is_virtual: true,
+                                dims: (1920, 1080),
+                                gop_id: 0,
+                                frame_id: 0,
+                            })
+                        }
+                        1 => {
+                            // DISPLAY2 disappeared & renumbered to DISPLAY3; wait until rebind enabled!
+                            if !extras.allow_virtual_rebind {
+                                anyhow::bail!("no active target monitor found for capture");
+                            }
+                            phase_bg.store(2, Ordering::SeqCst);
+                            Ok(SwitchRecoveryPipeline {
+                                phase: 2,
+                                step: 0,
+                                dev_name: r"\\.\DISPLAY3".to_string(),
+                                is_virtual: true,
+                                dims: (1260, 2800),
+                                gop_id: 0,
+                                frame_id: 0,
+                            })
+                        }
+                        _ => {
+                            // All virtual displays gone; wait until physical fallback enabled!
+                            if !extras.allow_physical_fallback {
+                                anyhow::bail!("no active target monitor found for capture");
+                            }
+                            phase_bg.store(3, Ordering::SeqCst);
+                            Ok(SwitchRecoveryPipeline {
+                                phase: 3,
+                                step: 0,
+                                dev_name: r"\\.\DISPLAY1".to_string(),
+                                is_virtual: false,
+                                dims: (2560, 1440),
+                                gop_id: 0,
+                                frame_id: 0,
+                            })
+                        }
+                    }
+                },
+            );
+        });
+
+        let mut idrs = Vec::new();
+        for _ in 0..3 {
+            let f = tokio::time::timeout(Duration::from_secs(10), video_rx.recv())
+                .await
+                .expect("recovered IDR timeout")
+                .expect("video channel stayed open");
+            assert!(f.header.is_keyframe());
+            idrs.push(f);
+        }
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .expect("rebind event timeout")
+            .expect("rebind event");
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .expect("fallback event timeout")
+            .expect("fallback event");
+
+        control.stop();
+        handle.join().expect("capture loop exits cleanly");
+
+        // Monotonic GOP & frame IDs across every display-switch/recovery transition!
+        assert_eq!((idrs[0].header.gop_id, idrs[0].header.frame_id), (1, 1));
+        assert_eq!((idrs[0].header.width, idrs[0].header.height), (1920, 1080));
+        assert_eq!((idrs[1].header.gop_id, idrs[1].header.frame_id), (2, 2));
+        assert_eq!((idrs[1].header.width, idrs[1].header.height), (1260, 2800));
+        assert_eq!((idrs[2].header.gop_id, idrs[2].header.frame_id), (3, 3));
+        assert_eq!((idrs[2].header.width, idrs[2].header.height), (2560, 1440));
+
+        assert_eq!(
+            ev1,
+            CaptureTargetEvent::ReboundVirtual {
+                device_name: r"\\.\DISPLAY3".to_string(),
+                width: 1260,
+                height: 2800,
+            }
+        );
+        assert!(matches!(
+            ev2,
+            CaptureTargetEvent::FallbackPhysical {
+                device_name: Some(ref dev),
+                width: 2560,
+                height: 1440,
+                ..
+            } if dev == r"\\.\DISPLAY1"
+        ));
     }
 }

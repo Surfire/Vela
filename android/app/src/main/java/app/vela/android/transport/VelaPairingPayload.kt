@@ -19,9 +19,11 @@ data class VelaPairingPayload(
     val p2pEndpointId: String = "",
     val hostOs: String = "",
     val pairingToken: String = "",
+    val ipv6Ip: String = "",
     val ips: List<String> = listOfNotNull(
         lanIp.takeIf { it.isNotBlank() },
-        tailscaleIp.takeIf { it.isNotBlank() && it != lanIp }
+        ipv6Ip.takeIf { it.isNotBlank() && it != lanIp },
+        tailscaleIp.takeIf { it.isNotBlank() && it != lanIp && it != ipv6Ip }
     )
 ) {
     companion object {
@@ -52,6 +54,7 @@ data class VelaPairingPayload(
 
                 val rawLanIp = obj.optNoWhitespaceString("lan") ?: return null
                 val rawTsIp = obj.optNoWhitespaceString("ts") ?: return null
+                val rawIpv6Ip = obj.optNoWhitespaceString("ipv6") ?: return null
                 val parsedIps = obj.optCleanStringList("ips") ?: return null
                 val fpRaw = obj.optCleanString("fp") ?: return null
                 val p2pEndpointId = obj.optNoWhitespaceString("p2p") ?: return null
@@ -69,6 +72,7 @@ data class VelaPairingPayload(
                 if (port !in 1..65535) return null
                 if (rawLanIp.any { it.isWhitespace() } ||
                     rawTsIp.any { it.isWhitespace() } ||
+                    rawIpv6Ip.any { it.isWhitespace() } ||
                     p2pEndpointId.any { it.isWhitespace() } ||
                     pairingToken.any { it.isWhitespace() }
                 ) return null
@@ -76,29 +80,39 @@ data class VelaPairingPayload(
 
                 var lanIp = rawLanIp
                 var tailscaleIp = rawTsIp
+                var ipv6Ip = if (rawIpv6Ip.isNotEmpty()) {
+                    ConnectionPathClassifier.normalizeGlobalUnicastIpv6(rawIpv6Ip) ?: rawIpv6Ip
+                } else {
+                    ""
+                }
                 for (ip in parsedIps) {
-                    val isTailscale = ConnectionPathClassifier.classify(ip) == ConnectionPathKind.TAILSCALE_DIRECT
-                    if (isTailscale) {
+                    val normalizedV6 = ConnectionPathClassifier.normalizeGlobalUnicastIpv6(ip)
+                    if (normalizedV6 != null) {
+                        if (ipv6Ip.isEmpty()) ipv6Ip = normalizedV6
+                    } else if (ConnectionPathClassifier.classify(ip) == ConnectionPathKind.TAILSCALE_DIRECT) {
                         if (tailscaleIp.isEmpty()) tailscaleIp = ip
                     } else {
                         if (lanIp.isEmpty()) lanIp = ip
                     }
                 }
                 if (lanIp.isNotEmpty() && tailscaleIp.isEmpty()) {
-                    val secondary = parsedIps.firstOrNull { it != lanIp }
+                    val secondary = parsedIps.firstOrNull {
+                        it != lanIp && ConnectionPathClassifier.normalizeGlobalUnicastIpv6(it) == null
+                    }
                     if (secondary != null) {
                         tailscaleIp = secondary
                     }
                 }
 
-                val normalizedIps = ArrayList<String>(parsedIps.size + 2)
+                val normalizedIps = ArrayList<String>(parsedIps.size + 3)
                 for (ip in parsedIps) {
                     if (ip !in normalizedIps) normalizedIps.add(ip)
                 }
                 if (lanIp.isNotEmpty() && lanIp !in normalizedIps) normalizedIps.add(lanIp)
+                if (ipv6Ip.isNotEmpty() && ipv6Ip !in normalizedIps) normalizedIps.add(ipv6Ip)
                 if (tailscaleIp.isNotEmpty() && tailscaleIp !in normalizedIps) normalizedIps.add(tailscaleIp)
 
-                if (lanIp.isEmpty() && tailscaleIp.isEmpty() && p2pEndpointId.isEmpty() && normalizedIps.isEmpty()) {
+                if (lanIp.isEmpty() && tailscaleIp.isEmpty() && ipv6Ip.isEmpty() && p2pEndpointId.isEmpty() && normalizedIps.isEmpty()) {
                     return null
                 }
 
@@ -111,6 +125,7 @@ data class VelaPairingPayload(
                     p2pEndpointId = p2pEndpointId,
                     hostOs = hostOs,
                     pairingToken = pairingToken,
+                    ipv6Ip = ipv6Ip,
                     ips = normalizedIps
                 )
             } catch (_: Throwable) {

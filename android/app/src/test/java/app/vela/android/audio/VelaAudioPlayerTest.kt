@@ -547,7 +547,7 @@ class VelaAudioPlayerTest {
             // Queue Host A frames (seq = 80..81, below prime threshold) then switch hosts via resetStream()
             player.enqueueFrame(seq = 80, ptsUs = 1_600_000L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_PCM16, payload = hostAPcm)
             player.resetStream()
-            assertTrue("resetStream() must invoke pauseAndFlush()", pauseFlushes.get() >= 1)
+            assertEquals("Unplayed track must not trigger redundant synchronous flush on resetStream()", 0, pauseFlushes.get())
 
             // Queue Host B frames starting at seq = 0, pts = 0
             nowMs.set(100L)
@@ -907,5 +907,77 @@ class VelaAudioPlayerTest {
         assertTrue(sink.ensurePlaying())
         assertFalse("Bridge must always be unmuted after final ensurePlaying()", bridgeMuted.get())
         sink.release()
+    }
+
+    @Test
+    fun micCaptureTeardownCallsAudioRecordStopAndReleaseAtMostOnce() {
+        val enteredRead = CountDownLatch(1)
+        val unblockRead = CountDownLatch(1)
+        val releasedLatch = CountDownLatch(1)
+        val stopCalls = AtomicInteger(0)
+        val releaseCalls = AtomicInteger(0)
+        val stopExec = Executors.newSingleThreadExecutor()
+        try {
+            val backend = object : MicCaptureBackend {
+                override fun createAudioInput(sampleRate: Int): MicAudioInput = object : MicAudioInput {
+                    override fun startRecording() {}
+                    override fun read(buffer: ByteArray, offset: Int, size: Int): Int {
+                        enteredRead.countDown()
+                        unblockRead.await(2, TimeUnit.SECONDS)
+                        return -3
+                    }
+                    override fun stop() {
+                        stopCalls.incrementAndGet()
+                        unblockRead.countDown()
+                    }
+                    override fun release() {
+                        releaseCalls.incrementAndGet()
+                        unblockRead.countDown()
+                        releasedLatch.countDown()
+                    }
+                }
+                override fun createOpusEncoder(sampleRate: Int, channels: Int): MicOpusEncoder = object : MicOpusEncoder {
+                    override fun encodeAndDrain(pcmFrame: ByteArray, ptsUs: Long, onEncoded: (Long, ByteArray) -> Unit) {}
+                    override fun release() {}
+                }
+            }
+
+            val mic = VelaMicCapture(
+                onEncodedPacket = { _, _, _, _, _ -> true },
+                backend = backend,
+                stopExecutor = stopExec
+            )
+            assertTrue(mic.start())
+            assertTrue(enteredRead.await(2, TimeUnit.SECONDS))
+
+            // Repeated stop() calls during teardown must never produce 4x duplicate AudioRecord.stop()!
+            repeat(4) { mic.stop() }
+            assertTrue(releasedLatch.await(2, TimeUnit.SECONDS))
+            // Drain stopExec deterministically without wall-clock sleeps.
+            val drained = CountDownLatch(1)
+            stopExec.execute { drained.countDown() }
+            assertTrue(drained.await(2, TimeUnit.SECONDS))
+
+            assertEquals("AudioRecord.stop() must be called at most ONCE", 1, stopCalls.get())
+            assertEquals("AudioRecord.release() must be called at most ONCE", 1, releaseCalls.get())
+
+            // Direct IdempotentMicAudioInput check: stopping before startRecording() must NOT call delegate.stop().
+            val neverStartedStops = AtomicInteger(0)
+            val neverStartedReleases = AtomicInteger(0)
+            val wrapper = IdempotentMicAudioInput(object : MicAudioInput {
+                override fun startRecording() {}
+                override fun read(buffer: ByteArray, offset: Int, size: Int): Int = 0
+                override fun stop() { neverStartedStops.incrementAndGet() }
+                override fun release() { neverStartedReleases.incrementAndGet() }
+            })
+            wrapper.stop()
+            wrapper.stop()
+            wrapper.release()
+            wrapper.release()
+            assertEquals(0, neverStartedStops.get())
+            assertEquals(1, neverStartedReleases.get())
+        } finally {
+            stopExec.shutdownNow()
+        }
     }
 }

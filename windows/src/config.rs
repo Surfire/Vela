@@ -600,11 +600,25 @@ pub fn open_log_file_hardened(dir: &Path, filename: &str) -> Result<fs::File> {
 }
 
 /// Maximum attempts for Windows `MoveFileExW` atomic replacement when a concurrent reader (e.g.
-/// companion tray UI polling `service-state.json`) briefly holds an open handle.
-pub const ATOMIC_REPLACE_MAX_ATTEMPTS: usize = 5;
+/// companion tray UI polling `service-state.json` or Defender scanning a fresh temp file) briefly
+/// holds an open handle.
+pub const ATOMIC_REPLACE_MAX_ATTEMPTS: usize = 8;
 
-/// Backoff between transient Windows `MoveFileExW` atomic-replace retries.
+/// Base backoff step between transient Windows `MoveFileExW` atomic-replace retries.
 pub const ATOMIC_REPLACE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Linear progressive backoff for transient `MoveFileExW` retries (`10ms * attempt`, capped at
+/// `80ms`; `0ms` overhead on the normal first-attempt success path, up to `~280ms` worst case).
+pub const fn atomic_replace_backoff_delay(attempt: usize) -> std::time::Duration {
+    let mult = if attempt == 0 {
+        1
+    } else if attempt > 8 {
+        8
+    } else {
+        attempt as u64
+    };
+    std::time::Duration::from_millis(10 * mult)
+}
 
 /// Returns `true` when a raw Windows `HRESULT` represents transient `ERROR_ACCESS_DENIED`
 /// (`0x8007_0005`) or `ERROR_SHARING_VIOLATION` (`0x8007_0020`, Win32 error 32).
@@ -1341,7 +1355,7 @@ mod windows_security {
                 )
             },
             |err| super::is_transient_win32_replace_hresult(err.code().0 as u32),
-            |_| std::thread::sleep(super::ATOMIC_REPLACE_RETRY_DELAY),
+            |attempt| std::thread::sleep(super::atomic_replace_backoff_delay(attempt)),
         )
         .with_context(|| {
             format!(
@@ -2159,6 +2173,20 @@ mod tests {
         assert_eq!(res3, Err(0x8007_0002));
         assert_eq!(attempts3, 1);
         assert_eq!(sleeps3, 0);
+
+        // 4. Progressive backoff scales linearly from 10ms up to 80ms cap.
+        assert_eq!(
+            atomic_replace_backoff_delay(1),
+            std::time::Duration::from_millis(10)
+        );
+        assert_eq!(
+            atomic_replace_backoff_delay(4),
+            std::time::Duration::from_millis(40)
+        );
+        assert_eq!(
+            atomic_replace_backoff_delay(99),
+            std::time::Duration::from_millis(80)
+        );
     }
 
     #[test]

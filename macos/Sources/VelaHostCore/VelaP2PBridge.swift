@@ -1,4 +1,5 @@
 import CVelaCore
+import Darwin
 import Foundation
 
 /// Configuration for starting the Vela QUIC + optional P2P server.
@@ -28,12 +29,48 @@ public struct VelaServerStartConfig: Sendable, Equatable {
 /// Compiles and passes 100% against Wave 1 `vela_ffi.h`; after `core-p2p` merges,
 /// only the 4 marked hook bodies in this file need to be flipped to the new C symbols.
 public final class VelaP2PBridge: @unchecked Sendable {
+    private struct DirectEndpointsPayload: Encodable {
+        let type: String
+        let lan_ipv4: String
+        let tailscale_ip: String
+        let global_ipv6s: [String]
+        let port: UInt16
+    }
+
     private let lock = NSLock()
     private var _endpointId: String = ""
     private var _downloadDir: String = VelaP2PBridge.defaultDownloadDirectoryURL.path
     private var _lastStartConfig: VelaServerStartConfig?
+    private var _lastDirectEndpointsJSON: String = ""
+    internal var setDirectEndpointsOverrideForTest: (@Sendable (String) -> Bool)?
 
     public init() {}
+
+    /// Encodes the live host direct endpoints payload accepted by `vela_server_set_direct_endpoints`
+    /// (`{"type":"host_direct_endpoints","lan_ipv4":"...","tailscale_ip":"...","global_ipv6s":[...],"port":47890}`).
+    public static func encodeDirectEndpointsJSON(
+        lanIpv4: String,
+        tailscaleIp: String,
+        globalIpv6s: [String],
+        port: UInt16
+    ) -> String {
+        let payload = DirectEndpointsPayload(
+            type: "host_direct_endpoints",
+            lan_ipv4: lanIpv4.trimmingCharacters(in: .whitespacesAndNewlines),
+            tailscale_ip: tailscaleIp.trimmingCharacters(in: .whitespacesAndNewlines),
+            global_ipv6s: globalIpv6s
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty },
+            port: port
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        guard let data = try? encoder.encode(payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return #"{"global_ipv6s":[],"lan_ipv4":"","port":\#(port),"tailscale_ip":"","type":"host_direct_endpoints"}"#
+        }
+        return json
+    }
 
     /// Default safe directory for incoming files from mobile clients (`~/Downloads/Vela/`).
     public static var defaultDownloadDirectoryURL: URL {
@@ -77,6 +114,32 @@ public final class VelaP2PBridge: @unchecked Sendable {
     /// Most recent server start configuration passed to `startServerEx`.
     public var lastStartConfig: VelaServerStartConfig? {
         lock.withLock { _lastStartConfig }
+    }
+
+    /// Most recent direct endpoints JSON published via `setDirectEndpoints`.
+    public var lastDirectEndpointsJSON: String {
+        lock.withLock { _lastDirectEndpointsJSON }
+    }
+
+    /// Publishes live host direct endpoints (LAN IPv4, Tailscale IP, Global IPv6s, UDP port)
+    /// directly via `CVelaCore`'s `vela_server_set_direct_endpoints` FFI symbol so release builds
+    /// never strip the static archive symbol.
+    @discardableResult
+    public func setDirectEndpoints(handle: OpaquePointer?, json: String) -> Bool {
+        let testOverride: (@Sendable (String) -> Bool)? = lock.withLock {
+            _lastDirectEndpointsJSON = json
+            return setDirectEndpointsOverrideForTest
+        }
+        if let testOverride {
+            return testOverride(json)
+        }
+        guard let handle else {
+            return false
+        }
+        let bytes = Array(json.utf8)
+        return bytes.withUnsafeBufferPointer { buf in
+            vela_server_set_direct_endpoints(handle, buf.baseAddress, buf.count)
+        }
     }
 
     // MARK: - Hook 1: startServerEx

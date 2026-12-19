@@ -6,8 +6,57 @@ import android.view.Choreographer
 import android.view.MotionEvent
 import app.vela.android.video.VideoViewportRect
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.pow
+
+/**
+ * Pure JVM-testable time-adaptive EMA velocity filter eliminating Android touch `dt` jitter
+ * spikes (e.g. alternating 4ms/8ms/12ms samples) before mapping finger velocity onto the
+ * nonlinear pointer acceleration S-curve.
+ */
+internal class TouchpadVelocityFilter(
+    private val tauMs: Float = DEFAULT_TAU_MS,
+    private val maxGapResetMs: Long = MAX_GAP_RESET_MS
+) {
+    private var initialized = false
+    private var smoothedVelocityDpPerSec = 0f
+    private var lastSampleTimeMs = Long.MIN_VALUE
+
+    fun reset() {
+        initialized = false
+        smoothedVelocityDpPerSec = 0f
+        lastSampleTimeMs = Long.MIN_VALUE
+    }
+
+    fun filter(distDp: Float, dtMs: Long, eventTimeMs: Long = Long.MIN_VALUE): Float {
+        if (!distDp.isFinite() || distDp <= 0f) {
+            return smoothedVelocityDpPerSec
+        }
+        val clampedDtMs = dtMs.coerceIn(TouchpadPhysics.MIN_DT_MS, TouchpadPhysics.MAX_DT_MS)
+        val rawVel = distDp / (clampedDtMs / 1000f)
+        val gapExpired = eventTimeMs != Long.MIN_VALUE &&
+            lastSampleTimeMs != Long.MIN_VALUE &&
+            (eventTimeMs - lastSampleTimeMs) > maxGapResetMs
+        if (!initialized || gapExpired) {
+            smoothedVelocityDpPerSec = rawVel
+            initialized = true
+        } else {
+            val alpha = (1.0 - exp(-clampedDtMs.toDouble() / tauMs.toDouble())).toFloat()
+                .coerceIn(0.05f, 1f)
+            smoothedVelocityDpPerSec += (rawVel - smoothedVelocityDpPerSec) * alpha
+        }
+        if (eventTimeMs != Long.MIN_VALUE) {
+            lastSampleTimeMs = eventTimeMs
+        }
+        return smoothedVelocityDpPerSec
+    }
+
+    companion object {
+        const val DEFAULT_TAU_MS: Float = 22f
+        const val MAX_GAP_RESET_MS: Long = 80L
+    }
+}
 
 /**
  * Pure JVM-testable DPI & frame-time (`dt`) normalized trackpad physics.
@@ -16,6 +65,7 @@ import kotlin.math.pow
  */
 internal object TouchpadPhysics {
     const val TOUCH_SLOP_DP = 6f
+    const val POINTER_MOVE_SLOP_DP = 3.0f
     const val TAP_DRAG_SLOP_DP = 24f
     const val SCROLL_DEADZONE_DP = 1.5f
     const val SCROLL_BASE_SCALE = 1.4f
@@ -24,7 +74,7 @@ internal object TouchpadPhysics {
     const val MAX_GAIN = 2.35f
     const val SLOW_VELOCITY_DP_PER_SEC = 80f
     const val FAST_VELOCITY_DP_PER_SEC = 700f
-    const val MIN_DT_MS = 2L
+    const val MIN_DT_MS = 4L
     const val MAX_DT_MS = 50L
     const val MOMENTUM_BASE_DECAY_PER_16MS = 0.90
 
@@ -32,6 +82,8 @@ internal object TouchpadPhysics {
         if (density.isFinite() && density > 0.25f) density else 1f
 
     fun touchSlopPx(density: Float): Float = TOUCH_SLOP_DP * safeDensity(density)
+
+    fun pointerMoveSlopPx(density: Float): Float = POINTER_MOVE_SLOP_DP * safeDensity(density)
 
     fun tapDragSlopPx(density: Float): Float = TAP_DRAG_SLOP_DP * safeDensity(density)
 
@@ -48,6 +100,20 @@ internal object TouchpadPhysics {
             (FAST_VELOCITY_DP_PER_SEC - SLOW_VELOCITY_DP_PER_SEC)).coerceIn(0f, 1f)
         val smooth = t * t * (3f - 2f * t)
         return MIN_GAIN + (MAX_GAIN - MIN_GAIN) * smooth
+    }
+
+    /**
+     * Allocation-free scale factor mapped from a pre-filtered physical velocity (`dp/s`).
+     */
+    fun computePointerScaleForVelocity(
+        velocityDpPerSec: Float,
+        density: Float,
+        pointerSpeed: Float = TouchpadTuningConfig.DEFAULT_SPEED
+    ): Float {
+        val d = safeDensity(density)
+        val gain = computeGainForVelocity(velocityDpPerSec)
+        val speed = TouchpadTuningConfig.sanitizeSpeed(pointerSpeed)
+        return (REFERENCE_DENSITY / d) * gain * speed
     }
 
     /**
@@ -68,9 +134,7 @@ internal object TouchpadPhysics {
         val clampedDtMs = dtMs.coerceIn(MIN_DT_MS, MAX_DT_MS)
         val distDp = hypot(dxPx.toDouble(), dyPx.toDouble()).toFloat() / d
         val velocityDpPerSec = distDp / (clampedDtMs / 1000f)
-        val gain = computeGainForVelocity(velocityDpPerSec)
-        val speed = TouchpadTuningConfig.sanitizeSpeed(pointerSpeed)
-        return (REFERENCE_DENSITY / d) * gain * speed
+        return computePointerScaleForVelocity(velocityDpPerSec, d, pointerSpeed)
     }
 
     /**
@@ -759,6 +823,8 @@ class TouchpadGestureEngine internal constructor(
     private val twoFingerBackForward = TwoFingerBackForwardClassifier(safeDensity)
     private val romConflictDetector = ThreeFingerRomConflictDetector()
     private val palmGuard = StylusPalmRejectionGuard()
+    private val pointerVelocityFilter = TouchpadVelocityFilter()
+    private var pointerMoveActive = false
 
     // Pre-allocated scratch buffers for zero-allocation hot-path touch processing
     private val scratchX = FloatArray(MAX_TRACKED_POINTERS)
@@ -1158,6 +1224,7 @@ class TouchpadGestureEngine internal constructor(
         }
 
         val touchSlopPx = TouchpadPhysics.touchSlopPx(safeDensity)
+        val pointerMoveSlopPx = TouchpadPhysics.pointerMoveSlopPx(safeDensity)
         val tapDragSlopPx = TouchpadPhysics.tapDragSlopPx(safeDensity)
         val scrollDeadzonePx = TouchpadPhysics.scrollDeadzonePx(safeDensity)
 
@@ -1197,6 +1264,8 @@ class TouchpadGestureEngine internal constructor(
                 lastMoveTimeMs = eventTimeMs
                 maxPointerCount = 1
                 movedBeyondSlop = false
+                pointerMoveActive = false
+                pointerVelocityFilter.reset()
                 longPressConsumed = false
                 scrollGestureBegun = false
                 threeFingerTriggeredInGesture = false
@@ -1272,6 +1341,8 @@ class TouchpadGestureEngine internal constructor(
             MotionEvent.ACTION_POINTER_DOWN -> {
                 cancelLongPress()
                 tapDragArmed = false
+                pointerVelocityFilter.reset()
+                pointerMoveActive = false
 
                 // Preset 2 (CHORDED_MODIFIER): 2nd finger landing while Finger 1 is haptic-armed.
                 if (tuningConfig.preset == GesturePreset.CHORDED_MODIFIER && modifierArmed) {
@@ -1505,15 +1576,17 @@ class TouchpadGestureEngine internal constructor(
                                     onHapticEvent(TouchpadHapticKind.DRAG_LOCK_ENGAGE)
                                     sendRemoteLeftDown(downNx, downNy, useCurrentPos = true)
                                 }
-                                val scale = TouchpadPhysics.computePointerScale(
-                                    dxPx = dx,
-                                    dyPx = dy,
-                                    dtMs = dtMs,
-                                    density = safeDensity,
-                                    pointerSpeed = tuningConfig.pointerSpeed
-                                )
-                                if (scale != 0f) {
-                                    onMoveDelta(dx * scale, dy * scale)
+                                if (dx != 0f || dy != 0f) {
+                                    val distDp = hypot(dx.toDouble(), dy.toDouble()).toFloat() / safeDensity
+                                    val smoothedVel = pointerVelocityFilter.filter(distDp, dtMs, eventTimeMs)
+                                    val scale = TouchpadPhysics.computePointerScaleForVelocity(
+                                        velocityDpPerSec = smoothedVel,
+                                        density = safeDensity,
+                                        pointerSpeed = tuningConfig.pointerSpeed
+                                    )
+                                    if (scale != 0f) {
+                                        onMoveDelta(dx * scale, dy * scale)
+                                    }
                                 }
                             }
                             secLastX = sx
@@ -1548,10 +1621,10 @@ class TouchpadGestureEngine internal constructor(
                                     threeFingerTriggeredInGesture = true
                                     romConflictDetector.recordThreeFingerSuccess()
                                 }
-                                val scale = TouchpadPhysics.computePointerScale(
-                                    dxPx = dx,
-                                    dyPx = dy,
-                                    dtMs = dtMs,
+                                val distDp = hypot(dx.toDouble(), dy.toDouble()).toFloat() / safeDensity
+                                val smoothedVel = pointerVelocityFilter.filter(distDp, dtMs, eventTimeMs)
+                                val scale = TouchpadPhysics.computePointerScaleForVelocity(
+                                    velocityDpPerSec = smoothedVel,
                                     density = safeDensity,
                                     pointerSpeed = tuningConfig.pointerSpeed
                                 )
@@ -1684,41 +1757,44 @@ class TouchpadGestureEngine internal constructor(
                         movedBeyondSlop = true
                         cancelLongPress()
                     }
-                    if (movedBeyondSlop) {
-                        if (isDirectMode()) {
-                            if (!isDragging) {
-                                isDragging = true
-                                dragLockOrigin = DragOrigin.NONE
-                                sendRemoteLeftDown(downNx, downNy, useCurrentPos = false)
-                            }
-                            val (nx, ny) = viewport.mapTouchToNormalized(x0, y0)
-                            onMoveAbsolute(nx, ny)
-                        } else {
-                            if (tuningConfig.preset == GesturePreset.CHORDED_MODIFIER && modifierArmed) {
-                                if (!chordedSecondaryUsed) {
-                                    clearModifierAnchor()
-                                    isDragging = true
-                                    dragLockOrigin = DragOrigin.SINGLE_FINGER
-                                    onHapticEvent(TouchpadHapticKind.DRAG_LOCK_ENGAGE)
-                                    sendRemoteLeftDown(downNx, downNy, useCurrentPos = true)
-                                } else {
-                                    lastX = x0
-                                    lastY = y0
-                                    lastMoveTimeMs = eventTimeMs
-                                    return true
-                                }
-                            }
-                            if (tapDragArmed && !isDragging) {
-                                tapDragArmed = false
+                    if (!isDirectMode() && totalDist > pointerMoveSlopPx) {
+                        pointerMoveActive = true
+                    }
+                    if (movedBeyondSlop && isDirectMode()) {
+                        if (!isDragging) {
+                            isDragging = true
+                            dragLockOrigin = DragOrigin.NONE
+                            sendRemoteLeftDown(downNx, downNy, useCurrentPos = false)
+                        }
+                        val (nx, ny) = viewport.mapTouchToNormalized(x0, y0)
+                        onMoveAbsolute(nx, ny)
+                    } else if (!isDirectMode() && (movedBeyondSlop || pointerMoveActive)) {
+                        if (movedBeyondSlop && tuningConfig.preset == GesturePreset.CHORDED_MODIFIER && modifierArmed) {
+                            if (!chordedSecondaryUsed) {
+                                clearModifierAnchor()
                                 isDragging = true
                                 dragLockOrigin = DragOrigin.SINGLE_FINGER
                                 onHapticEvent(TouchpadHapticKind.DRAG_LOCK_ENGAGE)
                                 sendRemoteLeftDown(downNx, downNy, useCurrentPos = true)
+                            } else {
+                                lastX = x0
+                                lastY = y0
+                                lastMoveTimeMs = eventTimeMs
+                                return true
                             }
-                            val scale = TouchpadPhysics.computePointerScale(
-                                dxPx = dx,
-                                dyPx = dy,
-                                dtMs = dtMs,
+                        }
+                        if (movedBeyondSlop && tapDragArmed && !isDragging) {
+                            tapDragArmed = false
+                            isDragging = true
+                            dragLockOrigin = DragOrigin.SINGLE_FINGER
+                            onHapticEvent(TouchpadHapticKind.DRAG_LOCK_ENGAGE)
+                            sendRemoteLeftDown(downNx, downNy, useCurrentPos = true)
+                        }
+                        if (dx != 0f || dy != 0f) {
+                            val distDp = hypot(dx.toDouble(), dy.toDouble()).toFloat() / safeDensity
+                            val smoothedVel = pointerVelocityFilter.filter(distDp, dtMs, eventTimeMs)
+                            val scale = TouchpadPhysics.computePointerScaleForVelocity(
+                                velocityDpPerSec = smoothedVel,
                                 density = safeDensity,
                                 pointerSpeed = tuningConfig.pointerSpeed
                             )
@@ -2010,6 +2086,8 @@ class TouchpadGestureEngine internal constructor(
         tapDragArmed = false
         longPressConsumed = false
         palmSuppressedGesture = false
+        pointerMoveActive = false
+        pointerVelocityFilter.reset()
         threeFingerTriggeredInGesture = false
         threeFingerTapCandidate = false
         threeFingerDragActive = false

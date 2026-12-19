@@ -446,6 +446,60 @@ pub fn uninstall_service() -> Result<()> {
     }
 }
 
+/// Elevates the current Windows Host process (`--session-agent`, interactive host, or headless
+/// host — never the passive companion viewer UI) to `HIGH_PRIORITY_CLASS` (13, never `REALTIME`)
+/// and disables Windows 11 EcoQoS + background timer-resolution throttling so high-priority 3D
+/// game threads (`Highest=10`) cannot starve capture, QUIC I/O, or input injection.
+pub fn elevate_host_process_priority() {
+    #[cfg(windows)]
+    {
+        windows_impl::elevate_host_process_priority_win32();
+    }
+}
+
+/// Elevates the current Tokio runtime worker thread (`THREAD_PRIORITY_ABOVE_NORMAL`, effective
+/// priority `14` under `HIGH_PRIORITY_CLASS`) so QUIC packet processing and keyboard/mouse/gamepad
+/// input injection stay responsive under 99% CPU/GPU game loads without reaching `TimeCritical=15`.
+pub fn elevate_realtime_io_thread_priority() {
+    #[cfg(windows)]
+    {
+        windows_impl::elevate_realtime_io_thread_priority_win32();
+    }
+}
+
+/// RAII thread-priority guard for the real-time DXGI capture & NVENC encoding thread.
+///
+/// Registers the thread with Windows MMCSS (`"Capture"` via `AvSetMmThreadCharacteristicsW`,
+/// reverting on `Drop`), falling back to `THREAD_PRIORITY_ABOVE_NORMAL` when MMCSS is unavailable.
+pub struct CaptureThreadPriorityGuard {
+    #[cfg(windows)]
+    mmcss_handle: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+impl CaptureThreadPriorityGuard {
+    pub fn enter() -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                mmcss_handle: windows_impl::enter_capture_thread_priority_win32(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CaptureThreadPriorityGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.mmcss_handle.take() {
+            windows_impl::leave_capture_thread_priority_win32(handle);
+        }
+    }
+}
+
 /// Connects to the Windows Service Control Manager via `StartServiceCtrlDispatcherW` and runs
 /// the `VelaHostService` Session 0 supervisor loop until stopped.
 pub fn run_windows_service() -> Result<()> {
@@ -516,9 +570,14 @@ mod windows_impl {
         SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     };
     use windows::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, GetCurrentProcess,
-        GetCurrentProcessId, NORMAL_PRIORITY_CLASS, OpenProcessToken, PROCESS_INFORMATION,
-        ResetEvent, STARTUPINFOW, SetEvent, TerminateProcess, WaitForSingleObject,
+        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CREATE_NO_WINDOW,
+        CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
+        GetCurrentThread, GetExitCodeProcess, HIGH_PRIORITY_CLASS, OpenProcessToken,
+        PROCESS_INFORMATION, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, ResetEvent, STARTUPINFOW, SetEvent,
+        SetPriorityClass, SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        TerminateProcess, WaitForSingleObject,
     };
     use windows::core::{HRESULT, PCWSTR, PWSTR};
 
@@ -758,6 +817,84 @@ mod windows_impl {
             let _ = CloseHandle(h);
         }
         ok
+    }
+
+    pub fn elevate_host_process_priority_win32() {
+        let proc_handle = unsafe { GetCurrentProcess() };
+        let high_ok = unsafe { SetPriorityClass(proc_handle, HIGH_PRIORITY_CLASS) }.is_ok();
+
+        // Disable Windows 11 EcoQoS (`EXECUTION_SPEED`) and background timer-resolution throttling
+        // (`IGNORE_TIMER_RESOLUTION`) so windowless `--session-agent` processes retain sub-ms
+        // `CreateWaitableTimerExW` pacing and full CPU scheduling under 3D game load.
+        let full_mask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        let full_state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: full_mask,
+            StateMask: 0,
+        };
+        let (eco_disabled, timer_throttle_disabled) = if unsafe {
+            SetProcessInformation(
+                proc_handle,
+                ProcessPowerThrottling,
+                (&full_state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        }
+        .is_ok()
+        {
+            (true, true)
+        } else {
+            let eco_only = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask: 0,
+            };
+            let eco_ok = unsafe {
+                SetProcessInformation(
+                    proc_handle,
+                    ProcessPowerThrottling,
+                    (&eco_only as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                    std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                )
+            }
+            .is_ok();
+            (eco_ok, false)
+        };
+
+        info!(
+            "Host process scheduling configured (high_priority={high_ok}, eco_qos_disabled={eco_disabled}, timer_throttling_disabled={timer_throttle_disabled})"
+        );
+    }
+
+    pub fn elevate_realtime_io_thread_priority_win32() {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+
+    pub fn enter_capture_thread_priority_win32() -> Option<HANDLE> {
+        let task_name = to_wide_null("Capture");
+        let mut task_index: u32 = 0;
+        if let Ok(handle) = unsafe {
+            AvSetMmThreadCharacteristicsW(PCWSTR::from_raw(task_name.as_ptr()), &mut task_index)
+        } && !handle.is_invalid()
+        {
+            return Some(handle);
+        }
+        // Fallback when MMCSS (`avrt.dll`) is unavailable (e.g. headless Windows Server).
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+        None
+    }
+
+    pub fn leave_capture_thread_priority_win32(handle: HANDLE) {
+        if !handle.is_invalid() {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(handle);
+            }
+        }
     }
 
     pub fn is_running_as_system_win32() -> bool {
@@ -1319,7 +1456,7 @@ mod windows_impl {
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
-        let creation_flags = CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS;
+        let creation_flags = CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS;
 
         unsafe {
             CreateProcessAsUserW(
@@ -1354,12 +1491,34 @@ mod windows_impl {
 
     fn terminate_child(child: &mut Option<(u32, HandleGuard, HandleGuard)>) {
         if let Some((sid, handle, stop_event)) = child.take() {
-            info!("Requesting graceful shutdown of session agent for Windows session {sid}");
             unsafe {
+                if WaitForSingleObject(handle.0, 0) == WAIT_OBJECT_0 {
+                    let mut exit_code: u32 = 0;
+                    let _ = GetExitCodeProcess(handle.0, &mut exit_code);
+                    if exit_code == 0 {
+                        info!(
+                            "Session agent for Windows session {sid} had already exited (exit_code=0)"
+                        );
+                    } else {
+                        error!(
+                            "Session agent for Windows session {sid} terminated unexpectedly (exit_code=0x{exit_code:08X})"
+                        );
+                    }
+                    return;
+                }
+                info!("Requesting graceful shutdown of session agent for Windows session {sid}");
                 let _ = SetEvent(stop_event.0);
                 let wait = WaitForSingleObject(handle.0, SESSION_AGENT_GRACEFUL_SHUTDOWN_MS);
                 if wait == WAIT_OBJECT_0 {
-                    info!("Session agent for Windows session {sid} exited cleanly");
+                    let mut exit_code: u32 = 0;
+                    let _ = GetExitCodeProcess(handle.0, &mut exit_code);
+                    if exit_code == 0 {
+                        info!("Session agent for Windows session {sid} exited cleanly");
+                    } else {
+                        error!(
+                            "Session agent for Windows session {sid} exited with non-zero code 0x{exit_code:08X}"
+                        );
+                    }
                 } else {
                     warn!(
                         "Session agent for Windows session {sid} did not exit within {}ms; falling back to TerminateProcess",

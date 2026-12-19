@@ -499,6 +499,8 @@ mod windows_impl {
                         y_norm,
                         shape_hash,
                         img_len: png.len() as u32,
+                        in_bounds: visible,
+                        input_echo_seq: 0,
                     };
                     on_update(hdr, png);
                 }

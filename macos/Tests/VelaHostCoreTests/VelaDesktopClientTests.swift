@@ -1938,18 +1938,26 @@ final class VelaDesktopClientTests: XCTestCase {
             XCTAssertTrue(pool.isEpochActive(open1.connectionEpoch))
             XCTAssertTrue(pool.isEpochActiveAndConnected(open1.connectionEpoch))
 
-            // Auto-refresh Pong MUST NOT deadlock and MUST resolve the rekeyed slot ID!
-            let pong = pool.recordPong(
-                epoch: open1.connectionEpoch,
-                measuredRttMs: 42,
-                bitrateKbps: 18_500,
-                screenMaxHz: 120
-            )
-            XCTAssertNotNil(pong)
-            XCTAssertEqual(pong?.slotId, "persisted-studio")
-            XCTAssertEqual(pong?.isActive, true)
-            XCTAssertEqual(pong?.measuredRttMs, 42)
-            XCTAssertEqual(pong?.desiredRefreshHzUpdate, 60)
+            // Auto-refresh Pong MUST NOT deadlock, MUST resolve the rekeyed slot ID, and MUST
+            // require sustained high RTT (5 consecutive >35ms Pongs) before downgrading 120->60Hz.
+            for idx in 1...VelaViewerSessionPool.autoRefreshRequiredConsecutivePongs {
+                let pong = pool.recordPong(
+                    epoch: open1.connectionEpoch,
+                    measuredRttMs: 42,
+                    bitrateKbps: 18_500,
+                    screenMaxHz: 120,
+                    now: 100.0 + Double(idx * 2)
+                )
+                XCTAssertNotNil(pong)
+                XCTAssertEqual(pong?.slotId, "persisted-studio")
+                XCTAssertEqual(pong?.isActive, true)
+                XCTAssertEqual(pong?.measuredRttMs, 42)
+                if idx < VelaViewerSessionPool.autoRefreshRequiredConsecutivePongs {
+                    XCTAssertNil(pong?.desiredRefreshHzUpdate)
+                } else {
+                    XCTAssertEqual(pong?.desiredRefreshHzUpdate, 60)
+                }
+            }
 
             finished.signal()
         }
@@ -2598,5 +2606,186 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertTrue(liveAssertion.isActive)
         liveAssertion.release(resetVisibility: true)
         XCTAssertFalse(liveAssertion.isActive)
+    }
+
+    func testAutoRefreshHysteresisPreventsLan60To120Oscillation() {
+        let pool = VelaViewerSessionPool()
+        let host = VelaSavedHost(
+            id: "win-gaming",
+            name: "SURFIRE-SERVER",
+            hostOs: "windows",
+            lanIp: "192.168.1.62",
+            preferredRefreshHz: 0
+        )
+        let opened = pool.openSlot(for: host)
+        _ = pool.markSlotTransportConnected(
+            epoch: opened.connectionEpoch,
+            remote: "192.168.1.62:47890",
+            fingerprint: "deadbeef",
+            isLikelyWanRoute: false
+        )
+        let ack = pool.markSlotHelloAcked(
+            epoch: opened.connectionEpoch,
+            hostName: "SURFIRE-SERVER",
+            displayWidth: 3840,
+            displayHeight: 2160,
+            scale: 2,
+            codecLabel: "Hevc",
+            screenMaxHz: 120
+        )
+        XCTAssertEqual(ack?.targetRefreshHz, 120)
+
+        // 1. Repeated LAN Wi-Fi/game RTT jitter in 16..34ms (previously >15ms) must NEVER flap 120->60Hz.
+        for (i, rtt) in [16, 22, 18, 30, 35, 19, 28, 34, 17, 25].enumerated() {
+            let out = pool.recordPong(
+                epoch: opened.connectionEpoch,
+                measuredRttMs: rtt,
+                bitrateKbps: 35_000,
+                screenMaxHz: 120,
+                now: 1_000.0 + Double(i * 2)
+            )
+            XCTAssertNil(out?.desiredRefreshHzUpdate, "LAN RTT \(rtt)ms must not downgrade 120Hz")
+        }
+
+        // 2. Single isolated 60ms spike followed by clean 6ms LAN Pong resets the streak (zero flap).
+        XCTAssertNil(pool.recordPong(epoch: opened.connectionEpoch, measuredRttMs: 60, bitrateKbps: 35_000, screenMaxHz: 120, now: 1_022.0)?.desiredRefreshHzUpdate)
+        XCTAssertNil(pool.recordPong(epoch: opened.connectionEpoch, measuredRttMs: 6, bitrateKbps: 35_000, screenMaxHz: 120, now: 1_024.0)?.desiredRefreshHzUpdate)
+
+        // 3. Sustained WAN-like latency (>35ms for 5 consecutive Pongs) cleanly downgrades 120->60Hz once.
+        for i in 1...4 {
+            XCTAssertNil(pool.recordPong(epoch: opened.connectionEpoch, measuredRttMs: 48, bitrateKbps: 15_000, screenMaxHz: 120, now: 1_030.0 + Double(i * 2))?.desiredRefreshHzUpdate)
+        }
+        let downgraded = pool.recordPong(epoch: opened.connectionEpoch, measuredRttMs: 48, bitrateKbps: 15_000, screenMaxHz: 120, now: 1_040.0)
+        XCTAssertEqual(downgraded?.desiredRefreshHzUpdate, 60)
+
+        // 4. Upgrading back 60->120Hz respects BOTH 5 consecutive <=15ms Pongs AND the 30s cooldown.
+        for i in 1...5 {
+            let tooSoon = pool.recordPong(
+                epoch: opened.connectionEpoch,
+                measuredRttMs: 6,
+                bitrateKbps: 35_000,
+                screenMaxHz: 120,
+                now: 1_042.0 + Double(i * 2) // still within 30s of 1_040.0
+            )
+            XCTAssertNil(tooSoon?.desiredRefreshHzUpdate, "must respect 30s cooldown before upgrading back to 120Hz")
+        }
+        let upgraded = pool.recordPong(
+            epoch: opened.connectionEpoch,
+            measuredRttMs: 6,
+            bitrateKbps: 35_000,
+            screenMaxHz: 120,
+            now: 1_071.0 // >= 30s elapsed and streak >= 5
+        )
+        XCTAssertEqual(upgraded?.desiredRefreshHzUpdate, 120)
+    }
+
+    func testSessionPoolAutoReconnectOnCleanPeerShutdown() {
+        // 1. Only already-connected sessions closed cleanly with `server shutdown (code 0)` qualify.
+        XCTAssertTrue(
+            VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(
+                reason: "control closed: QUIC read error: connection lost (closed by peer: server shutdown (code 0))",
+                wasConnected: true
+            )
+        )
+        XCTAssertFalse(
+            VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(
+                reason: "closed by peer: server shutdown (code 0)",
+                wasConnected: false
+            )
+        )
+        XCTAssertFalse(
+            VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(
+                reason: "QUIC read error: connection lost (timed out)",
+                wasConnected: true
+            )
+        )
+        XCTAssertFalse(
+            VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(
+                reason: "unauthorized pairing token",
+                wasConnected: true
+            )
+        )
+
+        // 2. beginAutoReconnect invalidates old epoch, preserves tab as connecting (non-failed),
+        //    and beginScheduledReconnectDial allocates a fresh bumped epoch cleanly.
+        let pool = VelaViewerSessionPool()
+        let host = VelaSavedHost(
+            id: "win-handoff",
+            name: "SURFIRE-SERVER",
+            hostOs: "windows",
+            lanIp: "192.168.1.62"
+        )
+        let opened = pool.openSlot(for: host)
+        _ = pool.markSlotTransportConnected(
+            epoch: opened.connectionEpoch,
+            remote: "192.168.1.62:47890",
+            fingerprint: "abcd",
+            isLikelyWanRoute: false
+        )
+        _ = pool.markSlotHelloAcked(
+            epoch: opened.connectionEpoch,
+            hostName: "SURFIRE-SERVER",
+            displayWidth: 3840,
+            displayHeight: 2160,
+            scale: 2,
+            codecLabel: "Hevc",
+            screenMaxHz: 120
+        )
+
+        let recon = pool.beginAutoReconnect(forEpoch: opened.connectionEpoch, statusMessage: "正在切换远程桌面会话…")
+        XCTAssertNotNil(recon)
+        XCTAssertEqual(recon?.slotId, "win-handoff")
+        XCTAssertTrue(recon?.wasActive ?? false)
+        XCTAssertTrue(recon?.slot.isConnecting ?? false)
+        XCTAssertFalse(recon?.slot.isConnected ?? true)
+        XCTAssertNil(recon?.slot.failureMessage)
+        XCTAssertEqual(recon?.slot.statusText, "正在切换远程桌面会话…")
+        // Old epoch must now be strictly ignored
+        XCTAssertNil(pool.slotId(forEpoch: opened.connectionEpoch))
+
+        let dial = pool.beginScheduledReconnectDial("win-handoff", statusMessage: "正在切换远程桌面会话…")
+        XCTAssertNotNil(dial)
+        XCTAssertNotEqual(dial?.connectionEpoch, 0)
+        XCTAssertNotEqual(dial?.connectionEpoch, opened.connectionEpoch)
+        XCTAssertEqual(pool.slotId(forEpoch: dial!.connectionEpoch), "win-handoff")
+    }
+
+    func testGamepadDriverRetryPolicyBoundsAndGatesOnLocalGamepads() {
+        let total = VelaViewerSessionPool.gamepadDriverRetryDelaysSec.count
+        XCTAssertGreaterThanOrEqual(total, 4)
+
+        // When driver is ready (including normal slot detach) -> never retry
+        XCTAssertFalse(
+            VelaViewerSessionPool.shouldScheduleGamepadDriverRetry(
+                driverReady: true,
+                hasLocalGamepads: true,
+                currentAttempt: 0
+            )
+        )
+        // When no local gamepads are connected -> never retry
+        XCTAssertFalse(
+            VelaViewerSessionPool.shouldScheduleGamepadDriverRetry(
+                driverReady: false,
+                hasLocalGamepads: false,
+                currentAttempt: 0
+            )
+        )
+        // When driver unavailable with local gamepads -> bounded retries 0..<total, stops at total
+        for attempt in 0..<total {
+            XCTAssertTrue(
+                VelaViewerSessionPool.shouldScheduleGamepadDriverRetry(
+                    driverReady: false,
+                    hasLocalGamepads: true,
+                    currentAttempt: attempt
+                )
+            )
+        }
+        XCTAssertFalse(
+            VelaViewerSessionPool.shouldScheduleGamepadDriverRetry(
+                driverReady: false,
+                hasLocalGamepads: true,
+                currentAttempt: total
+            )
+        )
     }
 }

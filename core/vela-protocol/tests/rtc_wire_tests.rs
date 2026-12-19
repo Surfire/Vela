@@ -1,0 +1,567 @@
+use bytes::BytesMut;
+use vela_protocol::{
+    ControlMessage, DatagramKind, ProtocolError, RTC_FEC_RS_GF256, RTC_FEC_XOR,
+    RTC_FEEDBACK_FLAG_PLI, RTC_MAX_BLOCK_DATA_SHARDS, RTC_MAX_BLOCK_TOTAL_SHARDS,
+    RTC_MAX_DATAGRAM_BYTES, RTC_MAX_FEEDBACK_NACK_ENTRIES, RTC_MAX_FEEDBACK_TWCC_SAMPLES,
+    RTC_MAX_FRAME_BYTES, RTC_MAX_SHARD_PAYLOAD_BYTES, RTC_PROTOCOL_VERSION,
+    RTC_SHARD_FLAG_DISPOSABLE, RTC_SHARD_FLAG_KEYFRAME, RTC_SHARD_FLAG_RETRANSMIT, ShardNackEntry,
+    TwccArrivalSample, VideoFeedbackDatagram, VideoFrameHeader, VideoShardHeader, decode_control,
+    encode_control,
+};
+
+fn valid_shard_header(payload_len: u16) -> VideoShardHeader {
+    VideoShardHeader {
+        flags: RTC_SHARD_FLAG_KEYFRAME,
+        transport_seq: 0x0102_0304,
+        gop_id: 42,
+        frame_id: 99,
+        send_ts_us: 0x1122_3344,
+        frame_len: 12_345,
+        block_idx: 1,
+        block_count: 3,
+        data_shards_k: 16,
+        parity_shards_r: 4,
+        shard_idx: 2,
+        payload_len,
+    }
+}
+
+#[test]
+fn datagram_kind_discriminants_exact_and_fail_closed() {
+    assert_eq!(
+        DatagramKind::try_from(0x15).unwrap(),
+        DatagramKind::FastInput
+    );
+    assert_eq!(
+        DatagramKind::try_from(0x16).unwrap(),
+        DatagramKind::CursorPosition
+    );
+    assert_eq!(
+        DatagramKind::try_from(0x17).unwrap(),
+        DatagramKind::VideoShard
+    );
+    assert_eq!(
+        DatagramKind::try_from(0x18).unwrap(),
+        DatagramKind::VideoFeedback
+    );
+    for b in 0u8..=255 {
+        if !matches!(b, 0x15..=0x18) {
+            assert!(matches!(
+                DatagramKind::try_from(b),
+                Err(ProtocolError::UnknownDatagramKind(v)) if v == b
+            ));
+        }
+    }
+}
+
+#[test]
+fn video_shard_0x17_roundtrip_flags_and_max_1080b_boundary() {
+    // 1080 B exact ceiling (30 B header + 1050 B payload).
+    assert_eq!(VideoShardHeader::WIRE_LEN, 30);
+    assert_eq!(RTC_MAX_DATAGRAM_BYTES, 1080);
+    assert_eq!(RTC_MAX_SHARD_PAYLOAD_BYTES, 1050);
+
+    let max_payload: Vec<u8> = (0..RTC_MAX_SHARD_PAYLOAD_BYTES)
+        .map(|i| (i.wrapping_mul(37) ^ 0x5A) as u8)
+        .collect();
+    let mut hdr = valid_shard_header(RTC_MAX_SHARD_PAYLOAD_BYTES as u16);
+    hdr.flags = RTC_SHARD_FLAG_KEYFRAME | RTC_SHARD_FLAG_RETRANSMIT;
+    hdr.data_shards_k = RTC_MAX_BLOCK_DATA_SHARDS; // 48
+    hdr.parity_shards_r = RTC_MAX_BLOCK_TOTAL_SHARDS - RTC_MAX_BLOCK_DATA_SHARDS; // 207 -> K+R=255
+    hdr.shard_idx = 254; // parity shard
+
+    assert!(hdr.is_keyframe());
+    assert!(!hdr.is_disposable());
+    assert!(hdr.is_retransmit());
+    assert!(hdr.is_parity());
+
+    let mut wire = BytesMut::new();
+    hdr.encode_datagram(&max_payload, &mut wire).unwrap();
+    assert_eq!(wire.len(), RTC_MAX_DATAGRAM_BYTES);
+    assert_eq!(wire[0], DatagramKind::VideoShard as u8);
+    assert_eq!(wire[27], 0); // reserved byte zeroed
+
+    let (decoded, payload_out) = VideoShardHeader::decode_datagram(&wire).unwrap();
+    assert_eq!(decoded, hdr);
+    assert_eq!(payload_out, max_payload.as_slice());
+
+    // Minimum valid payload (1 byte) + disposable flag + data shard check.
+    let mut min_hdr = valid_shard_header(1);
+    min_hdr.flags = RTC_SHARD_FLAG_DISPOSABLE;
+    min_hdr.frame_len = VideoFrameHeader::WIRE_LEN as u32;
+    min_hdr.block_idx = 0;
+    min_hdr.block_count = 1;
+    min_hdr.data_shards_k = 1;
+    min_hdr.parity_shards_r = 0;
+    min_hdr.shard_idx = 0;
+    assert!(!min_hdr.is_keyframe());
+    assert!(min_hdr.is_disposable());
+    assert!(!min_hdr.is_retransmit());
+    assert!(!min_hdr.is_parity());
+
+    let mut min_wire = BytesMut::new();
+    min_hdr.encode_datagram(&[0xEE], &mut min_wire).unwrap();
+    assert_eq!(min_wire.len(), 31);
+    let (dec_min, pay_min) = VideoShardHeader::decode_datagram(&min_wire).unwrap();
+    assert_eq!(dec_min, min_hdr);
+    assert_eq!(pay_min, &[0xEE]);
+
+    // Max frame_len boundary (16 MiB) is accepted.
+    let mut max_frame_hdr = min_hdr;
+    max_frame_hdr.frame_len = RTC_MAX_FRAME_BYTES as u32;
+    assert!(max_frame_hdr.validate().is_ok());
+}
+
+#[test]
+fn video_shard_0x17_rejects_all_boundary_and_malformed_inputs() {
+    // 1081 B datagram rejected on encode and decode.
+    let mut over_hdr = valid_shard_header((RTC_MAX_SHARD_PAYLOAD_BYTES + 1) as u16);
+    let over_payload = vec![0xAA; RTC_MAX_SHARD_PAYLOAD_BYTES + 1];
+    let mut buf = BytesMut::new();
+    assert!(over_hdr.encode_datagram(&over_payload, &mut buf).is_err());
+
+    let mut valid_wire = BytesMut::new();
+    let base_hdr = valid_shard_header(RTC_MAX_SHARD_PAYLOAD_BYTES as u16);
+    base_hdr
+        .encode_datagram(&vec![0x11; RTC_MAX_SHARD_PAYLOAD_BYTES], &mut valid_wire)
+        .unwrap();
+    let mut oversized_wire = valid_wire.to_vec();
+    oversized_wire.push(0x99);
+    assert_eq!(oversized_wire.len(), 1081);
+    assert!(matches!(
+        VideoShardHeader::decode_datagram(&oversized_wire),
+        Err(ProtocolError::InvalidDatagram(_))
+    ));
+
+    // payload_len == 0 rejected.
+    over_hdr.payload_len = 0;
+    assert!(over_hdr.validate().is_err());
+    assert!(over_hdr.encode_datagram(&[], &mut buf).is_err());
+
+    // payload slice len mismatch on encode.
+    let mismatch_hdr = valid_shard_header(10);
+    assert!(mismatch_hdr.encode_datagram(&[0u8; 9], &mut buf).is_err());
+    assert!(mismatch_hdr.encode_datagram(&[0u8; 11], &mut buf).is_err());
+
+    // K == 0 and K == 49 rejected.
+    let mut k0 = valid_shard_header(64);
+    k0.data_shards_k = 0;
+    assert!(k0.validate().is_err());
+
+    let mut k49 = valid_shard_header(64);
+    k49.data_shards_k = RTC_MAX_BLOCK_DATA_SHARDS + 1; // 49
+    assert!(k49.validate().is_err());
+
+    // K + R == 256 rejected (both K=48,R=208 and K=1,R=255).
+    let mut kr256 = valid_shard_header(64);
+    kr256.data_shards_k = 48;
+    kr256.parity_shards_r = 208;
+    assert!(kr256.validate().is_err());
+
+    let mut kr256_b = valid_shard_header(64);
+    kr256_b.data_shards_k = 1;
+    kr256_b.parity_shards_r = 255;
+    kr256_b.shard_idx = 0;
+    assert!(kr256_b.validate().is_err());
+
+    // shard_idx >= K + R rejected.
+    let mut bad_idx = valid_shard_header(64);
+    bad_idx.data_shards_k = 8;
+    bad_idx.parity_shards_r = 2;
+    bad_idx.shard_idx = 10;
+    assert!(bad_idx.validate().is_err());
+
+    // block_count == 0 and block_idx >= block_count rejected.
+    let mut bad_bc = valid_shard_header(64);
+    bad_bc.block_count = 0;
+    bad_bc.block_idx = 0;
+    assert!(bad_bc.validate().is_err());
+
+    let mut bad_bi = valid_shard_header(64);
+    bad_bi.block_count = 2;
+    bad_bi.block_idx = 2;
+    assert!(bad_bi.validate().is_err());
+
+    // frame_len < 22 and frame_len > 16 MiB rejected.
+    for bad_len in [0u32, 21, (RTC_MAX_FRAME_BYTES + 1) as u32, u32::MAX] {
+        let mut h = valid_shard_header(64);
+        h.frame_len = bad_len;
+        assert!(h.validate().is_err(), "frame_len={bad_len} must fail");
+    }
+
+    // Crafted wire bytes with invalid K=0, K=49, K+R=256 rejected by decode_datagram.
+    let mut good_small = BytesMut::new();
+    valid_shard_header(16)
+        .encode_datagram(&[0x42; 16], &mut good_small)
+        .unwrap();
+    for (byte_pos, bad_val) in [
+        (24usize, 0u8), // K = 0
+        (24, 49),       // K = 49
+        (25, 240),      // K(16) + R(240) = 256
+        (26, 20),       // shard_idx == K + R
+        (23, 0),        // block_count = 0
+        (22, 3),        // block_idx == block_count
+    ] {
+        let mut mutated = good_small.to_vec();
+        mutated[byte_pos] = bad_val;
+        assert!(
+            VideoShardHeader::decode_datagram(&mutated).is_err(),
+            "mutation pos={byte_pos} val={bad_val} must be rejected"
+        );
+    }
+
+    // Truncated header (0..=29 bytes).
+    for len in 0..VideoShardHeader::WIRE_LEN {
+        assert!(matches!(
+            VideoShardHeader::decode_datagram(&good_small[..len]),
+            Err(ProtocolError::TruncatedHeader {
+                expected: 30,
+                actual
+            }) if actual == len
+        ));
+    }
+
+    // Truncated payload and trailing garbage.
+    assert!(VideoShardHeader::decode_datagram(&good_small[..good_small.len() - 1]).is_err());
+    let mut with_trailing = good_small.to_vec();
+    with_trailing.push(0x00);
+    assert!(VideoShardHeader::decode_datagram(&with_trailing).is_err());
+
+    // Wrong DatagramKind byte.
+    for wrong_kind in [0x00u8, 0x15, 0x16, 0x18, 0xFF] {
+        let mut wrong = good_small.to_vec();
+        wrong[0] = wrong_kind;
+        assert!(matches!(
+            VideoShardHeader::decode_datagram(&wrong),
+            Err(ProtocolError::UnknownDatagramKind(k)) if k == wrong_kind
+        ));
+    }
+}
+
+#[test]
+fn video_feedback_0x18_roundtrip_max_894b_and_loss_quantization() {
+    // Empty feedback = 30 B fixed header.
+    let empty = VideoFeedbackDatagram {
+        flags: 0,
+        feedback_seq: 1,
+        echo_send_ts_us: 100,
+        hold_time_us: 25,
+        highest_decoded_gop_id: 2,
+        highest_decoded_frame_id: 30,
+        pli_gop_id: 0,
+        loss_rate_q16: 0,
+        twcc_samples: Vec::new(),
+        nack_entries: Vec::new(),
+    };
+    assert_eq!(empty.wire_len(), 30);
+    assert!(!empty.is_pli());
+    let mut empty_buf = BytesMut::new();
+    empty.encode(&mut empty_buf).unwrap();
+    assert_eq!(empty_buf.len(), 30);
+    assert_eq!(empty_buf[0], DatagramKind::VideoFeedback as u8);
+    assert_eq!(VideoFeedbackDatagram::decode(&empty_buf).unwrap(), empty);
+
+    // Full capacity: 48 TWCC + 16 NACK = 30 + 576 + 288 = 894 B (<= 1080 B).
+    let twcc_samples: Vec<TwccArrivalSample> = (0..RTC_MAX_FEEDBACK_TWCC_SAMPLES as u32)
+        .map(|i| TwccArrivalSample {
+            transport_seq: 10_000 + i,
+            send_ts_us: 1_000_000 + i * 250,
+            recv_ts_us: 1_008_500 + i * 260,
+        })
+        .collect();
+    let nack_entries: Vec<ShardNackEntry> = (0..RTC_MAX_FEEDBACK_NACK_ENTRIES as u32)
+        .map(|i| ShardNackEntry {
+            gop_id: 9,
+            frame_id: 200 + i,
+            block_idx: (i % 4) as u8,
+            base_shard_idx: (i * 2) as u8,
+            missing_bitmap: (1u64 << (i % 63)) | 0x8000_0000_0000_0001,
+        })
+        .collect();
+    let full = VideoFeedbackDatagram {
+        flags: RTC_FEEDBACK_FLAG_PLI,
+        feedback_seq: 0xABCD_1234,
+        echo_send_ts_us: 0x0102_0304,
+        hold_time_us: 450,
+        highest_decoded_gop_id: 8,
+        highest_decoded_frame_id: 199,
+        pli_gop_id: 9,
+        loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(0.03),
+        twcc_samples,
+        nack_entries,
+    };
+    assert!(full.is_pli());
+    assert_eq!(full.wire_len(), 894);
+    assert!(full.wire_len() <= RTC_MAX_DATAGRAM_BYTES);
+
+    let mut full_buf = BytesMut::new();
+    full.encode(&mut full_buf).unwrap();
+    assert_eq!(full_buf.len(), 894);
+    let decoded = VideoFeedbackDatagram::decode(&full_buf).unwrap();
+    assert_eq!(decoded, full);
+    assert!((decoded.loss_rate() - 0.03).abs() < 1e-4);
+
+    // Loss rate quantization boundaries & clamping.
+    assert_eq!(VideoFeedbackDatagram::quantize_loss_rate(-0.5), 0);
+    assert_eq!(VideoFeedbackDatagram::quantize_loss_rate(0.0), 0);
+    assert_eq!(VideoFeedbackDatagram::quantize_loss_rate(1.0), u16::MAX);
+    assert_eq!(VideoFeedbackDatagram::quantize_loss_rate(2.5), u16::MAX);
+}
+
+#[test]
+fn video_feedback_0x18_rejects_overflow_truncation_garbage_and_wrong_kind() {
+    let base = VideoFeedbackDatagram {
+        flags: 0,
+        feedback_seq: 5,
+        echo_send_ts_us: 10,
+        hold_time_us: 2,
+        highest_decoded_gop_id: 1,
+        highest_decoded_frame_id: 2,
+        pli_gop_id: 0,
+        loss_rate_q16: 655,
+        twcc_samples: vec![TwccArrivalSample {
+            transport_seq: 1,
+            send_ts_us: 2,
+            recv_ts_us: 3,
+        }],
+        nack_entries: vec![ShardNackEntry {
+            gop_id: 1,
+            frame_id: 2,
+            block_idx: 0,
+            base_shard_idx: 0,
+            missing_bitmap: 0b101,
+        }],
+    };
+
+    // 49 TWCC rejected on encode.
+    let mut too_many_twcc = base.clone();
+    too_many_twcc.twcc_samples = vec![
+        TwccArrivalSample {
+            transport_seq: 1,
+            send_ts_us: 2,
+            recv_ts_us: 3,
+        };
+        RTC_MAX_FEEDBACK_TWCC_SAMPLES + 1
+    ];
+    let mut buf = BytesMut::new();
+    assert!(too_many_twcc.encode(&mut buf).is_err());
+
+    // 17 NACK rejected on encode.
+    let mut too_many_nack = base.clone();
+    too_many_nack.nack_entries = vec![
+        ShardNackEntry {
+            gop_id: 1,
+            frame_id: 2,
+            block_idx: 0,
+            base_shard_idx: 0,
+            missing_bitmap: 1,
+        };
+        RTC_MAX_FEEDBACK_NACK_ENTRIES + 1
+    ];
+    assert!(too_many_nack.encode(&mut buf).is_err());
+
+    // Crafted wire with 49 TWCC count (30 + 49*12 = 618 B <= 1080 B) rejected on decode.
+    let mut crafted_49_twcc = vec![0u8; 30 + 49 * TwccArrivalSample::WIRE_LEN];
+    crafted_49_twcc[0] = DatagramKind::VideoFeedback as u8;
+    crafted_49_twcc[28] = 49;
+    crafted_49_twcc[29] = 0;
+    assert!(VideoFeedbackDatagram::decode(&crafted_49_twcc).is_err());
+
+    // Crafted wire with 17 NACK count (30 + 17*18 = 336 B <= 1080 B) rejected on decode.
+    let mut crafted_17_nack = vec![0u8; 30 + 17 * ShardNackEntry::WIRE_LEN];
+    crafted_17_nack[0] = DatagramKind::VideoFeedback as u8;
+    crafted_17_nack[28] = 0;
+    crafted_17_nack[29] = 17;
+    assert!(VideoFeedbackDatagram::decode(&crafted_17_nack).is_err());
+
+    // 1081 B rejected on decode.
+    let mut oversized = vec![0u8; RTC_MAX_DATAGRAM_BYTES + 1];
+    oversized[0] = DatagramKind::VideoFeedback as u8;
+    assert!(VideoFeedbackDatagram::decode(&oversized).is_err());
+
+    // Valid wire -> test truncation & trailing garbage & wrong kind.
+    let mut valid = BytesMut::new();
+    base.encode(&mut valid).unwrap();
+    assert_eq!(valid.len(), 30 + 12 + 18);
+
+    for len in 0..VideoFeedbackDatagram::FIXED_HEADER_LEN {
+        assert!(matches!(
+            VideoFeedbackDatagram::decode(&valid[..len]),
+            Err(ProtocolError::TruncatedHeader {
+                expected: 30,
+                actual
+            }) if actual == len
+        ));
+    }
+    // Truncated body.
+    assert!(VideoFeedbackDatagram::decode(&valid[..valid.len() - 1]).is_err());
+    // Trailing garbage.
+    let mut with_garbage = valid.to_vec();
+    with_garbage.push(0xFF);
+    assert!(VideoFeedbackDatagram::decode(&with_garbage).is_err());
+
+    // Wrong DatagramKind.
+    for wrong_kind in [0x00u8, 0x15, 0x16, 0x17, 0xFE] {
+        let mut wrong = valid.to_vec();
+        wrong[0] = wrong_kind;
+        assert!(matches!(
+            VideoFeedbackDatagram::decode(&wrong),
+            Err(ProtocolError::UnknownDatagramKind(k)) if k == wrong_kind
+        ));
+    }
+}
+
+#[test]
+fn control_message_discriminant_59_postcard_and_legacy_json() {
+    let caps_default = ControlMessage::RtcMediaCapabilities {
+        version: RTC_PROTOCOL_VERSION,
+        max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+        fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+        adaptive_enabled: true,
+    };
+
+    // Postcard framing: 4-byte BE length prefix + discriminant 59 + payload.
+    let wire = encode_control(&caps_default).unwrap();
+    let declared_len = u32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]) as usize;
+    assert_eq!(declared_len, wire.len() - 4);
+    assert_eq!(wire[4], 59);
+    assert_eq!(decode_control(&wire[4..]).unwrap(), caps_default);
+
+    // Truncated postcard & trailing garbage fail closed.
+    assert!(decode_control(&wire[4..wire.len() - 1]).is_err());
+    let mut trailing = wire[4..].to_vec();
+    trailing.push(0x00);
+    assert!(decode_control(&trailing).is_err());
+
+    // Explicit adaptive_enabled = false roundtrip.
+    let caps_disabled = ControlMessage::RtcMediaCapabilities {
+        version: RTC_PROTOCOL_VERSION,
+        max_datagram_bytes: 1080,
+        fec_schemes: RTC_FEC_XOR,
+        adaptive_enabled: false,
+    };
+    let wire_dis = encode_control(&caps_disabled).unwrap();
+    assert_eq!(wire_dis[4], 59);
+    assert_eq!(decode_control(&wire_dis[4..]).unwrap(), caps_disabled);
+
+    // Legacy JSON omitting `adaptive_enabled` must default to `true`.
+    let legacy_json =
+        r#"{"RtcMediaCapabilities":{"version":1,"max_datagram_bytes":1080,"fec_schemes":3}}"#;
+    let from_legacy: ControlMessage = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(from_legacy, caps_default);
+
+    let canonical_json = serde_json::to_string(&caps_default).unwrap();
+    let reparsed: ControlMessage = serde_json::from_str(&canonical_json).unwrap();
+    assert_eq!(reparsed, caps_default);
+}
+
+#[test]
+fn uni_stream_0x09_rtc_capabilities_header_roundtrip_and_truncation() {
+    use vela_protocol::{RtcCapabilitiesHeader, UniStreamKind};
+
+    assert_eq!(
+        UniStreamKind::try_from(0x09).unwrap(),
+        UniStreamKind::RtcCapabilities
+    );
+
+    let caps_on = RtcCapabilitiesHeader {
+        version: RTC_PROTOCOL_VERSION,
+        max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+        fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+        adaptive_enabled: true,
+    };
+    let mut wire = BytesMut::new();
+    caps_on.encode(&mut wire);
+    assert_eq!(wire.len(), 1 + RtcCapabilitiesHeader::WIRE_LEN);
+    assert_eq!(wire[0], UniStreamKind::RtcCapabilities as u8);
+    assert_eq!(
+        RtcCapabilitiesHeader::decode_body(&wire[1..]).unwrap(),
+        caps_on
+    );
+    assert_eq!(
+        caps_on.into_control_message(),
+        ControlMessage::RtcMediaCapabilities {
+            version: RTC_PROTOCOL_VERSION,
+            max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+            fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+            adaptive_enabled: true,
+        }
+    );
+
+    let caps_off = RtcCapabilitiesHeader {
+        version: 2,
+        max_datagram_bytes: 1024,
+        fec_schemes: RTC_FEC_XOR,
+        adaptive_enabled: false,
+    };
+    let mut wire_off = BytesMut::new();
+    caps_off.encode(&mut wire_off);
+    assert_eq!(
+        RtcCapabilitiesHeader::decode_body(&wire_off[1..]).unwrap(),
+        caps_off
+    );
+
+    // Truncated bodies fail closed.
+    for len in 0..RtcCapabilitiesHeader::WIRE_LEN {
+        assert!(matches!(
+            RtcCapabilitiesHeader::decode_body(&wire[1..1 + len]),
+            Err(ProtocolError::TruncatedHeader {
+                expected: 6,
+                actual
+            }) if actual == len
+        ));
+    }
+}
+
+#[test]
+fn fuzz_2500_random_malformed_inputs_zero_panics() {
+    let mut state: u64 = 0x5EED_CAFE_1234_5678;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    for iter in 0..2500usize {
+        let len = match iter % 5 {
+            0 => (next_u64() as usize) % 35,
+            1 => 30 + ((next_u64() as usize) % 120),
+            2 => 1050 + ((next_u64() as usize) % 60),
+            3 => (next_u64() as usize) % 1200,
+            _ => 30 + ((next_u64() as usize) % 900),
+        };
+        let mut buf = vec![0u8; len];
+        for byte in &mut buf {
+            *byte = (next_u64() >> 24) as u8;
+        }
+        // Bias a subset of inputs toward 0x17 and 0x18 kind bytes so deep parser paths are hammered.
+        if !buf.is_empty() {
+            match iter % 4 {
+                0 => buf[0] = DatagramKind::VideoShard as u8,
+                1 => buf[0] = DatagramKind::VideoFeedback as u8,
+                2 => buf[0] = 59, // RtcMediaCapabilities postcard discriminant
+                _ => {}
+            }
+        }
+
+        if let Ok((hdr, payload)) = VideoShardHeader::decode_datagram(&buf) {
+            let mut reencoded = BytesMut::new();
+            hdr.encode_datagram(payload, &mut reencoded)
+                .expect("any decoded shard must re-encode cleanly");
+            assert_eq!(reencoded.len(), buf.len());
+            let (hdr2, payload2) = VideoShardHeader::decode_datagram(&reencoded).unwrap();
+            assert_eq!(hdr2, hdr);
+            assert_eq!(payload2, payload);
+        }
+
+        if let Ok(fb) = VideoFeedbackDatagram::decode(&buf) {
+            let mut reencoded = BytesMut::new();
+            fb.encode(&mut reencoded)
+                .expect("any decoded feedback must re-encode cleanly");
+            assert_eq!(reencoded.as_ref(), buf.as_slice());
+        }
+
+        let _ = decode_control(&buf);
+    }
+}

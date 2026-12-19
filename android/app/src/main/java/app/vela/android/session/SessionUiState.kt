@@ -321,6 +321,13 @@ data class SessionUiState(
 )
 
 /**
+ * Parsed payload of `ControlMessage::LiveSessionEvent` (discriminant 55).
+ */
+data class LiveSessionEventPayload(
+    val eventJson: String
+)
+
+/**
  * Pure JVM-testable JSON parsers for control-channel telemetry & AX inspection messages.
  */
 object SessionControlParser {
@@ -478,6 +485,12 @@ object SessionControlParser {
             smallMotor = smallMotor,
             durationMs = durationMs
         )
+    }
+
+    fun parseLiveSessionEvent(obj: JSONObject): LiveSessionEventPayload? {
+        val eventJson = obj.optString("event_json", "").trim()
+        if (eventJson.isEmpty()) return null
+        return LiveSessionEventPayload(eventJson = eventJson)
     }
 }
 

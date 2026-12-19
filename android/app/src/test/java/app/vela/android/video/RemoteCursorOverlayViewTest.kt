@@ -1,6 +1,7 @@
 package app.vela.android.video
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -76,5 +77,337 @@ class RemoteCursorOverlayViewTest {
         assertEquals(80f / 64f, RemoteCursorOverlayView.computeCursorDrawScale(64, 64, 6.0f), 1e-4f)
         assertEquals(20f / 32f, RemoteCursorOverlayView.computeCursorDrawScale(32, 32, Float.NaN), 1e-4f)
         assertEquals(20f / 32f, RemoteCursorOverlayView.computeCursorDrawScale(32, 32, Float.POSITIVE_INFINITY), 1e-4f)
+    }
+
+    @Test
+    fun predictionHoldAdaptsToLiveRttWithSafeFloorAndCeiling() {
+        // Unknown / negative RTT uses safe 120ms default; 4ms Wi-Fi floors at 96ms to cover host settle + VSYNC
+        assertEquals(120L, RemoteCursorOverlayView.computePredictionHoldMs(0L))
+        assertEquals(120L, RemoteCursorOverlayView.computePredictionHoldMs(-50L))
+        assertEquals(96L, RemoteCursorOverlayView.computePredictionHoldMs(4L))
+        assertEquals(104L, RemoteCursorOverlayView.computePredictionHoldMs(12L))
+        assertEquals(140L, RemoteCursorOverlayView.computePredictionHoldMs(30L))
+        assertEquals(160L, RemoteCursorOverlayView.computePredictionHoldMs(40L))
+
+        // High-RTT relay scales smoothly (`2 * 325 + 80 = 730ms`)
+        assertEquals(730L, RemoteCursorOverlayView.computePredictionHoldMs(325L))
+
+        // Extreme RTT clamps cleanly at `1200 + 200 = 1400ms`
+        assertEquals(1400L, RemoteCursorOverlayView.computePredictionHoldMs(5000L))
+    }
+
+    @Test
+    fun exactCausalInputEchoEliminatesWaitingAndPrematureBackSnaps() {
+        assertEquals(1, RemoteCursorOverlayView.nextInputSeq(0))
+        assertEquals(2, RemoteCursorOverlayView.nextInputSeq(1))
+        assertEquals(1, RemoteCursorOverlayView.nextInputSeq(0xFFFF))
+        assertTrue(RemoteCursorOverlayView.isSeqAtLeast(10, 10))
+        assertTrue(RemoteCursorOverlayView.isSeqAtLeast(1, 0xFFFF))
+        assertFalse(RemoteCursorOverlayView.isSeqAtLeast(9, 10))
+        assertFalse(RemoteCursorOverlayView.isSeqAtLeast(0, 10))
+
+        // Older echo (seq=9 < local=10): MUST hold predicted cursor even well past legacy holdMs
+        val staleEcho = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = 0.65f,
+            currentYNorm = 0.50f,
+            currentVisible = true,
+            hostVisible = true,
+            hostXNorm = 0.30f,
+            hostYNorm = 0.50f,
+            lastLocalPredictionMs = 1_000L,
+            nowMs = 1_120L,
+            liveRttMs = 4L,
+            localInputSeq = 10,
+            hostEchoSeq = 9
+        )
+        assertEquals(0.65f, staleEcho.xNorm, 1e-6f)
+        assertTrue(staleEcho.nextDelayMs > 0L)
+
+        // Matching echo (seq=10 == local=10): reconciles with 0ms wait!
+        val matchedEcho = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = 0.65f,
+            currentYNorm = 0.50f,
+            currentVisible = true,
+            hostVisible = true,
+            hostXNorm = 0.62f,
+            hostYNorm = 0.50f,
+            lastLocalPredictionMs = 1_000L,
+            nowMs = 1_005L,
+            liveRttMs = 4L,
+            localInputSeq = 10,
+            hostEchoSeq = 10
+        )
+        assertEquals(0.62f, matchedEcho.xNorm, 1e-6f)
+        assertEquals(0L, matchedEcho.nextDelayMs)
+    }
+
+    @Test
+    fun cellularRetransmitNeverSnapsBackwardToPreMotionStaleHostPosition() {
+        // Reproduce live 5G regression: cursor rested at x=0.20 (last host update at t=500ms).
+        // User swipes to x=0.60 at t=1000ms over 40ms 5G while a 0x05 PointerDelta retransmit
+        // delays the host echo until t=1160ms. At t=1144ms (base hold = 144ms), the cached host
+        // coordinate is causally OLDER than the user's swipe (`500 < 1000`), so deferred reconcile
+        // MUST hold steady instead of jumping backward 0.60 -> 0.20 -> 0.60!
+        val rttMs = 40L
+        val lastLocalMs = 1_000L
+        val staleHostUpdateMs = 500L
+        val staleStep = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = 0.60f,
+            currentYNorm = 0.50f,
+            currentVisible = true,
+            hostVisible = true,
+            hostXNorm = 0.20f,
+            hostYNorm = 0.50f,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + 150L,
+            liveRttMs = rttMs,
+            hostUpdateAtMs = staleHostUpdateMs
+        )
+        assertEquals(0.60f, staleStep.xNorm, 1e-6f)
+        assertTrue(
+            "Pre-motion stale host state must extend deferred check past 260ms, got ${staleStep.nextDelayMs}",
+            staleStep.nextDelayMs > 0L
+        )
+
+        // When the delayed real echo arrives at t=1160ms with x=0.60, cursor holds rock-steady (0px jump).
+        val freshEcho = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = staleStep.xNorm,
+            currentYNorm = staleStep.yNorm,
+            currentVisible = true,
+            hostVisible = true,
+            hostXNorm = 0.60f,
+            hostYNorm = 0.50f,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + 160L,
+            liveRttMs = rttMs,
+            hostUpdateAtMs = lastLocalMs + 160L
+        )
+        assertEquals(0.60f, freshEcho.xNorm, 1e-6f)
+        assertEquals(0L, freshEcho.nextDelayMs)
+
+        // If host genuinely blocked input (e.g. Mac HID active) and zero echoes arrive past the
+        // extended stale-host guard (>= 280ms), reconcile cleanly back to authoritative host state.
+        val hidBlockedSnap = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = 0.60f,
+            currentYNorm = 0.50f,
+            currentVisible = true,
+            hostVisible = true,
+            hostXNorm = 0.20f,
+            hostYNorm = 0.50f,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + 290L,
+            liveRttMs = rttMs,
+            hostUpdateAtMs = staleHostUpdateMs
+        )
+        assertEquals(0.20f, hidBlockedSnap.xNorm, 1e-6f)
+        assertEquals(0L, hidBlockedSnap.nextDelayMs)
+    }
+
+    @Test
+    fun draggingAt325msRttCausesZeroBackwardJumpsAndSnapsCleanlyAfterStop() {
+        val rttMs = 325L
+        val holdMs = RemoteCursorOverlayView.computePredictionHoldMs(rttMs)
+        assertEquals(730L, holdMs)
+
+        // Simulate a smooth left-to-right drag across 40 frames (640ms, 16ms/frame) from x=0.10 -> x=0.90,
+        // while authoritative host echoes arrive 325ms (~20 frames) behind!
+        val localHistory = ArrayList<Pair<Long, Float>>()
+        var x = 0.10f
+        var y = 0.50f
+        var visible = true
+        var lastLocalMs = 1_000L
+        var nowMs = 1_000L
+
+        for (step in 0 until 40) {
+            nowMs = 1_000L + step * 16L
+            val nextPredictedX = (0.10f + step * 0.02f).coerceIn(0f, 1f)
+            x = nextPredictedX
+            lastLocalMs = nowMs
+            localHistory.add(nowMs to nextPredictedX)
+
+            val delayedEchoX = localHistory.lastOrNull { it.first <= nowMs - rttMs }?.second ?: 0.10f
+            val beforeX = x
+            val reconciled = RemoteCursorOverlayView.reconcileHostUpdate(
+                currentXNorm = x,
+                currentYNorm = y,
+                currentVisible = visible,
+                hostVisible = true,
+                hostXNorm = delayedEchoX,
+                hostYNorm = y,
+                lastLocalPredictionMs = lastLocalMs,
+                nowMs = nowMs,
+                liveRttMs = rttMs
+            )
+            assertTrue(
+                "Cursor must NEVER jump backward during active drag at 325ms RTT (before=$beforeX after=${reconciled.xNorm} echo=$delayedEchoX)",
+                reconciled.xNorm >= beforeX - 1e-6f
+            )
+            assertEquals(beforeX, reconciled.xNorm, 1e-6f)
+            x = reconciled.xNorm
+            y = reconciled.yNorm
+            visible = reconciled.visible
+        }
+
+        // Still inside hold window (<511ms after stop): stale echo must NOT pull cursor yet.
+        val stillInHold = RemoteCursorOverlayView.reconcileHostUpdate(
+            currentXNorm = x,
+            currentYNorm = y,
+            currentVisible = visible,
+            hostVisible = true,
+            hostXNorm = 0.40f,
+            hostYNorm = y,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + holdMs - 10L,
+            liveRttMs = rttMs
+        )
+        assertEquals(x, stillInHold.xNorm, 1e-6f)
+
+        // At hold expiry: genuine >3dp offset snaps cleanly in a single frame (zero 120ms floating).
+        val hostFinalX = 0.80f
+        val snapped = RemoteCursorOverlayView.reconcileHostUpdate(
+            currentXNorm = x,
+            currentYNorm = y,
+            currentVisible = visible,
+            hostVisible = true,
+            hostXNorm = hostFinalX,
+            hostYNorm = 0.52f,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + holdMs,
+            liveRttMs = rttMs
+        )
+        assertEquals(hostFinalX, snapped.xNorm, 1e-6f)
+        assertEquals(0.52f, snapped.yNorm, 1e-6f)
+    }
+
+    @Test
+    fun tinySub3dpResidualAfterStopHoldsStillWithZeroPostStopDrift() {
+        val lastLocalMs = 1_000L
+        val rttMs = 4L
+        val holdMs = RemoteCursorOverlayView.computePredictionHoldMs(rttMs)
+        assertEquals(96L, holdMs)
+
+        // On 4ms Wi-Fi, a tiny sub-3dp quantization residual (e.g. 0.003 normalized) MUST hold
+        // completely still after finger lift (0px post-stop visual floating!).
+        val step = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = 0.500f,
+            currentYNorm = 0.400f,
+            currentVisible = true,
+            hostVisible = true,
+            hostXNorm = 0.503f,
+            hostYNorm = 0.398f,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + holdMs,
+            liveRttMs = rttMs,
+            deadzoneXNorm = 0.008f,
+            deadzoneYNorm = 0.004f
+        )
+        assertEquals(0.500f, step.xNorm, 1e-6f)
+        assertEquals(0.400f, step.yNorm, 1e-6f)
+        assertEquals(0L, step.nextDelayMs)
+    }
+
+    @Test
+    fun hostUpdatesBeforeAnyLocalInputApplyImmediately() {
+        val res = RemoteCursorOverlayView.reconcileHostUpdate(
+            currentXNorm = 0.5f,
+            currentYNorm = 0.5f,
+            currentVisible = false,
+            hostVisible = true,
+            hostXNorm = 0.25f,
+            hostYNorm = 0.75f,
+            lastLocalPredictionMs = 0L,
+            nowMs = 5_000L,
+            liveRttMs = 325L
+        )
+        assertTrue(res.visible)
+        assertEquals(0.25f, res.xNorm, 1e-6f)
+        assertEquals(0.75f, res.yNorm, 1e-6f)
+    }
+
+    @Test
+    fun lanStopMotionWithSingleHeldHostEchoConvergesViaDeferredReconcile() {
+        // Reproduce a genuine large offset (e.g., screen-edge clamp / physical Mac motion):
+        // Local prediction stops at t=1000ms at (0.72, 0.34), while the single authoritative
+        // host echo arrives 20ms later at (0.58, 0.41) and the host emits 0 packets while at rest.
+        val lastLocalMs = 1_000L
+        val rttMs = 4L
+        val holdMs = RemoteCursorOverlayView.computePredictionHoldMs(rttMs)
+        assertEquals(96L, holdMs)
+
+        val hostX = 0.58f
+        val hostY = 0.41f
+
+        // 1. Echo arrives at t=1020ms (after min physical RTT): cursor stays at predicted position,
+        //    and deferred reconciliation schedules a single wake-up at hold expiry (+76ms).
+        val step0 = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = 0.72f,
+            currentYNorm = 0.34f,
+            currentVisible = true,
+            hostVisible = true,
+            hostXNorm = hostX,
+            hostYNorm = hostY,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + 20L,
+            liveRttMs = rttMs
+        )
+        assertEquals(0.72f, step0.xNorm, 1e-6f)
+        assertEquals(0.34f, step0.yNorm, 1e-6f)
+        assertTrue(step0.visible)
+        assertEquals(76L, step0.nextDelayMs)
+
+        // 2. At hold expiry: snaps cleanly in 1 frame with zero lingering multi-frame drift.
+        val step1 = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = step0.xNorm,
+            currentYNorm = step0.yNorm,
+            currentVisible = step0.visible,
+            hostVisible = true,
+            hostXNorm = hostX,
+            hostYNorm = hostY,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + 20L + step0.nextDelayMs,
+            liveRttMs = rttMs
+        )
+        assertEquals(0L, step1.nextDelayMs)
+        assertTrue(step1.visible)
+        assertEquals(hostX, step1.xNorm, 1e-4f)
+        assertEquals(hostY, step1.yNorm, 1e-4f)
+    }
+
+    @Test
+    fun hiddenCursorHostUpdateSchedulesDeferredHideAfterHold() {
+        val lastLocalMs = 2_000L
+        val rttMs = 10L
+        val holdMs = RemoteCursorOverlayView.computePredictionHoldMs(rttMs)
+
+        // Host reports cursor left the active display 20ms after local motion:
+        // stays visible during hold, schedules exact wake-up at hold expiry.
+        val duringHold = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = 0.8f,
+            currentYNorm = 0.2f,
+            currentVisible = true,
+            hostVisible = false,
+            hostXNorm = 0f,
+            hostYNorm = 0f,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + 20L,
+            liveRttMs = rttMs
+        )
+        assertTrue(duringHold.visible)
+        assertEquals(holdMs - 20L, duringHold.nextDelayMs)
+
+        // At hold expiry, deferred tick hides the cursor and stops the timer.
+        val atExpiry = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = duringHold.xNorm,
+            currentYNorm = duringHold.yNorm,
+            currentVisible = duringHold.visible,
+            hostVisible = false,
+            hostXNorm = 0f,
+            hostYNorm = 0f,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + 20L + duringHold.nextDelayMs,
+            liveRttMs = rttMs
+        )
+        assertFalse(atExpiry.visible)
+        assertEquals(0L, atExpiry.nextDelayMs)
     }
 }

@@ -26,6 +26,22 @@ pub const VIGEMBUS_DOWNLOAD_URL: &str = "https://github.com/nefarius/ViGEmBus/re
 pub const VIGEMBUS_MISSING_MESSAGE: &str =
     "Windows 主机未安装 ViGEmBus 虚拟手柄驱动，请在 Vela Windows 主机端点击安装指引";
 
+/// Honest user-facing diagnostic returned when the `ViGEmBus` service registry entry exists
+/// (e.g., disabled, stopped, or pending reboot after driver uninstall/upgrade) but the live
+/// kernel bus interface cannot be opened (`bus not found`).
+pub const VIGEMBUS_INACTIVE_MESSAGE: &str =
+    "Windows ViGEmBus 驱动未运行或已禁用，请在 Windows 端修复/重装 ViGEmBus 驱动或重启主机";
+
+/// Selects an honest user-facing ViGEmBus diagnostic distinguishing a missing driver from an
+/// installed-but-inactive/disabled service entry.
+pub fn format_vigembus_unavailable_message(service_registered: bool) -> &'static str {
+    if service_registered {
+        VIGEMBUS_INACTIVE_MESSAGE
+    } else {
+        VIGEMBUS_MISSING_MESSAGE
+    }
+}
+
 /// Default rumble pulse duration (ms) emitted for non-zero ViGEmBus motor updates.
 /// Paired with [`RUMBLE_DEDUP_WINDOW`] (200ms) so sustained vibration refreshes smoothly before expiry.
 pub const RUMBLE_DEFAULT_DURATION_MS: u16 = 300;
@@ -461,11 +477,11 @@ pub trait GamepadBackend: Send + Sync {
     fn disconnect_all(&self);
 }
 
-/// Probes whether ViGEmBus is installed on this machine without holding an idle driver handle.
+/// Probes whether ViGEmBus is live and ready on this machine without holding an idle driver handle.
 ///
-/// On Windows, checks whether `vigem_client::Client::connect()` succeeds (dropping the handle
-/// immediately) or whether the kernel service key `HKLM\SYSTEM\CurrentControlSet\Services\ViGEmBus`
-/// is registered. Always returns `false` on non-Windows targets.
+/// On Windows, verifies real kernel bus end-state via `vigem_client::Client::connect()` (dropping
+/// the handle immediately) rather than trusting stale/disabled `Services\ViGEmBus` registry keys.
+/// Always returns `false` on non-Windows targets.
 pub fn probe_vigembus_installed() -> bool {
     #[cfg(windows)]
     {
@@ -862,7 +878,9 @@ mod vigem_impl {
     }
 
     pub fn probe_vigembus_installed_win32() -> bool {
-        vigem_client::Client::connect().is_ok() || is_vigembus_service_registered()
+        // Verify live kernel bus end-state only (never report ready on a disabled/uninstalled
+        // service whose registry key still lingers until reboot).
+        vigem_client::Client::connect().is_ok()
     }
 
     enum VigemTarget {
@@ -987,6 +1005,7 @@ mod vigem_impl {
         fn is_driver_installed(&self) -> bool {
             if let Ok(guard) = self.state.lock()
                 && guard.client.is_some()
+                && guard.slots.iter().any(Option::is_some)
             {
                 return true;
             }
@@ -1034,13 +1053,16 @@ mod vigem_impl {
             let client = match self.ensure_client() {
                 Ok(c) => c,
                 Err(err) => {
-                    warn!("ViGEmBus unavailable while attaching slot {slot}: {err}");
+                    let svc_registered = is_vigembus_service_registered();
+                    warn!(
+                        "ViGEmBus unavailable while attaching slot {slot}: {err} (service_registered={svc_registered})"
+                    );
                     return GamepadStatusSnapshot {
                         slot,
                         connected: false,
                         driver_ready: false,
                         kind,
-                        message: VIGEMBUS_MISSING_MESSAGE.to_string(),
+                        message: format_vigembus_unavailable_message(svc_registered).to_string(),
                     };
                 }
             };
@@ -1624,5 +1646,18 @@ mod tests {
         };
         mgr.update_state(&resumed_0);
         assert_eq!(sim.applied_states().last(), Some(&resumed_0));
+    }
+
+    #[test]
+    fn vigembus_unavailable_message_distinguishes_missing_vs_inactive_service() {
+        assert_eq!(
+            format_vigembus_unavailable_message(false),
+            VIGEMBUS_MISSING_MESSAGE
+        );
+        assert_eq!(
+            format_vigembus_unavailable_message(true),
+            VIGEMBUS_INACTIVE_MESSAGE
+        );
+        assert_ne!(VIGEMBUS_MISSING_MESSAGE, VIGEMBUS_INACTIVE_MESSAGE);
     }
 }

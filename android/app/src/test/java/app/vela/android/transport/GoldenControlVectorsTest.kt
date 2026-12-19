@@ -20,8 +20,8 @@ import java.io.File
 /**
  * Cross-language protocol lockstep test verifying Android Kotlin (`VelaNativeClient` &
  * `SessionControlParser`) stays 100% aligned with Rust's frozen control vectors in
- * `core/vela-protocol/tests/golden_control_vectors.json` across all 47 `ControlMessage`
- * discriminants (`0..46`) and all 8 `InputEvent` variants.
+ * `core/vela-protocol/tests/golden_control_vectors.json` across all 60 `ControlMessage`
+ * discriminants (`0..59`) and all 8 `InputEvent` variants.
  */
 class GoldenControlVectorsTest {
 
@@ -73,7 +73,20 @@ class GoldenControlVectorsTest {
             "GamepadConnect" to 43,
             "GamepadDisconnect" to 44,
             "GamepadStatus" to 45,
-            "GamepadRumble" to 46
+            "GamepadRumble" to 46,
+            "SnapshotRequest" to 47,
+            "AxTreeRequest" to 48,
+            "AxTreeResponse" to 49,
+            "AxActionRequest" to 50,
+            "AxActionResponse" to 51,
+            "AgentError" to 52,
+            "GuideOverlay" to 53,
+            "LiveSessionControl" to 54,
+            "LiveSessionEvent" to 55,
+            "WindowLocationsRequest" to 56,
+            "WindowLocationsResponse" to 57,
+            "MoveWindowToDisplay" to 58,
+            "RtcMediaCapabilities" to 59
         )
 
         private val ALL_8_INPUT_VARIANTS: Set<String> = setOf(
@@ -754,6 +767,147 @@ class GoldenControlVectorsTest {
                 assertEquals(parsedCanonical.smallMotor, cmd.smallMotor)
                 assertEquals(parsedCanonical.durationMs, cmd.durationMs)
             }
+            "SnapshotRequest" -> {
+                val exp = payloadObj!!
+                assertTrue(exp.getLong("request_id") > 0L)
+                assertTrue(exp.getString("format") in setOf("WebP", "Png", "Jpeg"))
+            }
+            "AxTreeRequest" -> {
+                val exp = payloadObj!!
+                assertTrue(exp.getLong("request_id") > 0L)
+                assertTrue(exp.getInt("max_depth") in 0..6)
+                assertTrue(exp.getInt("max_nodes") in 0..150)
+            }
+            "AxTreeResponse" -> {
+                val exp = payloadObj!!
+                assertTrue(exp.getLong("request_id") > 0L)
+                val elements = exp.getJSONArray("elements")
+                assertTrue(elements.length() >= 1)
+                for (idx in 0 until elements.length()) {
+                    val node = elements.getJSONObject(idx)
+                    if (node.optBoolean("is_secure", false)) {
+                        assertEquals("", node.optString("value", ""))
+                    }
+                }
+            }
+            "AxActionRequest" -> {
+                val exp = payloadObj!!
+                assertTrue(exp.getLong("request_id") > 0L)
+                assertTrue(exp.getString("token").startsWith("s"))
+                assertTrue(exp.getString("action").isNotEmpty())
+            }
+            "AxActionResponse" -> {
+                val exp = payloadObj!!
+                assertTrue(exp.getLong("request_id") > 0L)
+                assertTrue(exp.has("ok"))
+            }
+            "AgentError" -> {
+                val exp = payloadObj!!
+                assertTrue(exp.getString("code").isNotEmpty())
+            }
+            "GuideOverlay" -> {
+                val exp = payloadObj!!
+                assertTrue(exp.has("annotations") && exp.has("clear"))
+            }
+            "LiveSessionControl" -> {
+                val exp = payloadObj!!
+                assertTrue(exp.has("active") && exp.has("barge_in"))
+                val followField = if (exp.has("follow_agent_display") && !exp.isNull("follow_agent_display")) {
+                    exp.getBoolean("follow_agent_display")
+                } else {
+                    null
+                }
+                assertTrue(
+                    client.sendLiveSessionControl(
+                        active = exp.getBoolean("active"),
+                        provider = exp.optNullableString("provider"),
+                        ttsModel = exp.optNullableString("tts_model"),
+                        controlMode = exp.optNullableString("control_mode"),
+                        textInput = exp.optNullableString("text_input"),
+                        bargeIn = exp.getBoolean("barge_in"),
+                        confirmToken = exp.optNullableString("confirm_token"),
+                        followAgentDisplay = followField
+                    )
+                )
+                val act = JSONObject(bridge.lastJson).getJSONObject("LiveSessionControl")
+                assertEquals(exp.getBoolean("active"), act.getBoolean("active"))
+                assertEquals(exp.optNullableString("provider"), act.optNullableString("provider"))
+                assertEquals(exp.optNullableString("tts_model"), act.optNullableString("tts_model"))
+                assertEquals(exp.optNullableString("control_mode"), act.optNullableString("control_mode"))
+                assertEquals(exp.optNullableString("text_input"), act.optNullableString("text_input"))
+                assertEquals(exp.getBoolean("barge_in"), act.getBoolean("barge_in"))
+                assertEquals(exp.optNullableString("confirm_token"), act.optNullableString("confirm_token"))
+                val actFollow = if (act.has("follow_agent_display") && !act.isNull("follow_agent_display")) {
+                    act.getBoolean("follow_agent_display")
+                } else {
+                    null
+                }
+                assertEquals(followField, actFollow)
+                if (legacyRaw != null) {
+                    val legacy = JSONObject(legacyRaw).getJSONObject("LiveSessionControl")
+                    assertEquals(exp.getBoolean("active"), legacy.getBoolean("active"))
+                    assertFalse(legacy.optBoolean("barge_in", false))
+                }
+            }
+            "LiveSessionEvent" -> {
+                val exp = payloadObj!!
+                val parsed = SessionControlParser.parseLiveSessionEvent(exp)
+                assertNotNull(parsed)
+                assertEquals(exp.getString("event_json"), parsed!!.eventJson)
+            }
+            "WindowLocationsRequest" -> {
+                val exp = payloadObj!!
+                assertTrue(exp.getLong("request_id") > 0L)
+                if (legacyRaw != null) {
+                    val legacy = JSONObject(legacyRaw).getJSONObject("WindowLocationsRequest")
+                    assertEquals(exp.getLong("request_id"), legacy.getLong("request_id"))
+                    assertNull(legacy.optNullableString("app_filter"))
+                }
+            }
+            "WindowLocationsResponse" -> {
+                val exp = payloadObj!!
+                assertTrue(exp.getLong("request_id") > 0L)
+                val windows = exp.getJSONArray("windows")
+                assertTrue(windows.length() >= 1)
+                val w0 = windows.getJSONObject(0)
+                assertTrue(w0.has("window_id") && w0.has("app_name") && w0.has("display_id"))
+            }
+            "MoveWindowToDisplay" -> {
+                val exp = payloadObj!!
+                assertTrue(exp.getLong("request_id") > 0L)
+                assertTrue(exp.getLong("window_id") > 0L)
+                assertTrue(exp.getString("target_display").isNotEmpty())
+                if (legacyRaw != null) {
+                    val legacy = JSONObject(legacyRaw).getJSONObject("MoveWindowToDisplay")
+                    assertEquals(exp.getLong("request_id"), legacy.getLong("request_id"))
+                    assertEquals(exp.getLong("window_id"), legacy.getLong("window_id"))
+                    assertEquals(exp.getString("target_display"), legacy.getString("target_display"))
+                    assertTrue(legacy.optBoolean("fit_to_display", true))
+                }
+            }
+            "RtcMediaCapabilities" -> {
+                val exp = payloadObj!!
+                assertTrue(
+                    client.sendRtcMediaCapabilities(
+                        version = exp.getInt("version"),
+                        maxDatagramBytes = exp.getInt("max_datagram_bytes"),
+                        fecSchemes = exp.getInt("fec_schemes"),
+                        adaptiveEnabled = exp.getBoolean("adaptive_enabled")
+                    )
+                )
+                val actual = JSONObject(bridge.lastJson).getJSONObject("RtcMediaCapabilities")
+                assertEquals(exp.getInt("version"), actual.getInt("version"))
+                assertEquals(exp.getInt("max_datagram_bytes"), actual.getInt("max_datagram_bytes"))
+                assertEquals(exp.getInt("fec_schemes"), actual.getInt("fec_schemes"))
+                assertEquals(exp.getBoolean("adaptive_enabled"), actual.getBoolean("adaptive_enabled"))
+                if (legacyRaw != null) {
+                    val legacy = JSONObject(legacyRaw).getJSONObject("RtcMediaCapabilities")
+                    assertEquals(exp.getInt("version"), legacy.getInt("version"))
+                    assertEquals(exp.getInt("max_datagram_bytes"), legacy.getInt("max_datagram_bytes"))
+                    assertEquals(exp.getInt("fec_schemes"), legacy.getInt("fec_schemes"))
+                    assertEquals(exp.getBoolean("adaptive_enabled"), legacy.optBoolean("adaptive_enabled", true))
+                }
+            }
             else -> fail("Unhandled ControlMessage variant '$variantName' in vector '$name'")
         }
     }
@@ -762,9 +916,9 @@ class GoldenControlVectorsTest {
     fun allGoldenControlVectorsDynamicallyMatchKotlinClientAndHostSchemas() {
         val doc = loadGoldenJson()
         val schemaVersion = doc.getString("schema_version")
-        assertEquals("Expected golden schema_version 0.7.0", "0.7.0", schemaVersion)
+        assertEquals("Expected golden schema_version 0.8.0", "0.8.0", schemaVersion)
         val vectors = doc.getJSONArray("vectors")
-        assertTrue("Expected at least 47 golden vectors, got ${vectors.length()}", vectors.length() >= 47)
+        assertTrue("Expected at least 79 golden vectors, got ${vectors.length()}", vectors.length() >= 79)
 
         val bridge = CapturingBridge()
         val client = VelaNativeClient(bridge)
@@ -800,8 +954,8 @@ class GoldenControlVectorsTest {
         }
 
         assertEquals(
-            "0.7.0 golden file must cover all 47 ControlMessage discriminants (0..46)",
-            (0..46).toSet(),
+            "0.8.0 golden file must cover all 60 ControlMessage discriminants (0..59)",
+            (0..59).toSet(),
             seenDiscriminants
         )
         assertEquals(
@@ -842,7 +996,7 @@ class GoldenControlVectorsTest {
             )
         }
 
-        assertEquals("All 47 ControlMessage discriminants (0..46) must be verified", (0..46).toSet(), seenDiscriminants)
+        assertEquals("All 60 ControlMessage discriminants (0..59) must be verified", (0..59).toSet(), seenDiscriminants)
         assertEquals("All 8 InputEvent variants must be verified", ALL_8_INPUT_VARIANTS, seenInputVariants)
         client.disconnect()
     }

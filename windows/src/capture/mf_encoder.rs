@@ -434,6 +434,10 @@ impl<S, B> PersistentInputRing<S, B> {
         self.alloc_count
     }
 
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+
     pub fn acquire_or_create<E, F>(
         &mut self,
         required_len: usize,
@@ -566,6 +570,10 @@ impl<S, B> PersistentOutputSampleCache<S, B> {
         self.alloc_count
     }
 
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+
     pub fn acquire_or_create<E, F>(
         &mut self,
         required_bytes: u32,
@@ -614,7 +622,8 @@ pub(crate) mod win32 {
     use anyhow::{Context, Result, anyhow};
     use bytes::Bytes;
     use std::mem::ManuallyDrop;
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use vela_protocol::VideoCodec;
     use windows::Graphics::Capture::GraphicsCaptureSession;
@@ -629,23 +638,26 @@ pub(crate) mod win32 {
     };
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::Win32::Media::MediaFoundation::{
-        CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
-        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFActivate,
-        IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
+        CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonLowLatency,
+        CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+        CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+        CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxNumRefFrame, ICodecAPI,
+        IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
         IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType,
-        IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
-        MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateAttributes,
-        MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255,
-        MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
-        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
-        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-        MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        IMFSample, IMFShutdown, IMFTransform, METransformHaveOutput, METransformNeedInput,
+        MF_E_BUFFERTOOSMALL, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+        MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+        MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+        MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateAttributes, MFCreateDXGIDeviceManager,
+        MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_NOSOCKET,
+        MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
+        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute,
         MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
@@ -655,7 +667,7 @@ pub(crate) mod win32 {
         eAVEncCommonRateControlMode_CBR, eAVEncH265VProfile_Main_420_10,
     };
     use windows::Win32::System::Com::{
-        COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+        COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
     use windows::Win32::System::Variant::VARIANT;
@@ -684,11 +696,34 @@ pub(crate) mod win32 {
         (u64::from(hi) << 32) | u64::from(lo)
     }
 
+    /// Initializes the process-global Media Foundation platform exactly once and pins the
+    /// process-wide COM Multi-Threaded Apartment (MTA) via `CoIncrementMTAUsage()`.
+    ///
+    /// Repeated per-pipeline `MFStartup`/`MFShutdown` cycles — or dropping the process COM MTA
+    /// refcount to 0 when transient capture/audio/AX threads call `CoUninitialize()` — race with
+    /// NVIDIA/AMD/Intel Async MFT background work-queue threads and cause `0xC0000005`
+    /// (`ntdll.dll!RtlEnterCriticalSection`) access violations on rapid capture restarts. Pinning
+    /// both the COM MTA and Media Foundation for the process lifetime while explicitly shutting
+    /// down each MFT via `IMFShutdown::Shutdown()` eliminates that race.
+    pub(crate) fn ensure_mf_platform_started() -> Result<()> {
+        static MF_PLATFORM_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+        match MF_PLATFORM_INIT.get_or_init(|| {
+            // Intentionally keep the MTA usage cookie alive until process exit so `CoUninitialize`
+            // on worker threads never tears down the process MTA beneath active MF work queues.
+            let _ = unsafe { CoIncrementMTAUsage() };
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.map_err(|e| format!("{e:#}"))
+        }) {
+            Ok(()) => Ok(()),
+            Err(msg) => Err(anyhow!("MFStartup failed: {msg}")),
+        }
+    }
+
     struct SendAsyncResult(IMFAsyncResult);
     unsafe impl Send for SendAsyncResult {}
 
     struct AsyncEventSignal {
         event_raw: isize,
+        closed: AtomicBool,
         pending: Mutex<Option<SendAsyncResult>>,
     }
 
@@ -698,6 +733,7 @@ pub(crate) mod win32 {
                 .context("CreateEventW failed for Async MFT event waiter")?;
             Ok(Arc::new(Self {
                 event_raw: handle.0 as isize,
+                closed: AtomicBool::new(false),
                 pending: Mutex::new(None),
             }))
         }
@@ -707,8 +743,25 @@ pub(crate) mod win32 {
         }
 
         fn deliver(&self, result: IMFAsyncResult) {
-            if let Ok(mut guard) = self.pending.lock() {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(mut guard) = self.pending.lock()
+                && !self.closed.load(Ordering::Acquire)
+            {
                 *guard = Some(SendAsyncResult(result));
+            }
+            if !self.closed.load(Ordering::Acquire) {
+                unsafe {
+                    let _ = SetEvent(self.handle());
+                }
+            }
+        }
+
+        fn close(&self) {
+            self.closed.store(true, Ordering::Release);
+            if let Ok(mut guard) = self.pending.lock() {
+                *guard = None;
             }
             unsafe {
                 let _ = SetEvent(self.handle());
@@ -796,6 +849,11 @@ pub(crate) mod win32 {
                 self.in_flight = true;
             }
             Ok(())
+        }
+
+        pub(crate) fn close(&mut self) {
+            self.signal.close();
+            self.in_flight = false;
         }
 
         pub(crate) fn next_event(&mut self, timeout_ms: u32) -> Result<Option<IMFMediaEvent>> {
@@ -985,26 +1043,119 @@ pub(crate) mod win32 {
         anyhow::bail!("no Media Foundation encoder MFT found for {codec:?}")
     }
 
-    fn apply_codec_api_defaults(mft: &IMFTransform, fps: u32, bitrate_bps: u32) {
+    #[derive(Clone, Copy, Debug, Default)]
+    struct CodecApiApplyMask {
+        low_latency: bool,
+        quality_vs_speed: bool,
+        rate_control: bool,
+        mean_bitrate: bool,
+        max_bitrate: bool,
+        buffer_size: bool,
+        bframes: bool,
+        max_ref: bool,
+        gop: bool,
+    }
+
+    impl CodecApiApplyMask {
+        fn accepted_count(self) -> u8 {
+            u8::from(self.low_latency)
+                + u8::from(self.quality_vs_speed)
+                + u8::from(self.rate_control)
+                + u8::from(self.mean_bitrate)
+                + u8::from(self.max_bitrate)
+                + u8::from(self.buffer_size)
+                + u8::from(self.bframes)
+                + u8::from(self.max_ref)
+                + u8::from(self.gop)
+        }
+    }
+
+    fn apply_codec_api_defaults(
+        mft: &IMFTransform,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> CodecApiApplyMask {
         let Ok(codec_api) = mft.cast::<ICodecAPI>() else {
-            return;
+            return CodecApiApplyMask::default();
         };
         unsafe {
             let v_low_lat = VARIANT::from(true);
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonLowLatency, &v_low_lat);
+            let low_latency = codec_api
+                .SetValue(&CODECAPI_AVEncCommonLowLatency, &v_low_lat)
+                .is_ok();
+
+            // Balanced-fast low-latency preset (33/100 -> NVENC P2/P3 class) to sustain 4K@60-120fps
+            // under 99% GPU game loads without heavy lookahead/multi-pass stalls.
+            let v_qvs = VARIANT::from(33u32);
+            let quality_vs_speed = codec_api
+                .SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs)
+                .is_ok();
 
             let v_rc = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
+            let rate_control = codec_api
+                .SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc)
+                .is_ok();
 
-            let v_br = VARIANT::from(bitrate_bps);
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br);
+            let (mean_bps, max_bps, vbv_bytes) = super::compute_mf_vbv_caps(bitrate_bps);
+            let v_br = VARIANT::from(mean_bps);
+            let mean_bitrate = codec_api
+                .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br)
+                .is_ok();
+            let v_max_br = VARIANT::from(max_bps);
+            let max_bitrate = codec_api
+                .SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max_br)
+                .is_ok();
+            let v_vbv = VARIANT::from(vbv_bytes);
+            let buffer_size = codec_api
+                .SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv)
+                .is_ok();
 
             let v_bframes = VARIANT::from(0u32);
-            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bframes);
+            let bframes = codec_api
+                .SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bframes)
+                .is_ok();
 
-            let gop_frames = fps.saturating_mul(10).clamp(60, 1200);
+            let v_max_ref = VARIANT::from(1u32);
+            let max_ref = codec_api
+                .SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v_max_ref)
+                .is_ok();
+
+            // Bound GOP to <= 3s (60..=360 frames) instead of 10s/1200 frames so keyframe recovery
+            // never stalls in multi-second black screens if an IDR is dropped under load.
+            let gop_frames = fps.saturating_mul(3).clamp(60, 360);
             let v_gop = VARIANT::from(gop_frames);
-            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+            let gop = codec_api
+                .SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop)
+                .is_ok();
+
+            CodecApiApplyMask {
+                low_latency,
+                quality_vs_speed,
+                rate_control,
+                mean_bitrate,
+                max_bitrate,
+                buffer_size,
+                bframes,
+                max_ref,
+                gop,
+            }
+        }
+    }
+
+    /// Cleanly flushes, unbinds D3D manager, and invokes `IMFShutdown::Shutdown()` on an MFT so
+    /// unlocked Async hardware MFT candidates (including rejected ones during `open()`) never drop
+    /// while background MF work-queue threads still hold internal critical sections.
+    fn shutdown_mft_cleanly(mft: &IMFTransform) {
+        unsafe {
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+        }
+        if let Ok(mf_shutdown) = mft.cast::<IMFShutdown>() {
+            unsafe {
+                let _ = mf_shutdown.Shutdown();
+            }
         }
     }
 
@@ -1036,6 +1187,12 @@ pub(crate) mod win32 {
                 dxgi_zero_copy = true;
             }
         }
+
+        // Apply ICodecAPI rate-control and low-latency defaults BEFORE SetOutputType/SetInputType
+        // because NVIDIA NVENC (`nvEncMFTH265.dll`) initializes its hardware encoder session during
+        // type negotiation and ignores CBR / MaxBitRate / VBV BufferSize / LowLatency if only set
+        // afterward. Re-apply again after SetInputType for MFTs that reset defaults on type change.
+        let pre_api = apply_codec_api_defaults(mft, fps, bitrate_bps);
 
         let vui = vui_descriptor_for_profile(codec, color_profile);
         let out_subtype = match codec {
@@ -1113,7 +1270,24 @@ pub(crate) mod win32 {
             })?;
         }
 
-        apply_codec_api_defaults(mft, fps, bitrate_bps);
+        let post_api = apply_codec_api_defaults(mft, fps, bitrate_bps);
+        let (mean_bps, max_bps, vbv_bytes) = super::compute_mf_vbv_caps(bitrate_bps);
+        tracing::info!(
+            "[vela-win-capture] MFT ICodecAPI configured (codec={codec:?} mean={}kbps max={}kbps vbv={}KiB pre={}/9[rc={} vbv={} ll={} qvs={}] post={}/9[rc={} vbv={} ll={} qvs={}])",
+            mean_bps / 1000,
+            max_bps / 1000,
+            vbv_bytes / 1024,
+            pre_api.accepted_count(),
+            pre_api.rate_control,
+            pre_api.buffer_size,
+            pre_api.low_latency,
+            pre_api.quality_vs_speed,
+            post_api.accepted_count(),
+            post_api.rate_control,
+            post_api.buffer_size,
+            post_api.low_latency,
+            post_api.quality_vs_speed,
+        );
 
         unsafe {
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -1122,7 +1296,8 @@ pub(crate) mod win32 {
         Ok((is_async, dxgi_zero_copy))
     }
 
-    const MIN_OUTPUT_BUFFER_BYTES: u32 = 512 * 1024;
+    const MIN_OUTPUT_BUFFER_BYTES: u32 = 2 * 1024 * 1024;
+    const MAX_OUTPUT_BUFFER_BYTES: u32 = 8 * 1024 * 1024;
 
     pub(crate) struct Win32MftBackend {
         event_waiter: Option<AsyncMftEventWaiter>,
@@ -1173,63 +1348,79 @@ pub(crate) mod win32 {
         }
 
         fn drain_output(&mut self) -> Result<Option<(Bytes, Option<u64>)>> {
-            let out_sample = if self.mft_provides_output_samples {
-                None
-            } else {
-                let (sample, buf) = self.output_sample_cache.acquire_or_create(
-                    self.output_buffer_min_bytes,
-                    is_mf_sample_pair_exclusive,
-                    |cap| {
-                        let s = unsafe { MFCreateSample() }?;
-                        let b = unsafe { MFCreateMemoryBuffer(cap) }?;
-                        unsafe { s.AddBuffer(&b)? };
-                        Ok((s, b))
-                    },
-                )?;
-                unsafe { buf.SetCurrentLength(0)? };
-                Some(sample)
-            };
+            for _attempt in 0..3 {
+                let out_sample = if self.mft_provides_output_samples {
+                    None
+                } else {
+                    let (sample, buf) = self.output_sample_cache.acquire_or_create(
+                        self.output_buffer_min_bytes,
+                        is_mf_sample_pair_exclusive,
+                        |cap| {
+                            let s = unsafe { MFCreateSample() }?;
+                            let b = unsafe { MFCreateMemoryBuffer(cap) }?;
+                            unsafe { s.AddBuffer(&b)? };
+                            Ok((s, b))
+                        },
+                    )?;
+                    unsafe { buf.SetCurrentLength(0)? };
+                    Some(sample)
+                };
 
-            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(out_sample),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            }];
-            let mut status: u32 = 0;
-            let out_res = unsafe { self.mft.ProcessOutput(0, &mut out_buf, &mut status) };
-            let produced = unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
-            let _events = unsafe { ManuallyDrop::take(&mut out_buf[0].pEvents) };
-            if let Err(err) = out_res {
-                if err.code() == MF_E_TRANSFORM_STREAM_CHANGE {
-                    if let Ok(new_type) = unsafe { self.mft.GetOutputAvailableType(0, 0) } {
-                        let _ = unsafe { self.mft.SetOutputType(0, &new_type, 0) };
+                let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(out_sample),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                }];
+                let mut status: u32 = 0;
+                let out_res = unsafe { self.mft.ProcessOutput(0, &mut out_buf, &mut status) };
+                let produced = unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
+                let _events = unsafe { ManuallyDrop::take(&mut out_buf[0].pEvents) };
+                if let Err(err) = out_res {
+                    if err.code() == MF_E_TRANSFORM_STREAM_CHANGE {
+                        if let Ok(new_type) = unsafe { self.mft.GetOutputAvailableType(0, 0) } {
+                            let _ = unsafe { self.mft.SetOutputType(0, &new_type, 0) };
+                        }
+                        self.refresh_output_stream_info();
+                        return Ok(None);
                     }
-                    self.refresh_output_stream_info();
-                    return Ok(None);
+                    if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                        return Ok(None);
+                    }
+                    if err.code() == MF_E_BUFFERTOOSMALL
+                        && !self.mft_provides_output_samples
+                        && self.output_buffer_min_bytes < MAX_OUTPUT_BUFFER_BYTES
+                    {
+                        self.output_buffer_min_bytes = self
+                            .output_buffer_min_bytes
+                            .saturating_mul(2)
+                            .min(MAX_OUTPUT_BUFFER_BYTES);
+                        self.output_sample_cache.clear();
+                        continue;
+                    }
+                    return Err(err).context("IMFTransform::ProcessOutput failed");
                 }
-                if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                let Some(encoded_sample) = produced else {
                     return Ok(None);
-                }
-                return Err(err).context("IMFTransform::ProcessOutput failed");
+                };
+                let sample_time_us = unsafe { encoded_sample.GetSampleTime() }
+                    .ok()
+                    .and_then(|t| (t >= 0).then_some((t as u64) / 10));
+                let contiguous = unsafe { encoded_sample.ConvertToContiguousBuffer() }?;
+                let mut raw_ptr: *mut u8 = std::ptr::null_mut();
+                let mut cur_len: u32 = 0;
+                let payload = unsafe {
+                    contiguous.Lock(&mut raw_ptr, None, Some(&mut cur_len))?;
+                    let bytes = Bytes::copy_from_slice(std::slice::from_raw_parts(
+                        raw_ptr,
+                        cur_len as usize,
+                    ));
+                    let _ = contiguous.Unlock();
+                    bytes
+                };
+                return Ok(Some((payload, sample_time_us)));
             }
-            let Some(encoded_sample) = produced else {
-                return Ok(None);
-            };
-            let sample_time_us = unsafe { encoded_sample.GetSampleTime() }
-                .ok()
-                .and_then(|t| (t >= 0).then_some((t as u64) / 10));
-            let contiguous = unsafe { encoded_sample.ConvertToContiguousBuffer() }?;
-            let mut raw_ptr: *mut u8 = std::ptr::null_mut();
-            let mut cur_len: u32 = 0;
-            let payload = unsafe {
-                contiguous.Lock(&mut raw_ptr, None, Some(&mut cur_len))?;
-                let bytes =
-                    Bytes::copy_from_slice(std::slice::from_raw_parts(raw_ptr, cur_len as usize));
-                let _ = contiguous.Unlock();
-                bytes
-            };
-            Ok(Some((payload, sample_time_us)))
+            Ok(None)
         }
 
         fn next_event(&mut self, timeout_ms: u32) -> Result<Option<AsyncMftEventKind>> {
@@ -1268,6 +1459,7 @@ pub(crate) mod win32 {
         pub(crate) enc_width: u16,
         pub(crate) enc_height: u16,
         pub(crate) fps: u32,
+        is_shutdown: bool,
     }
 
     impl MfEncoderSession {
@@ -1337,6 +1529,7 @@ pub(crate) mod win32 {
                                     break;
                                 }
                                 Err(err) => {
+                                    shutdown_mft_cleanly(&mft_try);
                                     last_10bit_err = Some(err);
                                 }
                             }
@@ -1422,6 +1615,7 @@ pub(crate) mod win32 {
                                     break 'codec_loop;
                                 }
                                 Err(e) => {
+                                    shutdown_mft_cleanly(&mft_try);
                                     tracing::debug!(
                                         "[vela-win-capture] candidate {codec_try:?} (hw={hw_try}) configure_mft failed ({e:#}); trying next candidate"
                                     );
@@ -1468,15 +1662,21 @@ pub(crate) mod win32 {
                 enc_width,
                 enc_height,
                 fps,
+                is_shutdown: false,
             })
         }
 
         pub(crate) fn set_bitrate_kbps(&self, kbps: u32) {
             if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
                 let bps = kbps.saturating_mul(1000).clamp(500_000, 60_000_000);
-                let v = VARIANT::from(bps);
+                let (mean_bps, max_bps, vbv_bytes) = super::compute_mf_vbv_caps(bps);
+                let v = VARIANT::from(mean_bps);
+                let v_max = VARIANT::from(max_bps);
+                let v_vbv = VARIANT::from(vbv_bytes);
                 unsafe {
                     let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
                 }
             }
         }
@@ -1490,13 +1690,45 @@ pub(crate) mod win32 {
             }
         }
 
-        pub(crate) fn flush(&mut self) {
-            let _ = unsafe {
-                self.backend
+        /// Cleanly drains and shuts down the underlying Media Foundation Transform (including
+        /// `IMFShutdown::Shutdown()` for Async hardware MFTs) so background MF work-queue threads
+        /// cancel pending `BeginGetEvent` callbacks before any COM interface is released.
+        pub(crate) fn shutdown(&mut self) {
+            if self.is_shutdown {
+                return;
+            }
+            self.is_shutdown = true;
+            unsafe {
+                let _ = self
+                    .backend
                     .mft
-                    .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
-            };
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                let _ = self
+                    .backend
+                    .mft
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                let _ = self
+                    .backend
+                    .mft
+                    .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                let _ = self
+                    .backend
+                    .mft
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+            if let Some(waiter) = self.backend.event_waiter.as_mut() {
+                waiter.close();
+            }
             self.pipeline.reset();
+            self.dxgi_input_cache.clear();
+            self.cpu_input_ring.clear();
+            if let Ok(mf_shutdown) = self.backend.mft.cast::<IMFShutdown>() {
+                unsafe {
+                    let _ = mf_shutdown.Shutdown();
+                }
+            }
+            self.backend.event_waiter = None;
+            self.backend.output_sample_cache.clear();
         }
 
         pub(crate) fn invalidate_dxgi_input_cache(&mut self) {
@@ -1587,9 +1819,15 @@ pub(crate) mod win32 {
         }
     }
 
+    impl Drop for MfEncoderSession {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
     pub(crate) fn probe_capture_backend_win32(prefer_codec: VideoCodec) -> CaptureBackendStatus {
         let wgc_ok = GraphicsCaptureSession::IsSupported().unwrap_or(false);
-        let mf_started = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_ok();
+        let mf_started = ensure_mf_platform_started().is_ok();
         let (mf_hw, active_codec, reason) = if mf_started {
             let res = find_video_encoder_mft(prefer_codec)
                 .map(|(_, hw)| (hw, prefer_codec, None))
@@ -1602,7 +1840,6 @@ pub(crate) mod win32 {
                         )
                     })
                 });
-            let _ = unsafe { MFShutdown() };
             match res {
                 Ok(v) => v,
                 Err(e) => (false, VideoCodec::H264, Some(e.to_string())),
@@ -1652,16 +1889,7 @@ pub(crate) mod win32 {
     ) -> Result<String> {
         let com_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         let res = (|| -> Result<String> {
-            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.context("MFStartup failed")?;
-            struct MfGuard;
-            impl Drop for MfGuard {
-                fn drop(&mut self) {
-                    unsafe {
-                        let _ = MFShutdown();
-                    }
-                }
-            }
-            let _mf = MfGuard;
+            ensure_mf_platform_started()?;
 
             let (device, context, hw_d3d) = create_d3d11_device()?;
             let w = (u32::from(width.max(64)) & !1).min(u32::from(u16::MAX)) as u16;
@@ -1861,7 +2089,7 @@ pub(crate) mod win32 {
             );
 
             // Release EVERY MF/D3D11 COM interface strictly BEFORE `_mf` runs `MFShutdown()`.
-            encoder.flush();
+            encoder.shutdown();
             drop(encoder);
             drop(src_tex);
             drop(context);
@@ -1875,9 +2103,48 @@ pub(crate) mod win32 {
     }
 }
 
+/// Computes bounded Media Foundation bitrate + VBV caps `(mean_bps, max_bps, vbv_buffer_bytes)`
+/// to prevent unguarded IDR/scene-change bursts from flooding LAN Wi-Fi AP rings or WAN links.
+pub fn compute_mf_vbv_caps(bitrate_bps: u32) -> (u32, u32, u32) {
+    let mean_bps = bitrate_bps.clamp(500_000, 60_000_000);
+    // 1.15x peak cap (capped at 55 Mbps for <=55 Mbps targets, or mean_bps above) leaves clean
+    // headroom for 4K IDRs while preventing 80-220 Mbps Wi-Fi burst loss spikes.
+    let max_cap = mean_bps.max(55_000_000);
+    let max_bps = mean_bps
+        .saturating_mul(23)
+        .saturating_div(20)
+        .clamp(mean_bps, max_cap);
+    // 0.25 s VBV buffer in bytes (mean_bps / 32), bounded to [64 KiB, 2 MiB].
+    let vbv_bytes = (mean_bps / 32).clamp(64 * 1024, 2 * 1024 * 1024);
+    (mean_bps, max_bps, vbv_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_mf_vbv_caps_bounds_mean_max_and_vbv_buffer() {
+        let (mean_low, max_low, vbv_low) = compute_mf_vbv_caps(100_000);
+        assert_eq!(mean_low, 500_000);
+        assert_eq!(max_low, 575_000);
+        assert_eq!(vbv_low, 64 * 1024);
+
+        let (mean_mid, max_mid, vbv_mid) = compute_mf_vbv_caps(16_000_000);
+        assert_eq!(mean_mid, 16_000_000);
+        assert_eq!(max_mid, 18_400_000);
+        assert_eq!(vbv_mid, 500_000);
+
+        let (mean_50m, max_50m, vbv_50m) = compute_mf_vbv_caps(50_000_000);
+        assert_eq!(mean_50m, 50_000_000);
+        assert_eq!(max_50m, 55_000_000);
+        assert_eq!(vbv_50m, 1_562_500);
+
+        let (mean_high, max_high, vbv_high) = compute_mf_vbv_caps(120_000_000);
+        assert_eq!(mean_high, 60_000_000);
+        assert_eq!(max_high, 60_000_000);
+        assert_eq!(vbv_high, 1_875_000);
+    }
 
     #[test]
     fn vui_descriptor_maps_hdr10_pq_bt2020_and_sdr_bt709_cleanly() {

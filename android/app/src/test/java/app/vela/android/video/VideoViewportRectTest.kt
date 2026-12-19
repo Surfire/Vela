@@ -231,6 +231,38 @@ class VideoViewportRectTest {
             ImeViewportSyncState.ApplyDecision.APPLY_IMMEDIATE,
             sync.onApplyWindowInsets(imeReportedVisible = false, rawImeBottomPx = 0, nowMs = 1210L)
         )
+        // Post-onShown OEM overshoot settle (e.g. vivo 1068 -> 1026 within 250ms) applies immediately without reverse bounce
+        assertEquals(
+            ImeViewportSyncState.ApplyDecision.APPLY_IMMEDIATE,
+            sync.onApplyWindowInsets(imeReportedVisible = true, rawImeBottomPx = 1026, nowMs = 1350L)
+        )
+        assertFalse(
+            ImeViewportShiftPolicy.shouldApplyTextFocusShift(
+                imeVisible = true,
+                focusActive = false,
+                currentShiftPx = 921f,
+                targetShiftPx = 0f,
+                hysteresisPx = 48f
+            )
+        )
+        assertFalse(
+            ImeViewportShiftPolicy.shouldApplyTextFocusShift(
+                imeVisible = true,
+                focusActive = true,
+                currentShiftPx = 849f,
+                targetShiftPx = 847f,
+                hysteresisPx = 48f
+            )
+        )
+        assertTrue(
+            ImeViewportShiftPolicy.shouldApplyTextFocusShift(
+                imeVisible = true,
+                focusActive = true,
+                currentShiftPx = 849f,
+                targetShiftPx = 192f,
+                hysteresisPx = 48f
+            )
+        )
 
         // Dropped `onEnd`: while fresh (<450ms), touch self-heal does NOT disrupt active animation.
         sync.onAnimationPrepare(token = 3, nowMs = 2000L)

@@ -106,6 +106,7 @@ class MainActivity : FragmentActivity() {
                             runCatching { VelaHostStore.selectHost(appCtx, host.id) }
                         }
                         val intent = Intent(this, SessionActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                             putExtra("host_id", host.id)
                             putExtra("name", host.name.trim().ifEmpty { "My Computer" })
                             putExtra("lan_ip", host.lanIp.trim())
@@ -114,6 +115,15 @@ class MainActivity : FragmentActivity() {
                             putExtra("fingerprint", host.fingerprint.trim())
                             putExtra("p2p_endpoint_id", host.p2pEndpointId.trim())
                             putExtra("host_os", host.normalizedOs)
+                            if (host.ipv6Ip.isNotBlank()) {
+                                putExtra("ipv6_ip", host.ipv6Ip)
+                            }
+                            if (host.globalIpv6s.isNotEmpty()) {
+                                putStringArrayListExtra(
+                                    SessionActivity.EXTRA_GLOBAL_IPV6S,
+                                    ArrayList(host.globalIpv6s)
+                                )
+                            }
                             if (host.pairingToken.isNotBlank()) {
                                 putExtra("pairing_token", host.pairingToken.trim())
                             }
@@ -565,7 +575,8 @@ private fun VelaHomeScreen(
                     p2pEndpointId = payload.p2pEndpointId,
                     hostOs = payload.hostOs,
                     markConnectedNow = autoConnect,
-                    pairingToken = payload.pairingToken.takeIf { it.isNotBlank() }
+                    pairingToken = payload.pairingToken.takeIf { it.isNotBlank() },
+                    ipv6Ip = payload.ipv6Ip.takeIf { it.isNotBlank() }
                 )
             }
             hostSnapshot = updated

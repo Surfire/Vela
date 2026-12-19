@@ -594,6 +594,53 @@ pub fn resolve_display_target(
     }
 }
 
+/// Validates and resolves live OS monitor geometry from `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)`
+/// and/or `EnumDisplayMonitors`/`GetMonitorInfoW` bounds.
+///
+/// Enforces end-state truth:
+/// - Rejects half-detached or unready `0x0` (`< 360px`) virtual display adapters instead of
+///   clamping `0` up to `360` or fabricating `(0, 0, 1920, 1080)` overlapping the primary monitor.
+/// - Falls back to live `hmonitor_rect` when `ENUM_CURRENT_SETTINGS` transiently lags behind
+///   `EnumDisplayMonitors` during an IddCx topology transition.
+/// - Only falls back to `(0, 0, 1920, 1080, 60)` for an active primary physical display when both
+///   OS geometry queries transiently fail (e.g. Session 0 / disconnected RDP probe).
+pub fn resolve_enumerated_monitor_geometry(
+    devmode_geometry: Option<(i32, i32, u32, u32, u32)>,
+    hmonitor_rect: Option<(i32, i32, i32, i32)>,
+    is_virtual: bool,
+    is_primary: bool,
+) -> Option<(i32, i32, u16, u16, u16)> {
+    if let Some((x, y, raw_w, raw_h, raw_hz)) = devmode_geometry
+        && raw_w >= 360
+        && raw_h >= 360
+    {
+        let w = raw_w.min(u32::from(u16::MAX)) as u16;
+        let h = raw_h.min(u32::from(u16::MAX)) as u16;
+        let hz = if (24..=480).contains(&raw_hz) {
+            raw_hz as u16
+        } else {
+            60
+        };
+        return Some((x, y, w, h, hz));
+    }
+
+    if let Some((left, top, right, bottom)) = hmonitor_rect {
+        let raw_w = right.saturating_sub(left);
+        let raw_h = bottom.saturating_sub(top);
+        if raw_w >= 360 && raw_h >= 360 {
+            let w = raw_w.min(i32::from(u16::MAX)) as u16;
+            let h = raw_h.min(i32::from(u16::MAX)) as u16;
+            return Some((left, top, w, h, 60));
+        }
+    }
+
+    if !is_virtual && is_primary {
+        Some((0, 0, 1920, 1080, 60))
+    } else {
+        None
+    }
+}
+
 /// Enumerates active displays on Windows; returns an empty list on non-Windows hosts.
 pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
     #[cfg(windows)]
@@ -603,6 +650,23 @@ pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+/// Returns `true` when `device_name` is attached to the live Windows desktop monitor table with a
+/// valid `HMONITOR` and non-zero bounds (`>= 360x360`) so WGC/DXGI capture can bind immediately.
+pub fn is_monitor_capture_ready(device_name: &str) -> bool {
+    let needle = device_name.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::monitor_is_capture_ready_win32(needle)
+    }
+    #[cfg(not(windows))]
+    {
+        true
     }
 }
 
@@ -624,7 +688,7 @@ pub fn target_hmonitor_for_device(
 mod windows_impl {
     use super::{
         MonitorDescriptor, dpi_percent_to_scale, dpi_to_scale, is_virtual_display_adapter,
-        select_active_display,
+        resolve_enumerated_monitor_geometry, select_active_display,
     };
     use std::collections::HashMap;
     use windows::Win32::Foundation::{LPARAM, POINT, RECT};
@@ -658,21 +722,21 @@ mod windows_impl {
         1
     }
 
-    fn collect_hmonitors_by_device() -> HashMap<String, HMONITOR> {
+    fn collect_hmonitors_by_device() -> HashMap<String, (HMONITOR, RECT)> {
         unsafe extern "system" fn cb(
             hmon: HMONITOR,
             _hdc: HDC,
             _rect: *mut RECT,
             lparam: LPARAM,
         ) -> BOOL {
-            let map = unsafe { &mut *(lparam.0 as *mut HashMap<String, HMONITOR>) };
+            let map = unsafe { &mut *(lparam.0 as *mut HashMap<String, (HMONITOR, RECT)>) };
             let mut info = MONITORINFOEXW::default();
             info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
             if unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() }
             {
                 let dev = utf16_z_to_string(&info.szDevice);
                 if !dev.is_empty() {
-                    map.insert(dev.to_ascii_lowercase(), hmon);
+                    map.insert(dev.to_ascii_lowercase(), (hmon, info.monitorInfo.rcMonitor));
                 }
             }
             BOOL(1)
@@ -773,14 +837,16 @@ mod windows_impl {
             let is_virtual = is_virtual_display_adapter(&adapter_string, &device_id)
                 || is_virtual_display_adapter(&monitor_string, &monitor_id);
 
-            let hmon_opt = hmonitors.get(&device_name.to_ascii_lowercase()).copied();
+            let hmon_entry = hmonitors.get(&device_name.to_ascii_lowercase()).copied();
+            let hmon_opt = hmon_entry.map(|(hm, _)| hm);
+            let hmon_rect = hmon_entry.map(|(_, r)| (r.left, r.top, r.right, r.bottom));
             let scale = query_scale_for_hmonitor(hmon_opt, &device_name);
 
             let mut devmode = DEVMODEW {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,
                 ..Default::default()
             };
-            let (left, top, width, height, refresh_hz) = if unsafe {
+            let devmode_geom = if unsafe {
                 EnumDisplaySettingsW(
                     PCWSTR::from_raw(dd.DeviceName.as_ptr()),
                     ENUM_CURRENT_SETTINGS,
@@ -789,16 +855,23 @@ mod windows_impl {
                 .as_bool()
             } {
                 let pos = unsafe { devmode.Anonymous1.Anonymous2.dmPosition };
-                let w = devmode.dmPelsWidth.clamp(360, u32::from(u16::MAX)) as u16;
-                let h = devmode.dmPelsHeight.clamp(360, u32::from(u16::MAX)) as u16;
-                let hz = if (24..=480).contains(&devmode.dmDisplayFrequency) {
-                    devmode.dmDisplayFrequency as u16
-                } else {
-                    60
-                };
-                (pos.x, pos.y, w, h, hz)
+                Some((
+                    pos.x,
+                    pos.y,
+                    devmode.dmPelsWidth,
+                    devmode.dmPelsHeight,
+                    devmode.dmDisplayFrequency,
+                ))
             } else {
-                (0, 0, 1920, 1080, 60)
+                None
+            };
+            let Some((left, top, width, height, refresh_hz)) = resolve_enumerated_monitor_geometry(
+                devmode_geom,
+                hmon_rect,
+                is_virtual,
+                is_primary,
+            ) else {
+                continue;
             };
 
             let display_label = if !monitor_string.trim().is_empty()
@@ -867,6 +940,19 @@ mod windows_impl {
         let ptr = (&raw mut ctx) as isize;
         let _ = unsafe { EnumDisplayMonitors(None, None, Some(cb), LPARAM(ptr)) };
         ctx.found
+    }
+
+    pub fn monitor_is_capture_ready_win32(device_name: &str) -> bool {
+        let Some(hmon) = target_hmonitor_for_device_win32(device_name) else {
+            return false;
+        };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() } {
+            return false;
+        }
+        let r = info.monitorInfo.rcMonitor;
+        r.right.saturating_sub(r.left) >= 360 && r.bottom.saturating_sub(r.top) >= 360
     }
 
     pub fn target_hmonitor_win32(prefer_virtual: bool) -> Option<HMONITOR> {
@@ -1176,5 +1262,44 @@ mod tests {
         assert!(!res_missing.is_virtual);
         assert_eq!(res_missing.active_display_id, "primary");
         assert_eq!(res_missing.bounds(), (0, 0, 3840, 2160));
+    }
+
+    #[test]
+    fn enumerated_monitor_geometry_rejects_unready_zero_virtual_adapters() {
+        // Live valid virtual display passes through with exact bounds & normalized Hz.
+        assert_eq!(
+            resolve_enumerated_monitor_geometry(
+                Some((3840, 0, 2560, 1600, 120)),
+                Some((3840, 0, 6400, 1600)),
+                true,
+                false,
+            ),
+            Some((3840, 0, 2560, 1600, 120))
+        );
+        // Half-detached 0x0 virtual adapter with no HMONITOR MUST be rejected (not clamped to 360x360!).
+        assert_eq!(
+            resolve_enumerated_monitor_geometry(Some((0, 0, 0, 0, 0)), None, true, false),
+            None
+        );
+        // Failed ENUM_CURRENT_SETTINGS on a virtual adapter without HMONITOR MUST NOT fabricate (0,0,1920,1080)!
+        assert_eq!(
+            resolve_enumerated_monitor_geometry(None, None, true, false),
+            None
+        );
+        // If ENUM_CURRENT_SETTINGS transiently lags while live HMONITOR already has valid bounds, use HMONITOR bounds.
+        assert_eq!(
+            resolve_enumerated_monitor_geometry(None, Some((2560, 0, 4480, 1080)), true, false),
+            Some((2560, 0, 1920, 1080, 60))
+        );
+        // Primary physical fallback remains safe in Session 0 / RDP probes when both queries fail.
+        assert_eq!(
+            resolve_enumerated_monitor_geometry(None, None, false, true),
+            Some((0, 0, 1920, 1080, 60))
+        );
+        // Unready secondary physical 0x0 adapter without HMONITOR is skipped cleanly.
+        assert_eq!(
+            resolve_enumerated_monitor_geometry(Some((0, 0, 0, 0, 0)), None, false, false),
+            None
+        );
     }
 }

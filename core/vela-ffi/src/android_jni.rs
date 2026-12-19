@@ -165,7 +165,7 @@ impl NativeCallbackIds {
                 "onFileReceived",
                 "(JLjava/lang/String;JLjava/lang/String;)V",
             ),
-            on_cursor_update: resolve_method_id(env, &cls, "onCursorUpdate", "(ZIIIIFFJ[B)V"),
+            on_cursor_update: resolve_method_id(env, &cls, "onCursorUpdate", "(ZZIIIIFFJI[B)V"),
             on_ndk_first_frame: resolve_method_id(env, &cls, "onNdkFirstFrame", "(II)V"),
         }
     }
@@ -325,7 +325,7 @@ fn connect_impl(
                 Ok(obj) if !obj.is_null() => {
                     let jstr = JString::from(obj);
                     let s = read_jstring_opt(&mut env, &jstr);
-                    if let Ok(addr) = s.parse::<SocketAddr>() {
+                    if let Ok(addr) = s.trim().parse::<SocketAddr>() {
                         candidates.push(addr);
                     }
                 }
@@ -449,16 +449,60 @@ fn connect_impl(
         }
     });
 
+    // Spawn 0x09 RtcCapabilities uni-stream receive loop (zero Stream-0 breakage on legacy peers)
+    let rtc_caps_sess = session.clone();
+    let rtc_caps_vm = vm.clone();
+    let rtc_caps_cb = cb_ref.clone();
+    let rtc_caps_barrier = barrier.clone();
+    rt.spawn(async move {
+        while let Ok(caps) = rtc_caps_sess.recv_rtc_capabilities().await {
+            if let Ok(json) = serde_json::to_string(&caps.into_control_message()) {
+                emit_control(&rtc_caps_vm, &rtc_caps_cb, cb_ids, &rtc_caps_barrier, &json);
+            }
+        }
+    });
+
     // Spawn control receive loop
     let ctrl_sess = session.clone();
     let ctrl_vm = vm.clone();
     let ctrl_cb = cb_ref.clone();
     let ctrl_barrier = barrier.clone();
     rt.spawn(async move {
+        let mut sent_rtc_caps = false;
         loop {
             match ctrl_sess.recv_control().await {
                 Ok(ControlMessage::Disconnect) => break,
                 Ok(msg) => {
+                    match &msg {
+                        ControlMessage::HelloAck { .. } if !sent_rtc_caps => {
+                            // Advertise vela-rtc over UniStreamKind::RtcCapabilities (0x09), NEVER
+                            // Stream-0 discriminant 59, so legacy v0.6/v0.7 hosts safely drop 0x09
+                            // via STOP_SENDING(0) instead of failing Stream-0 postcard decode.
+                            sent_rtc_caps = true;
+                            let caps_sess = ctrl_sess.clone();
+                            tokio::spawn(async move {
+                                let _ = caps_sess
+                                    .send_rtc_capabilities_stream(
+                                        VelaSession::local_rtc_capabilities_header(),
+                                    )
+                                    .await;
+                            });
+                        }
+                        ControlMessage::RtcMediaCapabilities {
+                            version,
+                            max_datagram_bytes,
+                            fec_schemes,
+                            adaptive_enabled,
+                        } => {
+                            ctrl_sess.set_peer_rtc_capabilities(
+                                *version,
+                                *max_datagram_bytes,
+                                *fec_schemes,
+                                *adaptive_enabled,
+                            );
+                        }
+                        _ => {}
+                    }
                     if let Ok(json) = serde_json::to_string(&msg) {
                         emit_control(&ctrl_vm, &ctrl_cb, cb_ids, &ctrl_barrier, &json);
                     }
@@ -1534,9 +1578,14 @@ fn emit_cursor_update(
             cb,
             ids.on_cursor_update,
             "onCursorUpdate",
-            "(ZIIIIFFJ[B)V",
+            "(ZZIIIIFFJI[B)V",
             &[
                 JValue::Bool(if hdr.visible { JNI_TRUE } else { JNI_FALSE }),
+                JValue::Bool(if hdr.in_bounds || hdr.visible {
+                    JNI_TRUE
+                } else {
+                    JNI_FALSE
+                }),
                 JValue::Int(hdr.hot_x as i32),
                 JValue::Int(hdr.hot_y as i32),
                 JValue::Int(hdr.width as i32),
@@ -1544,6 +1593,7 @@ fn emit_cursor_update(
                 JValue::Float(hdr.x_norm),
                 JValue::Float(hdr.y_norm),
                 JValue::Long(hdr.shape_hash as i64),
+                JValue::Int(hdr.input_echo_seq as i32),
                 JValue::Object(&png_obj),
             ],
         );

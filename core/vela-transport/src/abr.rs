@@ -1,8 +1,11 @@
-//! ABR 2.0 adaptive bitrate & frame-rate controller for QUIC Stream-per-Frame video.
+//! ABR 2.5 adaptive bitrate & frame-rate controller for QUIC Stream-per-Frame video.
 //!
-//! Improvements over v0.3:
+//! Improvements over v0.3 / ABR 2.0:
 //! - 20-second sliding-window min-RTT baseline (cleanly re-anchors on Wi-Fi <-> 5G roaming).
 //! - Packet loss & congestion-event signals from `quinn` / `iroh` `Connection::stats()`.
+//! - Sustained-inflation trend window (`consecutive_high_inflation_ticks >= 2` with raw RTT excess)
+//!   so isolated 5G radio scheduling spikes (45..110ms) hold bitrate/FPS steady without collapsing
+//!   or killing startup ramp, while genuine queuing / extreme spikes (>110ms) back off cleanly.
 //! - Fast multiplicative startup ramp on zero-loss paths.
 //! - High-FPS (up to 120fps) gated on low queuing inflation + zero loss + bandwidth rather than
 //!   a rigid `< 10ms` absolute RTT ceiling, enabling smooth 120fps on clean WAN/Tailscale/5G paths.
@@ -16,13 +19,18 @@ pub struct AbrAction {
     pub target_fps: u8,
 }
 
-/// Periodic network telemetry snapshot fed into ABR 2.0.
+/// Periodic network telemetry snapshot fed into ABR 2.5+.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TransportStatsSample {
     pub rtt: Duration,
     pub lost_packets_delta: u64,
     pub sent_packets_delta: u64,
     pub congestion_events_delta: u64,
+    /// Current QUIC congestion window in bytes (`0` when unavailable / unconstrained).
+    pub cwnd_bytes: u64,
+    /// Observed actual send bitrate in kbps over the sampling interval (`None` when not reported;
+    /// `Some(0)` represents an active sample with an idle/static screen sending 0 kbps).
+    pub actual_send_kbps: Option<u32>,
 }
 
 pub const ABR_MIN_KBPS: u32 = 2_000;
@@ -31,9 +39,49 @@ pub const ABR_HARD_MAX_KBPS: u32 = 50_000;
 pub const ABR_MIN_FPS: u8 = 30;
 pub const ABR_DEFAULT_MAX_FPS: u8 = 60;
 pub const ABR_HARD_MAX_FPS: u8 = 120;
+/// Non-LAN RTT threshold (`>= 15ms`) above which the app-limited guard blocks blind upward
+/// bitrate inflation past [`ABR_APP_LIMITED_CEILING_KBPS`]. Ultra-low-RTT LAN/USB (`< 12ms`)
+/// remains free to ramp cleanly to 50 Mbps.
+pub const ABR_APP_LIMITED_MIN_RTT_MS: f64 = 15.0;
+/// Maximum bitrate (`20 Mbps`) an app-limited non-LAN stream may hold/recover to without real
+/// video send utilization (`actual_send_kbps >= 45% * current_kbps`).
+pub const ABR_APP_LIMITED_CEILING_KBPS: u32 = 20_000;
+/// Maximum actual send rate (`250 kbps`) classified as keepalive/idle traffic on non-LAN paths,
+/// immunizing static 5G desktops against RRC/DRX radio-sleep RTT spikes.
+pub const ABR_KEEPALIVE_IDLE_MAX_KBPS: u32 = 250;
+/// Lifetime (`120s`) for remembering a recently observed bottleneck ceiling so static-desktop
+/// idle periods do not blindly re-inflate back to 20–50 Mbps and explode on scroll.
+pub const ABR_MEASURED_CEILING_TTL: Duration = Duration::from_secs(120);
+/// Floor (`6 Mbps`) for the remembered non-LAN idle ramp ceiling so 60fps recovery stays crisp.
+pub const ABR_MEASURED_CEILING_MIN_KBPS: u32 = 6_000;
+/// Video CWND headroom ratio (`0.85`): reserves 15% of QUIC congestion-window pacing capacity
+/// for mouse cursor (`0x16`), `FastInput` (`0x15`), audio, and Stream-0 control so TUN/UDP
+/// queues never overflow.
+pub const ABR_CWND_VIDEO_HEADROOM_RATIO: f64 = 0.85;
 
 /// Sliding window duration for min-RTT baseline estimation (handles Wi-Fi <-> 5G handoffs).
 pub const BASELINE_RTT_WINDOW: Duration = Duration::from_secs(20);
+/// Upper byte bound (`8 KiB`, covering BBR's `4 * 1200 B = 4_800 B` `min_cwnd`) below which a
+/// single isolated 250ms tick drop (`< prev_cwnd / 2`) is treated as a transient 200ms BBR
+/// `ProbeRTT` dip rather than a real link collapse.
+pub const ABR_BBR_PROBE_RTT_CWND_MAX_BYTES: u64 = 8 * 1024;
+/// Maximum elapsed time (`750ms`) after a healthy active CWND sample during which a single
+/// `<= 8 KiB` dip is filtered as a 200ms BBR `ProbeRTT` phase.
+pub const ABR_BBR_PROBE_RTT_FILTER_WINDOW: Duration = Duration::from_millis(750);
+/// Refractory cooldown (`750ms`) between loss/congestion multiplicative step-downs so a single
+/// 0.5s VideoToolbox VBV scroll burst never cascades `0.70^4` in one second while draining.
+pub const ABR_LOSS_BACKOFF_COOLDOWN: Duration = Duration::from_millis(750);
+/// Non-LAN (`baseline_rtt >= 15ms`) bitrate threshold (`24 Mbps`) required before promoting from
+/// crisp `60fps` to `120fps`, avoiding 120fps uni-stream bursts over finite 5G/TUN pipes.
+pub const ABR_NON_LAN_HIGH_FPS_MIN_KBPS: u32 = 24_000;
+/// Non-LAN (`baseline_rtt >= 15ms`) bitrate floor (`2.5 Mbps`) below which FPS drops `60 -> 30`.
+pub const ABR_NON_LAN_MIN_60FPS_KBPS: u32 = 2_500;
+/// Queuing inflation threshold above which sustained congestion triggers multiplicative backoff.
+pub const ABR_HIGH_INFLATION_MS: f64 = 45.0;
+/// Extreme single-tick queuing inflation threshold triggering immediate multiplicative backoff.
+pub const ABR_EXTREME_INFLATION_MS: f64 = 110.0;
+/// Consecutive high-inflation ticks required before executing severe `0.70x` backoff.
+pub const ABR_SUSTAINED_HIGH_INFLATION_TICKS: u32 = 2;
 
 pub struct AbrController {
     min_kbps: u32,
@@ -45,7 +93,12 @@ pub struct AbrController {
     baseline_rtt_ms: f64,
     ewma_rtt_ms: f64,
     rtt_window: VecDeque<(Instant, f64)>,
+    last_active_cwnd: Option<(Instant, u64)>,
+    last_loss_backoff_at: Option<Instant>,
+    non_lan_measured_ceiling_kbps: Option<(Instant, u32)>,
     stable_ticks: u32,
+    consecutive_high_inflation_ticks: u32,
+    prev_inflation_ms: f64,
     in_startup_ramp: bool,
     last_had_loss: bool,
 }
@@ -69,10 +122,23 @@ impl AbrController {
             baseline_rtt_ms: 0.0,
             ewma_rtt_ms: 0.0,
             rtt_window: VecDeque::with_capacity(96),
+            last_active_cwnd: None,
+            last_loss_backoff_at: None,
+            non_lan_measured_ceiling_kbps: None,
             stable_ticks: 0,
+            consecutive_high_inflation_ticks: 0,
+            prev_inflation_ms: 0.0,
             in_startup_ramp: true,
             last_had_loss: false,
         }
+    }
+
+    pub fn in_startup_ramp(&self) -> bool {
+        self.in_startup_ramp
+    }
+
+    pub fn consecutive_high_inflation_ticks(&self) -> u32 {
+        self.consecutive_high_inflation_ticks
     }
 
     pub fn max_kbps(&self) -> u32 {
@@ -89,6 +155,40 @@ impl AbrController {
 
     pub fn baseline_rtt_ms(&self) -> f64 {
         self.baseline_rtt_ms
+    }
+
+    pub fn current_action(&self) -> AbrAction {
+        AbrAction {
+            target_bitrate_kbps: self.current_kbps,
+            target_fps: self.current_fps,
+        }
+    }
+
+    /// Records an external bottleneck ceiling (e.g. proven `VelaRtc` `acked_receive_kbps`) into
+    /// the shared bottleneck memory so returning `VelaRtc -> StreamPerFrame` never blindly inflates
+    /// above the pipe's measured throughput during static idle periods.
+    pub fn record_external_bottleneck_kbps(&mut self, now: Instant, kbps: u32) {
+        if kbps == 0 {
+            return;
+        }
+        let candidate = kbps.clamp(4_000, ABR_APP_LIMITED_CEILING_KBPS);
+        let prev = self
+            .non_lan_measured_ceiling_kbps
+            .filter(|&(ts, _)| now.saturating_duration_since(ts) <= ABR_MEASURED_CEILING_TTL)
+            .map(|(_, c)| c);
+        self.non_lan_measured_ceiling_kbps =
+            Some((now, prev.map_or(candidate, |p| p.min(candidate))));
+    }
+
+    /// Seeds the controller's active bitrate and FPS when transitioning from another transport
+    /// mode (e.g. `VelaRtc -> StreamPerFrame`) so handoffs inherit the converged rate smoothly
+    /// instead of snapping back to a stale pre-RTC bitrate or startup ramp.
+    pub fn seed_rate(&mut self, kbps: u32, fps: u8) {
+        self.current_kbps = kbps.clamp(self.min_kbps, self.max_kbps);
+        self.current_fps = fps.clamp(ABR_MIN_FPS, self.max_fps);
+        self.in_startup_ramp = false;
+        self.stable_ticks = 0;
+        self.consecutive_high_inflation_ticks = 0;
     }
 
     /// Records an active ultra-low-RTT / USB-C bitrate ceiling floor (e.g. `45_000` kbps) so
@@ -122,8 +222,14 @@ impl AbrController {
             self.in_startup_ramp = true;
         }
         let inflation = (self.ewma_rtt_ms - self.baseline_rtt_ms).max(0.0);
+        let non_lan_path = self.baseline_rtt_ms >= ABR_APP_LIMITED_MIN_RTT_MS;
+        let high_fps_threshold = if non_lan_path {
+            ABR_NON_LAN_HIGH_FPS_MIN_KBPS
+        } else {
+            12_000
+        };
         if self.current_fps > self.max_fps
-            || (self.current_kbps >= 12_000 && !self.last_had_loss && inflation < 10.0)
+            || (self.current_kbps >= high_fps_threshold && !self.last_had_loss && inflation < 10.0)
         {
             self.current_fps = self.max_fps;
         }
@@ -185,41 +291,138 @@ impl AbrController {
         }
 
         let inflation = (self.ewma_rtt_ms - self.baseline_rtt_ms).max(0.0);
+        let raw_inflation = (rtt_ms - self.baseline_rtt_ms).max(0.0);
+        let non_lan_path = self.baseline_rtt_ms >= ABR_APP_LIMITED_MIN_RTT_MS;
+        let zero_loss = sample.lost_packets_delta == 0 && sample.congestion_events_delta == 0;
+        let is_keepalive_idle_non_lan = non_lan_path
+            && zero_loss
+            && sample
+                .actual_send_kbps
+                .is_some_and(|send_kbps| send_kbps < ABR_KEEPALIVE_IDLE_MAX_KBPS);
+        // Idle audio/keepalive streams (< 500 kbps actual send on non-LAN, e.g. 50Hz Opus audio =
+        // 12–18 small packets/tick) do not saturate QUIC cwnd or link bandwidth.
+        let is_idle_audio_or_keepalive_non_lan = non_lan_path
+            && sample
+                .actual_send_kbps
+                .is_some_and(|send_kbps| send_kbps < ABR_KEEPALIVE_IDLE_MAX_KBPS * 2);
+
+        if !is_keepalive_idle_non_lan
+            && inflation > ABR_HIGH_INFLATION_MS
+            && raw_inflation > ABR_HIGH_INFLATION_MS
+            && (inflation >= self.prev_inflation_ms
+                || self.consecutive_high_inflation_ticks >= ABR_SUSTAINED_HIGH_INFLATION_TICKS)
+        {
+            self.consecutive_high_inflation_ticks =
+                self.consecutive_high_inflation_ticks.saturating_add(1);
+        } else {
+            self.consecutive_high_inflation_ticks = 0;
+        }
+        self.prev_inflation_ms = inflation;
+        let sustained_high_inflation = !is_keepalive_idle_non_lan
+            && self.consecutive_high_inflation_ticks >= ABR_SUSTAINED_HIGH_INFLATION_TICKS;
+        let extreme_inflation = !is_keepalive_idle_non_lan && inflation > ABR_EXTREME_INFLATION_MS;
+
         let loss_rate = if sample.sent_packets_delta >= 10 {
             sample.lost_packets_delta as f64 / sample.sent_packets_delta as f64
         } else {
             0.0
         };
-        let zero_loss = sample.lost_packets_delta == 0 && sample.congestion_events_delta == 0;
-        let severe_loss = loss_rate > 0.02 || sample.congestion_events_delta >= 2;
+        let low_rtt_flat_active =
+            non_lan_path && rtt_ms < 80.0 && inflation < 15.0 && sample.sent_packets_delta >= 20;
+        let idle_audio_isolated_drop = is_idle_audio_or_keepalive_non_lan
+            && inflation < 15.0
+            && sample.lost_packets_delta <= 2;
+        let severe_loss = if idle_audio_isolated_drop {
+            false
+        } else if low_rtt_flat_active {
+            // On low-RTT 5G/TUN links (< 80ms) with flat queuing delay, 1–2 isolated TUN drops
+            // across ~10 RTT rounds (< 1.5% loss) are recovered by QUIC in ~22ms without needing
+            // a severe 0.70x collapse. Require real heavy loss (> 4%) or > 2% with congestion.
+            loss_rate > 0.04
+                || (loss_rate > 0.02 && sample.congestion_events_delta >= 2)
+                || (sample.congestion_events_delta >= 3 && loss_rate > 0.015)
+        } else {
+            loss_rate > 0.02 || sample.congestion_events_delta >= 2
+        };
+        let lan_isolated_single_drop = !non_lan_path
+            && rtt_ms < 25.0
+            && inflation < 15.0
+            && sample.sent_packets_delta >= 200
+            && sample.congestion_events_delta == 1
+            && sample.lost_packets_delta <= 1
+            && loss_rate < 0.005;
         let mild_loss = !severe_loss
-            && (sample.congestion_events_delta == 1
-                || (loss_rate > 0.005 && sample.lost_packets_delta >= 2));
+            && !lan_isolated_single_drop
+            && if low_rtt_flat_active {
+                (loss_rate > 0.008 && sample.lost_packets_delta >= 2)
+                    || (sample.congestion_events_delta >= 1 && loss_rate >= 0.005)
+            } else {
+                sample.congestion_events_delta == 1
+                    || (loss_rate > 0.005 && sample.lost_packets_delta >= 2)
+            };
 
-        self.last_had_loss = !zero_loss || ref_stalled;
+        let in_loss_backoff_cooldown = self
+            .last_loss_backoff_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < ABR_LOSS_BACKOFF_COOLDOWN);
 
-        if ref_stalled || inflation > 45.0 || severe_loss {
-            // Multiplicative decrease on real queuing delay, packet loss, or reference stall.
+        let min_60fps_kbps = if non_lan_path {
+            ABR_NON_LAN_MIN_60FPS_KBPS
+        } else {
+            4_000
+        };
+        let high_fps_kbps = if non_lan_path {
+            ABR_NON_LAN_HIGH_FPS_MIN_KBPS
+        } else {
+            12_000
+        };
+        let fps_for_bitrate = |kbps: u32, max_fps: u8, allow_high_fps: bool| -> u8 {
+            if kbps <= min_60fps_kbps {
+                ABR_MIN_FPS
+            } else if !allow_high_fps || kbps < high_fps_kbps {
+                ABR_DEFAULT_MAX_FPS.min(max_fps)
+            } else {
+                max_fps
+            }
+        };
+
+        self.last_had_loss = severe_loss || mild_loss || ref_stalled;
+
+        let is_app_limited = sample.actual_send_kbps.is_some_and(|send_kbps| {
+            u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 45
+        });
+        let app_limited_non_lan = rtt_ms >= ABR_APP_LIMITED_MIN_RTT_MS && is_app_limited;
+
+        let urgent_congestion = ref_stalled || sustained_high_inflation || extreme_inflation;
+        let mut did_loss_or_congestion_backoff = false;
+        if urgent_congestion || (severe_loss && !in_loss_backoff_cooldown) {
+            // Multiplicative decrease on sustained queuing delay, extreme spike, reference stall,
+            // or genuine severe loss (loss backoff paced by a 750ms refractory cooldown so one
+            // 0.5s VideoToolbox scroll burst cannot cascade 0.70^4 in one second).
             self.in_startup_ramp = false;
             self.current_kbps = ((self.current_kbps as f64) * 0.70) as u32;
             self.current_kbps = self.current_kbps.max(self.min_kbps);
-            self.current_fps = if self.current_kbps <= 4_000 {
-                ABR_MIN_FPS
-            } else if self.current_kbps <= 12_000 {
-                ABR_DEFAULT_MAX_FPS.min(self.max_fps)
-            } else {
-                self.max_fps
-            };
+            self.current_fps = fps_for_bitrate(self.current_kbps, self.max_fps, !non_lan_path);
             self.stable_ticks = 0;
-        } else if mild_loss {
-            // Gentle 0.85x backoff on isolated congestion/loss signal without crashing bitrate.
-            self.in_startup_ramp = false;
-            self.current_kbps = (((self.current_kbps as f64) * 0.85) as u32).max(self.min_kbps);
-            if self.current_kbps <= 4_000 {
-                self.current_fps = ABR_MIN_FPS;
-            } else if self.current_kbps <= 12_000 {
-                self.current_fps = ABR_DEFAULT_MAX_FPS.min(self.max_fps);
+            if severe_loss && !urgent_congestion {
+                self.last_loss_backoff_at = Some(now);
             }
+            did_loss_or_congestion_backoff = true;
+        } else if mild_loss && !in_loss_backoff_cooldown {
+            // Gentle backoff on isolated congestion/loss signal without crashing bitrate.
+            self.in_startup_ramp = false;
+            let mult = if low_rtt_flat_active { 0.88 } else { 0.85 };
+            self.current_kbps = (((self.current_kbps as f64) * mult) as u32).max(self.min_kbps);
+            self.current_fps = self.current_fps.min(fps_for_bitrate(
+                self.current_kbps,
+                self.max_fps,
+                !non_lan_path,
+            ));
+            self.stable_ticks = 0;
+            self.last_loss_backoff_at = Some(now);
+            did_loss_or_congestion_backoff = true;
+        } else if (severe_loss || mild_loss) && in_loss_backoff_cooldown {
+            // Still draining previous backoff inside VideoToolbox's 0.5s VBV window: hold steady.
+            self.in_startup_ramp = false;
             self.stable_ticks = 0;
         } else if inflation < 12.0 && zero_loss {
             self.stable_ticks += 1;
@@ -229,35 +432,179 @@ impl AbrController {
                 4
             };
             if self.stable_ticks >= ramp_ticks {
-                if self.in_startup_ramp && inflation < 8.0 {
-                    // Fast multiplicative startup ramp (+25%, at least +2 Mbps) on clean zero-loss paths.
-                    let mult_target = ((self.current_kbps as f64) * 1.25).round() as u32;
-                    let next = mult_target.max(self.current_kbps.saturating_add(2_000));
-                    self.current_kbps = next.min(self.max_kbps);
-                    if self.current_kbps >= self.max_kbps {
-                        self.in_startup_ramp = false;
-                    }
+                // Pipe-Validated App-Limited Guard (RFC 7661):
+                // - On non-LAN paths (`rtt >= 15ms`), never blindly inflate `current_kbps` above
+                //   `idle_ramp_ceiling` (20 Mbps default, or 1.25x recently measured bottleneck)
+                //   while static/app-limited.
+                // - On LAN/Wi-Fi (`< 15ms`), clean zero-loss links ramp freely to `max_kbps` (50M),
+                //   but once real Wi-Fi burst loss records a bottleneck ceiling, idle screens hold
+                //   at `1.25x` that proven ceiling instead of blindly refilling VT's 50M VBV bucket.
+                let active_ceiling = self
+                    .non_lan_measured_ceiling_kbps
+                    .filter(|&(ts, _)| {
+                        now.saturating_duration_since(ts) <= ABR_MEASURED_CEILING_TTL
+                    })
+                    .map(|(_, c)| c);
+                let idle_ramp_ceiling = if non_lan_path {
+                    active_ceiling
+                        .map(|c| {
+                            (((c as f64) * 1.05).round() as u32)
+                                .clamp(ABR_MEASURED_CEILING_MIN_KBPS, ABR_APP_LIMITED_CEILING_KBPS)
+                        })
+                        .unwrap_or(ABR_APP_LIMITED_CEILING_KBPS)
+                } else if let Some(c) = active_ceiling {
+                    (((c as f64) * 1.25).round() as u32).clamp(12_000, self.max_kbps)
                 } else {
-                    let step = if self.max_kbps > ABR_DEFAULT_MAX_KBPS && inflation < 5.0 {
-                        2_000
+                    self.max_kbps
+                };
+                let app_limited_guarded = app_limited_non_lan
+                    || (!non_lan_path && is_app_limited && active_ceiling.is_some());
+                if app_limited_guarded && self.current_kbps >= idle_ramp_ceiling {
+                    self.in_startup_ramp = false;
+                } else {
+                    let ramp_cap = if app_limited_guarded {
+                        self.max_kbps.min(idle_ramp_ceiling)
                     } else {
-                        1_000
+                        self.max_kbps
                     };
-                    self.current_kbps = (self.current_kbps + step).min(self.max_kbps);
+                    if self.in_startup_ramp && inflation < 8.0 {
+                        // Fast multiplicative startup ramp (+25%, at least +2 Mbps) on clean zero-loss paths.
+                        let mult_target = ((self.current_kbps as f64) * 1.25).round() as u32;
+                        let next = mult_target.max(self.current_kbps.saturating_add(2_000));
+                        self.current_kbps = next.min(ramp_cap);
+                        if self.current_kbps >= ramp_cap {
+                            self.in_startup_ramp = false;
+                        }
+                    } else {
+                        let step = if !app_limited_guarded
+                            && active_ceiling.is_none()
+                            && self.max_kbps > ABR_DEFAULT_MAX_KBPS
+                            && inflation < 5.0
+                        {
+                            3_000
+                        } else if !app_limited_guarded && inflation < 5.0 {
+                            1_250
+                        } else {
+                            1_000
+                        };
+                        self.current_kbps = (self.current_kbps + step).min(ramp_cap);
+                    }
                 }
 
-                // Gate high refresh rates (90/120fps) on low queuing inflation + zero loss + bandwidth
-                // rather than an arbitrary `<10ms` absolute RTT gate.
-                if self.current_kbps >= 12_000 && inflation < 10.0 {
+                // Gate high refresh rates (90/120fps) on low queuing inflation + zero loss +
+                // path-appropriate bandwidth (12 Mbps on LAN/USB; 24 Mbps on >=15ms 5G/WAN so
+                // moderate 8–20 Mbps 5G links stay crisp at 60fps instead of thrashing 120↔30fps).
+                // On zero-loss LAN/Wi-Fi (`!non_lan_path`), tolerate up to 15ms queuing jitter
+                // and never downgrade an active 120fps stream to 60fps inside the clean ramp branch.
+                let high_fps_inflation_max = if non_lan_path { 8.0 } else { 15.0 };
+                if self.current_kbps >= high_fps_kbps && inflation < high_fps_inflation_max {
                     self.current_fps = self.max_fps;
-                } else if self.current_kbps >= 6_000 {
+                } else if self.current_kbps > min_60fps_kbps
+                    && (non_lan_path || self.current_fps < ABR_DEFAULT_MAX_FPS.min(self.max_fps))
+                {
                     self.current_fps = ABR_DEFAULT_MAX_FPS.min(self.max_fps);
                 }
                 self.stable_ticks = 0;
             }
         } else {
-            self.in_startup_ramp = false;
+            // Isolated wireless jitter spike (45..110ms) or minor <0.5% flat-RTT TUN loss:
+            // hold bitrate/FPS steady without crashing or killing startup ramp on zero-loss spikes.
+            if !zero_loss {
+                self.in_startup_ramp = false;
+            }
             self.stable_ticks = 0;
+        }
+
+        // CWND Headroom Ceiling & Mouse Protection:
+        // - Exempt idle/app-limited zero-loss non-LAN states so small idle BBR cwnd never locks
+        //   the encoder into a 3–4 Mbps feedback death spiral (and never pollutes active cwnd).
+        // - Filter single-tick `<= 8 KiB` BBR `ProbeRTT` (`4*MTU` for 200ms) dips immediately
+        //   following a healthy active CWND so 20 Mbps never snaps to 2 Mbps every 10s, while
+        //   still enforcing genuine finite-link CWND bottlenecks (e.g. 37.5 KiB on 12 Mbps TUN)
+        //   on the very first active tick!
+        let mut did_cwnd_cap = false;
+        if sample.cwnd_bytes > 0 {
+            // Idle audio/keepalive ticks (< 500 kbps actual send, regardless of 50Hz Opus packet
+            // count) on non-LAN paths do not exercise QUIC cwnd; exempt them from the hard cwnd
+            // cliff so an isolated 1/13 or 2/14 audio drop never slams 60fps down to 2 Mbps / 30fps.
+            let skip_idle_cwnd_cap = (app_limited_non_lan && zero_loss && inflation < 15.0)
+                || is_keepalive_idle_non_lan
+                || is_idle_audio_or_keepalive_non_lan;
+            if !skip_idle_cwnd_cap {
+                let is_transient_probe_rtt = sample.cwnd_bytes <= ABR_BBR_PROBE_RTT_CWND_MAX_BYTES
+                    && zero_loss
+                    && self.last_active_cwnd.is_some_and(|(prev_at, prev_cwnd)| {
+                        prev_cwnd > sample.cwnd_bytes.saturating_mul(2)
+                            && now.saturating_duration_since(prev_at)
+                                <= ABR_BBR_PROBE_RTT_FILTER_WINDOW
+                    });
+                let effective_cwnd_bytes = if is_transient_probe_rtt {
+                    // Consume the one-tick ProbeRTT grace; if `<= 8 KiB` persists on the next
+                    // tick, honor it as a real tiny bottleneck.
+                    let held = self
+                        .last_active_cwnd
+                        .map(|(_, prev_cwnd)| prev_cwnd)
+                        .unwrap_or(sample.cwnd_bytes);
+                    self.last_active_cwnd = None;
+                    held
+                } else {
+                    self.last_active_cwnd = Some((now, sample.cwnd_bytes));
+                    sample.cwnd_bytes
+                };
+
+                let effective_rtt_ms = self.ewma_rtt_ms.max(self.baseline_rtt_ms).max(0.5);
+                let rtt_sec = (effective_rtt_ms / 1000.0).max(0.0005);
+                let cwnd_pacing_kbps = ((effective_cwnd_bytes as f64) * 8.0 / rtt_sec) / 1000.0;
+                let cwnd_cap_kbps = (cwnd_pacing_kbps * ABR_CWND_VIDEO_HEADROOM_RATIO)
+                    .floor()
+                    .clamp(self.min_kbps as f64, self.max_kbps as f64)
+                    as u32;
+                if self.current_kbps > cwnd_cap_kbps {
+                    self.current_kbps = cwnd_cap_kbps;
+                    self.in_startup_ramp = false;
+                    self.current_fps = self.current_fps.min(fps_for_bitrate(
+                        self.current_kbps,
+                        self.max_fps,
+                        !non_lan_path,
+                    ));
+                    if !did_loss_or_congestion_backoff {
+                        self.last_loss_backoff_at = Some(now);
+                    }
+                    did_cwnd_cap = true;
+                }
+            }
+        }
+
+        // Remember recently proven bottleneck ceilings (on BOTH non-LAN and lossy Wi-Fi) so
+        // static-desktop idle periods do not blindly re-inflate and drop bursts on next scroll,
+        // while allowing genuinely stronger active traffic to raise/clear the ceiling immediately.
+        if let Some(send_kbps) = sample.actual_send_kbps {
+            let ceiling_floor = if non_lan_path { 4_000 } else { 12_000 };
+            let ceiling_max = if non_lan_path {
+                ABR_APP_LIMITED_CEILING_KBPS
+            } else {
+                self.max_kbps
+            };
+            if (did_loss_or_congestion_backoff || did_cwnd_cap) && send_kbps >= 1_000 {
+                let candidate = self.current_kbps.clamp(ceiling_floor, ceiling_max);
+                let prev = self
+                    .non_lan_measured_ceiling_kbps
+                    .filter(|&(ts, _)| {
+                        now.saturating_duration_since(ts) <= ABR_MEASURED_CEILING_TTL
+                    })
+                    .map(|(_, c)| c);
+                self.non_lan_measured_ceiling_kbps =
+                    Some((now, prev.map_or(candidate, |p| p.min(candidate))));
+            } else if !is_app_limited && zero_loss && inflation < 12.0 && send_kbps >= 1_500 {
+                let proven = send_kbps.max(self.current_kbps);
+                if proven >= ceiling_max {
+                    self.non_lan_measured_ceiling_kbps = None;
+                } else if let Some((_, prev)) = self.non_lan_measured_ceiling_kbps
+                    && proven > prev
+                {
+                    self.non_lan_measured_ceiling_kbps = Some((now, proven));
+                }
+            }
         }
 
         AbrAction {
@@ -414,6 +761,7 @@ mod tests {
                 sent_packets_delta: 200,
                 lost_packets_delta: 0,
                 congestion_events_delta: 0,
+                ..Default::default()
             },
             false,
         );
@@ -426,6 +774,7 @@ mod tests {
                     sent_packets_delta: 200,
                     lost_packets_delta: 0,
                     congestion_events_delta: 0,
+                    ..Default::default()
                 },
                 false,
             );
@@ -448,6 +797,7 @@ mod tests {
                 sent_packets_delta: 100,
                 lost_packets_delta: 5,
                 congestion_events_delta: 2,
+                ..Default::default()
             },
             false,
         );
@@ -475,6 +825,7 @@ mod tests {
                 sent_packets_delta: 200,
                 lost_packets_delta: 0,
                 congestion_events_delta: 0,
+                ..Default::default()
             },
             false,
         );
@@ -487,6 +838,7 @@ mod tests {
                     sent_packets_delta: 200,
                     lost_packets_delta: 0,
                     congestion_events_delta: 0,
+                    ..Default::default()
                 },
                 false,
             );
@@ -513,10 +865,946 @@ mod tests {
                     sent_packets_delta: 100,
                     lost_packets_delta: 10,
                     congestion_events_delta: 2,
+                    ..Default::default()
                 },
                 true,
             );
         }
         assert_eq!(latest.target_bitrate_kbps, ABR_MIN_KBPS);
+    }
+
+    #[test]
+    fn abr25_profile_a_lan_fast_ramps_to_120fps_max_bitrate() {
+        let mut abr = AbrController::with_caps(20_000, 50_000, 120);
+        let mut t = Instant::now();
+        let mut latest = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(3),
+                sent_packets_delta: 240,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                ..Default::default()
+            },
+            false,
+        );
+        for _ in 0..12 {
+            t += Duration::from_millis(250);
+            latest = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(4),
+                    sent_packets_delta: 240,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        assert_eq!(latest.target_bitrate_kbps, 50_000);
+        assert_eq!(latest.target_fps, 120);
+    }
+
+    #[test]
+    fn abr25_profile_b_5g_isolated_jitter_spikes_hold_bitrate_and_startup_ramp() {
+        // 1. Single isolated 5G scheduling spike producing 45..110ms EWMA inflation with zero loss
+        //    must hold bitrate & FPS steady and MUST NOT kill `in_startup_ramp`.
+        let mut abr = AbrController::with_caps(20_000, 50_000, 120);
+        let mut t = Instant::now();
+        let _ = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(60),
+                sent_packets_delta: 200,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(abr.in_startup_ramp());
+
+        // Single huge isolated 5G spike (60ms -> 290ms -> 60ms):
+        // EWMA inflation jumps to +57.5ms (within 45..110ms), then decays to +43.1ms on next tick.
+        t += Duration::from_millis(250);
+        let mut action = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(290),
+                sent_packets_delta: 200,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(
+            action.target_bitrate_kbps, 20_000,
+            "isolated 5G spike must hold bitrate steady instead of 0.70x collapse"
+        );
+        assert_eq!(
+            action.target_fps, 60,
+            "isolated 5G spike must not collapse FPS"
+        );
+        assert_eq!(abr.consecutive_high_inflation_ticks(), 1);
+        assert!(
+            abr.in_startup_ramp(),
+            "isolated zero-loss 5G spike must not kill in_startup_ramp"
+        );
+
+        // Next tick returns to 60ms -> even an even larger 1-tick spike (e.g. 340ms, EWMA tail 52.5ms)
+        // resets consecutive_high_inflation_ticks because raw RTT is back at baseline.
+        for _ in 0..8 {
+            t += Duration::from_millis(250);
+            action = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(60),
+                    sent_packets_delta: 200,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        assert_eq!(abr.consecutive_high_inflation_ticks(), 0);
+        assert!(
+            action.target_bitrate_kbps > 20_000,
+            "startup ramp must resume cleanly after isolated 5G spike: got {}",
+            action.target_bitrate_kbps
+        );
+
+        // 2. Full Profile B simulation: 60ms +/- 25ms jitter (36..84ms) with periodic isolated 245ms
+        //    radio spikes (followed by 84ms jitter tick) and 0%..0.5% loss -> NO bitrate collapse and NO 30fps cliff!
+        let mut profile_b = AbrController::with_caps(20_000, 50_000, 120);
+        let mut tb = Instant::now();
+        let mut min_kbps = u32::MAX;
+        let mut min_fps = u8::MAX;
+        for tick in 0..80u64 {
+            tb += Duration::from_millis(250);
+            let rtt_ms = if tick % 8 == 5 {
+                245 // isolated single-tick 5G scheduling spike
+            } else {
+                match tick % 5 {
+                    0 => 60,
+                    1 => 42,
+                    2 => 78,
+                    3 => 36,
+                    _ => 84, // tick after spike hits +48ms over 36ms baseline while EWMA decays
+                }
+            };
+            let lost = if tick % 10 == 3 { 1 } else { 0 }; // 0.5% isolated loss (1/200)
+            let act = profile_b.on_network_sample_at(
+                tb,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(rtt_ms),
+                    sent_packets_delta: 200,
+                    lost_packets_delta: lost,
+                    congestion_events_delta: 0,
+                    ..Default::default()
+                },
+                false,
+            );
+            min_kbps = min_kbps.min(act.target_bitrate_kbps);
+            min_fps = min_fps.min(act.target_fps);
+        }
+        assert!(
+            min_kbps >= 20_000,
+            "Profile B 5G wireless jitter must not collapse bitrate: min_kbps={min_kbps}"
+        );
+        assert!(
+            min_fps >= 60,
+            "Profile B 5G wireless jitter must not hit 30fps cliff: min_fps={min_fps}"
+        );
+    }
+
+    #[test]
+    fn abr25_profile_cd_sustained_queuing_or_severe_loss_backs_off_cleanly() {
+        // 1. Sustained queuing (>55ms EWMA inflation for 3 consecutive ticks) -> clean multiplicative backoff
+        let mut abr = AbrController::with_caps(24_000, 50_000, 120);
+        let mut t = Instant::now();
+        let _ = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(20),
+                sent_packets_delta: 200,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                ..Default::default()
+            },
+            false,
+        );
+
+        // Warm EWMA into >55ms sustained queuing (`rtt = 250ms` for 3 consecutive ticks:
+        // inflation = 57.5ms, 100.6ms, 132.9ms).
+        let mut acts = Vec::new();
+        for _ in 0..3 {
+            t += Duration::from_millis(250);
+            acts.push(abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(250),
+                    sent_packets_delta: 200,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    ..Default::default()
+                },
+                false,
+            ));
+        }
+        // Tick 1 holds (57.5ms <= 110ms, 1st tick); ticks 2 & 3 step down cleanly.
+        assert_eq!(acts[0].target_bitrate_kbps, 24_000);
+        assert_eq!(acts[1].target_bitrate_kbps, 16_800);
+        assert_eq!(acts[2].target_bitrate_kbps, 11_760);
+        assert!(!abr.in_startup_ramp());
+
+        // Recovery after sustained queuing clears back to 20ms baseline
+        let mut recovered = acts[2];
+        for _ in 0..28 {
+            t += Duration::from_millis(250);
+            recovered = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(20),
+                    sent_packets_delta: 200,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        assert!(
+            recovered.target_bitrate_kbps > acts[2].target_bitrate_kbps,
+            "bitrate must recover smoothly once sustained queuing clears"
+        );
+
+        // 2. Severe loss (3% loss) triggers immediate 0.70x backoff even on flat RTT
+        let mut abr_loss = AbrController::new(20_000);
+        let tl = Instant::now();
+        let _ = abr_loss.on_network_sample_at(
+            tl,
+            TransportStatsSample {
+                rtt: Duration::from_millis(150),
+                sent_packets_delta: 200,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                ..Default::default()
+            },
+            false,
+        );
+        let dropped = abr_loss.on_network_sample_at(
+            tl + Duration::from_millis(250),
+            TransportStatsSample {
+                rtt: Duration::from_millis(150),
+                sent_packets_delta: 100,
+                lost_packets_delta: 3,
+                congestion_events_delta: 0,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(dropped.target_bitrate_kbps, 14_000);
+    }
+
+    #[test]
+    fn abr_app_limited_guard_blocks_5g_static_inflation_but_allows_lan_50mbps_and_active_5g() {
+        // 1. Live 5G (23ms RTT) static desktop (`actual_send_kbps = 0..500 kbps`) MUST NEVER
+        //    blindly inflate above 20_000 kbps.
+        let mut abr_5g = AbrController::with_caps(20_000, 50_000, 120);
+        let mut t = Instant::now();
+        for i in 0..24u64 {
+            t += Duration::from_millis(250);
+            let send = if i % 2 == 0 { 0 } else { 400 };
+            let act = abr_5g.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(23),
+                    sent_packets_delta: 10,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 256 * 1024,
+                    actual_send_kbps: Some(send),
+                },
+                false,
+            );
+            assert_eq!(
+                act.target_bitrate_kbps, 20_000,
+                "static 23ms 5G desktop must never inflate past 20 Mbps on empty frames"
+            );
+        }
+
+        // Once real high-utilization scroll traffic starts (`actual_send_kbps >= 45%`), clean 5G
+        // WITH generous CWND can ramp cleanly above 20 Mbps.
+        let mut active_5g = AbrAction {
+            target_bitrate_kbps: 20_000,
+            target_fps: 60,
+        };
+        for _ in 0..12 {
+            t += Duration::from_millis(250);
+            active_5g = abr_5g.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(23),
+                    sent_packets_delta: 400,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 256 * 1024,
+                    actual_send_kbps: Some(active_5g.target_bitrate_kbps * 80 / 100),
+                },
+                false,
+            );
+        }
+        assert!(
+            active_5g.target_bitrate_kbps > 20_000,
+            "active non-app-limited 5G with ample CWND must ramp above 20 Mbps: got {}",
+            active_5g.target_bitrate_kbps
+        );
+
+        // 2. Ultra-low-RTT LAN/USB (< 12ms) ramps cleanly to 50 Mbps even on an idle screen.
+        let mut abr_lan = AbrController::with_caps(20_000, 50_000, 120);
+        let mut t_lan = Instant::now();
+        let mut latest_lan = AbrAction {
+            target_bitrate_kbps: 20_000,
+            target_fps: 60,
+        };
+        for _ in 0..24 {
+            t_lan += Duration::from_millis(250);
+            latest_lan = abr_lan.on_network_sample_at(
+                t_lan,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(2),
+                    sent_packets_delta: 20,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 256 * 1024,
+                    actual_send_kbps: Some(200),
+                },
+                false,
+            );
+        }
+        assert_eq!(latest_lan.target_bitrate_kbps, 50_000);
+        assert_eq!(latest_lan.target_fps, 120);
+    }
+
+    #[test]
+    fn abr_cwnd_headroom_ceiling_reserves_15pct_for_mouse_and_floors_at_min_kbps() {
+        // Finite 12 Mbps 5G/TUN link (`rtt = 25ms`, `cwnd = 37_500 B` -> `cwnd_pacing = 12_000 kbps`,
+        // `0.85 * 12_000 = 10_200 kbps`): video MUST stay <= 10_200 kbps leaving 15% for mouse/input!
+        let mut abr = AbrController::with_caps(20_000, 50_000, 120);
+        let t0 = Instant::now();
+        let capped = abr.on_network_sample_at(
+            t0,
+            TransportStatsSample {
+                rtt: Duration::from_millis(25),
+                sent_packets_delta: 250,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 37_500,
+                actual_send_kbps: Some(11_000),
+            },
+            false,
+        );
+        assert_eq!(
+            capped.target_bitrate_kbps, 10_200,
+            "video bitrate must be capped at 0.85 * cwnd_pacing_kbps (10_200)"
+        );
+
+        // Even across sustained zero-loss ticks, ABR must never exceed the 0.85 * CWND ceiling.
+        for step in 1..=20u64 {
+            let act = abr.on_network_sample_at(
+                t0 + Duration::from_millis(step * 250),
+                TransportStatsSample {
+                    rtt: Duration::from_millis(25),
+                    sent_packets_delta: 250,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 37_500,
+                    actual_send_kbps: Some(10_000),
+                },
+                false,
+            );
+            assert!(
+                act.target_bitrate_kbps <= 10_200,
+                "tick {step} breached 0.85 * CWND ceiling: {}",
+                act.target_bitrate_kbps
+            );
+        }
+
+        // Tiny CWND (e.g. 5_000 B at 40ms -> 1_000 kbps pacing -> 850 kbps * 0.85) floors cleanly at ABR_MIN_KBPS.
+        let floored = abr.on_network_sample_at(
+            t0 + Duration::from_secs(10),
+            TransportStatsSample {
+                rtt: Duration::from_millis(40),
+                sent_packets_delta: 40,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 5_000,
+                actual_send_kbps: Some(5_000),
+            },
+            false,
+        );
+        assert_eq!(floored.target_bitrate_kbps, ABR_MIN_KBPS);
+    }
+
+    #[test]
+    fn abr_bbr_probe_rtt_dip_and_app_limited_idle_cwnd_never_collapse_5g_bitrate() {
+        // Reproduce live 02:51 & 02:55 UTC 5G regressions:
+        // 1) Idle 22ms 5G with small idle BBR cwnd (16 KiB) must NOT trigger a 4 Mbps death spiral.
+        // 2) Single-tick 200ms BBR ProbeRTT cwnd dip (4.8 KiB) must NEVER slam 20 Mbps -> 2 Mbps.
+        let mut abr = AbrController::with_caps(20_000, 50_000, 120);
+        let mut t = Instant::now();
+        let active = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(22),
+                sent_packets_delta: 300,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 96 * 1024,
+                actual_send_kbps: Some(14_000),
+            },
+            false,
+        );
+        assert_eq!(active.target_bitrate_kbps, 20_000);
+        assert_eq!(active.target_fps, 60);
+
+        // Single-tick BBR ProbeRTT dip (4.8 KiB for 200ms) while active -> peak window filters it!
+        t += Duration::from_millis(250);
+        let probe_rtt = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(35),
+                sent_packets_delta: 80,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 4_800,
+                actual_send_kbps: Some(12_000),
+            },
+            false,
+        );
+        assert!(
+            probe_rtt.target_bitrate_kbps >= 20_000,
+            "transient 200ms BBR ProbeRTT dip must not crash 5G bitrate to 2 Mbps: got {}",
+            probe_rtt.target_bitrate_kbps
+        );
+        assert!(probe_rtt.target_fps >= 60);
+
+        // Idle desktop on 24ms 5G (`actual_send_kbps = 300 kbps`) with small idle BBR cwnd (16 KiB)
+        // must preserve >= 20 Mbps / >= 60fps instead of collapsing to 4.4 Mbps and starving BBR!
+        for _ in 0..12 {
+            t += Duration::from_millis(250);
+            let idle = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(24),
+                    sent_packets_delta: 15,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 16 * 1024,
+                    actual_send_kbps: Some(300),
+                },
+                false,
+            );
+            assert!(
+                idle.target_bitrate_kbps >= 20_000,
+                "app-limited idle 5G must not clamp to idle BBR cwnd: got {}",
+                idle.target_bitrate_kbps
+            );
+            assert!(idle.target_fps >= 60);
+        }
+    }
+
+    #[test]
+    fn abr_5g_scroll_burst_cooldown_and_minor_tun_loss_hold_crisp_60fps() {
+        // Reproduce live 02:52:02 UTC regression: 22–32ms flat-RTT 5G+TUN scroll burst with
+        // minor TUN drops (2/300 = 0.67%, cong=2) over 4 consecutive 250ms ticks MUST NOT
+        // cascade `0.70^4` into 3.3 Mbps / 30fps!
+        let mut abr = AbrController::with_caps(20_000, 50_000, 120);
+        let mut t = Instant::now();
+        let _ = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(22),
+                sent_packets_delta: 300,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 96 * 1024,
+                actual_send_kbps: Some(14_000),
+            },
+            false,
+        );
+
+        let mut latest = AbrAction {
+            target_bitrate_kbps: 20_000,
+            target_fps: 60,
+        };
+        for _ in 0..4 {
+            t += Duration::from_millis(250);
+            latest = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(24),
+                    sent_packets_delta: 300,
+                    lost_packets_delta: 2, // 0.67% TUN jitter loss across 2 RTTs
+                    congestion_events_delta: 2,
+                    cwnd_bytes: 64 * 1024,
+                    actual_send_kbps: Some(15_000),
+                },
+                false,
+            );
+        }
+        assert!(
+            latest.target_bitrate_kbps >= 15_000,
+            "1s of minor 0.67% flat-RTT 5G TUN loss must stay crisp (>=15 Mbps), got {} kbps",
+            latest.target_bitrate_kbps
+        );
+        assert_eq!(
+            latest.target_fps, 60,
+            "5G scroll must remain silky 60fps instead of collapsing to 30fps"
+        );
+
+        // Even under sustained heavy 5% scroll loss over 1s, 750ms refractory cooldown allows
+        // at most 2 bounded step-downs (still >= 8 Mbps / 60fps, never 3 Mbps / 30fps!).
+        for _ in 0..4 {
+            t += Duration::from_millis(250);
+            latest = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(25),
+                    sent_packets_delta: 200,
+                    lost_packets_delta: 10, // 5% heavy loss
+                    congestion_events_delta: 3,
+                    cwnd_bytes: 64 * 1024,
+                    actual_send_kbps: Some(12_000),
+                },
+                false,
+            );
+        }
+        assert!(
+            latest.target_bitrate_kbps >= 8_000,
+            "750ms cooldown must prevent 0.70^4 cascade during 1s scroll burst: got {} kbps",
+            latest.target_bitrate_kbps
+        );
+        assert_eq!(latest.target_fps, 60);
+    }
+
+    #[test]
+    fn abr_seed_rate_inherits_converged_rate_without_startup_spike() {
+        let mut abr = AbrController::with_caps(20_000, 50_000, 120);
+        assert!(abr.in_startup_ramp());
+
+        // Returning from a constrained VelaRtc link at 2_600 kbps / 30 fps must inherit that
+        // rate smoothly and exit startup ramp instead of jumping back to 20 Mbps / 120 fps.
+        abr.seed_rate(2_600, 30);
+        assert_eq!(
+            abr.current_action(),
+            AbrAction {
+                target_bitrate_kbps: 2_600,
+                target_fps: 30,
+            }
+        );
+        assert!(!abr.in_startup_ramp());
+        assert_eq!(abr.consecutive_high_inflation_ticks(), 0);
+
+        // Next clean sample holds/ramps gently from 2_600 kbps (never snapping to 20 Mbps).
+        let t0 = Instant::now();
+        let next = abr.on_network_sample_at(
+            t0,
+            TransportStatsSample {
+                rtt: Duration::from_millis(85),
+                sent_packets_delta: 60,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 64 * 1024,
+                actual_send_kbps: Some(2_400),
+            },
+            false,
+        );
+        assert_eq!(next.target_bitrate_kbps, 2_600);
+        assert_eq!(next.target_fps, 30);
+
+        // Out-of-range seeds clamp cleanly into [min_kbps..max_kbps] and [ABR_MIN_FPS..max_fps].
+        abr.seed_rate(100, 10);
+        assert_eq!(abr.current_action().target_bitrate_kbps, ABR_MIN_KBPS);
+        assert_eq!(abr.current_action().target_fps, ABR_MIN_FPS);
+        abr.seed_rate(999_999, 240);
+        assert_eq!(abr.current_action().target_bitrate_kbps, 50_000);
+        assert_eq!(abr.current_action().target_fps, 120);
+    }
+
+    #[test]
+    fn abr_keepalive_idle_5g_drx_rtt_spikes_never_collapse_bitrate_or_fps() {
+        // Reproduce live 05:22:24Z regression: static 5G desktop (`send=22k, loss=0/12`) sees
+        // RRC/DRX sleep RTT spikes up to 367ms -> MUST NOT collapse bitrate to 2 Mbps / 30fps!
+        let mut abr = AbrController::with_caps(12_000, 50_000, 120);
+        let mut t = Instant::now();
+        let _ = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(35),
+                sent_packets_delta: 200,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 87 * 1024,
+                actual_send_kbps: Some(8_000),
+            },
+            false,
+        );
+        for rtt_ms in [63u64, 98, 209, 367, 108, 94] {
+            t += Duration::from_millis(250);
+            let act = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(rtt_ms),
+                    sent_packets_delta: 12,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 8 * 1024,
+                    actual_send_kbps: Some(22),
+                },
+                false,
+            );
+            assert!(
+                act.target_bitrate_kbps >= 12_000,
+                "idle 5G keepalive DRX spike ({rtt_ms}ms) must not slash bitrate: got {}",
+                act.target_bitrate_kbps
+            );
+            assert_eq!(
+                act.target_fps, 60,
+                "idle 5G keepalive DRX spike must not drop 60fps -> 30fps"
+            );
+        }
+    }
+
+    #[test]
+    fn abr_non_lan_measured_ceiling_prevents_idle_blind_20mbps_scroll_explosion() {
+        // Reproduce live 05:16:36 -> 05:26:34Z regression: after active 5G loss proves link ceiling
+        // around ~7 Mbps, 15s of static idle must stay bounded (~8-9 Mbps) instead of inflating to
+        // 20 Mbps and exploding on scroll; active clean traffic & LAN roam still lift the ceiling.
+        let mut abr = AbrController::with_caps(12_000, 50_000, 120);
+        let mut t = Instant::now();
+        let _ = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(35),
+                sent_packets_delta: 200,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 64 * 1024,
+                actual_send_kbps: Some(8_000),
+            },
+            false,
+        );
+        // Active burst loss drops target to ~7-8 Mbps and records measured non-LAN bottleneck.
+        t += Duration::from_millis(250);
+        let dropped = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(38),
+                sent_packets_delta: 215,
+                lost_packets_delta: 64,
+                congestion_events_delta: 17,
+                cwnd_bytes: 26 * 1024,
+                actual_send_kbps: Some(7_835),
+            },
+            false,
+        );
+        assert!(dropped.target_bitrate_kbps <= 8_400);
+
+        // 15 seconds of static idle (`send=22k`) stays safely near ~6-10 Mbps instead of 20 Mbps!
+        let mut idle_peak = dropped.target_bitrate_kbps;
+        for _ in 0..60 {
+            t += Duration::from_millis(250);
+            let act = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(34),
+                    sent_packets_delta: 12,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 52 * 1024,
+                    actual_send_kbps: Some(22),
+                },
+                false,
+            );
+            idle_peak = idle_peak.max(act.target_bitrate_kbps);
+        }
+        assert!(
+            idle_peak <= 11_000,
+            "idle 5G after proven bottleneck must stay bounded (<=11 Mbps), got {idle_peak}"
+        );
+
+        // Active clean traffic with high utilization (`>=45%`) freely probes above the old ceiling.
+        let mut active_peak = idle_peak;
+        for _ in 0..32 {
+            t += Duration::from_millis(250);
+            let act = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(32),
+                    sent_packets_delta: 300,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 256 * 1024,
+                    actual_send_kbps: Some(active_peak * 80 / 100),
+                },
+                false,
+            );
+            active_peak = active_peak.max(act.target_bitrate_kbps);
+        }
+        assert!(
+            active_peak > 14_000,
+            "active clean 5G must freely probe above remembered ceiling: got {active_peak}"
+        );
+    }
+
+    #[test]
+    fn abr_lan_zero_loss_wifi_jitter_holds_120fps() {
+        let mut abr = AbrController::with_caps(50_000, 50_000, 120);
+        let mut t = Instant::now();
+        // Establish 3ms LAN baseline and ramp to 120fps.
+        for _ in 0..8 {
+            t += Duration::from_millis(250);
+            abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(3),
+                    sent_packets_delta: 400,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 512 * 1024,
+                    actual_send_kbps: Some(45_000),
+                },
+                false,
+            );
+        }
+        assert_eq!(abr.current_action().target_fps, 120);
+
+        // Zero-loss Wi-Fi jitter spikes in 13..22ms (10..19ms above 3ms baseline) must NOT
+        // silently bounce an active 120fps LAN gaming stream down to 60fps.
+        for rtt_ms in [14, 15, 13, 18, 22, 16, 14, 15] {
+            t += Duration::from_millis(250);
+            let act = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(rtt_ms),
+                    sent_packets_delta: 400,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 512 * 1024,
+                    actual_send_kbps: Some(45_000),
+                },
+                false,
+            );
+            assert_eq!(
+                act.target_fps, 120,
+                "zero-loss LAN Wi-Fi jitter ({rtt_ms}ms) should hold 120fps"
+            );
+        }
+    }
+
+    #[test]
+    fn abr_lan_isolated_single_packet_drop_holds_bitrate_while_real_loss_backs_off() {
+        let mut abr = AbrController::with_caps(50_000, 50_000, 60);
+        let mut t = Instant::now();
+        // Establish 2ms wired LAN baseline at 50 Mbps.
+        for _ in 0..8 {
+            t += Duration::from_millis(250);
+            abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(2),
+                    sent_packets_delta: 1200,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 2 * 1024 * 1024,
+                    actual_send_kbps: Some(46_000),
+                },
+                false,
+            );
+        }
+        assert_eq!(abr.current_action().target_bitrate_kbps, 50_000);
+
+        // Single isolated UDP drop out of 1300 packets (0.077% loss, flat 4ms RTT) must NOT
+        // sawtooth bitrate down 15% and trigger NVENC reconfiguration on 2.5Gbps LAN.
+        t += Duration::from_millis(250);
+        let act_single = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(4),
+                sent_packets_delta: 1300,
+                lost_packets_delta: 1,
+                congestion_events_delta: 1,
+                cwnd_bytes: 2 * 1024 * 1024,
+                actual_send_kbps: Some(47_000),
+            },
+            false,
+        );
+        assert_eq!(
+            act_single.target_bitrate_kbps, 50_000,
+            "isolated 1/1300 LAN packet drop should hold 50 Mbps"
+        );
+
+        // Genuine LAN loss (>= 0.8% / multi-packet congestion) must still back off immediately.
+        t += Duration::from_millis(250);
+        let act_real_loss = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(8),
+                sent_packets_delta: 1200,
+                lost_packets_delta: 15,
+                congestion_events_delta: 1,
+                cwnd_bytes: 1024 * 1024,
+                actual_send_kbps: Some(47_000),
+            },
+            false,
+        );
+        assert!(
+            act_real_loss.target_bitrate_kbps < 50_000,
+            "real LAN loss (15/1200) must still reduce bitrate, got {}",
+            act_real_loss.target_bitrate_kbps
+        );
+    }
+
+    #[test]
+    fn abr_tiny_idle_5g_audio_drop_never_slams_cwnd_cliff_to_2mbps_30fps() {
+        // Reproduce live 09:10:50 -> 09:11:07Z regression: static 5G desktop carrying only audio
+        // + keepalive (`send=192k, loss=1/5, cong=1`) with small idle cwnd (`4.8 KiB`) previously
+        // disabled `skip_idle_cwnd_cap` and slammed `7875 kbps / 60fps -> 2000 kbps / 30fps` 5x!
+        let mut abr = AbrController::with_caps(8_000, 50_000, 120);
+        let mut t = Instant::now();
+        let _ = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(30),
+                sent_packets_delta: 200,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 90 * 1024,
+                actual_send_kbps: Some(7_500),
+            },
+            false,
+        );
+
+        t += Duration::from_millis(250);
+        let after_tiny_drop = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(32),
+                sent_packets_delta: 5,
+                lost_packets_delta: 1,
+                congestion_events_delta: 1,
+                cwnd_bytes: 4_800,
+                actual_send_kbps: Some(192),
+            },
+            false,
+        );
+        assert!(
+            after_tiny_drop.target_bitrate_kbps >= 6_000,
+            "tiny 1/5 idle audio drop must apply gentle mild backoff (>=6 Mbps), not cwnd cliff to 2 Mbps: got {}",
+            after_tiny_drop.target_bitrate_kbps
+        );
+        assert_eq!(
+            after_tiny_drop.target_fps, 60,
+            "tiny 1/5 idle audio drop must preserve 60fps instead of collapsing to 30fps"
+        );
+
+        // Live 12:41:16 / 12:42:06Z regression: 50Hz Opus audio emits 12–18 packets/tick at
+        // ~23 kbps (`loss=1/13` and `2/14`, `cwnd=2K..5K`). Must NEVER collapse to 2 Mbps / 30fps!
+        t += Duration::from_secs(1);
+        let after_opus_13 = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(26),
+                sent_packets_delta: 13,
+                lost_packets_delta: 1,
+                congestion_events_delta: 1,
+                cwnd_bytes: 5 * 1024,
+                actual_send_kbps: Some(23),
+            },
+            false,
+        );
+        assert!(
+            after_opus_13.target_bitrate_kbps >= 5_000 && after_opus_13.target_fps == 60,
+            "1/13 idle Opus audio drop must not slam 2 Mbps/30fps: got {after_opus_13:?}"
+        );
+
+        t += Duration::from_secs(1);
+        let after_opus_14 = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(24),
+                sent_packets_delta: 14,
+                lost_packets_delta: 2,
+                congestion_events_delta: 2,
+                cwnd_bytes: 2 * 1024,
+                actual_send_kbps: Some(24),
+            },
+            false,
+        );
+        assert!(
+            after_opus_14.target_bitrate_kbps >= 4_000 && after_opus_14.target_fps == 60,
+            "2/14 idle Opus audio drop must not slam 2 Mbps/30fps: got {after_opus_14:?}"
+        );
+    }
+
+    #[test]
+    fn abr_wifi_post_loss_idle_screen_does_not_blindly_reinflate_to_50mbps() {
+        let mut abr = AbrController::with_caps(50_000, 50_000, 120);
+        let mut t = Instant::now();
+        // Establish 4ms Wi-Fi baseline, then hit a real active burst drop (`loss=34/243` at 8 Mbps).
+        let _ = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(4),
+                sent_packets_delta: 200,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 256 * 1024,
+                actual_send_kbps: Some(25_000),
+            },
+            false,
+        );
+        t += Duration::from_millis(250);
+        let dropped = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(4),
+                sent_packets_delta: 243,
+                lost_packets_delta: 34,
+                congestion_events_delta: 2,
+                cwnd_bytes: 226 * 1024,
+                actual_send_kbps: Some(7_906),
+            },
+            false,
+        );
+        assert_eq!(dropped.target_bitrate_kbps, 35_000);
+
+        // 10 seconds of static idle Wi-Fi (`send=25k`) must hold below 50 Mbps (`<= 1.25 * 35M = 43.75M`)
+        // instead of blindly inflating back to 50 Mbps and overflowing Wi-Fi on next scroll.
+        let mut latest = dropped;
+        for _ in 0..40 {
+            t += Duration::from_millis(250);
+            latest = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(4),
+                    sent_packets_delta: 14,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 226 * 1024,
+                    actual_send_kbps: Some(25),
+                },
+                false,
+            );
+        }
+        assert!(
+            latest.target_bitrate_kbps <= 43_750,
+            "post-loss idle Wi-Fi must not blindly re-inflate to 50 Mbps: got {}",
+            latest.target_bitrate_kbps
+        );
     }
 }

@@ -3,9 +3,13 @@ package app.vela.android.os
 import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.Build
 import android.os.Looper
@@ -17,8 +21,13 @@ import android.view.MotionEvent
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
+import app.vela.android.MainActivity
+import app.vela.android.SessionActivity
 import app.vela.android.applyCanvasSystemGestureExclusion
 import app.vela.android.computeCanvasSystemGestureExclusionRects
+import app.vela.android.session.ContainerLayoutDisposition
+import app.vela.android.session.OrientationLayoutReconciler
+import app.vela.android.session.SessionOrientationGeometry
 import app.vela.android.input.ChordedSecondaryRole
 import app.vela.android.input.GesturePreset
 import app.vela.android.input.RemoteDesktopGestureAction
@@ -1231,6 +1240,105 @@ class AndroidOsBoundaryRobolectricTest {
         assertTrue(ic.deleteSurroundingTextInCodePoints(1, 0))
         assertEquals(listOf(1), backspaces)
         assertEquals(listOf(base + 2, base + 2, -1, -1), selectionUpdates.last())
+    }
+
+    // =========================================================================
+    // 6. Real AndroidManifest Tablet Orientation & ConfigChanges Boundary
+    // =========================================================================
+
+    @Test
+    fun manifestProtectsSessionAndMainActivitiesFromRotationRecreationAndAllowsApi36Orientation() {
+        val pm = app.packageManager
+        val requiredConfigBits =
+            ActivityInfo.CONFIG_ORIENTATION or
+                ActivityInfo.CONFIG_SCREEN_SIZE or
+                ActivityInfo.CONFIG_SCREEN_LAYOUT or
+                ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE or
+                ActivityInfo.CONFIG_KEYBOARD or
+                ActivityInfo.CONFIG_KEYBOARD_HIDDEN or
+                ActivityInfo.CONFIG_NAVIGATION or
+                ActivityInfo.CONFIG_DENSITY or
+                ActivityInfo.CONFIG_UI_MODE or
+                ActivityInfo.CONFIG_COLOR_MODE or
+                ActivityInfo.CONFIG_FONT_SCALE or
+                ActivityInfo.CONFIG_LAYOUT_DIRECTION or
+                ActivityInfo.CONFIG_TOUCHSCREEN
+
+        for (cls in listOf(MainActivity::class.java, SessionActivity::class.java)) {
+            val info = pm.getActivityInfo(ComponentName(app, cls), PackageManager.GET_META_DATA)
+            assertEquals(
+                "${cls.simpleName} must default to SCREEN_ORIENTATION_FULL_USER",
+                ActivityInfo.SCREEN_ORIENTATION_FULL_USER,
+                info.screenOrientation
+            )
+            assertEquals(
+                "${cls.simpleName} must handle all tablet rotation/gamut/keyboard configChanges without recreate",
+                requiredConfigBits,
+                info.configChanges and requiredConfigBits
+            )
+        }
+
+        // Verify AAPT2-compiled binary AndroidManifest.xml preserves Android 16 large-screen
+        // orientation opt-out property on SessionActivity (Robolectric ShadowPackageManager
+        // does not populate getProperty() on API 34, so read the compiled binary manifest directly).
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        var insideSessionActivity = false
+        var foundRestrictedResizabilityProperty = false
+        app.assets.openXmlResourceParser("AndroidManifest.xml").use { parser ->
+            var event = parser.eventType
+            while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                when (event) {
+                    org.xmlpull.v1.XmlPullParser.START_TAG -> {
+                        if (parser.name == "activity") {
+                            val actName = parser.getAttributeValue(androidNs, "name").orEmpty()
+                            insideSessionActivity = actName.endsWith(".SessionActivity") || actName == "app.vela.android.SessionActivity"
+                        } else if (insideSessionActivity && parser.name == "property") {
+                            val propName = parser.getAttributeValue(androidNs, "name")
+                            val propVal = parser.getAttributeBooleanValue(androidNs, "value", false)
+                            if (propName == "android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY" && propVal) {
+                                foundRestrictedResizabilityProperty = true
+                            }
+                        }
+                    }
+                    org.xmlpull.v1.XmlPullParser.END_TAG -> {
+                        if (parser.name == "activity") {
+                            insideSessionActivity = false
+                        }
+                    }
+                }
+                event = parser.next()
+            }
+        }
+        assertTrue(
+            "Compiled AndroidManifest.xml must declare PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY=true on SessionActivity",
+            foundRestrictedResizabilityProperty
+        )
+
+        // Real Android Configuration object for Galaxy Tab S9 Ultra rotating to portrait
+        val tabletPortraitCfg = Configuration().apply {
+            orientation = Configuration.ORIENTATION_PORTRAIT
+            screenWidthDp = 924
+            screenHeightDp = 1480
+        }
+        val portraitNow = SessionOrientationGeometry.resolveConfigPortrait(
+            screenWidthDp = tabletPortraitCfg.screenWidthDp,
+            screenHeightDp = tabletPortraitCfg.screenHeightDp,
+            configOrientation = tabletPortraitCfg.orientation
+        )
+        assertTrue(portraitNow)
+        val reconciler = OrientationLayoutReconciler()
+        assertTrue(
+            reconciler.onConfigurationChanged(
+                portraitNow = portraitNow,
+                configWidthDp = tabletPortraitCfg.screenWidthDp,
+                configHeightDp = tabletPortraitCfg.screenHeightDp,
+                density = 2.0f,
+                currentRootWidthPx = 2960,
+                currentRootHeightPx = 1848
+            )
+        )
+        assertEquals(ContainerLayoutDisposition.STALE_PRE_LAYOUT, reconciler.onContainerLayout(2960, 1848))
+        assertEquals(ContainerLayoutDisposition.SETTLED, reconciler.onContainerLayout(1848, 2960))
     }
 
     companion object {

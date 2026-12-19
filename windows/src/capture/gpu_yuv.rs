@@ -448,7 +448,7 @@ pub(crate) mod win32 {
         DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
         DXGI_SAMPLE_DESC,
     };
-    use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+    use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
     use windows::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
@@ -1079,6 +1079,16 @@ float4 ps_rot270(VsOut i) : SV_Target {
         ))
     }
 
+    /// Elevates the D3D11 device's WDDM GPU scheduling priority to maximum (`7`) on a best-effort
+    /// basis so 99% GPU-bound 3D games never preempt Vela's capture/NVENC queue down to ~30fps.
+    fn elevate_d3d11_gpu_priority(device: &ID3D11Device) {
+        if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
+            unsafe {
+                let _ = dxgi_dev.SetGPUThreadPriority(7);
+            }
+        }
+    }
+
     pub(crate) fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
         let levels = [D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
@@ -1109,6 +1119,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
                         let _ = mt.SetMultithreadProtected(true);
                     }
                 }
+                elevate_d3d11_gpu_priority(&d);
                 return Ok((d, c, true));
             }
         }
@@ -1176,6 +1187,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
                         let _ = mt.SetMultithreadProtected(true);
                     }
                 }
+                elevate_d3d11_gpu_priority(&d);
                 return Ok((d, c, true));
             }
         }

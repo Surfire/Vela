@@ -34,6 +34,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
         /// Left mouse-down under active Mac physical HID was dispatched asynchronously onto `axQueue`
         /// so `inputFastQueue` never blocks on `axQueue.sync`; `onAsyncSemanticResult` delivers the outcome.
         case deferredSemanticPress
+        /// Blocked cleanly by Host self-click immunity because target point landed inside a protected Vela HUD rect.
+        case blockedByProtectedHud
     }
 
     /// Safely extracts an `AXUIElement` from an arbitrary `CFTypeRef`, preventing `SIGTRAP` on `CFNull` or wrong types.
@@ -266,10 +268,22 @@ public final class InputAndAXEngine: @unchecked Sendable {
         stateLock.withLock { _syntheticEventSourceGeneration }
     }
     private let hidIdleProvider: @Sendable () -> TimeInterval
+    internal var hidIdleProviderOverrideForTest: (@Sendable () -> TimeInterval)?
+    internal var semanticPressOverrideForTest: (@Sendable (_ point: CGPoint) -> Bool)?
+    internal var spaceSwitcherOverrideForTest: (@Sendable (_ direction: Int8, _ displayID: CGDirectDisplayID?, _ displayBounds: CGRect?) -> Bool)?
     internal var syntheticEventInterceptorForTest: (@Sendable (PostedSyntheticEvent) -> Void)?
     internal var syntheticCGEventInterceptorForTest: (@Sendable (CapturedCGEvent) -> Void)?
+    internal var liveCursorLocationProviderForTest: (@Sendable () -> CGPoint?)?
+    internal var uptimeProviderForTest: (@Sendable () -> TimeInterval)?
     internal var windowInfoSnapshotProviderForTest: (@Sendable (UInt32) -> (pid: pid_t, frame: CGRect)?)?
+    internal var textInjectionDepsOverrideForTest: TextInjectionDependencies?
     private let textInjectionDeps: TextInjectionDependencies?
+
+    /// Grace window after a synthetic pointer write during which `virtualCursorPos` stays authoritative
+    /// so rapid 120Hz touchpad delta bursts never get pulled back by asynchronous WindowServer IPC latency.
+    /// Once settled (`>= 60ms`) or after display switches, `resolveEffectiveCursorPoint` reconciles directly
+    /// with the live macOS OS cursor (`CGEvent(source: nil)?.location`) shown by `CursorOverlayTracker`.
+    public static let syntheticCursorGraceSec: TimeInterval = 0.06
 
     /// Idempotent per-window placement ledger preserving clean physical-display return anchors across
     /// repeated or overlapping pull/return operations and reconnect/unlock lifecycles.
@@ -278,6 +292,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Per-window generation tokens cancelling overlapping pull/restore delayed timers cleanly.
     public let windowGenerations = WindowOperationGenerationTracker()
     private var virtualCursorPos: CGPoint = .zero
+    private var lastSyntheticCursorWriteUptime: TimeInterval = 0
     private var heldMouseButtons: Set<VelaMouseButton> = []
     private var rejectedMouseButtons: Set<VelaMouseButton> = []
     private var semanticHandledButtons: Set<VelaMouseButton> = []
@@ -301,12 +316,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
     private var appIconCache: [String: String] = [:]
     private static let maxAppIconCacheEntries = 128
-    /// Main-thread cached system I-Beam cursor signatures used ONLY as an on-demand fallback
-    /// for opaque Electron/Chromium containers where DOM accessibility is intentionally off.
-    private var cachedIBeamTiff: Data?
-    private var cachedIBeamSize: CGSize = .zero
-    private var cachedIBeamHotSpot: CGPoint = .zero
-    private var cachedIBeamShapeHashes: Set<UInt64> = []
+    /// PIDs for which Vela enabled session-scoped, on-demand `AXManualAccessibility = true`
+    /// during an active remote session so opaque Electron/Chromium apps expose real DOM editability.
+    /// Always reset to `false` on client disconnect / host stop.
+    private var sessionManualAXPids: Set<pid_t> = []
+    private var manualAXAttemptedPids: Set<pid_t> = []
 
     /// Bundle IDs known to be terminals where auto-CR is strictly forbidden
     /// and Bracketed Paste is used for multi-line text.
@@ -426,10 +440,31 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return minIdle < thresholdSec
     }
 
+    /// Returns current physical HID idle time in seconds (using test override when installed).
+    public func currentPhysicalHidIdleSeconds() -> TimeInterval {
+        hidIdleProviderOverrideForTest?() ?? hidIdleProvider()
+    }
+
+    /// Pure detector returning `true` when new physical Mac HID input occurred *after* `actionStartUptime`.
+    /// Because kernel `.hidSystemState` idle time grows 1:1 with wall time when untouched and resets
+    /// near `0` on any physical key/mouse/Esc event, `currentIdleSec < elapsed - toleranceSec`
+    /// unambiguously distinguishes post-start user override from pre-start mouse nudges.
+    public static func didPhysicalHidOccurSince(
+        actionStartUptime: TimeInterval,
+        nowUptime: TimeInterval,
+        currentIdleSec: TimeInterval,
+        toleranceSec: TimeInterval = 0.02
+    ) -> Bool {
+        let elapsed = nowUptime - actionStartUptime
+        guard elapsed > toleranceSec else { return false }
+        return currentIdleSec < (elapsed - toleranceSec)
+    }
+
     /// Kernel-anchored HID idle telemetry: returns true when Mac physical keyboard/mouse/scroll/modifiers
     /// were used within `thresholdSec`.
     public func isMacPhysicalHidActive(thresholdSec: Double = 1.5) -> Bool {
-        hidIdleProvider() < thresholdSec
+        let idle = currentPhysicalHidIdleSeconds()
+        return idle < thresholdSec
     }
 
     /// Records a Focus-Borrow snapshot on mouse-down so mouse-up restores the pre-click cursor & app.
@@ -604,6 +639,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         lastClickUptime = 0
         lastClickButton = nil
         activeClickCount = 1
+        lastSyntheticCursorWriteUptime = 0
         isStylusDown = false
         isStylusBarrelDown = false
         isStylusInProximity = false
@@ -688,18 +724,70 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    public func movePointerAbsolute(xNorm: Double, yNorm: Double, displayBounds: CGRect) {
+    /// Pure single-source-of-truth resolver reconciling `cachedVirtualPos` against the live macOS
+    /// system cursor (`CGEvent(source: nil)?.location`) that `CursorOverlayTracker` renders on clients.
+    /// - During active `< syntheticCursorGraceSec` synthetic delta bursts: keeps `cachedVirtualPos` so
+    ///   in-flight WindowServer IPC never swallows rapid touchpad deltas.
+    /// - Once settled (`>= syntheticCursorGraceSec`), on display switch (`!displayBounds.contains(cachedVirtualPos)`),
+    ///   or before any synthetic write: adopts `liveSystemCursor` whenever it lies inside `displayBounds`.
+    public static func resolveEffectiveCursorPoint(
+        cachedVirtualPos: CGPoint,
+        liveSystemCursor: CGPoint?,
+        displayBounds: CGRect,
+        elapsedSinceSyntheticWriteSec: TimeInterval?
+    ) -> CGPoint {
+        let cachedInBounds = displayBounds.contains(cachedVirtualPos)
+        if let live = liveSystemCursor, displayBounds.contains(live) {
+            let syntheticFresh = cachedInBounds
+                && elapsedSinceSyntheticWriteSec != nil
+                && elapsedSinceSyntheticWriteSec! >= 0
+                && elapsedSinceSyntheticWriteSec! < syntheticCursorGraceSec
+            if !syntheticFresh {
+                return live
+            }
+        }
+        if cachedInBounds {
+            return cachedVirtualPos
+        }
+        return CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+    }
+
+    private func currentUptime() -> TimeInterval {
+        let override: (@Sendable () -> TimeInterval)? = stateLock.withLock { uptimeProviderForTest }
+        return override?() ?? ProcessInfo.processInfo.systemUptime
+    }
+
+    private func currentLiveCursorLocation() -> CGPoint? {
+        let (provider, hasTestInterceptor): ((@Sendable () -> CGPoint?)?, Bool) = stateLock.withLock {
+            (
+                liveCursorLocationProviderForTest,
+                syntheticCGEventInterceptorForTest != nil || syntheticEventInterceptorForTest != nil
+            )
+        }
+        if let provider {
+            return provider()
+        }
+        if hasTestInterceptor {
+            return nil
+        }
+        return CGEvent(source: nil)?.location
+    }
+
+    @discardableResult
+    public func movePointerAbsolute(xNorm: Double, yNorm: Double, displayBounds: CGRect) -> CGPoint? {
+        // Do not move hardware cursor OR drift `virtualCursorPos` while Mac physical HID is active.
+        guard !isMacPhysicalHidActive() else { return nil }
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
+        let nowUptime = currentUptime()
         stateLock.lock()
         let prev = virtualCursorPos
         virtualCursorPos = pt
+        lastSyntheticCursorWriteUptime = nowUptime
         let pressed = primaryHeldMouseButtonLocked()
         let activeFlags = Self.modifierFlags(forPressedKeycodes: pressedKeycodes)
         let source = syntheticEventSource
         stateLock.unlock()
 
-        // Do not move hardware cursor while Mac user is actively using physical mouse/keyboard.
-        guard !isMacPhysicalHidActive() else { return }
         let (evType, evBtn) = Self.motionEventSpec(for: pressed)
         if let ev = CGEvent(mouseEventSource: source, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
             ev.flags = activeFlags
@@ -712,24 +800,35 @@ public final class InputAndAXEngine: @unchecked Sendable {
             postSyntheticMouseEvent(ev, button: evBtn)
         }
         ensureSystemCursorVisibleOnRemoteMotion()
+        return pt
     }
 
-    public func movePointerDelta(dx: Double, dy: Double, displayBounds: CGRect) {
+    @discardableResult
+    public func movePointerDelta(dx: Double, dy: Double, displayBounds: CGRect) -> CGPoint? {
+        // Never drift `virtualCursorPos` while Mac physical HID is active and suppressing CGEvent moves.
+        guard !isMacPhysicalHidActive() else { return nil }
+        let liveLoc = currentLiveCursorLocation()
+        let nowUptime = currentUptime()
         stateLock.lock()
-        var pt = virtualCursorPos
-        if !displayBounds.contains(pt) {
-            pt = CGPoint(x: displayBounds.midX, y: displayBounds.midY)
-        }
+        let elapsedSinceSynthetic: TimeInterval? = (lastSyntheticCursorWriteUptime > 0 && nowUptime >= lastSyntheticCursorWriteUptime)
+            ? (nowUptime - lastSyntheticCursorWriteUptime)
+            : nil
+        var pt = Self.resolveEffectiveCursorPoint(
+            cachedVirtualPos: virtualCursorPos,
+            liveSystemCursor: liveLoc,
+            displayBounds: displayBounds,
+            elapsedSinceSyntheticWriteSec: elapsedSinceSynthetic
+        )
         let prev = pt
         pt.x = max(displayBounds.minX, min(displayBounds.maxX - 1, pt.x + dx))
         pt.y = max(displayBounds.minY, min(displayBounds.maxY - 1, pt.y + dy))
         virtualCursorPos = pt
+        lastSyntheticCursorWriteUptime = nowUptime
         let pressed = primaryHeldMouseButtonLocked()
         let activeFlags = Self.modifierFlags(forPressedKeycodes: pressedKeycodes)
         let source = syntheticEventSource
         stateLock.unlock()
 
-        guard !isMacPhysicalHidActive() else { return }
         let (evType, evBtn) = Self.motionEventSpec(for: pressed)
         if let ev = CGEvent(mouseEventSource: source, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
             ev.flags = activeFlags
@@ -742,6 +841,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             postSyntheticMouseEvent(ev, button: evBtn)
         }
         ensureSystemCursorVisibleOnRemoteMotion()
+        return pt
     }
 
     /// Handles a mouse click without ever blocking the caller on `axQueue.sync`.
@@ -780,18 +880,26 @@ public final class InputAndAXEngine: @unchecked Sendable {
         useCurrentPos: Bool,
         displayBounds: CGRect,
         forceBorrow: Bool = false,
+        restoreFocusAfterBorrow: Bool = true,
         onAsyncSemanticResult: (@Sendable (_ succeeded: Bool) -> Void)? = nil
     ) -> PointerButtonDispatchResult {
         let pt: CGPoint
         if useCurrentPos {
-            stateLock.lock()
-            pt = displayBounds.contains(virtualCursorPos) ? virtualCursorPos : CGPoint(x: displayBounds.midX, y: displayBounds.midY)
-            stateLock.unlock()
+            let liveLoc = currentLiveCursorLocation()
+            let nowUptime = currentUptime()
+            pt = stateLock.withLock {
+                let elapsedSinceSynthetic: TimeInterval? = (lastSyntheticCursorWriteUptime > 0 && nowUptime >= lastSyntheticCursorWriteUptime)
+                    ? (nowUptime - lastSyntheticCursorWriteUptime)
+                    : nil
+                return Self.resolveEffectiveCursorPoint(
+                    cachedVirtualPos: virtualCursorPos,
+                    liveSystemCursor: liveLoc,
+                    displayBounds: displayBounds,
+                    elapsedSinceSyntheticWriteSec: elapsedSinceSynthetic
+                )
+            }
         } else {
             pt = mapNormalized(xNorm, yNorm, in: displayBounds)
-            stateLock.lock()
-            virtualCursorPos = pt
-            stateLock.unlock()
         }
 
         // If mouse-up belongs to a non-forceBorrow mouse-down that was rejected (or already handled semantically),
@@ -857,7 +965,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
         // Snapshot pre-click cursor & frontmost app strictly on forceBorrow mouse-down BEFORE posting the click,
         // so mouse-up restores the pre-click desktop state rather than sampling the post-click virtual display state.
-        if forceBorrow && down {
+        // Local macOS Vela Live voice actions pass `restoreFocusAfterBorrow: false` so click -> type retains focus.
+        if forceBorrow && restoreFocusAfterBorrow && down {
             if let prevCursor = CGEvent(source: nil)?.location {
                 beginFocusBorrowSnapshot(
                     cursorPosition: prevCursor,
@@ -877,8 +986,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
         }()
 
+        let nowUptime = currentUptime()
         let (source, activeFlags): (CGEventSource?, CGEventFlags) = stateLock.withLock {
-            (syntheticEventSource, Self.modifierFlags(forPressedKeycodes: pressedKeycodes))
+            virtualCursorPos = pt
+            lastSyntheticCursorWriteUptime = nowUptime
+            return (syntheticEventSource, Self.modifierFlags(forPressedKeycodes: pressedKeycodes))
         }
 
         // Ensure macOS WindowServer & Chromium/AppKit hover/hit-test state is positioned at `pt`
@@ -887,7 +999,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             let needsWarp: Bool
             if !useCurrentPos {
                 needsWarp = true
-            } else if let liveLoc = CGEvent(source: nil)?.location {
+            } else if let liveLoc = currentLiveCursorLocation() {
                 needsWarp = hypot(liveLoc.x - pt.x, liveLoc.y - pt.y) > 2.0
             } else {
                 needsWarp = true
@@ -898,7 +1010,6 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
         }
 
-        let nowUptime = ProcessInfo.processInfo.systemUptime
         let clickState: Int64 = stateLock.withLock {
             if down {
                 let nextCount = Self.computeNextClickState(
@@ -935,7 +1046,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
         stateLock.unlock()
 
-        if forceBorrow && !down, let snap = consumeFocusBorrowSnapshot() {
+        if forceBorrow && restoreFocusAfterBorrow && !down, let snap = consumeFocusBorrowSnapshot() {
             // Brief focus borrow finished: restore previous app & cursor only if physical mouse didn't move.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
                 guard let self, !self.isMacPhysicalHidActive(thresholdSec: 0.25) else { return }
@@ -1195,15 +1306,17 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return scroll
     }
 
+    @discardableResult
     public func handleScroll(
         xNorm: Double,
         yNorm: Double,
         dx: Double,
         dy: Double,
         phase: VelaScrollPhase = .changed,
-        displayBounds: CGRect
-    ) {
-        guard !isMacPhysicalHidActive() else { return }
+        displayBounds: CGRect,
+        forceBorrow: Bool = false
+    ) -> Bool {
+        guard forceBorrow || !isMacPhysicalHidActive() else { return false }
 
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
         let spec: ScrollEventSpec = stateLock.withLock {
@@ -1219,7 +1332,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             return resolved
         }
         if !spec.isContinuous && spec.wheel1 == 0 && spec.wheel2 == 0 {
-            return
+            return false
         }
 
         let (source, activeFlags): (CGEventSource?, CGEventFlags) = stateLock.withLock {
@@ -1233,9 +1346,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
             postSyntheticMouseEvent(move, button: .left)
         }
 
-        if let scroll = Self.buildScrollCGEvent(source: source, spec: spec, activeFlags: activeFlags) {
-            postSyntheticScrollEvent(scroll)
+        guard let scroll = Self.buildScrollCGEvent(source: source, spec: spec, activeFlags: activeFlags) else {
+            return false
         }
+        postSyntheticScrollEvent(scroll)
+        return true
     }
 
     /// Computes tablet proximity enter/exit transitions for stylus approach, pen/eraser flip, and lift.
@@ -1590,6 +1705,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
     ) -> Bool {
         guard Self.spaceSwitchKeycode(for: direction) != nil else { return false }
         guard forceBorrow || !isMacPhysicalHidActive() else { return false }
+        if let override = spaceSwitcherOverrideForTest {
+            return override(direction, displayID, displayBounds)
+        }
 
         let cursorPt: CGPoint?
         if let bounds = displayBounds, bounds.width > 0, bounds.height > 0 {
@@ -1694,7 +1812,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     private func currentFrontmostApp() -> (pid: pid_t, bundleId: String) {
-        if let deps = textInjectionDeps {
+        if let deps = textInjectionDepsOverrideForTest ?? textInjectionDeps {
             return deps.frontmostApp()
         }
         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -1726,7 +1844,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         // LSUIElement floating panels (Spotlight, Raycast, Alfred) are identified by their
         // true focused PID rather than the underlying frontmostApplication.
         let axOutcome: AXPhaseOutcome = axQueue.sync {
-            if let deps = textInjectionDeps {
+            if let deps = textInjectionDepsOverrideForTest ?? textInjectionDeps {
                 let snap: AXTextFocusSnapshot
                 if !Self.shouldQuerySystemWideAX(frontmostPid: frontmostPid) {
                     snap = AXTextFocusSnapshot(focusedPid: 0, focusedBundleId: "", canUseAX: false)
@@ -1899,7 +2017,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     private func dispatchCGEventUnicode(_ text: String, targetPid: pid_t) {
-        if let deps = textInjectionDeps {
+        if let deps = textInjectionDepsOverrideForTest ?? textInjectionDeps {
             deps.dispatchCGEventUnicode(text, targetPid)
             return
         }
@@ -1912,7 +2030,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         forceBorrow: Bool,
         expectedFrontmostPid: pid_t
     ) {
-        if let deps = textInjectionDeps {
+        if let deps = textInjectionDepsOverrideForTest ?? textInjectionDeps {
             deps.dispatchTransientClipboardPaste(text, targetPid, forceBorrow, expectedFrontmostPid)
             return
         }
@@ -2037,7 +2155,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     public func trySemanticPressAsync(at pt: CGPoint, completion: @escaping @Sendable (Bool) -> Void) {
         axQueue.async { [weak self] in
-            guard let self, AXIsProcessTrusted() else {
+            guard let self else {
+                completion(false)
+                return
+            }
+            if let override = self.semanticPressOverrideForTest {
+                completion(override(pt))
+                return
+            }
+            guard AXIsProcessTrusted() else {
                 completion(false)
                 return
             }
@@ -2140,11 +2266,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return false
     }
 
-    /// Pure testable gate determining when an app's AX tree is opaque (e.g. Electron/Chromium apps
+    /// Pure testable gate determining whether an app's AX tree is opaque (e.g. Electron/Chromium apps
     /// like Antigravity, VS Code, Chrome, Codex, Slack, or Qt WebViews where DOM AX is lazily off)
-    /// so on-demand WindowServer I-Beam cursor detection can recover auto-IME WITHOUT forcing
-    /// `AXManualAccessibility` or breaking stale-focus / read-only AX precision on accessible apps.
-    public static func shouldAllowIBeamFallbackForOpaqueAX(
+    /// so Vela can enable session-scoped, on-demand `AXManualAccessibility = true` for that clicked PID
+    /// (released on disconnect/stop) and read true DOM editability instead of guessing from I-Beam cursors.
+    public static func shouldEnableSessionManualAX(
         clickPoint: CGPoint,
         windowBounds: CGRect,
         focusedPid: pid_t,
@@ -2152,8 +2278,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
         focusedRole: String,
         focusedIsEditable: Bool,
         directHitRole: String,
-        directHitHasChildren: Bool
+        directHitHasChildren: Bool,
+        alreadyAttempted: Bool
     ) -> Bool {
+        if alreadyAttempted {
+            return false
+        }
         // Never trigger on window titlebar / traffic lights / top drag strip.
         guard clickPoint.y >= windowBounds.minY + 34 else {
             return false
@@ -2164,7 +2294,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             return false
         }
         // If AX focused element belongs to this app and is a concrete semantic role (e.g. AXStaticText,
-        // AXOutline, AXList, AXButton), the app's AX tree is live — trust AX instead of I-Beam.
+        // AXOutline, AXList, AXButton), the app's AX tree is already live.
         if focusedPid == hitPid && !opaqueContainerAXRoles.contains(focusedRole) {
             return false
         }
@@ -2176,44 +2306,50 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return true
     }
 
-    /// Lightweight on-demand WindowServer I-Beam cursor check (zero `AXManualAccessibility` overhead,
-    /// zero hot-path polling). Matches both fast exact TIFF/hotspot and normalized rasterized shape hash
-    /// (covering horizontal & vertical system I-Beam sprites across macOS 15–27+ CoreUI/WindowServer reps).
-    private func checkSystemCursorIsIBeamAsync(completion: @escaping @Sendable (Bool) -> Void) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, NSApp != nil, let cur = NSCursor.currentSystem else {
-                completion(false)
-                return
-            }
-            if self.cachedIBeamTiff == nil {
-                let ib = NSCursor.iBeam
-                self.cachedIBeamSize = ib.image.size
-                self.cachedIBeamHotSpot = ib.hotSpot
-                self.cachedIBeamTiff = ib.image.tiffRepresentation
-                var hashes: Set<UInt64> = []
-                if let snap = CursorOverlayTracker.rasterizeCursorImage(ib.image, hotSpot: ib.hotSpot) {
-                    hashes.insert(snap.shapeHash)
+    /// Pure testable guard preventing full-page `AXWebArea` / `AXWindow` containers from falsely
+    /// classifying read-only descendants as editable when walking up from a hit-tested leaf element.
+    public static func shouldAcceptEditableAncestor(
+        role: String,
+        isAXEditable: Bool
+    ) -> Bool {
+        if editableAXRoles.contains(role) {
+            return true
+        }
+        return isAXEditable && role != "AXWebArea" && role != "AXWindow" && role != "AXApplication"
+    }
+
+    /// Resets `AXManualAccessibility = false` for every PID enabled during the active remote session.
+    /// Safe to invoke from any thread (dispatches actual AX IPC onto `axQueue` with 80ms timeout).
+    public func releaseSessionManualAccessibility() {
+        let pidsToRelease: [pid_t] = stateLock.withLock {
+            let pids = Array(sessionManualAXPids)
+            sessionManualAXPids.removeAll()
+            manualAXAttemptedPids.removeAll()
+            return pids
+        }
+        guard !pidsToRelease.isEmpty else { return }
+        axQueue.async {
+            var released = 0
+            for pid in pidsToRelease {
+                guard !Self.shouldSkipSelfProcessAX(targetPid: pid) else { continue }
+                let appEl = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                if AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanFalse) == .success {
+                    released += 1
                 }
-                let verticalIB = NSCursor.iBeamCursorForVerticalLayout
-                if let snapV = CursorOverlayTracker.rasterizeCursorImage(verticalIB.image, hotSpot: verticalIB.hotSpot) {
-                    hashes.insert(snapV.shapeHash)
-                }
-                self.cachedIBeamShapeHashes = hashes
             }
-            if let ibTiff = self.cachedIBeamTiff,
-               cur.image.size == self.cachedIBeamSize,
-               cur.hotSpot == self.cachedIBeamHotSpot,
-               cur.image.tiffRepresentation == ibTiff {
-                completion(true)
-                return
-            }
-            if !self.cachedIBeamShapeHashes.isEmpty,
-               let curSnap = CursorOverlayTracker.rasterizeCursorImage(cur.image, hotSpot: cur.hotSpot),
-               self.cachedIBeamShapeHashes.contains(curSnap.shapeHash) {
-                completion(true)
-                return
-            }
-            completion(false)
+            VelaDiagnosticLog.log("ax", "Released session-scoped AXManualAccessibility for \(released)/\(pidsToRelease.count) pid(s)")
+        }
+    }
+
+    private func isManualAXAlreadyAttempted(pid: pid_t) -> Bool {
+        stateLock.withLock { manualAXAttemptedPids.contains(pid) }
+    }
+
+    private func markSessionManualAXEnabled(pid: pid_t) {
+        stateLock.withLock {
+            manualAXAttemptedPids.insert(pid)
+            sessionManualAXPids.insert(pid)
         }
     }
 
@@ -2317,8 +2453,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func queryElementEditability(_ el: AXUIElement) -> (role: String, isEditable: Bool, rect: CGRect?) {
-        guard !Self.isSelfProcessAXElement(el) else { return ("", false, nil) }
+    private func queryElementEditability(_ el: AXUIElement) -> (role: String, isEditable: Bool, isAXEditable: Bool, rect: CGRect?) {
+        guard !Self.isSelfProcessAXElement(el) else { return ("", false, false, nil) }
         AXUIElementSetMessagingTimeout(el, 0.08)
 
         var roleRef: CFTypeRef?
@@ -2358,14 +2494,161 @@ public final class InputAndAXEngine: @unchecked Sendable {
             isSelectedTextSettable: selectedSettable.boolValue,
             hasInsertionLine: hasInsertionLine
         )
-        return (role, isEditable, elRect)
+        return (role, isEditable, editableFlag, elRect)
+    }
+
+    /// Queries a hit-tested element and walks up at most 3 `kAXParentAttribute` hops so clicks on
+    /// inner text leaves inside Chromium/Electron `contenteditable` editors are recognized as editable,
+    /// without ever misclassifying read-only paragraphs inside `AXWebArea` / `AXScrollArea`.
+    private func queryHitElementAndEditableAncestor(
+        _ el: AXUIElement
+    ) -> (role: String, isEditable: Bool, rect: CGRect?, hasChildren: Bool) {
+        let direct = queryElementEditability(el)
+        if direct.isEditable {
+            return (direct.role, true, direct.rect, true)
+        }
+        var directHasChildren = false
+        if Self.opaqueContainerAXRoles.contains(direct.role) {
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement],
+               !children.isEmpty {
+                directHasChildren = true
+            }
+        }
+        // Only walk ancestors when the direct hit is a live DOM leaf/node (never on empty opaque stubs).
+        if !Self.opaqueContainerAXRoles.contains(direct.role) || directHasChildren {
+            var current = el
+            for _ in 0..<3 {
+                var parentRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                      let parent = Self.safeAXUIElement(from: parentRef),
+                      !Self.isSelfProcessAXElement(parent) else {
+                    break
+                }
+                let pInfo = queryElementEditability(parent)
+                if Self.shouldAcceptEditableAncestor(role: pInfo.role, isAXEditable: pInfo.isAXEditable) {
+                    return (pInfo.role, true, pInfo.rect, true)
+                }
+                if pInfo.role == "AXWindow" || pInfo.role == "AXApplication" || pInfo.role == "AXScrollArea" || pInfo.role == "AXWebArea" {
+                    break
+                }
+                current = parent
+            }
+        }
+        return (direct.role, false, direct.rect, directHasChildren)
+    }
+
+    private enum EditableFocusProbeOutcome {
+        case resolved(editable: Bool, yNorm: Double)
+        case needsManualAXEnable(pid: pid_t)
+    }
+
+    private func evaluateEditableFocusSyncOnAxQueue(
+        clickPoint: CGPoint,
+        clampedFallback: Double,
+        displayBounds: CGRect,
+        hitPid: pid_t,
+        hitBundleId: String,
+        windowBounds: CGRect,
+        frontmostPid: pid_t
+    ) -> EditableFocusProbeOutcome {
+        // Query currently focused AX element (80ms fused), skipping system-wide AX IPC
+        // when VelaHost itself is frontmost so HIServices never dispatches AppKit off-main.
+        var focusedPid: pid_t = 0
+        var focusedRole = ""
+        var focusedIsEditable = false
+        var focusedRect: CGRect?
+
+        if Self.shouldQuerySystemWideAX(frontmostPid: frontmostPid) {
+            let sys = self.makeFusedSystemElement()
+            var focusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+               let el = Self.safeAXUIElement(from: focusedRef) {
+                AXUIElementGetPid(el, &focusedPid)
+                if Self.shouldSkipSelfProcessAX(targetPid: focusedPid) {
+                    focusedPid = 0
+                } else if focusedPid == hitPid {
+                    AXUIElementSetMessagingTimeout(el, 0.08)
+                    let info = self.queryElementEditability(el)
+                    focusedRole = info.role
+                    focusedIsEditable = info.isEditable
+                    focusedRect = info.rect
+                }
+            }
+        }
+
+        // Direct O(1) AX hit-test at clickPoint (+ bounded <=3-hop editable ancestor check).
+        var directHitRole = ""
+        var directHitIsEditable = false
+        var directHitRect: CGRect?
+        var directHitHasChildren = false
+        let focusedCoversClick = focusedIsEditable &&
+            focusedPid == hitPid &&
+            (focusedRect.map { $0.width > 4 && $0.height > 4 && $0.insetBy(dx: -18, dy: -18).contains(clickPoint) } ?? false)
+
+        if !focusedCoversClick {
+            let appEl = AXUIElementCreateApplication(hitPid)
+            AXUIElementSetMessagingTimeout(appEl, 0.08)
+            var hitElRef: AXUIElement?
+            if AXUIElementCopyElementAtPosition(appEl, Float(clickPoint.x), Float(clickPoint.y), &hitElRef) == .success,
+               let hitEl = hitElRef,
+               !Self.isSelfProcessAXElement(hitEl) {
+                let info = self.queryHitElementAndEditableAncestor(hitEl)
+                directHitRole = info.role
+                directHitIsEditable = info.isEditable
+                directHitRect = info.rect
+                directHitHasChildren = info.hasChildren
+            }
+        }
+
+        let shouldPop = Self.shouldAutoShowKeyboardForFocus(
+            clickPoint: clickPoint,
+            windowBounds: windowBounds,
+            hitBundleId: hitBundleId,
+            focusedPid: focusedPid,
+            hitPid: hitPid,
+            focusedRect: focusedRect,
+            focusedIsEditable: focusedIsEditable,
+            directHitIsEditable: directHitIsEditable
+        )
+        guard shouldPop else {
+            if Self.shouldEnableSessionManualAX(
+                clickPoint: clickPoint,
+                windowBounds: windowBounds,
+                focusedPid: focusedPid,
+                hitPid: hitPid,
+                focusedRole: focusedRole,
+                focusedIsEditable: focusedIsEditable,
+                directHitRole: directHitRole,
+                directHitHasChildren: directHitHasChildren,
+                alreadyAttempted: self.isManualAXAlreadyAttempted(pid: hitPid)
+            ) {
+                return .needsManualAXEnable(pid: hitPid)
+            }
+            return .resolved(editable: false, yNorm: clampedFallback)
+        }
+
+        // Compute normalized Y from the compact text field frame when available; for large
+        // multi-line containers (code editors / terminals > 35% screen height), use the click Y.
+        let activeRect = directHitIsEditable ? directHitRect : focusedRect
+        var resolvedY = clampedFallback
+        if displayBounds.height > 1,
+           let rect = activeRect,
+           displayBounds.intersects(rect),
+           rect.height > 4,
+           rect.height <= displayBounds.height * 0.35 {
+            let bottomY = min(displayBounds.maxY, rect.maxY)
+            resolvedY = max(0.0, min(1.0, (bottomY - displayBounds.minY) / displayBounds.height))
+        }
+        return .resolved(editable: true, yNorm: resolvedY)
     }
 
     /// On-demand 80ms-fused AX check run after a left tap (never after a drag) to determine whether
     /// the user specifically tapped an editable text box or terminal body on `displayBounds`.
-    /// Precision-first: trusts live AX trees (preventing stale-focus and read-only `AXStaticText`
-    /// false pops), and uses an on-demand WindowServer I-Beam fallback strictly when an app's AX
-    /// tree is opaque (e.g. Electron/Chromium with `AXManualAccessibility` intentionally off).
+    /// When an opaque Electron/Chromium app has DOM AX turned off, enables session-scoped
+    /// `AXManualAccessibility = true` for that PID (reset to `false` on disconnect/stop) and performs
+    /// a single bounded re-probe against the real AX tree — zero blind I-Beam cursor guessing.
     public func detectEditableFocusAfterClick(
         clickPoint: CGPoint,
         fallbackYNorm: Double,
@@ -2373,7 +2656,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
         completion: @escaping @Sendable (_ editable: Bool, _ yNorm: Double) -> Void
     ) {
         let clampedFallback = max(0.0, min(1.0, fallbackYNorm))
-        axQueue.async {
+        axQueue.async { [weak self] in
+            guard let self else {
+                completion(false, clampedFallback)
+                return
+            }
             // 1. Hit-test real on-screen windows at the actual click coordinate.
             guard let hit = self.hitTestWindowOwner(at: clickPoint) else {
                 completion(false, clampedFallback)
@@ -2396,114 +2683,70 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 return
             }
 
-            // 2. Query currently focused AX element (80ms fused), skipping system-wide AX IPC
-            //    when VelaHost itself is frontmost so HIServices never dispatches AppKit off-main.
-            var focusedPid: pid_t = 0
-            var focusedRole = ""
-            var focusedIsEditable = false
-            var focusedRect: CGRect?
-
-            if Self.shouldQuerySystemWideAX(frontmostPid: frontmostPid) {
-                let sys = self.makeFusedSystemElement()
-                var focusedRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-                   let el = Self.safeAXUIElement(from: focusedRef) {
-                    AXUIElementGetPid(el, &focusedPid)
-                    if Self.shouldSkipSelfProcessAX(targetPid: focusedPid) {
-                        focusedPid = 0
-                    } else if focusedPid == hitPid {
-                        AXUIElementSetMessagingTimeout(el, 0.08)
-                        let info = self.queryElementEditability(el)
-                        focusedRole = info.role
-                        focusedIsEditable = info.isEditable
-                        focusedRect = info.rect
-                    }
-                }
-            }
-
-            // 3. Direct O(1) AX hit-test at clickPoint on the target app if focused element didn't match spatially.
-            var directHitRole = ""
-            var directHitIsEditable = false
-            var directHitRect: CGRect?
-            var directHitHasChildren = false
-            let focusedCoversClick = focusedIsEditable &&
-                focusedPid == hitPid &&
-                (focusedRect.map { $0.width > 4 && $0.height > 4 && $0.insetBy(dx: -18, dy: -18).contains(clickPoint) } ?? false)
-
-            if !focusedCoversClick {
-                let appEl = AXUIElementCreateApplication(hitPid)
-                AXUIElementSetMessagingTimeout(appEl, 0.08)
-                var hitElRef: AXUIElement?
-                if AXUIElementCopyElementAtPosition(appEl, Float(clickPoint.x), Float(clickPoint.y), &hitElRef) == .success,
-                   let hitEl = hitElRef,
-                   !Self.isSelfProcessAXElement(hitEl) {
-                    let info = self.queryElementEditability(hitEl)
-                    directHitRole = info.role
-                    directHitIsEditable = info.isEditable
-                    directHitRect = info.rect
-                    if !directHitIsEditable && Self.opaqueContainerAXRoles.contains(directHitRole) {
-                        var childrenRef: CFTypeRef?
-                        if AXUIElementCopyAttributeValue(hitEl, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-                           let children = childrenRef as? [AXUIElement],
-                           !children.isEmpty {
-                            directHitHasChildren = true
-                        }
-                    }
-                }
-            }
-
-            let shouldPop = Self.shouldAutoShowKeyboardForFocus(
+            let outcome = self.evaluateEditableFocusSyncOnAxQueue(
                 clickPoint: clickPoint,
-                windowBounds: windowBounds,
-                hitBundleId: hitBundleId,
-                focusedPid: focusedPid,
+                clampedFallback: clampedFallback,
+                displayBounds: displayBounds,
                 hitPid: hitPid,
-                focusedRect: focusedRect,
-                focusedIsEditable: focusedIsEditable,
-                directHitIsEditable: directHitIsEditable
+                hitBundleId: hitBundleId,
+                windowBounds: windowBounds,
+                frontmostPid: frontmostPid
             )
-            guard shouldPop else {
-                if Self.shouldAllowIBeamFallbackForOpaqueAX(
-                    clickPoint: clickPoint,
-                    windowBounds: windowBounds,
-                    focusedPid: focusedPid,
-                    hitPid: hitPid,
-                    focusedRole: focusedRole,
-                    focusedIsEditable: focusedIsEditable,
-                    directHitRole: directHitRole,
-                    directHitHasChildren: directHitHasChildren
-                ) {
-                    self.checkSystemCursorIsIBeamAsync { isIBeam in
-                        completion(isIBeam, clampedFallback)
-                    }
-                } else {
+            switch outcome {
+            case let .resolved(editable, yNorm):
+                completion(editable, yNorm)
+            case let .needsManualAXEnable(pid):
+                self.markSessionManualAXEnabled(pid: pid)
+                let appEl = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                let setErr = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                VelaDiagnosticLog.log("ax", "Enabled session-scoped AXManualAccessibility for pid=\(pid) bundle=\(hitBundleId) err=\(setErr.rawValue)")
+                guard setErr == .success else {
                     completion(false, clampedFallback)
+                    return
                 }
-                return
+                self.axQueue.asyncAfter(deadline: .now() + .milliseconds(180)) { [weak self] in
+                    guard let self else {
+                        completion(false, clampedFallback)
+                        return
+                    }
+                    let latestFrontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? frontmostPid
+                    let reOutcome = self.evaluateEditableFocusSyncOnAxQueue(
+                        clickPoint: clickPoint,
+                        clampedFallback: clampedFallback,
+                        displayBounds: displayBounds,
+                        hitPid: hitPid,
+                        hitBundleId: hitBundleId,
+                        windowBounds: windowBounds,
+                        frontmostPid: latestFrontmostPid
+                    )
+                    switch reOutcome {
+                    case let .resolved(editable, yNorm):
+                        completion(editable, yNorm)
+                    case .needsManualAXEnable:
+                        completion(false, clampedFallback)
+                    }
+                }
             }
-
-            // Compute normalized Y from the compact text field frame when available; for large
-            // multi-line containers (code editors / terminals > 35% screen height), use the click Y.
-            let activeRect = directHitIsEditable ? directHitRect : focusedRect
-            var resolvedY = clampedFallback
-            if displayBounds.height > 1,
-               let rect = activeRect,
-               displayBounds.intersects(rect),
-               rect.height > 4,
-               rect.height <= displayBounds.height * 0.35 {
-                let bottomY = min(displayBounds.maxY, rect.maxY)
-                resolvedY = max(0.0, min(1.0, (bottomY - displayBounds.minY) / displayBounds.height))
-            }
-            completion(true, resolvedY)
         }
     }
 
-    /// Returns the current virtual cursor's point inside `displayBounds` (or center if unset).
+    /// Returns the current cursor's point inside `displayBounds`, reconciling against the live macOS
+    /// cursor when settled so touchpads, HUD immunity, and FocusRequiredNotice share one source of truth.
     public func currentVirtualCursorPoint(in displayBounds: CGRect) -> CGPoint {
-        stateLock.lock()
-        let pt = virtualCursorPos
-        stateLock.unlock()
-        return displayBounds.contains(pt) ? pt : CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+        let liveLoc = currentLiveCursorLocation()
+        let nowUptime = currentUptime()
+        return stateLock.withLock {
+            let elapsedSinceSynthetic: TimeInterval? = (lastSyntheticCursorWriteUptime > 0 && nowUptime >= lastSyntheticCursorWriteUptime)
+                ? (nowUptime - lastSyntheticCursorWriteUptime)
+                : nil
+            return Self.resolveEffectiveCursorPoint(
+                cachedVirtualPos: virtualCursorPos,
+                liveSystemCursor: liveLoc,
+                displayBounds: displayBounds,
+                elapsedSinceSyntheticWriteSec: elapsedSinceSynthetic
+            )
+        }
     }
 
     /// Returns the current virtual cursor's normalized `(xNorm, yNorm)` inside `displayBounds`
@@ -2519,10 +2762,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Returns the current virtual cursor's normalized Y inside `displayBounds` (or 0.5 if unset).
     public func currentCursorYNorm(in displayBounds: CGRect) -> Double {
         guard displayBounds.height > 1 else { return 0.5 }
-        stateLock.lock()
-        let pt = virtualCursorPos
-        stateLock.unlock()
-        guard displayBounds.contains(pt) else { return 0.5 }
+        let pt = currentVirtualCursorPoint(in: displayBounds)
         return max(0.0, min(1.0, (pt.y - displayBounds.minY) / displayBounds.height))
     }
 
@@ -2558,7 +2798,13 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
 
             let role = copyStr(kAXRoleAttribute)
+            let subrole = copyStr(kAXSubroleAttribute)
             let title = copyStr(kAXTitleAttribute)
+            // Hard OS-boundary security invariant: never read value attributes from secure password fields.
+            if AxTreeSnapshotEngine.isSecureElement(role: role, subrole: subrole) {
+                completion(role, title, "", [])
+                return
+            }
             let rawVal = copyStr(kAXValueAttribute)
             // Bound text length to 16KB to avoid copying multi-MB terminal scrollback buffers!
             let boundedText = rawVal.count > 16_384 ? String(rawVal.suffix(16_384)) : rawVal
@@ -2626,6 +2872,370 @@ public final class InputAndAXEngine: @unchecked Sendable {
             ))
         }
         return result
+    }
+
+    /// Pure display metadata descriptor used by generalized cross-display spatial window orchestration.
+    public struct VelaDisplayDescriptor: Sendable, Equatable {
+        public let displayId: String
+        public let cgDisplayID: CGDirectDisplayID
+        public let name: String
+        public let bounds: CGRect
+        public let isPrimary: Bool
+        public let isVirtual: Bool
+
+        public init(
+            displayId: String,
+            cgDisplayID: CGDirectDisplayID,
+            name: String,
+            bounds: CGRect,
+            isPrimary: Bool,
+            isVirtual: Bool
+        ) {
+            self.displayId = displayId
+            self.cgDisplayID = cgDisplayID
+            self.name = name
+            self.bounds = bounds
+            self.isPrimary = isPrimary
+            self.isVirtual = isVirtual
+        }
+    }
+
+    private static let appAliasTable: [(key: String, aliases: [String], avoidTerms: [String])] = [
+        ("wechat", ["wechat", "微信", "xinwechat", "com.tencent.xinwechat"], []),
+        ("微信", ["wechat", "微信", "xinwechat", "com.tencent.xinwechat"], []),
+        ("wecom", ["wecom", "wxwork", "企业微信", "com.tencent.weworkmac"], []),
+        ("企业微信", ["wecom", "wxwork", "企业微信", "com.tencent.weworkmac"], []),
+        ("google chrome", ["google chrome", "chrome", "谷歌", "谷歌浏览器", "com.google.chrome"], []),
+        ("chrome", ["google chrome", "chrome", "谷歌", "谷歌浏览器", "com.google.chrome"], []),
+        ("谷歌", ["google chrome", "chrome", "谷歌", "谷歌浏览器", "com.google.chrome"], []),
+        ("谷歌浏览器", ["google chrome", "chrome", "谷歌", "谷歌浏览器", "com.google.chrome"], []),
+        ("浏览器", ["google chrome", "chrome", "safari", "firefox", "microsoft edge", "edge", "arc", "brave", "chromium", "浏览器", "browser"], []),
+        ("browser", ["google chrome", "chrome", "safari", "firefox", "microsoft edge", "edge", "arc", "brave", "chromium", "浏览器", "browser"], []),
+        ("safari", ["safari", "safari浏览器", "com.apple.safari"], []),
+        ("terminal", ["terminal", "终端", "com.apple.terminal"], []),
+        ("终端", ["terminal", "终端", "iterm2", "iterm", "ghostty", "warp", "alacritty", "kitty", "wezterm", "com.apple.terminal", "com.googlecode.iterm2"], []),
+        ("iterm", ["iterm", "iterm2", "com.googlecode.iterm2"], []),
+        ("iterm2", ["iterm", "iterm2", "com.googlecode.iterm2"], []),
+        ("finder", ["finder", "访达", "com.apple.finder"], []),
+        ("访达", ["finder", "访达", "com.apple.finder"], []),
+        ("notes", ["notes", "备忘录", "com.apple.notes"], []),
+        ("备忘录", ["notes", "备忘录", "com.apple.notes"], []),
+        ("feishu", ["feishu", "lark", "飞书", "com.electron.lark", "com.bytedance.feishu"], []),
+        ("lark", ["feishu", "lark", "飞书", "com.electron.lark", "com.bytedance.feishu"], []),
+        ("飞书", ["feishu", "lark", "飞书", "com.electron.lark", "com.bytedance.feishu"], []),
+        ("dingtalk", ["dingtalk", "钉钉", "com.alibaba.dingtalkmac"], []),
+        ("钉钉", ["dingtalk", "钉钉", "com.alibaba.dingtalkmac"], []),
+        ("visual studio code", ["visual studio code", "vscode", "vs code", "code", "代码", "com.microsoft.vscode"], ["xcode"]),
+        ("vscode", ["visual studio code", "vscode", "vs code", "code", "代码", "com.microsoft.vscode"], ["xcode"]),
+        ("vs code", ["visual studio code", "vscode", "vs code", "code", "代码", "com.microsoft.vscode"], ["xcode"]),
+        ("code", ["visual studio code", "vscode", "vs code", "code", "代码", "com.microsoft.vscode"], ["xcode"]),
+        ("代码", ["visual studio code", "vscode", "vs code", "code", "代码", "com.microsoft.vscode"], ["xcode"]),
+        ("calendar", ["calendar", "日历", "com.apple.ical"], []),
+        ("日历", ["calendar", "日历", "com.apple.ical"], []),
+        ("mail", ["mail", "邮件", "com.apple.mail"], []),
+        ("邮件", ["mail", "邮件", "com.apple.mail"], []),
+        ("music", ["music", "音乐", "com.apple.music"], []),
+        ("音乐", ["music", "音乐", "com.apple.music"], []),
+        ("system settings", ["system settings", "system preferences", "系统设置", "设置", "com.apple.systempreferences"], []),
+        ("system preferences", ["system settings", "system preferences", "系统设置", "设置", "com.apple.systempreferences"], []),
+        ("系统设置", ["system settings", "system preferences", "系统设置", "设置", "com.apple.systempreferences"], []),
+        ("设置", ["system settings", "system preferences", "系统设置", "设置", "com.apple.systempreferences"], []),
+    ]
+
+    /// Pure fuzzy app matcher supporting case-insensitive substrings and CN/EN desktop app aliases.
+    public static func matchesAppFilter(_ filter: String, appName: String, bundleId: String) -> Bool {
+        let q = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return true }
+        let nameLower = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bundleLower = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if let entry = appAliasTable.first(where: { $0.key == q }) {
+            for avoid in entry.avoidTerms where nameLower == avoid || bundleLower.contains(avoid) {
+                return false
+            }
+            for alias in entry.aliases {
+                if nameLower == alias || nameLower.contains(alias) || bundleLower.contains(alias) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        if nameLower.contains(q) || bundleLower.contains(q) {
+            return true
+        }
+        // Reverse check: e.g. appName is localized ("微信") and filter is a partial/non-exact English query ("WeCh")
+        for entry in appAliasTable where entry.aliases.contains(where: { $0.contains(q) }) {
+            let matchesTarget = entry.aliases.contains { alias in
+                nameLower == alias || nameLower.contains(alias) || bundleLower.contains(alias)
+            }
+            if matchesTarget {
+                let isAvoided = entry.avoidTerms.contains { nameLower == $0 || bundleLower.contains($0) }
+                if !isAvoided {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Enumerates active displays in Quartz global coordinates with canonical `display_id` and human names.
+    public static func enumerateDisplayDescriptors(
+        virtualDisplayID: CGDirectDisplayID?,
+        screenNames: [CGDirectDisplayID: String] = [:]
+    ) -> [VelaDisplayDescriptor] {
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        guard count > 0 else {
+            let mainID = CGMainDisplayID()
+            return [
+                VelaDisplayDescriptor(
+                    displayId: "primary",
+                    cgDisplayID: mainID,
+                    name: screenNames[mainID] ?? "Built-in Display",
+                    bounds: CGDisplayBounds(mainID),
+                    isPrimary: true,
+                    isVirtual: false
+                ),
+            ]
+        }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &displays, &count)
+        let mainID = CGMainDisplayID()
+        var out: [VelaDisplayDescriptor] = []
+        out.reserveCapacity(Int(count))
+        var physicalExtraIdx = 1
+
+        for did in displays.prefix(Int(count)) where did != kCGNullDirectDisplay {
+            let bounds = CGDisplayBounds(did)
+            guard bounds.width > 1 && bounds.height > 1 else { continue }
+            if let vdid = virtualDisplayID, did == vdid {
+                let vName = screenNames[did].flatMap { $0.isEmpty ? nil : $0 } ?? "Vela Virtual"
+                out.append(VelaDisplayDescriptor(
+                    displayId: "virtual",
+                    cgDisplayID: did,
+                    name: vName,
+                    bounds: bounds,
+                    isPrimary: false,
+                    isVirtual: true
+                ))
+            } else {
+                let isPrimary = (did == mainID)
+                let idStr = isPrimary ? "primary" : "physical:\(did)"
+                let resolvedName: String
+                if let cached = screenNames[did], !cached.isEmpty {
+                    resolvedName = cached
+                } else if isPrimary {
+                    resolvedName = CGDisplayIsBuiltin(did) != 0 ? "Built-in Display" : "Primary Display"
+                } else {
+                    resolvedName = "External Display \(physicalExtraIdx)"
+                    physicalExtraIdx += 1
+                }
+                out.append(VelaDisplayDescriptor(
+                    displayId: idStr,
+                    cgDisplayID: did,
+                    name: resolvedName,
+                    bounds: bounds,
+                    isPrimary: isPrimary,
+                    isVirtual: false
+                ))
+            }
+        }
+        return out
+    }
+
+    /// Pure spatial display matcher resolving which display hosts `frame`.
+    public static func resolveDisplayDescriptor(
+        forWindowFrame frame: CGRect,
+        displays: [VelaDisplayDescriptor]
+    ) -> VelaDisplayDescriptor? {
+        guard !displays.isEmpty else { return nil }
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        if let centerMatch = displays.first(where: { $0.bounds.contains(center) }) {
+            return centerMatch
+        }
+        let anchor = CGPoint(
+            x: frame.minX + min(24, frame.width * 0.25),
+            y: frame.minY + min(40, frame.height * 0.25)
+        )
+        if let virt = displays.first(where: { $0.isVirtual && $0.bounds.contains(anchor) }) {
+            return virt
+        }
+        if let overlapMatch = displays
+            .compactMap({ d -> (VelaDisplayDescriptor, CGFloat)? in
+                let inter = frame.intersection(d.bounds)
+                guard !inter.isNull else { return nil }
+                let area = inter.width * inter.height
+                return area > 0 ? (d, area) : nil
+            })
+            .max(by: { $0.1 < $1.1 })?.0 {
+            return overlapMatch
+        }
+        return displays.first(where: \.isPrimary) ?? displays.first
+    }
+
+    /// Pure testable builder converting a `CGWindowListCopyWindowInfo` snapshot into rich
+    /// `VelaWindowLocation` entries with exact `display_id`, `display_name`, `moved_by_vela`,
+    /// `original_display_id`, `is_frontmost`, and optional CN/EN fuzzy `appFilter`.
+    private static func parseWindowBounds(_ raw: Any?) -> CGRect? {
+        guard let dict = raw as? [String: Any] else { return nil }
+        guard let x = (dict["X"] as? NSNumber)?.doubleValue ?? (dict["X"] as? Double) ?? (dict["X"] as? CGFloat).map(Double.init),
+              let y = (dict["Y"] as? NSNumber)?.doubleValue ?? (dict["Y"] as? Double) ?? (dict["Y"] as? CGFloat).map(Double.init),
+              let w = (dict["Width"] as? NSNumber)?.doubleValue ?? (dict["Width"] as? Double) ?? (dict["Width"] as? CGFloat).map(Double.init),
+              let h = (dict["Height"] as? NSNumber)?.doubleValue ?? (dict["Height"] as? Double) ?? (dict["Height"] as? CGFloat).map(Double.init) else {
+            return nil
+        }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    public static func buildWindowLocationList(
+        from windowList: [[String: Any]],
+        displays: [VelaDisplayDescriptor],
+        virtualDisplayID: CGDirectDisplayID?,
+        movedOrigins: [UInt32: WindowPlacementLedger.MovedWindowEntry],
+        frontmostPid: pid_t,
+        bundleIdForPid: (pid_t) -> String,
+        appFilter: String? = nil,
+        selfPid: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> [VelaWindowLocation] {
+        var result: [VelaWindowLocation] = []
+        var markedFrontmost = false
+
+        for info in windowList {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer == 0 else { continue }
+            guard let wid = (info[kCGWindowNumber as String] as? UInt32)
+                    ?? (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let pid = (info[kCGWindowOwnerPID as String] as? pid_t)
+                    ?? (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let rect = Self.parseWindowBounds(info[kCGWindowBounds as String]) else { continue }
+            guard rect.width >= 120 && rect.height >= 80 else { continue }
+
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let rawTitle = (info[kCGWindowName as String] as? String) ?? ""
+            let title = rawTitle.isEmpty ? ownerName : rawTitle
+            let bundleId = bundleIdForPid(pid)
+            if shouldExcludeManagedWindow(pid: pid, bundleId: bundleId, selfPid: selfPid) { continue }
+
+            if let filter = appFilter, !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !matchesAppFilter(filter, appName: ownerName, bundleId: bundleId) {
+                    continue
+                }
+            }
+
+            let matchedDisplay = resolveDisplayDescriptor(forWindowFrame: rect, displays: displays)
+            let displayId = matchedDisplay?.displayId ?? "primary"
+            let displayName = matchedDisplay?.name ?? "Built-in Display"
+            let onVirtual: Bool
+            if let matchedDisplay {
+                onVirtual = matchedDisplay.isVirtual || (virtualDisplayID != nil && matchedDisplay.cgDisplayID == virtualDisplayID)
+            } else {
+                onVirtual = false
+            }
+
+            let movedEntry = movedOrigins[wid]
+            let isFront: Bool
+            if !markedFrontmost && frontmostPid > 0 && pid == frontmostPid {
+                isFront = true
+                markedFrontmost = true
+            } else {
+                isFront = false
+            }
+
+            result.append(VelaWindowLocation(
+                windowId: wid,
+                pid: pid >= 0 ? UInt32(pid) : 0,
+                appName: ownerName,
+                bundleId: bundleId,
+                title: title,
+                displayId: displayId,
+                displayName: displayName,
+                isOnVirtualDisplay: onVirtual,
+                movedByVela: movedEntry != nil,
+                originalDisplayId: movedEntry?.originalDisplayId,
+                isFrontmost: isFront
+            ))
+        }
+        return result
+    }
+
+    /// Resolves the best (frontmost) window matching a natural-language `app` filter.
+    public static func resolveWindow(
+        matchingApp appFilter: String,
+        in locations: [VelaWindowLocation],
+        preferMovedByVela: Bool = false
+    ) -> VelaWindowLocation? {
+        let trimmed = appFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let matched = locations.filter { matchesAppFilter(trimmed, appName: $0.appName, bundleId: $0.bundleId) }
+        guard !matched.isEmpty else { return nil }
+        let qLower = trimmed.lowercased()
+        if preferMovedByVela {
+            if let movedFront = matched.first(where: { $0.movedByVela && $0.isFrontmost }) {
+                return movedFront
+            }
+            if let movedExact = matched.first(where: { $0.movedByVela && $0.appName.lowercased() == qLower }) {
+                return movedExact
+            }
+            if let moved = matched.first(where: \.movedByVela) {
+                return moved
+            }
+        }
+        if let front = matched.first(where: \.isFrontmost) {
+            return front
+        }
+        if let exact = matched.first(where: { $0.appName.lowercased() == qLower }) {
+            return exact
+        }
+        return matched.first
+    }
+
+    /// Lists windows across all active displays with rich `VelaWindowLocation` spatial metadata.
+    public func listWindowLocations(
+        virtualDisplayID: CGDirectDisplayID?,
+        screenNames: [CGDirectDisplayID: String] = [:],
+        appFilter: String? = nil
+    ) -> [VelaWindowLocation] {
+        let displays = Self.enumerateDisplayDescriptors(virtualDisplayID: virtualDisplayID, screenNames: screenNames)
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        let runningApps = Dictionary(
+            NSWorkspace.shared.runningApplications
+                .filter { $0.processIdentifier > 0 }
+                .map { ($0.processIdentifier, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let movedOrigins = movedWindowOriginsSnapshot()
+        return Self.buildWindowLocationList(
+            from: list,
+            displays: displays,
+            virtualDisplayID: virtualDisplayID,
+            movedOrigins: movedOrigins,
+            frontmostPid: frontPid,
+            bundleIdForPid: { runningApps[$0]?.bundleIdentifier ?? "" },
+            appFilter: appFilter
+        )
+    }
+
+    /// Resolves a `windowId` from a natural-language `app` name (frontmost matching non-self window).
+    public func resolveWindowId(
+        appFilter: String,
+        virtualDisplayID: CGDirectDisplayID?,
+        screenNames: [CGDirectDisplayID: String] = [:],
+        preferMovedByVela: Bool = false
+    ) -> UInt32? {
+        let locations = listWindowLocations(
+            virtualDisplayID: virtualDisplayID,
+            screenNames: screenNames,
+            appFilter: appFilter
+        )
+        return Self.resolveWindow(
+            matchingApp: appFilter,
+            in: locations,
+            preferMovedByVela: preferMovedByVela
+        )?.windowId
     }
 
     public func listWindows(virtualDisplayID: CGDirectDisplayID?) -> [VelaWindowInfo] {
@@ -3066,6 +3676,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
         stateLock.withLock {
             virtualCursorPos = safeLanding
+            lastSyntheticCursorWriteUptime = 0
         }
         guard !isIntercepted else { return }
         CGWarpMouseCursorPosition(safeLanding)
@@ -3080,6 +3691,18 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let ids = placementLedger.pulledWindowIds
         stateLock.unlock()
         return ids
+    }
+
+    public func trackedWindowOrigin(windowId: UInt32) -> WindowPlacementLedger.MovedWindowEntry? {
+        stateLock.withLock {
+            placementLedger.movedEntry(for: windowId)
+        }
+    }
+
+    public func movedWindowOriginsSnapshot() -> [UInt32: WindowPlacementLedger.MovedWindowEntry] {
+        stateLock.withLock {
+            placementLedger.movedEntriesSnapshot()
+        }
     }
 
     internal func sessionPhysicalAnchorForTest(windowId: UInt32) -> (pid: pid_t, frame: CGRect)? {
@@ -3136,13 +3759,17 @@ public final class InputAndAXEngine: @unchecked Sendable {
         windowGenerations.isCurrent(gen, for: windowId)
     }
 
-    private static func isWindowAlreadyFittedOnVirtualDisplay(
+    private static func isWindowAlreadyFittedOnDisplay(
         currentFrame: CGRect,
-        virtualBounds: CGRect,
+        targetBounds: CGRect,
         targetPos: CGPoint,
-        targetSize: CGSize
+        targetSize: CGSize,
+        fitToDisplay: Bool
     ) -> Bool {
-        guard isWindowFrameOnDisplay(currentFrame, displayBounds: virtualBounds) else { return false }
+        guard isWindowFrameOnDisplay(currentFrame, displayBounds: targetBounds) else { return false }
+        guard fitToDisplay else {
+            return true
+        }
         let originOk = abs(currentFrame.origin.x - targetPos.x) <= 16
             && abs(currentFrame.origin.y - targetPos.y) <= 16
         let heightOk = abs(currentFrame.size.height - targetSize.height) <= 48
@@ -3152,6 +3779,208 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let widthOk = abs(currentFrame.size.width - targetSize.width) <= 48
             || (targetSize.width < 960 && currentFrame.size.width >= targetSize.width - 24)
         return originOk && heightOk && widthOk
+    }
+
+    /// Pure target-frame planner for moving a window onto `targetDisplayBounds`.
+    public static func computeTargetFrameOnDisplay(
+        currentFrame: CGRect,
+        targetDisplayBounds: CGRect,
+        visibleBounds: CGRect? = nil,
+        fitToDisplay: Bool
+    ) -> CGRect {
+        let usable: CGRect
+        if let vis = visibleBounds, vis.width > 160, vis.height > 120, targetDisplayBounds.intersects(vis) {
+            let minTop = targetDisplayBounds.minY + 26
+            let top = max(vis.minY, minTop)
+            let bottom = min(vis.maxY, targetDisplayBounds.maxY - 2)
+            usable = CGRect(
+                x: max(vis.minX, targetDisplayBounds.minX),
+                y: top,
+                width: min(vis.width, targetDisplayBounds.width),
+                height: max(160, bottom - top)
+            )
+        } else {
+            let topInset: CGFloat = 34
+            usable = CGRect(
+                x: targetDisplayBounds.origin.x,
+                y: targetDisplayBounds.origin.y + topInset,
+                width: targetDisplayBounds.width,
+                height: max(200, targetDisplayBounds.height - topInset - 2)
+            )
+        }
+
+        if fitToDisplay {
+            return usable
+        }
+
+        let w = min(max(currentFrame.width, 160), usable.width)
+        let h = min(max(currentFrame.height, 120), usable.height)
+        let x = usable.minX + max(0, (usable.width - w) * 0.5)
+        let y = usable.minY + max(0, (usable.height - h) * 0.5)
+        return CGRect(x: floor(x), y: floor(y), width: floor(w), height: floor(h))
+    }
+
+    /// Generalized cross-display window mover reusing `placementLedger` (`pulledWindows[windowId]`).
+    /// Snapshots original frame AND `original_display_id` on the FIRST move so multi-hop moves
+    /// (`primary -> virtual -> physical:5`) never overwrite the true origin; enforces self-PID
+    /// exclusion and 80ms `AXUIElementSetMessagingTimeout` on `axQueue`.
+    public func moveWindow(
+        windowId: UInt32,
+        toTargetBounds targetBounds: CGRect,
+        targetDisplayId: String,
+        fitToDisplay: Bool = true,
+        targetVisibleBounds: CGRect? = nil,
+        virtualBounds: CGRect? = nil,
+        displayDescriptors: [VelaDisplayDescriptor]? = nil,
+        completion: (@Sendable (VelaAxActionResult) -> Void)? = nil
+    ) {
+        axQueue.async { [weak self] in
+            guard let self else {
+                completion?(.failure(code: "INTERNAL", message: "InputAndAXEngine deallocated", retryable: false))
+                return
+            }
+            self.moveWindowOnAxQueue(
+                windowId: windowId,
+                toTargetBounds: targetBounds,
+                targetDisplayId: targetDisplayId,
+                fitToDisplay: fitToDisplay,
+                targetVisibleBounds: targetVisibleBounds,
+                virtualBounds: virtualBounds,
+                displayDescriptors: displayDescriptors,
+                completion: completion
+            )
+        }
+    }
+
+    internal func moveWindowOnAxQueue(
+        windowId: UInt32,
+        toTargetBounds targetBounds: CGRect,
+        targetDisplayId: String,
+        fitToDisplay: Bool,
+        targetVisibleBounds: CGRect? = nil,
+        virtualBounds: CGRect? = nil,
+        displayDescriptors: [VelaDisplayDescriptor]? = nil,
+        completion: (@Sendable (VelaAxActionResult) -> Void)? = nil
+    ) {
+        guard targetBounds.width > 1 && targetBounds.height > 1 else {
+            completion?(.failure(code: "TARGET_NOT_FOUND", message: "Target display '\(targetDisplayId)' has invalid bounds", retryable: false))
+            return
+        }
+        guard let info = windowInfoSnapshot(windowId: windowId) else {
+            completion?(.failure(code: "TARGET_NOT_FOUND", message: "Window #\(windowId) not found", retryable: true))
+            return
+        }
+        guard !Self.shouldSkipSelfProcessAX(targetPid: info.pid) else {
+            VelaDiagnosticLog.log("window", level: "WARN", "Skipping move for self-process windowId=\(windowId) pid=\(info.pid)")
+            completion?(.failure(code: "PERMISSION_DENIED", message: "Refused self-process window move on VelaHost", retryable: false))
+            return
+        }
+        guard AXIsProcessTrusted() else {
+            completion?(.failure(code: "PERMISSION_DENIED", message: "Grant Accessibility permission to Vela Host in System Settings", retryable: false))
+            return
+        }
+        guard let axWin = findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame),
+              !Self.isSelfProcessAXElement(axWin) else {
+            completion?(.failure(code: "TARGET_NOT_FOUND", message: "AX window handle not found for window #\(windowId)", retryable: true))
+            return
+        }
+
+        let effectiveVirtualBounds: CGRect? = virtualBounds ?? (targetDisplayId == "virtual" ? targetBounds : nil)
+        let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: effectiveVirtualBounds)
+        let displays = displayDescriptors ?? Self.enumerateDisplayDescriptors(
+            virtualDisplayID: nil,
+            screenNames: [:]
+        )
+        let currentDisplayId: String
+        if let vBounds = effectiveVirtualBounds, vBounds.width > 1, vBounds.height > 1,
+           Self.isWindowFrameOnDisplay(info.frame, displayBounds: vBounds) {
+            currentDisplayId = "virtual"
+        } else {
+            currentDisplayId = Self.resolveDisplayDescriptor(forWindowFrame: info.frame, displays: displays)?.displayId ?? "primary"
+        }
+
+        stateLock.lock()
+        let decision = placementLedger.beginMove(
+            windowId: windowId,
+            pid: info.pid,
+            currentFrame: info.frame,
+            currentDisplayId: currentDisplayId,
+            targetDisplayId: targetDisplayId,
+            virtualBounds: effectiveVirtualBounds,
+            physicalDisplayBounds: phys.all,
+            primaryDisplayBounds: phys.primary
+        )
+        let trackedOrigin = placementLedger.movedEntry(for: windowId)?.originalDisplayId
+        stateLock.unlock()
+
+        let alreadyAtSameTarget: Bool
+        switch decision {
+        case let .proceed(_, sameTarget):
+            alreadyAtSameTarget = sameTarget
+        }
+
+        var minRef: CFTypeRef?
+        let isMinimized = (AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success)
+            && ((minRef as? Bool) == true)
+        var fsRef: CFTypeRef?
+        let isFullScreen = (AXUIElementCopyAttributeValue(axWin, "AXFullScreen" as CFString, &fsRef) == .success)
+            && ((fsRef as? Bool) == true)
+
+        let targetFrame = Self.computeTargetFrameOnDisplay(
+            currentFrame: info.frame,
+            targetDisplayBounds: targetBounds,
+            visibleBounds: targetVisibleBounds,
+            fitToDisplay: fitToDisplay
+        )
+
+        if alreadyAtSameTarget && !isMinimized && !isFullScreen &&
+            Self.isWindowAlreadyFittedOnDisplay(
+                currentFrame: info.frame,
+                targetBounds: targetBounds,
+                targetPos: targetFrame.origin,
+                targetSize: targetFrame.size,
+                fitToDisplay: fitToDisplay
+            ) {
+            bringWindowToFront(pid: info.pid, axWin: axWin, checkMinimized: false)
+            completion?(.success(trackedOrigin ?? currentDisplayId))
+            return
+        }
+
+        let gen = nextWindowGeneration(for: windowId)
+        VelaDiagnosticLog.log(
+            "window",
+            "Moving windowId=\(windowId) to=\(targetDisplayId) fit=\(fitToDisplay) origin=\(trackedOrigin ?? currentDisplayId) from=(\(Int(info.frame.minX)),\(Int(info.frame.minY)),\(Int(info.frame.width))x\(Int(info.frame.height)))"
+        )
+
+        if isMinimized {
+            AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+
+        if isFullScreen {
+            AXUIElementSetAttributeValue(axWin, "AXFullScreen" as CFString, kCFBooleanFalse)
+            waitForFullScreenExitThenMove(
+                windowId: windowId,
+                pid: info.pid,
+                targetFrame: targetFrame,
+                targetBounds: targetBounds,
+                shouldResize: fitToDisplay || info.frame.width > targetFrame.width + 4 || info.frame.height > targetFrame.height + 4,
+                generation: gen,
+                remainingAttempts: 10,
+                completion: completion
+            )
+            return
+        }
+
+        executeMovePlacementSteps(
+            windowId: windowId,
+            pid: info.pid,
+            axWin: axWin,
+            targetFrame: targetFrame,
+            targetBounds: targetBounds,
+            shouldResize: fitToDisplay || info.frame.width > targetFrame.width + 4 || info.frame.height > targetFrame.height + 4,
+            generation: gen,
+            completion: completion
+        )
     }
 
     /// Idempotent, spaced cross-display placement (`POS -> 80ms -> SIZE -> 80ms -> POS`):
@@ -3169,6 +3998,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
               !Self.isSelfProcessAXElement(axWin) else { return }
 
         let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: virtualBounds)
+        let descriptors = Self.enumerateDisplayDescriptors(virtualDisplayID: nil, screenNames: [:])
+        let currentDisplayId = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
+            ? "virtual"
+            : (Self.resolveDisplayDescriptor(forWindowFrame: info.frame, displays: descriptors)?.displayId ?? "primary")
         stateLock.lock()
         let decision = placementLedger.beginPull(
             windowId: windowId,
@@ -3176,7 +4009,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
             currentFrame: info.frame,
             virtualBounds: virtualBounds,
             physicalDisplayBounds: phys.all,
-            primaryDisplayBounds: phys.primary
+            primaryDisplayBounds: phys.primary,
+            originalDisplayId: currentDisplayId,
+            targetDisplayId: "virtual"
         )
         stateLock.unlock()
 
@@ -3196,15 +4031,17 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let topInset: CGFloat = 34
         let targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + topInset)
         let targetSize = CGSize(width: virtualBounds.width, height: max(200, virtualBounds.height - topInset - 2))
+        let targetFrame = CGRect(origin: targetPos, size: targetSize)
 
         // Strict `P(P(W)) == P(W)` idempotency: if already pulled and fitted on virtualBounds
         // (and neither minimized, full-screen, nor an orientation refit), simply raise to front.
         if !forceRefit && alreadyPulled && !isMinimized && !isFullScreen &&
-            Self.isWindowAlreadyFittedOnVirtualDisplay(
+            Self.isWindowAlreadyFittedOnDisplay(
                 currentFrame: info.frame,
-                virtualBounds: virtualBounds,
+                targetBounds: virtualBounds,
                 targetPos: targetPos,
-                targetSize: targetSize
+                targetSize: targetSize,
+                fitToDisplay: true
             ) {
             bringWindowToFront(pid: info.pid, axWin: axWin, checkMinimized: false)
             return
@@ -3226,30 +4063,54 @@ public final class InputAndAXEngine: @unchecked Sendable {
             waitForFullScreenExitThenMove(
                 windowId: windowId,
                 pid: info.pid,
-                virtualBounds: virtualBounds,
+                targetFrame: targetFrame,
+                targetBounds: virtualBounds,
+                shouldResize: true,
                 generation: gen,
-                remainingAttempts: 10
+                remainingAttempts: 10,
+                completion: nil
             )
             return
         }
 
-        executePullPlacementSteps(windowId: windowId, pid: info.pid, axWin: axWin, virtualBounds: virtualBounds, generation: gen)
+        executeMovePlacementSteps(
+            windowId: windowId,
+            pid: info.pid,
+            axWin: axWin,
+            targetFrame: targetFrame,
+            targetBounds: virtualBounds,
+            shouldResize: true,
+            generation: gen,
+            completion: nil
+        )
     }
 
     private func waitForFullScreenExitThenMove(
         windowId: UInt32,
         pid: pid_t,
-        virtualBounds: CGRect,
+        targetFrame: CGRect,
+        targetBounds: CGRect,
+        shouldResize: Bool,
         generation gen: UInt64,
-        remainingAttempts: Int
+        remainingAttempts: Int,
+        completion: (@Sendable (VelaAxActionResult) -> Void)?
     ) {
-        guard !Self.shouldSkipSelfProcessAX(targetPid: pid) else { return }
+        guard !Self.shouldSkipSelfProcessAX(targetPid: pid) else {
+            completion?(.failure(code: "PERMISSION_DENIED", message: "Refused self-process window move", retryable: false))
+            return
+        }
         axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self,
                   self.isCurrentWindowGeneration(gen, for: windowId),
-                  self.isWindowStillPulled(windowId) else { return }
+                  self.isWindowStillPulled(windowId) else {
+                completion?(.failure(code: "CANCELLED", message: "Window move superseded", retryable: true))
+                return
+            }
             let curFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
-            guard let win = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: curFrame) else { return }
+            guard let win = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: curFrame) else {
+                completion?(.failure(code: "TARGET_NOT_FOUND", message: "AX window lost during fullscreen exit", retryable: true))
+                return
+            }
             var fsRef: CFTypeRef?
             let stillFullScreen = (AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsRef) == .success)
                 && ((fsRef as? Bool) == true)
@@ -3257,13 +4118,25 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 self.waitForFullScreenExitThenMove(
                     windowId: windowId,
                     pid: pid,
-                    virtualBounds: virtualBounds,
+                    targetFrame: targetFrame,
+                    targetBounds: targetBounds,
+                    shouldResize: shouldResize,
                     generation: gen,
-                    remainingAttempts: remainingAttempts - 1
+                    remainingAttempts: remainingAttempts - 1,
+                    completion: completion
                 )
                 return
             }
-            self.executePullPlacementSteps(windowId: windowId, pid: pid, axWin: win, virtualBounds: virtualBounds, generation: gen)
+            self.executeMovePlacementSteps(
+                windowId: windowId,
+                pid: pid,
+                axWin: win,
+                targetFrame: targetFrame,
+                targetBounds: targetBounds,
+                shouldResize: shouldResize,
+                generation: gen,
+                completion: completion
+            )
         }
     }
 
@@ -3274,35 +4147,76 @@ public final class InputAndAXEngine: @unchecked Sendable {
         virtualBounds: CGRect,
         generation gen: UInt64
     ) {
-        guard !Self.shouldSkipSelfProcessAX(targetPid: pid),
-              !Self.isSelfProcessAXElement(axWin) else { return }
-        guard isCurrentWindowGeneration(gen, for: windowId), isWindowStillPulled(windowId) else { return }
-        let handle = AXWindowHandle(element: axWin)
-        // macOS menu bar is 30pt on virtual displays; reserve 34pt top + 2pt bottom safety margin
-        // so `targetPos.y + targetSize.height <= virtualBounds.maxY` never triggers display rejection.
         let topInset: CGFloat = 34
-        let targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + topInset)
-        let targetSize = CGSize(width: virtualBounds.width, height: max(200, virtualBounds.height - topInset - 2))
+        let targetFrame = CGRect(
+            x: virtualBounds.origin.x,
+            y: virtualBounds.origin.y + topInset,
+            width: virtualBounds.width,
+            height: max(200, virtualBounds.height - topInset - 2)
+        )
+        executeMovePlacementSteps(
+            windowId: windowId,
+            pid: pid,
+            axWin: axWin,
+            targetFrame: targetFrame,
+            targetBounds: virtualBounds,
+            shouldResize: true,
+            generation: gen,
+            completion: nil
+        )
+    }
 
-        // Step 1 (t=0ms): Move position to virtual display FIRST (breaks tiling & triggers 1x->2x scale update)
+    internal func executeMovePlacementSteps(
+        windowId: UInt32,
+        pid: pid_t,
+        axWin: AXUIElement,
+        targetFrame: CGRect,
+        targetBounds: CGRect,
+        shouldResize: Bool,
+        generation gen: UInt64,
+        completion: (@Sendable (VelaAxActionResult) -> Void)?
+    ) {
+        guard !Self.shouldSkipSelfProcessAX(targetPid: pid),
+              !Self.isSelfProcessAXElement(axWin) else {
+            completion?(.failure(code: "PERMISSION_DENIED", message: "Refused self-process window move", retryable: false))
+            return
+        }
+        guard isCurrentWindowGeneration(gen, for: windowId), isWindowStillPulled(windowId) else {
+            completion?(.failure(code: "CANCELLED", message: "Window move superseded", retryable: true))
+            return
+        }
+        let handle = AXWindowHandle(element: axWin)
+        let targetPos = targetFrame.origin
+        let targetSize = targetFrame.size
+
+        // Step 1 (t=0ms): Move position to target display FIRST (breaks tiling & triggers 1x->2x scale update)
         _ = setAXPosition(handle.element, targetPos)
         bringWindowToFront(pid: pid, axWin: handle.element, checkMinimized: false)
 
-        // Step 2 (t=80ms): Fit size to virtual display usable bounds
+        // Step 2 (t=80ms): Fit size to target display usable bounds (when requested or oversized)
         axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self,
                   self.isCurrentWindowGeneration(gen, for: windowId),
-                  self.isWindowStillPulled(windowId) else { return }
-            _ = self.setAXSize(handle.element, targetSize)
+                  self.isWindowStillPulled(windowId) else {
+                completion?(.failure(code: "CANCELLED", message: "Window move superseded", retryable: true))
+                return
+            }
+            if shouldResize {
+                _ = self.setAXSize(handle.element, targetSize)
+            }
 
             // Step 3 (t=160ms): Always end on AXPosition + unconditional frontmost elevation
             // so Qt/WeChat/Electron cannot bounce back or stay buried under another full-screen app.
             self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                 guard let self,
                       self.isCurrentWindowGeneration(gen, for: windowId),
-                      self.isWindowStillPulled(windowId) else { return }
+                      self.isWindowStillPulled(windowId) else {
+                    completion?(.failure(code: "CANCELLED", message: "Window move superseded", retryable: true))
+                    return
+                }
                 _ = self.setAXPosition(handle.element, targetPos)
                 self.bringWindowToFront(pid: pid, axWin: handle.element, checkMinimized: false)
+                completion?(.success())
 
                 // Step 4 (t=320ms): Final position/fit guard + unconditional Z-order raise
                 self.axQueue.asyncAfter(deadline: .now() + 0.16) { [weak self] in
@@ -3311,10 +4225,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
                           self.isWindowStillPulled(windowId),
                           let post = self.windowInfoSnapshot(windowId: windowId),
                           !Self.shouldSkipSelfProcessAX(targetPid: post.pid) else { return }
-                    let offVirtual = !Self.isWindowFrameOnDisplay(post.frame, displayBounds: virtualBounds)
+                    let offTarget = !Self.isWindowFrameOnDisplay(post.frame, displayBounds: targetBounds)
                     let originDrifted = abs(post.frame.origin.x - targetPos.x) > 24
                         || abs(post.frame.origin.y - targetPos.y) > 24
-                    if offVirtual || originDrifted {
+                    if offTarget || originDrifted {
                         let win = self.findAXWindow(pid: post.pid, windowId: windowId, nearFrame: post.frame) ?? handle.element
                         let retryHandle = AXWindowHandle(element: win)
                         _ = self.setAXPosition(retryHandle.element, targetPos)
@@ -3322,7 +4236,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
                             guard let self,
                                   self.isCurrentWindowGeneration(gen, for: windowId),
                                   self.isWindowStillPulled(windowId) else { return }
-                            _ = self.setAXSize(retryHandle.element, targetSize)
+                            if shouldResize {
+                                _ = self.setAXSize(retryHandle.element, targetSize)
+                            }
                             self.axQueue.asyncAfter(deadline: .now() + 0.10) { [weak self] in
                                 guard let self,
                                       self.isCurrentWindowGeneration(gen, for: windowId),

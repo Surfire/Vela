@@ -97,8 +97,13 @@ public struct VelaDecodedStillFrame: Sendable, Equatable {
 /// (`30-byte big-endian CursorUpdateHeader + optional PNG bytes`).
 public struct VelaDecodedCursorUpdate: Sendable, Equatable {
     public static let headerLength: Int = 30
+    public static let metaMagicMask: UInt32 = 0xFF00_0000
+    public static let metaMagicValue: UInt32 = 0xAC00_0000
+    public static let metaFlagHasInputEcho: UInt8 = 0x01
+    public static let metaFlagInBounds: UInt8 = 0x02
 
     public let visible: Bool
+    public let inBounds: Bool
     public let hasImage: Bool
     public let hotX: UInt16
     public let hotY: UInt16
@@ -107,6 +112,7 @@ public struct VelaDecodedCursorUpdate: Sendable, Equatable {
     public let xNorm: Float
     public let yNorm: Float
     public let shapeHash: UInt64
+    public let inputEchoSeq: UInt16
     public let pngData: Data
 
     public static func decode(_ data: Data) -> VelaDecodedCursorUpdate? {
@@ -125,16 +131,33 @@ public struct VelaDecodedCursorUpdate: Sendable, Equatable {
             for i in 18..<26 {
                 shapeHash = (shapeHash << 8) | UInt64(base[i])
             }
-            let imgLen = (UInt32(base[26]) << 24) | (UInt32(base[27]) << 16) | (UInt32(base[28]) << 8) | UInt32(base[29])
+            let rawWord = (UInt32(base[26]) << 24) | (UInt32(base[27]) << 16) | (UInt32(base[28]) << 8) | UInt32(base[29])
             let available = data.count - headerLength
             let pngBytes: Data
-            if hasImage && imgLen > 0 && Int(imgLen) <= available {
-                pngBytes = Data(bytes: base.advanced(by: headerLength), count: Int(imgLen))
+            let inBounds: Bool
+            let inputEchoSeq: UInt16
+            if hasImage {
+                if rawWord > 0 && Int(rawWord) <= available {
+                    pngBytes = Data(bytes: base.advanced(by: headerLength), count: Int(rawWord))
+                } else {
+                    pngBytes = Data()
+                }
+                inBounds = visible
+                inputEchoSeq = 0
             } else {
                 pngBytes = Data()
+                if (rawWord & metaMagicMask) == metaMagicValue {
+                    let flags = UInt8((rawWord >> 16) & 0xFF)
+                    inBounds = visible || (flags & metaFlagInBounds) != 0
+                    inputEchoSeq = (flags & metaFlagHasInputEcho) != 0 ? UInt16(rawWord & 0xFFFF) : 0
+                } else {
+                    inBounds = visible
+                    inputEchoSeq = 0
+                }
             }
             return VelaDecodedCursorUpdate(
                 visible: visible,
+                inBounds: inBounds,
                 hasImage: hasImage && !pngBytes.isEmpty,
                 hotX: hotX,
                 hotY: hotY,
@@ -143,6 +166,7 @@ public struct VelaDecodedCursorUpdate: Sendable, Equatable {
                 xNorm: Float(bitPattern: xBits),
                 yNorm: Float(bitPattern: yBits),
                 shapeHash: shapeHash,
+                inputEchoSeq: inputEchoSeq,
                 pngData: pngBytes
             )
         }

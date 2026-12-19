@@ -11,9 +11,9 @@
 | 层级 | 验证目标 | 关键测试 / 脚本 | 执行入口 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
 | **L1 Unit** | 协议编解码、状态机、键位/令牌、跨端一致性与隐私门禁 | `vela-protocol` 黄金向量、`vela-transport`（RFC 9000 `1200B`、取消安全 `ControlFrameReader`、配对轮换、`gop_id` 围栏）、`vela-rfb`、`vela-ffi`；macOS `swift test`；Windows `cargo test`；Android `testDebugUnitTest`；`check-version-sync.py`、`check-design-tokens.py`、`collect-baseline.py --self-test`、`privacy-scan.sh`、`cmp vela_ffi.h` | `ci.yml`（每次 PR / Push） | Automated / CI |
-| **L2 Chaos / Fake-OS / Stale-CDN** | 代理抖动、假连接、伪造 ADB 拓扑与过时 CDN 源回退 | Rust `chaos_and_soak`（非 ignored 快速套件）、`chaos_rfb`；macOS `UsbAdbBridgeIntegrationTests`；Android `VelaUpdateCheckerTest`；脚本自检 `e2e-android-adb.sh --self-test`、`e2e-windows-remote-smoke.sh --self-test` | `ci.yml`（每次 PR / Push） | Automated / CI |
+| **L2 Chaos / Fake-OS / Stale-CDN** | 代理抖动、假连接、伪造 ADB 拓扑与过时 CDN 源回退 | Rust `chaos_and_soak`（非 ignored 快速套件）、`chaos_rfb`、`rtc_chaos_profiles`、`rtc_quic_e2e_perf_gate`（加密 QUIC + UDP Chaos Proxy `<=1200B`）；macOS `UsbAdbBridgeIntegrationTests`；Android `VelaUpdateCheckerTest`；脚本自检 `e2e-android-adb.sh --self-test`、`e2e-windows-remote-smoke.sh --self-test` | `ci.yml`（每次 PR / Push） / Pre-RC | Automated / CI |
 | **L3 Real OS-Boundary** | 真实 OS API / 渲染 / IPC 边界（非纯 mock） | macOS `OsBoundaryIntegrationTests`；Windows Win32 GDI CJK 胶囊单测 + `scripts/test-windows-ui-ipc.mjs`（经 `check-site-and-ui.py --require-node` 强制执行）；Android `AndroidOsBoundaryRobolectricTest` | `ci.yml`（每次 PR / Push） | Automated / CI |
-| **L4 Nightly / Pre-GA Soak & Artifact** | 长时间稳定性压测 + 真实打包产物元数据校验 | `.github/workflows/soak.yml`（90s USB 稳态 + 60s 丢包 WAN，执行 `chaos_and_soak -- --ignored --nocapture`）；`scripts/verify-artifact-metadata.py`（校验 DMG/ZIP/EXE/APK/清单版本、签名与元数据） | `soak.yml`（每日定时 / 手动触发）+ `ci.yml` & `release.yml` | Automated / CI |
+| **L4 Nightly / Pre-GA Soak & Artifact** | 长时间稳定性压测 + 真实码流基准 + 真实打包产物元数据校验 | `.github/workflows/soak.yml`（90s USB 稳态 + 60s 丢包 WAN，执行 `chaos_and_soak -- --ignored --nocapture`）；`scripts/run-vela-rtc-rdbench.py`（加密 QUIC + 真实 H.264 码流 + 未修改 `rd-bench`）；`scripts/verify-artifact-metadata.py`（校验 DMG/ZIP/EXE/APK/清单版本、签名与元数据） | `soak.yml`（每日定时 / 手动触发）+ Pre-Major-Release + `ci.yml` & `release.yml` | Automated / CI |
 
 ---
 
@@ -45,6 +45,36 @@ cargo test --manifest-path core/Cargo.toml --locked --workspace
 ### 2.2 针对性真机快检（1–2 项，覆盖本次 PR 改动路径）
 - 仅挑选与当前 PR 直接相关的 **1–2 项**真机闭环确认（如 USB 路径改动跑 `./scripts/e2e-android-adb.sh`；Windows 宿主/服务改动跑 `./scripts/e2e-windows-remote-smoke.sh`；渲染/输入改动做一次实际连接 + 旋转/输入验证）。
 - 若本次 PR 涉及打包产物结构或版本注入，额外对产出的包运行 `python3 -B scripts/verify-artifact-metadata.py`。
+
+### 2.3 发版前传输性能防退化门禁（Pre-Release Performance Non-Regression Gate）
+
+> **边界声明**：以下 Chaos Proxy 与 `rd-bench` 门禁用于确定性验证 **真实加密 QUIC（`VelaServer` + `VelaSession`）+ `vela-rtc` + 真实 H.264 码流 + 因果 VSync 解码** 并锁定不退化底线，**不能替代**跨洲物理公网（如东京↔比利时）与真实 5G 基站上的实测验收。
+
+1. **快速加密 QUIC 端到端性能门禁（每次 RC / 大版本必跑，~26s）**
+   ```sh
+   # 使用 --test-threads=1 避免 3 个真实墙钟测试互相抢占 CPU 造成假性 GOP 丢帧
+   cargo test --manifest-path core/Cargo.toml -p vela-transport \
+     --test rtc_quic_e2e_perf_gate -- --nocapture --test-threads=1
+   ```
+   - 覆盖 `wan_150ms_1pct`、`mobile_5g_60ms_spikes`、`eu240_2pct` 三个场景；强制校验 `max_udp_bytes <= 1200 B`（RFC 9000 下限），并断言 FPS / GCC 码率 / 尾延迟底线（`v0.8` 实测：`60.00 fps / 300/300` × 3，`eu240_2pct p95 = 211.4 ms`，`wan_150ms_1pct p95 = 94.4 ms`，`gcc = 13.5–18.2 Mbps`，`max_udp = 1200 B`）。
+
+2. **完整真实码流 `rd-bench` 性能基线门禁（每个大版本 `v0.8+` 发版前必跑，~3min）**
+   ```sh
+   python3 scripts/run-vela-rtc-rdbench.py \
+     --rd-bench-dir <rd-bench-path> \
+     --out-dir <out-dir> \
+     --profiles lan_60,lan_120,5g_60ms,wan_150ms_1pct,eu240_2pct,eu240_3pct
+   ```
+   以下为 `v0.8` 实测合成 Chaos Proxy 基线及后续大版本**防退化底线**（`1280×720` H.264 22s 4 阶段码流、`--max-kbps 25000`、未修改 `rd-bench analyze`）：
+
+| Profile | Active Mode | `v0.8` 实测 Delivered FPS | `v0.8` Drop % | Freezes (>200ms) | 后续大版本防退化底线 |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **`lan_60`** | `StreamPerFrame` | `59.95` | `0.00%` | `0` | `>= 59.0 fps`，`0` freezes，`max_udp <= 1200 B` |
+| **`lan_120`** | `StreamPerFrame` | `119.77` | `0.04%` | `0` | `>= 118.0 fps`，`0` freezes，`max_udp <= 1200 B` |
+| **`5g_60ms`** | `VelaRtc` | `46.27` | `22.90%` | `3` (`1533 ms`) | `>= 42.0 fps`（目标持续优化至 `>= 50 fps`），`max_udp <= 1200 B` |
+| **`wan_150ms_1pct`** | `VelaRtc` | `57.18` (`60.00` transport) | `4.56%` | `1` (`233 ms`) | `>= 52.0 fps`，`<= 2` freezes，`max_udp <= 1200 B` |
+| **`eu240_2pct`** | `VelaRtc` | `56.27` (`59.95` transport) | `7.62%` | `1` (`433 ms`) | `>= 50.0 fps`，`<= 2` freezes，`max_udp <= 1200 B` |
+| **`eu240_3pct`** | `VelaRtc` | `54.45` (`59.95` transport) | `9.25%` | `1` (`433 ms`) | `>= 48.0 fps`，`<= 2` freezes，`max_udp <= 1200 B` |
 
 ---
 

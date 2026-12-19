@@ -7,10 +7,13 @@
 
 pub mod abr;
 pub mod p2p;
+pub mod rate_control;
+pub mod rtc;
 pub mod tls;
 pub mod usb_bridge;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
@@ -28,30 +31,56 @@ use vela_protocol::{
     AssetFrameHeader, AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage,
     CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp,
     FastInputPacket, FileStreamHeader, GAMEPAD_FLAG_RELIABLE_EDGE, GAMEPAD_FLAG_SLOT_MASK,
-    GAMEPAD_MAX_SLOTS, MAX_CONTROL_MSG_BYTES, QUIC_RFC9000_MIN_UDP_PAYLOAD, StillFrameHeader,
-    UniStreamKind, VideoFrameHeader, decode_control, encode_control,
+    GAMEPAD_MAX_SLOTS, MAX_CONTROL_MSG_BYTES, QUIC_RFC9000_MIN_UDP_PAYLOAD, RTC_FEC_RS_GF256,
+    RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES, RTC_PROTOCOL_VERSION, RtcCapabilitiesHeader,
+    StillFrameHeader, UniStreamKind, VideoFeedbackDatagram, VideoFrameHeader, decode_control,
+    encode_control,
 };
 
-pub use abr::{AbrAction, AbrController, TransportStatsSample};
+pub use abr::{
+    ABR_DEFAULT_MAX_FPS, ABR_DEFAULT_MAX_KBPS, AbrAction, AbrController, TransportStatsSample,
+};
 pub use p2p::VELA_P2P_ALPN;
+pub use rate_control::UnifiedRateController;
 pub use tls::{
-    AuthorizedClientRecord, AuthorizedClientsStore, ClientIdentity, HostAuthManager, HostIdentity,
-    client_identity_dir, default_client_identity, format_fingerprint_hex, parse_fingerprint_hex,
-    set_client_identity_dir, sha256_fingerprint,
+    AuthorizedClientRecord, AuthorizedClientsStore, ClientIdentity, ClientPermissionTier,
+    HostAuthManager, HostIdentity, client_identity_dir, default_client_identity,
+    format_fingerprint_hex, parse_fingerprint_hex, set_client_identity_dir, sha256_fingerprint,
 };
 pub use usb_bridge::{
     DEFAULT_USB_BRIDGE_PORT, MAX_USB_BRIDGE_PACKET_BYTES, UsbBridgeClient, UsbBridgeServer,
 };
 
-/// Max time a reference P-frame stream may remain queued before triggering a new GOP IDR.
+/// Baseline/minimum time a reference P-frame stream may remain queued before triggering a new GOP IDR.
 pub const REF_FRAME_STALL_MS: u64 = 200;
+/// Maximum RTT-adaptive reference P-frame stall budget for high-latency WAN/5G paths.
+pub const REF_FRAME_STALL_MAX_MS: u64 = 900;
 /// Min/max size- and RTT-aware transmission budget for large IDR keyframes before flagging a stall
 /// or aborting an actively draining prior IDR with `RESET_STREAM(1)`.
 pub const IDR_FRAME_STALL_MIN_MS: u64 = 600;
 pub const IDR_FRAME_STALL_MAX_MS: u64 = 1_800;
 const IDR_MIN_DRAIN_BYTES_PER_SEC: u64 = 150_000;
-/// Max time a disposable non-reference video frame may remain queued before being reset.
+/// Baseline/minimum time a disposable non-reference video frame may remain queued before being reset.
 pub const DISPOSABLE_FRAME_STALL_MS: u64 = 80;
+/// Maximum RTT-adaptive disposable frame stall budget so 150ms+ WAN frames survive 1 RTT.
+pub const DISPOSABLE_FRAME_STALL_MAX_MS: u64 = 280;
+
+/// Computes the RTT-adaptive stall budget in milliseconds for a reference P-frame:
+/// `3 * rtt + 60ms`, clamped to `[REF_FRAME_STALL_MS, REF_FRAME_STALL_MAX_MS]` (`[200ms, 900ms]`).
+pub fn compute_ref_frame_stall_budget_ms(rtt: Duration) -> u64 {
+    (rtt.as_millis() as u64)
+        .saturating_mul(3)
+        .saturating_add(60)
+        .clamp(REF_FRAME_STALL_MS, REF_FRAME_STALL_MAX_MS)
+}
+
+/// Computes the RTT-adaptive stall budget in milliseconds for a disposable non-reference frame:
+/// `rtt + 40ms`, clamped to `[DISPOSABLE_FRAME_STALL_MS, DISPOSABLE_FRAME_STALL_MAX_MS]` (`[80ms, 280ms]`).
+pub fn compute_disposable_frame_stall_budget_ms(rtt: Duration) -> u64 {
+    (rtt.as_millis() as u64)
+        .saturating_add(40)
+        .clamp(DISPOSABLE_FRAME_STALL_MS, DISPOSABLE_FRAME_STALL_MAX_MS)
+}
 
 /// Computes the size- and RTT-aware stall budget in milliseconds for an IDR keyframe:
 /// `max(600ms, 4 * rtt + payload_bytes / 150_000 B/s)` clamped to `[600ms, 1800ms]`.
@@ -91,10 +120,23 @@ pub const MAX_VIDEO_REORDER_FRAMES: usize = 32;
 pub const VIDEO_REORDER_TIMEOUT_MIN: Duration = Duration::from_millis(80);
 pub const VIDEO_REORDER_TIMEOUT_MAX: Duration = Duration::from_millis(200);
 pub const VIDEO_REORDER_TIMEOUT: Duration = VIDEO_REORDER_TIMEOUT_MIN;
+/// RTT- and jitter-aware reorder gap timeout bounds for `vela-rtc` datagram sessions. Aligned
+/// strictly `>= FrameReassembler::delivery_deadline_for_rtt_and_jitter` (`260..=750ms`) so
+/// `VideoReorderBuffer` never skips an in-recovery reference frame early and trips Android's
+/// `NdkVideoDecoder` `!continuous` keyframe freeze spiral.
+pub const RTC_VIDEO_REORDER_TIMEOUT_MIN: Duration = Duration::from_millis(280);
+pub const RTC_VIDEO_REORDER_TIMEOUT_MAX: Duration = Duration::from_millis(800);
 
 pub fn compute_video_reorder_timeout(rtt: Duration) -> Duration {
     rtt.saturating_mul(3)
         .clamp(VIDEO_REORDER_TIMEOUT_MIN, VIDEO_REORDER_TIMEOUT_MAX)
+}
+
+pub fn compute_rtc_video_reorder_timeout(rtt: Duration, jitter: Duration) -> Duration {
+    rtt.saturating_mul(3)
+        .saturating_add(jitter.saturating_mul(3))
+        .saturating_add(Duration::from_millis(40))
+        .clamp(RTC_VIDEO_REORDER_TIMEOUT_MIN, RTC_VIDEO_REORDER_TIMEOUT_MAX)
 }
 /// Max bytes accepted for a single video/still stream payload (16 MiB safety bound).
 pub const MAX_MEDIA_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -193,6 +235,15 @@ fn ensure_safe_dest_dir(dest_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn format_read_exact_error(err: &quinn::ReadExactError) -> String {
+    match err {
+        quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(conn_err)) => {
+            format!("connection lost ({conn_err})")
+        }
+        other => other.to_string(),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum TransportError {
     #[error("TLS error: {0}")]
@@ -207,7 +258,7 @@ pub enum TransportError {
     Connection(#[from] quinn::ConnectionError),
     #[error("QUIC write error: {0}")]
     Write(#[from] quinn::WriteError),
-    #[error("QUIC read error: {0}")]
+    #[error("QUIC read error: {}", format_read_exact_error(.0))]
     Read(#[from] quinn::ReadExactError),
     #[error("protocol error: {0}")]
     Protocol(#[from] vela_protocol::ProtocolError),
@@ -355,6 +406,28 @@ impl QuicConn {
         }
     }
 
+    fn datagram_send_buffer_space(&self) -> usize {
+        match self {
+            Self::Direct { conn, .. } => conn.datagram_send_buffer_space(),
+            Self::P2p { conn, .. } => conn.datagram_send_buffer_space(),
+        }
+    }
+
+    fn cwnd_bytes(&self) -> u64 {
+        match self {
+            Self::Direct { conn, .. } => conn.stats().path.cwnd,
+            Self::P2p { conn, .. } => {
+                let paths = conn.paths();
+                paths
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .or_else(|| paths.iter().next())
+                    .map(|p| p.stats().cwnd)
+                    .unwrap_or(0)
+            }
+        }
+    }
+
     fn send_datagram(&self, data: Bytes) -> Result<(), TransportError> {
         match self {
             Self::Direct { conn, .. } => conn
@@ -394,12 +467,39 @@ impl QuicConn {
     /// Returns cumulative `(lost_packets, sent_packets, selected_path_addr, raw_congestion_events)`
     /// so `VelaSession` can maintain strictly monotonic congestion counts across path switches.
     fn stats_snapshot_with_path(&self) -> (u64, u64, Option<iroh::TransportAddr>, u64) {
+        let (lost, sent, addr, cong, _, _) = self.abr_stats_snapshot_with_path();
+        (lost, sent, addr, cong)
+    }
+
+    /// Returns `(lost_packets, sent_packets, selected_path_addr, raw_congestion_events, cwnd_bytes, sent_bytes)`
+    /// across both direct `quinn` QUIC and `iroh` P2P sessions.
+    fn abr_stats_snapshot_with_path(
+        &self,
+    ) -> (u64, u64, Option<iroh::TransportAddr>, u64, u64, u64) {
         match self {
             Self::Direct { conn, .. } => {
-                let p = conn.stats().path;
-                (p.lost_packets, p.sent_packets, None, p.congestion_events)
+                let stats = conn.stats();
+                let p = stats.path;
+                (
+                    p.lost_packets,
+                    p.sent_packets,
+                    None,
+                    p.congestion_events,
+                    p.cwnd,
+                    stats.udp_tx.bytes,
+                )
             }
-            Self::P2p { conn, .. } => p2p::p2p_selected_path_stats(conn),
+            Self::P2p { conn, .. } => {
+                let (lost, sent, addr, cong) = p2p::p2p_selected_path_stats(conn);
+                let paths = conn.paths();
+                let chosen = paths
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .or_else(|| paths.iter().next());
+                let cwnd = chosen.map(|p| p.stats().cwnd).unwrap_or(0);
+                let sent_bytes = conn.stats().sent_bytes;
+                (lost, sent, addr, cong, cwnd, sent_bytes)
+            }
         }
     }
 
@@ -664,6 +764,64 @@ fn normalize_mapped_v4(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Creates a server UDP socket for `bind_addr`.
+///
+/// When `bind_addr.ip().is_unspecified()` (`0.0.0.0:port` or `[::]:port`), attempts to bind a
+/// dual-stack IPv6 UDP socket (`[::]:port` with `IPV6_V6ONLY = false`) so a single QUIC listener
+/// accepts both native IPv6 (e.g. 5G <-> Home Broadband IPv6 direct) and IPv4 clients.
+/// Gracefully falls back to IPv4 `0.0.0.0:port` (or IPv6-only `[::]:port` when explicitly
+/// requested and dual-stack is refused) if the host OS disables IPv6 or dual-stack sockets.
+///
+/// Returns `(socket, is_dual_stack_v6)`.
+/// Requested OS UDP send/receive socket buffer size (`2 MiB`) for direct QUIC listeners/clients
+/// so macOS/Linux/Windows kernels do not drop 120fps Wi-Fi/LAN micro-bursts before packets hit wire.
+const QUIC_UDP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+fn tune_udp_socket_buffers(sock: &Socket) {
+    let _ = sock.set_send_buffer_size(QUIC_UDP_SOCKET_BUFFER_BYTES);
+    let _ = sock.set_recv_buffer_size(QUIC_UDP_SOCKET_BUFFER_BYTES);
+}
+
+fn create_server_udp_socket(bind_addr: SocketAddr) -> std::io::Result<(std::net::UdpSocket, bool)> {
+    if bind_addr.ip().is_unspecified() {
+        let bind_v6 = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::UNSPECIFIED,
+            bind_addr.port(),
+            0,
+            0,
+        ));
+        if let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
+            && sock.set_only_v6(false).is_ok()
+            && sock.bind(&bind_v6.into()).is_ok()
+        {
+            tune_udp_socket_buffers(&sock);
+            return Ok((sock.into(), true));
+        }
+        if bind_addr.is_ipv6()
+            && let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
+            && sock.bind(&bind_v6.into()).is_ok()
+        {
+            tune_udp_socket_buffers(&sock);
+            return Ok((sock.into(), false));
+        }
+        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        let bind_v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, bind_addr.port()));
+        sock.bind(&bind_v4.into())?;
+        tune_udp_socket_buffers(&sock);
+        return Ok((sock.into(), false));
+    }
+
+    let domain = if bind_addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.bind(&bind_addr.into())?;
+    tune_udp_socket_buffers(&sock);
+    Ok((sock.into(), false))
+}
+
 /// Creates a dual-stack `[::]:0` UDP socket (`IPV6_V6ONLY = false`) so one client endpoint can
 /// roam seamlessly between IPv4 Wi-Fi and IPv6 5G cellular, falling back to `0.0.0.0:0` when the
 /// host kernel disables IPv6.
@@ -676,28 +834,505 @@ fn create_client_udp_socket(
     {
         let bind_v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
         if sock.bind(&bind_v6.into()).is_ok() {
+            tune_udp_socket_buffers(&sock);
             return Ok((sock.into(), true));
         }
     }
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     let bind_v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
     sock.bind(&bind_v4.into())?;
+    tune_udp_socket_buffers(&sock);
     Ok((sock.into(), false))
 }
 
+/// Creates a client UDP socket capable of dialing `target`, preferring dual-stack `[::]:0`
+/// (`IPV6_V6ONLY = false`) for seamless IPv4 <-> IPv6 QUIC migration and falling back to a pure
+/// IPv6 socket when `target` is IPv6 and the OS refuses `IPV6_V6ONLY = false`.
+fn create_client_udp_socket_for_target(
+    target: SocketAddr,
+) -> std::io::Result<(std::net::UdpSocket, bool)> {
+    if let Ok((sock, true)) = create_client_udp_socket(true) {
+        return Ok((sock, true));
+    }
+    if target.is_ipv6() {
+        let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        let bind_v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
+        sock.bind(&bind_v6.into())?;
+        tune_udp_socket_buffers(&sock);
+        return Ok((sock.into(), false));
+    }
+    create_client_udp_socket(false)
+}
+
+pub(crate) const QUIC_INITIAL_RTT: Duration = Duration::from_millis(50);
+pub(crate) const QUIC_SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const QUIC_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+pub(crate) const QUIC_STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+pub(crate) const QUIC_DATAGRAM_BUFFER_BYTES: usize = 1024 * 1024;
+/// Tight CWND-aware bounds on outgoing `0x17` `VelaRtc` video datagrams allowed inside QUIC's
+/// raw FIFO send buffer at once:
+/// - Constrained WAN/5G/relay (`cwnd <= 64 KiB`): strictly capped to **3 shards (`3,240 B`)**,
+///   physically preventing `noq-proto`'s `12,000 B` `MIN_BURST_SIZE` bucket from firing 10-packet
+///   post-ACK bursts into Clash/5G TUN queues while keeping 99% of shards inside GOP/NACK-aware
+///   `FramePacer`.
+/// - High-bandwidth LAN/WAN (`cwnd > 64 KiB`): scales smoothly `(cwnd / 4).clamp(6 KiB, 32 KiB)`.
+const QUIC_VIDEO_DATAGRAM_QUEUE_WAN_CAP_BYTES: usize = 3 * vela_protocol::RTC_MAX_DATAGRAM_BYTES;
+const QUIC_VIDEO_DATAGRAM_QUEUE_WAN_CWND_THRESHOLD: u64 = 64 * 1024;
+const QUIC_VIDEO_DATAGRAM_QUEUE_MIN_CAP_BYTES: usize = 6 * 1024;
+const QUIC_VIDEO_DATAGRAM_QUEUE_MAX_CAP_BYTES: usize = 32 * 1024;
+
+pub(crate) fn compute_video_datagram_queue_cap_bytes(cwnd_bytes: u64) -> usize {
+    if cwnd_bytes == 0 {
+        return QUIC_VIDEO_DATAGRAM_QUEUE_MAX_CAP_BYTES;
+    }
+    if cwnd_bytes <= QUIC_VIDEO_DATAGRAM_QUEUE_WAN_CWND_THRESHOLD {
+        return QUIC_VIDEO_DATAGRAM_QUEUE_WAN_CAP_BYTES;
+    }
+    let quarter_cwnd = (cwnd_bytes / 4).min(usize::MAX as u64) as usize;
+    quarter_cwnd.clamp(
+        QUIC_VIDEO_DATAGRAM_QUEUE_MIN_CAP_BYTES,
+        QUIC_VIDEO_DATAGRAM_QUEUE_MAX_CAP_BYTES,
+    )
+}
+
+/// Initial QUIC congestion window (`32 KiB`, ~2.5x RFC 9002 IW10): fast slow-start to 50 Mbps
+/// in <25ms on 2ms LAN without flooding a 2 Mbps TCP-DERP or 5G pipe on frame #1.
+pub(crate) const DIRECT_QUIC_INITIAL_WINDOW_BYTES: u64 = 32 * 1024;
+/// Minimum congestion window allowed after delay-gradient bufferbloat backoff (`16 KiB`).
+pub(crate) const DIRECT_QUIC_MIN_WINDOW_BYTES: u64 = 16 * 1024;
+/// Maximum congestion window on LAN/USB (`min_rtt < 15ms`): `4 MiB` (supports >1 Gbps bursts).
+pub(crate) const DIRECT_QUIC_LAN_MAX_CWND_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum congestion window on WAN/5G/Tailscale/P2P (`min_rtt >= 15ms`): `1 MiB` (supports
+/// ~35 Mbps at 240ms RTT / ~55 Mbps at 150ms RTT while still 16x below BBRv1's 16 MiB TUN explosions).
+pub(crate) const DIRECT_QUIC_WAN_MAX_CWND_BYTES: u64 = 1024 * 1024;
+/// Sliding window duration (`20s`) for `DelayBoundState`'s min-RTT baseline so Wi-Fi <-> 5G
+/// roaming cleanly re-anchors without mistaking a new higher physical RTT for queue bloat.
+const DIRECT_QUIC_MIN_RTT_WINDOW: Duration = Duration::from_secs(20);
+/// Minimum queuing delay excess (`50ms`) above `min_rtt` required to classify bufferbloat.
+const DIRECT_QUIC_BLOAT_MIN_EXCESS: Duration = Duration::from_millis(50);
+/// Minimum cooldown between consecutive delay-driven congestion trims.
+const DIRECT_QUIC_DELAY_TRIM_MIN_COOLDOWN: Duration = Duration::from_millis(150);
+
+/// Pure, transport-agnostic delay- and BDP-bounding state shared by BOTH Direct QUIC (`quinn`)
+/// and `iroh` P2P (`noq-proto`) CUBIC wrappers so direct UDP, VPN/TUN, and P2P hole-punch/relay
+/// paths share identical anti-bufferbloat and anti-4K-collapse physics with zero split-brain code.
+/// Computes the cooperative BDP congestion-window floor for active `VelaRtc` sessions so
+/// random 0.5%..3% packet loss (handled by 0-RTT FEC + GCC) never causes loss-based CUBIC to
+/// starve the media pacer on high-RTT 5G/WAN links.
+pub(crate) fn compute_rtc_cwnd_floor_bytes(pacing_rate_bps: u64, srtt: Duration) -> u64 {
+    if pacing_rate_bps == 0 {
+        return 0;
+    }
+    let srtt_secs = srtt.max(Duration::from_millis(20)).as_secs_f64();
+    let bdp_bytes = ((pacing_rate_bps as f64 / 8.0) * srtt_secs * 1.35).round() as u64;
+    bdp_bytes.clamp(
+        DIRECT_QUIC_INITIAL_WINDOW_BYTES,
+        DIRECT_QUIC_WAN_MAX_CWND_BYTES,
+    )
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DelayBoundState {
+    current_mtu: u64,
+    min_rtt_window: VecDeque<(Instant, Duration)>,
+    min_rtt: Option<Duration>,
+    latest_srtt: Option<Duration>,
+    delay_cap_bytes: u64,
+    consecutive_bloat_acks: u32,
+    last_delay_trim_at: Option<Instant>,
+    last_in_flight_bytes: u64,
+    in_persistent_congestion: bool,
+    seen_real_rtt_sample: bool,
+    rtc_cwnd_floor: Arc<AtomicU64>,
+}
+
+impl DelayBoundState {
+    pub(crate) fn with_rtc_cwnd_floor(current_mtu: u16, rtc_cwnd_floor: Arc<AtomicU64>) -> Self {
+        Self {
+            current_mtu: u64::from(current_mtu),
+            min_rtt_window: VecDeque::with_capacity(64),
+            min_rtt: None,
+            latest_srtt: None,
+            delay_cap_bytes: u64::MAX,
+            consecutive_bloat_acks: 0,
+            last_delay_trim_at: None,
+            last_in_flight_bytes: 0,
+            in_persistent_congestion: false,
+            seen_real_rtt_sample: false,
+            rtc_cwnd_floor,
+        }
+    }
+
+    /// Returns `true` when `quinn-proto` / `noq-proto` invokes `Controller::on_ack` on the
+    /// first ACK batch BEFORE `RttEstimator::update` has replaced synthetic `QUIC_INITIAL_RTT`
+    /// (`50ms`) with the real measured path RTT. Skipping that uninitialized sample prevents
+    /// poisoning `min_rtt_window` for 20 seconds on >= 100ms WAN links.
+    pub(crate) fn should_skip_uninitialized_initial_rtt(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        srtt: Duration,
+        estimator_min_rtt: Duration,
+    ) -> bool {
+        if !self.seen_real_rtt_sample
+            && srtt == QUIC_INITIAL_RTT
+            && estimator_min_rtt == QUIC_INITIAL_RTT
+            && now
+                .saturating_duration_since(sent)
+                .abs_diff(QUIC_INITIAL_RTT)
+                > Duration::from_millis(10)
+        {
+            return true;
+        }
+        self.seen_real_rtt_sample = true;
+        false
+    }
+
+    fn record_rtt_sample(&mut self, now: Instant, srtt: Duration) -> Duration {
+        let sample = srtt.max(Duration::from_millis(1));
+        self.latest_srtt = Some(sample);
+        self.min_rtt_window.push_back((now, sample));
+        while let Some(&(ts, _)) = self.min_rtt_window.front() {
+            if now.saturating_duration_since(ts) > DIRECT_QUIC_MIN_RTT_WINDOW
+                && self.min_rtt_window.len() > 1
+            {
+                self.min_rtt_window.pop_front();
+            } else {
+                break;
+            }
+        }
+        let min_rtt = self
+            .min_rtt_window
+            .iter()
+            .map(|&(_, r)| r)
+            .min()
+            .unwrap_or(sample);
+        self.min_rtt = Some(min_rtt);
+        min_rtt
+    }
+
+    pub(crate) fn path_max_cwnd(&self) -> u64 {
+        match self.min_rtt {
+            Some(r) if r >= Duration::from_millis(15) => DIRECT_QUIC_WAN_MAX_CWND_BYTES,
+            _ => DIRECT_QUIC_LAN_MAX_CWND_BYTES,
+        }
+    }
+
+    pub(crate) fn effective_window(&self, inner_window: u64) -> u64 {
+        let floor = (2 * self.current_mtu).max(DIRECT_QUIC_MIN_WINDOW_BYTES);
+        let raw = inner_window.min(self.path_max_cwnd());
+        let flat_rtt_healthy = match (self.min_rtt, self.latest_srtt) {
+            (Some(min_rtt), Some(srtt)) => {
+                let excess = srtt.saturating_sub(min_rtt);
+                let bloat_threshold = (min_rtt / 2).max(DIRECT_QUIC_BLOAT_MIN_EXCESS);
+                excess < bloat_threshold
+            }
+            _ => true,
+        };
+        if !self.in_persistent_congestion && flat_rtt_healthy {
+            // Preserve a real >= 16 KiB floor on flat-RTT links (e.g., 5G / TUN burst-policer
+            // drops without queuing inflation) so CUBIC never collapses to 2 * MTU = 2.4 KiB.
+            // When `VelaRtc` is active, honor its cooperative BDP floor so random 0.5%..3% loss
+            // handled by 0-RTT FEC + GCC cannot starve the pacer on high-RTT links. Genuine
+            // persistent congestion (RTO blackout) or standing bufferbloat still backs off freely.
+            let rtc_floor = self.rtc_cwnd_floor.load(Ordering::Relaxed);
+            let effective_floor = floor.max(rtc_floor).min(self.path_max_cwnd());
+            raw.min(self.delay_cap_bytes).max(effective_floor)
+        } else {
+            raw.min(self.delay_cap_bytes).max(floor.min(raw))
+        }
+    }
+
+    /// Returns `(pacing_rate_bytes_per_sec, send_quantum_bytes)` for non-LAN WAN/5G/P2P paths
+    /// (`min_rtt >= 15ms`) so `noq-proto`'s token-bucket pacer drips packets smoothly with a
+    /// `2 * MTU` (`2.4 KiB`) micro-burst quantum instead of firing `10 * MTU` (`12 KiB`) spikes
+    /// straight into finite Clash TUN / cross-ISP UDP policers. Returns `None` on LAN (`< 15ms`)
+    /// for zero hot-path pacing tax.
+    pub(crate) fn wan_pacing_metrics(&self, effective_cwnd: u64) -> Option<(u64, u64)> {
+        let min_rtt = self.min_rtt?;
+        if min_rtt < Duration::from_millis(15) {
+            return None;
+        }
+        let srtt = self
+            .latest_srtt
+            .unwrap_or(min_rtt)
+            .max(Duration::from_millis(5));
+        let pacing_rate_bps = ((effective_cwnd as f64) * 1.15 / srtt.as_secs_f64())
+            .round()
+            .max(125_000.0) as u64;
+        let send_quantum = (2 * self.current_mtu).max(2_400);
+        Some((pacing_rate_bps, send_quantum))
+    }
+
+    /// Updates delay-bloat tracking on an ACK tick and returns `true` when sustained queuing bloat
+    /// requires issuing an RFC 8312 ECN-equivalent backoff on the wrapped CUBIC controller.
+    pub(crate) fn on_ack_rtt(
+        &mut self,
+        now: Instant,
+        bytes: u64,
+        app_limited: bool,
+        srtt: Duration,
+        inner_window: u64,
+    ) -> bool {
+        self.in_persistent_congestion = false;
+        let min_rtt = self.record_rtt_sample(now, srtt);
+        let excess = srtt.saturating_sub(min_rtt);
+        let bloat_threshold = (min_rtt / 2).max(DIRECT_QUIC_BLOAT_MIN_EXCESS);
+        let recover_threshold = bloat_threshold / 2;
+
+        // 5G RRC/DRX idle radio sleep naturally spikes keepalive RTT (35ms -> 200-367ms) with tiny
+        // bytes in flight. Standing bufferbloat is physically impossible while app-limited; ignore
+        // idle DRX spikes so cwnd is never slashed on a static desktop.
+        let idle_or_app_limited = app_limited
+            || (bytes < self.current_mtu && self.last_in_flight_bytes < 2 * self.current_mtu);
+
+        if excess >= bloat_threshold && !idle_or_app_limited {
+            self.consecutive_bloat_acks = self.consecutive_bloat_acks.saturating_add(1);
+            let cooldown = srtt.max(DIRECT_QUIC_DELAY_TRIM_MIN_COOLDOWN);
+            let cooldown_elapsed = self
+                .last_delay_trim_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= cooldown);
+            if self.consecutive_bloat_acks >= 2 && cooldown_elapsed {
+                let current = self.effective_window(inner_window);
+                let next_cap = ((current * 3) / 4).max(DIRECT_QUIC_MIN_WINDOW_BYTES);
+                self.delay_cap_bytes = self.delay_cap_bytes.min(next_cap);
+                self.last_delay_trim_at = Some(now);
+                self.consecutive_bloat_acks = 0;
+                // Only issue RFC 8312 ECN backoff on inner CUBIC when its 0.7x cut stays at or
+                // above `DIRECT_QUIC_MIN_WINDOW_BYTES`, so zero-loss delay trims never push `cwnd`
+                // below the 16 KiB floor while genuine packet loss can still back off freely.
+                return (inner_window.saturating_mul(7) / 10) >= DIRECT_QUIC_MIN_WINDOW_BYTES;
+            }
+        } else {
+            self.consecutive_bloat_acks = 0;
+            if excess <= recover_threshold && self.delay_cap_bytes < u64::MAX {
+                let step = bytes.max(self.current_mtu);
+                let next = self.delay_cap_bytes.saturating_add(step);
+                if next >= self.path_max_cwnd() {
+                    self.delay_cap_bytes = u64::MAX;
+                } else {
+                    self.delay_cap_bytes = next;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn on_congestion_event(
+        &mut self,
+        inner_window: u64,
+        is_persistent_congestion: bool,
+    ) {
+        self.in_persistent_congestion = is_persistent_congestion;
+        if self.delay_cap_bytes < u64::MAX {
+            self.delay_cap_bytes = self
+                .delay_cap_bytes
+                .min(inner_window.max(DIRECT_QUIC_MIN_WINDOW_BYTES));
+        }
+    }
+
+    pub(crate) fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.current_mtu = u64::from(new_mtu);
+    }
+
+    pub(crate) fn set_in_flight(&mut self, in_flight: u64) {
+        self.last_in_flight_bytes = in_flight;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delay_cap_bytes(&self) -> u64 {
+        self.delay_cap_bytes
+    }
+}
+
+/// First-principles delay- & BDP-bounded QUIC congestion controller wrapping `quinn::Cubic`.
+///
+/// Eliminates BOTH real-world failure modes observed on 5G / Tailscale DERP / FlClash TUN paths:
+/// 1. **Zero Bufferbloat on TCP-backed DERP / Proxy TUNs**: Plain loss-based CUBIC sees 0% loss
+///    over TCP tunnels and inflates `cwnd` until RTT explodes `92ms -> 1988ms`, starving Stream-0
+///    heartbeats and killing the session. Whenever smoothed RTT exceeds
+///    `min_rtt + max(50ms, min_rtt / 2)` for two consecutive ACK ticks, this controller triggers
+///    a native RFC 8312 ECN-equivalent backoff (`on_congestion_event(..., lost_bytes = 0)`) and
+///    tightens a smooth `delay_cap_bytes` ceiling until queuing drains.
+/// 2. **Zero 16 MiB ACK-Compression Hallucination**: Caps `cwnd` at `4 MiB` on LAN (`min_rtt < 15ms`)
+///    and `512 KiB` on WAN (`min_rtt >= 15ms`), preserving zero-tax 50 Mbps LAN 120fps.
+#[derive(Debug, Clone)]
+pub(crate) struct DelayBoundedCubicConfig {
+    cubic: Arc<quinn::congestion::CubicConfig>,
+    rtc_cwnd_floor: Arc<AtomicU64>,
+}
+
+impl DelayBoundedCubicConfig {
+    pub(crate) fn with_rtc_cwnd_floor(rtc_cwnd_floor: Arc<AtomicU64>) -> Self {
+        let mut cubic = quinn::congestion::CubicConfig::default();
+        cubic.initial_window(DIRECT_QUIC_INITIAL_WINDOW_BYTES);
+        Self {
+            cubic: Arc::new(cubic),
+            rtc_cwnd_floor,
+        }
+    }
+}
+
+impl Default for DelayBoundedCubicConfig {
+    fn default() -> Self {
+        Self::with_rtc_cwnd_floor(Arc::new(AtomicU64::new(0)))
+    }
+}
+
+impl quinn::congestion::ControllerFactory for DelayBoundedCubicConfig {
+    fn build(
+        self: Arc<Self>,
+        now: Instant,
+        current_mtu: u16,
+    ) -> Box<dyn quinn::congestion::Controller> {
+        let inner =
+            quinn::congestion::ControllerFactory::build(self.cubic.clone(), now, current_mtu);
+        Box::new(DelayBoundedCubic {
+            inner,
+            state: DelayBoundState::with_rtc_cwnd_floor(current_mtu, self.rtc_cwnd_floor.clone()),
+        })
+    }
+}
+
+struct DelayBoundedCubic {
+    inner: Box<dyn quinn::congestion::Controller>,
+    state: DelayBoundState,
+}
+
+impl DelayBoundedCubic {
+    #[cfg(test)]
+    fn path_max_cwnd(&self) -> u64 {
+        self.state.path_max_cwnd()
+    }
+
+    fn effective_window(&self) -> u64 {
+        self.state.effective_window(self.inner.window())
+    }
+
+    fn handle_ack_rtt(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        srtt: Duration,
+    ) {
+        if self
+            .state
+            .on_ack_rtt(now, bytes, app_limited, srtt, self.inner.window())
+        {
+            // Native RFC 8312 ECN-equivalent backoff so inner CUBIC lowers `ssthresh` cleanly.
+            self.inner.on_congestion_event(now, sent, false, 0);
+        }
+    }
+}
+
+impl quinn::congestion::Controller for DelayBoundedCubic {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.inner.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+        let srtt = rtt.get();
+        if !self
+            .state
+            .should_skip_uninitialized_initial_rtt(now, sent, srtt, rtt.min())
+        {
+            self.handle_ack_rtt(now, sent, bytes, app_limited, srtt);
+        }
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.state.set_in_flight(in_flight);
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.inner
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+        self.state
+            .on_congestion_event(self.inner.window(), is_persistent_congestion);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.state.on_mtu_update(new_mtu);
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        self.effective_window()
+    }
+
+    fn metrics(&self) -> quinn::congestion::ControllerMetrics {
+        let mut m = self.inner.metrics();
+        m.congestion_window = self.effective_window();
+        m
+    }
+
+    fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+            state: self.state.clone(),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        DIRECT_QUIC_INITIAL_WINDOW_BYTES
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+#[cfg(test)]
 fn build_transport_config() -> Arc<TransportConfig> {
+    build_transport_config_with_rtc_floor(Arc::new(AtomicU64::new(0)))
+}
+
+fn build_transport_config_with_rtc_floor(rtc_cwnd_floor: Arc<AtomicU64>) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.initial_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD);
     cfg.min_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD);
     cfg.mtu_discovery_config(None);
-    cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-    cfg.initial_rtt(Duration::from_millis(15));
+    // Use `DelayBoundedCubic` across both direct/TUN/VPN sockets and `iroh` P2P (`p2p.rs`):
+    // - Prevents BBRv1 16 MiB TUN ACK-compression explosions and BBRv3 4 KiB app-limited collapse.
+    // - Prevents plain loss-based CUBIC from bloating TCP-backed DERP/relay tunnels to ~2000ms RTT
+    //   when loss is masked as 0%.
+    cfg.congestion_controller_factory(Arc::new(DelayBoundedCubicConfig::with_rtc_cwnd_floor(
+        rtc_cwnd_floor,
+    )));
+    cfg.initial_rtt(QUIC_INITIAL_RTT);
+    cfg.send_window(QUIC_SEND_WINDOW_BYTES);
+    cfg.receive_window(quinn::VarInt::from_u32(QUIC_RECEIVE_WINDOW_BYTES));
+    cfg.stream_receive_window(quinn::VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW_BYTES));
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     if let Ok(timeout) = IdleTimeout::try_from(Duration::from_secs(20)) {
         cfg.max_idle_timeout(Some(timeout));
     }
-    cfg.datagram_receive_buffer_size(Some(64 * 1024));
-    cfg.datagram_send_buffer_size(64 * 1024);
+    cfg.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES));
+    cfg.datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES);
     cfg.max_concurrent_uni_streams(512u32.into());
     cfg.max_concurrent_bidi_streams(16u32.into());
     Arc::new(cfg)
@@ -896,6 +1531,7 @@ pub struct VelaServer {
     closed: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
     accept_pipeline: std::sync::Mutex<Option<Arc<AcceptPipeline>>>,
+    rtc_cwnd_floor: Arc<AtomicU64>,
 }
 
 async fn accept_incoming_pair(
@@ -903,26 +1539,31 @@ async fn accept_incoming_pair(
     p2p_endpoint: Option<&iroh::Endpoint>,
     auth: &Arc<HostAuthManager>,
     active_connections: &Arc<std::sync::Mutex<Vec<ActiveServerConnection>>>,
+    rtc_cwnd_floor: &Arc<AtomicU64>,
 ) -> Option<IncomingClient> {
     let auth = auth.clone();
     let active_connections = active_connections.clone();
+    let rtc_cwnd_floor = rtc_cwnd_floor.clone();
     if let Some(p2p_ep) = p2p_endpoint {
         tokio::select! {
             direct = endpoint.accept() => direct.map(|inc| IncomingClient {
                 kind: IncomingKind::Direct(inc),
                 auth,
                 active_connections,
+                rtc_cwnd_floor,
             }),
             p2p_inc = p2p_ep.accept() => match p2p_inc {
                 Some(inc) => Some(IncomingClient {
                     kind: IncomingKind::P2p(inc),
                     auth,
                     active_connections,
+                    rtc_cwnd_floor,
                 }),
                 None => endpoint.accept().await.map(|inc| IncomingClient {
                     kind: IncomingKind::Direct(inc),
                     auth,
                     active_connections,
+                    rtc_cwnd_floor,
                 }),
             },
         }
@@ -931,6 +1572,7 @@ async fn accept_incoming_pair(
             kind: IncomingKind::Direct(inc),
             auth,
             active_connections,
+            rtc_cwnd_floor,
         })
     }
 }
@@ -945,6 +1587,7 @@ pub struct IncomingClient {
     kind: IncomingKind,
     auth: Arc<HostAuthManager>,
     active_connections: Arc<std::sync::Mutex<Vec<ActiveServerConnection>>>,
+    rtc_cwnd_floor: Arc<AtomicU64>,
 }
 
 impl IncomingClient {
@@ -1101,6 +1744,7 @@ impl IncomingClient {
             ctrl_reader.into_inner(),
             prefetched_control,
             peer_auth_id,
+            self.rtc_cwnd_floor,
         ))
     }
 }
@@ -1124,10 +1768,19 @@ impl VelaServer {
             None => HostIdentity::generate_ephemeral()?,
         };
         let auth = Arc::new(HostAuthManager::new(cert_dir, auth_enforced)?);
+        let rtc_cwnd_floor = Arc::new(AtomicU64::new(0));
         let mut server_config = tls::build_server_config(&identity)?;
-        server_config.transport_config(build_transport_config());
+        server_config.transport_config(build_transport_config_with_rtc_floor(
+            rtc_cwnd_floor.clone(),
+        ));
 
-        let endpoint = Endpoint::server(server_config, bind_addr)?;
+        let (udp_sock, is_dual_stack_v6) = create_server_udp_socket(bind_addr)?;
+        let endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            Some(server_config),
+            udp_sock,
+            Arc::new(quinn::TokioRuntime),
+        )?;
         let usb_bridge = endpoint.local_addr().ok().and_then(|udp_addr| {
             // Production servers (non-zero port) bind DEFAULT_USB_BRIDGE_PORT (47891) best-effort;
             // ephemeral test servers (port 0) bind an ephemeral loopback port to avoid collisions.
@@ -1136,7 +1789,15 @@ impl VelaServer {
             } else {
                 DEFAULT_USB_BRIDGE_PORT
             };
-            UsbBridgeServer::bind(tcp_port, udp_addr).ok()
+            // On dual-stack `[::]:port` (`IPV6_V6ONLY = false`), forward the loopback USB bridge
+            // to `127.0.0.1:port` (which `normalize_mapped_v4` presents as `127.0.0.1:<ephemeral>`
+            // on the server), while `UsbBridgeServer::bind` also natively handles `[::]:port`.
+            let target_udp = if is_dual_stack_v6 && udp_addr.ip().is_unspecified() {
+                SocketAddr::from((Ipv4Addr::LOCALHOST, udp_addr.port()))
+            } else {
+                udp_addr
+            };
+            UsbBridgeServer::bind(tcp_port, target_udp).ok()
         });
         Ok(Self {
             endpoint,
@@ -1149,6 +1810,7 @@ impl VelaServer {
             closed: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(Notify::new()),
             accept_pipeline: std::sync::Mutex::new(None),
+            rtc_cwnd_floor,
         })
     }
 
@@ -1161,7 +1823,13 @@ impl VelaServer {
     ) -> Result<Self, TransportError> {
         let mut server = Self::bind(bind_addr, cert_dir)?;
         if p2p_enabled {
-            match p2p::bind_p2p_server(cert_dir, custom_relay_url).await {
+            match p2p::bind_p2p_server_with_rtc_floor(
+                cert_dir,
+                custom_relay_url,
+                server.rtc_cwnd_floor.clone(),
+            )
+            .await
+            {
                 Ok(p2p_ep) => {
                     server.p2p_endpoint = Some(p2p_ep);
                     server.p2p_runtime = tokio::runtime::Handle::try_current().ok();
@@ -1193,6 +1861,18 @@ impl VelaServer {
 
     pub fn authorized_peers(&self) -> Vec<AuthorizedClientRecord> {
         self.auth.authorized_peers()
+    }
+
+    pub fn peer_permission_tier(&self, peer_id: &str) -> ClientPermissionTier {
+        self.auth.permission_tier(peer_id)
+    }
+
+    pub fn set_peer_permission_tier(
+        &self,
+        peer_id: &str,
+        tier: ClientPermissionTier,
+    ) -> Result<bool, TransportError> {
+        self.auth.set_permission_tier(peer_id, tier)
     }
 
     pub fn revoke_authorized_peer(&self, peer_id: &str) -> Result<bool, TransportError> {
@@ -1293,6 +1973,7 @@ impl VelaServer {
             self.p2p_endpoint.as_ref(),
             &self.auth,
             &self.active_connections,
+            &self.rtc_cwnd_floor,
         )
         .await
     }
@@ -1312,6 +1993,7 @@ impl VelaServer {
         let active_connections = self.active_connections.clone();
         let closed = self.closed.clone();
         let shutdown = self.shutdown.clone();
+        let rtc_cwnd_floor = self.rtc_cwnd_floor.clone();
 
         let pump_handle = tokio::spawn(async move {
             let sem = Arc::new(tokio::sync::Semaphore::new(
@@ -1343,6 +2025,7 @@ impl VelaServer {
                         p2p_endpoint.as_ref(),
                         &auth,
                         &active_connections,
+                        &rtc_cwnd_floor,
                     ) => match inc {
                         Some(inc) => inc,
                         None => {
@@ -1613,10 +2296,157 @@ pub async fn connect_race_with_p2p_and_usb(
     .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectCandidateTier {
+    Lan,
+    Tailscale,
+    GlobalWan,
+}
+
+pub(crate) fn classify_direct_candidate_tier(addr: SocketAddr) -> DirectCandidateTier {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            if v4.is_private() || v4.is_link_local() || v4.is_loopback() {
+                DirectCandidateTier::Lan
+            } else if a == 100 && (64..=127).contains(&b) {
+                DirectCandidateTier::Tailscale
+            } else {
+                DirectCandidateTier::GlobalWan
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0 {
+                DirectCandidateTier::Tailscale
+            } else if v6.is_loopback()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xfe00) == 0xfc00
+            {
+                DirectCandidateTier::Lan
+            } else {
+                DirectCandidateTier::GlobalWan
+            }
+        }
+    }
+}
+
+pub(crate) fn direct_candidate_launch_delay(
+    tier: DirectCandidateTier,
+    has_lan: bool,
+    has_tailscale: bool,
+    tier_index: usize,
+) -> Duration {
+    match tier {
+        DirectCandidateTier::Lan => Duration::from_millis((20 * tier_index as u64).min(60)),
+        DirectCandidateTier::Tailscale => {
+            let base = if has_lan { 80 } else { 0 };
+            Duration::from_millis(base + (20 * tier_index as u64).min(40))
+        }
+        DirectCandidateTier::GlobalWan => {
+            // When Tailscale is also configured, give Tailscale a tiny 40ms edge so a VPN/FlClash
+            // proxied public IPv6 route never beats a direct Tailscale tunnel; when Tailscale is
+            // absent (zero-VPN pure 5G), launch public IPv6 immediately alongside Tier 2.
+            let base = match (has_lan, has_tailscale) {
+                (true, true) => 120,
+                (true, false) => 80,
+                (false, true) => 40,
+                (false, false) => 0,
+            };
+            Duration::from_millis(base + (20 * tier_index as u64).min(40))
+        }
+    }
+}
+
+/// Grace window allowing an in-flight Direct (LAN / Tailscale / Global IPv6) or USB handshake to
+/// finish before yielding to an already-connected `p2p:relay:*` fallback (wakes in <1ms if all
+/// direct/USB attempts fail early; `p2p:direct:*` hole-punched paths still win immediately).
+pub(crate) const RELAY_WINNER_DIRECT_GRACE: Duration = Duration::from_millis(600);
+
+pub(crate) async fn collect_happy_eyeballs_winner<S>(
+    rx: &mut mpsc::Receiver<Result<(S, String, String), String>>,
+    usb_failed_rx: &watch::Receiver<bool>,
+    direct_failed_rx: &watch::Receiver<bool>,
+    relay_grace: Duration,
+    mut close_superseded: impl FnMut(S),
+) -> Result<(S, String, String), Vec<String>> {
+    let mut errors = Vec::new();
+    let mut pending_relay: Option<(S, String, String)> = None;
+    let mut relay_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        if let Some(deadline) = relay_deadline {
+            tokio::select! {
+                biased;
+                maybe_res = rx.recv() => {
+                    match maybe_res {
+                        Some(Ok(winner)) => {
+                            if let Some((old_sess, _, _)) = pending_relay.take() {
+                                close_superseded(old_sess);
+                            }
+                            return Ok(winner);
+                        }
+                        Some(Err(err)) => {
+                            errors.push(err);
+                            if *usb_failed_rx.borrow() && *direct_failed_rx.borrow() {
+                                return Ok(pending_relay.take().expect("pending relay present"));
+                            }
+                        }
+                        None => {
+                            return Ok(pending_relay.take().expect("pending relay present"));
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Ok(pending_relay.take().expect("pending relay present"));
+                }
+            }
+        } else {
+            match rx.recv().await {
+                Some(Ok(winner)) => {
+                    let is_relay = winner.1.starts_with("p2p:relay:");
+                    let higher_pending = !*usb_failed_rx.borrow() || !*direct_failed_rx.borrow();
+                    if is_relay && higher_pending && !relay_grace.is_zero() {
+                        pending_relay = Some(winner);
+                        relay_deadline = Some(tokio::time::Instant::now() + relay_grace);
+                    } else {
+                        return Ok(winner);
+                    }
+                }
+                Some(Err(err)) => errors.push(err),
+                None => return Err(errors),
+            }
+        }
+    }
+}
+
+pub(crate) fn p2p_launch_delay(
+    has_direct: bool,
+    has_tailscale: bool,
+    use_usb: bool,
+) -> Option<Duration> {
+    if has_direct {
+        // When a Tailscale endpoint (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) is configured, give
+        // Tailscale / FlClash Concord `mesh.tailscale` a 1,200ms head start to finish cellular
+        // DERP-to-WireGuard wake-up instead of letting an overseas `p2p:relay` abort it at +350ms
+        // (if all direct/Tailscale candidates fail fast, `all_higher_failed` still wakes P2P in <1ms).
+        if has_tailscale {
+            Some(Duration::from_millis(1_200))
+        } else {
+            Some(Duration::from_millis(350))
+        }
+    } else if use_usb {
+        Some(Duration::from_millis(60))
+    } else {
+        None
+    }
+}
+
 /// Configurable Happy Eyeballs concurrent QUIC race with explicit [`UsbTransportPriority`]:
 /// - [`UsbTransportPriority::PreferUsb`]: dial USB ADB at `t = 0ms`; `<1ms` `ECONNREFUSED` wakes
-///   LAN (`+60ms` cap), Tailscale (`+140ms..260ms`), and P2P (`+350ms`, waking early once both
-///   USB and all direct candidates fail).
+///   LAN (`+60ms` cap), Tailscale (`+80ms`, waking early if LAN fails), Global IPv6/WAN
+///   (`+120ms` when Tailscale is also present, `+80ms` otherwise), and P2P (`+350ms`, waking
+///   early once both USB and all direct candidates fail).
 /// - [`UsbTransportPriority::UsbOnly`]: strictly dial ONLY the USB ADB bridge (`usb_bridge_port`);
 ///   never spawn LAN, Tailscale, or P2P tasks.
 /// - [`UsbTransportPriority::PreferLan`]: dial native UDP LAN at `t = 0ms`, starting USB ADB at
@@ -1706,25 +2536,77 @@ pub async fn connect_race_with_options(
         }));
     }
 
-    for (idx, &addr) in candidates.iter().enumerate() {
+    let lan_count = candidates
+        .iter()
+        .filter(|&&a| classify_direct_candidate_tier(a) == DirectCandidateTier::Lan)
+        .count();
+    let has_lan = lan_count > 0;
+    let has_tailscale = candidates
+        .iter()
+        .any(|&a| classify_direct_candidate_tier(a) == DirectCandidateTier::Tailscale);
+    let remaining_lan = Arc::new(AtomicUsize::new(lan_count));
+    let (lan_failed_tx, lan_failed_rx) = watch::channel(lan_count == 0);
+
+    let mut lan_idx = 0usize;
+    let mut ts_idx = 0usize;
+    let mut wan_idx = 0usize;
+
+    for &addr in candidates {
+        let tier = classify_direct_candidate_tier(addr);
+        let tier_index = match tier {
+            DirectCandidateTier::Lan => {
+                let i = lan_idx;
+                lan_idx += 1;
+                i
+            }
+            DirectCandidateTier::Tailscale => {
+                let i = ts_idx;
+                ts_idx += 1;
+                i
+            }
+            DirectCandidateTier::GlobalWan => {
+                let i = wan_idx;
+                wan_idx += 1;
+                i
+            }
+        };
         let tx = tx.clone();
         let remaining_direct = remaining_direct.clone();
         let direct_failed_tx = direct_failed_tx.clone();
+        let remaining_lan = remaining_lan.clone();
+        let lan_failed_tx = lan_failed_tx.clone();
         let mut usb_failed_rx = usb_failed_rx.clone();
+        let mut lan_failed_rx = lan_failed_rx.clone();
         handles.push(tokio::spawn(async move {
-            if idx == 0 {
-                if usb_priority == UsbTransportPriority::PreferUsb && use_usb {
+            if tier == DirectCandidateTier::Lan {
+                if tier_index == 0 && usb_priority == UsbTransportPriority::PreferUsb && use_usb {
                     // Give USB ADB a 60ms head start; unplugged <1ms ECONNREFUSED wakes LAN immediately.
                     tokio::select! {
                         biased;
                         _ = usb_failed_rx.wait_for(|&done| done) => {}
                         _ = tokio::time::sleep(Duration::from_millis(60)) => {}
                     }
+                } else {
+                    let delay =
+                        direct_candidate_launch_delay(tier, has_lan, has_tailscale, tier_index);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                 }
             } else {
-                // Tier 2: Tailscale / secondary IPs start at +140ms..260ms.
-                let delay_ms = (140 + 30 * (idx as u64 - 1)).min(260);
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let delay = direct_candidate_launch_delay(tier, has_lan, has_tailscale, tier_index);
+                if !delay.is_zero() {
+                    if has_lan && tier == DirectCandidateTier::Tailscale && tier_index == 0 {
+                        // Wake primary Tailscale immediately if all LAN candidates fail fast on 5G.
+                        tokio::select! {
+                            biased;
+                            _ = lan_failed_rx.wait_for(|&done| done) => {}
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
             }
             let res = connect_single(addr, pinned, connect_timeout).await;
             match res {
@@ -1732,6 +2614,11 @@ pub async fn connect_race_with_options(
                     let _ = tx.send(Ok((sess, a.to_string(), fp))).await;
                 }
                 Err(e) => {
+                    if tier == DirectCandidateTier::Lan
+                        && remaining_lan.fetch_sub(1, Ordering::AcqRel) == 1
+                    {
+                        let _ = lan_failed_tx.send(true);
+                    }
                     if remaining_direct.fetch_sub(1, Ordering::AcqRel) == 1 {
                         let _ = direct_failed_tx.send(true);
                     }
@@ -1749,24 +2636,26 @@ pub async fn connect_race_with_options(
         let mut usb_failed_rx = usb_failed_rx.clone();
         let mut direct_failed_rx = direct_failed_rx.clone();
         handles.push(tokio::spawn(async move {
-            if has_direct {
-                // Tier 3: P2P starts at +350ms, waking early once BOTH USB and all direct
-                // candidates have failed.
-                let all_higher_failed = async {
-                    let _ = usb_failed_rx.wait_for(|&done| done).await;
-                    let _ = direct_failed_rx.wait_for(|&done| done).await;
-                };
-                tokio::select! {
-                    biased;
-                    _ = all_higher_failed => {}
-                    _ = tokio::time::sleep(Duration::from_millis(350)) => {}
-                }
-            } else if use_usb {
-                // Empty LAN candidates: give USB-C wired bridge at most 60ms (wakes <1ms on ECONNREFUSED).
-                tokio::select! {
-                    biased;
-                    _ = usb_failed_rx.wait_for(|&done| done) => {}
-                    _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+            if let Some(delay) = p2p_launch_delay(has_direct, has_tailscale, use_usb) {
+                if has_direct {
+                    // Tier 3: P2P starts after `delay` (+1,200ms with Tailscale, +350ms otherwise),
+                    // waking immediately (<1ms) once BOTH USB and all direct candidates fail.
+                    let all_higher_failed = async {
+                        let _ = usb_failed_rx.wait_for(|&done| done).await;
+                        let _ = direct_failed_rx.wait_for(|&done| done).await;
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = all_higher_failed => {}
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                } else {
+                    // Empty direct candidates: give USB-C wired bridge at most 60ms (wakes <1ms on ECONNREFUSED).
+                    tokio::select! {
+                        biased;
+                        _ = usb_failed_rx.wait_for(|&done| done) => {}
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                 }
             }
             let res = connect_single_p2p(&p2p_id, relay_owned.as_deref(), connect_timeout).await;
@@ -1777,21 +2666,23 @@ pub async fn connect_race_with_options(
     }
     drop(tx);
 
-    let mut errors = Vec::new();
-    while let Some(res) = rx.recv().await {
-        match res {
-            Ok(winner) => {
-                for h in handles {
-                    h.abort();
-                }
-                return Ok(winner);
-            }
-            Err(err) => errors.push(err),
-        }
+    let outcome = collect_happy_eyeballs_winner(
+        &mut rx,
+        &usb_failed_rx,
+        &direct_failed_rx,
+        RELAY_WINNER_DIRECT_GRACE,
+        |superseded: VelaSession| superseded.close(),
+    )
+    .await;
+    for h in handles {
+        h.abort();
     }
     // Keep watch senders alive until the race completes so receivers only wake on explicit `true`.
     drop((usb_failed_tx, direct_failed_tx));
-    Err(TransportError::AllEndpointsFailed(errors.join("; ")))
+    match outcome {
+        Ok(winner) => Ok(winner),
+        Err(errors) => Err(TransportError::AllEndpointsFailed(errors.join("; "))),
+    }
 }
 
 fn usb_bridge_eof_error() -> TransportError {
@@ -1860,9 +2751,10 @@ async fn connect_single_with_identity(
     explicit_identity: Option<&ClientIdentity>,
     timeout: Duration,
 ) -> Result<(VelaSession, SocketAddr, String), TransportError> {
-    // Bind a dual-stack `[::]:0` socket (`IPV6_V6ONLY = false`) with transparent IPv4 fallback so
-    // one QUIC endpoint can migrate cleanly across IPv4 Wi-Fi and IPv6 5G cellular.
-    let (udp_sock, is_dual_stack_v6) = create_client_udp_socket(true)?;
+    // Bind a dual-stack `[::]:0` socket (`IPV6_V6ONLY = false`) with transparent IPv4 / pure-IPv6
+    // fallback so one QUIC endpoint can dial IPv4 or IPv6 literals (`[240e:...]:47890`) and
+    // migrate cleanly across IPv4 Wi-Fi and IPv6 5G cellular.
+    let (udp_sock, is_dual_stack_v6) = create_client_udp_socket_for_target(addr)?;
     let mut endpoint = Endpoint::new(
         EndpointConfig::default(),
         None,
@@ -1873,7 +2765,10 @@ async fn connect_single_with_identity(
         Some(id) => tls::build_client_config_with_identity(pinned, id)?,
         None => tls::build_client_config(pinned)?,
     };
-    client_config.transport_config(build_transport_config());
+    let rtc_cwnd_floor = Arc::new(AtomicU64::new(0));
+    client_config.transport_config(build_transport_config_with_rtc_floor(
+        rtc_cwnd_floor.clone(),
+    ));
     endpoint.set_default_client_config(client_config);
 
     let dial_addr = match (is_dual_stack_v6, addr) {
@@ -1900,7 +2795,14 @@ async fn connect_single_with_identity(
 
     let peer_auth_id = qconn.peer_auth_id();
     Ok((
-        VelaSession::new(qconn, ctrl_send, ctrl_recv, None, peer_auth_id),
+        VelaSession::new(
+            qconn,
+            ctrl_send,
+            ctrl_recv,
+            None,
+            peer_auth_id,
+            rtc_cwnd_floor,
+        ),
         addr,
         fp_hex,
     ))
@@ -1925,6 +2827,7 @@ async fn connect_single_p2p(
             ctrl_recv,
             None,
             Some(verified_peer_id.clone()),
+            Arc::new(AtomicU64::new(0)),
         ),
         path_label,
         verified_peer_id,
@@ -1972,6 +2875,21 @@ struct SendVideoState {
 }
 
 impl SendVideoState {
+    fn abort_all_for_rtc_handoff(&mut self) {
+        self.gop_epoch = self.gop_epoch.wrapping_add(1);
+        self.active_gop_idr_finished_at = None;
+        for item in self.in_flight.drain(..) {
+            if !item.abort_handle.is_finished() {
+                item.abort_handle.abort();
+            }
+        }
+        for item in self.draining_prior_idrs.drain(..) {
+            if !item.abort_handle.is_finished() {
+                item.abort_handle.abort();
+            }
+        }
+    }
+
     fn prune_draining_prior_idrs(&mut self, now: Instant, rtt: Duration) {
         self.draining_prior_idrs.retain(|item| {
             if item.abort_handle.is_finished() {
@@ -2060,16 +2978,18 @@ impl SendVideoState {
             self.active_gop_idr_finished_at = Some(finished);
         }
 
-        // Pass 2: prune stalled disposable frames (80ms) and detect genuine stalls:
+        // Pass 2: prune stalled disposable frames (RTT-adaptive `[80ms, 280ms]`) and detect stalls:
         // - In-flight IDRs use `compute_idr_stall_budget_ms(rtt, payload_bytes)` ([600ms, 1800ms]).
-        // - Reference P-frames use `REF_FRAME_STALL_MS` (200ms), excluding wait time spent queued
-        //   behind their own GOP's actively draining IDR.
+        // - Reference P-frames use `compute_ref_frame_stall_budget_ms(rtt)` ([200ms, 900ms]),
+        //   excluding wait time spent queued behind their own GOP's actively draining IDR.
         // Requests at most ONE new IDR per GOP (including GOP 0) instead of cascading drops.
         let mut saw_ref_stall = false;
         let idr_finished_at = self.active_gop_idr_finished_at;
+        let disposable_budget_ms = compute_disposable_frame_stall_budget_ms(rtt);
+        let ref_budget_ms = compute_ref_frame_stall_budget_ms(rtt);
         self.in_flight.retain(|item| {
             let age_ms = now.duration_since(item.started_at).as_millis() as u64;
-            if item.is_disposable && age_ms > DISPOSABLE_FRAME_STALL_MS {
+            if item.is_disposable && age_ms > disposable_budget_ms {
                 item.abort_handle.abort();
                 return false;
             }
@@ -2086,7 +3006,7 @@ impl SendVideoState {
                     _ => item.started_at,
                 };
                 let ref_age_ms = now.duration_since(effective_start).as_millis() as u64;
-                if ref_age_ms > REF_FRAME_STALL_MS {
+                if ref_age_ms > ref_budget_ms {
                     saw_ref_stall = true;
                 }
             }
@@ -2173,10 +3093,12 @@ impl Drop for ResetOnDropStream {
 struct VideoReorderBuffer {
     latest_gop: u32,
     next_expected_frame: Option<u32>,
-    /// Out-of-order frames belonging strictly to `self.latest_gop`.
-    buffered: BTreeMap<u32, (VideoFrameHeader, Bytes)>,
+    /// Out-of-order frames belonging strictly to `self.latest_gop`, tagged with arrival time
+    /// so healing an older gap automatically re-anchors `gap_started_at` to the next gap's
+    /// true start time instead of prematurely expiring newly buffered frames.
+    buffered: BTreeMap<u32, (Instant, VideoFrameHeader, Bytes)>,
     /// Early non-keyframe deltas from future GOPs (`gop_id > self.latest_gop`).
-    future_gop_buffered: BTreeMap<(u32, u32), (VideoFrameHeader, Bytes)>,
+    future_gop_buffered: BTreeMap<(u32, u32), (Instant, VideoFrameHeader, Bytes)>,
     dropped_disposable: BTreeSet<(u32, u32)>,
     gap_started_at: Option<Instant>,
 }
@@ -2192,12 +3114,11 @@ impl VideoReorderBuffer {
         }
     }
 
-    fn refresh_gap_timer(&mut self, now: Instant) {
-        if self.buffered.is_empty() {
-            self.gap_started_at = None;
-        } else if self.gap_started_at.is_none() {
-            self.gap_started_at = Some(now);
-        }
+    fn sync_gap_timer_from_oldest(&mut self) {
+        self.gap_started_at = self
+            .buffered
+            .first_key_value()
+            .map(|(_, (arrived_at, _, _))| *arrived_at);
     }
 
     fn mark_disposable_dropped(&mut self, gop_id: u32, frame_id: u32) {
@@ -2216,13 +3137,11 @@ impl VideoReorderBuffer {
     fn pop_ready(&mut self) -> Option<(VideoFrameHeader, Bytes)> {
         self.advance_over_dropped_disposable();
         let expected = self.next_expected_frame?;
-        let ready = self.buffered.remove(&expected)?;
+        let (_, header, payload) = self.buffered.remove(&expected)?;
         self.next_expected_frame = Some(expected.wrapping_add(1));
         self.advance_over_dropped_disposable();
-        if self.buffered.is_empty() {
-            self.gap_started_at = None;
-        }
-        Some(ready)
+        self.sync_gap_timer_from_oldest();
+        Some((header, payload))
     }
 
     #[cfg(test)]
@@ -2255,15 +3174,14 @@ impl VideoReorderBuffer {
             return None;
         }
         // Strictly drain within `self.latest_gop`; NEVER promote `latest_gop` on non-IDR frames.
-        let (fid, item) = self.buffered.pop_first()?;
+        let (fid, (_, header, payload)) = self.buffered.pop_first()?;
         self.next_expected_frame = Some(fid.wrapping_add(1));
         self.advance_over_dropped_disposable();
-        self.gap_started_at = if self.buffered.is_empty() {
-            None
-        } else {
-            Some(now)
-        };
-        Some(item)
+        self.gap_started_at = self
+            .buffered
+            .first_key_value()
+            .map(|(_, (ts, _, _))| (*ts).max(now));
+        Some((header, payload))
     }
 
     fn should_accept_header(&self, header: &VideoFrameHeader) -> bool {
@@ -2343,9 +3261,7 @@ impl VideoReorderBuffer {
                 Some(expected) if header.frame_id == expected => {
                     self.next_expected_frame = Some(expected.wrapping_add(1));
                     self.advance_over_dropped_disposable();
-                    if self.buffered.is_empty() {
-                        self.gap_started_at = None;
-                    }
+                    self.sync_gap_timer_from_oldest();
                     return Some((header, payload));
                 }
                 Some(expected) if header.frame_id < expected => {
@@ -2355,19 +3271,19 @@ impl VideoReorderBuffer {
             }
 
             // Out-of-order P-frame within the current GOP (`self.latest_gop`).
-            self.buffered.insert(header.frame_id, (header, payload));
-            self.refresh_gap_timer(now);
+            self.buffered
+                .insert(header.frame_id, (now, header, payload));
+            self.sync_gap_timer_from_oldest();
             if self.buffered.len() > MAX_VIDEO_REORDER_FRAMES
-                && let Some((fid, item)) = self.buffered.pop_first()
+                && let Some((fid, (_, hdr, pay))) = self.buffered.pop_first()
             {
                 self.next_expected_frame = Some(fid.wrapping_add(1));
                 self.advance_over_dropped_disposable();
-                self.gap_started_at = if self.buffered.is_empty() {
-                    None
-                } else {
-                    Some(now)
-                };
-                return Some(item);
+                self.gap_started_at = self
+                    .buffered
+                    .first_key_value()
+                    .map(|(_, (ts, _, _))| (*ts).max(now));
+                return Some((hdr, pay));
             }
             return None;
         }
@@ -2379,24 +3295,24 @@ impl VideoReorderBuffer {
         if let std::collections::btree_map::Entry::Occupied(mut e) =
             self.future_gop_buffered.entry(key)
         {
-            e.insert((header, payload));
+            e.insert((now, header, payload));
             return None;
         }
         if self.future_gop_buffered.len() >= MAX_VIDEO_REORDER_FRAMES {
             if let Some(&(min_gop, _)) = self.future_gop_buffered.keys().next() {
                 if min_gop < header.gop_id {
                     self.future_gop_buffered.pop_first();
-                    self.future_gop_buffered.insert(key, (header, payload));
+                    self.future_gop_buffered.insert(key, (now, header, payload));
                 } else if let Some(&max_key) = self.future_gop_buffered.keys().next_back()
                     && key < max_key
                 {
                     self.future_gop_buffered.pop_last();
-                    self.future_gop_buffered.insert(key, (header, payload));
+                    self.future_gop_buffered.insert(key, (now, header, payload));
                 }
             }
             return None;
         }
-        self.future_gop_buffered.insert(key, (header, payload));
+        self.future_gop_buffered.insert(key, (now, header, payload));
         None
     }
 }
@@ -2411,6 +3327,17 @@ fn is_newer_dgram_seq(seq: u32, last: Option<u32>) -> bool {
     }
 }
 
+fn is_newer_u16_seq(candidate: u16, current: u16) -> bool {
+    if candidate == 0 {
+        return false;
+    }
+    if current == 0 {
+        return true;
+    }
+    let diff = candidate.wrapping_sub(current);
+    diff != 0 && diff < 32_768
+}
+
 struct MediaReceivers {
     audio_rx: mpsc::Receiver<(AudioFrameHeader, Bytes)>,
     video_rx: mpsc::Receiver<(VideoFrameHeader, Bytes)>,
@@ -2420,6 +3347,17 @@ struct MediaReceivers {
     video_open: bool,
     still_open: bool,
     disposable_skip_open: bool,
+}
+
+/// Point-in-time QUIC transport telemetry snapshot for ABR, CWND headroom enforcement, and
+/// app-limited send-rate guards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectionStatsSnapshot {
+    pub lost_packets: u64,
+    pub sent_packets: u64,
+    pub congestion_events: u64,
+    pub cwnd_bytes: u64,
+    pub sent_bytes: u64,
 }
 
 /// Active bidirectional QUIC session (shared symmetric API for Mac Host and Android Client,
@@ -2432,11 +3370,12 @@ pub struct VelaSession {
     ctrl_recv: Mutex<ControlFrameReader>,
     fast_input_send: Mutex<Option<QuicSendStream>>,
     cursor_send: Mutex<Option<QuicSendStream>>,
-    fast_input_dgram_seq: AtomicU32,
-    cursor_dgram_seq: AtomicU32,
+    fast_input_dgram_seq: std::sync::Mutex<u32>,
+    cursor_dgram_seq: std::sync::Mutex<u32>,
     last_stylus_flags: std::sync::Mutex<Option<u8>>,
     last_gamepad_buttons: std::sync::Mutex<[Option<u16>; GAMEPAD_MAX_SLOTS as usize]>,
-    last_cursor_state: std::sync::Mutex<Option<(bool, u64)>>,
+    #[allow(clippy::type_complexity)]
+    last_cursor_state: std::sync::Mutex<Option<(bool, bool, u64, u32, u32)>>,
     congestion_tracker: std::sync::Mutex<p2p::MonotonicCongestionAccumulator>,
     send_video_state: Mutex<SendVideoState>,
     recv_video_order: Mutex<VideoReorderBuffer>,
@@ -2447,17 +3386,31 @@ pub struct VelaSession {
     cursor_rx: Mutex<mpsc::Receiver<(CursorUpdateHeader, Bytes)>>,
     asset_rx: Mutex<mpsc::Receiver<(AssetFrameHeader, Bytes)>>,
     client_audio_rx: Mutex<mpsc::Receiver<(AudioFrameHeader, Bytes)>>,
+    rtc_caps_rx: Mutex<mpsc::Receiver<RtcCapabilitiesHeader>>,
     file_authorizer: std::sync::Mutex<Option<FileTransferAuthorizer>>,
+    rtc_peer_capable: Arc<AtomicBool>,
+    rtc_sender: Arc<std::sync::Mutex<rtc::RtcSenderEngine>>,
+    rtc_receiver: Arc<std::sync::Mutex<rtc::RtcReceiverEngine>>,
+    rtc_pacer_notify: Arc<Notify>,
+    rtc_pacer_queue_delay_ms: Arc<AtomicU32>,
+    rtc_cwnd_floor: Arc<AtomicU64>,
+    rtc_last_shard_at: Arc<std::sync::Mutex<Option<Instant>>>,
+    rtc_quic_loss_state: std::sync::Mutex<(u64, u64, f64, Instant)>,
     demux_task: tokio::task::AbortHandle,
     dgram_task: tokio::task::AbortHandle,
+    rtc_pacer_task: tokio::task::AbortHandle,
+    rtc_feedback_task: tokio::task::AbortHandle,
     usb_eof_task: Option<tokio::task::AbortHandle>,
     _usb_bridge: Option<UsbBridgeClient>,
 }
 
 impl Drop for VelaSession {
     fn drop(&mut self) {
+        self.rtc_cwnd_floor.store(0, Ordering::Relaxed);
         self.demux_task.abort();
         self.dgram_task.abort();
+        self.rtc_pacer_task.abort();
+        self.rtc_feedback_task.abort();
         if let Some(h) = self.usb_eof_task.take() {
             h.abort();
         }
@@ -2472,27 +3425,51 @@ impl VelaSession {
         ctrl_recv: QuicRecvStream,
         prefetched_control: Option<ControlMessage>,
         peer_auth_id: Option<String>,
+        rtc_cwnd_floor: Arc<AtomicU64>,
     ) -> Self {
         // Keep Stream 0 control (clicks, key events, Ping/Pong) strictly above video & file transfer
         // and just below real-time audio (`i32::MAX`).
         ctrl_send.set_priority(i32::MAX - 1);
         let (audio_tx, audio_rx) = mpsc::channel(64);
-        let (video_tx, video_rx) = mpsc::channel(32);
+        let (video_tx, video_rx) = mpsc::channel(64);
         let (still_tx, still_rx) = mpsc::channel(8);
         let (disposable_skip_tx, disposable_skip_rx) = mpsc::channel(64);
         let (fast_input_tx, fast_input_rx) = mpsc::channel(256);
         let (cursor_tx, cursor_rx) = mpsc::channel(64);
         let (asset_tx, asset_rx) = mpsc::channel(16);
         let (client_audio_tx, client_audio_rx) = mpsc::channel(64);
+        let (rtc_caps_tx, rtc_caps_rx) = mpsc::channel(8);
         let latest_video_gop = Arc::new(AtomicU32::new(0));
+        let rtc_peer_capable = Arc::new(AtomicBool::new(false));
+        let rtc_epoch = Instant::now();
+        let rtc_sender = Arc::new(std::sync::Mutex::new(rtc::RtcSenderEngine::new(
+            20_000,
+            ABR_DEFAULT_MAX_KBPS,
+            ABR_DEFAULT_MAX_FPS,
+            rtc::RtcRoutingPolicy::Auto,
+            rtc_epoch,
+        )));
+        let rtc_receiver = Arc::new(std::sync::Mutex::new(rtc::RtcReceiverEngine::new(
+            rtc_epoch,
+        )));
+        let rtc_pacer_notify = Arc::new(Notify::new());
+        let rtc_pacer_queue_delay_ms = Arc::new(AtomicU32::new(0));
+        let rtc_feedback_notify = Arc::new(Notify::new());
+        let rtc_last_shard_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let last_dgram_cursor_pos =
+            Arc::new(std::sync::Mutex::new(None::<(Instant, f32, f32, u16)>));
+        let dgram_video_tx = video_tx.clone();
 
         // Single concurrent uni-stream accept/demux loop: immediately spawns lightweight readers
         // per incoming uni-stream so a 200KB video IDR NEVER delays 20ms Opus audio (0x03/0x08),
         // CursorUpdate (0x06), FastInput (0x05), or low-priority BinaryAsset (0x07).
         let demux_conn = conn.clone();
         let demux_latest_gop = latest_video_gop.clone();
+        let demux_rtc_sender = rtc_sender.clone();
+        let demux_rtc_peer_capable = rtc_peer_capable.clone();
         let uni_fast_input_tx = fast_input_tx.clone();
         let uni_cursor_tx = cursor_tx.clone();
+        let uni_dgram_cursor_pos = last_dgram_cursor_pos.clone();
         let binary_asset_sem = Arc::new(tokio::sync::Semaphore::new(
             MAX_CONCURRENT_BINARY_ASSET_READS,
         ));
@@ -2517,8 +3494,12 @@ impl VelaSession {
                 let disposable_skip_tx = disposable_skip_tx.clone();
                 let fast_input_tx = uni_fast_input_tx.clone();
                 let cursor_tx = uni_cursor_tx.clone();
+                let dgram_cursor_pos = uni_dgram_cursor_pos.clone();
                 let asset_tx = asset_tx.clone();
                 let client_audio_tx = client_audio_tx.clone();
+                let rtc_caps_tx = rtc_caps_tx.clone();
+                let demux_rtc_sender = demux_rtc_sender.clone();
+                let demux_rtc_peer_capable = demux_rtc_peer_capable.clone();
                 let latest_gop = demux_latest_gop.clone();
                 let binary_asset_sem = binary_asset_sem.clone();
                 let heavy_asset_sem = heavy_asset_sem.clone();
@@ -2604,12 +3585,12 @@ impl VelaSession {
                             let mut buf = [0u8; FastInputPacket::WIRE_LEN];
                             while uni.read_exact(&mut buf).await.is_ok() {
                                 if let Ok(pkt) = FastInputPacket::decode(&buf) {
-                                    match fast_input_tx.try_send(pkt) {
-                                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                                            uni.stop(0);
-                                            break;
-                                        }
+                                    // Reliable `0x05` carries cumulative `PointerDelta`, scroll, and
+                                    // button/contact transitions; apply natural backpressure rather
+                                    // than silently dropping packets via `try_send`.
+                                    if fast_input_tx.send(pkt).await.is_err() {
+                                        uni.stop(0);
+                                        break;
                                     }
                                 }
                             }
@@ -2621,7 +3602,7 @@ impl VelaSession {
                             };
                             let mut hdr_buf = [0u8; CursorUpdateHeader::WIRE_LEN];
                             while uni.read_exact(&mut hdr_buf).await.is_ok() {
-                                let Ok(hdr) = CursorUpdateHeader::decode_body(&hdr_buf) else {
+                                let Ok(mut hdr) = CursorUpdateHeader::decode_body(&hdr_buf) else {
                                     uni.stop(0);
                                     break;
                                 };
@@ -2643,6 +3624,46 @@ impl VelaSession {
                                 } else {
                                     Bytes::new()
                                 };
+                                // Prevent a retransmitted `0x06` PNG shape packet (or an earlier
+                                // `0x06` settle anchor delayed by 5G QUIC loss/PTO) from pulling
+                                // the cursor backward over a fresher `0x16` position datagram:
+                                // - `!png.is_empty() && hdr.visible`: preserve live `0x16` coords
+                                //   for up to 1,500ms while applying the new PNG sprite.
+                                // - `png.is_empty() && hdr.visible`: host settle anchors are only
+                                //   emitted after >=50ms of zero motion, so if an unblocked `0x16`
+                                //   arrived <45ms ago this `0x06` packet is causally older; preserve
+                                //   the live `0x16` coordinate until motion truly settles.
+                                // - `!hdr.visible` or post-idle `0x06` settle (`>=45ms`): strictly
+                                //   authoritative and clears `dgram_cursor_pos`.
+                                {
+                                    let mut pos_guard =
+                                        dgram_cursor_pos.lock().unwrap_or_else(|e| e.into_inner());
+                                    if !png.is_empty() && hdr.visible {
+                                        if let Some((ts, dx, dy, decho)) = *pos_guard
+                                            && ts.elapsed() <= Duration::from_millis(1_500)
+                                        {
+                                            hdr.x_norm = dx;
+                                            hdr.y_norm = dy;
+                                            if is_newer_u16_seq(decho, hdr.input_echo_seq) {
+                                                hdr.input_echo_seq = decho;
+                                            }
+                                        }
+                                    } else if hdr.visible {
+                                        if let Some((ts, dx, dy, decho)) = *pos_guard
+                                            && ts.elapsed() < Duration::from_millis(45)
+                                        {
+                                            hdr.x_norm = dx;
+                                            hdr.y_norm = dy;
+                                            if is_newer_u16_seq(decho, hdr.input_echo_seq) {
+                                                hdr.input_echo_seq = decho;
+                                            }
+                                        } else {
+                                            *pos_guard = None;
+                                        }
+                                    } else {
+                                        *pos_guard = None;
+                                    }
+                                }
                                 match cursor_tx.try_send((hdr, png)) {
                                     Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
                                     Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -2723,15 +3744,44 @@ impl VelaSession {
                                 uni.stop(0);
                             }
                         }
+                        UniStreamKind::RtcCapabilities => {
+                            let mut hdr_buf = [0u8; RtcCapabilitiesHeader::WIRE_LEN];
+                            if uni.read_exact(&mut hdr_buf).await.is_err() {
+                                uni.stop(0);
+                                return;
+                            }
+                            let Ok(caps) = RtcCapabilitiesHeader::decode_body(&hdr_buf) else {
+                                uni.stop(0);
+                                return;
+                            };
+                            let capable = {
+                                let mut sender =
+                                    demux_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+                                sender.set_peer_capabilities(
+                                    caps.version,
+                                    caps.max_datagram_bytes,
+                                    caps.fec_schemes,
+                                    caps.adaptive_enabled,
+                                );
+                                sender.router().is_peer_rtc_capable()
+                            };
+                            demux_rtc_peer_capable.store(capable, Ordering::Release);
+                            let _ = rtc_caps_tx.try_send(caps);
+                        }
                     }
                 });
             }
         });
 
         // Concurrent QUIC unreliable datagram receive loop for 120Hz coalesced pointer/stylus
-        // motion and position-only cursor updates (with sequence filtering to prevent out-of-order
-        // cursor jumps).
+        // motion, position-only cursor updates, and `vela-rtc` FEC video shards / TWCC+NACK feedback.
         let dgram_conn = conn.clone();
+        let dgram_rtc_sender = rtc_sender.clone();
+        let dgram_rtc_receiver = rtc_receiver.clone();
+        let dgram_pacer_notify = rtc_pacer_notify.clone();
+        let dgram_fb_notify = rtc_feedback_notify.clone();
+        let dgram_last_shard = rtc_last_shard_at.clone();
+        let dgram_cursor_pos = last_dgram_cursor_pos.clone();
         let dgram_handle = tokio::spawn(async move {
             let mut last_fast_seq: Option<u32> = None;
             let mut last_cursor_seq: Option<u32> = None;
@@ -2753,10 +3803,183 @@ impl VelaSession {
                             && is_newer_dgram_seq(dg.seq, last_cursor_seq)
                         {
                             last_cursor_seq = Some(dg.seq);
+                            {
+                                let mut pos_guard =
+                                    dgram_cursor_pos.lock().unwrap_or_else(|e| e.into_inner());
+                                if dg.header.visible {
+                                    *pos_guard = Some((
+                                        Instant::now(),
+                                        dg.header.x_norm,
+                                        dg.header.y_norm,
+                                        dg.header.input_echo_seq,
+                                    ));
+                                } else {
+                                    *pos_guard = None;
+                                }
+                            }
                             let _ = cursor_tx.try_send((dg.header, Bytes::new()));
                         }
                     }
+                    Ok(DatagramKind::VideoShard) => {
+                        let now = Instant::now();
+                        *dgram_last_shard.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+                        let (reassembled, fb_dgram) = {
+                            let mut rx =
+                                dgram_rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
+                            let frame = rx.on_shard_bytes(dgram, now).ok().flatten();
+                            let fb = rx
+                                .poll_feedback_datagram(now, dgram_conn.rtt())
+                                .ok()
+                                .flatten();
+                            (frame, fb)
+                        };
+                        if let Some(fb) = fb_dgram {
+                            let _ = dgram_conn.send_datagram(fb);
+                        }
+                        dgram_fb_notify.notify_one();
+                        if let Some(frame) = reassembled {
+                            match dgram_video_tx.try_send((frame.header, frame.payload)) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(item)) => {
+                                    let _ = dgram_video_tx.send(item).await;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {}
+                            }
+                        }
+                    }
+                    Ok(DatagramKind::VideoFeedback) => {
+                        if let Ok(fb) = VideoFeedbackDatagram::decode(&dgram) {
+                            let has_pending = {
+                                let mut sender =
+                                    dgram_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = sender.on_feedback(&fb, Instant::now(), dgram_conn.rtt());
+                                sender.next_send_deadline().is_some()
+                            };
+                            if has_pending {
+                                dgram_pacer_notify.notify_one();
+                            }
+                        }
+                    }
                     Err(_) => {}
+                }
+            }
+        });
+
+        // Background `vela-rtc` Micro-Burst pacer loop: sleeps completely idle (0 wakeups) on LAN
+        // `StreamPerFrame` sessions, waking only when `VelaRtc` enqueues video shards or urgent NACKs.
+        let pacer_conn = conn.clone();
+        let pacer_sender = rtc_sender.clone();
+        let pacer_notify = rtc_pacer_notify.clone();
+        let pacer_delay_ms = rtc_pacer_queue_delay_ms.clone();
+        let pacer_cwnd_floor = rtc_cwnd_floor.clone();
+        let rtc_pacer_handle = tokio::spawn(async move {
+            loop {
+                if pacer_conn.is_closed() {
+                    pacer_delay_ms.store(0, Ordering::Relaxed);
+                    pacer_cwnd_floor.store(0, Ordering::Relaxed);
+                    break;
+                }
+                let (active_rtc, pacing_bps) = {
+                    let sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
+                        sender.pacer_rate_bps(),
+                    )
+                };
+                pacer_cwnd_floor.store(
+                    if active_rtc {
+                        compute_rtc_cwnd_floor_bytes(pacing_bps, pacer_conn.rtt())
+                    } else {
+                        0
+                    },
+                    Ordering::Relaxed,
+                );
+                // Protect `FastInput (0x15)` / `CursorPosition (0x16)` / `VideoFeedback (0x18)`
+                // AND prevent `noq-proto` 12 KB bursts inside QUIC's raw FIFO datagram buffer.
+                let queue_cap = compute_video_datagram_queue_cap_bytes(pacer_conn.cwnd_bytes());
+                let min_free = QUIC_DATAGRAM_BUFFER_BYTES.saturating_sub(queue_cap);
+                let free_space = pacer_conn.datagram_send_buffer_space();
+                if free_space < min_free {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    continue;
+                }
+                let max_batch =
+                    ((free_space - min_free) / vela_protocol::RTC_MAX_DATAGRAM_BYTES).clamp(1, 8);
+                let (ready_dgrams, next_deadline, queued_delay_ms) = {
+                    let mut sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    let mut batch = Vec::new();
+                    while batch.len() < max_batch {
+                        match sender.poll_next_datagram(now) {
+                            Ok(Some(dg)) => batch.push(dg),
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    let deadline = sender.next_send_deadline();
+                    let delay_ms = sender.pacer_queue_delay_ms();
+                    (batch, deadline, delay_ms)
+                };
+                pacer_delay_ms.store(queued_delay_ms, Ordering::Relaxed);
+
+                for dg in ready_dgrams {
+                    if pacer_conn.send_datagram(dg).is_err() && pacer_conn.is_closed() {
+                        return;
+                    }
+                }
+
+                match next_deadline {
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if deadline <= now {
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::select! {
+                                _ = pacer_notify.notified() => {}
+                                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                            }
+                        }
+                    }
+                    None => {
+                        pacer_notify.notified().await;
+                    }
+                }
+            }
+        });
+
+        // Background `vela-rtc` receiver feedback timer: sleeps completely idle until `0x17` shards
+        // arrive, then drives periodic NACK/PLI/TWCC timers even during sender pauses or tail loss.
+        let fb_conn = conn.clone();
+        let fb_receiver = rtc_receiver.clone();
+        let fb_notify = rtc_feedback_notify;
+        let fb_last_shard = rtc_last_shard_at.clone();
+        let rtc_feedback_handle = tokio::spawn(async move {
+            loop {
+                if fb_conn.is_closed() {
+                    break;
+                }
+                let is_active = fb_last_shard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+                if !is_active {
+                    fb_notify.notified().await;
+                    continue;
+                }
+                tokio::select! {
+                    _ = fb_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                if fb_conn.is_closed() {
+                    break;
+                }
+                let fb_dgram = {
+                    let mut rx = fb_receiver.lock().unwrap_or_else(|e| e.into_inner());
+                    rx.poll_feedback_datagram(Instant::now(), fb_conn.rtt())
+                        .ok()
+                        .flatten()
+                };
+                if let Some(fb) = fb_dgram {
+                    let _ = fb_conn.send_datagram(fb);
                 }
             }
         });
@@ -2769,8 +3992,8 @@ impl VelaSession {
             ctrl_recv: Mutex::new(ControlFrameReader::new(ctrl_recv)),
             fast_input_send: Mutex::new(None),
             cursor_send: Mutex::new(None),
-            fast_input_dgram_seq: AtomicU32::new(1),
-            cursor_dgram_seq: AtomicU32::new(1),
+            fast_input_dgram_seq: std::sync::Mutex::new(1),
+            cursor_dgram_seq: std::sync::Mutex::new(1),
             last_stylus_flags: std::sync::Mutex::new(None),
             last_gamepad_buttons: std::sync::Mutex::new([None; GAMEPAD_MAX_SLOTS as usize]),
             last_cursor_state: std::sync::Mutex::new(None),
@@ -2793,9 +4016,20 @@ impl VelaSession {
             cursor_rx: Mutex::new(cursor_rx),
             asset_rx: Mutex::new(asset_rx),
             client_audio_rx: Mutex::new(client_audio_rx),
+            rtc_caps_rx: Mutex::new(rtc_caps_rx),
             file_authorizer: std::sync::Mutex::new(None),
+            rtc_peer_capable,
+            rtc_sender,
+            rtc_receiver,
+            rtc_pacer_notify,
+            rtc_pacer_queue_delay_ms,
+            rtc_cwnd_floor,
+            rtc_last_shard_at,
+            rtc_quic_loss_state: std::sync::Mutex::new((0, 0, 0.0, Instant::now())),
             demux_task: demux_handle.abort_handle(),
             dgram_task: dgram_handle.abort_handle(),
+            rtc_pacer_task: rtc_pacer_handle.abort_handle(),
+            rtc_feedback_task: rtc_feedback_handle.abort_handle(),
             usb_eof_task: None,
             _usb_bridge: None,
         }
@@ -2824,13 +4058,28 @@ impl VelaSession {
     /// Returns strictly monotonic cumulative `(lost_packets, sent_packets, congestion_events)`
     /// from QUIC stats (preserving congestion continuity across `iroh` Relay <-> Direct switches).
     pub fn connection_stats_snapshot(&self) -> (u64, u64, u64) {
-        let (lost, sent, path_addr, raw_congestion) = self.conn.stats_snapshot_with_path();
+        let s = self.connection_abr_stats_snapshot();
+        (s.lost_packets, s.sent_packets, s.congestion_events)
+    }
+
+    /// Returns live QUIC path & throughput counters (`lost_packets`, `sent_packets`,
+    /// monotonic `congestion_events`, live `cwnd_bytes`, and cumulative `sent_bytes`) for ABR
+    /// CWND headroom capping and app-limited guards.
+    pub fn connection_abr_stats_snapshot(&self) -> ConnectionStatsSnapshot {
+        let (lost, sent, path_addr, raw_congestion, cwnd_bytes, sent_bytes) =
+            self.conn.abr_stats_snapshot_with_path();
         let monotonic_congestion = self
             .congestion_tracker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .observe_path(path_addr, raw_congestion);
-        (lost, sent, monotonic_congestion)
+        ConnectionStatsSnapshot {
+            lost_packets: lost,
+            sent_packets: sent,
+            congestion_events: monotonic_congestion,
+            cwnd_bytes,
+            sent_bytes,
+        }
     }
 
     /// Returns the cryptographically verified peer identity (`"tls:<64hex>"` or `"p2p:<id>"`).
@@ -2853,10 +4102,243 @@ impl VelaSession {
         self.conn.is_p2p_direct()
     }
 
+    /// Builds the local `ControlMessage::RtcMediaCapabilities` advertisement for `vela-rtc`
+    /// negotiation (`version = 1`, `max_datagram_bytes = 1080`, XOR + GF(2^8) RS FEC).
+    pub fn local_rtc_capabilities() -> ControlMessage {
+        Self::local_rtc_capabilities_header().into_control_message()
+    }
+
+    /// Builds the local `UniStreamKind::RtcCapabilities` (`0x09`) header for backward-compatible
+    /// `vela-rtc` capability advertisement that legacy v0.6/v0.7 peers safely ignore.
+    pub fn local_rtc_capabilities_header() -> RtcCapabilitiesHeader {
+        RtcCapabilitiesHeader {
+            version: RTC_PROTOCOL_VERSION,
+            max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+            fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+            adaptive_enabled: true,
+        }
+    }
+
+    /// Advertises `vela-rtc` media capabilities over a dedicated `UniStreamKind::RtcCapabilities`
+    /// (`0x09`) uni-stream instead of Stream-0 `ControlMessage::RtcMediaCapabilities` (`59`).
+    ///
+    /// Legacy v0.6/v0.7 peers that do not recognize `0x09` safely reply with `STOP_SENDING(0)` on
+    /// this uni-stream without tearing down Stream 0 or disconnecting the QUIC session across
+    /// Direct QUIC, USB-C, and `iroh` P2P.
+    pub async fn send_rtc_capabilities_stream(
+        &self,
+        caps: RtcCapabilitiesHeader,
+    ) -> Result<(), TransportError> {
+        let mut buf = BytesMut::with_capacity(1 + RtcCapabilitiesHeader::WIRE_LEN);
+        caps.encode(&mut buf);
+        let mut uni = self.conn.open_uni().await?;
+        uni.set_priority(i32::MAX - 2);
+        if let Err(err) = uni.write_all(&buf).await {
+            if !self.conn.is_closed() {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        uni.finish();
+        Ok(())
+    }
+
+    /// Receives the next peer `vela-rtc` capability advertisement delivered over
+    /// `UniStreamKind::RtcCapabilities` (`0x09`).
+    pub async fn recv_rtc_capabilities(&self) -> Result<RtcCapabilitiesHeader, TransportError> {
+        self.rtc_caps_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(TransportError::Closed)
+    }
+
+    /// Records the remote peer's advertised `vela-rtc` media capabilities.
+    /// Legacy peers that never send `RtcMediaCapabilities` remain pinned to zero-tax `StreamPerFrame`.
+    pub fn set_peer_rtc_capabilities(
+        &self,
+        version: u16,
+        max_datagram_bytes: u16,
+        fec_schemes: u8,
+        adaptive_enabled: bool,
+    ) {
+        let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+        sender.set_peer_capabilities(version, max_datagram_bytes, fec_schemes, adaptive_enabled);
+        self.rtc_peer_capable
+            .store(sender.router().is_peer_rtc_capable(), Ordering::Release);
+    }
+
+    /// Returns `true` once the remote peer has advertised compatible `vela-rtc` capabilities
+    /// (via `0x09` `UniStreamKind::RtcCapabilities` or Stream-0 `RtcMediaCapabilities`).
+    pub fn is_rtc_peer_capable(&self) -> bool {
+        self.rtc_peer_capable.load(Ordering::Acquire)
+    }
+
+    /// Overrides the `vela-rtc` path routing policy (`Auto`, `ForceStream`, `ForceRtcIfNegotiated`).
+    pub fn set_rtc_routing_policy(&self, policy: rtc::RtcRoutingPolicy) {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_routing_policy(policy);
+    }
+
+    /// Updates the unified maximum bitrate & frame-rate caps across BOTH `StreamPerFrame` and
+    /// `VelaRtc` (preserving any active `ultra_low_rtt_floor_kbps` boost) and returns the
+    /// effective `(max_kbps, max_fps)`.
+    pub fn set_abr_caps(&self, max_kbps: u32, max_fps: u8) -> (u32, u8) {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_target_caps(max_kbps, max_fps)
+    }
+
+    /// Sets or clears the unified ultra-low-RTT / USB-C bitrate ceiling floor (e.g. `45_000` kbps)
+    /// across both `StreamPerFrame` and `VelaRtc`, returning the effective `(max_kbps, max_fps)`.
+    pub fn set_abr_ultra_low_rtt_floor_kbps(&self, floor_kbps: u32) -> (u32, u8) {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_ultra_low_rtt_floor_kbps(floor_kbps)
+    }
+
+    /// Returns the unified `(max_kbps, max_fps)` caps currently active on this session.
+    pub fn abr_caps(&self) -> (u32, u8) {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .target_caps()
+    }
+
+    /// Feeds a periodic QUIC stats sample into the unified rate controller.
+    /// In `VelaRtc` mode this is a guaranteed no-op returning GCC's authoritative media action.
+    pub fn on_stream_abr_sample(
+        &self,
+        sample: TransportStatsSample,
+        ref_stalled: bool,
+    ) -> AbrAction {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_stream_sample(Instant::now(), sample, ref_stalled)
+    }
+
+    /// Returns the single authoritative `AbrAction` for whichever transport mode is currently active.
+    pub fn current_abr_action(&self) -> AbrAction {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_abr_action()
+    }
+
+    /// Explicitly seeds the unified rate controller and pacer to `(kbps, fps)` immediately.
+    pub fn seed_abr_rate(&self, kbps: u32, fps: u8) {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .seed_rate(kbps, fps, Instant::now());
+    }
+
+    /// Compatibility alias forwarding to [`Self::set_abr_caps`].
+    pub fn set_rtc_target_caps(&self, max_kbps: u32, max_fps: u8) {
+        let _ = self.set_abr_caps(max_kbps, max_fps);
+    }
+
+    /// Compatibility alias forwarding to [`Self::seed_abr_rate`].
+    pub fn seed_rtc_rate(&self, kbps: u32, fps: u8) {
+        self.seed_abr_rate(kbps, fps);
+    }
+
+    /// Returns the currently active video transport mode (`StreamPerFrame` vs `VelaRtc`).
+    pub fn video_transport_mode(&self) -> rtc::VideoTransportMode {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .video_transport_mode()
+    }
+
+    /// Returns the most recent `AbrAction` produced by `vela-rtc` GCC ABR 3.0 feedback, if any.
+    pub fn latest_rtc_abr_action(&self) -> Option<AbrAction> {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_abr_action()
+    }
+
+    /// Returns live receiver-side `vela-rtc` FEC/NACK reassembler statistics.
+    pub fn rtc_receiver_stats(&self) -> rtc::ReassemblerStats {
+        self.rtc_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats()
+    }
+
+    /// Returns live sender-side `vela-rtc` telemetry (mode switches, FEC/retransmit counts, GCC).
+    pub fn rtc_sender_telemetry(&self) -> rtc::RtcSenderTelemetry {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .telemetry()
+    }
+
+    fn sample_quic_loss_rate(&self, now: Instant) -> f64 {
+        let (lost, sent, _, _) = self.conn.stats_snapshot_with_path();
+        let mut state = self
+            .rtc_quic_loss_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Ignore cold-start handshake/initial-IDR burst noise before 256 packets have flown.
+        if sent < 256 {
+            state.0 = lost;
+            state.1 = sent;
+            state.2 = 0.0;
+            state.3 = now;
+            return 0.0;
+        }
+        let delta_sent = sent.saturating_sub(state.1);
+        let delta_lost = lost.saturating_sub(state.0);
+        if delta_sent >= 64 {
+            let denom = delta_sent.max(delta_lost) as f64;
+            let raw = (delta_lost as f64 / denom).clamp(0.0, 1.0);
+            state.0 = lost;
+            state.1 = sent;
+            state.3 = now;
+            let smoothed = state.2 + (raw - state.2) * 0.35;
+            state.2 = if smoothed < 1e-4 { 0.0 } else { smoothed };
+        } else if delta_lost == 0
+            && now.saturating_duration_since(state.3) >= Duration::from_secs(1)
+        {
+            // Decay stale loss toward zero during quiet/static desktop periods so a transient
+            // startup blip never stays frozen long enough to trip sustained-loss timers.
+            state.2 *= 0.5;
+            if state.2 < 1e-4 {
+                state.2 = 0.0;
+            }
+            state.3 = now;
+        }
+        state.2
+    }
+
     /// Rebinds the underlying client UDP socket (direct QUIC) or notifies `iroh` of a network
-    /// interface transition (Wi-Fi <-> 5G cellular roaming) for seamless QUIC migration.
+    /// interface transition (Wi-Fi <-> 5G cellular roaming) for seamless QUIC migration, and
+    /// re-anchors `vela-rtc` pacer, NACK ring, GCC trendline, router hysteresis, and reassembler.
     pub async fn rebind_network(&self) -> Result<(), TransportError> {
-        self.conn.rebind_network().await
+        let res = self.conn.rebind_network().await;
+        let now = Instant::now();
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_on_roam(now);
+        self.rtc_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_on_roam(now);
+        let (lost, sent, _, _) = self.conn.stats_snapshot_with_path();
+        *self
+            .rtc_quic_loss_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (lost, sent, 0.0, now);
+        res
     }
 
     /// Installs an authorization callback invoked by `accept_file_stream` with
@@ -2927,16 +4409,62 @@ impl VelaSession {
         }
     }
 
-    /// Sends one encoded video frame on its own QUIC unidirectional stream with GOP-epoch fencing.
-    /// Opens the QUIC uni-stream in call order before spawning the async payload write so stream IDs
-    /// never invert across Tokio workers, and fires at most one stall/IDR signal per GOP so a brief
-    /// Wi-Fi hiccup cannot trigger cascading bitrate crashes.
+    /// Sends one encoded video frame either via the path-adaptive `vela-rtc` FEC+pacer datagram
+    /// engine (when peer negotiated `RtcMediaCapabilities` and WAN/5G routing is active) or via the
+    /// zero-tax QUIC Stream-per-Frame path with GOP-epoch fencing. Returns `Ok(true)` when a PLI
+    /// or reference-frame stall requests a fresh keyframe for the active GOP.
     pub async fn send_video_frame(
         &self,
         header: VideoFrameHeader,
         payload: Bytes,
     ) -> Result<bool, TransportError> {
+        if self.rtc_peer_capable.load(Ordering::Acquire) {
+            let now = Instant::now();
+            let rtt = self.conn.rtt();
+            let conn_max_dgram = self.conn.max_datagram_size();
+            let quic_loss_rate = self.sample_quic_loss_rate(now);
+            let (rtc_result, pacer_delay_ms, cwnd_floor, entered_rtc) = {
+                let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_mode = sender.video_transport_mode();
+                let mode =
+                    sender.evaluate_mode_with_seed(now, rtt, quic_loss_rate, conn_max_dgram, None);
+                let entered = prev_mode == rtc::VideoTransportMode::StreamPerFrame
+                    && mode == rtc::VideoTransportMode::VelaRtc;
+                if mode == rtc::VideoTransportMode::VelaRtc {
+                    let res = sender.enqueue_video_frame(&header, &payload, now);
+                    let floor = compute_rtc_cwnd_floor_bytes(sender.pacer_rate_bps(), rtt);
+                    (Some(res), sender.pacer_queue_delay_ms(), floor, entered)
+                } else {
+                    (None, 0, 0, false)
+                }
+            };
+            self.rtc_pacer_queue_delay_ms
+                .store(pacer_delay_ms, Ordering::Relaxed);
+            self.rtc_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
+            if entered_rtc {
+                let mut state = self.send_video_state.lock().await;
+                state.abort_all_for_rtc_handoff();
+            }
+            if let Some(res) = rtc_result {
+                let mut needs_idr = res?;
+                if entered_rtc && !header.is_keyframe() {
+                    needs_idr = true;
+                }
+                self.rtc_pacer_notify.notify_one();
+                return Ok(needs_idr);
+            }
+        } else {
+            self.rtc_pacer_queue_delay_ms.store(0, Ordering::Relaxed);
+            self.rtc_cwnd_floor.store(0, Ordering::Relaxed);
+        }
         self.send_video_frame_inner(header, payload, None).await
+    }
+
+    /// Lock-free (~1ns atomic load) queued `VelaRtc` pacer delay in milliseconds (`0` on LAN
+    /// `StreamPerFrame` sessions) so host capture ingress can skip raw frames before encoding
+    /// when a constrained 5G/WAN pacer builds backlog without ever breaking HEVC reference chains.
+    pub fn rtc_pacer_queue_delay_ms(&self) -> u32 {
+        self.rtc_pacer_queue_delay_ms.load(Ordering::Relaxed)
     }
 
     async fn send_video_frame_inner(
@@ -3441,16 +4969,18 @@ impl VelaSession {
     }
 
     /// Sends a fixed 24-byte `FastInputPacket`:
-    /// - Coalesced high-rate `PointerMove`, `PointerDelta`, steady-state `Stylus` motion, and
+    /// - Idempotent high-rate `PointerMove` (absolute), steady-state `Stylus` motion, and
     ///   steady-button analog `GamepadState` motion use sequence-numbered QUIC unreliable datagrams
     ///   when supported by the peer (zero head-of-line blocking at 120Hz+), falling back gracefully
     ///   to the reliable `0x05` uni-stream.
-    /// - Stylus contact/button flag transitions, `Scroll` events, and `GamepadState` button-mask
-    ///   transitions or `GAMEPAD_FLAG_RELIABLE_EDGE` packets stay on the reliable `0x05` uni-stream
-    ///   so button/contact/phase edges and neutral resets are never dropped.
+    /// - Cumulative `PointerDelta` (relative trackpad/mouse motion), stylus contact/button flag
+    ///   transitions, `Scroll` events, and `GamepadState` button-mask transitions or
+    ///   `GAMEPAD_FLAG_RELIABLE_EDGE` packets stay on the reliable `0x05` uni-stream so relative
+    ///   motion is never silently dropped under packet loss or reordering (which would permanently
+    ///   desync local cursor prediction from the host OS cursor) and button/contact edges are intact.
     pub async fn send_fast_input(&self, pkt: FastInputPacket) -> Result<(), TransportError> {
         let use_datagram = match pkt.op_kind() {
-            Ok(FastInputOp::PointerMove) | Ok(FastInputOp::PointerDelta) => true,
+            Ok(FastInputOp::PointerMove) => true,
             Ok(FastInputOp::Stylus) => {
                 let mut guard = self
                     .last_stylus_flags
@@ -3479,16 +5009,31 @@ impl VelaSession {
                 .conn
                 .max_datagram_size()
                 .is_some_and(|max| max >= FastInputDatagram::WIRE_LEN)
+            && self.conn.datagram_send_buffer_space() >= FastInputDatagram::WIRE_LEN
         {
-            let seq = self.fast_input_dgram_seq.fetch_add(1, Ordering::Relaxed);
-            let dg = FastInputDatagram { seq, packet: pkt };
-            let mut wire = [0u8; FastInputDatagram::WIRE_LEN];
-            dg.encode(&mut wire);
-            if self
-                .conn
-                .send_datagram(Bytes::copy_from_slice(&wire))
-                .is_ok()
-            {
+            // Serialize sequence assignment + datagram enqueue synchronously so concurrent callers
+            // can never invert `0x15` wire sequence numbers or have newer motion rejected as stale.
+            let sent_via_dgram = {
+                let mut seq_guard = self
+                    .fast_input_dgram_seq
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let seq = *seq_guard;
+                let dg = FastInputDatagram { seq, packet: pkt };
+                let mut wire = [0u8; FastInputDatagram::WIRE_LEN];
+                dg.encode(&mut wire);
+                if self
+                    .conn
+                    .send_datagram(Bytes::copy_from_slice(&wire))
+                    .is_ok()
+                {
+                    *seq_guard = seq.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if sent_via_dgram {
                 return Ok(());
             }
         }
@@ -3537,22 +5082,39 @@ impl VelaSession {
         }
         hdr.img_len = png.len() as u32;
 
-        // Pure position-only motion (same visibility & shape_hash, no PNG) travels over
-        // sequence-numbered QUIC datagrams for zero HOL blocking; PNG shapes and visibility/shape
-        // transitions stay on the reliable `0x06` uni-stream so edges are never lost.
+        // Pure position-only motion (same visibility, in_bounds & shape_hash, changed coordinates,
+        // no PNG) travels over sequence-numbered QUIC datagrams for zero HOL blocking. PNG shapes,
+        // visibility/in_bounds/shape transitions, AND identical-coordinate settle anchors (emitted
+        // once after pointer motion stops) travel over the reliable `0x06` uni-stream so dropped
+        // tail `0x16` datagrams can never leave the client cursor stuck behind the host OS cursor.
+        // Note: `input_echo_seq` is intentionally excluded from `next_state` so settle anchors
+        // always stay reliable on `0x06`.
+        let next_state = (
+            hdr.visible,
+            hdr.in_bounds || hdr.visible,
+            hdr.shape_hash,
+            hdr.x_norm.to_bits(),
+            hdr.y_norm.to_bits(),
+        );
         let use_datagram = if png.is_empty() {
             let mut st = self
                 .last_cursor_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let steady_pos = *st == Some((hdr.visible, hdr.shape_hash));
-            *st = Some((hdr.visible, hdr.shape_hash));
-            steady_pos
+            let steady_motion =
+                st.is_some_and(|(prev_vis, prev_in_bounds, prev_hash, prev_x, prev_y)| {
+                    prev_vis == next_state.0
+                        && prev_in_bounds == next_state.1
+                        && prev_hash == next_state.2
+                        && (prev_x != next_state.3 || prev_y != next_state.4)
+                });
+            *st = Some(next_state);
+            steady_motion
         } else {
             *self
                 .last_cursor_state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some((hdr.visible, hdr.shape_hash));
+                .unwrap_or_else(|e| e.into_inner()) = Some(next_state);
             false
         };
 
@@ -3561,16 +5123,31 @@ impl VelaSession {
                 .conn
                 .max_datagram_size()
                 .is_some_and(|max| max >= CursorPositionDatagram::WIRE_LEN)
+            && self.conn.datagram_send_buffer_space() >= CursorPositionDatagram::WIRE_LEN
         {
-            let seq = self.cursor_dgram_seq.fetch_add(1, Ordering::Relaxed);
-            let dg = CursorPositionDatagram { seq, header: hdr };
-            let mut wire = [0u8; CursorPositionDatagram::WIRE_LEN];
-            dg.encode(&mut wire);
-            if self
-                .conn
-                .send_datagram(Bytes::copy_from_slice(&wire))
-                .is_ok()
-            {
+            // Serialize sequence assignment + datagram enqueue synchronously so concurrent callers
+            // never invert `0x16` cursor sequence numbers.
+            let sent_via_dgram = {
+                let mut seq_guard = self
+                    .cursor_dgram_seq
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let seq = *seq_guard;
+                let dg = CursorPositionDatagram { seq, header: hdr };
+                let mut wire = [0u8; CursorPositionDatagram::WIRE_LEN];
+                dg.encode(&mut wire);
+                if self
+                    .conn
+                    .send_datagram(Bytes::copy_from_slice(&wire))
+                    .is_ok()
+                {
+                    *seq_guard = seq.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if sent_via_dgram {
                 return Ok(());
             }
         }
@@ -3606,9 +5183,28 @@ impl VelaSession {
             .ok_or(TransportError::Closed)
     }
 
+    fn active_video_reorder_timeout(&self) -> Duration {
+        let rtc_rx_active = self
+            .rtc_last_shard_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if rtc_rx_active || self.video_transport_mode() == rtc::VideoTransportMode::VelaRtc {
+            let jitter = self
+                .rtc_receiver
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .estimated_jitter();
+            compute_rtc_video_reorder_timeout(self.conn.rtt(), jitter)
+        } else {
+            compute_video_reorder_timeout(self.conn.rtt())
+        }
+    }
+
     /// Receives the next valid media frame (AudioFrame with strict priority even ahead of buffered
     /// video bursts, VideoFrame through `VideoReorderBuffer` with 0ms disposable-drop skip + dynamic
-    /// RTT-scaled gap timeout `[80ms, 200ms]`, or StillFrame) from the concurrent uni-stream demuxer.
+    /// RTT-scaled gap timeout `[80ms, 200ms]` for `StreamPerFrame` or `[120ms, 380ms]` for
+    /// `vela-rtc` so 1-RTT NACK lands on 240ms WAN, or StillFrame) from the concurrent demuxer.
     pub async fn recv_media(&self) -> Result<ReceivedMedia, TransportError> {
         let mut rx_guard = self.media_rx.lock().await;
         let rx = &mut *rx_guard;
@@ -3622,7 +5218,7 @@ impl VelaSession {
             }
         }
 
-        let reorder_timeout = compute_video_reorder_timeout(self.conn.rtt());
+        let reorder_timeout = self.active_video_reorder_timeout();
         // Fast path: drain any already-buffered consecutive or timed-out video frame immediately.
         {
             let mut order = self.recv_video_order.lock().await;
@@ -3637,7 +5233,7 @@ impl VelaSession {
         }
 
         loop {
-            let reorder_timeout = compute_video_reorder_timeout(self.conn.rtt());
+            let reorder_timeout = self.active_video_reorder_timeout();
             let gap_deadline = self
                 .recv_video_order
                 .lock()
@@ -3645,11 +5241,12 @@ impl VelaSession {
                 .next_gap_deadline_with(reorder_timeout);
             if !rx.audio_open && !rx.video_open && !rx.still_open {
                 // Flush any remaining buffered video frame before reporting Closed.
-                if let Some((header, payload)) =
-                    self.recv_video_order.lock().await.pop_timed_out_with(
-                        Instant::now() + VIDEO_REORDER_TIMEOUT_MAX,
-                        VIDEO_REORDER_TIMEOUT_MAX,
-                    )
+                let flush_timeout = reorder_timeout.max(RTC_VIDEO_REORDER_TIMEOUT_MAX);
+                if let Some((header, payload)) = self
+                    .recv_video_order
+                    .lock()
+                    .await
+                    .pop_timed_out_with(Instant::now() + flush_timeout, flush_timeout)
                 {
                     return Ok(ReceivedMedia::Video { header, payload });
                 }
@@ -4526,6 +6123,8 @@ mod tests {
                         y_norm: 0.6,
                         shape_hash: 0x1122_3344_5566_7788,
                         img_len: 8,
+                        in_bounds: true,
+                        input_echo_seq: 0,
                     },
                     Bytes::from_static(b"\x89PNGDATA"),
                 )
@@ -4544,6 +6143,8 @@ mod tests {
                         y_norm: 0.65,
                         shape_hash: 0x1122_3344_5566_7788,
                         img_len: 0,
+                        in_bounds: true,
+                        input_echo_seq: 0,
                     },
                     Bytes::new(),
                 )
@@ -5011,6 +6612,7 @@ mod tests {
             ctrl_recv,
             None,
             Some(verified_peer_id),
+            Arc::new(AtomicU64::new(0)),
         ))
     }
 
@@ -5700,6 +7302,7 @@ mod tests {
                     sent_packets_delta: 200,
                     lost_packets_delta: 0,
                     congestion_events_delta: 0,
+                    ..Default::default()
                 },
                 false,
             );
@@ -5718,6 +7321,7 @@ mod tests {
                     sent_packets_delta: 150,
                     lost_packets_delta: 6, // 4% packet loss
                     congestion_events_delta: 2,
+                    ..Default::default()
                 },
                 false,
             );
@@ -5746,6 +7350,7 @@ mod tests {
                     sent_packets_delta: 180,
                     lost_packets_delta: 0,
                     congestion_events_delta: 0,
+                    ..Default::default()
                 },
                 false,
             );
@@ -6462,6 +8067,8 @@ mod tests {
                         y_norm: 0.5,
                         shape_hash: i,
                         img_len: 4,
+                        in_bounds: true,
+                        input_echo_seq: 0,
                     },
                     Bytes::from_static(b"\x89PNG"),
                 )
@@ -6482,6 +8089,8 @@ mod tests {
                     y_norm: 0.25,
                     shape_hash: 0xDEAD_BEEF,
                     img_len: 4,
+                    in_bounds: true,
+                    input_echo_seq: 0,
                 },
                 Bytes::from_static(b"LIVE"),
             )
@@ -6971,6 +8580,7 @@ mod tests {
                             lost_packets_delta: cur.0.saturating_sub(prev_stats.0),
                             sent_packets_delta: cur.1.saturating_sub(prev_stats.1),
                             congestion_events_delta: cur.2.saturating_sub(prev_stats.2),
+                            ..Default::default()
                         },
                         stalled,
                     );
@@ -7450,7 +9060,12 @@ mod tests {
             "test session must negotiate QUIC datagrams"
         );
 
-        let dgram_seq = || client.fast_input_dgram_seq.load(Ordering::Relaxed);
+        let dgram_seq = || {
+            *client
+                .fast_input_dgram_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
         let base_seq = dgram_seq();
 
         // 1. First packet for slot 0 -> reliable uni-stream (no prior button baseline)
@@ -7602,6 +9217,120 @@ mod tests {
             .unwrap();
         assert_eq!(dgram_seq(), base_seq + 2);
         assert_eq!(ack_rx.recv().await.unwrap(), s7);
+
+        client.close();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pointer_delta_uses_reliable_uni_stream_while_pointer_move_uses_datagram() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let (ack_tx, mut ack_rx) = mpsc::channel::<FastInputPacket>(8);
+        let server_task = tokio::spawn(async move {
+            let session = server.accept().await.expect("accept session");
+            let _ = session.recv_control().await.expect("recv ping");
+            for _ in 0..3 {
+                let pkt = tokio::time::timeout(Duration::from_secs(3), session.recv_fast_input())
+                    .await
+                    .expect("pointer fast input timeout")
+                    .expect("recv pointer fast input");
+                ack_tx.send(pkt).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("client connect");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 102 })
+            .await
+            .unwrap();
+        assert!(
+            client
+                .conn
+                .max_datagram_size()
+                .is_some_and(|m| m >= FastInputDatagram::WIRE_LEN),
+            "test session must negotiate QUIC datagrams"
+        );
+
+        let dgram_seq = || {
+            *client
+                .fast_input_dgram_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        let base_seq = dgram_seq();
+
+        // 1. Cumulative relative PointerDelta must stay on reliable 0x05 uni-stream
+        let delta_a = FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: 0,
+            aux: 0,
+            f0: 12.5,
+            f1: -8.25,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        client.send_fast_input(delta_a).await.unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq,
+            "cumulative PointerDelta must not use unreliable FastInputDatagram"
+        );
+        let rx_a = ack_rx.recv().await.unwrap();
+        assert_eq!(rx_a.op_kind().unwrap(), FastInputOp::PointerDelta);
+        assert_eq!(rx_a.f0, 12.5);
+        assert_eq!(rx_a.f1, -8.25);
+
+        // 2. Subsequent PointerDelta also stays ordered & reliable
+        let delta_b = FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: 0,
+            aux: 0,
+            f0: -3.5,
+            f1: 19.0,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        client.send_fast_input(delta_b).await.unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq,
+            "every cumulative PointerDelta must stay on reliable 0x05 uni-stream"
+        );
+        let rx_b = ack_rx.recv().await.unwrap();
+        assert_eq!(rx_b.op_kind().unwrap(), FastInputOp::PointerDelta);
+        assert_eq!(rx_b.f0, -3.5);
+        assert_eq!(rx_b.f1, 19.0);
+
+        // 3. Idempotent absolute PointerMove still uses unreliable FastInputDatagram
+        let abs_move = FastInputPacket {
+            op: FastInputOp::PointerMove as u8,
+            flags: 0,
+            aux: 0,
+            f0: 0.42,
+            f1: 0.68,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        client.send_fast_input(abs_move).await.unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq + 1,
+            "idempotent absolute PointerMove should keep using FastInputDatagram"
+        );
+        let rx_c = ack_rx.recv().await.unwrap();
+        assert_eq!(rx_c.op_kind().unwrap(), FastInputOp::PointerMove);
+        assert_eq!(rx_c.f0, 0.42);
+        assert_eq!(rx_c.f1, 0.68);
 
         client.close();
         server_task.await.unwrap();
@@ -8100,5 +9829,1415 @@ mod tests {
         );
         drop(server);
         rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn send_video_state_high_rtt_150ms_and_240ms_p_frame_retransmit_no_false_idr_storm() {
+        // Formula sanity across LAN, 5G, and intercontinental WAN RTTs:
+        assert_eq!(
+            compute_ref_frame_stall_budget_ms(Duration::from_millis(2)),
+            200
+        );
+        assert_eq!(
+            compute_ref_frame_stall_budget_ms(Duration::from_millis(20)),
+            200
+        );
+        assert_eq!(
+            compute_ref_frame_stall_budget_ms(Duration::from_millis(60)),
+            240
+        );
+        assert_eq!(
+            compute_ref_frame_stall_budget_ms(Duration::from_millis(150)),
+            510
+        );
+        assert_eq!(
+            compute_ref_frame_stall_budget_ms(Duration::from_millis(240)),
+            780
+        );
+        assert_eq!(
+            compute_ref_frame_stall_budget_ms(Duration::from_millis(400)),
+            900
+        );
+
+        assert_eq!(
+            compute_disposable_frame_stall_budget_ms(Duration::from_millis(20)),
+            80
+        );
+        assert_eq!(
+            compute_disposable_frame_stall_budget_ms(Duration::from_millis(150)),
+            190
+        );
+        assert_eq!(
+            compute_disposable_frame_stall_budget_ms(Duration::from_millis(240)),
+            280
+        );
+
+        let make = |gop_id: u32, frame_id: u32, flags: u8| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: (gop_id as u64) * 1_000_000 + (frame_id as u64) * 16_667,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags,
+        };
+
+        // Case 1: 150ms RTT with 1 QUIC retransmit (~320ms in flight, > old 200ms REF_FRAME_STALL_MS
+        // but < 510ms adaptive budget) MUST NOT trigger needs_idr!
+        let mut state_150 = SendVideoState::default();
+        let t0 = Instant::now();
+        let rtt_150 = Duration::from_millis(150);
+        assert!(
+            !state_150
+                .prepare_frame(&make(1, 0, VIDEO_FLAG_KEYFRAME), t0, rtt_150)
+                .unwrap()
+                .1
+        );
+        let p_task_150 = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let p_abort_150 = p_task_150.abort_handle();
+        let disp_task_150 = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let disp_abort_150 = disp_task_150.abort_handle();
+        state_150.in_flight.push(InFlightStream {
+            gop_id: 1,
+            is_keyframe: false,
+            is_disposable: false,
+            payload_bytes: 16 * 1024,
+            started_at: t0,
+            abort_handle: p_abort_150.clone(),
+        });
+        state_150.in_flight.push(InFlightStream {
+            gop_id: 1,
+            is_keyframe: false,
+            is_disposable: true,
+            payload_bytes: 6 * 1024,
+            started_at: t0,
+            abort_handle: disp_abort_150.clone(),
+        });
+
+        // At 160ms (> 1 RTT), disposable frame must still be alive (< 190ms budget)
+        let (_, needs_idr_160) = state_150
+            .prepare_frame(&make(1, 2, 0), t0 + Duration::from_millis(160), rtt_150)
+            .unwrap();
+        assert!(!needs_idr_160);
+        tokio::task::yield_now().await;
+        assert!(
+            !disp_abort_150.is_finished(),
+            "disposable frame at 150ms RTT must survive 1 RTT (160ms < 190ms)"
+        );
+
+        // At 320ms (1 retransmit on 150ms RTT), reference P-frame must NOT trigger false IDR storm;
+        // disposable frame (> 190ms) is pruned cleanly.
+        let (_, needs_idr_320) = state_150
+            .prepare_frame(&make(1, 3, 0), t0 + Duration::from_millis(320), rtt_150)
+            .unwrap();
+        assert!(
+            !needs_idr_320,
+            "150ms RTT + 1 retransmit (320ms < 510ms) must NOT falsely flag needs_idr"
+        );
+        tokio::task::yield_now().await;
+        assert!(disp_abort_150.is_finished());
+
+        // Past 510ms budget (520ms), genuine stall triggers needs_idr once
+        let (_, needs_idr_520) = state_150
+            .prepare_frame(&make(1, 4, 0), t0 + Duration::from_millis(520), rtt_150)
+            .unwrap();
+        assert!(
+            needs_idr_520,
+            "stall past 510ms budget at 150ms RTT must flag needs_idr"
+        );
+        p_abort_150.abort();
+
+        // Case 2: 240ms RTT with 1 QUIC retransmit (~520ms in flight < 780ms budget) MUST NOT trigger needs_idr!
+        let mut state_240 = SendVideoState::default();
+        let rtt_240 = Duration::from_millis(240);
+        assert!(
+            !state_240
+                .prepare_frame(&make(1, 0, VIDEO_FLAG_KEYFRAME), t0, rtt_240)
+                .unwrap()
+                .1
+        );
+        let p_task_240 = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let p_abort_240 = p_task_240.abort_handle();
+        state_240.in_flight.push(InFlightStream {
+            gop_id: 1,
+            is_keyframe: false,
+            is_disposable: false,
+            payload_bytes: 16 * 1024,
+            started_at: t0,
+            abort_handle: p_abort_240.clone(),
+        });
+        for elapsed_ms in [250u64, 480, 540, 750] {
+            let (_, needs_idr) = state_240
+                .prepare_frame(
+                    &make(1, 2, 0),
+                    t0 + Duration::from_millis(elapsed_ms),
+                    rtt_240,
+                )
+                .unwrap();
+            assert!(
+                !needs_idr,
+                "240ms RTT P-frame at {elapsed_ms}ms (< 780ms budget) must NOT trigger false needs_idr"
+            );
+        }
+        let (_, stalled_240) = state_240
+            .prepare_frame(&make(1, 3, 0), t0 + Duration::from_millis(800), rtt_240)
+            .unwrap();
+        assert!(
+            stalled_240,
+            "stall past 780ms budget at 240ms RTT must flag needs_idr"
+        );
+        p_abort_240.abort();
+    }
+
+    #[test]
+    fn transport_configs_preserve_1200b_floor_and_high_bdp_windows() {
+        let direct_dbg = format!("{:?}", build_transport_config());
+        assert!(direct_dbg.contains("initial_mtu: 1200"), "{direct_dbg}");
+        assert!(direct_dbg.contains("min_mtu: 1200"), "{direct_dbg}");
+        assert!(
+            direct_dbg.contains("mtu_discovery_config: None"),
+            "{direct_dbg}"
+        );
+        assert!(direct_dbg.contains("initial_rtt: 50ms"), "{direct_dbg}");
+        assert!(direct_dbg.contains("send_window: 16777216"), "{direct_dbg}");
+        assert!(
+            direct_dbg.contains("receive_window: 16777216"),
+            "{direct_dbg}"
+        );
+        assert!(
+            direct_dbg.contains("stream_receive_window: 8388608"),
+            "{direct_dbg}"
+        );
+        assert!(
+            direct_dbg.contains("datagram_receive_buffer_size: Some(1048576)"),
+            "{direct_dbg}"
+        );
+        assert!(
+            direct_dbg.contains("datagram_send_buffer_size: 1048576"),
+            "{direct_dbg}"
+        );
+
+        let p2p_dbg = format!("{:?}", p2p::build_p2p_transport_config());
+        assert!(p2p_dbg.contains("initial_mtu: 1200"), "{p2p_dbg}");
+        assert!(p2p_dbg.contains("min_mtu: 1200"), "{p2p_dbg}");
+        assert!(p2p_dbg.contains("mtu_discovery_config: None"), "{p2p_dbg}");
+        assert!(p2p_dbg.contains("initial_rtt: 50ms"), "{p2p_dbg}");
+        assert!(p2p_dbg.contains("send_window: 16777216"), "{p2p_dbg}");
+        assert!(p2p_dbg.contains("receive_window: 16777216"), "{p2p_dbg}");
+        assert!(
+            p2p_dbg.contains("stream_receive_window: 8388608"),
+            "{p2p_dbg}"
+        );
+        assert!(
+            p2p_dbg.contains("datagram_receive_buffer_size: Some(1048576)"),
+            "{p2p_dbg}"
+        );
+        assert!(
+            p2p_dbg.contains("datagram_send_buffer_size: 1048576"),
+            "{p2p_dbg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wan_150ms_1pct_quic_loopback_avoids_false_idr_storm_and_abr_collapse() {
+        use std::collections::VecDeque;
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let front_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let back_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let proxy_addr = front_sock.local_addr().unwrap();
+        let client_addr_slot: Arc<std::sync::Mutex<Option<SocketAddr>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        let (c2s_tx, mut c2s_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+        let (s2c_tx, mut s2c_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+
+        // 75ms each way = 150ms RTT + deterministic 1% packet drop after initial handshake (first 8 pkts clean).
+        let front_rx_sock = front_sock.clone();
+        let client_slot_w = client_addr_slot.clone();
+        let c2s_read_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, from)) = front_rx_sock.recv_from(&mut buf).await {
+                *client_slot_w.lock().unwrap_or_else(|e| e.into_inner()) = Some(from);
+                let _ = c2s_tx.send((
+                    Instant::now() + Duration::from_millis(75),
+                    buf[..n].to_vec(),
+                ));
+            }
+        });
+        let back_tx_sock = back_sock.clone();
+        let c2s_write_task = tokio::spawn(async move {
+            let mut q: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+            loop {
+                if let Some((due, _)) = q.front().cloned() {
+                    tokio::select! {
+                        biased;
+                        msg = c2s_rx.recv() => match msg {
+                            Some(item) => q.push_back(item),
+                            None => break,
+                        },
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due)) => {
+                            if let Some((_, pkt)) = q.pop_front() {
+                                let _ = back_tx_sock.send_to(&pkt, srv_addr).await;
+                            }
+                        }
+                    }
+                } else {
+                    match c2s_rx.recv().await {
+                        Some(item) => q.push_back(item),
+                        None => break,
+                    }
+                }
+            }
+        });
+
+        let back_rx_sock = back_sock.clone();
+        let s2c_read_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let mut pkt_seq: u64 = 0;
+            while let Ok((n, _)) = back_rx_sock.recv_from(&mut buf).await {
+                pkt_seq += 1;
+                // Drop 1% of packets deterministically (every 100th packet after initial handshake)
+                if pkt_seq > 12 && pkt_seq % 100 == 50 {
+                    continue;
+                }
+                let _ = s2c_tx.send((
+                    Instant::now() + Duration::from_millis(75),
+                    buf[..n].to_vec(),
+                ));
+            }
+        });
+        let front_tx_sock = front_sock.clone();
+        let client_slot_r = client_addr_slot.clone();
+        let s2c_write_task = tokio::spawn(async move {
+            let mut q: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+            loop {
+                if let Some((due, _)) = q.front().cloned() {
+                    tokio::select! {
+                        biased;
+                        msg = s2c_rx.recv() => match msg {
+                            Some(item) => q.push_back(item),
+                            None => break,
+                        },
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due)) => {
+                            if let Some((_, pkt)) = q.pop_front() {
+                                let dst = *client_slot_r.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(dst) = dst {
+                                    let _ = front_tx_sock.send_to(&pkt, dst).await;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    match s2c_rx.recv().await {
+                        Some(item) => q.push_back(item),
+                        None => break,
+                    }
+                }
+            }
+        });
+
+        let idr_payload = Bytes::from(vec![0x5Au8; 64 * 1024]);
+        let p_payload = Bytes::from(vec![0x3Cu8; 12 * 1024]);
+        let total_p_frames = 24u32;
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.expect("accept over 150ms proxy");
+            let _ = sess.recv_control().await.unwrap();
+
+            let mut abr = AbrController::new(20_000);
+            let mut prev_stats = sess.connection_stats_snapshot();
+            let mut min_abr_kbps = 20_000u32;
+            let mut false_idr_count = 0usize;
+
+            let stalled_idr = sess
+                .send_video_frame(
+                    VideoFrameHeader {
+                        gop_id: 1,
+                        frame_id: 0,
+                        pts_us: 0,
+                        width: 1920,
+                        height: 1080,
+                        codec: VideoCodec::Hevc,
+                        flags: VIDEO_FLAG_KEYFRAME,
+                    },
+                    idr_payload,
+                )
+                .await
+                .expect("send IDR");
+            if stalled_idr {
+                false_idr_count += 1;
+            }
+
+            for fid in 1..=total_p_frames {
+                tokio::time::sleep(Duration::from_millis(33)).await;
+                let stalled = sess
+                    .send_video_frame(
+                        VideoFrameHeader {
+                            gop_id: 1,
+                            frame_id: fid,
+                            pts_us: u64::from(fid) * 33_333,
+                            width: 1920,
+                            height: 1080,
+                            codec: VideoCodec::Hevc,
+                            flags: 0,
+                        },
+                        p_payload.clone(),
+                    )
+                    .await
+                    .expect("send P-frame");
+                if stalled {
+                    false_idr_count += 1;
+                }
+                if fid % 6 == 0 {
+                    let cur = sess.connection_stats_snapshot();
+                    let action = abr.on_network_sample(
+                        TransportStatsSample {
+                            rtt: sess.rtt(),
+                            lost_packets_delta: cur.0.saturating_sub(prev_stats.0),
+                            sent_packets_delta: cur.1.saturating_sub(prev_stats.1),
+                            congestion_events_delta: cur.2.saturating_sub(prev_stats.2),
+                            ..Default::default()
+                        },
+                        stalled,
+                    );
+                    prev_stats = cur;
+                    min_abr_kbps = min_abr_kbps.min(action.target_bitrate_kbps);
+                }
+            }
+
+            assert_eq!(
+                false_idr_count, 0,
+                "150ms RTT + 1% loss must trigger 0 false IDR storms"
+            );
+            assert!(
+                min_abr_kbps >= 12_000,
+                "ABR must not collapse on 150ms RTT + 1% loss: min_abr_kbps={min_abr_kbps}"
+            );
+
+            let _ = done_rx.await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[proxy_addr], Some(&fp), Duration::from_secs(5))
+            .await
+            .expect("connect via 150ms WAN proxy");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+
+        let mut received = 0usize;
+        while received <= total_p_frames as usize {
+            match tokio::time::timeout(Duration::from_secs(6), client.recv_media()).await {
+                Ok(Ok(ReceivedMedia::Video { .. })) => received += 1,
+                Ok(Ok(_)) => {}
+                other => panic!("unexpected recv_media result after {received} frames: {other:?}"),
+            }
+        }
+        assert_eq!(received, total_p_frames as usize + 1);
+
+        let _ = done_tx.send(());
+        client.close();
+        srv_task.await.unwrap();
+        c2s_read_task.abort();
+        c2s_write_task.abort();
+        s2c_read_task.abort();
+        s2c_write_task.abort();
+    }
+
+    #[test]
+    fn rtc_video_reorder_timeout_accommodates_240ms_wan_nack_while_preserving_stream_bounds() {
+        // StreamPerFrame bounds remain untouched ([80ms, 200ms])
+        assert_eq!(
+            compute_video_reorder_timeout(Duration::from_millis(2)),
+            Duration::from_millis(80)
+        );
+        assert_eq!(
+            compute_video_reorder_timeout(Duration::from_millis(240)),
+            Duration::from_millis(200)
+        );
+
+        // VelaRtc reorder bounds stay strictly >= FrameReassembler's delivery_deadline (260..=750ms)
+        // so 5G & 240ms WAN NACKs and slow-paced IDRs never trip premature decoder keyframe freezes.
+        assert_eq!(
+            compute_rtc_video_reorder_timeout(Duration::from_millis(2), Duration::ZERO),
+            Duration::from_millis(280)
+        );
+        assert_eq!(
+            compute_rtc_video_reorder_timeout(Duration::from_millis(60), Duration::from_millis(30)),
+            Duration::from_millis(310)
+        );
+        assert_eq!(
+            compute_rtc_video_reorder_timeout(Duration::from_millis(150), Duration::from_millis(5)),
+            Duration::from_millis(505)
+        );
+        assert_eq!(
+            compute_rtc_video_reorder_timeout(Duration::from_millis(240), Duration::from_millis(8)),
+            Duration::from_millis(784)
+        );
+        assert_eq!(
+            compute_rtc_video_reorder_timeout(
+                Duration::from_millis(400),
+                Duration::from_millis(20)
+            ),
+            Duration::from_millis(800)
+        );
+
+        // Regression test: healing an older gap must re-anchor gap_started_at to the newer gap's
+        // arrival timestamp rather than immediately expiring the newer gap!
+        let t0 = Instant::now();
+        let mut buf = VideoReorderBuffer::default();
+        let mk = |fid: u32, is_idr: bool| VideoFrameHeader {
+            gop_id: 1,
+            frame_id: fid,
+            pts_us: u64::from(fid) * 16_667,
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::H264,
+            flags: if is_idr { VIDEO_FLAG_KEYFRAME } else { 0 },
+        };
+        assert!(
+            buf.push_at(t0, mk(0, true), Bytes::from_static(b"idr"))
+                .is_some()
+        );
+        // Gap 1: fid 1 missing; fid 2 arrives at t0 + 20ms
+        assert!(
+            buf.push_at(
+                t0 + Duration::from_millis(20),
+                mk(2, false),
+                Bytes::from_static(b"f2")
+            )
+            .is_none()
+        );
+        // Gap 2: fid 3 missing; fid 4 arrives much later at t0 + 170ms
+        assert!(
+            buf.push_at(
+                t0 + Duration::from_millis(170),
+                mk(4, false),
+                Bytes::from_static(b"f4")
+            )
+            .is_none()
+        );
+        // Gap 1 heals at t0 + 180ms: fid 1 arrives and fid 2 drains cleanly
+        assert!(
+            buf.push_at(
+                t0 + Duration::from_millis(180),
+                mk(1, false),
+                Bytes::from_static(b"f1")
+            )
+            .is_some()
+        );
+        assert_eq!(buf.pop_ready().unwrap().0.frame_id, 2);
+        // At t0 + 210ms (190ms after Gap 1, but ONLY 40ms after Gap 2 started at t0+170ms!),
+        // fid 4 MUST NOT prematurely time out under a 180ms timeout!
+        assert!(
+            buf.pop_timed_out_with(t0 + Duration::from_millis(210), Duration::from_millis(180))
+                .is_none(),
+            "healing Gap 1 must re-anchor gap_started_at to Gap 2's arrival (t0+170ms)"
+        );
+        // At t0 + 350ms (180ms after t0 + 170ms), Gap 2 times out cleanly
+        assert_eq!(
+            buf.pop_timed_out_with(t0 + Duration::from_millis(350), Duration::from_millis(180))
+                .unwrap()
+                .0
+                .frame_id,
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn rtc_capabilities_0x09_stream_survives_strict_legacy_v07_host_and_activates_v08_peer() {
+        use vela_protocol::{Orientation, PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME, VideoCodec};
+
+        tls::install_crypto_provider();
+        let identity = HostIdentity::generate_ephemeral().unwrap();
+        let fp: String = identity
+            .fingerprint
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut server_config = tls::build_server_config(&identity).unwrap();
+        server_config.transport_config(build_transport_config());
+        let legacy_ep = Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let legacy_addr = legacy_ep.local_addr().unwrap();
+
+        let stopped_unknown_uni = Arc::new(AtomicBool::new(false));
+        let saw_discriminant_59 = Arc::new(AtomicBool::new(false));
+        let stopped_flag = stopped_unknown_uni.clone();
+        let saw_59_flag = saw_discriminant_59.clone();
+
+        // Simulate a strict legacy v0.7.4 host:
+        // - Unknown uni-stream kind 0x09 is dropped via `uni.stop(0)` (exact v0.6.2/v0.7.0/v0.7.4 behavior).
+        // - Stream 0 immediately disconnects the session if postcard discriminant >= 59 ever arrives.
+        let legacy_host_task = tokio::spawn(async move {
+            let incoming = legacy_ep.accept().await.expect("legacy incoming");
+            let conn = incoming.await.expect("legacy handshake");
+            let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await.expect("legacy bi");
+
+            let uni_conn = conn.clone();
+            let uni_task = tokio::spawn(async move {
+                while let Ok(mut uni) = uni_conn.accept_uni().await {
+                    let mut kind = [0u8; 1];
+                    if uni.read_exact(&mut kind).await.is_ok() && kind[0] == 0x09 {
+                        stopped_flag.store(true, Ordering::SeqCst);
+                        let _ = uni.stop(0u32.into());
+                    }
+                }
+            });
+
+            async fn read_legacy_ctrl(
+                recv: &mut quinn::RecvStream,
+                conn: &quinn::Connection,
+                saw_59: &AtomicBool,
+            ) -> Option<ControlMessage> {
+                let mut len_buf = [0u8; 4];
+                recv.read_exact(&mut len_buf).await.ok()?;
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len];
+                recv.read_exact(&mut body).await.ok()?;
+                if body.first().copied().unwrap_or(0) >= 59 {
+                    saw_59.store(true, Ordering::SeqCst);
+                    conn.close(1u32.into(), b"legacy_v07_unknown_discriminant_59");
+                    return None;
+                }
+                decode_control(&body).ok()
+            }
+
+            let first = read_legacy_ctrl(&mut ctrl_recv, &conn, &saw_59_flag).await;
+            assert!(matches!(first, Some(ControlMessage::Hello { .. })));
+
+            let ack = encode_control(&ControlMessage::HelloAck {
+                protocol_version: PROTOCOL_VERSION,
+                host_name: "Legacy-v0.7.4-Host".into(),
+                display_width: 1920,
+                display_height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                active_codec: VideoCodec::Hevc,
+            })
+            .unwrap();
+            ctrl_send.write_all(&ack).await.unwrap();
+
+            // Wait for client's follow-up Ping (proving 0x09 never broke Stream 0).
+            let second = read_legacy_ctrl(&mut ctrl_recv, &conn, &saw_59_flag).await;
+            assert!(
+                matches!(second, Some(ControlMessage::Ping { ts_us: 4242 })),
+                "expected Ping after HelloAck with zero Stream-0 discriminant 59, got {second:?}"
+            );
+            let pong = encode_control(&ControlMessage::Pong {
+                ts_us: 4242,
+                rtt_us: 1000,
+                fps: 60,
+                bitrate_kbps: 20_000,
+            })
+            .unwrap();
+            ctrl_send.write_all(&pong).await.unwrap();
+
+            // Keep alive briefly until client closes cleanly.
+            let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
+            uni_task.abort();
+        });
+
+        let (client, _, _) = connect_race(&[legacy_addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect to legacy v0.7.4 host");
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Vela-v0.8-Client".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ack, ControlMessage::HelloAck { .. }));
+
+        // Send v0.8 capability advertisement on 0x09 uni-stream (NOT Stream-0 discriminant 59).
+        client
+            .send_rtc_capabilities_stream(VelaSession::local_rtc_capabilities_header())
+            .await
+            .expect("0x09 capability stream must succeed or gracefully ignore legacy STOP_SENDING");
+
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 4242 })
+            .await
+            .unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(pong, ControlMessage::Pong { ts_us: 4242, .. }));
+        assert!(
+            !client.is_closed(),
+            "client must stay connected to legacy v0.7.4 host"
+        );
+        assert!(
+            !saw_discriminant_59.load(Ordering::SeqCst),
+            "legacy v0.7.4 host must NEVER observe Stream-0 discriminant 59"
+        );
+        assert!(
+            stopped_unknown_uni.load(Ordering::SeqCst),
+            "legacy v0.7.4 host must receive and harmlessly STOP_SENDING(0) the 0x09 uni-stream"
+        );
+        client.set_rtc_routing_policy(rtc::RtcRoutingPolicy::ForceRtcIfNegotiated);
+        let hdr = VideoFrameHeader {
+            gop_id: 1,
+            frame_id: 1,
+            pts_us: 16_667,
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::Hevc,
+            flags: VIDEO_FLAG_KEYFRAME,
+        };
+        let _ = client
+            .send_video_frame(hdr, Bytes::from_static(&[0, 0, 0, 1, 0x26]))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.video_transport_mode(),
+            rtc::VideoTransportMode::StreamPerFrame,
+            "v0.8 client talking to legacy v0.7.4 host must stay pinned to StreamPerFrame"
+        );
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), legacy_host_task).await;
+
+        // Part 2: v0.8 <-> v0.8 over 0x09 uni-stream activates VelaRtc cleanly on BOTH sides.
+        let v08_server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let v08_addr = v08_server.local_addr().unwrap();
+        let v08_fp = v08_server.fingerprint_hex();
+        let accept_task = tokio::spawn(async move { v08_server.accept().await.unwrap() });
+        let (c2, _, _) = connect_race(&[v08_addr], Some(&v08_fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        c2.send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        let s2 = tokio::time::timeout(Duration::from_secs(3), accept_task)
+            .await
+            .expect("v0.8 server accept timeout")
+            .unwrap();
+        let caps = VelaSession::local_rtc_capabilities_header();
+        c2.send_rtc_capabilities_stream(caps).await.unwrap();
+        let srv_got = tokio::time::timeout(Duration::from_secs(2), s2.recv_rtc_capabilities())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(srv_got, caps);
+        s2.send_rtc_capabilities_stream(caps).await.unwrap();
+        let cli_got = tokio::time::timeout(Duration::from_secs(2), c2.recv_rtc_capabilities())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cli_got, caps);
+        s2.set_rtc_routing_policy(rtc::RtcRoutingPolicy::ForceRtcIfNegotiated);
+        c2.set_rtc_routing_policy(rtc::RtcRoutingPolicy::ForceRtcIfNegotiated);
+        let _ = s2
+            .send_video_frame(hdr, Bytes::from_static(&[0, 0, 0, 1, 0x26]))
+            .await
+            .unwrap();
+        let _ = c2
+            .send_video_frame(hdr, Bytes::from_static(&[0, 0, 0, 1, 0x26]))
+            .await
+            .unwrap();
+        assert_eq!(s2.video_transport_mode(), rtc::VideoTransportMode::VelaRtc);
+        assert_eq!(c2.video_transport_mode(), rtc::VideoTransportMode::VelaRtc);
+        c2.close();
+        s2.close();
+    }
+
+    #[tokio::test]
+    async fn abr_stats_snapshot_reports_live_cwnd_and_monotonic_fast_input_and_cursor_dgrams() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let accept_task = tokio::spawn(async move { server.accept().await.unwrap() });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        let srv_sess = tokio::time::timeout(Duration::from_secs(3), accept_task)
+            .await
+            .expect("accept timeout")
+            .unwrap();
+
+        let snap0 = srv_sess.connection_abr_stats_snapshot();
+        assert!(
+            snap0.cwnd_bytes > 0,
+            "live QUIC session must report positive cwnd_bytes, got {snap0:?}"
+        );
+
+        // Send a video burst alongside rapid pointer + cursor updates and confirm cwnd/sent_bytes
+        // track live traffic while pointer/cursor datagrams stay strictly monotonic.
+        let hdr = VideoFrameHeader {
+            gop_id: 1,
+            frame_id: 0,
+            pts_us: 0,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags: VIDEO_FLAG_KEYFRAME,
+        };
+        let _ = srv_sess
+            .send_video_frame(hdr, Bytes::from(vec![0x5Au8; 16_000]))
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), client.recv_media())
+            .await
+            .expect("video timeout")
+            .expect("video frame");
+        let snap1 = srv_sess.connection_abr_stats_snapshot();
+        assert!(
+            snap1.sent_bytes > snap0.sent_bytes,
+            "sent_bytes must advance after video transmission: before={} after={}",
+            snap0.sent_bytes,
+            snap1.sent_bytes
+        );
+
+        for i in 1..=32u32 {
+            client
+                .send_fast_input(FastInputPacket {
+                    op: FastInputOp::PointerMove as u8,
+                    flags: 0,
+                    aux: 0,
+                    f0: i as f32,
+                    f1: i as f32,
+                    f2: 0.0,
+                    f3: 0.0,
+                    f4: 0.0,
+                })
+                .await
+                .unwrap();
+            srv_sess
+                .send_cursor_update(
+                    CursorUpdateHeader {
+                        visible: true,
+                        x_norm: (i as f32) / 32.0,
+                        y_norm: 0.5,
+                        hot_x: 0,
+                        hot_y: 0,
+                        width: 16,
+                        height: 16,
+                        shape_hash: 1,
+                        img_len: 0,
+                        in_bounds: true,
+                        input_echo_seq: 0,
+                    },
+                    Bytes::new(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut last_x = 0.0f32;
+        let mut received_inputs = 0u32;
+        while received_inputs < 16 {
+            let pkt = tokio::time::timeout(Duration::from_secs(2), srv_sess.recv_fast_input())
+                .await
+                .expect("fast input timeout")
+                .expect("fast input");
+            assert!(
+                pkt.f0 >= last_x,
+                "FastInput datagrams must arrive strictly monotonically: prev={last_x} cur={}",
+                pkt.f0
+            );
+            last_x = pkt.f0;
+            received_inputs += 1;
+        }
+
+        let mut last_cx = 0.0f32;
+        let mut received_cursors = 0u32;
+        while received_cursors < 16 {
+            let (chdr, _) =
+                tokio::time::timeout(Duration::from_secs(2), client.recv_cursor_update())
+                    .await
+                    .expect("cursor timeout")
+                    .expect("cursor update");
+            assert!(
+                chdr.x_norm >= last_cx,
+                "CursorPosition datagrams must arrive strictly monotonically: prev={last_cx} cur={}",
+                chdr.x_norm
+            );
+            last_cx = chdr.x_norm;
+            received_cursors += 1;
+        }
+
+        client.close();
+        srv_sess.close();
+    }
+
+    #[tokio::test]
+    async fn dual_stack_server_accepts_ipv4_ipv6_and_usb_bridge_clients() {
+        // Binding `0.0.0.0:0` must bind dual-stack `[::]:port` (IPV6_V6ONLY=false) when IPv6 is
+        // available, accepting IPv4 (`127.0.0.1`), native IPv6 (`[::1]`), and USB bridge clients
+        // on the SAME server instance.
+        for bind_spec in ["0.0.0.0:0", "[::]:0"] {
+            let server = VelaServer::bind(bind_spec.parse().unwrap(), None)
+                .unwrap_or_else(|e| panic!("VelaServer::bind({bind_spec}) failed: {e}"));
+            let local_addr = server.local_addr().unwrap();
+            let port = local_addr.port();
+            let fp = server.fingerprint_hex();
+            let usb_port = server
+                .usb_bridge_port()
+                .expect("dual-stack server must expose UsbBridgeServer port");
+
+            // 1. IPv4 client (`127.0.0.1:port`)
+            let v4_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let v4_cands = [v4_addr];
+            let ((v4_cli, v4_connected), v4_srv_res) = tokio::join!(
+                async {
+                    let (cli, connected, _) =
+                        connect_race(&v4_cands, Some(&fp), Duration::from_secs(3))
+                            .await
+                            .expect("IPv4 client must connect");
+                    cli.send_control(&ControlMessage::Ping { ts_us: 101 })
+                        .await
+                        .unwrap();
+                    (cli, connected)
+                },
+                tokio::time::timeout(Duration::from_secs(5), server.accept())
+            );
+            let v4_srv = v4_srv_res
+                .expect("IPv4 accept timeout")
+                .expect("server must accept IPv4 client");
+            assert_eq!(v4_connected, v4_addr);
+            assert!(
+                v4_srv.remote_address().is_ipv4(),
+                "IPv4-mapped address must normalize to IPv4, got {}",
+                v4_srv.remote_address()
+            );
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), v4_srv.recv_control())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ControlMessage::Ping { ts_us: 101 }
+            );
+            v4_cli.close();
+            v4_srv.close();
+
+            // 2. Native IPv6 client (`[::1]:port`) when OS bound dual-stack IPv6
+            if local_addr.is_ipv6() {
+                let v6_addr: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+                let v6_cands = [v6_addr];
+                let ((v6_cli, v6_connected), v6_srv_res) = tokio::join!(
+                    async {
+                        let (cli, connected, _) =
+                            connect_race(&v6_cands, Some(&fp), Duration::from_secs(3))
+                                .await
+                                .expect("IPv6 client must connect");
+                        cli.send_control(&ControlMessage::Ping { ts_us: 202 })
+                            .await
+                            .unwrap();
+                        (cli, connected)
+                    },
+                    tokio::time::timeout(Duration::from_secs(5), server.accept())
+                );
+                let v6_srv = v6_srv_res
+                    .expect("IPv6 accept timeout")
+                    .expect("server must accept IPv6 client");
+                assert_eq!(v6_connected, v6_addr);
+                assert!(
+                    v6_srv.remote_address().is_ipv6(),
+                    "native IPv6 client must keep IPv6 remote_address, got {}",
+                    v6_srv.remote_address()
+                );
+                assert!(
+                    v6_srv.remote_label().starts_with("[::1]:"),
+                    "expected [::1]:<port> label, got {}",
+                    v6_srv.remote_label()
+                );
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), v6_srv.recv_control())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    ControlMessage::Ping { ts_us: 202 }
+                );
+                v6_cli.close();
+                v6_srv.close();
+            }
+
+            // 3. USB wired bridge client (`UsbOnly`) must still work seamlessly on dual-stack server.
+            let ((usb_cli, usb_label), usb_srv_res) = tokio::join!(
+                async {
+                    let (cli, label, _) = connect_race_with_options(
+                        &[],
+                        Some(&fp),
+                        None,
+                        false,
+                        None,
+                        Some(usb_port),
+                        UsbTransportPriority::UsbOnly,
+                        Duration::from_secs(3),
+                    )
+                    .await
+                    .expect("USB bridge client must connect");
+                    cli.send_control(&ControlMessage::Ping { ts_us: 303 })
+                        .await
+                        .unwrap();
+                    (cli, label)
+                },
+                tokio::time::timeout(Duration::from_secs(5), server.accept())
+            );
+            let usb_srv = usb_srv_res
+                .expect("USB accept timeout")
+                .expect("server must accept USB bridge client");
+            assert_eq!(usb_label, "usb:wired");
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), usb_srv.recv_control())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ControlMessage::Ping { ts_us: 303 }
+            );
+            usb_cli.close();
+            usb_srv.close();
+            server.close();
+        }
+    }
+
+    #[test]
+    fn delay_bounded_cubic_trims_cwnd_on_zero_loss_bufferbloat_and_caps_wan_cwnd() {
+        use quinn::congestion::ControllerFactory;
+
+        let t0 = Instant::now();
+        let factory = Arc::new(DelayBoundedCubicConfig::default());
+        let mut ctrl = *factory
+            .build(t0, 1200)
+            .into_any()
+            .downcast::<DelayBoundedCubic>()
+            .expect("DelayBoundedCubic");
+        assert_eq!(ctrl.effective_window(), DIRECT_QUIC_INITIAL_WINDOW_BYTES);
+
+        // Simulate baseline 92ms TCP-DERP tunnel with 0% loss, then queue bloat -> 320ms -> 610ms.
+        let t1 = t0 + Duration::from_millis(100);
+        ctrl.handle_ack_rtt(t1, t0, 12_000, false, Duration::from_millis(92));
+        let pre_bloat = ctrl.effective_window();
+        assert_eq!(ctrl.path_max_cwnd(), DIRECT_QUIC_WAN_MAX_CWND_BYTES);
+
+        // Two consecutive bloated ACK batches (320ms >> 92ms + 50ms) trigger smooth 0.75x trim
+        // even with zero packet loss!
+        let t2 = t1 + Duration::from_millis(200);
+        ctrl.handle_ack_rtt(t2, t1, 12_000, false, Duration::from_millis(320));
+        let t3 = t2 + Duration::from_millis(20);
+        ctrl.handle_ack_rtt(t3, t1, 12_000, false, Duration::from_millis(340));
+        let after_bloat = ctrl.effective_window();
+        assert!(
+            after_bloat < pre_bloat,
+            "expected delay-driven cwnd trim on zero-loss DERP bloat: pre={pre_bloat}, after={after_bloat}"
+        );
+        assert!(after_bloat >= DIRECT_QUIC_MIN_WINDOW_BYTES);
+
+        // Once queue drains back near baseline (100ms), delay_cap smoothly relaxes upward.
+        let t4 = t3 + Duration::from_millis(400);
+        ctrl.handle_ack_rtt(t4, t3, 24_000, false, Duration::from_millis(100));
+        assert!(ctrl.state.delay_cap_bytes() > after_bloat);
+
+        // 20s sliding window re-anchors cleanly when roaming to a 2ms LAN (4 MiB ceiling).
+        let t_lan = t4 + Duration::from_secs(25);
+        ctrl.handle_ack_rtt(
+            t_lan,
+            t_lan - Duration::from_millis(2),
+            12_000,
+            false,
+            Duration::from_millis(2),
+        );
+        assert_eq!(ctrl.path_max_cwnd(), DIRECT_QUIC_LAN_MAX_CWND_BYTES);
+    }
+
+    #[test]
+    fn delay_bounded_cubic_ignores_app_limited_5g_drx_rtt_spikes() {
+        use quinn::congestion::ControllerFactory;
+
+        let t0 = Instant::now();
+        let factory = Arc::new(DelayBoundedCubicConfig::default());
+        let mut ctrl = *factory
+            .build(t0, 1200)
+            .into_any()
+            .downcast::<DelayBoundedCubic>()
+            .expect("DelayBoundedCubic");
+
+        // Establish 35ms 5G baseline.
+        let t1 = t0 + Duration::from_millis(100);
+        ctrl.handle_ack_rtt(t1, t0, 12_000, false, Duration::from_millis(35));
+        let baseline_cwnd = ctrl.effective_window();
+
+        // Static desktop 5G RRC/DRX sleep spikes keepalive RTT to 108ms -> 209ms -> 367ms
+        // while `app_limited == true` (and tiny keepalive bytes). Must NEVER slash cwnd!
+        for (i, rtt_ms) in [108u64, 209, 367, 290, 180].into_iter().enumerate() {
+            let ti = t1 + Duration::from_millis(250 * (i as u64 + 1));
+            ctrl.handle_ack_rtt(
+                ti,
+                ti - Duration::from_millis(rtt_ms),
+                64,
+                true,
+                Duration::from_millis(rtt_ms),
+            );
+            assert_eq!(
+                ctrl.effective_window(),
+                baseline_cwnd,
+                "app-limited 5G DRX RTT spike ({rtt_ms}ms) must never slash cwnd"
+            );
+        }
+        assert_eq!(ctrl.state.delay_cap_bytes(), u64::MAX);
+    }
+
+    #[test]
+    fn delay_bounded_cubic_honors_rtc_bdp_floor_on_flat_rtt_but_backs_off_on_bloat() {
+        use quinn::congestion::{Controller, ControllerFactory};
+
+        let t0 = Instant::now();
+        let rtc_floor_atomic = Arc::new(AtomicU64::new(0));
+        let factory = Arc::new(DelayBoundedCubicConfig::with_rtc_cwnd_floor(
+            rtc_floor_atomic.clone(),
+        ));
+        let mut ctrl = *factory
+            .build(t0, 1200)
+            .into_any()
+            .downcast::<DelayBoundedCubic>()
+            .expect("DelayBoundedCubic");
+
+        // Establish 150ms WAN baseline.
+        let t1 = t0 + Duration::from_millis(160);
+        ctrl.handle_ack_rtt(t1, t0, 12_000, false, Duration::from_millis(150));
+
+        // 1. With VelaRtc inactive (floor == 0), repeated loss epochs shrink window to 16 KiB floor.
+        for i in 1..=6u64 {
+            let sent_i = t1 + Duration::from_millis((i - 1) * 150);
+            let now_i = sent_i + Duration::from_millis(150);
+            ctrl.on_congestion_event(now_i, sent_i, false, 1200);
+        }
+        assert_eq!(ctrl.effective_window(), DIRECT_QUIC_MIN_WINDOW_BYTES);
+
+        // 2. When VelaRtc activates at 12 Mbps on 150ms RTT, BDP floor (~303 KiB) protects cwnd
+        //    under flat-RTT random losses (never starving the pacer to 16 KiB).
+        let expected_floor = compute_rtc_cwnd_floor_bytes(12_000_000, Duration::from_millis(150));
+        assert!((200_000..=DIRECT_QUIC_WAN_MAX_CWND_BYTES).contains(&expected_floor));
+        rtc_floor_atomic.store(expected_floor, Ordering::Relaxed);
+        assert_eq!(ctrl.effective_window(), expected_floor);
+        let t_loss = t1 + Duration::from_secs(2);
+        ctrl.on_congestion_event(t_loss, t_loss - Duration::from_millis(100), false, 1200);
+        assert_eq!(ctrl.effective_window(), expected_floor);
+
+        // 3. Genuine standing bufferbloat (150ms -> 280ms) overrides the RTC floor safely.
+        let t2 = t_loss + Duration::from_millis(200);
+        ctrl.handle_ack_rtt(t2, t_loss, 24_000, false, Duration::from_millis(280));
+        let t3 = t2 + Duration::from_millis(50);
+        ctrl.handle_ack_rtt(t3, t_loss, 24_000, false, Duration::from_millis(290));
+        assert!(
+            ctrl.effective_window() < expected_floor,
+            "standing bufferbloat must override rtc_cwnd_floor"
+        );
+
+        // 4. Persistent congestion (RTO blackout) also overrides the RTC floor safely.
+        ctrl.handle_ack_rtt(
+            t3 + Duration::from_millis(200),
+            t3,
+            24_000,
+            false,
+            Duration::from_millis(150),
+        );
+        ctrl.on_congestion_event(t3 + Duration::from_millis(300), t3, true, 12_000);
+        assert!(
+            ctrl.effective_window() < expected_floor,
+            "persistent congestion must override rtc_cwnd_floor"
+        );
+    }
+
+    #[test]
+    fn delay_bounded_cubic_skips_uninitialized_initial_rtt_on_high_rtt_wan() {
+        use quinn::congestion::ControllerFactory;
+
+        let t0 = Instant::now();
+        let rtc_floor_atomic = Arc::new(AtomicU64::new(0));
+        let factory = Arc::new(DelayBoundedCubicConfig::with_rtc_cwnd_floor(
+            rtc_floor_atomic.clone(),
+        ));
+        let mut ctrl = *factory
+            .build(t0, 1200)
+            .into_any()
+            .downcast::<DelayBoundedCubic>()
+            .expect("DelayBoundedCubic");
+
+        // First ACK batch arrives after 240ms while RttEstimator still reports synthetic 50ms.
+        let t_first_ack = t0 + Duration::from_millis(240);
+        assert!(
+            ctrl.state.should_skip_uninitialized_initial_rtt(
+                t_first_ack,
+                t0,
+                QUIC_INITIAL_RTT,
+                QUIC_INITIAL_RTT,
+            ),
+            "uninitialized 50ms initial RTT must be skipped when actual sample is 240ms"
+        );
+        assert_eq!(ctrl.state.min_rtt, None);
+
+        // Once RttEstimator updates to real 240ms RTT, it anchors min_rtt cleanly with no 20s bloat.
+        let t_second_ack = t_first_ack + Duration::from_millis(20);
+        assert!(!ctrl.state.should_skip_uninitialized_initial_rtt(
+            t_second_ack,
+            t0 + Duration::from_millis(20),
+            Duration::from_millis(240),
+            Duration::from_millis(240),
+        ));
+        ctrl.handle_ack_rtt(
+            t_second_ack,
+            t0 + Duration::from_millis(20),
+            12_000,
+            false,
+            Duration::from_millis(240),
+        );
+        assert_eq!(ctrl.state.min_rtt, Some(Duration::from_millis(240)));
+
+        // Cooperative VelaRtc BDP floor (20 Mbps @ 240ms = 810 KiB <= 1 MiB) takes effect immediately.
+        let floor = compute_rtc_cwnd_floor_bytes(20_000_000, Duration::from_millis(240));
+        assert!(floor > 700_000 && floor <= DIRECT_QUIC_WAN_MAX_CWND_BYTES);
+        rtc_floor_atomic.store(floor, Ordering::Relaxed);
+        assert_eq!(ctrl.effective_window(), floor);
+    }
+
+    #[test]
+    fn compute_video_datagram_queue_cap_scales_with_cwnd_to_prevent_local_bufferbloat() {
+        // Constrained WAN/5G/relay cwnd (<= 64 KiB) caps raw QUIC datagram FIFO to 3 shards
+        // (3,240 B) so noq-proto's 12 KB MIN_BURST_SIZE cannot blast 10 packets back-to-back.
+        assert_eq!(
+            compute_video_datagram_queue_cap_bytes(4_800),
+            3 * vela_protocol::RTC_MAX_DATAGRAM_BYTES
+        );
+        assert_eq!(
+            compute_video_datagram_queue_cap_bytes(16 * 1024),
+            3 * vela_protocol::RTC_MAX_DATAGRAM_BYTES
+        );
+        assert_eq!(
+            compute_video_datagram_queue_cap_bytes(64 * 1024),
+            3 * vela_protocol::RTC_MAX_DATAGRAM_BYTES
+        );
+        // Moderate 96 KiB cwnd allows quarter-cwnd (24 KiB) in flight.
+        assert_eq!(compute_video_datagram_queue_cap_bytes(96 * 1024), 24 * 1024);
+        // High-BDP LAN/5G cwnd caps cleanly at 32 KiB so FramePacer stays in control.
+        assert_eq!(
+            compute_video_datagram_queue_cap_bytes(256 * 1024),
+            32 * 1024
+        );
+        // Unknown cwnd (0) falls back to the safe 32 KiB ceiling.
+        assert_eq!(compute_video_datagram_queue_cap_bytes(0), 32 * 1024);
+    }
+
+    #[test]
+    fn classify_direct_candidate_tier_orders_lan_tailscale_and_global_wan_fairly() {
+        let lan: SocketAddr = "192.168.1.86:47890".parse().unwrap();
+        let ts_v4: SocketAddr = "100.97.36.39:47890".parse().unwrap();
+        let ts_v6: SocketAddr = "[fd7a:115c:a1e0::df01:242c]:47890".parse().unwrap();
+        let pub_v6: SocketAddr = "[240e:36d:303:f00::1ba]:47890".parse().unwrap();
+
+        assert_eq!(
+            classify_direct_candidate_tier(lan),
+            DirectCandidateTier::Lan
+        );
+        assert_eq!(
+            classify_direct_candidate_tier(ts_v4),
+            DirectCandidateTier::Tailscale
+        );
+        assert_eq!(
+            classify_direct_candidate_tier(ts_v6),
+            DirectCandidateTier::Tailscale
+        );
+        assert_eq!(
+            classify_direct_candidate_tier(pub_v6),
+            DirectCandidateTier::GlobalWan
+        );
+
+        // With Tailscale present, Tailscale gets a slight 40ms edge over global IPv6 so VPN-proxied
+        // public IPv6 cannot hijack a direct Tailscale tunnel.
+        let ts_delay = direct_candidate_launch_delay(DirectCandidateTier::Tailscale, true, true, 0);
+        let v6_with_ts =
+            direct_candidate_launch_delay(DirectCandidateTier::GlobalWan, true, true, 0);
+        assert!(ts_delay < v6_with_ts);
+
+        // Without Tailscale (zero-VPN pure 5G), global IPv6 launches at the exact same Tier 2 slot.
+        let v6_no_ts =
+            direct_candidate_launch_delay(DirectCandidateTier::GlobalWan, true, false, 0);
+        assert_eq!(v6_no_ts, Duration::from_millis(80));
+        assert_eq!(
+            direct_candidate_launch_delay(DirectCandidateTier::GlobalWan, false, false, 0),
+            Duration::ZERO
+        );
+
+        // DP0: When Tailscale is configured, give it 1,200ms before launching P2P so cellular
+        // DERP-to-WireGuard wake-up is never aborted by an overseas P2P relay at +350ms.
+        assert_eq!(
+            p2p_launch_delay(true, true, false),
+            Some(Duration::from_millis(1_200))
+        );
+        assert_eq!(
+            p2p_launch_delay(true, false, false),
+            Some(Duration::from_millis(350))
+        );
+        assert_eq!(
+            p2p_launch_delay(false, false, true),
+            Some(Duration::from_millis(60))
+        );
+        assert_eq!(p2p_launch_delay(false, false, false), None);
+
+        // DP2: Constrained WAN cwnd (<= 64 KiB) caps QUIC 0x17 FIFO to 3 shards (3,240 B).
+        assert_eq!(
+            compute_video_datagram_queue_cap_bytes(16 * 1024),
+            3 * vela_protocol::RTC_MAX_DATAGRAM_BYTES
+        );
+        assert_eq!(
+            compute_video_datagram_queue_cap_bytes(64 * 1024),
+            3 * vela_protocol::RTC_MAX_DATAGRAM_BYTES
+        );
+        assert_eq!(
+            compute_video_datagram_queue_cap_bytes(256 * 1024),
+            32 * 1024
+        );
+
+        // DP1: RTC reorder timeout stays >= FrameReassembler delivery deadline.
+        assert!(
+            compute_rtc_video_reorder_timeout(Duration::from_millis(40), Duration::from_millis(5))
+                >= rtc::FrameReassembler::delivery_deadline_for_rtt_and_jitter(
+                    Duration::from_millis(40),
+                    Duration::from_millis(5),
+                )
+        );
+    }
+
+    #[test]
+    fn transport_error_read_preserves_inner_connection_lost_reason() {
+        let timed_out = TransportError::Read(quinn::ReadExactError::ReadError(
+            quinn::ReadError::ConnectionLost(quinn::ConnectionError::TimedOut),
+        ));
+        let msg = timed_out.to_string();
+        assert!(
+            msg.contains("connection lost") && msg.contains("timed out"),
+            "expected inner TimedOut detail in TransportError::Read Display, got: {msg}"
+        );
+
+        let reset = TransportError::Read(quinn::ReadExactError::ReadError(
+            quinn::ReadError::ConnectionLost(quinn::ConnectionError::Reset),
+        ));
+        let reset_msg = reset.to_string();
+        assert!(
+            reset_msg.contains("connection lost") && reset_msg.contains("reset"),
+            "expected inner Reset detail in TransportError::Read Display, got: {reset_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_relay_grace_yields_to_direct_and_fast_fails_when_direct_dies() {
+        // 1. p2p:relay finishes first while Tailscale / Direct IPv6 is still handshaking:
+        //    relay MUST hold up to grace window and yield cleanly when Direct arrives, closing relay.
+        let (tx, mut rx) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
+        let (_usb_tx, usb_rx) = watch::channel(true);
+        let (_dir_tx, dir_rx) = watch::channel(false);
+        let closed = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+        let tx_bg = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx_bg
+                .send(Ok(("relay_sess", "p2p:relay:00c67c4e".into(), "fp".into())))
+                .await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = tx_bg
+                .send(Ok((
+                    "tailscale_sess",
+                    "100.97.36.39:47890".into(),
+                    "fp".into(),
+                )))
+                .await;
+        });
+        drop(tx);
+
+        let closed_ref = closed.clone();
+        let winner = collect_happy_eyeballs_winner(
+            &mut rx,
+            &usb_rx,
+            &dir_rx,
+            Duration::from_millis(400),
+            move |s| closed_ref.lock().unwrap().push(s),
+        )
+        .await
+        .expect("direct winner");
+        assert_eq!(winner.0, "tailscale_sess");
+        assert_eq!(winner.1, "100.97.36.39:47890");
+        assert_eq!(*closed.lock().unwrap(), vec!["relay_sess"]);
+
+        // 2. When all direct candidates fail shortly after relay finishes, return relay immediately
+        //    without waiting out the full 400ms grace timer.
+        let (tx2, mut rx2) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
+        let (_usb_tx2, usb_rx2) = watch::channel(true);
+        let (dir_tx2, dir_rx2) = watch::channel(false);
+        let started = Instant::now();
+        tokio::spawn(async move {
+            let _ = tx2
+                .send(Ok(("relay_sess", "p2p:relay:00c67c4e".into(), "fp".into())))
+                .await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = dir_tx2.send(true);
+            let _ = tx2.send(Err("direct failed".into())).await;
+        });
+        let winner2 = collect_happy_eyeballs_winner(
+            &mut rx2,
+            &usb_rx2,
+            &dir_rx2,
+            Duration::from_millis(400),
+            |_| {},
+        )
+        .await
+        .expect("relay fallback");
+        assert_eq!(winner2.0, "relay_sess");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "relay fallback must wake immediately when all direct candidates fail, elapsed={:?}",
+            started.elapsed()
+        );
+
+        // 3. p2p:direct (hole-punched direct UDP) wins immediately with zero grace wait.
+        let (tx3, mut rx3) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
+        let (_usb_tx3, usb_rx3) = watch::channel(true);
+        let (_dir_tx3, dir_rx3) = watch::channel(false);
+        let started3 = Instant::now();
+        tx3.send(Ok((
+            "p2p_direct",
+            "p2p:direct:00c67c4e".into(),
+            "fp".into(),
+        )))
+        .await
+        .unwrap();
+        let winner3 = collect_happy_eyeballs_winner(
+            &mut rx3,
+            &usb_rx3,
+            &dir_rx3,
+            Duration::from_millis(400),
+            |_| {},
+        )
+        .await
+        .expect("p2p direct winner");
+        assert_eq!(winner3.0, "p2p_direct");
+        assert!(started3.elapsed() < Duration::from_millis(50));
     }
 }

@@ -1,5 +1,7 @@
 package app.vela.android.audio
 
+import kotlin.math.abs
+
 /**
  * Internal seam over `VelaNativeAudio` JNI methods so pure JVM tests can verify
  * `AaudioPcmSink` fallback, LE PCM16 byte-to-short conversion, mute propagation, and close safety
@@ -83,6 +85,7 @@ internal class AaudioPcmSink(
     private val bridge: NativeAudioBridge = VelaNativeAudio.jniBridge,
     private val fallbackSink: AudioPcmSink = AudioTrackPcmSink(),
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val sleepMs: (Long) -> Unit = { Thread.sleep(it) },
     private val maxRouteRetryAttempts: Int = DEFAULT_ROUTE_RETRY_ATTEMPTS,
     private val routeRetryIntervalMs: Long = DEFAULT_ROUTE_RETRY_INTERVAL_MS,
     private val routeRetryWindowMs: Long = DEFAULT_ROUTE_RETRY_WINDOW_MS
@@ -96,28 +99,114 @@ internal class AaudioPcmSink(
     @Volatile
     private var usingFallback: Boolean = false
     @Volatile
+    private var fallbackConfigured: Boolean = false
+    @Volatile
     private var fallbackLatched: Boolean = false
+    @Volatile
+    private var playbackSpeed: Float = VelaAudioPlayer.DEFAULT_PLAYBACK_SPEED
+    @Volatile
+    private var speedFallbackActive: Boolean = false
+    @Volatile
+    private var speechFallbackActive: Boolean = false
     private var configuredRate: Int = 0
     private var configuredChannels: Int = 0
     private var shortScratch: ShortArray = ShortArray(0)
     private var routeRetryAttempts: Int = 0
     private var nextRouteRetryAtMs: Long = 0L
     private var routeRetryDeadlineMs: Long = 0L
+    private var fullRingDropCount: Long = 0L
 
     internal val isUsingNativeAaudio: Boolean
         get() = synchronized(nativeStateLock) { nativeHandle != 0L && !usingFallback }
 
+    internal val isUsingFallback: Boolean
+        get() = synchronized(nativeStateLock) { usingFallback }
+
     internal val isFallbackLatched: Boolean
         get() = synchronized(nativeStateLock) { usingFallback && fallbackLatched }
 
+    internal val fullRingDrops: Long
+        get() = synchronized(nativeStateLock) { fullRingDropCount }
+
+    private fun needsSpeedFallback(rate: Float = playbackSpeed): Boolean =
+        abs(rate - VelaAudioPlayer.DEFAULT_PLAYBACK_SPEED) > 0.01f
+
+    private fun needsAudioTrackSink(
+        sampleRate: Int,
+        channels: Int,
+        rate: Float = playbackSpeed
+    ): Boolean = needsSpeedFallback(rate) || VelaAudioPlayer.isLiveSpeechFormat(sampleRate, channels)
+
+    override fun setPlaybackSpeed(rate: Float) {
+        val clamped = VelaAudioPlayer.sanitizePlaybackSpeed(rate)
+        playbackSpeed = clamped
+        fallbackSink.setPlaybackSpeed(clamped)
+        val needFallback = needsSpeedFallback(clamped)
+        var closedNative = false
+        synchronized(nativeStateLock) {
+            speedFallbackActive = needFallback
+            if (needFallback && nativeHandle != 0L) {
+                val prev = nativeHandle
+                nativeHandle = 0L
+                nativeMuted = false
+                usingFallback = true
+                fallbackConfigured = false
+                bridge.close(prev)
+                closedNative = true
+            }
+        }
+        if (closedNative) {
+            // Defer fallbackSink.configure(...) until real PCM arrives so changing playback speed
+            // before 24kHz Live speech arrives never spawns a starved 48kHz zombie AudioTrack.
+            logSinkState("deferred AAudio->AudioTrack switch for ${clamped}x playback speed until next frame")
+        }
+    }
+
     override fun configure(sampleRate: Int, channels: Int): Boolean {
+        val wantAudioTrack = needsAudioTrackSink(sampleRate, channels)
         val alreadyConfigured = synchronized(nativeStateLock) {
-            configuredRate == sampleRate && configuredChannels == channels && (nativeHandle != 0L || usingFallback)
+            configuredRate == sampleRate &&
+                configuredChannels == channels &&
+                (
+                    (!wantAudioTrack && nativeHandle != 0L && !usingFallback) ||
+                        (usingFallback && fallbackConfigured && (wantAudioTrack || fallbackLatched))
+                    )
         }
         if (alreadyConfigured) {
+            if (synchronized(nativeStateLock) { usingFallback }) {
+                fallbackSink.setPlaybackSpeed(playbackSpeed)
+            }
             return true
         }
         release()
+
+        if (wantAudioTrack) {
+            val isSpeech = VelaAudioPlayer.isLiveSpeechFormat(sampleRate, channels)
+            if (fallbackSink.configure(sampleRate, channels)) {
+                fallbackSink.setPlaybackSpeed(playbackSpeed)
+                synchronized(nativeStateLock) {
+                    nativeHandle = 0L
+                    nativeMuted = false
+                    usingFallback = true
+                    fallbackConfigured = true
+                    speedFallbackActive = needsSpeedFallback()
+                    speechFallbackActive = isSpeech
+                }
+                fallbackLatched = false
+                resetRouteRetryState()
+                configuredRate = sampleRate
+                configuredChannels = channels
+                logSinkState(
+                    if (isSpeech) {
+                        "live speech rate=$sampleRate ch=$channels speed=${playbackSpeed}x; using speech-tuned AudioTrack"
+                    } else {
+                        "variable speed=${playbackSpeed}x; using AudioTrack fallback rate=$sampleRate ch=$channels"
+                    }
+                )
+                return true
+            }
+            return false
+        }
 
         val handle = bridge.open(sampleRate, channels)
         if (handle != 0L) {
@@ -125,6 +214,9 @@ internal class AaudioPcmSink(
                 nativeHandle = handle
                 nativeMuted = false
                 usingFallback = false
+                fallbackConfigured = false
+                speedFallbackActive = false
+                speechFallbackActive = false
             }
             fallbackLatched = false
             resetRouteRetryState()
@@ -135,10 +227,14 @@ internal class AaudioPcmSink(
         }
 
         if (fallbackSink.configure(sampleRate, channels)) {
+            fallbackSink.setPlaybackSpeed(playbackSpeed)
             synchronized(nativeStateLock) {
                 nativeHandle = 0L
                 nativeMuted = false
                 usingFallback = true
+                fallbackConfigured = true
+                speedFallbackActive = false
+                speechFallbackActive = false
             }
             fallbackLatched = true
             resetRouteRetryState()
@@ -151,7 +247,7 @@ internal class AaudioPcmSink(
     }
 
     override fun ensurePlaying(): Boolean {
-        val inFallback = synchronized(nativeStateLock) {
+        val (inFallback, needsLazyConfig, sr, ch) = synchronized(nativeStateLock) {
             val handle = nativeHandle
             if (handle != 0L && !usingFallback) {
                 if (nativeMuted) {
@@ -160,10 +256,20 @@ internal class AaudioPcmSink(
                 }
                 return true
             }
-            usingFallback
+            Quad(usingFallback, usingFallback && !fallbackConfigured, configuredRate, configuredChannels)
         }
-        return if (inFallback) fallbackSink.ensurePlaying() else false
+        if (!inFallback) return false
+        if (needsLazyConfig) {
+            if (sr <= 0 || ch <= 0 || !fallbackSink.configure(sr, ch)) return false
+            fallbackSink.setPlaybackSpeed(playbackSpeed)
+            synchronized(nativeStateLock) {
+                fallbackConfigured = true
+            }
+        }
+        return fallbackSink.ensurePlaying()
     }
+
+    private data class Quad(val a: Boolean, val b: Boolean, val c: Int, val d: Int)
 
     override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean {
         if (size <= 0) return true
@@ -173,25 +279,63 @@ internal class AaudioPcmSink(
         val sampleCount = alignedBytes / 2
         if (sampleCount <= 0) return true
 
-        val (handle, inFallback) = synchronized(nativeStateLock) { nativeHandle to usingFallback }
-        if (handle != 0L && !inFallback) {
-            prepareShortScratch(pcmBytes, alignedBytes, sampleCount)
-            val written = bridge.writePcm16(handle, shortScratch, sampleCount)
-            if (written >= 0) {
-                resetRouteRetryState()
-                return true
+        var inFallback = false
+        var nativeHandled = false
+        var bridgeErrCode = 0
+        var fullRingRetries = 0
+        while (true) {
+            var retryAfterSleep = false
+            synchronized(nativeStateLock) {
+                val handle = nativeHandle
+                inFallback = usingFallback
+                if (handle != 0L && !inFallback) {
+                    if (fullRingRetries == 0) {
+                        prepareShortScratch(pcmBytes, alignedBytes, sampleCount)
+                    }
+                    val written = bridge.writePcm16(handle, shortScratch, sampleCount)
+                    if (written > 0) {
+                        resetRouteRetryState()
+                        nativeHandled = true
+                    } else if (written == 0) {
+                        if (fullRingRetries < MAX_FULL_RING_RETRIES) {
+                            retryAfterSleep = true
+                        } else {
+                            fullRingDropCount += 1
+                            if (fullRingDropCount == 1L || fullRingDropCount % 25L == 0L) {
+                                logSinkState("native AAudio SPSC ring full after $MAX_FULL_RING_RETRIES retries (drops=$fullRingDropCount)")
+                            }
+                            nativeHandled = true
+                        }
+                    } else {
+                        bridgeErrCode = written
+                        nativeHandle = 0L
+                        nativeMuted = false
+                        bridge.close(handle)
+                        if (tryReopenNativeAndWriteLocked(sampleCount)) {
+                            resetRouteRetryState()
+                            nativeHandled = true
+                        }
+                    }
+                }
             }
-            // AAudio stream disconnected (e.g. Bluetooth / USB headset route change):
-            // close dead native handle and attempt immediate reopen first; if the OS route is
-            // still stabilizing, bridge audio seamlessly on AudioTrack while retrying native
-            // AAudio reopen across a bounded stabilization window before permanently latching fallback.
-            logSinkState("native AAudio write returned $written; attempting route reopen")
-            closeNativeOnly()
-            if (tryReopenNativeAndWrite(sampleCount)) {
-                resetRouteRetryState()
-                return true
+            if (!retryAfterSleep) break
+            fullRingRetries += 1
+            try {
+                sleepMs(FULL_RING_RETRY_SLEEP_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
             }
+        }
+        if (nativeHandled) {
+            return true
+        }
 
+        if (!inFallback && bridgeErrCode < 0) {
+            // AAudio stream disconnected (e.g. Bluetooth / USB headset route change):
+            // dead native handle was closed and immediate reopen failed; bridge audio seamlessly on
+            // AudioTrack while retrying native AAudio reopen across a bounded stabilization window.
+            logSinkState("native AAudio write returned $bridgeErrCode; attempting route reopen")
             val nowMs = clockMs()
             routeRetryAttempts = 1
             nextRouteRetryAtMs = nowMs + routeRetryIntervalMs
@@ -208,8 +352,10 @@ internal class AaudioPcmSink(
                 fallbackSink.configure(configuredRate, configuredChannels) &&
                 fallbackSink.ensurePlaying()
             ) {
+                fallbackSink.setPlaybackSpeed(playbackSpeed)
                 synchronized(nativeStateLock) {
                     usingFallback = true
+                    fallbackConfigured = true
                 }
                 return fallbackSink.writePcm(pcmBytes, alignedBytes)
             }
@@ -217,13 +363,38 @@ internal class AaudioPcmSink(
         }
 
         if (inFallback) {
-            if (!fallbackLatched && configuredRate > 0 && configuredChannels > 0) {
+            val needsLazyConfig = synchronized(nativeStateLock) { usingFallback && !fallbackConfigured }
+            if (needsLazyConfig) {
+                if (configuredRate <= 0 || configuredChannels <= 0 ||
+                    !fallbackSink.configure(configuredRate, configuredChannels) ||
+                    !fallbackSink.ensurePlaying()
+                ) {
+                    return false
+                }
+                fallbackSink.setPlaybackSpeed(playbackSpeed)
+                synchronized(nativeStateLock) {
+                    fallbackConfigured = true
+                }
+            }
+            if (!fallbackLatched &&
+                !speedFallbackActive &&
+                !speechFallbackActive &&
+                !needsAudioTrackSink(configuredRate, configuredChannels) &&
+                configuredRate > 0 &&
+                configuredChannels > 0
+            ) {
                 val nowMs = clockMs()
                 if (nowMs >= nextRouteRetryAtMs) {
-                    prepareShortScratch(pcmBytes, alignedBytes, sampleCount)
-                    if (tryReopenNativeAndWrite(sampleCount)) {
+                    val repromoted = synchronized(nativeStateLock) {
+                        prepareShortScratch(pcmBytes, alignedBytes, sampleCount)
+                        tryReopenNativeAndWriteLocked(sampleCount)
+                    }
+                    if (repromoted) {
                         fallbackSink.pauseAndFlush()
                         fallbackSink.release()
+                        synchronized(nativeStateLock) {
+                            fallbackConfigured = false
+                        }
                         fallbackLatched = false
                         resetRouteRetryState()
                         logSinkState("re-promoted back to native AAudio after route stabilization")
@@ -251,17 +422,15 @@ internal class AaudioPcmSink(
         bytesLeToShorts(pcmBytes, alignedBytes, shortScratch)
     }
 
-    private fun tryReopenNativeAndWrite(sampleCount: Int): Boolean {
+    private fun tryReopenNativeAndWriteLocked(sampleCount: Int): Boolean {
         if (configuredRate <= 0 || configuredChannels <= 0) return false
         val reopened = bridge.open(configuredRate, configuredChannels)
         if (reopened == 0L) return false
         val retryWritten = bridge.writePcm16(reopened, shortScratch, sampleCount)
         if (retryWritten >= 0) {
-            synchronized(nativeStateLock) {
-                nativeHandle = reopened
-                nativeMuted = false
-                usingFallback = false
-            }
+            nativeHandle = reopened
+            nativeMuted = false
+            usingFallback = false
             logSinkState("reopened native AAudio after disconnect rate=$configuredRate ch=$configuredChannels handle=$reopened")
             return true
         }
@@ -276,6 +445,13 @@ internal class AaudioPcmSink(
         routeRetryDeadlineMs = 0L
     }
 
+    override fun drainAndStop() {
+        val shouldDrainFallback = synchronized(nativeStateLock) { usingFallback && fallbackConfigured }
+        if (shouldDrainFallback) {
+            fallbackSink.drainAndStop()
+        }
+    }
+
     override fun pauseAndFlush() {
         val shouldFlushFallback = synchronized(nativeStateLock) {
             val handle = nativeHandle
@@ -283,7 +459,7 @@ internal class AaudioPcmSink(
                 bridge.setMuted(handle, true)
                 nativeMuted = true
             }
-            usingFallback
+            usingFallback && fallbackConfigured
         }
         if (shouldFlushFallback) {
             fallbackSink.pauseAndFlush()
@@ -295,6 +471,9 @@ internal class AaudioPcmSink(
         synchronized(nativeStateLock) {
             nativeMuted = false
             usingFallback = false
+            fallbackConfigured = false
+            speedFallbackActive = false
+            speechFallbackActive = false
         }
         fallbackSink.release()
         fallbackLatched = false
@@ -327,6 +506,8 @@ internal class AaudioPcmSink(
         internal const val DEFAULT_ROUTE_RETRY_ATTEMPTS: Int = 5
         internal const val DEFAULT_ROUTE_RETRY_INTERVAL_MS: Long = 150L
         internal const val DEFAULT_ROUTE_RETRY_WINDOW_MS: Long = 1_200L
+        internal const val MAX_FULL_RING_RETRIES: Int = 3
+        internal const val FULL_RING_RETRY_SLEEP_MS: Long = 4L
 
         internal fun bytesLeToShorts(src: ByteArray, byteCount: Int, dst: ShortArray) {
             val samples = byteCount / 2

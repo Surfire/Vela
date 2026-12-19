@@ -50,6 +50,14 @@ python3 -B scripts/check-version-sync.py
 - All changes to `main` should pass CI checks (`verify-rust`, `verify-macos`, `verify-android`, `verify-windows`).
 - Please report security or privacy vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
+## Contributor License Agreement (CLA)
+
+To keep open-source `Surfire/Vela` sustainable while allowing maintainers to lawfully offer a **Commercial Dual-License** and keep `Vela-Pro` legally clean, external pull requests to `Surfire/Vela` require accepting a lightweight **Individual or Corporate CLA**:
+
+- **You retain copyright**: You keep ownership of your original contributions; the CLA grants the project maintainers a perpetual, worldwide, non-exclusive license to distribute your contribution under Vela's open-source licenses (`AGPL-3.0-or-later` for core engine & apps; `MIT` for `vela-protocol`, `SKILL.md`, plugin templates, and docs) as well as under a Commercial Dual-License.
+- **Original work & authority**: By submitting a PR, you confirm that you have the legal right to contribute the code (and employer authorization if submitting on behalf of a company).
+- **Lightweight acceptance**: First-time contributors accept the CLA once via the PR checklist or CLA confirmation comment; subsequent PRs require no repeat signing.
+
 ## License & Branding
 
-By contributing to Vela, you agree that your contributions will be licensed under the [MIT License](LICENSE). The **Vela** name and official origami wing-sail icon/logo assets remain reserved for official releases published from `Surfire/Vela`.
+Starting in **v0.8**, `Surfire/Vela` uses a tiered licensing model: **AGPL-3.0-or-later** (+ Commercial Dual-License) for the core engine and apps, and **MIT** for protocol & ecosystem glue (`vela-protocol`, `SKILL.md`, plugin templates, and docs). Historical `v0.1–v0.7.x` releases remain permanently under MIT. The **Vela** name and official origami wing-sail icon/logo assets remain reserved for official releases published from `Surfire/Vela`.

@@ -324,7 +324,7 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
         }
     }
 
-    // Subtle live ambient virtual-mic indicator (only visible when opt-in 0x08 mic streaming is active)
+    // Subtle live ambient virtual-mic indicator (only visible when opt-in 0x08 mic streaming is active outside Mobile Live)
     AnimatedVisibility(
         visible = uiState.micStreamingEnabled && uiState.isConnected && !effectiveRfbUnlockUi,
         enter = fadeIn(tween(180)),

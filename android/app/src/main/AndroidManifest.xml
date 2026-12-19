@@ -27,7 +27,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode|colorMode|fontScale|layoutDirection|touchscreen"
             android:exported="true"
             android:resizeableActivity="true"
             android:screenOrientation="fullUser"
@@ -40,7 +40,7 @@
 
         <activity
             android:name=".SessionActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode|colorMode|fontScale|layoutDirection|touchscreen"
             android:exported="false"
             android:launchMode="singleTop"
             android:resizeableActivity="true"

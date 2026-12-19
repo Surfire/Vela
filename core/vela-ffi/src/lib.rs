@@ -30,10 +30,12 @@ use vela_protocol::{
     AssetFrameHeader, AssetKind, AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader,
     FastInputOp, FastInputPacket, StillFormat, StillFrameHeader, VideoCodec, VideoFrameHeader,
 };
+use vela_transport::rtc::VideoTransportMode;
 use vela_transport::{
-    AbrAction, AbrController, MAX_AUDIO_FRAME_BYTES, MAX_BINARY_ASSET_BYTES,
-    MAX_CURSOR_IMAGE_BYTES, MAX_INCOMING_FILE_BYTES, ReceivedMedia, TransportStatsSample,
-    UsbTransportPriority, VelaServer, VelaSession, connect_race_with_p2p_and_usb,
+    ABR_DEFAULT_MAX_FPS, ABR_DEFAULT_MAX_KBPS, AbrAction, ClientPermissionTier,
+    MAX_AUDIO_FRAME_BYTES, MAX_BINARY_ASSET_BYTES, MAX_CURSOR_IMAGE_BYTES, MAX_INCOMING_FILE_BYTES,
+    ReceivedMedia, TransportStatsSample, UsbTransportPriority, VelaServer, VelaSession,
+    connect_race_with_p2p_and_usb,
 };
 
 /// Maps an FFI/JNI integer USB transport mode code to [`UsbTransportPriority`]:
@@ -60,6 +62,7 @@ pub const VELA_EVENT_FILE_RECEIVED: u32 = 6;
 pub const VELA_EVENT_FAST_INPUT: u32 = 7;
 pub const VELA_EVENT_CLIENT_AUDIO: u32 = 8;
 pub const VELA_EVENT_BINARY_ASSET: u32 = 9;
+pub const VELA_EVENT_TRANSPORT_DIAGNOSTIC: u32 = 10;
 
 pub const VELA_CLIENT_EVENT_CONNECTED: u32 = 1;
 pub const VELA_CLIENT_EVENT_DISCONNECTED: u32 = 2;
@@ -361,8 +364,241 @@ struct ActiveSessionSlot {
     still_tx: mpsc::Sender<(StillFrameHeader, Bytes)>,
     cursor_tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>,
     asset_tx: mpsc::Sender<(AssetFrameHeader, Bytes)>,
-    abr: Arc<Mutex<AbrController>>,
     authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>>,
+    direct_endpoints_pushed: Arc<AtomicBool>,
+}
+
+const MAX_DIRECT_ENDPOINTS_JSON_BYTES: usize = 16 * 1024;
+const MAX_DIRECT_ENDPOINT_IPV6S: usize = 8;
+
+fn parse_direct_endpoints_json(raw: &[u8], fallback_port: u16) -> Option<ControlMessage> {
+    let val: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let root = val.as_object()?;
+    let obj = if let Some(inner) = root.get("HostDirectEndpoints") {
+        inner.as_object()?
+    } else {
+        if let Some(ty_val) = root.get("type")
+            && ty_val.as_str() != Some("host_direct_endpoints")
+        {
+            return None;
+        }
+        let has_known_field = root.contains_key("lan_ipv4")
+            || root.contains_key("tailscale_ip")
+            || root.contains_key("global_ipv6s")
+            || root.contains_key("port");
+        if !has_known_field {
+            return None;
+        }
+        root
+    };
+
+    let lan_ipv4 = match obj.get("lan_ipv4") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(_) => return None,
+    };
+    let tailscale_ip = match obj.get("tailscale_ip") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(_) => return None,
+    };
+    let mut global_ipv6s = Vec::new();
+    match obj.get("global_ipv6s") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                let raw_ip = item.as_str()?;
+                let trimmed = raw_ip.trim();
+                if !trimmed.is_empty() && !global_ipv6s.iter().any(|existing| existing == trimmed) {
+                    global_ipv6s.push(trimmed.to_string());
+                    if global_ipv6s.len() >= MAX_DIRECT_ENDPOINT_IPV6S {
+                        break;
+                    }
+                }
+            }
+        }
+        Some(_) => return None,
+    }
+    let parsed_port = match obj.get("port") {
+        None | Some(serde_json::Value::Null) => 0u16,
+        Some(v) => {
+            let n = v.as_u64()?;
+            u16::try_from(n).ok()?
+        }
+    };
+    let port = if parsed_port == 0 {
+        fallback_port
+    } else {
+        parsed_port
+    };
+    if port == 0 {
+        return None;
+    }
+
+    Some(ControlMessage::HostDirectEndpoints {
+        lan_ipv4,
+        tailscale_ip,
+        global_ipv6s,
+        port,
+    })
+}
+
+fn parse_control_json(raw: &[u8]) -> Option<ControlMessage> {
+    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(raw) {
+        return Some(msg);
+    }
+    let val: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    if val.get("type").and_then(|v| v.as_str()) == Some("host_direct_endpoints") {
+        return parse_direct_endpoints_json(raw, 0);
+    }
+    None
+}
+
+fn push_initial_direct_endpoints(
+    session: &VelaSession,
+    direct_endpoints_slot: &Arc<Mutex<Option<ControlMessage>>>,
+    direct_endpoints_pushed: &Arc<AtomicBool>,
+    control_tx: &mpsc::Sender<ControlMessage>,
+) {
+    if !session.is_rtc_peer_capable() {
+        return;
+    }
+    let maybe_ep = direct_endpoints_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(ep) = maybe_ep
+        && direct_endpoints_pushed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let _ = control_tx.try_send(ep);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_video_pump(
+    mut video_rx: mpsc::Receiver<(VideoFrameHeader, Bytes)>,
+    video_sess: Arc<VelaSession>,
+    video_last_abr: Arc<Mutex<Option<AbrAction>>>,
+    video_cb: CallbackCtx,
+    video_sess_slot: Arc<Mutex<Option<ActiveSessionSlot>>>,
+    video_remote: String,
+) {
+    while let Some((header, data)) = video_rx.recv().await {
+        match video_sess.send_video_frame(header, data).await {
+            Ok(true) => {
+                let rtt = video_sess.rtt();
+                let cur_stats = video_sess.connection_abr_stats_snapshot();
+                let sample = TransportStatsSample {
+                    rtt,
+                    cwnd_bytes: cur_stats.cwnd_bytes,
+                    ..TransportStatsSample::default()
+                };
+                // Single-source-of-truth: in `VelaRtc` mode `on_stream_abr_sample` is a
+                // guaranteed no-op returning GCC's authoritative action; in `StreamPerFrame`
+                // it steps down cleanly on reference-frame stall.
+                let action = video_sess.on_stream_abr_sample(sample, true);
+                let changed = {
+                    let mut prev = video_last_abr.lock().unwrap_or_else(|e| e.into_inner());
+                    if *prev != Some(action) {
+                        *prev = Some(action);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    let path = video_sess.remote_label();
+                    let active_mode = video_sess.video_transport_mode();
+                    let mode = match active_mode {
+                        VideoTransportMode::VelaRtc => "rtc",
+                        VideoTransportMode::StreamPerFrame => "stream",
+                    };
+                    let json = if active_mode == VideoTransportMode::VelaRtc {
+                        let tele = video_sess.rtc_sender_telemetry();
+                        format!(
+                            "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1},\"cwnd_bytes\":{},\"path\":\"{}\",\"mode\":\"{}\",\"reason\":\"pli\",\"rtc_loss_pct\":{:.2},\"rtc_acked_kbps\":{},\"rtc_fec_pct\":{},\"rtc_rtx\":{},\"rtc_pli\":{},\"rtc_locked\":{}}}",
+                            action.target_bitrate_kbps,
+                            action.target_fps,
+                            rtt.as_secs_f64() * 1000.0,
+                            cur_stats.cwnd_bytes,
+                            path,
+                            mode,
+                            tele.recent_feedback_loss_rate * 100.0,
+                            tele.acked_receive_kbps.unwrap_or(0),
+                            tele.fec_overhead_pct,
+                            tele.retransmits_sent,
+                            tele.pli_received,
+                            tele.stream_locked
+                        )
+                    } else {
+                        format!(
+                            "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1},\"cwnd_bytes\":{},\"path\":\"{}\",\"mode\":\"{}\",\"reason\":\"pli\"}}",
+                            action.target_bitrate_kbps,
+                            action.target_fps,
+                            rtt.as_secs_f64() * 1000.0,
+                            cur_stats.cwnd_bytes,
+                            path,
+                            mode
+                        )
+                    };
+                    video_cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
+                }
+                video_cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let is_fatal = video_sess.is_closed()
+                    || matches!(
+                        err,
+                        vela_transport::TransportError::Closed
+                            | vela_transport::TransportError::Connection(_)
+                    );
+                eprintln!(
+                    "[vela-ffi] video_handle send_video_frame failed (gop={}, frame={}, remote={}, fatal={is_fatal}): {err}",
+                    header.gop_id, header.frame_id, video_remote
+                );
+                let diag = serde_json::json!({
+                    "source": "video_handle",
+                    "gop_id": header.gop_id,
+                    "frame_id": header.frame_id,
+                    "remote": video_remote,
+                    "fatal": is_fatal,
+                    "error": err.to_string(),
+                });
+                if let Ok(bytes) = serde_json::to_vec(&diag) {
+                    video_cb.emit(VELA_EVENT_TRANSPORT_DIAGNOSTIC, &bytes);
+                }
+                if is_fatal {
+                    video_sess.close();
+                    let was_active = {
+                        let mut guard = video_sess_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(curr) = guard.as_ref() {
+                            if Arc::ptr_eq(&curr.session, &video_sess) {
+                                *guard = None;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if was_active {
+                        let live_remote = video_sess.remote_label();
+                        let label = if live_remote.is_empty() {
+                            video_remote.as_str()
+                        } else {
+                            live_remote.as_str()
+                        };
+                        video_cb.emit(VELA_EVENT_CLIENT_DISCONNECTED, label.as_bytes());
+                    }
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Returns true when the peer label represents a USB-C wired bridge connection (client-side
@@ -375,6 +611,7 @@ struct VelaServerInner {
     rt: SafeRuntime,
     server: Arc<VelaServer>,
     active_session: Arc<Mutex<Option<ActiveSessionSlot>>>,
+    direct_endpoints: Arc<Mutex<Option<ControlMessage>>>,
     download_dir: Arc<Mutex<Option<PathBuf>>>,
     download_dir_notify: Arc<Notify>,
     barrier: Arc<CallbackBarrier>,
@@ -530,6 +767,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
         let port = server.local_addr().map(|a| a.port()).unwrap_or(addr.port());
         let server = Arc::new(server);
         let active_session: Arc<Mutex<Option<ActiveSessionSlot>>> = Arc::new(Mutex::new(None));
+        let direct_endpoints: Arc<Mutex<Option<ControlMessage>>> = Arc::new(Mutex::new(None));
         let download_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let download_dir_notify = Arc::new(Notify::new());
         let barrier = Arc::new(CallbackBarrier::new());
@@ -543,15 +781,18 @@ pub unsafe extern "C" fn vela_server_start_ex(
         // unauthorized/stalled peer NEVER blocks or displaces an active authorized session.
         let srv_clone = server.clone();
         let sess_slot = active_session.clone();
+        let direct_ep_slot = direct_endpoints.clone();
         let dl_dir_slot = download_dir.clone();
         let dl_notify = download_dir_notify.clone();
         let accept_cb = cb.clone();
         rt.spawn(async move {
             while let Some(incoming) = srv_clone.accept_incoming().await {
                 let sess_slot = sess_slot.clone();
+                let direct_ep_slot = direct_ep_slot.clone();
                 let dl_dir_slot = dl_dir_slot.clone();
                 let dl_notify = dl_notify.clone();
                 let cb = accept_cb.clone();
+                let fast_srv = srv_clone.clone();
                 tokio::spawn(async move {
                     // `incoming.accept()` cryptographically verifies mTLS / P2P peer identity and
                     // enforces `AuthorizedClientsStore` + `Hello.pairing_token` BEFORE returning.
@@ -567,8 +808,8 @@ pub unsafe extern "C" fn vela_server_start_ex(
 
                     // Bounded ordered FIFO per-session sender pumps (zero per-message `rt.spawn`).
                     let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(256);
-                    let (audio_tx, mut audio_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(64);
-                    let (video_tx, mut video_rx) = mpsc::channel::<(VideoFrameHeader, Bytes)>(64);
+                    let (audio_tx, mut audio_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(256);
+                    let (video_tx, video_rx) = mpsc::channel::<(VideoFrameHeader, Bytes)>(64);
                     let (still_tx, mut still_rx) = mpsc::channel::<(StillFrameHeader, Bytes)>(4);
                     let (cursor_tx, mut cursor_rx) =
                         mpsc::channel::<(CursorUpdateHeader, Bytes)>(64);
@@ -592,13 +833,14 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     });
 
                     let remote_is_usb = is_usb_or_loopback_remote(&remote);
-                    // Fresh per-session ABR 2.0 controller (never carries stale RTT across clients).
-                    let mut initial_abr = AbrController::new(20_000);
+                    // Fresh per-session unified rate controller owned directly by `VelaSession`.
+                    let _ = session.set_abr_caps(ABR_DEFAULT_MAX_KBPS, ABR_DEFAULT_MAX_FPS);
                     if remote_is_usb {
-                        initial_abr.set_ultra_low_rtt_floor_kbps(45_000);
+                        let _ = session.set_abr_ultra_low_rtt_floor_kbps(45_000);
                     }
-                    let session_abr = Arc::new(Mutex::new(initial_abr));
                     let last_abr_emitted = Arc::new(Mutex::new(None::<AbrAction>));
+                    let direct_endpoints_pushed = Arc::new(AtomicBool::new(false));
+                    let host_ctrl_tx = control_tx.clone();
                     {
                         let mut guard = sess_slot.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(prev) = guard.take() {
@@ -612,8 +854,8 @@ pub unsafe extern "C" fn vela_server_start_ex(
                             still_tx,
                             cursor_tx,
                             asset_tx,
-                            abr: session_abr.clone(),
                             authorized_file_transfers,
+                            direct_endpoints_pushed: direct_endpoints_pushed.clone(),
                         });
                     }
                     cb.emit(VELA_EVENT_CLIENT_CONNECTED, remote.as_bytes());
@@ -656,45 +898,14 @@ pub unsafe extern "C" fn vela_server_start_ex(
 
                     // Strictly ordered per-session video sender pump so consecutive IPPP frames
                     // never invert across multi-threaded Tokio worker spawns.
-                    let video_sess = session.clone();
-                    let video_abr = session_abr.clone();
-                    let video_last_abr = last_abr_emitted.clone();
-                    let video_cb = cb.clone();
-                    let video_handle = tokio::spawn(async move {
-                        while let Some((header, data)) = video_rx.recv().await {
-                            if let Ok(stalled) = video_sess.send_video_frame(header, data).await
-                                && stalled
-                            {
-                                let rtt = video_sess.rtt();
-                                let action = video_abr
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .on_sample(rtt, true);
-                                let changed = {
-                                    let mut prev =
-                                        video_last_abr.lock().unwrap_or_else(|e| e.into_inner());
-                                    if *prev != Some(action) {
-                                        *prev = Some(action);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                };
-                                if changed {
-                                    let path = video_sess.remote_label();
-                                    let json = format!(
-                                        "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1},\"path\":\"{}\"}}",
-                                        action.target_bitrate_kbps,
-                                        action.target_fps,
-                                        rtt.as_secs_f64() * 1000.0,
-                                        path
-                                    );
-                                    video_cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
-                                }
-                                video_cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
-                            }
-                        }
-                    });
+                    let video_handle = tokio::spawn(run_video_pump(
+                        video_rx,
+                        session.clone(),
+                        last_abr_emitted.clone(),
+                        cb.clone(),
+                        sess_slot.clone(),
+                        remote.clone(),
+                    ));
 
                     // Strictly ordered per-session cursor update pump so rapid 120Hz cursor position
                     // and shape updates never reorder across Tokio worker threads.
@@ -721,45 +932,88 @@ pub unsafe extern "C" fn vela_server_start_ex(
                         }
                     });
 
-                    // Periodic RTT + QUIC stats -> ABR 2.0 loop + dynamic iroh path refresh.
+                    // Periodic RTT + QUIC stats -> UnifiedRateController loop + dynamic iroh path refresh.
                     let abr_sess = session.clone();
-                    let abr_ctrl = session_abr.clone();
                     let abr_last = last_abr_emitted.clone();
                     let abr_cb = cb.clone();
                     let mut last_path = remote.clone();
                     let abr_handle = tokio::spawn(async move {
-                        let mut tick = tokio::time::interval(Duration::from_millis(250));
                         let mut ultra_low_rtt_boosted = remote_is_usb;
-                        let mut prev_stats = abr_sess.connection_stats_snapshot();
+                        if !ultra_low_rtt_boosted
+                            && abr_sess.rtt() < Duration::from_micros(2_500)
+                        {
+                            ultra_low_rtt_boosted = true;
+                            let _ = abr_sess.set_abr_ultra_low_rtt_floor_kbps(45_000);
+                        }
+                        // Skip Tick-0 (`t = 0ms`, where `elapsed < 100ms` leaves `actual_send_kbps`
+                        // as `None` and falsely defeats ABR's app-limited/idle guards on Frame #0).
+                        let first_tick =
+                            tokio::time::Instant::now() + Duration::from_millis(250);
+                        let mut tick =
+                            tokio::time::interval_at(first_tick, Duration::from_millis(250));
+                        let mut prev_stats = abr_sess.connection_abr_stats_snapshot();
+                        let mut prev_tick_at = std::time::Instant::now();
+                        let mut prev_mode = abr_sess.video_transport_mode();
                         loop {
                             tick.tick().await;
+                            let now = std::time::Instant::now();
+                            let elapsed = now.saturating_duration_since(prev_tick_at);
                             let rtt = abr_sess.rtt();
-                            let cur_stats = abr_sess.connection_stats_snapshot();
+                            let cur_stats = abr_sess.connection_abr_stats_snapshot();
+                            let actual_send_kbps = if elapsed >= Duration::from_millis(100) {
+                                let sent_bytes_delta =
+                                    cur_stats.sent_bytes.saturating_sub(prev_stats.sent_bytes);
+                                let kbps = ((sent_bytes_delta as f64 * 8.0)
+                                    / (elapsed.as_secs_f64() * 1000.0))
+                                    .round()
+                                    .clamp(0.0, u32::MAX as f64)
+                                    as u32;
+                                Some(kbps)
+                            } else {
+                                None
+                            };
                             let sample = TransportStatsSample {
                                 rtt,
-                                lost_packets_delta: cur_stats.0.saturating_sub(prev_stats.0),
-                                sent_packets_delta: cur_stats.1.saturating_sub(prev_stats.1),
-                                congestion_events_delta: cur_stats.2.saturating_sub(prev_stats.2),
+                                lost_packets_delta: cur_stats
+                                    .lost_packets
+                                    .saturating_sub(prev_stats.lost_packets),
+                                sent_packets_delta: cur_stats
+                                    .sent_packets
+                                    .saturating_sub(prev_stats.sent_packets),
+                                congestion_events_delta: cur_stats
+                                    .congestion_events
+                                    .saturating_sub(prev_stats.congestion_events),
+                                cwnd_bytes: cur_stats.cwnd_bytes,
+                                actual_send_kbps,
                             };
                             prev_stats = cur_stats;
+                            prev_tick_at = now;
 
-                            let action = {
-                                let mut ctrl = abr_ctrl.lock().unwrap_or_else(|e| e.into_inner());
-                                if !ultra_low_rtt_boosted
-                                    && (remote_is_usb || rtt < Duration::from_micros(2_500))
-                                {
-                                    ultra_low_rtt_boosted = true;
-                                    ctrl.set_ultra_low_rtt_floor_kbps(45_000);
-                                }
-                                ctrl.on_network_sample(sample, false)
-                            };
+                            if !ultra_low_rtt_boosted
+                                && (remote_is_usb || rtt < Duration::from_micros(2_500))
+                            {
+                                ultra_low_rtt_boosted = true;
+                                let _ = abr_sess.set_abr_ultra_low_rtt_floor_kbps(45_000);
+                            }
+
+                            let active_mode = abr_sess.video_transport_mode();
+                            let mode_changed = active_mode != prev_mode;
+                            if mode_changed {
+                                prev_mode = active_mode;
+                            }
+                            let action = abr_sess.on_stream_abr_sample(sample, false);
                             let cur_path = abr_sess.remote_label();
                             let path_changed = cur_path != last_path;
                             if path_changed {
                                 last_path = cur_path.clone();
                             }
+                            let mode_str = match active_mode {
+                                VideoTransportMode::VelaRtc => "rtc",
+                                VideoTransportMode::StreamPerFrame => "stream",
+                            };
                             let action_changed = {
-                                let mut prev = abr_last.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut prev =
+                                    abr_last.lock().unwrap_or_else(|e| e.into_inner());
                                 if *prev != Some(action) {
                                     *prev = Some(action);
                                     true
@@ -767,14 +1021,45 @@ pub unsafe extern "C" fn vela_server_start_ex(
                                     false
                                 }
                             };
-                            if action_changed || path_changed {
-                                let json = format!(
-                                    "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1},\"path\":\"{}\"}}",
-                                    action.target_bitrate_kbps,
-                                    action.target_fps,
-                                    rtt.as_secs_f64() * 1000.0,
-                                    cur_path
-                                );
+                            if action_changed || path_changed || mode_changed {
+                                let json = if active_mode == VideoTransportMode::VelaRtc
+                                    || mode_changed
+                                {
+                                    let tele = abr_sess.rtc_sender_telemetry();
+                                    format!(
+                                        "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1},\"cwnd_bytes\":{},\"actual_send_kbps\":{},\"lost_delta\":{},\"sent_delta\":{},\"cong_delta\":{},\"path\":\"{}\",\"mode\":\"{}\",\"rtc_loss_pct\":{:.2},\"rtc_acked_kbps\":{},\"rtc_fec_pct\":{},\"rtc_rtx\":{},\"rtc_pli\":{},\"rtc_locked\":{}}}",
+                                        action.target_bitrate_kbps,
+                                        action.target_fps,
+                                        rtt.as_secs_f64() * 1000.0,
+                                        cur_stats.cwnd_bytes,
+                                        actual_send_kbps.unwrap_or(0),
+                                        sample.lost_packets_delta,
+                                        sample.sent_packets_delta,
+                                        sample.congestion_events_delta,
+                                        cur_path,
+                                        mode_str,
+                                        tele.recent_feedback_loss_rate * 100.0,
+                                        tele.acked_receive_kbps.unwrap_or(0),
+                                        tele.fec_overhead_pct,
+                                        tele.retransmits_sent,
+                                        tele.pli_received,
+                                        tele.stream_locked
+                                    )
+                                } else {
+                                    format!(
+                                        "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1},\"cwnd_bytes\":{},\"actual_send_kbps\":{},\"lost_delta\":{},\"sent_delta\":{},\"cong_delta\":{},\"path\":\"{}\",\"mode\":\"{}\"}}",
+                                        action.target_bitrate_kbps,
+                                        action.target_fps,
+                                        rtt.as_secs_f64() * 1000.0,
+                                        cur_stats.cwnd_bytes,
+                                        actual_send_kbps.unwrap_or(0),
+                                        sample.lost_packets_delta,
+                                        sample.sent_packets_delta,
+                                        sample.congestion_events_delta,
+                                        cur_path,
+                                        mode_str
+                                    )
+                                };
                                 abr_cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
                             }
                         }
@@ -786,6 +1071,14 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     let fast_input_handle = tokio::spawn(async move {
                         let mut wire = [0u8; FastInputPacket::WIRE_LEN];
                         while let Ok(pkt) = fast_sess.recv_fast_input().await {
+                            // Hard host boundary: drop all FastInput datagrams/streams when the
+                            // verified peer is restricted to `ObserveOnly`.
+                            if let Some(peer_id) = fast_sess.peer_auth_id()
+                                && fast_srv.peer_permission_tier(peer_id)
+                                    == ClientPermissionTier::ObserveOnly
+                            {
+                                continue;
+                            }
                             pkt.encode(&mut wire);
                             fast_cb.emit(VELA_EVENT_FAST_INPUT, &wire);
                         }
@@ -851,7 +1144,37 @@ pub unsafe extern "C" fn vela_server_start_ex(
                         }
                     });
 
+                    // Backward-compatible 0x09 RtcCapabilities uni-stream receive & reply loop
+                    let rtc_caps_sess = session.clone();
+                    let rtc_caps_cb = cb.clone();
+                    let rtc_caps_ctrl_tx = host_ctrl_tx.clone();
+                    let rtc_caps_ep_slot = direct_ep_slot.clone();
+                    let rtc_caps_ep_pushed = direct_endpoints_pushed.clone();
+                    let rtc_caps_recv_handle = tokio::spawn(async move {
+                        let mut replied_stream = false;
+                        while let Ok(caps) = rtc_caps_sess.recv_rtc_capabilities().await {
+                            if !replied_stream {
+                                let _ = rtc_caps_sess
+                                    .send_rtc_capabilities_stream(
+                                        VelaSession::local_rtc_capabilities_header(),
+                                    )
+                                    .await;
+                                replied_stream = true;
+                            }
+                            push_initial_direct_endpoints(
+                                &rtc_caps_sess,
+                                &rtc_caps_ep_slot,
+                                &rtc_caps_ep_pushed,
+                                &rtc_caps_ctrl_tx,
+                            );
+                            if let Ok(json) = serde_json::to_vec(&caps.into_control_message()) {
+                                rtc_caps_cb.emit(VELA_EVENT_CONTROL_JSON, &json);
+                            }
+                        }
+                    });
+
                     // Control receive loop
+                    let mut sent_rtc_caps = false;
                     loop {
                         match session.recv_control().await {
                             Ok(ControlMessage::Disconnect) => {
@@ -864,6 +1187,31 @@ pub unsafe extern "C" fn vela_server_start_ex(
                                 cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
                             }
                             Ok(msg) => {
+                                if let ControlMessage::RtcMediaCapabilities {
+                                    version,
+                                    max_datagram_bytes,
+                                    fec_schemes,
+                                    adaptive_enabled,
+                                } = &msg
+                                {
+                                    session.set_peer_rtc_capabilities(
+                                        *version,
+                                        *max_datagram_bytes,
+                                        *fec_schemes,
+                                        *adaptive_enabled,
+                                    );
+                                    if !sent_rtc_caps {
+                                        let _ = host_ctrl_tx
+                                            .try_send(VelaSession::local_rtc_capabilities());
+                                        sent_rtc_caps = true;
+                                    }
+                                    push_initial_direct_endpoints(
+                                        &session,
+                                        &direct_ep_slot,
+                                        &direct_endpoints_pushed,
+                                        &host_ctrl_tx,
+                                    );
+                                }
                                 if let Ok(json) = serde_json::to_vec(&msg) {
                                     cb.emit(VELA_EVENT_CONTROL_JSON, &json);
                                 }
@@ -882,6 +1230,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     fast_input_handle.abort();
                     client_audio_recv_handle.abort();
                     asset_recv_handle.abort();
+                    rtc_caps_recv_handle.abort();
                     file_handle.abort();
                     let was_active = {
                         let mut guard = sess_slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -897,7 +1246,13 @@ pub unsafe extern "C" fn vela_server_start_ex(
                         }
                     };
                     if was_active {
-                        cb.emit(VELA_EVENT_CLIENT_DISCONNECTED, remote.as_bytes());
+                        let live_remote = session.remote_label();
+                        let label = if live_remote.is_empty() {
+                            remote.as_str()
+                        } else {
+                            live_remote.as_str()
+                        };
+                        cb.emit(VELA_EVENT_CLIENT_DISCONNECTED, label.as_bytes());
                     }
                 });
             }
@@ -907,6 +1262,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
             rt: SafeRuntime::new(rt),
             server,
             active_session,
+            direct_endpoints,
             download_dir,
             download_dir_notify,
             barrier,
@@ -1021,6 +1377,93 @@ pub unsafe extern "C" fn vela_server_authorized_peer_count(
             return 0;
         };
         h.server.authorized_peer_count()
+    })
+}
+
+/// Returns the live host-enforced permission tier (`0 = observe_only`, `1 = virtual_only`,
+/// `2 = full_control`) for the currently active client session, looked up dynamically from
+/// `AuthorizedClientsStore` by its cryptographically verified `peer_id`.
+///
+/// # Safety
+/// `handle` must be null or a handle returned by `vela_server_start*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_active_client_permission_tier(
+    handle: *const VelaServerHandle,
+) -> u8 {
+    ffi_guard(ClientPermissionTier::FullControl.as_u8(), || {
+        let Some(h) = lookup_server_handle(handle) else {
+            return ClientPermissionTier::FullControl.as_u8();
+        };
+        let peer_id = {
+            let guard = h.active_session.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .and_then(|slot| slot.session.peer_auth_id().map(str::to_string))
+        };
+        match peer_id {
+            Some(pid) => h.server.peer_permission_tier(&pid).as_u8(),
+            None => ClientPermissionTier::FullControl.as_u8(),
+        }
+    })
+}
+
+/// Copies the cryptographically verified `peer_id` of the currently active session into `out_buf`.
+/// Returns bytes written (excluding NUL), or `0` if no session is active.
+///
+/// # Safety
+/// `handle` must be null or a handle returned by `vela_server_start*`; `out_buf` must be writable
+/// for `out_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_active_client_peer_id(
+    handle: *const VelaServerHandle,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> usize {
+    ffi_guard(0, || {
+        let Some(h) = lookup_server_handle(handle) else {
+            return 0;
+        };
+        let peer_id = {
+            let guard = h.active_session.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .and_then(|slot| slot.session.peer_auth_id().map(str::to_string))
+        };
+        match peer_id {
+            Some(pid) => copy_c_string(&pid, out_buf, out_len),
+            None => 0,
+        }
+    })
+}
+
+/// Updates the persisted permission tier (`0 = observe_only`, `1 = virtual_only`,
+/// `2 = full_control`) for an enrolled `peer_id` in `authorized_clients.json`.
+///
+/// # Safety
+/// `handle` must be null or a handle returned by `vela_server_start*`; `peer_id` must be a valid
+/// NUL-terminated UTF-8 string when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_set_peer_permission_tier(
+    handle: *const VelaServerHandle,
+    peer_id: *const c_char,
+    tier: u8,
+) -> bool {
+    ffi_guard(false, || {
+        let Some(h) = lookup_server_handle(handle) else {
+            return false;
+        };
+        if peer_id.is_null() {
+            return false;
+        }
+        let Ok(pid) = unsafe { CStr::from_ptr(peer_id) }.to_str() else {
+            return false;
+        };
+        let Some(parsed_tier) = ClientPermissionTier::from_u8(tier) else {
+            return false;
+        };
+        h.server
+            .set_peer_permission_tier(pid, parsed_tier)
+            .unwrap_or(false)
     })
 }
 
@@ -1306,7 +1749,7 @@ pub unsafe extern "C" fn vela_server_send_control_json(
             return false;
         };
         let raw = unsafe { slice::from_raw_parts(json_utf8, len) };
-        let Ok(msg) = serde_json::from_slice::<ControlMessage>(raw) else {
+        let Some(msg) = parse_control_json(raw) else {
             return false;
         };
         let Some(control_tx) = h
@@ -1319,6 +1762,60 @@ pub unsafe extern "C" fn vela_server_send_control_json(
             return false;
         };
         control_tx.try_send(msg).is_ok()
+    })
+}
+
+/// Updates the host's live direct network endpoints JSON (`lan_ipv4`, `tailscale_ip`,
+/// `global_ipv6s`, `port`) stored on `handle`. Accepts both flat JSON (with or without
+/// `"type":"host_direct_endpoints"`) and externally-tagged `{"HostDirectEndpoints":{...}}`.
+///
+/// Immediately pushes `ControlMessage::HostDirectEndpoints` to the active connected session ONLY
+/// when the peer has already negotiated `vela-rtc` capabilities (`is_rtc_peer_capable() == true`).
+/// Legacy v0.1..v0.8.0 clients that never advertise `RtcMediaCapabilities` NEVER receive
+/// discriminant 60.
+///
+/// # Safety
+/// `handle` must be null or a live server handle; `json_ptr` must be readable for `json_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_set_direct_endpoints(
+    handle: *const VelaServerHandle,
+    json_ptr: *const u8,
+    json_len: usize,
+) -> bool {
+    ffi_guard(false, || {
+        if json_ptr.is_null() || json_len == 0 || json_len > MAX_DIRECT_ENDPOINTS_JSON_BYTES {
+            return false;
+        }
+        let Some(h) = lookup_server_handle(handle) else {
+            return false;
+        };
+        let raw = unsafe { slice::from_raw_parts(json_ptr, json_len) };
+        let Some(msg) = parse_direct_endpoints_json(raw, h.port) else {
+            return false;
+        };
+        {
+            let mut guard = h.direct_endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(msg.clone());
+        }
+        let target = h
+            .active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|slot| {
+                (
+                    slot.session.clone(),
+                    slot.control_tx.clone(),
+                    slot.direct_endpoints_pushed.clone(),
+                )
+            });
+        if let Some((session, control_tx, pushed)) = target
+            && session.is_rtc_peer_capable()
+        {
+            pushed.store(true, Ordering::Release);
+            let _ = control_tx.try_send(msg);
+        }
+        true
     })
 }
 
@@ -1530,6 +2027,38 @@ pub unsafe extern "C" fn vela_server_send_cursor_update(
     png_bytes: *const u8,
     png_len: usize,
 ) -> bool {
+    unsafe {
+        vela_server_send_cursor_update_ex(
+            handle, visible, hot_x, hot_y, width, height, x_norm, y_norm, shape_hash, png_bytes,
+            png_len, visible, 0,
+        )
+    }
+}
+
+/// Extended cursor update C-ABI carrying `in_bounds` (preserving real display coordinates across
+/// typing auto-hide) and `input_echo_seq` (16-bit causal echo of the latest applied `FastInput`
+/// `aux` sequence number).
+///
+/// # Safety
+/// `handle` must be null or a live server handle; when `png_len > 0`, `png_bytes` must be readable
+/// for `png_len` bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vela_server_send_cursor_update_ex(
+    handle: *const VelaServerHandle,
+    visible: bool,
+    hot_x: u16,
+    hot_y: u16,
+    width: u16,
+    height: u16,
+    x_norm: f32,
+    y_norm: f32,
+    shape_hash: u64,
+    png_bytes: *const u8,
+    png_len: usize,
+    in_bounds: bool,
+    input_echo_seq: u16,
+) -> bool {
     ffi_guard(false, || {
         if png_len > MAX_CURSOR_IMAGE_BYTES || (png_len > 0 && png_bytes.is_null()) {
             return false;
@@ -1561,6 +2090,8 @@ pub unsafe extern "C" fn vela_server_send_cursor_update(
             y_norm,
             shape_hash,
             img_len: png.len() as u32,
+            in_bounds: visible || in_bounds,
+            input_echo_seq,
         };
         cursor_tx.try_send((hdr, png)).is_ok()
     })
@@ -1584,19 +2115,37 @@ pub unsafe extern "C" fn vela_server_set_target_fps_cap(
         let Some(h) = lookup_server_handle(handle) else {
             return false;
         };
-        let Some(abr) = h
+        let Some(session) = h
             .active_session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|s| s.abr.clone())
+            .map(|s| s.session.clone())
         else {
             return false;
         };
-        abr.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_caps(max_bitrate_kbps, max_fps);
+        let _ = session.set_abr_caps(max_bitrate_kbps, max_fps);
         true
+    })
+}
+
+/// Returns the active session's lock-free `VelaRtc` pacer queued wire delay in milliseconds
+/// (`0` on LAN `StreamPerFrame` sessions or when idle/disconnected) so host capture ingress can
+/// skip raw frames prior to encoding when a constrained 5G/WAN link builds backlog.
+///
+/// # Safety
+/// `handle` must be null or a live server handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_video_queue_delay_ms(handle: *const VelaServerHandle) -> u32 {
+    ffi_guard(0, || {
+        let Some(h) = lookup_server_handle(handle) else {
+            return 0;
+        };
+        h.active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |s| s.session.rtc_pacer_queue_delay_ms())
     })
 }
 
@@ -1858,7 +2407,7 @@ pub unsafe extern "C" fn vela_client_connect(
         }
 
         let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .thread_name("vela-client-quic")
             .build()
@@ -2023,10 +2572,22 @@ pub unsafe extern "C" fn vela_client_connect(
             }
         });
 
+        // 0x09 RtcCapabilities uni-stream receive loop
+        let rtc_caps_recv_sess = session.clone();
+        let rtc_caps_recv_cb = cb_ctx.clone();
+        let rtc_caps_recv_handle = rt.spawn(async move {
+            while let Ok(caps) = rtc_caps_recv_sess.recv_rtc_capabilities().await {
+                if let Ok(json) = serde_json::to_vec(&caps.into_control_message()) {
+                    rtc_caps_recv_cb.emit(VELA_CLIENT_EVENT_CONTROL_JSON, &json);
+                }
+            }
+        });
+
         // Control receive loop (drives session disconnect cleanup)
         let ctrl_recv_sess = session.clone();
         let ctrl_cb = cb_ctx.clone();
         rt.spawn(async move {
+            let mut sent_rtc_caps = false;
             let reason = loop {
                 match ctrl_recv_sess.recv_control().await {
                     Ok(ControlMessage::Disconnect) => {
@@ -2036,6 +2597,36 @@ pub unsafe extern "C" fn vela_client_connect(
                         break "peer disconnected".to_string();
                     }
                     Ok(msg) => {
+                        match &msg {
+                            ControlMessage::HelloAck { .. } if !sent_rtc_caps => {
+                                // Advertise vela-rtc over UniStreamKind::RtcCapabilities (0x09),
+                                // NEVER Stream-0 discriminant 59, so legacy v0.6/v0.7 hosts safely
+                                // drop 0x09 without failing Stream-0 postcard decode.
+                                sent_rtc_caps = true;
+                                let caps_sess = ctrl_recv_sess.clone();
+                                tokio::spawn(async move {
+                                    let _ = caps_sess
+                                        .send_rtc_capabilities_stream(
+                                            VelaSession::local_rtc_capabilities_header(),
+                                        )
+                                        .await;
+                                });
+                            }
+                            ControlMessage::RtcMediaCapabilities {
+                                version,
+                                max_datagram_bytes,
+                                fec_schemes,
+                                adaptive_enabled,
+                            } => {
+                                ctrl_recv_sess.set_peer_rtc_capabilities(
+                                    *version,
+                                    *max_datagram_bytes,
+                                    *fec_schemes,
+                                    *adaptive_enabled,
+                                );
+                            }
+                            _ => {}
+                        }
                         if let Ok(json) = serde_json::to_vec(&msg) {
                             ctrl_cb.emit(VELA_CLIENT_EVENT_CONTROL_JSON, &json);
                         }
@@ -2047,6 +2638,7 @@ pub unsafe extern "C" fn vela_client_connect(
             fast_send_handle.abort();
             mic_send_handle.abort();
             asset_send_handle.abort();
+            rtc_caps_recv_handle.abort();
             media_handle.abort();
             cursor_handle.abort();
             asset_recv_handle.abort();
@@ -2103,7 +2695,7 @@ pub unsafe extern "C" fn vela_client_send_control_json(
             return false;
         };
         let raw = unsafe { slice::from_raw_parts(json_utf8, len) };
-        let Ok(msg) = serde_json::from_slice::<ControlMessage>(raw) else {
+        let Some(msg) = parse_control_json(raw) else {
             return false;
         };
         h.control_tx.try_send(msg).is_ok()
@@ -4731,12 +5323,11 @@ mod tests {
             // Simulate a late 60Hz ClientCapabilities/RefreshRateControl cap (60 fps, 25 Mbps).
             assert!(unsafe { vela_server_set_target_fps_cap(handle, 60, 25_000) });
 
-            // Verify internal ABR controller preserved its 45 Mbps ceiling floor while applying 60 fps.
+            // Verify unified ABR controller preserved its 45 Mbps ceiling floor while applying 60 fps.
             let inner = lookup_server_handle(handle).expect("live server handle");
             let (max_kbps, max_fps) = {
                 let guard = inner.active_session.lock().unwrap_or_else(|e| e.into_inner());
-                let abr = guard.as_ref().expect("active session").abr.lock().unwrap();
-                (abr.max_kbps(), abr.max_fps())
+                guard.as_ref().expect("active session").session.abr_caps()
             };
             assert_eq!(
                 max_kbps, 45_000,
@@ -5447,5 +6038,1449 @@ mod tests {
             parse_usb_transport_priority(99),
             UsbTransportPriority::PreferUsb
         );
+    }
+
+    #[test]
+    fn ffi_rtc_capabilities_handshake_activates_both_sides_and_keeps_legacy_client_silent() {
+        use vela_protocol::{Orientation, VIDEO_FLAG_KEYFRAME};
+        use vela_transport::rtc::RtcRoutingPolicy;
+
+        struct SrvState {
+            connected: AtomicBool,
+            controls: Mutex<Vec<ControlMessage>>,
+        }
+        struct CliState {
+            connected: AtomicBool,
+            controls: Mutex<Vec<ControlMessage>>,
+        }
+
+        extern "C" fn srv_cb(ud: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const SrvState) };
+            match kind {
+                VELA_EVENT_CLIENT_CONNECTED => st.connected.store(true, Ordering::SeqCst),
+                VELA_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(bytes) {
+                        st.controls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        extern "C" fn cli_cb(ud: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const CliState) };
+            match kind {
+                VELA_CLIENT_EVENT_CONNECTED => st.connected.store(true, Ordering::SeqCst),
+                VELA_CLIENT_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(bytes) {
+                        st.controls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let srv_state = Box::new(SrvState {
+            connected: AtomicBool::new(false),
+            controls: Mutex::new(Vec::new()),
+        });
+        let cli_state = Box::new(CliState {
+            connected: AtomicBool::new(false),
+            controls: Mutex::new(Vec::new()),
+        });
+
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let srv_handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(srv_cb),
+                &*srv_state as *const SrvState as *mut c_void,
+            )
+        };
+        assert!(!srv_handle.is_null());
+
+        let port = unsafe { vela_server_port(srv_handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(srv_handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // Part 1: Modern FFI client (`vela_client_connect`) performs automatic
+        // `HelloAck -> RtcMediaCapabilities` bidirectional activation.
+        let cand = CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let fp_c = CString::new(fp.clone()).unwrap();
+        let cli_handle = unsafe {
+            vela_client_connect(
+                cand.as_ptr(),
+                fp_c.as_ptr(),
+                std::ptr::null(),
+                Some(cli_cb),
+                &*cli_state as *const CliState as *mut c_void,
+            )
+        };
+        assert!(!cli_handle.is_null());
+
+        let hello = ControlMessage::Hello {
+            protocol_version: 1,
+            client_name: "vela-ffi-rtc-test".into(),
+            width: 1920,
+            height: 1080,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            prefer_codec: VideoCodec::Hevc,
+            pairing_token: None,
+            client_id: None,
+        };
+        let hello_json = serde_json::to_vec(&hello).unwrap();
+        assert!(unsafe {
+            vela_client_send_control_json(cli_handle, hello_json.as_ptr(), hello_json.len())
+        });
+
+        for _ in 0..200 {
+            let srv_got_hello = srv_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|m| matches!(m, ControlMessage::Hello { .. }));
+            if srv_state.connected.load(Ordering::SeqCst)
+                && cli_state.connected.load(Ordering::SeqCst)
+                && srv_got_hello
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(srv_state.connected.load(Ordering::SeqCst));
+        assert!(cli_state.connected.load(Ordering::SeqCst));
+
+        // Host replies with `HelloAck`; client MUST automatically send `RtcMediaCapabilities`,
+        // and host MUST automatically reply with its own `RtcMediaCapabilities`.
+        let hello_ack = ControlMessage::HelloAck {
+            protocol_version: 1,
+            host_name: "vela-host-test".into(),
+            display_width: 1920,
+            display_height: 1080,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            active_codec: VideoCodec::Hevc,
+        };
+        let hello_ack_json = serde_json::to_vec(&hello_ack).unwrap();
+        assert!(unsafe {
+            vela_server_send_control_json(srv_handle, hello_ack_json.as_ptr(), hello_ack_json.len())
+        });
+
+        let expected_caps = VelaSession::local_rtc_capabilities();
+        for _ in 0..300 {
+            let srv_got_caps = srv_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_caps);
+            let cli_got_caps = cli_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_caps);
+            if srv_got_caps && cli_got_caps {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            srv_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_caps),
+            "host must automatically receive client's RtcMediaCapabilities after HelloAck"
+        );
+        assert!(
+            cli_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_caps),
+            "client must automatically receive host's RtcMediaCapabilities reply"
+        );
+
+        // Verify `peer_rtc_capable` is live on BOTH host and client sessions by checking that
+        // `ForceRtcIfNegotiated` transitions both sessions into `VideoTransportMode::VelaRtc`.
+        let srv_inner = lookup_server_handle(srv_handle).expect("live server handle");
+        let srv_sess = srv_inner
+            .active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .expect("active host session")
+            .session
+            .clone();
+        let cli_inner = lookup_client_c_handle(cli_handle).expect("live client handle");
+        let cli_sess = cli_inner.session.clone();
+
+        srv_sess.set_rtc_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+        cli_sess.set_rtc_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let hdr = VideoFrameHeader {
+                gop_id: 1,
+                frame_id: 1,
+                pts_us: 16_666,
+                width: 1280,
+                height: 720,
+                codec: VideoCodec::Hevc,
+                flags: VIDEO_FLAG_KEYFRAME,
+            };
+            let _ = srv_sess
+                .send_video_frame(hdr, Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]))
+                .await
+                .unwrap();
+            let _ = cli_sess
+                .send_video_frame(hdr, Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]))
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            srv_sess.video_transport_mode(),
+            VideoTransportMode::VelaRtc,
+            "host session must have peer_rtc_capable activated after handshake"
+        );
+        assert_eq!(
+            cli_sess.video_transport_mode(),
+            VideoTransportMode::VelaRtc,
+            "client session must have peer_rtc_capable activated after handshake"
+        );
+
+        unsafe { vela_client_disconnect(cli_handle) };
+
+        // Part 2: Legacy client (never sends `RtcMediaCapabilities`) receives ZERO unsolicited
+        // `RtcMediaCapabilities` from host and remains pinned to `StreamPerFrame`.
+        srv_state.connected.store(false, Ordering::SeqCst);
+        srv_state
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        rt.block_on(async {
+            let (legacy_client, _, _) =
+                vela_transport::connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                    .await
+                    .expect("legacy connect");
+            legacy_client.send_control(&hello).await.unwrap();
+
+            for _ in 0..200 {
+                let got_hello = srv_state
+                    .controls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|m| matches!(m, ControlMessage::Hello { .. }));
+                if srv_state.connected.load(Ordering::SeqCst) && got_hello {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(srv_state.connected.load(Ordering::SeqCst));
+
+            assert!(unsafe {
+                vela_server_send_control_json(
+                    srv_handle,
+                    hello_ack_json.as_ptr(),
+                    hello_ack_json.len(),
+                )
+            });
+            let ping = ControlMessage::Ping { ts_us: 9001 };
+            let ping_json = serde_json::to_vec(&ping).unwrap();
+            assert!(unsafe {
+                vela_server_send_control_json(srv_handle, ping_json.as_ptr(), ping_json.len())
+            });
+
+            let m1 = tokio::time::timeout(Duration::from_secs(2), legacy_client.recv_control())
+                .await
+                .expect("legacy HelloAck timeout")
+                .unwrap();
+            assert_eq!(m1, hello_ack);
+            let m2 = tokio::time::timeout(Duration::from_secs(2), legacy_client.recv_control())
+                .await
+                .expect("legacy Ping timeout")
+                .unwrap();
+            assert_eq!(m2, ping);
+
+            let extra =
+                tokio::time::timeout(Duration::from_millis(120), legacy_client.recv_control())
+                    .await;
+            assert!(
+                extra.is_err(),
+                "legacy client must receive ZERO unsolicited RtcMediaCapabilities, got {extra:?}"
+            );
+
+            let legacy_srv_sess = srv_inner
+                .active_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .expect("active legacy session")
+                .session
+                .clone();
+            legacy_srv_sess.set_rtc_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+            let hdr = VideoFrameHeader {
+                gop_id: 2,
+                frame_id: 1,
+                pts_us: 33_332,
+                width: 1280,
+                height: 720,
+                codec: VideoCodec::Hevc,
+                flags: VIDEO_FLAG_KEYFRAME,
+            };
+            let _ = legacy_srv_sess
+                .send_video_frame(hdr, Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]))
+                .await
+                .unwrap();
+            assert_eq!(
+                legacy_srv_sess.video_transport_mode(),
+                VideoTransportMode::StreamPerFrame,
+                "legacy peer without RtcMediaCapabilities must stay pinned to StreamPerFrame"
+            );
+
+            legacy_client.close();
+        });
+
+        unsafe { vela_server_stop(srv_handle) };
+
+        // Part 3: Modern v0.8 FFI client (`vela_client_connect`) connecting to a host that NEVER
+        // speaks `0x09` MUST NOT send Stream-0 `ControlMessage::RtcMediaCapabilities` (discriminant
+        // 59) after `HelloAck`, so legacy v0.6/v0.7 hosts never hit a Stream-0 postcard decode crash.
+        let legacy_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let legacy_srv = legacy_rt
+            .block_on(async { VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap() });
+        let legacy_port = legacy_srv.local_addr().unwrap().port();
+        let legacy_fp = legacy_srv.fingerprint_hex();
+        let legacy_cli_state = Box::new(CliState {
+            connected: AtomicBool::new(false),
+            controls: Mutex::new(Vec::new()),
+        });
+        let legacy_cand = CString::new(format!("127.0.0.1:{legacy_port}")).unwrap();
+        let legacy_fp_c = CString::new(legacy_fp).unwrap();
+
+        let legacy_srv_handle = legacy_rt.spawn(async move {
+            let sess = legacy_srv.accept().await.expect("legacy srv accept");
+            let first = tokio::time::timeout(Duration::from_secs(3), sess.recv_control())
+                .await
+                .expect("legacy srv hello timeout")
+                .expect("legacy srv hello");
+            assert!(matches!(first, ControlMessage::Hello { .. }));
+            sess.send_control(&hello_ack).await.unwrap();
+            let ping = ControlMessage::Ping { ts_us: 77_001 };
+            sess.send_control(&ping).await.unwrap();
+            let next = tokio::time::timeout(Duration::from_secs(3), sess.recv_control())
+                .await
+                .expect("legacy srv pong timeout")
+                .expect("legacy srv pong");
+            assert!(
+                matches!(next, ControlMessage::Pong { ts_us: 77_001, .. }),
+                "v0.8 FFI client MUST NOT send Stream-0 RtcMediaCapabilities (discriminant 59) after HelloAck; got {next:?}"
+            );
+            sess
+        });
+
+        let legacy_cli_handle = unsafe {
+            vela_client_connect(
+                legacy_cand.as_ptr(),
+                legacy_fp_c.as_ptr(),
+                std::ptr::null(),
+                Some(cli_cb),
+                &*legacy_cli_state as *const CliState as *mut c_void,
+            )
+        };
+        assert!(!legacy_cli_handle.is_null());
+        assert!(unsafe {
+            vela_client_send_control_json(legacy_cli_handle, hello_json.as_ptr(), hello_json.len())
+        });
+
+        for _ in 0..300 {
+            let got_ping = legacy_cli_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|m| matches!(m, ControlMessage::Ping { ts_us: 77_001 }));
+            if got_ping {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pong_json = serde_json::to_vec(&ControlMessage::Pong {
+            ts_us: 77_001,
+            rtt_us: 500,
+            fps: 60,
+            bitrate_kbps: 20_000,
+        })
+        .unwrap();
+        assert!(unsafe {
+            vela_client_send_control_json(legacy_cli_handle, pong_json.as_ptr(), pong_json.len())
+        });
+
+        let legacy_srv_sess = legacy_rt.block_on(async { legacy_srv_handle.await.unwrap() });
+        let legacy_cli_inner =
+            lookup_client_c_handle(legacy_cli_handle).expect("live v0.8 client handle");
+        let legacy_cli_sess = legacy_cli_inner.session.clone();
+        legacy_cli_sess.set_rtc_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+        legacy_rt.block_on(async {
+            let hdr = VideoFrameHeader {
+                gop_id: 3,
+                frame_id: 1,
+                pts_us: 16_666,
+                width: 1280,
+                height: 720,
+                codec: VideoCodec::Hevc,
+                flags: VIDEO_FLAG_KEYFRAME,
+            };
+            let _ = legacy_cli_sess
+                .send_video_frame(hdr, Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]))
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            legacy_cli_sess.video_transport_mode(),
+            VideoTransportMode::StreamPerFrame,
+            "v0.8 FFI client talking to non-RTC host must remain pinned to StreamPerFrame"
+        );
+        legacy_srv_sess.close();
+        unsafe { vela_client_disconnect(legacy_cli_handle) };
+    }
+
+    #[test]
+    fn ffi_vela_rtc_target_caps_and_gcc_abr_single_source_of_truth() {
+        use vela_protocol::{Orientation, VIDEO_FLAG_KEYFRAME};
+        use vela_transport::rtc::RtcRoutingPolicy;
+
+        struct SrvState {
+            connected: AtomicBool,
+            controls: Mutex<Vec<ControlMessage>>,
+            abr_updates: Mutex<Vec<(u32, u8)>>,
+        }
+        struct CliState {
+            connected: AtomicBool,
+            controls: Mutex<Vec<ControlMessage>>,
+        }
+
+        extern "C" fn srv_cb(ud: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const SrvState) };
+            match kind {
+                VELA_EVENT_CLIENT_CONNECTED => st.connected.store(true, Ordering::SeqCst),
+                VELA_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(bytes) {
+                        st.controls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(msg);
+                    }
+                }
+                VELA_EVENT_ABR_UPDATE if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes)
+                        && let (Some(kbps), Some(fps)) =
+                            (v["target_bitrate_kbps"].as_u64(), v["target_fps"].as_u64())
+                    {
+                        st.abr_updates
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((kbps as u32, fps as u8));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        extern "C" fn cli_cb(ud: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const CliState) };
+            match kind {
+                VELA_CLIENT_EVENT_CONNECTED => st.connected.store(true, Ordering::SeqCst),
+                VELA_CLIENT_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(bytes) {
+                        st.controls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let srv_state = Box::new(SrvState {
+            connected: AtomicBool::new(false),
+            controls: Mutex::new(Vec::new()),
+            abr_updates: Mutex::new(Vec::new()),
+        });
+        let cli_state = Box::new(CliState {
+            connected: AtomicBool::new(false),
+            controls: Mutex::new(Vec::new()),
+        });
+
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let srv_handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(srv_cb),
+                &*srv_state as *const SrvState as *mut c_void,
+            )
+        };
+        assert!(!srv_handle.is_null());
+
+        let port = unsafe { vela_server_port(srv_handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(srv_handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let cand = CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let fp_c = CString::new(fp).unwrap();
+        let cli_handle = unsafe {
+            vela_client_connect(
+                cand.as_ptr(),
+                fp_c.as_ptr(),
+                std::ptr::null(),
+                Some(cli_cb),
+                &*cli_state as *const CliState as *mut c_void,
+            )
+        };
+        assert!(!cli_handle.is_null());
+
+        let hello = ControlMessage::Hello {
+            protocol_version: 1,
+            client_name: "vela-ffi-gcc-test".into(),
+            width: 1920,
+            height: 1080,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            prefer_codec: VideoCodec::Hevc,
+            pairing_token: None,
+            client_id: None,
+        };
+        let hello_json = serde_json::to_vec(&hello).unwrap();
+        assert!(unsafe {
+            vela_client_send_control_json(cli_handle, hello_json.as_ptr(), hello_json.len())
+        });
+
+        for _ in 0..200 {
+            let got_hello = srv_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|m| matches!(m, ControlMessage::Hello { .. }));
+            if srv_state.connected.load(Ordering::SeqCst)
+                && cli_state.connected.load(Ordering::SeqCst)
+                && got_hello
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let hello_ack = ControlMessage::HelloAck {
+            protocol_version: 1,
+            host_name: "vela-host-gcc".into(),
+            display_width: 1920,
+            display_height: 1080,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            active_codec: VideoCodec::Hevc,
+        };
+        let hello_ack_json = serde_json::to_vec(&hello_ack).unwrap();
+        assert!(unsafe {
+            vela_server_send_control_json(srv_handle, hello_ack_json.as_ptr(), hello_ack_json.len())
+        });
+
+        let expected_caps = VelaSession::local_rtc_capabilities();
+        for _ in 0..300 {
+            let srv_got = srv_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_caps);
+            let cli_got = cli_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_caps);
+            if srv_got && cli_got {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            srv_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_caps)
+        );
+
+        let srv_inner = lookup_server_handle(srv_handle).expect("live server handle");
+        let srv_sess = {
+            let guard = srv_inner
+                .active_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().expect("active host session").session.clone()
+        };
+
+        // 1. Verify `vela_server_set_target_fps_cap` propagates both FPS and bitrate caps into
+        //    `VelaSession`'s unified rate controller.
+        assert!(unsafe { vela_server_set_target_fps_cap(srv_handle, 120, 48_000) });
+        assert_eq!(
+            srv_sess.rtc_sender_telemetry().target_fps,
+            120,
+            "120fps cap must propagate into VelaSession unified rate controller"
+        );
+
+        // Clear the loopback ultra-low-RTT floor so a lower bitrate cap (12 Mbps / 60 fps)
+        // directly clamps the unified controller's active target bitrate & fps.
+        let _ = srv_sess.set_abr_ultra_low_rtt_floor_kbps(0);
+        assert!(unsafe { vela_server_set_target_fps_cap(srv_handle, 60, 12_000) });
+        let clamped_tele = srv_sess.rtc_sender_telemetry();
+        assert_eq!(clamped_tele.target_bitrate_kbps, 12_000);
+        assert_eq!(clamped_tele.target_fps, 60);
+
+        // Raise cap back to 48 Mbps / 120 fps and force `VelaRtc` mode over negotiated peers.
+        // Clear any pre-VelaRtc updates before forcing VelaRtc so the check below is immune to
+        // whether the 250ms ABR tick fires slightly before or after Step 1 completes.
+        srv_state
+            .abr_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        assert!(unsafe { vela_server_set_target_fps_cap(srv_handle, 120, 48_000) });
+        srv_sess.set_rtc_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+
+        // Send real video frames over FFI so the client emits real `0x18` feedback datagrams
+        // and GCC ABR 3.0 produces a live `latest_rtc_abr_action()`.
+        let payload = vec![0x42u8; 6_000];
+        for frame_id in 1..=12u32 {
+            let flags = if frame_id == 1 {
+                VIDEO_FLAG_KEYFRAME
+            } else {
+                0
+            };
+            assert_eq!(
+                unsafe {
+                    vela_server_send_video_ex(
+                        srv_handle,
+                        1,
+                        frame_id,
+                        u64::from(frame_id) * 16_666,
+                        1920,
+                        1080,
+                        2,
+                        flags,
+                        payload.as_ptr(),
+                        payload.len(),
+                    )
+                },
+                VELA_SEND_OK
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        for _ in 0..200 {
+            if srv_sess.video_transport_mode() == VideoTransportMode::VelaRtc
+                && srv_sess.latest_rtc_abr_action().is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(srv_sess.video_transport_mode(), VideoTransportMode::VelaRtc);
+        let gcc_action = srv_sess
+            .latest_rtc_abr_action()
+            .expect("GCC ABR 3.0 must produce a live action after 0x18 feedback");
+        assert!(
+            gcc_action.target_bitrate_kbps >= 12_000,
+            "GCC ABR 3.0 on clean loopback must stay high, got {gcc_action:?}"
+        );
+
+        // 2. Deliberately inject poisonous StreamPerFrame samples into `on_stream_abr_sample`
+        //    while in `VelaRtc` mode and verify `UnifiedRateController` ignores them completely
+        //    so `VELA_EVENT_ABR_UPDATE` emits authoritative GCC ABR 3.0 actions only.
+        for _ in 0..20 {
+            let _ = srv_sess.on_stream_abr_sample(
+                TransportStatsSample {
+                    rtt: Duration::from_millis(200),
+                    lost_packets_delta: 40,
+                    sent_packets_delta: 100,
+                    congestion_events_delta: 5,
+                    cwnd_bytes: 4 * 1024,
+                    actual_send_kbps: Some(1_000),
+                },
+                true,
+            );
+        }
+
+        // Keep sending frames for ~650ms (2-3 ABR ticks) so GCC updates & ticks run in VelaRtc.
+        for frame_id in 13..=35u32 {
+            let _ = unsafe {
+                vela_server_send_video_ex(
+                    srv_handle,
+                    1,
+                    frame_id,
+                    u64::from(frame_id) * 16_666,
+                    1920,
+                    1080,
+                    2,
+                    0,
+                    payload.as_ptr(),
+                    payload.len(),
+                )
+            };
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        // Stop sending frames and allow up to 600ms (>2 ABR 250ms ticks) for final feedback
+        // and the authoritative GCC ABR 3.0 tick to converge into `VELA_EVENT_ABR_UPDATE`.
+        let mut live_gcc = srv_sess
+            .latest_rtc_abr_action()
+            .expect("live GCC action in VelaRtc");
+        let mut updates = Vec::new();
+        for _ in 0..60 {
+            live_gcc = srv_sess
+                .latest_rtc_abr_action()
+                .expect("live GCC action in VelaRtc");
+            updates = srv_state
+                .abr_updates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if updates.last().copied() == Some((live_gcc.target_bitrate_kbps, live_gcc.target_fps))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !updates.is_empty(),
+            "expected VELA_EVENT_ABR_UPDATE emitted from GCC ABR 3.0 in VelaRtc mode"
+        );
+        assert!(
+            updates
+                .iter()
+                .all(|&(kbps, fps)| kbps >= 12_000 && fps >= 60),
+            "legacy ABR 2.5 (poisoned to 2_000 kbps / 30 fps) must NEVER clobber GCC in VelaRtc mode: updates={updates:?}"
+        );
+        assert_eq!(
+            updates.last().copied(),
+            Some((live_gcc.target_bitrate_kbps, live_gcc.target_fps)),
+            "latest VELA_EVENT_ABR_UPDATE must match authoritative GCC ABR 3.0 action"
+        );
+
+        unsafe { vela_client_disconnect(cli_handle) };
+        unsafe { vela_server_stop(srv_handle) };
+    }
+
+    #[test]
+    fn video_handle_reports_fatal_send_error_with_structured_diagnostic_and_disconnect() {
+        use vela_protocol::VIDEO_FLAG_KEYFRAME;
+        use vela_transport::connect_race;
+
+        struct SrvDiagState {
+            disconnected: AtomicUsize,
+            diagnostics: Mutex<Vec<serde_json::Value>>,
+        }
+
+        extern "C" fn srv_cb(ud: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const SrvDiagState) };
+            match kind {
+                VELA_EVENT_CLIENT_DISCONNECTED => {
+                    st.disconnected.fetch_add(1, Ordering::SeqCst);
+                }
+                VELA_EVENT_TRANSPORT_DIAGNOSTIC if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                        st.diagnostics
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let srv_state = Box::new(SrvDiagState {
+            disconnected: AtomicUsize::new(0),
+            diagnostics: Mutex::new(Vec::new()),
+        });
+        let cb = CallbackCtx {
+            cb: srv_cb,
+            userdata: &*srv_state as *const SrvDiagState as usize,
+            barrier: Arc::new(CallbackBarrier::new()),
+        };
+
+        let rt = Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+            let addr = server.local_addr().unwrap();
+            let fp = server.fingerprint_hex();
+            let accept_task = tokio::spawn(async move { server.accept().await.unwrap() });
+            let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .unwrap();
+            client
+                .send_control(&ControlMessage::Ping { ts_us: 1 })
+                .await
+                .unwrap();
+            let srv_sess = Arc::new(accept_task.await.unwrap());
+
+            let (control_tx, _control_rx) = mpsc::channel(4);
+            let (audio_tx, _audio_rx) = mpsc::channel(4);
+            let (video_tx, video_rx) = mpsc::channel(4);
+            let (still_tx, _still_rx) = mpsc::channel(4);
+            let (cursor_tx, _cursor_rx) = mpsc::channel(4);
+            let (asset_tx, _asset_rx) = mpsc::channel(4);
+            let sess_slot = Arc::new(Mutex::new(Some(ActiveSessionSlot {
+                session: srv_sess.clone(),
+                control_tx,
+                audio_tx,
+                video_tx: video_tx.clone(),
+                still_tx,
+                cursor_tx,
+                asset_tx,
+                authorized_file_transfers: Arc::new(Mutex::new(HashMap::new())),
+                direct_endpoints_pushed: Arc::new(AtomicBool::new(false)),
+            })));
+
+            // Close the real QUIC transport and drive the exact production `run_video_pump`
+            // loop so `send_video_frame` returns a real fatal transport error.
+            srv_sess.close();
+            let hdr = VideoFrameHeader {
+                gop_id: 9,
+                frame_id: 1,
+                pts_us: 16_666,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                flags: VIDEO_FLAG_KEYFRAME,
+            };
+            video_tx
+                .send((hdr, Bytes::from_static(&[0, 0, 0, 1, 0x26])))
+                .await
+                .unwrap();
+
+            run_video_pump(
+                video_rx,
+                srv_sess.clone(),
+                Arc::new(Mutex::new(None)),
+                cb.clone(),
+                sess_slot.clone(),
+                "127.0.0.1:test".into(),
+            )
+            .await;
+
+            assert!(
+                sess_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none(),
+                "fatal video_handle closure must clear active session slot"
+            );
+            client.close();
+        });
+
+        let diags = srv_state
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert!(
+            diags.iter().any(|d| d["source"] == "video_handle"
+                && d["fatal"] == true
+                && d["gop_id"] == 9
+                && d["frame_id"] == 1
+                && d["error"].as_str().is_some_and(|s| !s.is_empty())),
+            "expected structured fatal video_handle diagnostic, got {diags:?}"
+        );
+        assert_eq!(
+            srv_state.disconnected.load(Ordering::SeqCst),
+            1,
+            "fatal video_handle closure must emit exactly one VELA_EVENT_CLIENT_DISCONNECTED"
+        );
+    }
+
+    #[test]
+    fn ffi_host_direct_endpoints_gated_on_rtc_capability_and_ipv6_client_connect() {
+        use vela_protocol::Orientation;
+
+        struct SrvState {
+            connected: AtomicBool,
+            controls: Mutex<Vec<ControlMessage>>,
+        }
+        struct CliState {
+            connected: AtomicBool,
+            controls: Mutex<Vec<ControlMessage>>,
+        }
+
+        extern "C" fn srv_cb(ud: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const SrvState) };
+            match kind {
+                VELA_EVENT_CLIENT_CONNECTED => st.connected.store(true, Ordering::SeqCst),
+                VELA_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(bytes) {
+                        st.controls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        extern "C" fn cli_cb(ud: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const CliState) };
+            match kind {
+                VELA_CLIENT_EVENT_CONNECTED => st.connected.store(true, Ordering::SeqCst),
+                VELA_CLIENT_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(bytes) {
+                        st.controls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let srv_state = Box::new(SrvState {
+            connected: AtomicBool::new(false),
+            controls: Mutex::new(Vec::new()),
+        });
+        let bind = CString::new("0.0.0.0:0").unwrap();
+        let srv_handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(srv_cb),
+                &*srv_state as *const SrvState as *mut c_void,
+            )
+        };
+        assert!(!srv_handle.is_null());
+        let port = unsafe { vela_server_port(srv_handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(srv_handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // Invalid payloads must fail closed.
+        assert!(!unsafe { vela_server_set_direct_endpoints(srv_handle, std::ptr::null(), 0) });
+        let bad_json = br#"{"type":"other","port":47890}"#;
+        assert!(!unsafe {
+            vela_server_set_direct_endpoints(srv_handle, bad_json.as_ptr(), bad_json.len())
+        });
+        let unrelated_json = br#"{"foo":"bar"}"#;
+        assert!(!unsafe {
+            vela_server_set_direct_endpoints(
+                srv_handle,
+                unrelated_json.as_ptr(),
+                unrelated_json.len(),
+            )
+        });
+
+        // Pre-populate direct endpoints with flat JSON (`port: 0` defaults to server's bound port).
+        let init_ep = br#"{"lan_ipv4":"192.168.1.50","tailscale_ip":"100.64.0.5","global_ipv6s":["240e:390::1"],"port":0}"#;
+        assert!(unsafe {
+            vela_server_set_direct_endpoints(srv_handle, init_ep.as_ptr(), init_ep.len())
+        });
+
+        let hello = ControlMessage::Hello {
+            protocol_version: 1,
+            client_name: "legacy-client".into(),
+            width: 1920,
+            height: 1080,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            prefer_codec: VideoCodec::Hevc,
+            pairing_token: None,
+            client_id: None,
+        };
+        let hello_ack = ControlMessage::HelloAck {
+            protocol_version: 1,
+            host_name: "vela-host".into(),
+            display_width: 1920,
+            display_height: 1080,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            active_codec: VideoCodec::Hevc,
+        };
+        let hello_ack_json = serde_json::to_vec(&hello_ack).unwrap();
+
+        // Part 1: Legacy client (never sends RtcMediaCapabilities) MUST NEVER receive discriminant 60,
+        // even when `vela_server_set_direct_endpoints` is called before AND during the session!
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let v4_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let (legacy_client, _, _) =
+                vela_transport::connect_race(&[v4_addr], Some(&fp), Duration::from_secs(3))
+                    .await
+                    .expect("legacy connect");
+            legacy_client.send_control(&hello).await.unwrap();
+            for _ in 0..200 {
+                let got_hello = srv_state
+                    .controls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|m| matches!(m, ControlMessage::Hello { .. }));
+                if srv_state.connected.load(Ordering::SeqCst) && got_hello {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(unsafe {
+                vela_server_send_control_json(
+                    srv_handle,
+                    hello_ack_json.as_ptr(),
+                    hello_ack_json.len(),
+                )
+            });
+            // Update direct endpoints while legacy client is active -> MUST stay suppressed!
+            let live_ep = br#"{"type":"host_direct_endpoints","lan_ipv4":"192.168.1.50","tailscale_ip":"100.64.0.5","global_ipv6s":["240e:390::1"],"port":0}"#;
+            assert!(unsafe {
+                vela_server_set_direct_endpoints(srv_handle, live_ep.as_ptr(), live_ep.len())
+            });
+            let ping = ControlMessage::Ping { ts_us: 4242 };
+            let ping_json = serde_json::to_vec(&ping).unwrap();
+            assert!(unsafe {
+                vela_server_send_control_json(srv_handle, ping_json.as_ptr(), ping_json.len())
+            });
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), legacy_client.recv_control())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                hello_ack
+            );
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), legacy_client.recv_control())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ping
+            );
+            let extra =
+                tokio::time::timeout(Duration::from_millis(120), legacy_client.recv_control())
+                    .await;
+            assert!(
+                extra.is_err(),
+                "legacy client MUST NEVER receive HostDirectEndpoints (discriminant 60), got {extra:?}"
+            );
+            legacy_client.close();
+        });
+
+        // Part 2: Modern FFI client dialing over IPv6 literal (`[::1]:port`, falling back to IPv4
+        // only if OS disabled IPv6) negotiates 0x09 RtcCapabilities, automatically receives the
+        // stored HostDirectEndpoints, AND immediately receives live updates!
+        srv_state.connected.store(false, Ordering::SeqCst);
+        srv_state
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let cli_state = Box::new(CliState {
+            connected: AtomicBool::new(false),
+            controls: Mutex::new(Vec::new()),
+        });
+        let srv_inner = lookup_server_handle(srv_handle).unwrap();
+        let dial_str = if srv_inner
+            .server
+            .local_addr()
+            .map(|a| a.is_ipv6())
+            .unwrap_or(false)
+        {
+            format!("[::1]:{port}")
+        } else {
+            format!("127.0.0.1:{port}")
+        };
+        let cand = CString::new(dial_str).unwrap();
+        let fp_c = CString::new(fp).unwrap();
+        let cli_handle = unsafe {
+            vela_client_connect(
+                cand.as_ptr(),
+                fp_c.as_ptr(),
+                std::ptr::null(),
+                Some(cli_cb),
+                &*cli_state as *const CliState as *mut c_void,
+            )
+        };
+        assert!(!cli_handle.is_null());
+
+        let hello_json = serde_json::to_vec(&hello).unwrap();
+        assert!(unsafe {
+            vela_client_send_control_json(cli_handle, hello_json.as_ptr(), hello_json.len())
+        });
+        for _ in 0..200 {
+            let got_hello = srv_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|m| matches!(m, ControlMessage::Hello { .. }));
+            if srv_state.connected.load(Ordering::SeqCst)
+                && cli_state.connected.load(Ordering::SeqCst)
+                && got_hello
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(unsafe {
+            vela_server_send_control_json(srv_handle, hello_ack_json.as_ptr(), hello_ack_json.len())
+        });
+
+        let expected_initial = ControlMessage::HostDirectEndpoints {
+            lan_ipv4: "192.168.1.50".into(),
+            tailscale_ip: "100.64.0.5".into(),
+            global_ipv6s: vec!["240e:390::1".into()],
+            port,
+        };
+        for _ in 0..300 {
+            if cli_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_initial)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            cli_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_initial),
+            "capable client must automatically receive stored HostDirectEndpoints after RTC negotiation"
+        );
+
+        // Live network change update pushes immediately to connected capable peer!
+        let updated_ep = format!(
+            "{{\"type\":\"host_direct_endpoints\",\"lan_ipv4\":\"192.168.2.88\",\"tailscale_ip\":\"100.64.0.5\",\"global_ipv6s\":[\"240e:390::2\",\"240e:390::2\"],\"port\":{port}}}"
+        );
+        assert!(unsafe {
+            vela_server_set_direct_endpoints(srv_handle, updated_ep.as_ptr(), updated_ep.len())
+        });
+        let expected_updated = ControlMessage::HostDirectEndpoints {
+            lan_ipv4: "192.168.2.88".into(),
+            tailscale_ip: "100.64.0.5".into(),
+            global_ipv6s: vec!["240e:390::2".into()],
+            port,
+        };
+        for _ in 0..300 {
+            if cli_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_updated)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            cli_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_updated),
+            "live vela_server_set_direct_endpoints update must push immediately to capable peer"
+        );
+
+        unsafe {
+            vela_client_disconnect(cli_handle);
+            vela_server_stop(srv_handle);
+        }
+    }
+
+    #[test]
+    fn ffi_smooth_stream_to_rtc_rate_handoff_no_20mbps_spike() {
+        use vela_protocol::{Orientation, VIDEO_FLAG_KEYFRAME};
+        use vela_transport::rtc::RtcRoutingPolicy;
+
+        struct SrvState {
+            connected: AtomicBool,
+            controls: Mutex<Vec<ControlMessage>>,
+            abr_events: Mutex<Vec<(u32, u8, String)>>,
+        }
+        struct CliState {
+            connected: AtomicBool,
+            controls: Mutex<Vec<ControlMessage>>,
+        }
+
+        extern "C" fn srv_cb(ud: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const SrvState) };
+            match kind {
+                VELA_EVENT_CLIENT_CONNECTED => st.connected.store(true, Ordering::SeqCst),
+                VELA_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(bytes) {
+                        st.controls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(msg);
+                    }
+                }
+                VELA_EVENT_ABR_UPDATE if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes)
+                        && let (Some(kbps), Some(fps), Some(mode)) = (
+                            v["target_bitrate_kbps"].as_u64(),
+                            v["target_fps"].as_u64(),
+                            v["mode"].as_str(),
+                        )
+                    {
+                        st.abr_events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((kbps as u32, fps as u8, mode.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        extern "C" fn cli_cb(ud: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const CliState) };
+            match kind {
+                VELA_CLIENT_EVENT_CONNECTED => st.connected.store(true, Ordering::SeqCst),
+                VELA_CLIENT_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(bytes) {
+                        st.controls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let srv_state = Box::new(SrvState {
+            connected: AtomicBool::new(false),
+            controls: Mutex::new(Vec::new()),
+            abr_events: Mutex::new(Vec::new()),
+        });
+        let cli_state = Box::new(CliState {
+            connected: AtomicBool::new(false),
+            controls: Mutex::new(Vec::new()),
+        });
+
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let srv_handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(srv_cb),
+                &*srv_state as *const SrvState as *mut c_void,
+            )
+        };
+        assert!(!srv_handle.is_null());
+        let port = unsafe { vela_server_port(srv_handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(srv_handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let cand = CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let fp_c = CString::new(fp).unwrap();
+        let cli_handle = unsafe {
+            vela_client_connect(
+                cand.as_ptr(),
+                fp_c.as_ptr(),
+                std::ptr::null(),
+                Some(cli_cb),
+                &*cli_state as *const CliState as *mut c_void,
+            )
+        };
+        assert!(!cli_handle.is_null());
+
+        let hello = ControlMessage::Hello {
+            protocol_version: 1,
+            client_name: "handoff-test".into(),
+            width: 1920,
+            height: 1080,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            prefer_codec: VideoCodec::Hevc,
+            pairing_token: None,
+            client_id: None,
+        };
+        let hello_json = serde_json::to_vec(&hello).unwrap();
+        assert!(unsafe {
+            vela_client_send_control_json(cli_handle, hello_json.as_ptr(), hello_json.len())
+        });
+        for _ in 0..200 {
+            let got = srv_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|m| matches!(m, ControlMessage::Hello { .. }));
+            if srv_state.connected.load(Ordering::SeqCst)
+                && cli_state.connected.load(Ordering::SeqCst)
+                && got
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let hello_ack = ControlMessage::HelloAck {
+            protocol_version: 1,
+            host_name: "vela-host".into(),
+            display_width: 1920,
+            display_height: 1080,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            active_codec: VideoCodec::Hevc,
+        };
+        let hello_ack_json = serde_json::to_vec(&hello_ack).unwrap();
+        assert!(unsafe {
+            vela_server_send_control_json(srv_handle, hello_ack_json.as_ptr(), hello_ack_json.len())
+        });
+        let expected_caps = VelaSession::local_rtc_capabilities();
+        for _ in 0..300 {
+            if srv_state
+                .controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&expected_caps)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Raise client cap to 50 Mbps / 120 fps (which used to snap GCC to 20 Mbps / 120 fps).
+        assert!(unsafe { vela_server_set_target_fps_cap(srv_handle, 120, 50_000) });
+
+        let srv_inner = lookup_server_handle(srv_handle).unwrap();
+        let srv_sess = {
+            let guard = srv_inner
+                .active_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().unwrap().session.clone()
+        };
+
+        // Converge unified rate controller to 2_000 kbps / 30 fps (constrained relay).
+        srv_sess.seed_abr_rate(2_000, 30);
+        srv_state
+            .abr_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        // Trigger transition StreamPerFrame -> VelaRtc via first video frame.
+        srv_sess.set_rtc_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+        let payload = vec![0x33u8; 4_000];
+        assert_eq!(
+            unsafe {
+                vela_server_send_video_ex(
+                    srv_handle,
+                    1,
+                    1,
+                    16_666,
+                    1920,
+                    1080,
+                    2,
+                    VIDEO_FLAG_KEYFRAME,
+                    payload.as_ptr(),
+                    payload.len(),
+                )
+            },
+            VELA_SEND_OK
+        );
+
+        for _ in 0..200 {
+            if srv_sess.video_transport_mode() == VideoTransportMode::VelaRtc {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(srv_sess.video_transport_mode(), VideoTransportMode::VelaRtc);
+        let handoff = srv_sess
+            .latest_rtc_abr_action()
+            .expect("mode switch must immediately seed latest_rtc_abr_action");
+        assert!(
+            handoff.target_bitrate_kbps <= 4_000 && handoff.target_fps <= 60,
+            "StreamPerFrame(2_000k/30fps) -> VelaRtc handoff MUST NOT snap to 20_000k/120fps: got {handoff:?}"
+        );
+
+        unsafe {
+            vela_client_disconnect(cli_handle);
+            vela_server_stop(srv_handle);
+        }
     }
 }

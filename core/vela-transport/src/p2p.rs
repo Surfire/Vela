@@ -1,21 +1,23 @@
 //! Pure-Rust `iroh` P2P NAT traversal & relay transport for Vela.
 //!
 //! Provides Ed25519 identity persistence (`p2p_secret.key` / `p2p_client_secret.key`),
-//! custom relay URL support, BBRv3 congestion control, QUIC datagrams, and
+//! custom relay URL support, delay-bounded CUBIC congestion control, QUIC datagrams, and
 //! NAT hole-punching + encrypted relay fallback over QUIC without any Go runtime or
 //! Android `VpnService` conflict.
 
+use std::any::Any;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use iroh::endpoint::{Connection, QuicTransportConfig, presets};
+use iroh::endpoint::{Connection, QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
-use noq_proto::congestion::Bbr3Config;
+use noq_proto::RttEstimator;
+use noq_proto::congestion::{Controller, ControllerFactory, ControllerMetrics, CubicConfig};
 use vela_protocol::QUIC_RFC9000_MIN_UDP_PAYLOAD;
 
-use crate::TransportError;
+use crate::{DIRECT_QUIC_INITIAL_WINDOW_BYTES, DelayBoundState, TransportError};
 
 /// ALPN protocol identifier for Vela over `iroh` P2P QUIC connections.
 pub const VELA_P2P_ALPN: &[u8] = b"vela/2";
@@ -143,14 +145,209 @@ pub fn parse_custom_relay_url(raw: Option<&str>) -> Result<Option<RelayUrl>, Tra
     Ok(Some(url))
 }
 
-fn build_p2p_transport_config() -> QuicTransportConfig {
+/// Delay- & BDP-bounded CUBIC congestion controller for `iroh` P2P (`noq-proto`), sharing the
+/// exact [`DelayBoundState`] physics as direct QUIC:
+/// - Eliminates `noq-proto` BBRv3's 4.8 KiB (`min_pipe_cwnd`) + ~250 kbps pacing death spiral on
+///   bursty/app-limited remote-desktop traffic after a hole-punch path switch or scroll loss spike.
+/// - Still trims `cwnd` smoothly on zero-loss TCP-backed `iroh` relay bufferbloat while keeping a
+///   healthy >= 16 KiB floor on direct 5G UDP paths.
+#[derive(Debug, Clone)]
+pub(crate) struct P2pDelayBoundedCubicConfig {
+    cubic: Arc<CubicConfig>,
+    rtc_cwnd_floor: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl P2pDelayBoundedCubicConfig {
+    pub(crate) fn with_rtc_cwnd_floor(rtc_cwnd_floor: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        let mut cubic = CubicConfig::default();
+        cubic.initial_window(DIRECT_QUIC_INITIAL_WINDOW_BYTES);
+        Self {
+            cubic: Arc::new(cubic),
+            rtc_cwnd_floor,
+        }
+    }
+}
+
+impl Default for P2pDelayBoundedCubicConfig {
+    fn default() -> Self {
+        Self::with_rtc_cwnd_floor(Arc::new(std::sync::atomic::AtomicU64::new(0)))
+    }
+}
+
+impl ControllerFactory for P2pDelayBoundedCubicConfig {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let inner = ControllerFactory::build(self.cubic.clone(), now, current_mtu);
+        Box::new(P2pDelayBoundedCubic {
+            inner,
+            state: DelayBoundState::with_rtc_cwnd_floor(current_mtu, self.rtc_cwnd_floor.clone()),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct P2pDelayBoundedCubic {
+    inner: Box<dyn Controller>,
+    state: DelayBoundState,
+}
+
+impl P2pDelayBoundedCubic {
+    fn handle_ack_rtt(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        pn: u64,
+        app_limited: bool,
+        srtt: Duration,
+    ) {
+        if self
+            .state
+            .on_ack_rtt(now, bytes, app_limited, srtt, self.inner.window())
+        {
+            self.inner
+                .on_congestion_event(now, sent, false, true, 0, pn);
+        }
+    }
+}
+
+impl Controller for P2pDelayBoundedCubic {
+    fn on_sent(&mut self, now: Instant, bytes: u64, largest_pn: u64) {
+        self.inner.on_sent(now, bytes, largest_pn);
+    }
+
+    fn on_packet_sent(&mut self, now: Instant, bytes: u16, pn: u64) {
+        self.inner.on_packet_sent(now, bytes, pn);
+    }
+
+    fn on_cwnd_limited(&mut self) {
+        self.inner.on_cwnd_limited();
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        pn: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.inner.on_ack(now, sent, bytes, pn, app_limited, rtt);
+        let srtt = rtt.get();
+        if !self
+            .state
+            .should_skip_uninitialized_initial_rtt(now, sent, srtt, rtt.min())
+        {
+            self.handle_ack_rtt(now, sent, bytes, pn, app_limited, srtt);
+        }
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.state.set_in_flight(in_flight);
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        is_ecn: bool,
+        lost_bytes: u64,
+        largest_lost_pn: u64,
+    ) {
+        self.inner.on_congestion_event(
+            now,
+            sent,
+            is_persistent_congestion,
+            is_ecn,
+            lost_bytes,
+            largest_lost_pn,
+        );
+        self.state
+            .on_congestion_event(self.inner.window(), is_persistent_congestion);
+    }
+
+    fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {
+        self.inner.on_packet_lost(lost_bytes, pn, now);
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        self.inner.on_spurious_congestion_event();
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.state.on_mtu_update(new_mtu);
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    fn on_ack_frequency_update(
+        &mut self,
+        ack_eliciting_threshold: u64,
+        requested_max_ack_delay: Duration,
+    ) {
+        self.inner
+            .on_ack_frequency_update(ack_eliciting_threshold, requested_max_ack_delay);
+    }
+
+    fn window(&self) -> u64 {
+        self.state.effective_window(self.inner.window())
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        let mut m = self.inner.metrics();
+        let cwnd = self.window();
+        m.congestion_window = cwnd;
+        if let Some((pacing_rate, send_quantum)) = self.state.wan_pacing_metrics(cwnd) {
+            m.pacing_rate = Some(pacing_rate);
+            m.send_quantum = Some(send_quantum);
+        }
+        m
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+            state: self.state.clone(),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        DIRECT_QUIC_INITIAL_WINDOW_BYTES
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+pub(crate) fn build_p2p_transport_config() -> QuicTransportConfig {
+    build_p2p_transport_config_with_rtc_floor(Arc::new(std::sync::atomic::AtomicU64::new(0)))
+}
+
+pub(crate) fn build_p2p_transport_config_with_rtc_floor(
+    rtc_cwnd_floor: Arc<std::sync::atomic::AtomicU64>,
+) -> QuicTransportConfig {
     let mut builder = QuicTransportConfig::builder()
         .initial_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD)
         .min_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD)
         .mtu_discovery_config(None)
-        .congestion_controller_factory(Arc::new(Bbr3Config::default()))
-        .datagram_receive_buffer_size(Some(64 * 1024))
-        .datagram_send_buffer_size(64 * 1024)
+        .congestion_controller_factory(Arc::new(P2pDelayBoundedCubicConfig::with_rtc_cwnd_floor(
+            rtc_cwnd_floor,
+        )))
+        .initial_rtt(crate::QUIC_INITIAL_RTT)
+        .send_window(crate::QUIC_SEND_WINDOW_BYTES)
+        .receive_window(VarInt::from_u32(crate::QUIC_RECEIVE_WINDOW_BYTES))
+        .stream_receive_window(VarInt::from_u32(crate::QUIC_STREAM_RECEIVE_WINDOW_BYTES))
+        .datagram_receive_buffer_size(Some(crate::QUIC_DATAGRAM_BUFFER_BYTES))
+        .datagram_send_buffer_size(crate::QUIC_DATAGRAM_BUFFER_BYTES)
         .keep_alive_interval(Duration::from_secs(5))
         .max_concurrent_uni_streams(256u32.into())
         .max_concurrent_bidi_streams(16u32.into());
@@ -166,6 +363,19 @@ pub async fn bind_p2p_server(
     cert_dir: Option<&Path>,
     custom_relay_url: Option<&str>,
 ) -> Result<Endpoint, TransportError> {
+    bind_p2p_server_with_rtc_floor(
+        cert_dir,
+        custom_relay_url,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    )
+    .await
+}
+
+pub async fn bind_p2p_server_with_rtc_floor(
+    cert_dir: Option<&Path>,
+    custom_relay_url: Option<&str>,
+    rtc_cwnd_floor: Arc<std::sync::atomic::AtomicU64>,
+) -> Result<Endpoint, TransportError> {
     crate::tls::install_crypto_provider();
     let secret_key = load_or_generate_secret_key(cert_dir)?;
     let relay_url = parse_custom_relay_url(custom_relay_url)?;
@@ -173,7 +383,7 @@ pub async fn bind_p2p_server(
     let mut builder = Endpoint::builder(presets::N0)
         .secret_key(secret_key)
         .alpns(vec![VELA_P2P_ALPN.to_vec()])
-        .transport_config(build_p2p_transport_config());
+        .transport_config(build_p2p_transport_config_with_rtc_floor(rtc_cwnd_floor));
 
     if let Some(url) = relay_url {
         builder = builder.relay_mode(RelayMode::custom([url]));
@@ -453,6 +663,7 @@ mod tests {
                 sent_packets_delta: 50,
                 lost_packets_delta: 0,
                 congestion_events_delta: 0,
+                ..Default::default()
             },
             false,
         );
@@ -463,6 +674,7 @@ mod tests {
                 sent_packets_delta: 50,
                 lost_packets_delta: 0,
                 congestion_events_delta: delta_after_switch,
+                ..Default::default()
             },
             false,
         );
@@ -490,5 +702,116 @@ mod tests {
         assert_eq!(raw_acc.observe_raw(8), 8);
         assert_eq!(raw_acc.observe_raw(0), 8);
         assert_eq!(raw_acc.observe_raw(1), 9);
+    }
+
+    #[test]
+    fn p2p_delay_bounded_cubic_avoids_4k_bbr_collapse_and_trims_relay_bufferbloat() {
+        let t0 = Instant::now();
+        let factory = Arc::new(P2pDelayBoundedCubicConfig::default());
+        let mut ctrl = *Arc::clone(&factory)
+            .build(t0, 1200)
+            .into_any()
+            .downcast::<P2pDelayBoundedCubic>()
+            .expect("P2pDelayBoundedCubic");
+        assert_eq!(ctrl.window(), DIRECT_QUIC_INITIAL_WINDOW_BYTES);
+
+        // 1. Direct 5G hole-punch (32ms RTT) after a single burst loss keeps healthy cwnd
+        //    (~22.4 KiB, NEVER collapsing to BBRv3's 4.8 KiB min_pipe_cwnd!) and stays >= 16 KiB.
+        let t1 = t0 + Duration::from_millis(32);
+        ctrl.handle_ack_rtt(t1, t0, 12_000, 1, false, Duration::from_millis(32));
+        assert_eq!(ctrl.window(), DIRECT_QUIC_INITIAL_WINDOW_BYTES);
+        let t2 = t1 + Duration::from_millis(32);
+        ctrl.on_congestion_event(t2, t1, false, false, 12_000, 2);
+        assert!(
+            ctrl.window() >= crate::DIRECT_QUIC_MIN_WINDOW_BYTES,
+            "single 5G loss burst must not collapse P2P cwnd to 4 KiB: got {}",
+            ctrl.window()
+        );
+
+        // 2. Static-screen 5G DRX keepalive RTT spikes while `app_limited == true` must NOT
+        //    slash cwnd.
+        let before_drx = ctrl.window();
+        let t3 = t2 + Duration::from_millis(250);
+        ctrl.handle_ack_rtt(t3, t2, 64, 3, true, Duration::from_millis(280));
+        ctrl.handle_ack_rtt(
+            t3 + Duration::from_millis(250),
+            t3,
+            64,
+            4,
+            true,
+            Duration::from_millis(320),
+        );
+        assert_eq!(
+            ctrl.window(),
+            before_drx,
+            "app-limited 5G DRX keepalive spikes must not slash P2P cwnd"
+        );
+
+        // 3. Sustained active relay zero-loss bufferbloat (32ms -> 280ms) trims cwnd smoothly
+        //    while respecting the 16 KiB floor.
+        let t4 = t3 + Duration::from_millis(500);
+        ctrl.handle_ack_rtt(t4, t3, 12_000, 5, false, Duration::from_millis(280));
+        let t5 = t4 + Duration::from_millis(40);
+        ctrl.handle_ack_rtt(t5, t3, 12_000, 6, false, Duration::from_millis(290));
+        assert!(
+            ctrl.window() < before_drx || ctrl.window() == crate::DIRECT_QUIC_MIN_WINDOW_BYTES,
+            "sustained active relay bloat must trim cwnd smoothly: before={before_drx}, after={}",
+            ctrl.window()
+        );
+        assert!(ctrl.window() >= crate::DIRECT_QUIC_MIN_WINDOW_BYTES);
+
+        // 4. Repeated flat-RTT (32ms) burst losses MUST NOT collapse cwnd below 16 KiB (killing
+        //    the `cwnd=2K` regression) and WAN metrics MUST report micro-burst `send_quantum` +
+        //    smooth `pacing_rate`.
+        let mut t_loss = t5 + Duration::from_secs(1);
+        ctrl.handle_ack_rtt(t_loss, t5, 12_000, 7, false, Duration::from_millis(32));
+        for round in 0..8u64 {
+            t_loss += Duration::from_millis(40);
+            ctrl.on_congestion_event(
+                t_loss,
+                t_loss - Duration::from_millis(5),
+                false,
+                false,
+                6_000,
+                10 + round,
+            );
+            assert!(
+                ctrl.window() >= crate::DIRECT_QUIC_MIN_WINDOW_BYTES,
+                "flat-RTT non-persistent loss round {round} collapsed cwnd below 16 KiB: {}",
+                ctrl.window()
+            );
+        }
+        let wan_metrics = ctrl.metrics();
+        assert_eq!(wan_metrics.send_quantum, Some(2_400));
+        assert!(wan_metrics.pacing_rate.is_some());
+
+        // True persistent congestion (RTO blackout) still allows RFC 9002 collapse below 16 KiB.
+        ctrl.on_congestion_event(
+            t_loss + Duration::from_millis(500),
+            t_loss,
+            true,
+            false,
+            12_000,
+            99,
+        );
+        assert!(ctrl.window() < crate::DIRECT_QUIC_MIN_WINDOW_BYTES);
+
+        // LAN paths (< 15ms) must keep pacing_rate & send_quantum None (zero LAN hot-path tax).
+        let mut lan_ctrl = *factory
+            .build(t0, 1200)
+            .into_any()
+            .downcast::<P2pDelayBoundedCubic>()
+            .expect("P2pDelayBoundedCubic");
+        lan_ctrl.handle_ack_rtt(
+            t0 + Duration::from_millis(4),
+            t0,
+            12_000,
+            1,
+            false,
+            Duration::from_millis(4),
+        );
+        let lan_metrics = lan_ctrl.metrics();
+        assert_eq!(lan_metrics.pacing_rate, None);
+        assert_eq!(lan_metrics.send_quantum, None);
     }
 }

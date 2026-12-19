@@ -14,16 +14,18 @@ use tracing::{info, warn};
 use tracing_subscriber::fmt::writer::MakeWriterExt as _;
 use vela_protocol::{
     AppIconEntry, AudioFrameHeader, CursorUpdateHeader, DisplayThumbnailEntry, FastInputOp,
-    FastInputPacket, GamepadKind, GamepadState, InputEvent, VideoCodec, WindowInfo,
-    WindowThumbnailEntry,
+    FastInputPacket, GamepadKind, GamepadState, InputEvent, StillFormat, VideoCodec, WindowInfo,
+    WindowLocationEntry, WindowThumbnailEntry,
 };
 use vela_transport::{TransportError, VelaServer};
 use vela_win::audio::WasapiLoopbackController;
+use vela_win::ax_tree::{WinAxActionOutcome, WinAxTreeCapture, WinAxTreeEngine};
 use vela_win::capture::{
-    CaptureConfig, CaptureControl, CaptureExtras, CapturePipeline, EncodedStillFrame,
-    EncodedVideoFrame, VideoColorMode, capture_gdi_still_frame, probe_capture_backend,
+    CaptureConfig, CaptureControl, CaptureExtras, CapturePipeline, CaptureTargetEvent,
+    EncodedStillFrame, EncodedVideoFrame, VideoColorMode, capture_display_jpeg_in_memory,
+    capture_gdi_still_frame, capture_on_demand_snapshot, probe_capture_backend,
     probe_gpu_encoder_pipeline, probe_gpu_encoder_pipeline_with_color,
-    spawn_capture_loop_with_still,
+    spawn_capture_loop_with_events,
 };
 #[cfg(windows)]
 use vela_win::clipboard;
@@ -426,6 +428,7 @@ struct LiveWindowsPlatform {
     telemetry: Arc<session::SessionTelemetry>,
     client_mic: Arc<session::ClientMicReceiver>,
     gamepad_manager: Arc<GamepadManager>,
+    ax_tree: WinAxTreeEngine,
 }
 
 impl LiveWindowsPlatform {
@@ -466,6 +469,7 @@ impl LiveWindowsPlatform {
             },
             client_mic: Arc::new(session::ClientMicReceiver::new()),
             gamepad_manager: Arc::new(GamepadManager::new_default()),
+            ax_tree: WinAxTreeEngine::new(),
         }
     }
 
@@ -688,6 +692,49 @@ impl HostPlatform for LiveWindowsPlatform {
         self.windows_mgr.return_all_windows();
     }
 
+    fn list_display_bounds(&self) -> Vec<vela_win::windows_mgr::DisplayPlacementBounds> {
+        self.windows_mgr.display_placement_bounds()
+    }
+
+    fn list_window_locations(&self, app_filter: Option<&str>) -> Vec<WindowLocationEntry> {
+        self.windows_mgr.list_window_locations(app_filter)
+    }
+
+    fn resolve_window_id_by_app(&self, app_query: &str, prefer_moved_by_vela: bool) -> Option<u32> {
+        self.windows_mgr
+            .resolve_window_id_by_app(app_query, prefer_moved_by_vela)
+    }
+
+    fn move_window_to_display(
+        &self,
+        window_id: u32,
+        target_display: &str,
+        fit_to_display: bool,
+    ) -> std::result::Result<vela_win::windows_mgr::MoveWindowOutcome, (String, String, bool)> {
+        if matches!(
+            display::parse_display_target(target_display),
+            Some(display::DisplayTargetRequest::Virtual)
+        ) {
+            let has_virtual = display::enumerate_monitors().iter().any(|m| m.is_virtual);
+            if !has_virtual && self.virtual_display_supported() {
+                let _ = self.ensure_virtual_display(VirtualDisplaySpec {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    scale: 1,
+                    orientation: vela_protocol::Orientation::Landscape,
+                    placement: DisplayPlacement::Corner,
+                });
+            }
+        }
+        self.windows_mgr
+            .move_window_to_display(window_id, target_display, fit_to_display)
+    }
+
+    fn moved_window_count(&self) -> usize {
+        self.windows_mgr.moved_window_count()
+    }
+
     fn evacuate_virtual_display_windows(&self) -> usize {
         let monitors = display::enumerate_monitors();
         if monitors.len() < 2 {
@@ -841,6 +888,98 @@ impl HostPlatform for LiveWindowsPlatform {
         capture_gdi_still_frame(gop_id, frame_id).ok()
     }
 
+    fn capture_snapshot(
+        &self,
+        request_id: u32,
+        display_id: Option<&str>,
+        window_id: Option<u32>,
+        max_width: u16,
+        _format: StillFormat,
+    ) -> Result<EncodedStillFrame, (String, String, bool)> {
+        let bounds = if let Some(raw) = display_id
+            && !raw.trim().is_empty()
+        {
+            let monitors = display::enumerate_monitors();
+            let norm = raw.trim().to_ascii_lowercase();
+            monitors
+                .iter()
+                .find(|m| {
+                    (norm == "virtual" && m.is_virtual)
+                        || (norm == "primary" && m.is_primary && !m.is_virtual)
+                        || norm == format!("physical:{}", m.device_name.to_ascii_lowercase())
+                })
+                .map(|m| (m.left, m.top, i32::from(m.width), i32::from(m.height)))
+                .unwrap_or_else(|| self.resolved_monitor_bounds())
+        } else {
+            self.resolved_monitor_bounds()
+        };
+        capture_on_demand_snapshot(request_id, bounds, window_id, max_width)
+            .map_err(|e| ("CAPTURE_FAILED".into(), e.to_string(), true))
+    }
+
+    fn capture_display_jpeg(
+        &self,
+        display_id: Option<&str>,
+        max_width: u16,
+        quality: f32,
+    ) -> std::result::Result<(u16, u16, Vec<u8>, String), (String, String, bool)> {
+        let bounds_list = self.windows_mgr.display_placement_bounds();
+        let (target_bounds, resolved_id) = if let Some(raw) =
+            display_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let target = vela_win::windows_mgr::resolve_strict_display_target(&bounds_list, raw)?;
+            (target.monitor_rect, target.display_id.clone())
+        } else {
+            let fallback = self.resolved_monitor_bounds();
+            let matched = bounds_list
+                .iter()
+                .find(|d| d.monitor_rect == fallback)
+                .map(|d| d.display_id.clone())
+                .unwrap_or_else(|| "primary".to_string());
+            (fallback, matched)
+        };
+        let (w, h, bytes) = capture_display_jpeg_in_memory(target_bounds, max_width, quality)
+            .map_err(|e| ("CAPTURE_FAILED".into(), e.to_string(), true))?;
+        Ok((w, h, bytes, resolved_id))
+    }
+
+    fn capture_ax_tree(
+        &self,
+        _display_id: Option<&str>,
+        window_id: Option<u32>,
+        max_depth: u8,
+        max_nodes: u16,
+    ) -> Result<WinAxTreeCapture, (String, String, bool)> {
+        self.ax_tree.capture_tree(
+            window_id,
+            self.resolved_monitor_bounds(),
+            max_depth,
+            max_nodes,
+        )
+    }
+
+    fn perform_ax_action(
+        &self,
+        token: &str,
+        action: &str,
+        text: Option<&str>,
+    ) -> WinAxActionOutcome {
+        self.ax_tree.perform_action(token, action, text)
+    }
+
+    fn inspect_ax_at(&self, x_norm: f32, y_norm: f32) -> (String, String, String, Vec<String>) {
+        let (l, t, w, h) = self.resolved_monitor_bounds();
+        let sx =
+            l + ((f64::from(x_norm.clamp(0.0, 1.0)) * f64::from((w - 1).max(0))).round() as i32);
+        let sy =
+            t + ((f64::from(y_norm.clamp(0.0, 1.0)) * f64::from((h - 1).max(0))).round() as i32);
+        self.ax_tree.inspect_at(sx, sy)
+    }
+
+    fn reset_ax_tree_session(&self) {
+        self.ax_tree.reset_session();
+    }
+
     fn set_clipboard_text(&self, text: &str) {
         self.input_worker.send_clipboard_text(text.to_string());
     }
@@ -859,6 +998,16 @@ impl HostPlatform for LiveWindowsPlatform {
         req: VideoSessionRequest,
         video_tx: mpsc::Sender<EncodedVideoFrame>,
         still_tx: Option<mpsc::Sender<EncodedStillFrame>>,
+    ) -> Option<StartedVideoSession> {
+        self.start_video_session_with_events(req, video_tx, still_tx, None)
+    }
+
+    fn start_video_session_with_events(
+        &self,
+        req: VideoSessionRequest,
+        video_tx: mpsc::Sender<EncodedVideoFrame>,
+        still_tx: Option<mpsc::Sender<EncodedStillFrame>>,
+        target_event_tx: Option<mpsc::UnboundedSender<CaptureTargetEvent>>,
     ) -> Option<StartedVideoSession> {
         let prefer_virtual = self.effective_prefer_virtual();
         let bound_dev = self
@@ -883,6 +1032,7 @@ impl HostPlatform for LiveWindowsPlatform {
         let extras = CaptureExtras {
             color_mode: req.color_mode,
             target_device_name,
+            ..CaptureExtras::default()
         };
         let control = CaptureControl::new(req.fps, req.bitrate_kbps, req.hide_cursor);
         // Disable unsolicited 250ms PNG still-overlay readbacks during normal unlocked HEVC/H.264
@@ -890,8 +1040,14 @@ impl HostPlatform for LiveWindowsPlatform {
         // synchronous D3D11_MAP_READ GPU stalls on the 120Hz capture thread and layer-flip
         // flicker on mobile clients while keeping LockGdiPump Winlogon PNG streaming active.
         let _ = still_tx;
-        let handle =
-            spawn_capture_loop_with_still(cfg, extras, Arc::clone(&control), video_tx, None);
+        let handle = spawn_capture_loop_with_events(
+            cfg,
+            extras,
+            Arc::clone(&control),
+            video_tx,
+            None,
+            target_event_tx,
+        );
         Some(StartedVideoSession::new(control, Some(handle)))
     }
 
@@ -1607,13 +1763,26 @@ fn main() -> Result<()> {
         None
     };
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let is_companion_only = is_normal_gui && is_session_agent_running();
+    if !is_companion_only {
+        // Elevate active host processes (`--session-agent`, interactive host, `--headless`) to
+        // `HIGH_PRIORITY_CLASS` and disable Windows 11 EcoQoS/timer throttling so high-priority
+        // 3D games cannot starve capture, QUIC I/O, or input injection.
+        vela_win::service::elevate_host_process_priority();
+    }
+
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    if !is_companion_only {
+        rt_builder.on_thread_start(|| {
+            vela_win::service::elevate_realtime_io_thread_priority();
+        });
+    }
+    let rt = rt_builder.build()?;
 
     // When `VelaHostService` (`--session-agent`) is already active, launch the desktop GUI in
     // read-only Service Companion Viewer mode instead of crashing with UDP AddrInUse.
-    if is_normal_gui && is_session_agent_running() {
+    if is_companion_only {
         let svc_state = wait_for_initial_service_state(cfg.port);
         info!(
             "Active VelaHostService session agent detected; opening Service Companion Viewer (port={}).",

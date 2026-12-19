@@ -1272,4 +1272,29 @@ class TouchpadGestureEngine2Test {
         )
         assertTrue(h.scrolls.isNotEmpty())
     }
+
+    @Test
+    fun velocityFilterSmoothsDtJitterAndMicroMoveStartsAtThreeDpWhileKeepingTap() {
+        val filter = TouchpadVelocityFilter()
+        val v0 = filter.filter(distDp = 2.0f, dtMs = 8L, eventTimeMs = 100L) // 250 dp/s
+        val vSpike = filter.filter(distDp = 2.0f, dtMs = 2L, eventTimeMs = 102L) // clamped dt=4ms -> 500 dp/s raw
+        assertTrue("EMA must damp sudden dt jitter spike (v0=$v0 vSpike=$vSpike)", vSpike < 380f && vSpike > v0)
+
+        // Gap > 80ms resets filter cleanly
+        val vAfterGap = filter.filter(distDp = 1.0f, dtMs = 10L, eventTimeMs = 250L)
+        assertEquals(100f, vAfterGap, 1e-2f)
+
+        // At density=2f: pointerMoveSlopPx = 6px (3dp), touchSlopPx = 12px (6dp).
+        // Moving 8px starts pointer motion immediately without firing a fake drag,
+        // and lifting still registers a clean tap click.
+        val h = Harness(density = 2f)
+        h.down1(0L, 500f, 500f)
+        h.move1(16L, 508f, 500f)
+        assertEquals(1, h.moveDeltas.size)
+        h.up1(40L, 508f, 500f)
+        assertEquals(
+            listOf(RecordedButton("Left", true, true), RecordedButton("Left", false, true)),
+            h.buttons
+        )
+    }
 }

@@ -36,11 +36,13 @@ struct VelaHostMain {
         let launchedFromAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
         let shouldRunMenuBar = !selfTest && !cliMode && (menubarMode || launchedFromAppBundle)
 
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let appSupport = args.firstIndex(of: "--cert-dir").flatMap { idx in
+            idx + 1 < args.count ? URL(fileURLWithPath: args[idx + 1], isDirectory: true) : nil
+        } ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("VelaHost", isDirectory: true)
 
         let defaults = UserDefaults.standard
-        let enableP2P = defaults.object(forKey: "vela.p2pEnabled.v1") as? Bool ?? true
+        let enableP2P = !args.contains("--no-p2p") && (defaults.object(forKey: "vela.p2pEnabled.v1") as? Bool ?? true)
         let customRelayURL = defaults.string(forKey: "vela.customRelayURL.v1") ?? ""
         let clipboardSyncEnabled = defaults.object(forKey: "vela.clipboardSyncEnabled.v1") as? Bool ?? true
 
@@ -108,13 +110,26 @@ struct VelaHostMain {
 
         if shouldRunMenuBar {
             MainActor.assumeIsolated {
+                _ = NSApplication.shared
                 let bonjour = VelaBonjourAdvertiser()
-                VelaMenuBarApp.run(
-                    controller: controller,
-                    bonjour: bonjour,
-                    port: info.port,
-                    fingerprint: info.fingerprint
-                )
+                let terminateObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.willTerminateNotification,
+                    object: nil,
+                    queue: .main
+                ) { _ in
+                    MainActor.assumeIsolated {
+                        VelaGuideOverlayController.shared.teardown()
+                    }
+                }
+
+                withExtendedLifetime(terminateObserver) {
+                    VelaMenuBarApp.run(
+                        controller: controller,
+                        bonjour: bonjour,
+                        port: info.port,
+                        fingerprint: info.fingerprint
+                    )
+                }
             }
             return
         }

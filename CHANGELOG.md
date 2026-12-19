@@ -5,24 +5,32 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.7.5-rc.1] - 2026-12-16
+## [0.8.0-rc.1] - 2026-12-19
 
-> **修复 macOS 鼠标滚轮敏感度暴涨 3.3x–10x 回归（Issue #37）· 完整保留 Chrome/Chromium/Electron 滚轮兼容并还原 1:1 亚行精度 · 原生兼容 Mos / LinearMouse / 高分辨率平滑滚轮鼠标**
+> **`vela-rtc` 弱网自适应实时媒体引擎与跨洲公网实测验证 · 软键盘鼠标防跳动、非输入框防误弹、切后台瞬时恢复与丝滑旋屏过渡 · 开源 Remote Computer Use 底座（`vela` CLI + stdio `vela mcp` + `SKILL.md`）· v0.8 分层开源协议升级（GNU AGPL-3.0-or-later 核心 + MIT 协议/插件层 + 商业双许可）**
 
 ### 核心更新（简体中文）
 
-- **macOS Host（`InputAndAXEngine`）：修复物理鼠标滚轮敏感度过高（3.3x–10x 放大）问题（#37）**
-  - **问题根因**：自 `v0.7.0` 为兼容 Chrome 改用 `CGEvent(..., units: .line)` 构造离散滚轮以来，`discreteLineNotches` 将 macOS 物理鼠标慢/中速滚轮常见的亚行增量（`scrollingDeltaY = ±0.1 ~ ±0.3` 行，即线上 `±1 ~ ±3` 像素单位）强行向上保底为 `±1` 整行，同时连带覆盖了 `PointDeltaAxis`（`±10`）与 `FixedPtDeltaAxis`（`±1.0`），导致 AppKit、Safari 与 Chrome 的实际滚动距离被放大 3.3x–10x，且将多行幅度写入 `scrollWheelEventScrollCount` 干扰了系统连发滚轮加速。
-  - **1:1 精度修复**：继续用 `units: .line` 保持 `DeltaAxis1/2` 非零（完整保留 Chrome / Chromium / Electron 的 Issue #23 修复），同时将精确原始亚行幅度写回 `PointDeltaAxis1/2` 与 `FixedPtDeltaAxis1/2` 并将 `scrollWheelEventScrollCount` 保持为原生 `0`，在不改协议的前提下同时还原所有应用的 1:1 原始滚轮手感（Windows 高分辨率滚轮发往 macOS Host 亦同步受益）。
-- **macOS Desktop Viewer（`VelaViewerScrollNormalizer`）：兼容无阶段高精度/平滑滚轮工具（Mos / LinearMouse / Mac Mouse Fix 等）**
-  - 对发出 `hasPreciseScrollingDeltas == true` 但 `phase == [] && momentumPhase == []` 的高频平滑微步滚轮流，客户端自动补发合成 `.began` 并配合 `120ms` 空闲超时补发 `.ended`（切回离散滚轮、失焦、切标签或断连时立即安全收尾/清理），确保 Host 始终走原生连续 `.pixel`（`isContinuous = 1`）1:1 像素通道，不再将 60–120Hz 微步误判放大为整行离散滚轮。
-- **真实 CoreGraphics + AppKit 边界回归测试**：在 `OsBoundaryIntegrationTests` 与 `VelaHostCoreTests` 新增亚行垂直/水平/斜向 `CGEvent → NSEvent(cgEvent:)` 读回校验与 Viewer→Host 物理鼠标/平滑滚轮切换端到端回归测试。
+- **`vela-rtc` 弱网自适应实时媒体引擎与防退化基准门禁**
+  - **0-RTT 自适应 FEC + 微突发平滑 Pacer + 闭环码控 GCC / `UnifiedRateController`**：面向高延迟与丢包公网链路，引入分片级选择性 NACK/PLI 与参考 P 帧低开销 FEC 底线保护；Pacer 采用平滑线性速率倍率（消除 12 Mbps 阶跃悬崖）与 `2.0ms / 2–6` 数据报自适应突发窗口（消除 OS 定时器粒度导致的 ~18.7 Mbps 吞吐上限），健康非 PLI 关键帧保留上一 GOP 尾帧 FIFO 排空；GCC 补齐双速丢包衰减、发送纪元围栏与 `acked` 锚定冷却窗口，根治高 RTT 丢包场景下的连降螺旋；新增 IPv6 双栈与 `HostDirectEndpoints` 并发竞速，严格锁定 RFC 9000 `1200 B` UDP 载荷地板并保持局域网零开销 `StreamPerFrame`。
+  - **可复现性能防退化门禁与实测数据**：新增 `rtc_quic_e2e_perf_gate` CI 端到端门禁与 `scripts/run-vela-rtc-rdbench.py`。受控 Chaos Proxy 基准下：`lan_60` `59.95 fps`、`lan_120` `119.77 fps`、`wan_150ms_1pct` `57.18 fps`、`eu240_2pct` `56.27 fps`、`eu240_3pct` `54.45 fps`（均零未恢复帧）；跨太平洋真实物理 IPv6 公网（~298–310ms RTT、ABR 匹配 3.5 Mbps 720p60）对比旧 `StreamPerFrame`，帧率提升 **7.6×**（`6.33 -> 47.81 fps`）、传输 p50 延迟降低 **203×**（`32,044 -> 157.8 ms`）。
+- **交互手感、移动端流畅度与跨平台稳态全面打磨**
+  - **Android 自适应播放平滑器（`AdaptivePlayoutPacer`）**：零分配、局域网零开销直通（抖动 `<4ms` 立即渲染），5G/跨洲弱网下平滑调度 `MediaCodec.releaseOutputBuffer`（有界 `<=65ms` 目标缓冲与 `<=80ms` 前瞻），显著降低卡顿抖动观感。
+  - **键鼠、后台恢复与旋屏体验修复**：根治弹出软键盘时鼠标指针跳动不跟手、修复点击非输入框区域误弹输入法、加速切手机后台回前台的黑屏恢复流程、优化手机与平板旋转屏幕时的平滑缩放过渡动画与竖屏布局自愈。
+  - **macOS 与 Windows 宿主稳态优化**：macOS 升级 `60s` 闭环 GOP 与滚屏停稳瞬时清晰度提升（零 `SCScreenshotManager` / `replayd` 额外开销）；Windows 修复 VDD 卸载/重连生命周期与显示模式切换稳定性。
+- **开源 Remote Computer Use 底座（`vela` CLI + stdio `vela mcp` + `SKILL.md`）**
+  - **1-RTT 混合观测与 `norm1000` 归一化坐标**：新增 `ControlMessage` 尾部扩展（`47..=53`，四端 Golden Vector 全量同步），支持按需截屏 `SnapshotRequest`、有界稀疏 AX/UIA 辅助功能树（80ms 熔断 / 密码框硬零读取）、`element_token` 语义动作执行与只读青色引导标注层 `GuideOverlay`。
+  - **安全门禁与宿主机主权**：内置默认 `dry-run` 安全保护、高危操作一次性 `--confirm <token>` 确认令牌、macOS 菜单栏三级权限实时切换（`仅观察` / `仅虚拟副屏` / `完全控制`）与激活期全局**双击 `Esc` 急停**；Windows 阶段性对齐 Phase 1.5 COM MTA `WinAxTreeEngine` 与 `PrintWindow(PW_RENDERFULLCONTENT)` 按需截屏（注：Windows 真机实测将在 `v0.8.0` 正式版前补全）。
+  - **开源边界说明**：`vela` CLI 随 `VelaHost.app/Contents/MacOS/vela` 内置打包并暴露开源观测/控制/MCP 原语；高阶自主视觉/语音闭环能力（`vela agent` / `vela talk` / `vela live` / `vela_delegate*`）归属商业版 `Vela-Pro`，在开源构建中返回 `FEATURE_UNAVAILABLE`。
+- **v0.8 分层开源协议升级**
+  - 自 `v0.8` 起，`Surfire/Vela` 核心引擎与应用切换为 **GNU AGPL-3.0-or-later** 并提供 **Commercial Dual-License（商业双许可）**；`v0.1–v0.7.x` 历史版本永久保持 MIT 不追溯撤销；`vela-protocol`、Agent `SKILL.md` 与文档继续保持 **MIT License**。
 
 ### Highlights (English)
 
-- **macOS Host (`InputAndAXEngine`): Fix 3.3x–10x Mouse Scroll Wheel Oversensitivity Regression (#37)**: Keep constructing discrete wheel `CGEvent`s with `units: .line` so `DeltaAxis1/2` remains non-zero for Chrome/Chromium/Electron (preserving Issue #23), while restoring the exact unamplified sub-line/fractional magnitudes into `PointDeltaAxis1/2` and `FixedPtDeltaAxis1/2` (and leaving `scrollWheelEventScrollCount` at native `0`) so AppKit, Safari, and Chrome all scroll 1:1 with local macOS physical mice and Windows high-resolution wheels.
-- **macOS Desktop Viewer (`VelaViewerScrollNormalizer`): Native 1:1 Support for Phaseless High-Precision / Smooth-Scroll Mice**: Automatically wrap phaseless `hasPreciseScrollingDeltas == true` scroll streams (e.g., Mos, LinearMouse, Mac Mouse Fix, and high-resolution wheels) in a synthetic `.began` + `120ms` idle `.ended` continuous gesture (flushed cleanly on discrete-wheel switch, focus loss, tab switch, or disconnect) without any wire-protocol changes.
-- **OS-Boundary Regression Coverage**: Added real `CGEvent` → `NSEvent(cgEvent:)` sub-line readback assertions and full Viewer → Host round-trip tests in `OsBoundaryIntegrationTests` and `VelaHostCoreTests`.
+- **`vela-rtc` Adaptive Real-Time Media Engine & Non-Regression Gates**: Added 0-RTT adaptive FEC (including a tiny non-disposable reference P-frame floor on lossy links), a smooth linear-ramp micro-burst Pacer (`2.0ms / 2–6` datagrams, removing both the 12 Mbps cliff and the OS timer-slack ceiling while preserving prior-GOP tail drain on healthy non-PLI keyframes), dual-speed GCC/`UnifiedRateController` closed-loop rate control with acked-anchor loss cooldowns, shard-level selective NACK/PLI, IPv6 dual-stack & `HostDirectEndpoints` racing, and RFC 9000 `1200 B` UDP payload pinning alongside zero-tax LAN `StreamPerFrame`. Added `rtc_quic_e2e_perf_gate` and `scripts/run-vela-rtc-rdbench.py`. Under controlled Chaos Proxy runs: `lan_60` `59.95 fps`, `lan_120` `119.77 fps`, `wan_150ms_1pct` `57.18 fps`, `eu240_2pct` `56.27 fps`, and `eu240_3pct` `54.45 fps` (`0` unrecovered frames). Over a real trans-Pacific IPv6 hairpin (`~298–310ms` RTT, ABR-matched `3.5 Mbps` 720p60), `VelaRtc` improved frame rate **7.6×** (`6.33 -> 47.81 fps`) and cut transport p50 latency **203×** (`32,044 -> 157.8 ms`) vs legacy `StreamPerFrame`.
+- **Interaction Polish, Receiver Playout Smoothing & Host Stability**: Added zero-allocation `AdaptivePlayoutPacer` on Android (zero-tax passthrough on LAN `<4ms` jitter, smooth causal scheduling on lossy WAN); fixed cursor jitter when opening the soft keyboard, false IME popups on non-text clicks, slow background-to-foreground black-screen recovery, and jerky phone/tablet rotation transitions. Upgraded macOS capture to `60s` closed-GOP with post-scroll settle bitrate boost (zero `SCScreenshotManager` overhead), and stabilized Windows VDD detach/reconnect and display-mode switching.
+- **Open-Source Remote Computer Use Foundation (`vela` CLI, `vela mcp` & `SKILL.md`)**: Extended `ControlMessage` (`47..=53`, cross-platform golden vectors synced) with on-demand `SnapshotRequest`, bounded sparse AX/UIA trees (`80ms` timeout, zero password read), click-through read-only cyan `GuideOverlay`, default `dry-run` + `--confirm <token>` Safety Gate, macOS MenuBar live 3-tier permission switcher, Double-`Esc` emergency kill switch, and Windows Phase 1.5 COM MTA `WinAxTreeEngine` + `PrintWindow`. Bundled `vela` inside `VelaHost.app/Contents/MacOS/vela`. Autonomous brain commands (`agent` / `talk` / `live` / `vela_delegate*`) remain exclusive to commercial `Vela-Pro` and return `FEATURE_UNAVAILABLE` in open-source builds.
+- **Tiered Open-Core License Transition (`v0.8+`)**: Switched core engine & apps in `Surfire/Vela` to **GNU AGPL-3.0-or-later** with a **Commercial Dual-License** option (`v0.1–v0.7.x` remain permanently MIT); `vela-protocol`, `SKILL.md`, and docs remain **MIT License**.
 
 ---
 

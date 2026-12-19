@@ -46,20 +46,42 @@ public final class WindowOperationGenerationTracker: @unchecked Sendable {
 /// - `R(R(W)) == R(W)` (already-returned physical windows are strict no-ops)
 /// - `R(P(W)) == W` and `R(P(R(P(W)))) == W` (in-flight or unconverged returns preserve original anchor)
 public struct WindowPlacementLedger: Sendable {
+    public struct MovedWindowEntry: Equatable, Sendable {
+        public let pid: pid_t
+        public let originalFrame: CGRect
+        public let originalDisplayId: String
+        public var targetDisplayId: String
+
+        public init(
+            pid: pid_t,
+            originalFrame: CGRect,
+            originalDisplayId: String,
+            targetDisplayId: String
+        ) {
+            self.pid = pid
+            self.originalFrame = originalFrame
+            self.originalDisplayId = originalDisplayId
+            self.targetDisplayId = targetDisplayId
+        }
+    }
+
     public struct ReturningEntry: Equatable, Sendable {
         public let pid: pid_t
         public let targetFrame: CGRect
+        public let originalDisplayId: String
         public var inFlight: Bool
         public var unconvergedObservedFrame: CGRect?
 
         public init(
             pid: pid_t,
             targetFrame: CGRect,
+            originalDisplayId: String = "primary",
             inFlight: Bool,
             unconvergedObservedFrame: CGRect? = nil
         ) {
             self.pid = pid
             self.targetFrame = targetFrame
+            self.originalDisplayId = originalDisplayId
             self.inFlight = inFlight
             self.unconvergedObservedFrame = unconvergedObservedFrame
         }
@@ -76,7 +98,7 @@ public struct WindowPlacementLedger: Sendable {
         case restore(pid: pid_t, targetFrame: CGRect, tracked: Bool)
     }
 
-    private var pulledFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
+    private var pulledWindows: [UInt32: MovedWindowEntry] = [:]
     private var returningStates: [UInt32: ReturningEntry] = [:]
     private var sessionPhysicalAnchors: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
 
@@ -95,13 +117,13 @@ public struct WindowPlacementLedger: Sendable {
     }
 
     public var pulledWindowIds: Set<UInt32> {
-        Set(pulledFrames.keys)
+        Set(pulledWindows.keys)
     }
 
     /// Returns all window IDs whose live snapshots `beginReturnAll` will inspect so callers can
     /// query CoreGraphics/WindowServer IPC strictly outside `stateLock`.
     public func trackedWindowIdsForReturnAll(includeInFlightReturns: Bool) -> Set<UInt32> {
-        var ids = Set(pulledFrames.keys)
+        var ids = Set(pulledWindows.keys)
         if includeInFlightReturns {
             ids.formUnion(returningStates.keys)
         }
@@ -110,13 +132,21 @@ public struct WindowPlacementLedger: Sendable {
 
     /// Returns tracked pulled window IDs excluding any window owned by `excludedPid` (e.g. VelaHost's own PID).
     public func pulledWindowIds(excludingPid excludedPid: pid_t) -> Set<UInt32> {
-        Set(pulledFrames.compactMap { windowId, entry in
+        Set(pulledWindows.compactMap { windowId, entry in
             InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: entry.pid, selfPid: excludedPid) ? nil : windowId
         })
     }
 
     public func isPulled(_ windowId: UInt32) -> Bool {
-        pulledFrames[windowId] != nil
+        pulledWindows[windowId] != nil
+    }
+
+    public func movedEntry(for windowId: UInt32) -> MovedWindowEntry? {
+        pulledWindows[windowId]
+    }
+
+    public func movedEntriesSnapshot() -> [UInt32: MovedWindowEntry] {
+        pulledWindows
     }
 
     public func returningEntry(for windowId: UInt32) -> ReturningEntry? {
@@ -136,7 +166,7 @@ public struct WindowPlacementLedger: Sendable {
             return
         }
         for (wid, entry) in frames {
-            guard pulledFrames[wid] == nil, returningStates[wid] == nil else { continue }
+            guard pulledWindows[wid] == nil, returningStates[wid] == nil else { continue }
             if sessionPhysicalAnchors[wid] == nil {
                 sessionPhysicalAnchors[wid] = entry
             }
@@ -154,13 +184,53 @@ public struct WindowPlacementLedger: Sendable {
         currentFrame: CGRect,
         virtualBounds: CGRect,
         physicalDisplayBounds: [CGRect],
+        primaryDisplayBounds: CGRect,
+        originalDisplayId: String? = nil,
+        targetDisplayId: String = "virtual"
+    ) -> PullDecision {
+        let inferredOriginDisplay: String = if let originalDisplayId, !originalDisplayId.isEmpty {
+            originalDisplayId
+        } else if InputAndAXEngine.isWindowFrameOnDisplay(currentFrame, displayBounds: primaryDisplayBounds) {
+            "primary"
+        } else if let idx = physicalDisplayBounds.firstIndex(where: {
+            InputAndAXEngine.isWindowFrameOnDisplay(currentFrame, displayBounds: $0)
+        }) {
+            "physical:\(idx + 1)"
+        } else {
+            "primary"
+        }
+        return beginMove(
+            windowId: windowId,
+            pid: pid,
+            currentFrame: currentFrame,
+            currentDisplayId: inferredOriginDisplay,
+            targetDisplayId: targetDisplayId,
+            virtualBounds: virtualBounds,
+            physicalDisplayBounds: physicalDisplayBounds,
+            primaryDisplayBounds: primaryDisplayBounds
+        )
+    }
+
+    public mutating func beginMove(
+        windowId: UInt32,
+        pid: pid_t,
+        currentFrame: CGRect,
+        currentDisplayId: String,
+        targetDisplayId: String,
+        virtualBounds: CGRect?,
+        physicalDisplayBounds: [CGRect],
         primaryDisplayBounds: CGRect
     ) -> PullDecision {
-        if let existing = pulledFrames[windowId] {
-            return .proceed(savedOriginalFrame: existing.frame, alreadyPulled: true)
+        if var existing = pulledWindows[windowId] {
+            let sameTarget = existing.targetDisplayId == targetDisplayId
+            existing.targetDisplayId = targetDisplayId
+            pulledWindows[windowId] = existing
+            return .proceed(savedOriginalFrame: existing.originalFrame, alreadyPulled: sameTarget)
         }
 
-        let onVirtual = InputAndAXEngine.isWindowFrameOnDisplay(currentFrame, displayBounds: virtualBounds)
+        let vBounds = virtualBounds ?? .zero
+        let hasValidVirtual = vBounds.width > 1 && vBounds.height > 1
+        let onVirtual = hasValidVirtual && InputAndAXEngine.isWindowFrameOnDisplay(currentFrame, displayBounds: vBounds)
 
         if let ret = returningStates[windowId] {
             let matchesUnconverged = ret.unconvergedObservedFrame.map {
@@ -168,11 +238,15 @@ public struct WindowPlacementLedger: Sendable {
             } ?? false
             returningStates.removeValue(forKey: windowId)
             if ret.inFlight || onVirtual || matchesUnconverged {
-                pulledFrames[windowId] = (pid, ret.targetFrame)
+                pulledWindows[windowId] = MovedWindowEntry(
+                    pid: pid,
+                    originalFrame: ret.targetFrame,
+                    originalDisplayId: ret.originalDisplayId,
+                    targetDisplayId: targetDisplayId
+                )
                 sessionPhysicalAnchors[windowId] = (pid, ret.targetFrame)
                 return .proceed(savedOriginalFrame: ret.targetFrame, alreadyPulled: false)
             }
-            // Return had finished and the user manually moved/resized the window on physical displays.
             let cleanFrame = InputAndAXEngine.resolveReturnFrame(
                 savedFrame: currentFrame,
                 currentFrame: currentFrame,
@@ -180,7 +254,13 @@ public struct WindowPlacementLedger: Sendable {
                 physicalDisplayBounds: physicalDisplayBounds,
                 primaryDisplayBounds: primaryDisplayBounds
             )
-            pulledFrames[windowId] = (pid, cleanFrame)
+            let originDisplay = currentDisplayId == "virtual" ? "primary" : currentDisplayId
+            pulledWindows[windowId] = MovedWindowEntry(
+                pid: pid,
+                originalFrame: cleanFrame,
+                originalDisplayId: originDisplay,
+                targetDisplayId: targetDisplayId
+            )
             sessionPhysicalAnchors[windowId] = (pid, cleanFrame)
             return .proceed(savedOriginalFrame: cleanFrame, alreadyPulled: false)
         }
@@ -193,7 +273,13 @@ public struct WindowPlacementLedger: Sendable {
                 physicalDisplayBounds: physicalDisplayBounds,
                 primaryDisplayBounds: primaryDisplayBounds
             )
-            pulledFrames[windowId] = (pid, cleanFrame)
+            let originDisplay = currentDisplayId.isEmpty || currentDisplayId == "virtual" ? "primary" : currentDisplayId
+            pulledWindows[windowId] = MovedWindowEntry(
+                pid: pid,
+                originalFrame: cleanFrame,
+                originalDisplayId: originDisplay,
+                targetDisplayId: targetDisplayId
+            )
             sessionPhysicalAnchors[windowId] = (pid, cleanFrame)
             return .proceed(savedOriginalFrame: cleanFrame, alreadyPulled: false)
         }
@@ -205,7 +291,12 @@ public struct WindowPlacementLedger: Sendable {
             physicalDisplayBounds: physicalDisplayBounds,
             primaryDisplayBounds: primaryDisplayBounds
         )
-        pulledFrames[windowId] = (pid, fallback)
+        pulledWindows[windowId] = MovedWindowEntry(
+            pid: pid,
+            originalFrame: fallback,
+            originalDisplayId: "primary",
+            targetDisplayId: targetDisplayId
+        )
         return .proceed(savedOriginalFrame: fallback, alreadyPulled: false)
     }
 
@@ -216,7 +307,7 @@ public struct WindowPlacementLedger: Sendable {
         physicalDisplayBounds: [CGRect],
         primaryDisplayBounds: CGRect
     ) -> ReturnDecision {
-        let existingPulled = pulledFrames[windowId]
+        let existingPulled = pulledWindows[windowId]
         let existingReturn = returningStates[windowId]
         let existingAnchor = sessionPhysicalAnchors[windowId]
 
@@ -248,11 +339,12 @@ public struct WindowPlacementLedger: Sendable {
             }
         }
 
-        let removedPulled = pulledFrames.removeValue(forKey: windowId)
+        let removedPulled = pulledWindows.removeValue(forKey: windowId)
         guard let pid = removedPulled?.pid ?? existingReturn?.pid ?? existingAnchor?.pid ?? liveSnapshot?.pid else {
             return .noOpAlreadyOnPhysical
         }
-        let preferredSaved = removedPulled?.frame ?? existingReturn?.targetFrame ?? existingAnchor?.frame
+        let preferredSaved = removedPulled?.originalFrame ?? existingReturn?.targetFrame ?? existingAnchor?.frame
+        let originDisplayId = removedPulled?.originalDisplayId ?? existingReturn?.originalDisplayId ?? "primary"
         let curFrame = liveSnapshot?.frame ?? preferredSaved ?? CGRect(x: 0, y: 0, width: 960, height: 700)
         let targetFrame = InputAndAXEngine.resolveReturnFrame(
             savedFrame: preferredSaved,
@@ -273,6 +365,7 @@ public struct WindowPlacementLedger: Sendable {
         returningStates[windowId] = ReturningEntry(
             pid: pid,
             targetFrame: targetFrame,
+            originalDisplayId: originDisplayId,
             inFlight: true,
             unconvergedObservedFrame: nil
         )
@@ -289,11 +382,11 @@ public struct WindowPlacementLedger: Sendable {
         hostPid: pid_t,
         includeInFlightReturns: Bool
     ) -> [(windowId: UInt32, pid: pid_t, targetFrame: CGRect, tracked: Bool)] {
-        let trackedPulled = pulledFrames
-        pulledFrames.removeAll()
+        let trackedPulled = pulledWindows
+        pulledWindows.removeAll()
 
         let hasValidVirtual = virtualBounds.map { $0.width > 1 && $0.height > 1 } ?? false
-        var planned: [UInt32: (pid: pid_t, targetFrame: CGRect, tracked: Bool)] = [:]
+        var planned: [UInt32: (pid: pid_t, targetFrame: CGRect, originalDisplayId: String, tracked: Bool)] = [:]
         planned.reserveCapacity(trackedPulled.count + onVirtualCandidates.count)
 
         for (windowId, saved) in trackedPulled {
@@ -306,10 +399,10 @@ public struct WindowPlacementLedger: Sendable {
                 returningStates.removeValue(forKey: windowId)
                 continue
             }
-            let curFrame = live?.frame ?? saved.frame
+            let curFrame = live?.frame ?? saved.originalFrame
             let isOnVirtual = hasValidVirtual && InputAndAXEngine.isWindowFrameOnDisplay(curFrame, displayBounds: virtualBounds!)
             let target = InputAndAXEngine.resolveReturnFrame(
-                savedFrame: saved.frame,
+                savedFrame: saved.originalFrame,
                 currentFrame: curFrame,
                 virtualBounds: virtualBounds,
                 physicalDisplayBounds: physicalDisplayBounds,
@@ -320,7 +413,7 @@ public struct WindowPlacementLedger: Sendable {
                 sessionPhysicalAnchors[windowId] = (saved.pid, live.frame)
                 continue
             }
-            planned[windowId] = (saved.pid, target, true)
+            planned[windowId] = (saved.pid, target, saved.originalDisplayId, true)
         }
 
         if includeInFlightReturns {
@@ -348,7 +441,7 @@ public struct WindowPlacementLedger: Sendable {
                     continue
                 }
                 if ret.inFlight || isOnVirtual {
-                    planned[windowId] = (ret.pid, target, false)
+                    planned[windowId] = (ret.pid, target, ret.originalDisplayId, false)
                 }
             }
         }
@@ -380,7 +473,7 @@ public struct WindowPlacementLedger: Sendable {
                     physicalDisplayBounds: physicalDisplayBounds,
                     primaryDisplayBounds: primaryDisplayBounds
                 )
-                planned[candidate.windowId] = (candidate.pid, target, false)
+                planned[candidate.windowId] = (candidate.pid, target, "primary", false)
             }
         }
 
@@ -388,6 +481,7 @@ public struct WindowPlacementLedger: Sendable {
             returningStates[windowId] = ReturningEntry(
                 pid: item.pid,
                 targetFrame: item.targetFrame,
+                originalDisplayId: item.originalDisplayId,
                 inFlight: true,
                 unconvergedObservedFrame: nil
             )
@@ -397,11 +491,12 @@ public struct WindowPlacementLedger: Sendable {
         return planned.map { (windowId: $0.key, pid: $0.value.pid, targetFrame: $0.value.targetFrame, tracked: $0.value.tracked) }
     }
 
-    public mutating func markExternalReturnStarted(windowId: UInt32, pid: pid_t, targetFrame: CGRect) {
-        pulledFrames.removeValue(forKey: windowId)
+    public mutating func markExternalReturnStarted(windowId: UInt32, pid: pid_t, targetFrame: CGRect, originalDisplayId: String = "primary") {
+        pulledWindows.removeValue(forKey: windowId)
         returningStates[windowId] = ReturningEntry(
             pid: pid,
             targetFrame: targetFrame,
+            originalDisplayId: originalDisplayId,
             inFlight: true,
             unconvergedObservedFrame: nil
         )
@@ -415,7 +510,7 @@ public struct WindowPlacementLedger: Sendable {
         virtualBounds: CGRect?
     ) {
         // Never overwrite state if a subsequent pull already reclaimed this window.
-        guard pulledFrames[windowId] == nil else { return }
+        guard pulledWindows[windowId] == nil else { return }
         guard var entry = returningStates[windowId] else { return }
         if converged {
             returningStates.removeValue(forKey: windowId)

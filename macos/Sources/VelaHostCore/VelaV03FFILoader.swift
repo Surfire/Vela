@@ -15,7 +15,7 @@ public enum VelaV03FFILoader {
     ) -> Bool {
         guard let handle else { return false }
         if update.pngBytes.isEmpty {
-            return vela_server_send_cursor_update(
+            return vela_server_send_cursor_update_ex(
                 handle,
                 update.visible,
                 update.hotX,
@@ -26,12 +26,14 @@ public enum VelaV03FFILoader {
                 update.yNorm,
                 update.shapeHash,
                 nil,
-                0
+                0,
+                update.inBounds,
+                update.inputEchoSeq
             )
         }
         return update.pngBytes.withUnsafeBytes { buf in
             let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self)
-            return vela_server_send_cursor_update(
+            return vela_server_send_cursor_update_ex(
                 handle,
                 update.visible,
                 update.hotX,
@@ -42,7 +44,9 @@ public enum VelaV03FFILoader {
                 update.yNorm,
                 update.shapeHash,
                 base,
-                update.pngBytes.count
+                update.pngBytes.count,
+                update.inBounds,
+                update.inputEchoSeq
             )
         }
     }

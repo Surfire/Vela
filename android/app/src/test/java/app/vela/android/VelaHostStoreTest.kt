@@ -198,4 +198,57 @@ class VelaHostStoreTest {
         )
         assertEquals("", cleared.selectedHost?.pairingToken)
     }
+
+    @Test
+    fun persistsAndUpdatesGlobalIpv6sFromQrAndLiveDirectEndpoints() {
+        val prefs = MapPrefs()
+        val fp = "e".repeat(64)
+        val (_, created) = VelaHostStore.upsertHost(
+            prefs = prefs,
+            name = "M4 Max",
+            lanIp = "",
+            remoteIp = "",
+            port = 47890,
+            fingerprint = fp,
+            p2pEndpointId = "",
+            hostOs = "macos",
+            ipv6Ip = "240e:390:1234::1"
+        )
+        assertTrue(created.hasAnyEndpoint)
+        assertEquals("240e:390:1234::1", created.ipv6Ip)
+        assertEquals(listOf("240e:390:1234::1"), created.globalIpv6s)
+
+        // Reloading from prefs preserves globalIpv6s cleanly
+        val reloaded = VelaHostStore.load(prefs).selectedHost!!
+        assertEquals(listOf("240e:390:1234::1"), reloaded.globalIpv6s)
+        assertEquals("240e:390:1234::1", reloaded.ipv6Ip)
+
+        // Live host_direct_endpoints metadata update persists new LAN, Tailscale, and sanitized global IPv6s
+        val updated = VelaHostStore.updateHostMetadata(
+            prefs = prefs,
+            hostId = created.id,
+            lanIp = "192.168.1.86",
+            remoteIp = "100.97.36.39",
+            globalIpv6s = listOf("240e:390:1234::2", "fe80::1", "fd00::1", "2409:8a1e::9")
+        )
+        val afterLive = updated.selectedHost!!
+        assertEquals("192.168.1.86", afterLive.lanIp)
+        assertEquals("100.97.36.39", afterLive.remoteIp)
+        assertEquals(listOf("240e:390:1234::2", "2409:8a1e::9"), afterLive.globalIpv6s)
+        assertEquals("240e:390:1234::2", afterLive.ipv6Ip)
+
+        // Manual edit passing globalIpv6s = null preserves previously learned globalIpv6s
+        val (_, edited) = VelaHostStore.upsertHost(
+            prefs = prefs,
+            explicitHostId = created.id,
+            name = "M4 Max Studio",
+            lanIp = "192.168.1.88",
+            remoteIp = "100.97.36.39",
+            port = 47890,
+            fingerprint = fp,
+            p2pEndpointId = "",
+            hostOs = "macos"
+        )
+        assertEquals(listOf("240e:390:1234::2", "2409:8a1e::9"), edited.globalIpv6s)
+    }
 }

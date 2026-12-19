@@ -30,57 +30,57 @@ class SessionBackgroundRecoveryTest {
     }
 
     @Test
-    fun resumeProbeRespectsExact3sBackgroundAnd6sStalePongBoundaries() {
+    fun resumeProbeRespectsExact1sBackgroundAnd4sStalePongBoundaries() {
         val tracker = BackgroundResumeProbeTracker()
 
-        // 2,999ms in background + fresh pong (1,000ms ago) -> HealthyNoProbe
+        // 999ms in background + fresh pong (500ms ago) -> HealthyNoProbe
         tracker.onEnterBackground(nowMs = 10_000L)
         assertEquals(
             ResumeProbeDecision.HealthyNoProbe,
             tracker.onResume(
-                nowMs = 12_999L,
+                nowMs = 10_999L,
                 isConnected = true,
-                lastPongAtMs = 11_999L,
+                lastPongAtMs = 10_499L,
                 slotGeneration = 2L
             )
         )
         assertFalse(tracker.probeInFlight)
 
-        // Exact 3,000ms in background (even with fresh pong) -> ProbeNow
+        // Exact 1,000ms in background (even with fresh pong) -> ProbeNow
         tracker.onEnterBackground(nowMs = 20_000L)
         val bgDecision = tracker.onResume(
-            nowMs = 23_000L,
+            nowMs = 21_000L,
             isConnected = true,
-            lastPongAtMs = 22_500L,
+            lastPongAtMs = 20_500L,
             slotGeneration = 2L
         )
         assertTrue(bgDecision is ResumeProbeDecision.ProbeNow)
         val probe = bgDecision as ResumeProbeDecision.ProbeNow
-        assertEquals(1_800L, probe.timeoutMs)
+        assertEquals(1_200L, probe.timeoutMs)
         assertTrue(tracker.probeInFlight)
-        assertEquals(23_000L, tracker.probeSentAtMs)
+        assertEquals(21_000L, tracker.probeSentAtMs)
         assertEquals(2L, tracker.probeGeneration)
 
         // Pong arrives and clears in-flight state
-        tracker.onPongReceived(nowMs = 23_120L)
+        tracker.onPongReceived(nowMs = 21_120L)
         assertFalse(tracker.probeInFlight)
 
-        // No background, 5,999ms pong age -> HealthyNoProbe
+        // No background, 3,999ms pong age -> HealthyNoProbe
         assertEquals(
             ResumeProbeDecision.HealthyNoProbe,
             tracker.onResume(
                 nowMs = 30_000L,
                 isConnected = true,
-                lastPongAtMs = 24_001L,
+                lastPongAtMs = 26_001L,
                 slotGeneration = 2L
             )
         )
 
-        // No background, exact 6,000ms pong age -> ProbeNow
+        // No background, exact 4,000ms pong age -> ProbeNow
         val stalePongDecision = tracker.onResume(
             nowMs = 30_000L,
             isConnected = true,
-            lastPongAtMs = 24_000L,
+            lastPongAtMs = 26_000L,
             slotGeneration = 2L
         )
         assertTrue(stalePongDecision is ResumeProbeDecision.ProbeNow)
