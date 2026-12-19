@@ -10,7 +10,7 @@
 
 *순수 Rust `vela-rtc` (`DelayBoundedBbr` (Direct QUIC) / `P2pDelayBoundedCubic` (`iroh` P2P) + `UnifiedRateController` + GCC + 0-RTT Reed-Solomon FEC + 스무스 Pacer + IPv6 듀얼 스택) · LAN / USB-C 네이티브 120Hz 제로카피 · 메인 화면 꺼짐 없는 가상 디스플레이 · `AdaptivePlayoutPacer` · 오픈소스 `vela` CLI / MCP (`vela guide` + L1/L2/L3 액션 래더)*
 
-**[웹사이트](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[벤치마크 (`[PENDING_LIVE_RDBENCH]`)](#실측-벤치마크rd-bench)** &nbsp;·&nbsp; **[아키텍처](../../docs/ARCHITECTURE.md)**
+**[웹사이트](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[벤치마크](#실측-벤치마크rd-bench)** &nbsp;·&nbsp; **[아키텍처](../../docs/ARCHITECTURE.md)**
 
 <p>
   <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1"><img src="https://img.shields.io/github/v/release/Surfire/Vela?include_prereleases&style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
@@ -32,10 +32,7 @@
 <a href="README.pt-BR.md">Português</a>
 </sub>
 
-<br /><br />
-
-> **[20초 실기기 데모 영상 슬롯 (`[TBD: docs/assets/demo-20s.mp4]`)]**  
-> *Cut 1: 동일 머신·동일 손실 WAN 분할 비교 (`[PENDING_LIVE_RDBENCH]`) — 0-RTT RS FEC 부드러움 + 스크롤 정지 즉시 텍스트 선명화 · Cut 2: 120Hz 제로카피 가상 보조 디스플레이 회전, 네이티브 모바일 터치/IME, 생체 인증 잠금 해제 및 4초 Vela Pro Live 프리뷰.*
+<!-- UPCOMING_DEMO_20S_SLOT: 20초 실기기 데모 영상(docs/assets/demo-20s.mp4). Cut 1: 동일 머신·동일 손실 WAN 분할 비교(0-RTT RS FEC 부드러움 + 스크롤 정지 즉시 텍스트 선명화). Cut 2: 120Hz 제로카피 가상 보조 디스플레이 회전, 네이티브 모바일 터치/IME, 생체 인증 잠금 해제 및 4초 Vela Pro Live 프리뷰. -->
 
 </div>
 
@@ -110,21 +107,23 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 ## 실측 벤치마크 (`rd-bench`)
 
-동일 조건 비교 원칙에 따라 사전 인코딩 전송 시뮬레이션 수치는 타 앱 비교표에 혼용하지 않습니다. 동일한 Mac·수신기·네트워크에서 미수정 [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark) 연속 실측(40 Mbps 원본 녹화 + `SHA256SUMS.txt`)이 완료될 때까지 모든 비교 슬롯은 **`[PENDING_LIVE_RDBENCH]`**로 유지됩니다.
+동일 조건 비교 원칙에 따라 사전 인코딩 전송 시뮬레이션이나 임의 수치는 타 앱 비교표에 혼용하지 않습니다. 미수정 [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark)를 사용한 동일 하드웨어·동일 네트워크 실화면 캡처(**Vela v0.8** vs **TailRemote v2.1**, **Moonlight**, **Parsec**, **RustDesk**, **AnyDesk**)가 현재 진행 중이며, 완료 시 40 Mbps 원본 녹화, 전체 재현 명령어 및 `SHA256SUMS.txt`와 함께 공개할 예정입니다.
 
+<!-- UPCOMING_RDBENCH_SVG_SLOT: 실측 결과 공개 후 docs/assets/benchmark-template-{dark,light}.svg 복원
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/benchmark-template-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/benchmark-template-light.svg" />
-  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Vela v0.8 기능 비교 및 PENDING_LIVE_RDBENCH 슬롯" />
+  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Vela v0.8 기능 비교 및 rd-bench 슬롯" />
 </picture>
 </div>
+-->
 
 ---
 
 ## Vela Pro Live *(선택형 상용 컴패니언 · 프리뷰)*
 
-`Surfire/Vela`는 120Hz 가상 디스플레이, 순수 Rust `vela-rtc`, Zero-VPN 전송, `vela` CLI/MCP 기반을 모두 오픈소스로 제공합니다. Apple Silicon 로컬(또는 BYOK) 실시간 음성+비전 데스크톱 코파일럿(macOS 노치 HUD 등)에 관심이 있다면 [Vela 웹사이트](https://surfire.github.io/Vela/)의 **Vela Pro Live** 프리뷰를 확인하세요 *(사전 안내: `[TBD: URL]`)*.
+`Surfire/Vela`는 120Hz 가상 디스플레이, 순수 Rust `vela-rtc`, Zero-VPN 전송, `vela` CLI/MCP 기반을 모두 오픈소스로 제공합니다. Apple Silicon 로컬(또는 BYOK) 실시간 음성+비전 데스크톱 코파일럿(macOS 노치 HUD 등)에 관심이 있다면 [Vela 웹사이트](https://surfire.github.io/Vela/)의 **Vela Pro Live** 프리뷰를 확인하세요 *(사전 안내는 웹사이트에서 추후 공개됩니다)*.
 
 ---
 

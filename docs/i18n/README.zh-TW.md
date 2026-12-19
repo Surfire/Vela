@@ -10,7 +10,7 @@
 
 *純 Rust `vela-rtc`（`DelayBoundedBbr`（Direct QUIC）/ `P2pDelayBoundedCubic`（`iroh` P2P）+ `UnifiedRateController` + GCC + 0-RTT Reed-Solomon FEC + 平滑 Pacer + IPv6 雙堆疊）· 區網 / USB-C 原生 120Hz 零拷貝 · 不黑主螢幕自適應虛擬副螢幕 · `AdaptivePlayoutPacer` 行動端弱網平滑 · 開源 `vela` CLI / MCP（`vela guide` + L1/L2/L3 非侵入操作階梯）*
 
-**[官方網站](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1 預發布](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[實測基準 (`[PENDING_LIVE_RDBENCH]`)](#實測基準rd-bench)** &nbsp;·&nbsp; **[架構文件](../../docs/ARCHITECTURE.md)**
+**[官方網站](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1 預發布](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[實測基準](#實測基準rd-bench)** &nbsp;·&nbsp; **[架構文件](../../docs/ARCHITECTURE.md)**
 
 <p>
   <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1"><img src="https://img.shields.io/github/v/release/Surfire/Vela?include_prereleases&style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
@@ -32,10 +32,7 @@
 <a href="README.pt-BR.md">Português</a>
 </sub>
 
-<br /><br />
-
-> **[20 秒實機兩刀法演示槽位（`[TBD: docs/assets/demo-20s.mp4]`）]**  
-> *第一刀：同機同網弱網分割畫面（`[PENDING_LIVE_RDBENCH]`），0-RTT Reed-Solomon FEC 防卡頓 + 停捲文字秒銳利 · 第二刀：120Hz 零拷貝不黑屏虛擬副螢幕旋轉、行動端原生觸控與輸入法、指紋解鎖及 4 秒 Vela Pro Live 預告。*
+<!-- UPCOMING_DEMO_20S_SLOT: 20 秒實機兩刀法演示（docs/assets/demo-20s.mp4）。第一刀：同機同網弱網分割畫面（0-RTT Reed-Solomon FEC 防卡頓 + 停捲文字秒銳利）；第二刀：120Hz 零拷貝不黑屏虛擬副螢幕旋轉、行動端原生觸控與輸入法、指紋解鎖及 4 秒 Vela Pro Live 預告。 -->
 
 </div>
 
@@ -104,27 +101,29 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 | **開源 Agent CLI / MCP** | `vela` CLI + `mcp` + `vela guide` + L1/L2/L3 | 僅 `SKILL.md` | 無 | 無 | 無 | 無 |
 | **iOS / iPadOS 客戶端** | **尚未支援** | 任意瀏覽器 | 支援 | 無 | 支援 | 支援 |
 
-- **目前誠實限制**：尚未支援 iOS / iPadOS 客戶端與 Linux 主機；Windows 虛擬副螢幕需搭配免費開源 MTT VDD / SudoVDA，手把震動需 `ViGEmBus`；跨軟體同機實拍數據嚴格標為 `[PENDING_LIVE_RDBENCH]`。
+- **目前誠實限制**：尚未支援 iOS / iPadOS 客戶端與 Linux 主機；Windows 虛擬副螢幕需搭配免費開源 MTT VDD / SudoVDA，手把震動需 `ViGEmBus`；同機同網 `rd-bench` 實機錄製正進行中。
 
 ---
 
 ## 實測基準（`rd-bench`）
 
-我們嚴守**同口徑鐵律**：絕不將內部預編碼傳輸模擬數據與競品實機錄影混表比較。以下所有跨競品指標均保留 **`[PENDING_LIVE_RDBENCH]`**，待於相同 Mac、相同接收端與相同網路條件下以未修改 [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark) 連續實拍後，附 40 Mbps 原始錄影與 `SHA256SUMS.txt` 回填。
+我們嚴守**同口徑鐵律**：絕不將內部預編碼傳輸模擬數據或偽造數值與競品實機錄影混表比較。使用未修改 [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark) 的同硬體、同網路實拍（對比 **Vela v0.8** 與 **TailRemote v2.1**、**Moonlight**、**Parsec**、**RustDesk**、**AnyDesk**）目前正在進行中，完成後將連同 40 Mbps 原始錄影、完整重現指令與 `SHA256SUMS.txt` 一併公布。
 
+<!-- UPCOMING_RDBENCH_SVG_SLOT: 實拍數據回填後恢復渲染 docs/assets/benchmark-template-{dark,light}.svg
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/benchmark-template-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/benchmark-template-light.svg" />
-  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Vela v0.8 能力矩陣與 PENDING_LIVE_RDBENCH 實測槽位" />
+  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Vela v0.8 能力矩陣與 rd-bench 實測槽位" />
 </picture>
 </div>
+-->
 
 ---
 
 ## Vela Pro Live *（可選商業伴侶 · 預告）*
 
-`Surfire/Vela` 已完整提供開源 120Hz 跨螢幕、純 Rust `vela-rtc`、零 VPN 傳輸與 `vela` CLI/MCP 底座。若你需要即時本地語音 + 視覺桌面副駕（Apple Silicon 本地或 BYOK、macOS 瀏海即時 HUD 與行動端語音跨屏調度），可關注 [Vela 官網](https://surfire.github.io/Vela/) 後續公布的 **Vela Pro Live** 預告（搶先連結：`[TBD: URL]`）。
+`Surfire/Vela` 已完整提供開源 120Hz 跨螢幕、純 Rust `vela-rtc`、零 VPN 傳輸與 `vela` CLI/MCP 底座。若你需要即時本地語音 + 視覺桌面副駕（Apple Silicon 本地或 BYOK、macOS 瀏海即時 HUD 與行動端語音跨屏調度），可關注 [Vela 官網](https://surfire.github.io/Vela/) 後續公布的 **Vela Pro Live** 預告（搶先通知將隨後續預覽版於官網公布）。
 
 ---
 

@@ -10,7 +10,7 @@
 
 *Pure-Rust `vela-rtc` (`DelayBoundedBbr` for Direct QUIC / `P2pDelayBoundedCubic` for `iroh` P2P + `UnifiedRateController` + GCC + 0-RTT Reed-Solomon FEC + Micro-Burst Pacer + IPv6 dual-stack) · Native 120Hz zero-copy on LAN / USB-C · Non-blackout adaptive virtual displays · `AdaptivePlayoutPacer` mobile smoothing · Open-source `vela` CLI / MCP (`vela guide` + L1/L2/L3 Action Ladder)*
 
-**[Website](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[Benchmarks (`[PENDING_LIVE_RDBENCH]`)](#real-world-benchmarks-rd-bench)** &nbsp;·&nbsp; **[Architecture](docs/ARCHITECTURE.md)**
+**[Website](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[Benchmarks](#real-world-benchmarks-rd-bench)** &nbsp;·&nbsp; **[Architecture](docs/ARCHITECTURE.md)**
 
 <p>
   <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1"><img src="https://img.shields.io/github/v/release/Surfire/Vela?include_prereleases&style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
@@ -32,18 +32,7 @@
 <a href="docs/i18n/README.pt-BR.md">Português</a>
 </sub>
 
-<br /><br />
-
-<!--
-  [MEDIA SLOT — REPLACE WITH LIVE 20s TWO-CUT SHOOTOUT RECORDING BEFORE v0.8.0 GA]
-  Drop the 20-second real-hardware recording here (16:9 MP4/GIF, NO concept animation).
-  Cut 1 (00–08s): Same-machine, same-network split-screen under high-loss WAN showing
-  0-RTT Reed-Solomon FEC smoothness + instant post-scroll text crispness.
-  Cut 2 (08–20s): Native 120Hz zero-copy non-blackout virtual display rotation, native
-  mobile touch & IME, plus final 4s restrained Vela Pro Live HUD preview (Branch B).
--->
-> **[Demo Video Slot — 20s Real-Hardware Two-Cut Shootout (`[TBD: docs/assets/demo-20s.mp4]`)]**  
-> *Cut 1: Same-machine high-loss WAN split-screen (`[PENDING_LIVE_RDBENCH]`) with 0-RTT Reed-Solomon FEC + instant post-scroll crisp text · Cut 2: 120Hz zero-copy non-blackout virtual display rotation, native mobile touch/IME, biometric unlock, and a 4s Vela Pro Live preview.*
+<!-- UPCOMING_DEMO_20S_SLOT: Replace with the live 20s two-cut real-hardware recording (docs/assets/demo-20s.mp4, 16:9 MP4/GIF) before v0.8.0 GA. Cut 1 (00-08s): same-machine, same-network lossy WAN split-screen showing 0-RTT Reed-Solomon FEC smoothness and instant post-scroll crisp text. Cut 2 (08-20s): native 120Hz zero-copy non-blackout virtual display rotation, native mobile touch and IME, biometric unlock, plus 4s restrained Vela Pro Live HUD preview. -->
 
 </div>
 
@@ -147,33 +136,25 @@ Every remote desktop architecture makes real trade-offs. Here is where **Vela v0
 - **No iOS / iPadOS viewer yet**: Today Vela supports Android 10+ mobile/tablet viewers and native macOS/Windows desktop viewers.
 - **No Linux host yet**: Hosts currently cover macOS 15+ (Apple Silicon) and Windows 10/11 (x64).
 - **Windows virtual display & rumble require free third-party drivers**: Adaptive virtual displays on Windows use open-source [MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) or SudoVDA; gamepad rumble uses `ViGEmBus`.
-- **Same-methodology live `rd-bench` shootout pending**: Controlled transport-layer checks exist in CI, but cross-app FPS/freeze/SSIM cells below remain strictly `[PENDING_LIVE_RDBENCH]` until back-to-back live screen-capture runs on identical hardware are published with raw recordings and checksums.
+- **Same-methodology live `rd-bench` shootout in progress**: Controlled transport-layer checks run in CI, and live same-hardware, same-network screen-capture runs (Vela v0.8 vs TailRemote v2.1, Moonlight, Parsec, RustDesk, and AnyDesk) are currently being captured and will be published with raw 40 Mbps recordings, full reproduction commands, and `SHA256SUMS.txt`.
 
 ---
 
 ## Real-World Benchmarks (`rd-bench`)
 
-We follow a strict **same-methodology rule**: no pre-encoded transport simulation numbers are mixed into cross-app comparison tables. All cross-competitor metrics below remain **`[PENDING_LIVE_RDBENCH]`** until Vela v0.8, TailRemote v2.1, RustDesk, AnyDesk, and Parsec are recorded back-to-back on the same Mac, same receiver, and same network using unmodified [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark), accompanied by raw 40 Mbps recordings and `SHA256SUMS.txt`.
+We follow a strict **same-methodology rule**: zero fabricated or pre-encoded transport simulation numbers are mixed into cross-app comparisons. Same-hardware, same-network live screen-capture runs using unmodified [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark) — comparing **Vela v0.8** against **TailRemote v2.1**, **Moonlight**, **Parsec**, **RustDesk**, and **AnyDesk** — are currently being captured and will be published here together with raw 40 Mbps recordings, full reproduction commands, and `SHA256SUMS.txt`.
 
+<!-- UPCOMING_RDBENCH_SVG_SLOT: Restore once live rd-bench captures populate docs/assets/benchmark-template-{dark,light}.svg
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-template-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmark-template-light.svg" />
-  <img src="docs/assets/benchmark-template-dark.svg" width="900" alt="Vela v0.8 Verified Capabilities and PENDING_LIVE_RDBENCH Benchmark Slots" />
+  <img src="docs/assets/benchmark-template-dark.svg" width="900" alt="Vela v0.8 Verified Capabilities and Same-Methodology rd-bench Benchmark Slots" />
 </picture>
 </div>
+-->
 
-<details>
-<summary><strong>Same-machine <code>rd-bench</code> capture matrix (<code>[PENDING_LIVE_RDBENCH]</code>)</strong></summary>
-
-| Profile | Network Condition | Vela v0.8 (`vela-rtc`) | TailRemote v2.1 | RustDesk | AnyDesk | Parsec | Raw Artifacts |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **LAN 120Hz / USB-C** | `0% loss`, native decode | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` |
-| **Mobile 5G WAN** | `60ms ± 20ms, 0.5% loss` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` |
-| **Regional WAN** | `150ms RTT, 1% loss` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` |
-| **Cross-Continent WAN** | `240ms RTT, 2–3% loss` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` | `[PENDING_LIVE_RDBENCH]` |
-
-</details>
+<!-- UPCOMING_RDBENCH_TABLE_SLOT: Restore same-machine rd-bench capture matrix table once live measurements are published (profiles: LAN 120Hz / USB-C 0% loss, Mobile 5G WAN 60ms±20ms 0.5% loss, Regional WAN 150ms 1% loss, Cross-Continent WAN 240ms 2-3% loss; Vela v0.8 vs TailRemote v2.1, Moonlight, Parsec, RustDesk, AnyDesk, with raw 40 Mbps recordings and SHA256SUMS.txt). -->
 
 ---
 
@@ -214,7 +195,7 @@ python3 -B scripts/check-version-sync.py
 
 `Surfire/Vela` (this repo) includes the full open-source 120Hz remote display, pure-Rust `vela-rtc` engine, zero-VPN transport, non-blackout virtual displays, hardware peripherals, and `vela` CLI/MCP base.
 
-If you want a **real-time voice + vision desktop copilot** built on top of Vela — featuring a macOS Notch live HUD, cross-display spatial window orchestration, and hands-free mobile voice control running locally on Apple Silicon (or BYOK) — follow the upcoming **Vela Pro Live** preview on [the Vela website](https://surfire.github.io/Vela/) *(early-access link: `[TBD: URL]`)*.
+If you want a **real-time voice + vision desktop copilot** built on top of Vela — featuring a macOS Notch live HUD, cross-display spatial window orchestration, and hands-free mobile voice control running locally on Apple Silicon (or BYOK) — follow the upcoming **Vela Pro Live** preview on [the Vela website](https://surfire.github.io/Vela/) *(early-access updates will be published there)*.
 
 ---
 

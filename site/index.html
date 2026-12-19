@@ -104,7 +104,7 @@
           <div class="hero-badges">
             <span class="meta-pill" data-i18n="heroBadge">v0.8.0 · macOS 15+ · Windows 10/11 · Android 10+ · AGPL-3.0 + MIT Protocol</span>
             <a class="rc-pill" href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1" target="_blank" rel="noopener noreferrer" data-i18n="heroRcPill">v0.8.0-rc.1 Prerelease Live ↗</a>
-            <a class="bench-rank-badge" id="bench-rank-slot" href="#benchmarks" hidden data-slot="vela-rdbench-rank" data-i18n="heroBenchSlot">[PENDING_LIVE_RDBENCH] Same-machine rd-bench results →</a>
+            <a class="bench-rank-badge" id="bench-rank-slot" href="#benchmarks" hidden data-slot="vela-rdbench-rank" data-i18n="heroBenchSlot">Same-machine rd-bench results →</a>
           </div>
 
           <h1 class="hero-title" data-i18n="heroTitle">Turn your Android tablet or phone into a 120Hz non-blackout second display &amp; zero-VPN remote desktop.</h1>
@@ -270,22 +270,22 @@
         </div>
 
         <div class="pledge-banner" data-i18n="benchPledge">
-          <strong>Same-Methodology Pledge:</strong> Zero pre-encoded transport simulation numbers are mixed into cross-competitor tables. Every live cell below remains <code>[PENDING_LIVE_RDBENCH]</code> until Vela v0.8, TailRemote v2.1, RustDesk, AnyDesk, and Parsec are recorded back-to-back on the same Mac, receiver, and network using unmodified <code>remote-desktop-benchmark</code>, with raw 40 Mbps recordings and <code>SHA256SUMS.txt</code>.
+          <strong>Same-Methodology Pledge:</strong> Zero fabricated or pre-encoded transport simulation numbers are mixed into cross-competitor tables. Same-hardware, same-network live screen-capture runs using unmodified <code>remote-desktop-benchmark</code> — comparing Vela v0.8 against TailRemote v2.1, Moonlight, Parsec, RustDesk, and AnyDesk — are currently being captured and will be published with raw 40 Mbps recordings, full reproduction commands, and <code>SHA256SUMS.txt</code>.
         </div>
 
-        <figure class="svg-showcase">
+        <figure class="svg-showcase" id="bench-svg-slot" hidden data-slot="vela-rdbench-svg">
           <img
             class="theme-dark-only"
             src="./docs/assets/benchmark-template-dark.svg"
             width="960"
             height="564"
-            alt="Vela v0.8 capability comparison and PENDING_LIVE_RDBENCH benchmark slots (dark)">
+            alt="Vela v0.8 capability comparison and upcoming rd-bench capture slots (dark)">
           <img
             class="theme-light-only"
             src="./docs/assets/benchmark-template-light.svg"
             width="960"
             height="564"
-            alt="Vela v0.8 capability comparison and PENDING_LIVE_RDBENCH benchmark slots (light)">
+            alt="Vela v0.8 capability comparison and upcoming rd-bench capture slots (light)">
         </figure>
 
         <div class="table-scroll">
@@ -360,48 +360,50 @@
                 <td>Commercial Sub</td>
                 <td>Freemium / Sub</td>
               </tr>
+            </tbody>
+            <tbody id="rdbench-live-rows" hidden data-slot="vela-rdbench-rows">
               <tr class="row-group">
                 <th colspan="6" data-i18n="cmpGroupBench">Live rd-bench Capture Slots (Same Machine &amp; Network)</th>
               </tr>
               <tr>
                 <th scope="row" data-i18n="cmpRowLan">LAN 120Hz / USB-C (0% loss)</th>
-                <td class="col-vela" data-slot="rdbench-lan-vela"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-lan-tailremote"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-lan-rustdesk"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-lan-anydesk"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-lan-parsec"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
+                <td class="col-vela" data-slot="rdbench-lan-vela"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-lan-tailremote"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-lan-rustdesk"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-lan-anydesk"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-lan-parsec"><span class="pending-slot">Capture in progress</span></td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="cmpRow5g">Mobile 5G WAN (60ms ± 20ms, 0.5%)</th>
-                <td class="col-vela" data-slot="rdbench-5g-vela"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-5g-tailremote"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-5g-rustdesk"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-5g-anydesk"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-5g-parsec"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
+                <td class="col-vela" data-slot="rdbench-5g-vela"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-5g-tailremote"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-5g-rustdesk"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-5g-anydesk"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-5g-parsec"><span class="pending-slot">Capture in progress</span></td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="cmpRowReg">Regional WAN (150ms, 1% loss)</th>
-                <td class="col-vela" data-slot="rdbench-reg-vela"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-reg-tailremote"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-reg-rustdesk"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-reg-anydesk"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-reg-parsec"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
+                <td class="col-vela" data-slot="rdbench-reg-vela"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-reg-tailremote"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-reg-rustdesk"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-reg-anydesk"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-reg-parsec"><span class="pending-slot">Capture in progress</span></td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="cmpRowXcon">Cross-Continent WAN (240ms, 2–3%)</th>
-                <td class="col-vela" data-slot="rdbench-xcon-vela"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-xcon-tailremote"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-xcon-rustdesk"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-xcon-anydesk"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-xcon-parsec"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
+                <td class="col-vela" data-slot="rdbench-xcon-vela"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-xcon-tailremote"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-xcon-rustdesk"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-xcon-anydesk"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-xcon-parsec"><span class="pending-slot">Capture in progress</span></td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="cmpRowI2p">Input-to-Photon &amp; SSIM</th>
-                <td class="col-vela" data-slot="rdbench-i2p-vela"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-i2p-tailremote"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-i2p-rustdesk"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-i2p-anydesk"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
-                <td data-slot="rdbench-i2p-parsec"><span class="pending-slot">[PENDING_LIVE_RDBENCH]</span></td>
+                <td class="col-vela" data-slot="rdbench-i2p-vela"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-i2p-tailremote"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-i2p-rustdesk"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-i2p-anydesk"><span class="pending-slot">Capture in progress</span></td>
+                <td data-slot="rdbench-i2p-parsec"><span class="pending-slot">Capture in progress</span></td>
               </tr>
             </tbody>
           </table>
@@ -606,8 +608,8 @@
           </details>
 
           <details class="faq-item">
-            <summary data-i18n="faq4Q">Why are cross-competitor rd-bench numbers currently marked [PENDING_LIVE_RDBENCH]?</summary>
-            <p data-i18n="faq4A">We refuse to mix pre-encoded transport simulation numbers with live screen-capture results from other apps. Every cross-app metric stays <code>[PENDING_LIVE_RDBENCH]</code> until back-to-back runs on the same Mac, receiver, and network are published using unmodified <code>remote-desktop-benchmark</code> alongside raw 40 Mbps recordings and <code>SHA256SUMS.txt</code>.</p>
+            <summary data-i18n="faq4Q">Why are cross-competitor rd-bench numbers not published yet?</summary>
+            <p data-i18n="faq4A">We refuse to mix pre-encoded transport simulation numbers with live screen-capture results from other apps. Back-to-back live runs on the same Mac, receiver, and network (Vela v0.8 vs TailRemote v2.1, Moonlight, Parsec, RustDesk, and AnyDesk) using unmodified <code>remote-desktop-benchmark</code> are currently being captured and will be published with full reproduction commands, raw 40 Mbps recordings, and <code>SHA256SUMS.txt</code>.</p>
           </details>
 
           <details class="faq-item">
@@ -624,7 +626,7 @@
           <span class="meta-pill" data-i18n="proPill">Optional Commercial Companion · Preview</span>
           <h2 data-i18n="proTitle">Vela Pro Live</h2>
           <p data-i18n="proBody1"><code>Surfire/Vela</code> includes the complete open-source 120Hz remote display, pure-Rust <code>vela-rtc</code> engine, zero-VPN transport, non-blackout virtual displays, hardware peripherals, and <code>vela</code> CLI/MCP base.</p>
-          <p data-i18n="proBody2">An optional commercial companion — featuring a real-time local Apple Silicon (or BYOK) voice + vision desktop copilot and macOS notch live HUD — is planned as a separate preview release (early-access link: <code>[TBD: Early-Access Link]</code>).</p>
+          <p data-i18n="proBody2">An optional commercial companion — featuring a real-time local Apple Silicon (or BYOK) voice + vision desktop copilot and macOS notch live HUD — is planned as a separate preview release; early-access announcements will be published here.</p>
         </div>
       </div>
     </section>

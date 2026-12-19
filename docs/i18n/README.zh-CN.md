@@ -10,7 +10,7 @@
 
 *纯 Rust `vela-rtc`（`DelayBoundedBbr`（Direct QUIC）/ `P2pDelayBoundedCubic`（`iroh` P2P）+ `UnifiedRateController` + GCC + 0-RTT Reed-Solomon FEC + 平滑 Pacer + IPv6 双栈）· 局域网 / USB-C 原生 120Hz 零拷贝 · 不黑主屏自适应虚拟副屏 · `AdaptivePlayoutPacer` 移动端弱网平滑 · 开源 `vela` CLI / MCP（`vela guide` + L1/L2/L3 非侵入操作阶梯）*
 
-**[官网主页](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1 预发布](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[实测榜单 (`[PENDING_LIVE_RDBENCH]`)](#实测基准rd-bench)** &nbsp;·&nbsp; **[架构文档](../../docs/ARCHITECTURE.md)**
+**[官网主页](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1 预发布](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[实测榜单](#实测基准rd-bench)** &nbsp;·&nbsp; **[架构文档](../../docs/ARCHITECTURE.md)**
 
 <p>
   <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1"><img src="https://img.shields.io/github/v/release/Surfire/Vela?include_prereleases&style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
@@ -32,10 +32,7 @@
 <a href="README.pt-BR.md">Português</a>
 </sub>
 
-<br /><br />
-
-> **[20 秒真机两刀法实拍演示槽位（`[TBD: docs/assets/demo-20s.mp4]`）]**  
-> *第一刀：同机同网弱网分屏（`[PENDING_LIVE_RDBENCH]`），0-RTT Reed-Solomon FEC 防卡死 + 停滚文字秒锐利 · 第二刀：120Hz 零拷贝不黑屏虚拟副屏旋转、移动端原生触控与输入法、刷指纹解锁及 4 秒 Vela Pro Live 预告。*
+<!-- UPCOMING_DEMO_20S_SLOT: 20 秒真机两刀法实拍演示（docs/assets/demo-20s.mp4）。第一刀：同机同网弱网分屏（0-RTT Reed-Solomon FEC 防卡死 + 停滚文字秒锐利）；第二刀：120Hz 零拷贝不黑屏虚拟副屏旋转、移动端原生触控与输入法、刷指纹解锁及 4 秒 Vela Pro Live 预告。 -->
 
 </div>
 
@@ -119,27 +116,29 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 - **暂不支持 iOS / iPadOS 客户端**：目前支持 Android 10+ 手机/平板与 macOS / Windows 桌面 Viewer。
 - **暂不支持 Linux 宿主**：宿主端支持 Apple Silicon macOS 15+ 与 Windows 10/11 (x64)。
 - **Windows 虚拟副屏与手柄震动需免费开源驱动**：分别依赖 MTT VDD / SudoVDA 与 `ViGEmBus`。
-- **同机同网 `rd-bench` 跨软件实拍进行中**：严守同口径铁律，不混入预编码传输仿真数字，所有跨竞品实测格均保持 `[PENDING_LIVE_RDBENCH]`。
+- **同机同网 `rd-bench` 跨软件实拍进行中**：严守同口径铁律，不混入预编码传输仿真数字；同机同网实拍完成后将连同 40 Mbps 原始录屏、完整复现命令与 `SHA256SUMS.txt` 一并公布。
 
 ---
 
 ## 实测基准（`rd-bench`）
 
-我们严格遵守**同口径铁律**：绝不将内部仿真数据与竞品真机实拍混表对比。下方所有跨软件帧率、卡顿与画质指标均维持 **`[PENDING_LIVE_RDBENCH]`**，待在同一台 Mac、同一接收端与同一网络下使用未修改的 [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark) 完成 5 款软件连续实拍后，连同 40 Mbps 原始录屏与 `SHA256SUMS.txt` 一并回填。
+我们严格遵守**同口径铁律**：绝不将内部仿真数据或伪造数值与竞品真机实拍混表对比。基于未修改 [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark) 的同硬件、同网络真机实拍（对比 **Vela v0.8** 与 **TailRemote v2.1**、**Moonlight**、**Parsec**、**RustDesk**、**AnyDesk**）正在录制中，完成后将随 40 Mbps 原始录屏、完整复现命令与 `SHA256SUMS.txt` 一并发布。
 
+<!-- UPCOMING_RDBENCH_SVG_SLOT: 实拍数据回填后恢复渲染 docs/assets/benchmark-template-{dark,light}.svg
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/benchmark-template-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/benchmark-template-light.svg" />
-  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Vela v0.8 能力矩阵与 PENDING_LIVE_RDBENCH 实测槽位" />
+  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Vela v0.8 能力矩阵与 rd-bench 实测槽位" />
 </picture>
 </div>
+-->
 
 ---
 
 ## Vela Pro Live *（可选商业伴侣 · 预告）*
 
-`Surfire/Vela`（本仓库）完整包含开源 120Hz 跨屏、纯 Rust `vela-rtc`、零 VPN 传输、不黑屏虚拟副屏与 `vela` CLI/MCP 底座。如果你期待基于 Vela 的**实时本地语音 + 视觉桌面副驾**（Apple Silicon 本地或 BYOK、macOS 刘海实时 HUD 与移动端语音跨屏调度），可关注 [Vela 官网](https://surfire.github.io/Vela/) 后续发布的 **Vela Pro Live** 预告（早鸟链接：`[TBD: URL]`）。
+`Surfire/Vela`（本仓库）完整包含开源 120Hz 跨屏、纯 Rust `vela-rtc`、零 VPN 传输、不黑屏虚拟副屏与 `vela` CLI/MCP 底座。如果你期待基于 Vela 的**实时本地语音 + 视觉桌面副驾**（Apple Silicon 本地或 BYOK、macOS 刘海实时 HUD 与移动端语音跨屏调度），可关注 [Vela 官网](https://surfire.github.io/Vela/) 后续发布的 **Vela Pro Live** 预告（早鸟通道将随后续预览版在官网公布）。
 
 ---
 

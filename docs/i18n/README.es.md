@@ -10,7 +10,7 @@
 
 *Motor Rust puro `vela-rtc` (`DelayBoundedBbr` (Direct QUIC) / `P2pDelayBoundedCubic` (`iroh` P2P) + `UnifiedRateController` + GCC + FEC Reed-Solomon 0-RTT + Pacer suave + IPv6 doble pila) · 120 Hz nativo sin copias en LAN / USB-C · Pantalla virtual sin apagón · `AdaptivePlayoutPacer` · `vela` CLI / MCP open source (`vela guide` + escalera de acción L1/L2/L3)*
 
-**[Sitio Web](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[Benchmarks (`[PENDING_LIVE_RDBENCH]`)](#benchmarks-reales-rd-bench)** &nbsp;·&nbsp; **[Arquitectura](../../docs/ARCHITECTURE.md)**
+**[Sitio Web](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[Benchmarks](#benchmarks-reales-rd-bench)** &nbsp;·&nbsp; **[Arquitectura](../../docs/ARCHITECTURE.md)**
 
 <p>
   <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1"><img src="https://img.shields.io/github/v/release/Surfire/Vela?include_prereleases&style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
@@ -32,10 +32,7 @@
 <a href="README.pt-BR.md">Português</a>
 </sub>
 
-<br /><br />
-
-> **[Espacio para video demo de 20 s en hardware real (`[TBD: docs/assets/demo-20s.mp4]`)]**  
-> *Corte 1: Pantalla dividida en el mismo Mac y WAN con pérdida de paquetes (`[PENDING_LIVE_RDBENCH]`) — fluidez FEC Reed-Solomon 0-RTT + texto nítido al detener el desplazamiento · Corte 2: pantalla virtual 120 Hz sin apagón, rotación fluida, toque nativo, desbloqueo biométrico y avance de 4 s de Vela Pro Live.*
+<!-- UPCOMING_DEMO_20S_SLOT: Video demo de 20 s en hardware real (docs/assets/demo-20s.mp4). Corte 1: pantalla dividida en el mismo Mac y WAN con pérdida de paquetes (fluidez FEC Reed-Solomon 0-RTT + texto nítido al detener el desplazamiento). Corte 2: pantalla virtual 120 Hz sin apagón, rotación fluida, toque nativo, desbloqueo biométrico y avance de 4 s de Vela Pro Live. -->
 
 </div>
 
@@ -110,21 +107,23 @@ Todas las versiones incluyen `SHA256SUMS.txt` y manifiestos de actualización fi
 
 ## Benchmarks reales (`rd-bench`)
 
-Seguimos una regla estricta de **misma metodología**: nunca mezclamos simulaciones de transporte pre-codificadas en tablas comparativas entre aplicaciones. Todas las celdas permanecen como **`[PENDING_LIVE_RDBENCH]`** hasta completar grabaciones reales consecutivas en el mismo Mac y red con [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark) sin modificar (video crudo 40 Mbps + `SHA256SUMS.txt`).
+Seguimos una regla estricta de **misma metodología**: nunca mezclamos simulaciones de transporte pre-codificadas ni cifras fabricadas en tablas comparativas entre aplicaciones. Actualmente estamos capturando las pruebas reales en el mismo hardware y la misma red con [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark) sin modificar (**Vela v0.8** frente a **TailRemote v2.1**, **Moonlight**, **Parsec**, **RustDesk** y **AnyDesk**), y se publicarán con las grabaciones sin comprimir a 40 Mbps, comandos completos de reproducción y `SHA256SUMS.txt`.
 
+<!-- UPCOMING_RDBENCH_SVG_SLOT: Restaurar docs/assets/benchmark-template-{dark,light}.svg al publicar las capturas reales
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/benchmark-template-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/benchmark-template-light.svg" />
-  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Comparativa Vela v0.8 y espacios PENDING_LIVE_RDBENCH" />
+  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Comparativa Vela v0.8 y espacios rd-bench" />
 </picture>
 </div>
+-->
 
 ---
 
 ## Vela Pro Live *(Acompañante comercial opcional · Avance)*
 
-`Surfire/Vela` incluye toda la base open source (120 Hz, `vela-rtc`, transporte sin VPN, `vela` CLI/MCP). Si buscas un copiloto de voz y visión en tiempo real local en Apple Silicon (o BYOK) con HUD en el notch de macOS, sigue el avance de **Vela Pro Live** en [el sitio de Vela](https://surfire.github.io/Vela/) *(acceso anticipado: `[TBD: URL]`)*.
+`Surfire/Vela` incluye toda la base open source (120 Hz, `vela-rtc`, transporte sin VPN, `vela` CLI/MCP). Si buscas un copiloto de voz y visión en tiempo real local en Apple Silicon (o BYOK) con HUD en el notch de macOS, sigue el avance de **Vela Pro Live** en [el sitio de Vela](https://surfire.github.io/Vela/) *(el acceso anticipado se publicará allí)*.
 
 ---
 
