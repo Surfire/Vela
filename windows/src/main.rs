@@ -324,15 +324,17 @@ fn run_service_companion_ui(
     {
         let prefer_virtual_flag = Arc::new(AtomicBool::new(cfg.prefer_virtual_display));
         let config_arc = Arc::new(RwLock::new(cfg));
+        let initial_port = initial_state.port;
+        let initial_usb_bridge_port = initial_state
+            .usb_bridge_port
+            .unwrap_or(DEFAULT_USB_BRIDGE_PORT);
         let companion_state = Arc::new(RwLock::new(initial_state));
         let (host_clip_tx, _) = broadcast::channel::<String>(4);
         let (_status_tx, status_rx) = watch::channel(SessionStatusSnapshot::default());
         let usb_evidence = Arc::new(Mutex::new(health::UsbWatcherEvidence {
             tool_available: false,
-            bridge_tcp_port: initial_state
-                .usb_bridge_port
-                .unwrap_or(DEFAULT_USB_BRIDGE_PORT),
-            quic_udp_port: initial_state.port,
+            bridge_tcp_port: initial_usb_bridge_port,
+            quic_udp_port: initial_port,
             ..Default::default()
         }));
         let status_changed_pending = Arc::new(AtomicBool::new(false));
@@ -341,10 +343,8 @@ fn run_service_companion_ui(
         let pending_cb = Arc::clone(&status_changed_pending);
         let hwnd_cb = Arc::clone(&shell_hwnd_slot);
         let usb_watcher = Arc::new(UsbAdbBridgeWatcher::start_with_observer(
-            initial_state
-                .usb_bridge_port
-                .unwrap_or(DEFAULT_USB_BRIDGE_PORT),
-            initial_state.port,
+            initial_usb_bridge_port,
+            initial_port,
             move |ev| {
                 if let Ok(mut guard) = usb_ev_cb.lock() {
                     *guard = ev;
