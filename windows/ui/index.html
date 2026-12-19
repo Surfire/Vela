@@ -184,6 +184,23 @@
           </div>
         </details>
 
+        <!-- Unified Service & USB Transport Health Card -->
+        <article id="system-health-card" class="card pair-section" data-service-state="unknown" data-usb-state="no-device">
+          <div class="card-head">
+            <span class="card-title" data-zh="服务与 USB 传输健康" data-en="SERVICE &amp; USB HEALTH">服务与 USB 传输健康</span>
+            <div class="hero-badges">
+              <span id="service-health-badge" class="badge subtle" data-zh="检测中" data-en="Checking">检测中</span>
+              <span id="usb-health-badge" class="badge subtle" data-zh="未连接 USB" data-en="No USB Device">未连接 USB</span>
+            </div>
+          </div>
+          <p id="service-health-hint" class="card-desc compact-desc" data-zh="正在核验后台服务状态与心跳…" data-en="Verifying background service status and heartbeat…">正在核验后台服务状态与心跳…</p>
+          <p id="usb-health-hint" class="card-desc compact-desc" data-zh="仅在 USB-C 桥接来源、Hello 握手与有效协议数据同时成立时才显示有线传输。" data-en="Wired streaming is reported only when bridge provenance, Hello handshake, and valid protocol data are all verified.">仅在 USB-C 桥接来源、Hello 握手与有效协议数据同时成立时才显示有线传输。</p>
+          <div class="inline-actions">
+            <button id="btn-refresh-usb" class="btn secondary" type="button" data-zh="重新检测 USB" data-en="Re-check USB">重新检测 USB</button>
+            <button id="btn-adb-guide" class="btn ghost" type="button" hidden data-zh="安装 Android Platform-Tools" data-en="Install Android Platform-Tools">安装 Android Platform-Tools</button>
+          </div>
+        </article>
+
         <!-- Display Mode Clarity Card -->
         <article id="vdd-health-card" class="card pair-section" data-vdd-state="unknown">
           <div class="card-head">

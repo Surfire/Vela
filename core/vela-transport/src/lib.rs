@@ -48,7 +48,8 @@ pub use tls::{
     format_fingerprint_hex, parse_fingerprint_hex, set_client_identity_dir, sha256_fingerprint,
 };
 pub use usb_bridge::{
-    DEFAULT_USB_BRIDGE_PORT, MAX_USB_BRIDGE_PACKET_BYTES, UsbBridgeClient, UsbBridgeServer,
+    DEFAULT_USB_BRIDGE_PORT, MAX_USB_BRIDGE_PACKET_BYTES, UsbBridgeClient, UsbBridgePeerTracker,
+    UsbBridgeServer,
 };
 
 /// Baseline/minimum time a reference P-frame stream may remain queued before triggering a new GOP IDR.
@@ -1562,10 +1563,12 @@ async fn accept_incoming_pair(
     auth: &Arc<HostAuthManager>,
     active_connections: &Arc<std::sync::Mutex<Vec<ActiveServerConnection>>>,
     rtc_cwnd_floor: &Arc<AtomicU64>,
+    usb_bridge_peers: Option<&UsbBridgePeerTracker>,
 ) -> Option<IncomingClient> {
     let auth = auth.clone();
     let active_connections = active_connections.clone();
     let rtc_cwnd_floor = rtc_cwnd_floor.clone();
+    let usb_bridge_peers = usb_bridge_peers.cloned();
     if let Some(p2p_ep) = p2p_endpoint {
         tokio::select! {
             direct = endpoint.accept() => direct.map(|inc| IncomingClient {
@@ -1573,6 +1576,7 @@ async fn accept_incoming_pair(
                 auth,
                 active_connections,
                 rtc_cwnd_floor,
+                usb_bridge_peers,
             }),
             p2p_inc = p2p_ep.accept() => match p2p_inc {
                 Some(inc) => Some(IncomingClient {
@@ -1580,12 +1584,14 @@ async fn accept_incoming_pair(
                     auth,
                     active_connections,
                     rtc_cwnd_floor,
+                    usb_bridge_peers,
                 }),
                 None => endpoint.accept().await.map(|inc| IncomingClient {
                     kind: IncomingKind::Direct(inc),
                     auth,
                     active_connections,
                     rtc_cwnd_floor,
+                    usb_bridge_peers,
                 }),
             },
         }
@@ -1595,6 +1601,7 @@ async fn accept_incoming_pair(
             auth,
             active_connections,
             rtc_cwnd_floor,
+            usb_bridge_peers,
         })
     }
 }
@@ -1610,6 +1617,7 @@ pub struct IncomingClient {
     auth: Arc<HostAuthManager>,
     active_connections: Arc<std::sync::Mutex<Vec<ActiveServerConnection>>>,
     rtc_cwnd_floor: Arc<AtomicU64>,
+    usb_bridge_peers: Option<UsbBridgePeerTracker>,
 }
 
 impl IncomingClient {
@@ -1760,14 +1768,25 @@ impl IncomingClient {
             )));
         }
 
-        Ok(VelaSession::new(
+        let is_direct = matches!(conn, QuicConn::Direct { .. });
+        let accepted_usb_bridge_tracker = if is_direct {
+            let peer = conn.remote_address();
+            self.usb_bridge_peers
+                .clone()
+                .filter(|tracker| tracker.contains(peer))
+        } else {
+            None
+        };
+        let mut session = VelaSession::new(
             conn,
             ctrl_send,
             ctrl_reader.into_inner(),
             prefetched_control,
             peer_auth_id,
             self.rtc_cwnd_floor,
-        ))
+        );
+        session.server_usb_bridge_peers = accepted_usb_bridge_tracker;
+        Ok(session)
     }
 }
 
@@ -1986,16 +2005,37 @@ impl VelaServer {
         self.usb_bridge.as_ref().map(UsbBridgeServer::port)
     }
 
+    /// Returns `true` iff `peer_addr` currently belongs to an active server-side USB bridge tunnel.
+    pub fn is_active_usb_bridge_peer(&self, peer_addr: SocketAddr) -> bool {
+        self.usb_bridge
+            .as_ref()
+            .is_some_and(|b| b.is_active_bridge_peer(peer_addr))
+    }
+
+    /// Returns `true` when the server is not closed and its accept pipeline task is currently alive.
+    pub fn is_accept_loop_alive(&self) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self
+            .accept_pipeline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(|p| !p.pump_task.is_finished())
+    }
+
     /// Returns the next raw incoming QUIC connection immediately without blocking on handshake.
     /// Races both direct `quinn` and `iroh` P2P endpoints when P2P is enabled.
     /// Returns `None` only when the server endpoint itself has been closed.
     pub async fn accept_incoming(&self) -> Option<IncomingClient> {
+        let tracker = self.usb_bridge.as_ref().map(UsbBridgeServer::peer_tracker);
         accept_incoming_pair(
             &self.endpoint,
             self.p2p_endpoint.as_ref(),
             &self.auth,
             &self.active_connections,
             &self.rtc_cwnd_floor,
+            tracker.as_ref(),
         )
         .await
     }
@@ -2016,6 +2056,7 @@ impl VelaServer {
         let closed = self.closed.clone();
         let shutdown = self.shutdown.clone();
         let rtc_cwnd_floor = self.rtc_cwnd_floor.clone();
+        let usb_bridge_peers = self.usb_bridge.as_ref().map(UsbBridgeServer::peer_tracker);
 
         let pump_handle = tokio::spawn(async move {
             let sem = Arc::new(tokio::sync::Semaphore::new(
@@ -2048,6 +2089,7 @@ impl VelaServer {
                         &auth,
                         &active_connections,
                         &rtc_cwnd_floor,
+                        usb_bridge_peers.as_ref(),
                     ) => match inc {
                         Some(inc) => inc,
                         None => {
@@ -3430,6 +3472,7 @@ pub struct VelaSession {
     rtc_feedback_task: tokio::task::AbortHandle,
     usb_eof_task: Option<tokio::task::AbortHandle>,
     _usb_bridge: Option<UsbBridgeClient>,
+    server_usb_bridge_peers: Option<UsbBridgePeerTracker>,
 }
 
 impl Drop for VelaSession {
@@ -4060,6 +4103,7 @@ impl VelaSession {
             rtc_feedback_task: rtc_feedback_handle.abort_handle(),
             usb_eof_task: None,
             _usb_bridge: None,
+            server_usb_bridge_peers: None,
         }
     }
 
@@ -4128,6 +4172,18 @@ impl VelaSession {
     /// Live check for whether an `iroh` P2P connection has upgraded from relay to direct UDP.
     pub fn is_p2p_direct(&self) -> bool {
         self.conn.is_p2p_direct()
+    }
+
+    /// Returns `true` iff this server-side session arrived through an active `UsbBridgeServer`
+    /// tunnel (and its current peer address is still registered on that live bridge).
+    /// Direct loopback UDP connections bypassing `UsbBridgeServer` strictly return `false`.
+    pub fn is_via_usb_bridge(&self) -> bool {
+        if self._usb_bridge.is_some() {
+            return self._usb_bridge.as_ref().is_some_and(|b| !b.is_eof());
+        }
+        self.server_usb_bridge_peers
+            .as_ref()
+            .is_some_and(|tracker| tracker.contains(self.conn.remote_address()))
     }
 
     /// Builds the local `ControlMessage::RtcMediaCapabilities` advertisement for `vela-rtc`
@@ -6035,6 +6091,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usb_bridge_provenance_rejects_direct_loopback_udp_and_clears_on_close() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let udp_addr = server.local_addr().unwrap();
+        let bridge_port = server
+            .usb_bridge_port()
+            .expect("ephemeral server must bind USB bridge");
+        let fp = server.fingerprint_hex();
+
+        // 1. Direct loopback UDP dialing the QUIC port directly MUST NOT claim USB bridge provenance.
+        let srv_direct = Arc::clone(&server);
+        let direct_accept = tokio::spawn(async move { srv_direct.accept().await.unwrap() });
+        let (direct_client, _, _) = connect_race(&[udp_addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("direct loopback UDP connect");
+        direct_client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        let direct_server_sess = direct_accept.await.unwrap();
+        assert!(direct_server_sess.remote_address().ip().is_loopback());
+        assert!(
+            !direct_server_sess.is_via_usb_bridge(),
+            "direct loopback UDP must NOT spoof USB bridge provenance"
+        );
+        drop(direct_client);
+        drop(direct_server_sess);
+
+        // 2. Real UsbBridgeServer connection proves provenance while open and clears on drop.
+        let srv_usb = Arc::clone(&server);
+        let usb_accept = tokio::spawn(async move { srv_usb.accept().await.unwrap() });
+        let (usb_client, label, _) = connect_race_with_p2p_and_usb(
+            &[],
+            Some(&fp),
+            None,
+            false,
+            None,
+            Some(bridge_port),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("USB bridge connect");
+        assert_eq!(label, "usb:wired");
+        usb_client
+            .send_control(&ControlMessage::Ping { ts_us: 2 })
+            .await
+            .unwrap();
+        let usb_server_sess = usb_accept.await.unwrap();
+        assert!(usb_server_sess.is_via_usb_bridge());
+        drop(usb_client);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while usb_server_sess.is_via_usb_bridge() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            !usb_server_sess.is_via_usb_bridge(),
+            "USB bridge provenance must clear after bridge client closes"
+        );
+        server.close();
+        assert!(!server.is_accept_loop_alive());
+    }
+
+    #[tokio::test]
     async fn usb_bridge_loopback_quic_handshake_control_and_video() {
         let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
         let bridge_port = server
@@ -6044,6 +6163,14 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let session = server.accept().await.expect("accept usb session");
+            assert!(
+                session.is_via_usb_bridge(),
+                "session accepted via UsbBridgeServer must report verified USB bridge provenance"
+            );
+            assert!(
+                server.is_accept_loop_alive(),
+                "accept loop must be alive while serving"
+            );
             let ping = session.recv_control().await.expect("recv ping");
             assert!(matches!(ping, ControlMessage::Ping { ts_us: 9090 }));
             session
@@ -6087,6 +6214,7 @@ mod tests {
         .expect("connect over USB bridge");
         assert_eq!(label, "usb:wired");
         assert_eq!(observed_fp, fp);
+        assert!(client.is_via_usb_bridge());
 
         client
             .send_control(&ControlMessage::Ping { ts_us: 9090 })
@@ -9401,6 +9529,7 @@ mod tests {
         .expect("PreferUsb must connect over active USB bridge");
         assert_eq!(label, "usb:wired");
         assert_eq!(observed_fp, fp);
+        assert!(client.is_via_usb_bridge());
 
         client
             .send_control(&ControlMessage::Ping { ts_us: 7001 })
@@ -9567,6 +9696,7 @@ mod tests {
         .expect("UsbOnly must connect when USB bridge is active");
         assert_eq!(label, "usb:wired");
         assert_eq!(observed_fp, fp);
+        assert!(client.is_via_usb_bridge());
         client
             .send_control(&ControlMessage::Ping { ts_us: 7004 })
             .await

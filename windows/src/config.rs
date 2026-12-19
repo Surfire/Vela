@@ -876,9 +876,69 @@ pub fn service_state_path() -> PathBuf {
     program_data_dir().join("service-state.json")
 }
 
+/// Returns `%ProgramData%\Vela\service-instance.json` written by the `VelaHostService` supervisor
+/// so interactive companions can verify that the heartbeat's agent belongs to the live service instance.
+pub fn service_instance_marker_path() -> PathBuf {
+    program_data_dir().join("service-instance.json")
+}
+
+/// Non-secret supervisor marker identifying the currently running `VelaHostService` instance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceInstanceMarker {
+    pub service_instance_id: String,
+    pub service_version: String,
+    pub service_build: String,
+    pub service_pid: u32,
+    #[serde(default)]
+    pub active_session_id: Option<u32>,
+    #[serde(default)]
+    pub agent_pid: Option<u32>,
+    pub updated_unix_ms: u64,
+}
+
+/// Outcome of reading `service-state.json` without discarding parse-error vs missing distinction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceStateReadResult {
+    Missing,
+    ParseError,
+    Loaded(Box<ServiceRuntimeState>),
+}
+
 /// Live runtime state published by `VelaHostService --session-agent` for the desktop GUI companion viewer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceRuntimeState {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub app_build: String,
+    #[serde(default)]
+    pub service_version: String,
+    #[serde(default)]
+    pub service_build: String,
+    #[serde(default)]
+    pub session_id: Option<u32>,
+    #[serde(default)]
+    pub service_instance_id: String,
+    #[serde(default)]
+    pub agent_instance_id: String,
+    #[serde(default)]
+    pub agent_pid: Option<u32>,
+    #[serde(default)]
+    pub listener_bound: Option<bool>,
+    #[serde(default)]
+    pub listener_port: Option<u16>,
+    #[serde(default)]
+    pub accept_loop_alive: Option<bool>,
+    #[serde(default)]
+    pub usb_bridge_port: Option<u16>,
+    #[serde(default)]
+    pub transport_kind: Option<String>,
+    #[serde(default)]
+    pub hello_completed: Option<bool>,
+    #[serde(default)]
+    pub protocol_data_seen: Option<bool>,
     pub host_name: String,
     pub lan_ip: String,
     pub tailscale_ip: String,
@@ -898,14 +958,32 @@ pub struct ServiceRuntimeState {
 }
 
 impl ServiceRuntimeState {
-    /// Returns `true` when `updated_unix_ms` is non-zero and within `max_age_ms` of `now_unix_ms`.
+    /// Returns `true` when `updated_unix_ms` is non-zero, not in the future, and within `max_age_ms`.
     pub fn is_fresh_at(&self, now_unix_ms: u64, max_age_ms: u64) -> bool {
-        self.updated_unix_ms > 0 && now_unix_ms.saturating_sub(self.updated_unix_ms) <= max_age_ms
+        self.updated_unix_ms > 0
+            && self.updated_unix_ms <= now_unix_ms
+            && (now_unix_ms - self.updated_unix_ms) <= max_age_ms
     }
 
-    /// Compares all UI-visible fields while ignoring heartbeat timestamp refreshes.
+    /// Compares all UI-visible and health-relevant fields while ignoring heartbeat timestamp refreshes.
     pub fn same_visible_state(&self, other: &Self) -> bool {
-        self.host_name == other.host_name
+        self.schema_version == other.schema_version
+            && self.app_version == other.app_version
+            && self.app_build == other.app_build
+            && self.service_version == other.service_version
+            && self.service_build == other.service_build
+            && self.session_id == other.session_id
+            && self.service_instance_id == other.service_instance_id
+            && self.agent_instance_id == other.agent_instance_id
+            && self.agent_pid == other.agent_pid
+            && self.listener_bound == other.listener_bound
+            && self.listener_port == other.listener_port
+            && self.accept_loop_alive == other.accept_loop_alive
+            && self.usb_bridge_port == other.usb_bridge_port
+            && self.transport_kind == other.transport_kind
+            && self.hello_completed == other.hello_completed
+            && self.protocol_data_seen == other.protocol_data_seen
+            && self.host_name == other.host_name
             && self.lan_ip == other.lan_ip
             && self.tailscale_ip == other.tailscale_ip
             && self.port == other.port
@@ -959,14 +1037,86 @@ pub fn write_service_state(state: &ServiceRuntimeState) -> Result<()> {
     write_service_state_to(&service_state_path(), state)
 }
 
-/// Reads [`ServiceRuntimeState`] from `path`, returning `Some` only when the file parses cleanly
-/// and its `updated_unix_ms` timestamp is within `max_age_ms` of the current time.
-pub fn read_fresh_service_state_from(path: &Path, max_age_ms: u64) -> Option<ServiceRuntimeState> {
+/// Atomically writes `marker` to [`service_instance_marker_path()`].
+pub fn write_service_instance_marker(marker: &ServiceInstanceMarker) -> Result<()> {
+    #[cfg(windows)]
+    if crate::service::is_running_as_system() {
+        let _ = ensure_program_data_hardened();
+        let active_sid = windows_security::active_interactive_user_sid();
+        let sddl = service_state_sddl(active_sid.as_deref());
+        let json = serde_json::to_string_pretty(marker)
+            .context("failed to serialize ServiceInstanceMarker")?;
+        let path = service_instance_marker_path();
+        return write_file_atomic_hardened_with_sddl(
+            &path,
+            format!("{json}\n").as_bytes(),
+            Some(&sddl),
+        )
+        .with_context(|| {
+            format!(
+                "failed to write service instance marker to {}",
+                path.display()
+            )
+        });
+    }
+    let path = service_instance_marker_path();
+    let json = serde_json::to_string_pretty(marker)
+        .context("failed to serialize ServiceInstanceMarker")?;
+    write_file_atomic_hardened(&path, format!("{json}\n").as_bytes()).with_context(|| {
+        format!(
+            "failed to write service instance marker to {}",
+            path.display()
+        )
+    })
+}
+
+/// Reads [`ServiceInstanceMarker`] from `path`.
+pub fn read_service_instance_marker_from(path: &Path) -> Option<ServiceInstanceMarker> {
     let raw = fs::read_to_string(path).ok()?;
-    let state: ServiceRuntimeState = serde_json::from_str(&raw).ok()?;
-    state
-        .is_fresh_at(current_unix_ms(), max_age_ms)
-        .then_some(state)
+    serde_json::from_str(&raw).ok()
+}
+
+/// Reads [`ServiceInstanceMarker`] from [`service_instance_marker_path()`].
+pub fn read_service_instance_marker() -> Option<ServiceInstanceMarker> {
+    read_service_instance_marker_from(&service_instance_marker_path())
+}
+
+/// Removes [`service_instance_marker_path()`] best-effort on clean service shutdown.
+pub fn remove_service_instance_marker() {
+    let _ = fs::remove_file(service_instance_marker_path());
+}
+
+/// Reads raw [`ServiceRuntimeState`] from `path`, distinguishing missing vs parse error.
+pub fn read_service_state_raw_from(path: &Path) -> ServiceStateReadResult {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ServiceStateReadResult::Missing;
+        }
+        Err(_) => return ServiceStateReadResult::ParseError,
+    };
+    match serde_json::from_str::<ServiceRuntimeState>(&raw) {
+        Ok(state) => ServiceStateReadResult::Loaded(Box::new(state)),
+        Err(_) => ServiceStateReadResult::ParseError,
+    }
+}
+
+/// Reads raw [`ServiceRuntimeState`] from [`service_state_path()`].
+pub fn read_service_state_raw() -> ServiceStateReadResult {
+    read_service_state_raw_from(&service_state_path())
+}
+
+/// Reads [`ServiceRuntimeState`] from `path`, returning `Some` only when the file parses cleanly
+/// and its `updated_unix_ms` timestamp is non-zero, not in the future, and within `max_age_ms`.
+pub fn read_fresh_service_state_from(path: &Path, max_age_ms: u64) -> Option<ServiceRuntimeState> {
+    match read_service_state_raw_from(path) {
+        ServiceStateReadResult::Loaded(state)
+            if state.is_fresh_at(current_unix_ms(), max_age_ms) =>
+        {
+            Some(*state)
+        }
+        _ => None,
+    }
 }
 
 /// Reads [`ServiceRuntimeState`] from [`service_state_path()`] if fresh within `max_age_ms`.
@@ -1704,6 +1854,22 @@ mod tests {
 
         let now = current_unix_ms();
         let fresh = ServiceRuntimeState {
+            schema_version: crate::health::SERVICE_STATE_SCHEMA_VERSION,
+            app_version: "0.8.0".into(),
+            app_build: "38".into(),
+            service_version: "0.8.0".into(),
+            service_build: "38".into(),
+            session_id: Some(1),
+            service_instance_id: "svc-1-100".into(),
+            agent_instance_id: "agent-1-2-101".into(),
+            agent_pid: Some(2),
+            listener_bound: Some(true),
+            listener_port: Some(DEFAULT_PORT),
+            accept_loop_alive: Some(true),
+            usb_bridge_port: Some(47891),
+            transport_kind: Some("usb_bridge".into()),
+            hello_completed: Some(true),
+            protocol_data_seen: Some(true),
             host_name: "DESKTOP-VELA".to_string(),
             lan_ip: "192.168.1.42".to_string(),
             tailscale_ip: "100.64.0.10".to_string(),
@@ -1748,13 +1914,50 @@ mod tests {
         // Zero timestamp is never considered fresh.
         let zero_ts = ServiceRuntimeState {
             updated_unix_ms: 0,
-            ..fresh
+            ..fresh.clone()
         };
         write_service_state_to(&state_path, &zero_ts).unwrap();
         assert!(read_fresh_service_state_from(&state_path, 60_000).is_none());
 
+        // Future timestamp is strictly rejected.
+        let future_ts = ServiceRuntimeState {
+            updated_unix_ms: now + 5_000,
+            ..fresh
+        };
+        write_service_state_to(&state_path, &future_ts).unwrap();
+        assert!(read_fresh_service_state_from(&state_path, 60_000).is_none());
+
+        // Legacy JSON missing new health fields parses as schema_version=0 for UpgradeRequired classification.
+        fs::write(
+            &state_path,
+            format!(
+                r#"{{"host_name":"OLD","lan_ip":"","tailscale_ip":"","port":47890,"fingerprint":"ab","p2p_endpoint_id":"","vdd_driver":"","connected":false,"client_name":"","rtt_ms":0,"bitrate_kbps":0,"updated_unix_ms":{now}}}"#
+            ),
+        )
+        .unwrap();
+        match read_service_state_raw_from(&state_path) {
+            ServiceStateReadResult::Loaded(s) => {
+                assert_eq!(s.schema_version, 0);
+                assert!(s.app_version.is_empty());
+                assert!(s.service_version.is_empty());
+                assert!(s.listener_bound.is_none());
+            }
+            other => panic!("expected legacy JSON Loaded, got {other:?}"),
+        }
+
+        // Corrupt JSON reports ParseError (distinct from Missing).
+        fs::write(&state_path, "{not-valid-json").unwrap();
+        assert_eq!(
+            read_service_state_raw_from(&state_path),
+            ServiceStateReadResult::ParseError
+        );
+
         remove_service_state_at(&state_path);
         assert!(!state_path.exists());
+        assert_eq!(
+            read_service_state_raw_from(&state_path),
+            ServiceStateReadResult::Missing
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

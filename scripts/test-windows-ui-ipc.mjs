@@ -845,6 +845,84 @@ check("VDD health states render bilingually with honest copy, coalescing, stale-
   assert.deepEqual(ui.postedMessages, [{ type: "open_external_url", url: SUDOVDA_URL }]);
 });
 
+// 6b. Unified service & USB health card + stale QR clearing + Copy Pairing disabling.
+check("System health card renders service/USB states, clears stale QR, and wires ADB re-check", () => {
+  const ADB_URL = "https://developer.android.com/tools/releases/platform-tools";
+  const ui = createUiHarness();
+
+  const qrBox = ui.byId.get("qr-container");
+  const btnCopyQr = ui.byId.get("btn-copy-qr");
+  const healthCard = ui.byId.get("system-health-card");
+  const svcBadge = ui.byId.get("service-health-badge");
+  const usbBadge = ui.byId.get("usb-health-badge");
+  const svcPill = ui.byId.get("service-mode-pill");
+  const btnRefreshUsb = ui.byId.get("btn-refresh-usb");
+  const btnAdbGuide = ui.byId.get("btn-adb-guide");
+
+  // First render valid pairing QR + ServiceReady + WiredStreaming.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "zh-Hans" },
+    qr_svg: "<svg id='live-qr'></svg>",
+    pairing_json: "{\"host\":\"PC\"}",
+    can_copy_pairing: true,
+    service_mode_active: true,
+    health: {
+      service: { state: "service-ready", reason: "ready", service_mode_active: true, identity_trusted: true },
+      usb: { state: "wired-streaming", reason_code: "usb_wired_verified", tool_available: true, mapping_verified: true, bridge_listener_ready: true },
+    },
+  }));
+  assert.equal(qrBox.innerHTML, "<svg id='live-qr'></svg>");
+  assert.equal(btnCopyQr.disabled, false);
+  assert.equal(healthCard.getAttribute("data-service-state"), "service-ready");
+  assert.equal(healthCard.getAttribute("data-usb-state"), "wired-streaming");
+  assert.match(svcBadge.textContent, /后台服务就绪/);
+  assert.match(usbBadge.textContent, /USB-C 有线传输/);
+  assert.equal(btnAdbGuide.hidden, true);
+
+  // Degraded service clears stale QR immediately (empty qr_svg MUST wipe previous SVG) and disables Copy Pairing.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "zh-Hans" },
+    qr_svg: "",
+    pairing_json: "",
+    can_copy_pairing: false,
+    service_mode_active: false,
+    health: {
+      service: { state: "stopped", reason: "service_stopped", service_mode_active: false, identity_trusted: false },
+      usb: { state: "missing-tool", reason_code: "adb_not_found", tool_available: false, mapping_verified: false, bridge_listener_ready: false },
+    },
+  }));
+  assert.equal(qrBox.innerHTML, "", "empty qr_svg must clear previous QR SVG");
+  assert.equal(btnCopyQr.disabled, true, "Copy Pairing must be disabled when identity is invalid");
+  assert.match(svcBadge.textContent, /服务已停止/);
+  assert.match(svcPill.textContent, /服务已停止/);
+  assert.match(usbBadge.textContent, /未检测到 ADB/);
+  assert.equal(btnAdbGuide.hidden, false);
+
+  ui.clearPosted();
+  btnRefreshUsb.click();
+  btnAdbGuide.click();
+  assert.deepEqual(ui.postedMessages, [
+    { type: "refresh_usb" },
+    { type: "open_external_url", url: ADB_URL },
+  ]);
+
+  // English path-unconfirmed and upgrade-required states render honestly.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "en" },
+    qr_svg: "",
+    pairing_json: "",
+    can_copy_pairing: false,
+    service_mode_active: false,
+    health: {
+      service: { state: "upgrade-required", reason: "heartbeat_legacy_schema", service_mode_active: false, identity_trusted: false },
+      usb: { state: "path-unconfirmed", reason_code: "awaiting_protocol_data", tool_available: true, mapping_verified: true, bridge_listener_ready: true },
+    },
+  }));
+  assert.match(svcBadge.textContent, /Upgrade Required/);
+  assert.match(usbBadge.textContent, /Path Unconfirmed/);
+  assert.equal(btnAdbGuide.hidden, true);
+});
+
 // 7. Windows Inno Setup installer copy, URL, default-unchecked task, and skipifsilent stay aligned.
 check("windows/installer/vela.iss aligns MTT Virtual Display Driver copy with releases URL", () => {
   const issPath = path.join(repoRoot, "windows", "installer", "vela.iss");

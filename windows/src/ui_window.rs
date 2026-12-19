@@ -7,6 +7,7 @@ use crate::config::{HostConfig, UpdateChannel};
 use crate::display::DisplayModeStatus;
 use crate::display::vdd::{SUDOVDA_RELEASE_URL, VDD_GUIDE_URL, VddDriverKind, VddHealthSnapshot};
 use crate::gamepad::ActiveGamepadSummary;
+use crate::health::{ADB_PLATFORM_TOOLS_URL, SystemHealthSnapshot};
 use crate::session::SessionStatusSnapshot;
 use crate::updater::UpdateCheckOutcome;
 use crate::viewer::discovery::DiscoveredHost;
@@ -61,6 +62,8 @@ pub enum HostToUi {
         virtual_display_guide_url: String,
         vdd_driver: String,
         vdd_health: VddHealthSnapshot,
+        health: SystemHealthSnapshot,
+        can_copy_pairing: bool,
         vigem_installed: bool,
         vigem_download_url: String,
         active_gamepads: Vec<ActiveGamepadSummary>,
@@ -98,6 +101,7 @@ pub enum UiToHost {
     RotatePairingToken,
     RevokeAllAuthorizedPeers,
     RefreshDisplays,
+    RefreshUsb,
     CheckUpdates {
         #[serde(default)]
         channel: Option<UpdateChannel>,
@@ -205,6 +209,7 @@ pub fn is_allowed_external_url(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed == VDD_GUIDE_URL
         || trimmed == SUDOVDA_RELEASE_URL
+        || trimmed == ADB_PLATFORM_TOOLS_URL
         || trimmed == crate::gamepad::VIGEMBUS_DOWNLOAD_URL
         || trimmed == "https://github.com/Surfire/Vela"
         || trimmed.starts_with("https://github.com/Surfire/Vela/")
@@ -1263,6 +1268,8 @@ mod tests {
                 checked_generation: 3,
                 recommended_action: crate::display::vdd::VddRecommendedAction::None,
             },
+            health: SystemHealthSnapshot::default(),
+            can_copy_pairing: true,
             vigem_installed: true,
             vigem_download_url: crate::gamepad::VIGEMBUS_DOWNLOAD_URL.into(),
             active_gamepads: vec![ActiveGamepadSummary {
@@ -1329,6 +1336,8 @@ mod tests {
                 checked_generation: 1,
                 recommended_action: crate::display::vdd::VddRecommendedAction::InstallDriver,
             },
+            health: SystemHealthSnapshot::default(),
+            can_copy_pairing: false,
             vigem_installed: false,
             vigem_download_url: crate::gamepad::VIGEMBUS_DOWNLOAD_URL.into(),
             active_gamepads: Vec::new(),
@@ -1376,6 +1385,17 @@ mod tests {
             decode_ui_message(r#"{"type":"export_diagnostics_log"}"#).unwrap(),
             UiToHost::ExportDiagnosticsLog
         );
+        assert_eq!(
+            decode_ui_message(r#"{"type":"refresh_usb"}"#).unwrap(),
+            UiToHost::RefreshUsb
+        );
+        assert!(is_allowed_external_url(ADB_PLATFORM_TOOLS_URL));
+        assert!(!is_allowed_external_url(&format!(
+            "{ADB_PLATFORM_TOOLS_URL}?x=1"
+        )));
+        assert!(!is_allowed_external_url(
+            "https://evil.example/platform-tools"
+        ));
     }
 
     #[test]

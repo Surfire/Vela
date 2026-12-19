@@ -39,6 +39,7 @@ use vela_win::display::{self, DisplayModeStatus, MonitorDescriptor};
 use vela_win::gamepad::{
     ActiveGamepadSummary, GamepadManager, GamepadRumbleEvent, GamepadStatusSnapshot,
 };
+use vela_win::health::{self, SERVICE_STATE_SCHEMA_VERSION, SERVICE_STATE_TTL_MS};
 use vela_win::input;
 use vela_win::keymap::KeyTranslationMode;
 use vela_win::lock_screen::{self, LockStateMonitor, LockStateSnapshot};
@@ -61,7 +62,7 @@ const APP_VERSION: &str = env!("VELA_APP_VERSION");
 const APP_BUILD: &str = env!("VELA_APP_BUILD");
 const SESSION_AGENT_MUTEX_NAME: &str = r"Global\VelaWinSessionAgent";
 const DESKTOP_HOST_MUTEX_NAME: &str = r"Local\VelaWinHost";
-const SERVICE_STATE_MAX_AGE_MS: u64 = 15_000;
+const SERVICE_STATE_MAX_AGE_MS: u64 = SERVICE_STATE_TTL_MS;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CliOptions {
@@ -308,6 +309,7 @@ fn wait_for_initial_service_state(fallback_port: u16) -> config::ServiceRuntimeS
         rtt_ms: 0,
         bitrate_kbps: 0,
         updated_unix_ms: 0,
+        ..Default::default()
     }
 }
 
@@ -325,7 +327,31 @@ fn run_service_companion_ui(
         let companion_state = Arc::new(RwLock::new(initial_state));
         let (host_clip_tx, _) = broadcast::channel::<String>(4);
         let (_status_tx, status_rx) = watch::channel(SessionStatusSnapshot::default());
-        let _usb_watcher = UsbAdbBridgeWatcher::start(DEFAULT_USB_BRIDGE_PORT);
+        let usb_evidence = Arc::new(Mutex::new(health::UsbWatcherEvidence {
+            tool_available: false,
+            bridge_tcp_port: initial_state
+                .usb_bridge_port
+                .unwrap_or(DEFAULT_USB_BRIDGE_PORT),
+            quic_udp_port: initial_state.port,
+            ..Default::default()
+        }));
+        let status_changed_pending = Arc::new(AtomicBool::new(false));
+        let shell_hwnd_slot = Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let usb_ev_cb = Arc::clone(&usb_evidence);
+        let pending_cb = Arc::clone(&status_changed_pending);
+        let hwnd_cb = Arc::clone(&shell_hwnd_slot);
+        let usb_watcher = Arc::new(UsbAdbBridgeWatcher::start_with_observer(
+            initial_state
+                .usb_bridge_port
+                .unwrap_or(DEFAULT_USB_BRIDGE_PORT),
+            initial_state.port,
+            move |ev| {
+                if let Ok(mut guard) = usb_ev_cb.lock() {
+                    *guard = ev;
+                }
+                windows_shell::post_status_changed_coalesced(&hwnd_cb, &pending_cb);
+            },
+        ));
         windows_shell::run_service_companion_shell(
             rt.handle().clone(),
             companion_state,
@@ -333,6 +359,10 @@ fn run_service_companion_ui(
             prefer_virtual_flag,
             host_clip_tx,
             status_rx,
+            usb_watcher,
+            usb_evidence,
+            status_changed_pending,
+            shell_hwnd_slot,
             start_hidden,
             open_viewer_tab,
         )?;
@@ -1872,8 +1902,9 @@ fn main() -> Result<()> {
     let p2p_endpoint_id = server.p2p_endpoint_id().unwrap_or_default();
     let initial_pairing_token = Some(server.pairing_token());
     let actual_port = server.local_addr()?.port();
+    let actual_usb_bridge_port = server.usb_bridge_port();
     info!(
-        "Vela Windows Host {APP_VERSION} listening on UDP :{actual_port} (lan={lan_ip}, fp={}..., p2p={}, system={}, cert_dir={})",
+        "Vela Windows Host {APP_VERSION} listening on UDP :{actual_port} (lan={lan_ip}, fp={}..., p2p={}, system={}, usb_bridge={:?}, cert_dir={})",
         &fp[..16],
         if p2p_endpoint_id.is_empty() {
             "off"
@@ -1881,10 +1912,34 @@ fn main() -> Result<()> {
             &p2p_endpoint_id[..p2p_endpoint_id.len().min(12)]
         },
         service::is_running_as_system(),
+        actual_usb_bridge_port,
         cert_dir.display()
     );
 
-    let _usb_watcher = UsbAdbBridgeWatcher::start(DEFAULT_USB_BRIDGE_PORT);
+    let usb_evidence = Arc::new(Mutex::new(health::UsbWatcherEvidence {
+        tool_available: false,
+        bridge_listener_ready: actual_usb_bridge_port.is_some(),
+        quic_udp_port: actual_port,
+        bridge_tcp_port: actual_usb_bridge_port.unwrap_or(DEFAULT_USB_BRIDGE_PORT),
+        ..Default::default()
+    }));
+    let status_changed_pending = Arc::new(AtomicBool::new(false));
+    let shell_hwnd_slot = Arc::new(std::sync::atomic::AtomicIsize::new(0));
+    let usb_watcher = Arc::new({
+        let usb_ev_cb = Arc::clone(&usb_evidence);
+        let pending_cb = Arc::clone(&status_changed_pending);
+        let hwnd_cb = Arc::clone(&shell_hwnd_slot);
+        let bridge_port_for_watcher = actual_usb_bridge_port.unwrap_or(DEFAULT_USB_BRIDGE_PORT);
+        UsbAdbBridgeWatcher::start_with_observer(bridge_port_for_watcher, actual_port, move |ev| {
+            if let Ok(mut guard) = usb_ev_cb.lock() {
+                *guard = ev;
+            }
+            #[cfg(windows)]
+            windows_shell::post_status_changed_coalesced(&hwnd_cb, &pending_cb);
+            #[cfg(not(windows))]
+            let _ = (&hwnd_cb, &pending_cb);
+        })
+    });
 
     let mdns_holder: Arc<Mutex<Option<MdnsAdvertiser>>> = Arc::new(Mutex::new(
         match MdnsAdvertiser::start(&host_name, actual_port, &fp, &lan_ip, &ts_ip) {
@@ -1914,13 +1969,47 @@ fn main() -> Result<()> {
             vela_win::display::vdd::detect_installed_vdd_driver(),
         )
         .to_string();
+        let self_pid = std::process::id();
+        let self_session_id = service::current_windows_session_id();
+        let agent_instance_id = format!(
+            "agent-{}-{self_pid}-{}",
+            self_session_id.unwrap_or(0),
+            config::current_unix_ms()
+        );
         let make_state = {
             let host_name = host_name.clone();
             let fp = fp.clone();
             let p2p_endpoint_id = p2p_endpoint_id.clone();
             let server_for_state = Arc::clone(&server);
+            let agent_instance_id = agent_instance_id.clone();
             move |snap: &SessionStatusSnapshot, cur_lan: &str, cur_ts: &str, cur_vdd: &str| {
+                let marker = config::read_service_instance_marker();
+                let (svc_inst_id, svc_ver, svc_build) = match marker {
+                    Some(m) if m.agent_pid == Some(self_pid) => {
+                        (m.service_instance_id, m.service_version, m.service_build)
+                    }
+                    _ => (String::new(), String::new(), String::new()),
+                };
+                let listener_port = server_for_state.local_addr().ok().map(|a| a.port());
+                let listener_bound = listener_port.is_some_and(|p| p > 0);
+                let accept_loop_alive = server_for_state.is_accept_loop_alive();
                 config::ServiceRuntimeState {
+                    schema_version: SERVICE_STATE_SCHEMA_VERSION,
+                    app_version: APP_VERSION.to_string(),
+                    app_build: APP_BUILD.to_string(),
+                    service_version: svc_ver,
+                    service_build: svc_build,
+                    session_id: self_session_id,
+                    service_instance_id: svc_inst_id,
+                    agent_instance_id: agent_instance_id.clone(),
+                    agent_pid: Some(self_pid),
+                    listener_bound: Some(listener_bound),
+                    listener_port,
+                    accept_loop_alive: Some(accept_loop_alive),
+                    usb_bridge_port: server_for_state.usb_bridge_port(),
+                    transport_kind: Some(snap.transport_kind.clone()),
+                    hello_completed: Some(snap.hello_completed),
+                    protocol_data_seen: Some(snap.protocol_data_seen),
                     host_name: host_name.clone(),
                     lan_ip: cur_lan.to_string(),
                     tailscale_ip: cur_ts.to_string(),
@@ -2122,6 +2211,10 @@ fn main() -> Result<()> {
             session_control.clone(),
             Arc::clone(&platform),
             Arc::clone(&vdd),
+            usb_watcher,
+            usb_evidence,
+            status_changed_pending,
+            shell_hwnd_slot,
             opts.start_hidden,
             opts.open_viewer,
         )?;
@@ -2138,6 +2231,10 @@ fn main() -> Result<()> {
             opts.start_hidden,
             host_clip_tx,
             initial_pairing_token,
+            &usb_watcher,
+            &usb_evidence,
+            &status_changed_pending,
+            &shell_hwnd_slot,
         );
         info!("Running Vela Host headless on non-Windows platform; press Ctrl+C to exit.");
         rt.block_on(async {
@@ -2172,18 +2269,24 @@ mod windows_shell {
         VddHealthSnapshot, VddProbeCoordinator, VddRetrySchedule, VirtualDisplayManager,
         has_pending_recovery_snapshots, probe_vdd_health_bounded,
     };
+    use vela_win::health::{
+        self, COMPANION_POLL_INTERVAL_MS, ServiceHealthSnapshot, ServiceRuntimeEvidence,
+        SessionPathEvidence, SessionTransportKind, SystemHealthSnapshot, UsbWatcherEvidence,
+        evaluate_service_health, evaluate_usb_health, format_health_summary_line,
+    };
     use vela_win::pairing::PairingPayload;
     use vela_win::service;
     use vela_win::session::{HostPlatform, SessionControlHandle, SessionStatusSnapshot};
     use vela_win::tray::{
         CMD_TRAY_CHECK_UPDATES, CMD_TRAY_COPY_PAIRING, CMD_TRAY_OPEN_VIEWER, CMD_TRAY_QUIT,
-        CMD_TRAY_SHOW, TrayController, TrayMenuState,
+        CMD_TRAY_SHOW, TrayController, TrayMenuState, format_tray_tooltip,
     };
     use vela_win::ui_window::{
         HostToUi, UiToHost, VelaUiWindow, format_vdd_driver_label, launch_local_installer,
         open_external_url, system_prefers_dark_mode,
     };
     use vela_win::updater::{self, UpdateCheckOutcome, WindowsReleaseManifest};
+    use vela_win::usb_bridge::{DEVICE_CHANGE_DEBOUNCE_MS, UsbAdbBridgeWatcher};
     use vela_win::viewer::discovery::{DiscoveredHost, MdnsHostBrowser};
     use vela_win::viewer::saved_hosts::{
         SavedHost, SavedHostsStore, generate_host_id, now_unix_secs,
@@ -2210,8 +2313,30 @@ mod windows_shell {
     const WM_VELA_OPEN_VIEWER_TAB: u32 = WM_APP + 7;
     const WM_VELA_VDD_HEALTH_RESULT: u32 = WM_APP + 8;
     const WM_VELA_UI_ACTIVATED: u32 = WM_APP + 9;
+    const WM_DEVICECHANGE: u32 = 0x0219;
+    const DBT_DEVNODES_CHANGED: usize = 0x0007;
+    const DBT_DEVICEARRIVAL: usize = 0x8000;
+    const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
     const TIMER_VDD_RETRY: usize = 1;
+    const TIMER_USB_DEBOUNCE: usize = 2;
     const VDD_GUIDE_RETURN_WINDOW_SECS: u64 = 15 * 60;
+
+    pub fn post_status_changed_coalesced(
+        hwnd_slot: &std::sync::atomic::AtomicIsize,
+        pending: &AtomicBool,
+    ) {
+        let hwnd_raw = hwnd_slot.load(Ordering::Acquire);
+        if hwnd_raw == 0 {
+            return;
+        }
+        if pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(target), WM_VELA_STATUS_CHANGED, WPARAM(0), LPARAM(0));
+        }
+    }
 
     struct EffectiveHostIdentity {
         host_name: String,
@@ -2224,7 +2349,9 @@ mod windows_shell {
         authorized_peer_count: usize,
         vdd_driver: String,
         session: SessionStatusSnapshot,
+        health: SystemHealthSnapshot,
         service_mode_active: bool,
+        can_copy_pairing: bool,
     }
 
     struct ShellState {
@@ -2237,6 +2364,12 @@ mod windows_shell {
         p2p_endpoint_id: String,
         server: Option<Arc<VelaServer>>,
         companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
+        service_health: Arc<RwLock<ServiceHealthSnapshot>>,
+        companion_refresh_notify: Arc<tokio::sync::Notify>,
+        usb_watcher: Arc<UsbAdbBridgeWatcher>,
+        usb_evidence: Arc<Mutex<UsbWatcherEvidence>>,
+        status_changed_pending: Arc<AtomicBool>,
+        shell_hwnd_slot: Arc<std::sync::atomic::AtomicIsize>,
         session_control: Option<SessionControlHandle>,
         platform: Option<Arc<dyn HostPlatform>>,
         vdd: Option<Arc<VirtualDisplayManager>>,
@@ -2270,18 +2403,81 @@ mod windows_shell {
     }
 
     impl ShellState {
-        fn refresh_companion_state_now(&self) {
-            if let Some(ref shared) = self.companion_state
-                && let Some(fresh) = config::read_fresh_service_state(SERVICE_STATE_MAX_AGE_MS)
-                && let Ok(mut guard) = shared.write()
-            {
-                *guard = fresh;
+        fn request_companion_refresh_async(&self) {
+            self.companion_refresh_notify.notify_one();
+        }
+
+        fn current_health_and_session(
+            &self,
+        ) -> (
+            ServiceHealthSnapshot,
+            health::UsbHealthSnapshot,
+            SessionStatusSnapshot,
+        ) {
+            let svc_health = self
+                .service_health
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let mut usb_ev = self
+                .usb_evidence
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let (session, bridge_port) = if let Some(ref shared) = self.companion_state {
+                let svc = shared.read().map(|s| s.clone()).unwrap_or_default();
+                let port = if svc_health.identity_trusted {
+                    svc.usb_bridge_port
+                } else {
+                    None
+                };
+                let sess = if svc_health.identity_trusted {
+                    let t_kind = svc.transport_kind.as_deref().unwrap_or("none").to_string();
+                    SessionStatusSnapshot {
+                        connected: svc.connected,
+                        client_name: svc.client_name,
+                        remote_addr: String::new(),
+                        rtt_ms: svc.rtt_ms,
+                        bitrate_kbps: svc.bitrate_kbps,
+                        audio_streaming: false,
+                        active_gamepads: Vec::new(),
+                        via_usb_bridge: t_kind == "usb_bridge",
+                        hello_completed: svc.hello_completed.unwrap_or(false),
+                        protocol_data_seen: svc.protocol_data_seen.unwrap_or(false),
+                        transport_kind: t_kind,
+                    }
+                } else {
+                    SessionStatusSnapshot::default()
+                };
+                (sess, port)
+            } else {
+                let sess = self.status_rx.borrow().clone();
+                let port = self.server.as_ref().and_then(|s| s.usb_bridge_port());
+                (sess, port)
+            };
+            usb_ev.bridge_listener_ready = bridge_port.is_some();
+            if let Some(p) = bridge_port {
+                usb_ev.bridge_tcp_port = p;
             }
+            if usb_ev.quic_udp_port == 0 {
+                usb_ev.quic_udp_port = self.port;
+            }
+            let path_ev = SessionPathEvidence {
+                connected: session.connected,
+                transport_kind: SessionTransportKind::from_wire(&session.transport_kind),
+                from_usb_bridge: session.via_usb_bridge,
+                hello_completed: session.hello_completed,
+                protocol_data_seen: session.protocol_data_seen,
+            };
+            let usb_health = evaluate_usb_health(&usb_ev, &path_ev);
+            (svc_health, usb_health, session)
         }
 
         fn effective_identity(&self) -> EffectiveHostIdentity {
             let vdd_kind = self.vdd_probe.borrow().snapshot().driver_kind;
             let fallback_vdd = format_vdd_driver_label(vdd_kind).to_string();
+            let (svc_health, usb_health, session) = self.current_health_and_session();
+            let service_mode_active = svc_health.service_mode_active;
             if let Some(ref shared) = self.companion_state {
                 let svc = shared.read().map(|s| s.clone()).unwrap_or_default();
                 let vdd_driver = if svc.vdd_driver.trim().is_empty()
@@ -2291,28 +2487,48 @@ mod windows_shell {
                 } else {
                     svc.vdd_driver
                 };
-                EffectiveHostIdentity {
-                    host_name: svc.host_name,
-                    lan_ip: svc.lan_ip,
-                    ts_ip: svc.tailscale_ip,
-                    port: svc.port,
-                    fp: svc.fingerprint,
-                    p2p_endpoint_id: svc.p2p_endpoint_id,
-                    pairing_token: svc.pairing_token,
-                    authorized_peer_count: svc.authorized_peer_count,
-                    vdd_driver,
-                    session: SessionStatusSnapshot {
-                        connected: svc.connected,
-                        client_name: svc.client_name,
-                        remote_addr: String::new(),
-                        rtt_ms: svc.rtt_ms,
-                        bitrate_kbps: svc.bitrate_kbps,
-                        audio_streaming: false,
-                        active_gamepads: Vec::new(),
-                    },
-                    service_mode_active: true,
+                let trusted = svc_health.identity_trusted && !svc.fingerprint.trim().is_empty();
+                if trusted {
+                    EffectiveHostIdentity {
+                        host_name: svc.host_name,
+                        lan_ip: svc.lan_ip,
+                        ts_ip: svc.tailscale_ip,
+                        port: svc.port,
+                        fp: svc.fingerprint,
+                        p2p_endpoint_id: svc.p2p_endpoint_id,
+                        pairing_token: svc.pairing_token,
+                        authorized_peer_count: svc.authorized_peer_count,
+                        vdd_driver,
+                        session,
+                        health: SystemHealthSnapshot {
+                            service: svc_health,
+                            usb: usb_health,
+                        },
+                        service_mode_active,
+                        can_copy_pairing: true,
+                    }
+                } else {
+                    EffectiveHostIdentity {
+                        host_name: "Windows PC".to_string(),
+                        lan_ip: String::new(),
+                        ts_ip: String::new(),
+                        port: svc.port,
+                        fp: String::new(),
+                        p2p_endpoint_id: String::new(),
+                        pairing_token: None,
+                        authorized_peer_count: 0,
+                        vdd_driver,
+                        session: SessionStatusSnapshot::default(),
+                        health: SystemHealthSnapshot {
+                            service: svc_health,
+                            usb: usb_health,
+                        },
+                        service_mode_active: false,
+                        can_copy_pairing: false,
+                    }
                 }
             } else {
+                let can_copy = svc_health.identity_trusted && !self.fp.trim().is_empty();
                 EffectiveHostIdentity {
                     host_name: self.host_name.clone(),
                     lan_ip: self.lan_ip.clone(),
@@ -2327,8 +2543,13 @@ mod windows_shell {
                         .map(|s| s.authorized_peer_count())
                         .unwrap_or(0),
                     vdd_driver: fallback_vdd,
-                    session: self.status_rx.borrow().clone(),
-                    service_mode_active: service::is_running_as_system(),
+                    session,
+                    health: SystemHealthSnapshot {
+                        service: svc_health,
+                        usb: usb_health,
+                    },
+                    service_mode_active,
+                    can_copy_pairing: can_copy,
                 }
             }
         }
@@ -2339,20 +2560,21 @@ mod windows_shell {
             if self.companion_state.is_some() && id.port != 0 {
                 cfg.port = id.port;
             }
-            let pairing = PairingPayload::new(
-                &id.host_name,
-                &id.lan_ip,
-                &id.ts_ip,
-                id.port,
-                &id.fp,
-                &id.p2p_endpoint_id,
-            )
-            .with_pairing_token(id.pairing_token.clone());
-            let pairing_json = pairing.to_json();
-            let qr_svg = if id.fp.is_empty() {
-                String::new()
+            let (pairing_json, qr_svg) = if id.can_copy_pairing && !id.fp.is_empty() {
+                let pairing = PairingPayload::new(
+                    &id.host_name,
+                    &id.lan_ip,
+                    &id.ts_ip,
+                    id.port,
+                    &id.fp,
+                    &id.p2p_endpoint_id,
+                )
+                .with_pairing_token(id.pairing_token.clone());
+                let json = pairing.to_json();
+                let svg = pairing.to_qr_svg().unwrap_or_default();
+                (json, svg)
             } else {
-                pairing.to_qr_svg().unwrap_or_default()
+                (String::new(), String::new())
             };
             let disp = self
                 .platform
@@ -2409,6 +2631,8 @@ mod windows_shell {
                 virtual_display_guide_url: vdd_health.recommended_guide_url().to_string(),
                 vdd_driver: id.vdd_driver,
                 vdd_health,
+                health: id.health,
+                can_copy_pairing: id.can_copy_pairing,
                 vigem_installed,
                 vigem_download_url: vela_win::gamepad::VIGEMBUS_DOWNLOAD_URL.to_string(),
                 active_gamepads,
@@ -2435,11 +2659,18 @@ mod windows_shell {
                 } else {
                     format!("Connected · {}", id.session.client_name)
                 }
+            } else if !id.can_copy_pairing {
+                if is_zh {
+                    "等待服务恢复".to_string()
+                } else {
+                    "Waiting for Service".to_string()
+                }
             } else if is_zh {
                 format!("等待扫码连接 · :{}", id.port)
             } else {
                 format!("Ready to Pair · :{}", id.port)
             };
+            let health_line = format_health_summary_line(&id.health, is_zh);
             let disp = self
                 .platform
                 .as_ref()
@@ -2459,8 +2690,10 @@ mod windows_shell {
             TrayMenuState {
                 is_zh,
                 status_line,
+                health_line,
                 detail_line,
                 update_available_version: self.update_available_version.borrow().clone(),
+                can_copy_pairing: id.can_copy_pairing,
             }
         }
 
@@ -2711,9 +2944,10 @@ mod windows_shell {
             }
             self.ui_window.send_to_ui(&self.build_snapshot());
             let menu_state = self.tray_menu_state();
-            self.tray
-                .borrow()
-                .update_tooltip(&format!("Vela Host · {}", menu_state.status_line));
+            self.tray.borrow().update_tooltip(&format_tray_tooltip(
+                &menu_state.status_line,
+                &menu_state.health_line,
+            ));
         }
 
         fn trigger_async_update_install(&self) {
@@ -2798,7 +3032,7 @@ mod windows_shell {
         fn handle_ui_command(&self, cmd: UiToHost) {
             match cmd {
                 UiToHost::RequestState => {
-                    self.refresh_companion_state_now();
+                    self.request_companion_refresh_async();
                     let needs_initial_probe = {
                         let probe = self.vdd_probe.borrow();
                         probe.latest_applied_generation() == 0 && !probe.is_in_flight()
@@ -2809,8 +3043,13 @@ mod windows_shell {
                     self.ui_window.send_to_ui(&self.build_snapshot());
                 }
                 UiToHost::RefreshDisplays => {
-                    self.refresh_companion_state_now();
+                    self.request_companion_refresh_async();
                     self.trigger_vdd_probe(true);
+                    self.ui_window.send_to_ui(&self.build_snapshot());
+                }
+                UiToHost::RefreshUsb => {
+                    self.usb_watcher.trigger_recheck();
+                    self.request_companion_refresh_async();
                     self.ui_window.send_to_ui(&self.build_snapshot());
                 }
                 UiToHost::SaveConfig { mut config } => {
@@ -2847,8 +3086,14 @@ mod windows_shell {
                     }
                 }
                 UiToHost::CopyPairingJson => {
-                    self.refresh_companion_state_now();
                     let id = self.effective_identity();
+                    if !id.can_copy_pairing || id.fp.trim().is_empty() {
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: "后台服务状态异常或配对身份已失效，暂不可复制配对 JSON / Service unavailable; pairing JSON disabled".to_string(),
+                            is_error: true,
+                        });
+                        return;
+                    }
                     let pairing = PairingPayload::new(
                         &id.host_name,
                         &id.lan_ip,
@@ -2888,11 +3133,9 @@ mod windows_shell {
                             }
                         }
                     } else if service::signal_service_rotate_token() {
-                        std::thread::sleep(std::time::Duration::from_millis(120));
-                        self.refresh_companion_state_now();
-                        self.ui_window.send_to_ui(&self.build_snapshot());
+                        self.request_companion_refresh_async();
                         self.ui_window.send_to_ui(&HostToUi::Toast {
-                            message: "配对码已刷新，旧二维码立即失效 / Pairing code refreshed"
+                            message: "已通知后台服务刷新配对码 / Requested pairing code refresh"
                                 .to_string(),
                             is_error: false,
                         });
@@ -2928,12 +3171,11 @@ mod windows_shell {
                             }
                         }
                     } else if service::signal_service_revoke_all_peers() {
-                        std::thread::sleep(std::time::Duration::from_millis(160));
-                        self.refresh_companion_state_now();
-                        self.ui_window.send_to_ui(&self.build_snapshot());
+                        self.request_companion_refresh_async();
                         self.ui_window.send_to_ui(&HostToUi::Toast {
-                            message: "已撤销所有授权设备、断开当前连接并刷新配对码 / All devices revoked & code rotated"
-                                .to_string(),
+                            message:
+                                "已通知后台服务撤销所有授权设备 / Requested revoke all devices"
+                                    .to_string(),
                             is_error: false,
                         });
                     } else {
@@ -2993,11 +3235,9 @@ mod windows_shell {
                             is_error: false,
                         });
                     } else if service::signal_service_disconnect_session() {
-                        std::thread::sleep(std::time::Duration::from_millis(120));
-                        self.refresh_companion_state_now();
-                        self.ui_window.send_to_ui(&self.build_snapshot());
+                        self.request_companion_refresh_async();
                         self.ui_window.send_to_ui(&HostToUi::Toast {
-                            message: "已停止控制并断开当前连接 / Stopped control & disconnected"
+                            message: "已通知后台服务断开当前连接 / Requested disconnect"
                                 .to_string(),
                             is_error: false,
                         });
@@ -3011,10 +3251,19 @@ mod windows_shell {
                     }
                 }
                 UiToHost::ExportDiagnosticsLog => {
-                    self.refresh_companion_state_now();
                     let id = self.effective_identity();
                     let extra_header = vec![
                         ("Service Mode Active", id.service_mode_active.to_string()),
+                        (
+                            "Service Health State",
+                            format!("{:?}", id.health.service.state),
+                        ),
+                        (
+                            "Service Health Reason",
+                            format!("{:?}", id.health.service.reason),
+                        ),
+                        ("USB Health State", format!("{:?}", id.health.usb.state)),
+                        ("USB Health Reason", id.health.usb.reason_code.clone()),
                         ("Session Connected", id.session.connected.to_string()),
                         (
                             "Connected Client",
@@ -3262,6 +3511,10 @@ mod windows_shell {
         session_control: SessionControlHandle,
         platform: Arc<dyn HostPlatform>,
         vdd: Arc<VirtualDisplayManager>,
+        usb_watcher: Arc<UsbAdbBridgeWatcher>,
+        usb_evidence: Arc<Mutex<UsbWatcherEvidence>>,
+        status_changed_pending: Arc<AtomicBool>,
+        shell_hwnd_slot: Arc<std::sync::atomic::AtomicIsize>,
         start_hidden: bool,
         open_viewer_tab: bool,
     ) -> Result<()> {
@@ -3278,6 +3531,10 @@ mod windows_shell {
             Some(session_control),
             Some(platform),
             Some(vdd),
+            usb_watcher,
+            usb_evidence,
+            status_changed_pending,
+            shell_hwnd_slot,
             config,
             prefer_virtual_flag,
             host_clip_tx,
@@ -3295,6 +3552,10 @@ mod windows_shell {
         prefer_virtual_flag: Arc<AtomicBool>,
         host_clip_tx: broadcast::Sender<String>,
         status_rx: watch::Receiver<SessionStatusSnapshot>,
+        usb_watcher: Arc<UsbAdbBridgeWatcher>,
+        usb_evidence: Arc<Mutex<UsbWatcherEvidence>>,
+        status_changed_pending: Arc<AtomicBool>,
+        shell_hwnd_slot: Arc<std::sync::atomic::AtomicIsize>,
         start_hidden: bool,
         open_viewer_tab: bool,
     ) -> Result<()> {
@@ -3311,6 +3572,10 @@ mod windows_shell {
             None,
             None,
             None,
+            usb_watcher,
+            usb_evidence,
+            status_changed_pending,
+            shell_hwnd_slot,
             config,
             prefer_virtual_flag,
             host_clip_tx,
@@ -3334,6 +3599,10 @@ mod windows_shell {
         session_control: Option<SessionControlHandle>,
         platform: Option<Arc<dyn HostPlatform>>,
         vdd: Option<Arc<VirtualDisplayManager>>,
+        usb_watcher: Arc<UsbAdbBridgeWatcher>,
+        usb_evidence: Arc<Mutex<UsbWatcherEvidence>>,
+        status_changed_pending: Arc<AtomicBool>,
+        shell_hwnd_slot: Arc<std::sync::atomic::AtomicIsize>,
         config: Arc<RwLock<HostConfig>>,
         prefer_virtual_flag: Arc<AtomicBool>,
         host_clip_tx: broadcast::Sender<String>,
@@ -3440,6 +3709,29 @@ mod windows_shell {
             }),
         );
 
+        let initial_service_health = if is_companion {
+            ServiceHealthSnapshot::default()
+        } else {
+            let local_port = server
+                .as_ref()
+                .and_then(|s| s.local_addr().ok())
+                .map(|a| a.port());
+            let local_accept = server.as_ref().map(|s| s.is_accept_loop_alive());
+            evaluate_service_health(&ServiceRuntimeEvidence {
+                is_desktop_host: true,
+                local_listener_port: local_port,
+                local_accept_loop_alive: local_accept,
+                desktop_version: APP_VERSION.to_string(),
+                desktop_build: APP_BUILD.to_string(),
+                now_unix_ms: config::current_unix_ms(),
+                max_age_ms: SERVICE_STATE_MAX_AGE_MS,
+                ..Default::default()
+            })
+        };
+        let service_health_arc = Arc::new(RwLock::new(initial_service_health));
+        let companion_refresh_notify = Arc::new(tokio::sync::Notify::new());
+        shell_hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
+
         let state = Rc::new(ShellState {
             host_hwnd: Cell::new(hwnd.0 as isize),
             host_name,
@@ -3450,6 +3742,12 @@ mod windows_shell {
             p2p_endpoint_id,
             server,
             companion_state,
+            service_health: Arc::clone(&service_health_arc),
+            companion_refresh_notify: Arc::clone(&companion_refresh_notify),
+            usb_watcher,
+            usb_evidence,
+            status_changed_pending: Arc::clone(&status_changed_pending),
+            shell_hwnd_slot: Arc::clone(&shell_hwnd_slot),
             session_control,
             platform,
             vdd,
@@ -3494,60 +3792,147 @@ mod windows_shell {
             tracing::warn!("System tray icon install failed: {err}");
         }
 
-        // Push live session updates (local server watch or 2s SYSTEM service state poller) into the UI thread.
-        let hwnd_raw = hwnd.0 as isize;
+        // Push live session updates + real service health off the UI thread (zero SCM/disk/subprocess on UI thread).
         let status_pump = if let Some(ref comp) = state.companion_state {
             let comp_bg = Arc::clone(comp);
+            let svc_health_bg = Arc::clone(&state.service_health);
+            let refresh_bg = Arc::clone(&state.companion_refresh_notify);
+            let pending_bg = Arc::clone(&state.status_changed_pending);
+            let hwnd_slot_bg = Arc::clone(&state.shell_hwnd_slot);
             rt_handle.spawn(async move {
-                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
+                    COMPANION_POLL_INTERVAL_MS,
+                ));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                ticker.tick().await;
-                loop {
-                    ticker.tick().await;
-                    let fresh = config::read_fresh_service_state(SERVICE_STATE_MAX_AGE_MS);
-                    let changed = if let Ok(mut guard) = comp_bg.write() {
-                        match fresh {
-                            Some(next) if !guard.same_visible_state(&next) => {
-                                *guard = next;
-                                true
-                            }
-                            None if guard.connected => {
-                                guard.connected = false;
-                                guard.client_name.clear();
-                                guard.rtt_ms = 0;
-                                guard.bitrate_kbps = 0;
-                                true
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        false
+                let mut last_tick_instant = std::time::Instant::now();
+                let eval_once = || {
+                    let scm_status = service::query_service_scm_status();
+                    let raw = config::read_service_state_raw();
+                    let marker = config::read_service_instance_marker();
+                    let cur_sid = service::current_windows_session_id();
+                    let (state_opt, parse_err) = match raw {
+                        config::ServiceStateReadResult::Loaded(s) => (Some(*s), false),
+                        config::ServiceStateReadResult::ParseError => (None, true),
+                        config::ServiceStateReadResult::Missing => (None, false),
                     };
-                    if changed {
-                        let target = HWND(hwnd_raw as *mut core::ffi::c_void);
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(target),
-                                WM_VELA_STATUS_CHANGED,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+                    let ev = ServiceRuntimeEvidence {
+                        is_companion_mode: true,
+                        scm_status,
+                        expected_service_instance_id: marker
+                            .as_ref()
+                            .map(|m| m.service_instance_id.clone()),
+                        expected_agent_pid: marker.as_ref().and_then(|m| m.agent_pid),
+                        current_session_id: cur_sid,
+                        desktop_version: APP_VERSION.to_string(),
+                        desktop_build: APP_BUILD.to_string(),
+                        now_unix_ms: config::current_unix_ms(),
+                        max_age_ms: SERVICE_STATE_MAX_AGE_MS,
+                        state_parse_error: parse_err,
+                        service_state: state_opt.clone(),
+                        ..Default::default()
+                    };
+                    let next_health = evaluate_service_health(&ev);
+                    let mut changed = false;
+                    if let Ok(mut hg) = svc_health_bg.write()
+                        && *hg != next_health
+                    {
+                        *hg = next_health.clone();
+                        changed = true;
+                    }
+                    if let Ok(mut guard) = comp_bg.write() {
+                        if next_health.identity_trusted {
+                            if let Some(next) = state_opt
+                                && !guard.same_visible_state(&next)
+                            {
+                                *guard = next;
+                                changed = true;
+                            }
+                        } else if guard.connected
+                            || guard.pairing_token.is_some()
+                            || !guard.fingerprint.is_empty()
+                        {
+                            guard.connected = false;
+                            guard.client_name.clear();
+                            guard.rtt_ms = 0;
+                            guard.bitrate_kbps = 0;
+                            guard.pairing_token = None;
+                            guard.fingerprint.clear();
+                            guard.lan_ip.clear();
+                            guard.tailscale_ip.clear();
+                            guard.p2p_endpoint_id.clear();
+                            guard.authorized_peer_count = 0;
+                            guard.usb_bridge_port = None;
+                            guard.transport_kind = None;
+                            guard.hello_completed = None;
+                            guard.protocol_data_seen = None;
+                            changed = true;
                         }
                     }
+                    if changed {
+                        post_status_changed_coalesced(&hwnd_slot_bg, &pending_bg);
+                    }
+                };
+                eval_once();
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {}
+                        _ = refresh_bg.notified() => {}
+                    }
+                    let woke_from_sleep =
+                        last_tick_instant.elapsed() > std::time::Duration::from_secs(10);
+                    last_tick_instant = std::time::Instant::now();
+                    if woke_from_sleep {
+                        tracing::info!("Detected system sleep/wake jump; re-verifying service health immediately");
+                    }
+                    eval_once();
                 }
             })
         } else {
             let mut status_watch = state.status_rx.clone();
+            let server_bg = state.server.clone();
+            let svc_health_bg = Arc::clone(&state.service_health);
+            let pending_bg = Arc::clone(&state.status_changed_pending);
+            let hwnd_slot_bg = Arc::clone(&state.shell_hwnd_slot);
             rt_handle.spawn(async move {
-                while status_watch.changed().await.is_ok() {
-                    let target = HWND(hwnd_raw as *mut core::ffi::c_void);
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(target),
-                            WM_VELA_STATUS_CHANGED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
+                    COMPANION_POLL_INTERVAL_MS,
+                ));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        res = status_watch.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            post_status_changed_coalesced(&hwnd_slot_bg, &pending_bg);
+                        }
+                        _ = ticker.tick() => {
+                            let local_port = server_bg
+                                .as_ref()
+                                .and_then(|s| s.local_addr().ok())
+                                .map(|a| a.port());
+                            let local_accept = server_bg.as_ref().map(|s| s.is_accept_loop_alive());
+                            let next_health = evaluate_service_health(&ServiceRuntimeEvidence {
+                                is_desktop_host: true,
+                                local_listener_port: local_port,
+                                local_accept_loop_alive: local_accept,
+                                desktop_version: APP_VERSION.to_string(),
+                                desktop_build: APP_BUILD.to_string(),
+                                now_unix_ms: config::current_unix_ms(),
+                                max_age_ms: SERVICE_STATE_MAX_AGE_MS,
+                                ..Default::default()
+                            });
+                            let mut changed = false;
+                            if let Ok(mut hg) = svc_health_bg.write()
+                                && *hg != next_health
+                            {
+                                *hg = next_health;
+                                changed = true;
+                            }
+                            if changed {
+                                post_status_changed_coalesced(&hwnd_slot_bg, &pending_bg);
+                            }
+                        }
                     }
                 }
             })
@@ -3584,6 +3969,10 @@ mod windows_shell {
         }
 
         state.kill_vdd_retry_timer();
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_USB_DEBOUNCE);
+        }
+        state.shell_hwnd_slot.store(0, Ordering::Release);
         status_pump.abort();
         state.viewer.shutdown();
         if !is_companion {
@@ -3634,13 +4023,30 @@ mod windows_shell {
                 LRESULT(0)
             }
             WM_VELA_STATUS_CHANGED => {
+                state.status_changed_pending.store(false, Ordering::Release);
                 state.ui_window.send_to_ui(&state.build_snapshot());
                 let menu_state = state.tray_menu_state();
-                state
-                    .tray
-                    .borrow()
-                    .update_tooltip(&format!("Vela Host · {}", menu_state.status_line));
+                state.tray.borrow().update_tooltip(&format_tray_tooltip(
+                    &menu_state.status_line,
+                    &menu_state.health_line,
+                ));
                 LRESULT(0)
+            }
+            WM_DEVICECHANGE => {
+                if matches!(
+                    wparam.0,
+                    DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED
+                ) {
+                    unsafe {
+                        let _ = SetTimer(
+                            Some(hwnd),
+                            TIMER_USB_DEBOUNCE,
+                            DEVICE_CHANGE_DEBOUNCE_MS as u32,
+                            None,
+                        );
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_VELA_UPDATE_RESULT => {
                 state.handle_update_result();
@@ -3661,6 +4067,11 @@ mod windows_shell {
             WM_TIMER => {
                 if wparam.0 == TIMER_VDD_RETRY {
                     state.handle_vdd_retry_timer();
+                } else if wparam.0 == TIMER_USB_DEBOUNCE {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_USB_DEBOUNCE);
+                    }
+                    state.usb_watcher.trigger_recheck();
                 }
                 LRESULT(0)
             }

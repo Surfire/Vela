@@ -9,6 +9,7 @@
 //! - `UsbBridgeClient` notifies the attached QUIC session immediately on TCP EOF (cable unplug)
 //!   so reconnect/failover triggers in milliseconds instead of waiting for QUIC's 20s idle timeout.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -125,9 +126,68 @@ fn bind_reusable_loopback_listener(tcp_port: u16) -> Result<std::net::TcpListene
     }
 }
 
+fn normalize_peer_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::from((v4, v6.port()))
+            } else {
+                SocketAddr::V6(v6)
+            }
+        }
+        other => other,
+    }
+}
+
+/// Tracks live local UDP source addresses owned by active `UsbBridgeServer` TCP->UDP connections.
+/// Used by server-side health diagnostics to confirm real USB bridge provenance instead of
+/// trusting `peer_addr.is_loopback()`.
+#[derive(Clone, Debug, Default)]
+pub struct UsbBridgePeerTracker {
+    active_udp_peers: Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
+}
+
+impl UsbBridgePeerTracker {
+    pub fn contains(&self, peer_addr: SocketAddr) -> bool {
+        let norm = normalize_peer_addr(peer_addr);
+        self.active_udp_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&norm)
+    }
+
+    fn insert(&self, local_udp_addr: SocketAddr) -> ActiveBridgePeerGuard {
+        let norm = normalize_peer_addr(local_udp_addr);
+        self.active_udp_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(norm);
+        ActiveBridgePeerGuard {
+            tracker: self.clone(),
+            addr: norm,
+        }
+    }
+}
+
+struct ActiveBridgePeerGuard {
+    tracker: UsbBridgePeerTracker,
+    addr: SocketAddr,
+}
+
+impl Drop for ActiveBridgePeerGuard {
+    fn drop(&mut self) {
+        self.tracker
+            .active_udp_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.addr);
+    }
+}
+
 /// Host-side loopback TCP -> local UDP proxy for USB-C wired QUIC connections.
 pub struct UsbBridgeServer {
     port: u16,
+    peer_tracker: UsbBridgePeerTracker,
     shutdown: Arc<Notify>,
     accept_task: tokio::task::JoinHandle<()>,
 }
@@ -143,6 +203,8 @@ impl UsbBridgeServer {
         let port = std_listener.local_addr()?.port();
         let listener = TcpListener::from_std(std_listener)?;
         let target = normalize_local_udp_target(target_udp_addr);
+        let peer_tracker = UsbBridgePeerTracker::default();
+        let peer_tracker_loop = peer_tracker.clone();
         let shutdown = Arc::new(Notify::new());
         let shutdown_loop = shutdown.clone();
 
@@ -155,12 +217,14 @@ impl UsbBridgeServer {
                 match accepted {
                     Ok((tcp, _peer)) => {
                         let conn_shutdown = shutdown_loop.clone();
+                        let conn_tracker = peer_tracker_loop.clone();
                         tokio::spawn(async move {
-                            let _ = run_server_bridge_conn(
+                            let _ = run_server_bridge_conn_tracked(
                                 tcp,
                                 target,
                                 conn_shutdown,
                                 USB_BRIDGE_WRITE_TIMEOUT,
+                                Some(conn_tracker),
                             )
                             .await;
                         });
@@ -190,6 +254,7 @@ impl UsbBridgeServer {
 
         Ok(Self {
             port,
+            peer_tracker,
             shutdown,
             accept_task,
         })
@@ -197,6 +262,16 @@ impl UsbBridgeServer {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Returns a cloneable tracker recording local UDP source sockets owned by live bridge tunnels.
+    pub fn peer_tracker(&self) -> UsbBridgePeerTracker {
+        self.peer_tracker.clone()
+    }
+
+    /// Returns `true` iff `peer_addr` is currently owned by an active USB bridge tunnel.
+    pub fn is_active_bridge_peer(&self, peer_addr: SocketAddr) -> bool {
+        self.peer_tracker.contains(peer_addr)
     }
 
     pub fn close(&self) {
@@ -211,11 +286,22 @@ impl Drop for UsbBridgeServer {
     }
 }
 
+#[cfg(test)]
 async fn run_server_bridge_conn(
     tcp: TcpStream,
     target_udp: SocketAddr,
     shutdown: Arc<Notify>,
     write_timeout: Duration,
+) -> Result<(), std::io::Error> {
+    run_server_bridge_conn_tracked(tcp, target_udp, shutdown, write_timeout, None).await
+}
+
+async fn run_server_bridge_conn_tracked(
+    tcp: TcpStream,
+    target_udp: SocketAddr,
+    shutdown: Arc<Notify>,
+    write_timeout: Duration,
+    peer_tracker: Option<UsbBridgePeerTracker>,
 ) -> Result<(), std::io::Error> {
     configure_bridge_tcp_stream(&tcp);
     let (udp, _resolved_target) = if target_udp.is_ipv6() {
@@ -243,6 +329,12 @@ async fn run_server_bridge_conn(
         (Arc::new(sock), target_udp)
     };
     configure_bridge_udp_socket(&udp);
+    // Register the bridge's local ephemeral UDP socket strictly BEFORE reading/forwarding any
+    // bytes from TCP so `VelaServer::accept()` can prove bridge provenance with zero race.
+    let _peer_guard = match (&peer_tracker, udp.local_addr()) {
+        (Some(tracker), Ok(local_udp)) => Some(tracker.insert(local_udp)),
+        _ => None,
+    };
 
     let (tcp_r, mut tcp_w) = tcp.into_split();
     let mut tcp_r = BufReader::with_capacity(64 * 1024, tcp_r);
