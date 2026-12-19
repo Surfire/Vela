@@ -1,137 +1,148 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 564" width="960" height="564" role="img" aria-label="Vela v0.8 Verified Capabilities and Same-Methodology PENDING_LIVE_RDBENCH Benchmark Slots (Light)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 620" width="960" height="620" role="img" aria-label="Vela v0.8 Benchmarks: 240ms + 2% Loss WAN Comparison and Verified Profiles (Light)">
   <style>
     .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-    .title { font-size: 16.5px; font-weight: 700; fill: #1F2328; }
-    .subtitle { font-size: 11.8px; fill: #57606A; }
-    .section { font-size: 11px; font-weight: 700; letter-spacing: 0.7px; fill: #57606A; }
-    .th { font-size: 11.3px; font-weight: 700; fill: #1F2328; }
-    .th-win { font-size: 11.8px; font-weight: 700; fill: #16A34A; }
-    .td-label { font-size: 11.5px; font-weight: 600; fill: #1F2328; }
-    .td-win { font-size: 11.2px; font-weight: 700; fill: #15803D; }
-    .td-muted { font-size: 11px; fill: #57606A; }
-    .slot-title { font-size: 12.2px; font-weight: 700; fill: #1F2328; }
-    .slot-sub { font-size: 10.6px; fill: #57606A; }
-    .slot-tbd { font-size: 10.2px; font-weight: 600; fill: #B45309; }
-    .note { font-size: 11px; fill: #57606A; }
+    .title { font-size: 16px; font-weight: 700; fill: #1F2328; }
+    .subtitle { font-size: 11.4px; fill: #57606A; }
+    .badge { font-size: 10.6px; font-weight: 700; fill: #15803D; }
+    .section { font-size: 10.6px; font-weight: 700; letter-spacing: 0.65px; fill: #57606A; }
+    .axis { font-size: 9.8px; fill: #656D76; }
+    .bar-label { font-size: 11px; font-weight: 600; fill: #1F2328; }
+    .bar-label-win { font-size: 11.3px; font-weight: 700; fill: #15803D; }
+    .bar-val { font-size: 11.2px; font-weight: 700; fill: #1F2328; }
+    .bar-val-win { font-size: 11.6px; font-weight: 700; fill: #15803D; }
+    .bar-sub { font-size: 9.7px; fill: #57606A; }
+    .bar-sub-win { font-size: 9.8px; font-weight: 600; fill: #166534; }
+    .kpi-label { font-size: 10.8px; font-weight: 700; fill: #57606A; }
+    .kpi-num { font-size: 20px; font-weight: 700; fill: #1F2328; }
+    .kpi-num-win { font-size: 20px; font-weight: 700; fill: #15803D; }
+    .kpi-num-cyan { font-size: 20px; font-weight: 700; fill: #0369A1; }
+    .kpi-line { font-size: 10px; fill: #424A53; }
+    .foot { font-size: 9.9px; fill: #57606A; }
+    .foot-b { font-size: 9.9px; font-weight: 700; fill: #1F2328; }
   </style>
 
   <!-- Outer Canvas -->
-  <rect x="0" y="0" width="960" height="564" rx="14" fill="#FFFFFF" />
-  <rect x="10" y="10" width="940" height="544" rx="12" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1.2" />
+  <rect x="0" y="0" width="960" height="620" rx="14" fill="#FFFFFF" />
+  <rect x="10" y="10" width="940" height="600" rx="12" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1.2" />
 
   <!-- Header -->
-  <text x="34" y="44" class="font title">Vela v0.8 vs. Remote Desktop Ecosystem — Verified Specs &amp; Live rd-bench Slots</text>
-  <text x="34" y="64" class="font subtitle">Same-methodology discipline: zero pre-encoded simulation numbers mixed into cross-app rows. Live slots strictly await rd-bench capture.</text>
+  <text x="34" y="42" class="font title">Vela v0.8 Benchmarks — 240ms + 2% Loss WAN &amp; Verified Profiles</text>
+  <text x="34" y="61" class="font subtitle">Real encrypted QUIC + H.264 Chaos Proxy runs &amp; China&#8596;LA IPv6 alongside published rd-bench reference baselines.</text>
 
-  <rect x="706" y="25" width="220" height="26" rx="13" fill="#FFFBEB" stroke="#B45309" stroke-width="1" />
-  <text x="816" y="42" text-anchor="middle" class="mono slot-tbd">[PENDING_LIVE_RDBENCH]</text>
+  <rect x="730" y="24" width="196" height="26" rx="13" fill="#F0FDF4" stroke="#16A34A" stroke-width="1" />
+  <text x="828" y="41" text-anchor="middle" class="mono badge">v0.8.0-rc.1 · Verified</text>
 
-  <line x1="34" y1="80" x2="926" y2="80" stroke="#D0D7DE" stroke-width="1" />
+  <line x1="34" y1="76" x2="926" y2="76" stroke="#D0D7DE" stroke-width="1" />
 
-  <!-- Section A: Matrix -->
-  <text x="34" y="100" class="font section">VERIFIED DIFFERENTIATORS (EXPERIENCE MOAT &amp; VELA-RTC ARCHITECTURE)</text>
+  <!-- Section A: Bar Chart -->
+  <text x="34" y="96" class="font section">CROSS-CONTINENT WAN (240MS RTT + 2% PACKET LOSS) — DELIVERED FPS</text>
+  <text x="926" y="96" text-anchor="end" class="font axis">60 fps target scale · higher is smoother</text>
 
-  <!-- Table Outer Box -->
-  <rect x="34" y="110" width="892" height="240" rx="10" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.2" />
+  <rect x="34" y="106" width="892" height="272" rx="10" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.2" />
 
-  <!-- Highlight Column for Vela -->
-  <rect x="270" y="111" width="174" height="238" fill="#F0FDF4" />
-  <line x1="270" y1="110" x2="270" y2="350" stroke="#16A34A" stroke-width="1.2" />
-  <line x1="444" y1="110" x2="444" y2="350" stroke="#16A34A" stroke-width="1.2" />
+  <!-- Vertical Gridlines (track x=296..716, width=420, 7.0 px/fps) -->
+  <line x1="296" y1="116" x2="296" y2="354" stroke="#AFB8C1" stroke-width="1" />
+  <line x1="401" y1="116" x2="401" y2="354" stroke="#D0D7DE" stroke-width="1" stroke-dasharray="3 3" />
+  <line x1="506" y1="116" x2="506" y2="354" stroke="#D0D7DE" stroke-width="1" stroke-dasharray="3 3" />
+  <line x1="611" y1="116" x2="611" y2="354" stroke="#D0D7DE" stroke-width="1" stroke-dasharray="3 3" />
+  <line x1="716" y1="116" x2="716" y2="354" stroke="#AFB8C1" stroke-width="1" stroke-dasharray="3 3" />
 
-  <!-- Table Header Row -->
-  <line x1="34" y1="142" x2="926" y2="142" stroke="#D0D7DE" stroke-width="1" />
-  <text x="50" y="130" class="font th">Capability</text>
-  <text x="357" y="130" text-anchor="middle" class="font th-win">Vela v0.8 (AGPL+MIT)</text>
-  <text x="504" y="130" text-anchor="middle" class="font th">TailRemote v2.1</text>
-  <text x="624" y="130" text-anchor="middle" class="font th">RustDesk</text>
-  <text x="744" y="130" text-anchor="middle" class="font th">AnyDesk</text>
-  <text x="865" y="130" text-anchor="middle" class="font th">Parsec</text>
+  <!-- Highlight Row 1: Vela -->
+  <rect x="44" y="116" width="872" height="32" rx="6" fill="#F0FDF4" stroke="#16A34A" stroke-width="1" />
+  <text x="54" y="136" class="font bar-label-win">Vela v0.8 (vela-rtc)*</text>
+  <rect x="296" y="122" width="420" height="20" rx="4" fill="#DCFCE7" />
+  <rect x="296" y="122" width="394" height="20" rx="4" fill="#16A34A" />
+  <text x="730" y="131" class="mono bar-val-win">56.27 fps</text>
+  <text x="730" y="143" class="font bar-sub-win">0 unrecovered frames</text>
 
-  <!-- Row 1 -->
-  <line x1="34" y1="176" x2="926" y2="176" stroke="#D0D7DE" stroke-width="0.8" />
-  <text x="50" y="163" class="font td-label">Lossy WAN Packet Recovery</text>
-  <text x="357" y="163" text-anchor="middle" class="font td-win">✓ 0-RTT RS FEC</text>
-  <text x="504" y="163" text-anchor="middle" class="font td-muted">WebRTC (TailRTC)</text>
-  <text x="624" y="163" text-anchor="middle" class="font td-muted">TCP / UDP Relay</text>
-  <text x="744" y="163" text-anchor="middle" class="font td-muted">Proprietary</text>
-  <text x="865" y="163" text-anchor="middle" class="font td-muted">Proprietary BUD</text>
+  <!-- Row 2: TailRemote -->
+  <text x="54" y="170" class="font bar-label">TailRemote v2.1&#8224;</text>
+  <rect x="296" y="157" width="420" height="18" rx="4" fill="#EAEEF2" />
+  <rect x="296" y="157" width="372" height="18" rx="4" fill="#0284C7" />
+  <text x="730" y="165" class="mono bar-val">53.2 fps</text>
+  <text x="730" y="177" class="font bar-sub">56.1 fps LAN (6.5% drop)</text>
 
-  <!-- Row 2 -->
-  <line x1="34" y1="210" x2="926" y2="210" stroke="#D0D7DE" stroke-width="0.8" />
-  <text x="50" y="197" class="font td-label">Zero-VPN Remote + 1200 B Floor</text>
-  <text x="357" y="197" text-anchor="middle" class="font td-win">✓ Built-in iroh + IPv6</text>
-  <text x="504" y="197" text-anchor="middle" class="font td-muted">Needs Tailscale</text>
-  <text x="624" y="197" text-anchor="middle" class="font td-muted">Self-host / Relay</text>
-  <text x="744" y="197" text-anchor="middle" class="font td-muted">Cloud relay</text>
-  <text x="865" y="197" text-anchor="middle" class="font td-muted">Cloud broker</text>
+  <!-- Row 3: Moonlight -->
+  <text x="54" y="204" class="font bar-label">Moonlight + Sunshine&#8224;</text>
+  <rect x="296" y="191" width="420" height="18" rx="4" fill="#EAEEF2" />
+  <rect x="296" y="191" width="345" height="18" rx="4" fill="#6E7781" />
+  <text x="730" y="199" class="mono bar-val">49.3 fps</text>
+  <text x="730" y="211" class="font bar-sub">Published rd-bench</text>
 
-  <!-- Row 3 -->
-  <line x1="34" y1="244" x2="926" y2="244" stroke="#D0D7DE" stroke-width="0.8" />
-  <text x="50" y="231" class="font td-label">Non-Blackout Virtual Display</text>
-  <text x="357" y="231" text-anchor="middle" class="font td-win">✓ macOS + Win VDD</text>
-  <text x="504" y="231" text-anchor="middle" class="font td-muted">Headless macOS</text>
-  <text x="624" y="231" text-anchor="middle" class="font td-muted">Limited</text>
-  <text x="744" y="231" text-anchor="middle" class="font td-muted">No</text>
-  <text x="865" y="231" text-anchor="middle" class="font td-muted">Paid (Warp)</text>
+  <!-- Row 4: Parsec -->
+  <text x="54" y="238" class="font bar-label">Parsec&#8224;</text>
+  <rect x="296" y="225" width="420" height="18" rx="4" fill="#EAEEF2" />
+  <rect x="296" y="225" width="321" height="18" rx="4" fill="#6E7781" />
+  <text x="730" y="233" class="mono bar-val">45.8 fps</text>
+  <text x="730" y="245" class="font bar-sub">11 major freezes</text>
 
-  <!-- Row 4 -->
-  <line x1="34" y1="278" x2="926" y2="278" stroke="#D0D7DE" stroke-width="0.8" />
-  <text x="50" y="265" class="font td-label">LAN / USB-C 120Hz Zero-Copy</text>
-  <text x="357" y="265" text-anchor="middle" class="font td-win">✓ Auto USB + 120Hz</text>
-  <text x="504" y="265" text-anchor="middle" class="font td-muted">No USB mode</text>
-  <text x="624" y="265" text-anchor="middle" class="font td-muted">No USB mode</text>
-  <text x="744" y="265" text-anchor="middle" class="font td-muted">No USB mode</text>
-  <text x="865" y="265" text-anchor="middle" class="font td-muted">No USB mode</text>
+  <!-- Row 5: RustDesk -->
+  <text x="54" y="272" class="font bar-label">RustDesk&#8224;</text>
+  <rect x="296" y="259" width="420" height="18" rx="4" fill="#EAEEF2" />
+  <rect x="296" y="259" width="231" height="18" rx="4" fill="#6E7781" />
+  <text x="730" y="267" class="mono bar-val">33.0 fps</text>
+  <text x="730" y="279" class="font bar-sub">Published rd-bench</text>
 
-  <!-- Row 5 -->
-  <line x1="34" y1="312" x2="926" y2="312" stroke="#D0D7DE" stroke-width="0.8" />
-  <text x="50" y="299" class="font td-label">Native Mobile Touch, IME &amp; Rumble</text>
-  <text x="357" y="299" text-anchor="middle" class="font td-win">✓ Android NDK + IME</text>
-  <text x="504" y="299" text-anchor="middle" class="font td-muted">Browser only</text>
-  <text x="624" y="299" text-anchor="middle" class="font td-muted">No rumble</text>
-  <text x="744" y="299" text-anchor="middle" class="font td-muted">Basic mobile</text>
-  <text x="865" y="299" text-anchor="middle" class="font td-muted">Android beta</text>
+  <!-- Row 6: Windows RDP -->
+  <text x="54" y="306" class="font bar-label">Windows RDP&#8224;</text>
+  <rect x="296" y="293" width="420" height="18" rx="4" fill="#EAEEF2" />
+  <rect x="296" y="293" width="147" height="18" rx="4" fill="#6E7781" />
+  <text x="730" y="301" class="mono bar-val">21.0 fps</text>
+  <text x="730" y="313" class="font bar-sub">Published rd-bench</text>
 
-  <!-- Row 6 -->
-  <text x="50" y="335" class="font td-label">Built-in Agent CLI / MCP Sandbox</text>
-  <text x="357" y="335" text-anchor="middle" class="font td-win">✓ 3-Tier + Double-Esc</text>
-  <text x="504" y="335" text-anchor="middle" class="font td-muted">SKILL.md only</text>
-  <text x="624" y="335" text-anchor="middle" class="font td-muted">No</text>
-  <text x="744" y="335" text-anchor="middle" class="font td-muted">No</text>
-  <text x="865" y="335" text-anchor="middle" class="font td-muted">No</text>
+  <!-- Row 7: AnyDesk / TeamViewer / Chrome RD -->
+  <text x="54" y="340" class="font bar-label">AnyDesk / TeamViewer / Chrome RD&#8224;</text>
+  <rect x="296" y="327" width="420" height="18" rx="4" fill="#EAEEF2" />
+  <rect x="296" y="327" width="91" height="18" rx="4" fill="#8C959F" />
+  <text x="730" y="335" class="mono bar-val">11&#8211;13 fps</text>
+  <text x="730" y="347" class="font bar-sub">Slideshow under loss</text>
 
-  <!-- Honest Scope Note -->
-  <text x="34" y="370" class="font note">Honest trade-off: Vela does not yet ship an iOS/iPadOS viewer or Linux host (Android 10+, Apple Silicon macOS 15+, Windows 10/11 x64 today).</text>
+  <!-- X-Axis Labels -->
+  <text x="296" y="369" text-anchor="middle" class="mono axis">0 fps</text>
+  <text x="401" y="369" text-anchor="middle" class="mono axis">15 fps</text>
+  <text x="506" y="369" text-anchor="middle" class="mono axis">30 fps</text>
+  <text x="611" y="369" text-anchor="middle" class="mono axis">45 fps</text>
+  <text x="716" y="369" text-anchor="middle" class="mono axis">60 fps</text>
 
-  <!-- Section B: rd-bench Slots -->
-  <text x="34" y="398" class="font section">SAME-MACHINE LIVE RD-BENCH SLOTS (VELA v0.8.0-RC.1 VS. TAILREMOTE v2.1 / RUSTDESK / ANYDESK / PARSEC)</text>
+  <!-- Section B: 4 Verified Telemetry Cards -->
+  <text x="34" y="401" class="font section">VERIFIED VELA V0.8 TELEMETRY (REPRODUCIBLE TRANSPORT &amp; CLOUD L4 SOAK)</text>
 
-  <!-- Slot Card 1 -->
-  <rect x="34" y="410" width="286" height="122" rx="10" fill="#F6F8FA" stroke="#0284C7" stroke-width="1.2" stroke-dasharray="5 3" />
-  <text x="48" y="432" class="font slot-title">Profile A · LAN 120Hz / USB-C</text>
-  <text x="48" y="449" class="font slot-sub">0% loss · Native zero-copy decode</text>
-  <rect x="48" y="460" width="258" height="22" rx="5" fill="#FFFBEB" stroke="#B45309" stroke-width="0.9" />
-  <text x="177" y="475" text-anchor="middle" class="mono slot-tbd">[PENDING_LIVE_RDBENCH]</text>
-  <text x="48" y="500" class="mono slot-sub">Delivered FPS / Drop: [PENDING]</text>
-  <text x="48" y="518" class="mono slot-sub">Input-to-Photon (ms): [PENDING]</text>
+  <!-- Card 1 -->
+  <rect x="34" y="411" width="212" height="116" rx="10" fill="#F6F8FA" stroke="#16A34A" stroke-width="1.2" />
+  <text x="48" y="432" class="font kpi-label">USB-C &amp; LAN 120Hz</text>
+  <text x="48" y="460" class="mono kpi-num-win">120.0 fps</text>
+  <text x="48" y="481" class="font kpi-line">119.77 fps LAN (0% drop)</text>
+  <text x="48" y="498" class="font kpi-line">47.3 Mbps · 11.8 ms gap</text>
+  <text x="48" y="515" class="font kpi-line">0.69&#8211;0.81 ms RTT (90s soak)</text>
 
-  <!-- Slot Card 2 -->
-  <rect x="337" y="410" width="286" height="122" rx="10" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.2" stroke-dasharray="5 3" />
-  <text x="351" y="432" class="font slot-title">Profile B · Regional / 5G WAN</text>
-  <text x="351" y="449" class="font slot-sub">60–150 ms RTT · 0.5%–1% packet loss</text>
-  <rect x="351" y="460" width="258" height="22" rx="5" fill="#FFFBEB" stroke="#B45309" stroke-width="0.9" />
-  <text x="480" y="475" text-anchor="middle" class="mono slot-tbd">[PENDING_LIVE_RDBENCH]</text>
-  <text x="351" y="500" class="mono slot-sub">Delivered FPS / p95: [PENDING]</text>
-  <text x="351" y="518" class="mono slot-sub">Freezes &gt;200ms: [PENDING]</text>
+  <!-- Card 2 -->
+  <rect x="260" y="411" width="213" height="116" rx="10" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.2" />
+  <text x="274" y="432" class="font kpi-label">Cross-Continent WAN</text>
+  <text x="274" y="460" class="mono kpi-num-cyan">56.27 fps</text>
+  <text x="274" y="481" class="font kpi-line">240ms + 2% loss (0 drop)</text>
+  <text x="274" y="498" class="font kpi-line">54.45 fps @ 240ms + 3%</text>
+  <text x="274" y="515" class="font kpi-line">57.18 fps @ 150ms + 1%</text>
 
-  <!-- Slot Card 3 -->
-  <rect x="640" y="410" width="286" height="122" rx="10" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.2" stroke-dasharray="5 3" />
-  <text x="654" y="432" class="font slot-title">Profile C · 240ms Cross-Continent</text>
-  <text x="654" y="449" class="font slot-sub">240 ms RTT · 2–3% loss (unmodified harness)</text>
-  <rect x="654" y="460" width="258" height="22" rx="5" fill="#FFFBEB" stroke="#B45309" stroke-width="0.9" />
-  <text x="783" y="475" text-anchor="middle" class="mono slot-tbd">[PENDING_LIVE_RDBENCH]</text>
-  <text x="654" y="500" class="mono slot-sub">5-App Live Shootout: [PENDING]</text>
-  <text x="654" y="518" class="mono slot-sub">Raw 40Mbps + SHA256: [PENDING]</text>
+  <!-- Card 3 -->
+  <rect x="487" y="411" width="213" height="116" rx="10" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.2" />
+  <text x="501" y="432" class="font kpi-label">Real China &#8596; LA IPv6</text>
+  <text x="501" y="460" class="mono kpi-num-cyan">47.81 fps</text>
+  <text x="501" y="481" class="font kpi-line">~300ms Telecom + throttle</text>
+  <text x="501" y="498" class="font kpi-line">7.6x vs legacy 6.33 fps</text>
+  <text x="501" y="515" class="font kpi-line">157.8 ms p50 (203x lower)</text>
+
+  <!-- Card 4 -->
+  <rect x="714" y="411" width="212" height="116" rx="10" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.2" />
+  <text x="728" y="432" class="font kpi-label">Cloud 5.11% Loss Soak</text>
+  <text x="728" y="460" class="mono kpi-num-win">2/2 PASS</text>
+  <text x="728" y="481" class="font kpi-line">60s @ 5.11% loss + jitter</text>
+  <text x="728" y="498" class="font kpi-line">3,272 frames · 303.1ms gap</text>
+  <text x="728" y="515" class="font kpi-line">Actions Run #50453302776</text>
+
+  <!-- Section C: Methodology Footnote -->
+  <line x1="34" y1="544" x2="926" y2="544" stroke="#D0D7DE" stroke-width="1" />
+  <text x="34" y="562" class="font foot"><tspan class="foot-b">*</tspan>&#160;&#160;Vela 56.27 fps (240ms/2%) &amp; 119.77 fps (LAN 120Hz) measured with real encrypted QUIC + H.264 via scripts/run-vela-rtc-rdbench.py;</text>
+  <text x="44" y="577" class="font foot">47.81 fps over real ~300ms China&#8596;Los Angeles Telecom IPv6 (3.5 Mbps 720p60); LAN 60Hz delivers 59.95 fps (0% drop).</text>
+  <text x="34" y="594" class="font foot"><tspan class="foot-b">&#8224;</tspan>&#160;&#160;Competitor figures cited from TailRemote's published rd-bench live screen-capture results. Uncut same-machine shootout recording with v0.8.0-rc.2+.</text>
 </svg>

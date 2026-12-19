@@ -6,11 +6,11 @@
 
 # Vela
 
-**Android 태블릿이나 스마트폰을 macOS·Windows용 120Hz 메인 화면 유지 보조 디스플레이 및 Zero-VPN 원격 데스크톱으로 변환하세요.**
+**메인 화면 꺼짐 없이, VPN 없이, 불안정한 해외망에서도 부드러운 오픈소스 보조 디스플레이 & 원격 데스크톱.**
 
-*순수 Rust `vela-rtc` (`DelayBoundedBbr` (Direct QUIC) / `P2pDelayBoundedCubic` (`iroh` P2P) + `UnifiedRateController` + GCC + 0-RTT Reed-Solomon FEC + 스무스 Pacer + IPv6 듀얼 스택) · LAN / USB-C 네이티브 120Hz 제로카피 · 메인 화면 꺼짐 없는 가상 디스플레이 · `AdaptivePlayoutPacer` · 오픈소스 `vela` CLI / MCP (`vela guide` + L1/L2/L3 액션 래더)*
+*계정 없음, 구독 없음, 블랙 스크린 없음. USB-C, Wi-Fi, 일반 인터넷으로 스마트폰·태블릿·노트북을 120Hz 네이티브 확장 화면으로 전환하세요. 마우스를 빼앗지 않고 가상 화면에서 동작하는 오픈소스 AI 원격 제어도 기본 탑재했습니다.*
 
-**[웹사이트](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[벤치마크](#실측-벤치마크rd-bench)** &nbsp;·&nbsp; **[아키텍처](../../docs/ARCHITECTURE.md)**
+**[웹사이트](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[검증된 벤치마크](#검증된-벤치마크)** &nbsp;·&nbsp; **[빠른 시작](#빠른-시작)** &nbsp;·&nbsp; **[내부 구조](#내부-구조)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)**
 
 <p>
   <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1"><img src="https://img.shields.io/github/v/release/Surfire/Vela?include_prereleases&style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
@@ -32,15 +32,74 @@
 <a href="README.pt-BR.md">Português</a>
 </sub>
 
-<!-- UPCOMING_DEMO_20S_SLOT: 20초 실기기 데모 영상(docs/assets/demo-20s.mp4). Cut 1: 동일 머신·동일 손실 WAN 분할 비교(0-RTT RS FEC 부드러움 + 스크롤 정지 즉시 텍스트 선명화). Cut 2: 120Hz 제로카피 가상 보조 디스플레이 회전, 네이티브 모바일 터치/IME, 생체 인증 잠금 해제 및 4초 Vela Pro Live 프리뷰. -->
-
 </div>
 
 <br />
 
-> 기존 원격 데스크톱은 대륙 간 WAN에서 패킷 하나만 손실되어도 240 ms 재전송 대기 프리징이 발생하거나, 태블릿 확장 시 메인 모니터가 꺼지거나, 별도 VPN 메시 구축을 강요하곤 합니다.
->
-> **Vela는 계정 없음·텔레메트리 없음·필수 VPN 없는 네이티브 Rust 원격 디스플레이 및 데스크톱 도구입니다.** LAN 및 USB-C에서는 메인 화면을 유지한 채 최대 120Hz 제로카피로 동작하며, 손실이 있는 5G·장거리 WAN에서는 순수 Rust **`vela-rtc`** 엔진(`DelayBoundedBbr` (Direct QUIC) / `P2pDelayBoundedCubic` (`iroh` P2P) + `UnifiedRateController` + GCC + **0-RTT Reed-Solomon FEC** + 스무스 Pacer + IPv6 듀얼 스택, RFC 9000 **`1200 B` 터널 하한 고정**)이 0 ms 만에 손실 패킷을 로컬 복원합니다.
+- **지연 없는 즉시 패킷 복구** — 다른 도구는 패킷이 손실되면 재전송을 기다리며 슬라이드쇼처럼 멈추지만, Vela는 0 ms 로컬 복구(0-RTT 오류 정정)로 대륙 간 회선에서도 매끄럽고 스크롤을 멈추자마자 글자가 선명해집니다.
+- **메인 화면 꺼짐 없는 120Hz 가상 보조 디스플레이** — USB-C나 Wi-Fi에서 네이티브 120Hz 저지연으로 동작하며, 스마트폰·태블릿 비율에 맞춰 자동 생성되고 회전 시에도 꺼지지 않으며 연결 종료 시 창이 원래 화면으로 복귀합니다.
+- **모바일·태블릿 전용 조작 경험** — Mac급 멀티핑거 터치패드 제스처, 클립보드를 건드리지 않는 한글/중국어·음성 직접 입력, 듀얼 진동 게임패드, 지문/얼굴 인식 원격 PC 잠금 해제.
+- **마우스를 빼앗지 않는 오픈소스 AI 원격 제어** — Antigravity / Claude Code / Codex를 한 문장으로 연결하세요. 격리된 가상 화면에서 먼저 작업하며 읽기 전용 안내 오버레이, 비밀번호 하드웨어 차단, 더블 `Esc` 즉시 정지를 제공합니다.
+
+---
+
+## 검증된 벤치마크
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/benchmark-template-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/benchmark-template-light.svg" />
+  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Vela v0.8 벤치마크: 240ms + 2% 손실 WAN 비교 및 검증 지표" />
+</picture>
+</div>
+
+<br />
+
+### Vela v0.8 검증 실측 결과
+
+[`scripts/run-vela-rtc-rdbench.py`](../../scripts/run-vela-rtc-rdbench.py) 및 공개 GitHub Actions [`soak.yml` Run `50453302776`](https://github.com/Surfire/Vela/actions/runs/50453302776)으로 재현할 수 있습니다.
+
+| 시나리오 | 검증 결과 | 비고 |
+| :--- | :--- | :--- |
+| **LAN 120Hz (`lan_120`) / USB-C 90s 소크** | **119.77 fps** / **120.0 fps** | 0% 미복구 · 47.3 Mbps · 최대 간격 11.8 ms · `0.69–0.81 ms` RTT |
+| **LAN 60Hz (`lan_60`)** | **59.95 fps** | 0% 드롭 |
+| **지역 WAN (`150ms + 1% 손실`)** | **57.18 fps** | 0 미복구 프레임 |
+| **대륙 간 WAN (`240ms + 2% 손실`)** | **56.27 fps** | 0 미복구 프레임 |
+| **대륙 간 WAN (`240ms + 3% 손실`)** | **54.45 fps** | 0 미복구 프레임 |
+| **실제 중국↔LA Telecom IPv6** (~298–310ms RTT + 통신사 제한, 3.5 Mbps 720p60) | **47.81 fps** (기존 6.33 fps 대비 **7.6×**) | **157.8 ms** p50 지연 (32,044 ms 대비 **203×** 단축) |
+| **클라우드 60s 5.11% 손실 + 40–80ms 지터 소크** | **2/2 PASS** | 3,272 프레임 · 최대 간격 `303.1 ms` (Run `50453302776`) |
+
+### 공개 참고 비교 (`240ms + 2% 손실` 대륙 간 WAN)
+
+| 도구 | 출력 FPS (`240ms + 2%`) | 비고 |
+| :--- | :---: | :--- |
+| **Vela v0.8 (`vela-rtc`, Chaos Proxy\*)** | **56.27 fps** | 0 미복구 · 실제 중국↔LA IPv6 **47.81 fps** & USB/LAN **120.0 fps** |
+| **TailRemote v2.1†** | **53.2 fps** | LAN 56.1 fps (6.5% 드롭) |
+| **Moonlight + Sunshine†** | **49.3 fps** | 공개 `rd-bench` |
+| **Parsec†** | **45.8 fps** | 11회 심각한 멈춤 |
+| **RustDesk†** | **33.0 fps** | 공개 `rd-bench` |
+| **Windows RDP†** | **21.0 fps** | 공개 `rd-bench` |
+| **AnyDesk / TeamViewer / Chrome RD†** | **11–13 fps** | 손실 시 슬라이드쇼화 |
+
+> **측정 방법 투명 공개:**  
+> **\*** Vela `56.27 fps`(`240ms / 2%`) 및 `119.77 fps`(LAN)는 오픈소스 Chaos Proxy([`scripts/run-vela-rtc-rdbench.py`](../../scripts/run-vela-rtc-rdbench.py))를 통한 실제 암호화 QUIC + H.264 측정치이며, `47.81 fps`는 실제 ~300ms 중국↔로스앤젤레스 Telecom IPv6 측정치입니다.  
+> **†** 경쟁사 수치는 투명한 참고를 위해 TailRemote의 공개 `rd-bench` 실화면 캡처 결과를 인용했습니다. 동일 기기·동일 네트워크 무편집 비교 영상은 `v0.8.0-rc.2+`로 촬영 중입니다.
+
+---
+
+## 실사용 비교
+
+| 중요 항목 | **Vela v0.8** | TailRemote v2.1 | Parsec / Moonlight | RustDesk / AnyDesk / TeamViewer / RDP |
+| :--- | :---: | :---: | :---: | :---: |
+| **약한 네트워크 & 패킷 손실** | 0 ms 로컬 복구 (**56.27 fps** @ 240ms/2%) | 53.2 fps (0-RTT FEC 없음) | 45.8–49.3 fps (Parsec 11회 멈춤) | 11–33 fps (슬라이드쇼화) |
+| **VPN 없는 원격 연결** | VPN 불필요 · P2P & IPv6 내장, 계정 없음 | Tailscale / VPN 필수 | Moonlight는 VPN/포트, Parsec은 클라우드 | 클라우드 릴레이·계정·자체 서버 |
+| **블랙 스크린 없는 보조 화면** | 기기 비율 자동 일치, 메인 유지, 자동 복귀 | 헤드리스 macOS 전용 | 블랙 스크린·비율 오차 (Parsec 유료 Warp) | 기본 적응형 가상 화면 없음 |
+| **120Hz 유선 USB-C** | 자동 우선 (**120.0 fps**) | 없음 | 자동 우선 없음 | 없음 |
+| **모바일 입력 & 터치** | Mac 제스처, 직접 입력/음성, 듀얼 진동, 지문 해제 | 브라우저 전용 | 모바일 입력 불편 | 축소된 데스크톱 UI, 진동 없음 |
+| **오픈소스 AI 원격 제어** | 내장 CLI + MCP, 가상 화면 샌드박스, 더블 `Esc` | 설치 스크립트만 | 없음 | 없음 |
+| **비용·개인정보** | 무료 · AGPL-3.0 + MIT 프로토콜 · 텔레메트리 없음 | 무료 · AGPL-3.0 | Moonlight GPL · Parsec 유료 플랜 | 계정 제한·구독·유료 라이선스 |
+
+- **현재 제한 사항**: iOS/iPadOS 뷰어와 Linux 호스트는 아직 지원하지 않습니다. Windows 가상 디스플레이에는 무료 오픈소스 [MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) / SudoVDA, 게임패드 진동에는 `ViGEmBus`가 필요합니다.
 
 ---
 
@@ -56,22 +115,19 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 모든 릴리스는 `SHA256SUMS.txt` 및 Ed25519 서명 업데이트 매니페스트(`*.json.sig`)를 포함합니다.
 
-| 플랫폼 | 요구 사양 | **`v0.8.0-rc.1` 프리릴리스** *(배포 중 — `vela-rtc` & `vela` CLI/MCP 포함)* | **Stable GA 채널** *(Pre-GA 404 방지 링크)* |
+| 플랫폼 | 요구 사양 | **`v0.8.0-rc.1` 프리릴리스** *(배포 중)* | **Stable GA 채널** *(Pre-GA 404 방지)* |
 | :--- | :--- | :--- | :--- |
 | **macOS** (Host + Desktop Viewer + `vela` CLI) | macOS 15.0+ (Apple Silicon) | [`Vela-macos-arm64.dmg`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-macos-arm64.dmg) · [`.zip`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-macos-arm64.zip) | `brew install --cask --no-quarantine surfire/tap/vela`<br />[`Latest Stable (.dmg)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg) |
 | **Windows** (Host + Desktop Viewer) | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.0-rc.1-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-0.8.0-rc.1-win64-setup.exe) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-windows-x64-portable.zip) | [`Latest Stable 페이지`](https://github.com/Surfire/Vela/releases/latest) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
 | **Android** (스마트폰 / 태블릿 / 폴더블) | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-android-arm64.apk) | [`Latest Stable (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
 
-> **macOS Gatekeeper 및 권한 유지 안내**:  
-> 커뮤니티 macOS 빌드는 Ad-hoc 서명되어 있습니다. `.dmg`에서 `/Applications`로 복사한 뒤 최초 실행 전 한 번 실행하세요:
-> ```sh
-> xattr -dr com.apple.quarantine /Applications/VelaHost.app
-> ```
-> 앱 내 업데이트 후에도 화면 기록 및 손쉬운 사용 권한을 유지하려면 `./scripts/setup-local-signing.sh`를 한 번 실행해 로컬 영구 서명 인증서를 생성하세요.
+> **macOS Gatekeeper 및 권한 유지**: 수동 DMG 설치 후 `xattr -dr com.apple.quarantine /Applications/VelaHost.app`을 한 번 실행하세요. `./scripts/setup-local-signing.sh`를 한 번 실행하면 업데이트 후에도 권한을 유지할 수 있습니다.
 
 ---
 
-## 아키텍처: `vela-rtc`, Zero-VPN 전송 및 오픈소스 Remote Computer Use
+## 내부 구조
+
+상세 설계는 [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md)에서 확인할 수 있습니다.
 
 <div align="center">
 <picture>
@@ -83,47 +139,16 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 <br />
 
-- **순수 Rust `vela-rtc` 적응형 미디어 엔진**: `DelayBoundedBbr` (Direct QUIC) / `P2pDelayBoundedCubic` (`iroh` P2P) + `UnifiedRateController` + GCC + **0-RTT Reed-Solomon FEC** + 스무스 마이크로버스트 Pacer + **IPv6 듀얼 스택**. RFC 9000 **`1200 B` 하한**으로 터널 멈춤을 방지하며 LAN/USB-C에서는 무부하 `StreamPerFrame`을 사용합니다.
-- **네이티브 120Hz 제로카피 및 메인 화면 유지 가상 디스플레이**: macOS `CGVirtualDisplay`(`60s` 클로즈드 GOP + 스크롤 정지 선명화), Windows 안정화 VDD + 10-bit HDR PQ, Android 제로 GC NDK + **`AdaptivePlayoutPacer`**(키보드·백그라운드 복귀·화면 회전 부드러운 복구).
-- **오픈소스 Remote Computer Use (`vela` CLI + stdio `vela mcp` + `SKILL.md`)**: 읽기 전용 시안 가이드 오버레이(**`vela guide`**), 80ms 서킷 브레이커 AX/UIA 시맨틱 레이어(비밀번호 필드 읽기 전면 차단), **3단계 비침투 액션 래더(L1 백그라운드 시맨틱 / L2 가상 디스플레이 샌드박스 / L3 기본 화면)**, 기본 `dry-run` 및 전역 **`Esc` 두 번 누르기 긴급 정지**.
-
----
-
-## 비교 및 현재 한계
-
-| 기능 | **Vela v0.8 (AGPL-3.0 + MIT 프로토콜)** | TailRemote v2.1 | Moonlight + Sunshine | Parsec | RustDesk | AnyDesk / TeamViewer |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **손실 WAN 복구** | **`vela-rtc`** (0-RTT RS FEC + GCC + Pacer) | 커스텀 C WebRTC | UDP RTP/FEC | 독점 BUD | TCP / UDP / 릴레이 | 독점 DeskRT |
-| **Zero-VPN 원격 접속** | 내장 `iroh` P2P + IPv6 듀얼 스택 | Tailscale 등 필요 | 수동 포트 / VPN | 클라우드 브로커 | 자체 호스트 / 릴레이 | 클라우드 릴레이 |
-| **메인 화면 유지 가상 디스플레이** | macOS 네이티브 + Win VDD (종료 시 자동 복귀) | 헤드리스 macOS | 서드파티 VDD | 유료 Warp | 제한적 | 없음 |
-| **USB-C 유선 저지연** | 자동 우선 (`adb reverse`) | 없음 | 수동 테더링 | 없음 | 없음 | 없음 |
-| **120Hz 모바일 + 진동** | Android NDK + `AdaptivePlayoutPacer` + 진동 | 브라우저 전용 | 네이티브 + 진동 | Android Beta | 네이티브 (진동 없음) | 네이티브 |
-| **Agent CLI / MCP 샌드박스** | `vela` CLI + `mcp` + `vela guide` + L1/L2/L3 | `SKILL.md` 전용 | 없음 | 없음 | 없음 | 없음 |
-| **iOS / iPadOS 뷰어** | **미지원** | 모든 브라우저 | 지원 | 없음 | 지원 | 지원 |
-
-- **현재 제한 사항**: iOS/iPadOS 뷰어와 Linux 호스트는 아직 지원하지 않습니다. Windows 가상 디스플레이에는 무료 오픈소스 MTT VDD / SudoVDA, 게임패드 진동에는 `ViGEmBus`가 필요합니다.
-
----
-
-## 실측 벤치마크 (`rd-bench`)
-
-동일 조건 비교 원칙에 따라 사전 인코딩 전송 시뮬레이션이나 임의 수치는 타 앱 비교표에 혼용하지 않습니다. 미수정 [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark)를 사용한 동일 하드웨어·동일 네트워크 실화면 캡처(**Vela v0.8** vs **TailRemote v2.1**, **Moonlight**, **Parsec**, **RustDesk**, **AnyDesk**)가 현재 진행 중이며, 완료 시 40 Mbps 원본 녹화, 전체 재현 명령어 및 `SHA256SUMS.txt`와 함께 공개할 예정입니다.
-
-<!-- UPCOMING_RDBENCH_SVG_SLOT: 실측 결과 공개 후 docs/assets/benchmark-template-{dark,light}.svg 복원
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/benchmark-template-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/benchmark-template-light.svg" />
-  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Vela v0.8 기능 비교 및 rd-bench 슬롯" />
-</picture>
-</div>
--->
+- **순수 Rust `vela-rtc` 전송·혼잡 제어**: **`DelayBoundedBbr`**(Direct QUIC `quinn`) / **`P2pDelayBoundedCubic`**(`iroh` P2P) + **`UnifiedRateController`** + 폐루프 **GCC** + **0-RTT Reed-Solomon FEC** + **`2.0 ms` Micro-Burst Pacer** + **IPv6 듀얼 스택** + RFC 9000 **`1200 B` 하한**(PMTUD 끔). LAN/USB-C에서는 **`StreamPerFrame`**을 유지합니다.
+- **120Hz 제로카피 & 가상 디스플레이**: macOS **`CGVirtualDisplay`**(`60s` closed-GOP + 스크롤 정지 선명화), Windows 안정화 VDD + 10-bit HDR PQ(BT.2020), Android 제로 GC NDK **`AMediaCodec`** + **`AdaptivePlayoutPacer`** + `libaaudio.so`.
+- **입력 엔진·주변기기·생체 인증 볼트**: Touchpad Gestures 2.0, **`rolling-sentinel`** CJK/음성 IME, 듀얼 진동 컨트롤러(Windows `ViGEmBus`), **`AndroidKeyStore`** + **`BiometricPrompt`** 잠금 해제.
+- **오픈소스 Remote Computer Use (`vela` CLI + stdio `vela mcp` + `SKILL.md`)**: 읽기 전용 시안 오버레이(**`vela guide`**), **`80ms` 서킷 브레이커 AX/UIA 시맨틱 트리**(비밀번호 읽기 차단), **3단계 액션 래더(L1 백그라운드 / L2 가상 화면 샌드박스 / L3 기본 화면)**, 기본 **`dry-run`**, 전역 **더블 `Esc` 긴급 정지**.
 
 ---
 
 ## Vela Pro Live *(선택형 상용 컴패니언 · 프리뷰)*
 
-`Surfire/Vela`는 120Hz 가상 디스플레이, 순수 Rust `vela-rtc`, Zero-VPN 전송, `vela` CLI/MCP 기반을 모두 오픈소스로 제공합니다. Apple Silicon 로컬(또는 BYOK) 실시간 음성+비전 데스크톱 코파일럿(macOS 노치 HUD 등)에 관심이 있다면 [Vela 웹사이트](https://surfire.github.io/Vela/)의 **Vela Pro Live** 프리뷰를 확인하세요 *(사전 안내는 웹사이트에서 추후 공개됩니다)*.
+`Surfire/Vela`는 120Hz 보조 화면, `vela-rtc`, Zero-VPN 전송, `vela` CLI/MCP 기반을 모두 오픈소스로 제공합니다. Apple Silicon 로컬(또는 BYOK) 실시간 음성+비전 코파일럿은 [Vela 웹사이트](https://surfire.github.io/Vela/)에서 추후 공개됩니다.
 
 ---
 
@@ -135,6 +160,6 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 ## 라이선스 및 상표권
 
-- **코어 엔진 및 앱 (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (독점 임베딩·상용 재배포를 위한 **상용 듀얼 라이선스** 제공).
-- **프로토콜·스킬·문서**: `vela-protocol`, `SKILL.md`, 문서는 **MIT License**를 유지하며 `v0.1–v0.7.x` 이전 버전도 영구적으로 **MIT License**입니다.
+- **코어 엔진 및 앱 (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (**상용 듀얼 라이선스** 제공).
+- **프로토콜·스킬·문서**: `vela-protocol`, `SKILL.md`, 문서 및 `v0.1–v0.7.x` 이전 버전은 영구적으로 **MIT License**입니다.
 - **상표권 고지**: 라이선스는 소스 코드에만 적용되며 "Vela" 명칭과 공식 로고 자산은 공식 릴리스 전용입니다.

@@ -6,11 +6,11 @@
 
 # Vela
 
-**Convierte tu tablet o teléfono Android en un segundo monitor de 120 Hz sin apagar la pantalla principal y en un escritorio remoto sin VPN para macOS y Windows.**
+**El segundo monitor de 120 Hz y escritorio remoto sin VPN que sigue fluido incluso en malas redes.**
 
-*Motor Rust puro `vela-rtc` (`DelayBoundedBbr` (Direct QUIC) / `P2pDelayBoundedCubic` (`iroh` P2P) + `UnifiedRateController` + GCC + FEC Reed-Solomon 0-RTT + Pacer suave + IPv6 doble pila) · 120 Hz nativo sin copias en LAN / USB-C · Pantalla virtual sin apagón · `AdaptivePlayoutPacer` · `vela` CLI / MCP open source (`vela guide` + escalera de acción L1/L2/L3)*
+*Sin cuentas, sin suscripciones, sin pantallas negras. Convierte cualquier teléfono, tablet o portátil en una pantalla nativa por USB-C, Wi-Fi o internet — con control remoto por IA open source que trabaja en una pantalla virtual sin robarte el ratón.*
 
-**[Sitio Web](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)** &nbsp;·&nbsp; **[Benchmarks](#benchmarks-reales-rd-bench)** &nbsp;·&nbsp; **[Arquitectura](../../docs/ARCHITECTURE.md)**
+**[Sitio Web](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[Benchmarks](#benchmarks-verificados)** &nbsp;·&nbsp; **[Inicio rápido](#inicio-rápido)** &nbsp;·&nbsp; **[Bajo el capó](#bajo-el-capó)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)**
 
 <p>
   <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1"><img src="https://img.shields.io/github/v/release/Surfire/Vela?include_prereleases&style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
@@ -32,15 +32,74 @@
 <a href="README.pt-BR.md">Português</a>
 </sub>
 
-<!-- UPCOMING_DEMO_20S_SLOT: Video demo de 20 s en hardware real (docs/assets/demo-20s.mp4). Corte 1: pantalla dividida en el mismo Mac y WAN con pérdida de paquetes (fluidez FEC Reed-Solomon 0-RTT + texto nítido al detener el desplazamiento). Corte 2: pantalla virtual 120 Hz sin apagón, rotación fluida, toque nativo, desbloqueo biométrico y avance de 4 s de Vela Pro Live. -->
-
 </div>
 
 <br />
 
-> La mayoría de las herramientas de escritorio remoto obligan a elegir: congelarse 240 ms cada vez que se pierde un paquete UDP intercontinental, apagar el monitor principal al extender a una tablet o configurar una VPN obligatoria.
->
-> **Vela es una suite nativa en Rust sin cuentas, sin telemetría y sin VPN obligatoria.** En LAN y USB-C funciona hasta a 120 Hz sin copias manteniendo encendida tu pantalla principal; en redes 5G y WAN con pérdida, **`vela-rtc`** (`DelayBoundedBbr` (Direct QUIC) / `P2pDelayBoundedCubic` (`iroh` P2P) + `UnifiedRateController` + GCC + **FEC Reed-Solomon 0-RTT** + Pacer suave + IPv6 doble pila, piso RFC 9000 **`1200 B`**) reconstruye localmente los paquetes perdidos en 0 ms.
+- **Recuperación instantánea sin esperas** — Otras herramientas se congelan al perder un paquete. Vela lo reconstruye localmente en 0 ms (corrección 0-RTT), manteniendo fluidos los enlaces intercontinentales y dejando el texto nítido al instante.
+- **Segundo monitor 120 Hz sin pantalla negra** — 120 Hz nativos por USB-C o Wi-Fi. Crea una pantalla virtual ajustada a la proporción de tu móvil o tablet, rota sin apagarse y devuelve todas las ventanas al desconectar.
+- **Diseñado para móviles y tablets** — Gestos multitáctiles estilo Mac, escritura directa y voz sin ensuciar el portapapeles, mandos con doble vibración y desbloqueo por huella o rostro.
+- **Control remoto IA open source sin robar el ratón** — Conecta Antigravity, Claude Code o Codex en una frase. La IA trabaja en una pantalla virtual aislada, bloquea contraseñas por hardware y se detiene al instante con doble `Esc`.
+
+---
+
+## Benchmarks verificados
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/benchmark-template-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/benchmark-template-light.svg" />
+  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Benchmarks Vela v0.8: comparativa 240ms + 2% pérdida y perfiles verificados" />
+</picture>
+</div>
+
+<br />
+
+### Mediciones verificadas de Vela v0.8
+
+Reproducibles con [`scripts/run-vela-rtc-rdbench.py`](../../scripts/run-vela-rtc-rdbench.py) y la ejecución pública GitHub Actions [`soak.yml` Run `50453302776`](https://github.com/Surfire/Vela/actions/runs/50453302776).
+
+| Escenario | Resultado verificado | Notas |
+| :--- | :--- | :--- |
+| **LAN 120Hz (`lan_120`) / USB-C 90s Soak** | **119.77 fps** / **120.0 fps** | 0% no recuperado · 47.3 Mbps · brecha máx 11.8 ms · `0.69–0.81 ms` RTT |
+| **LAN 60Hz (`lan_60`)** | **59.95 fps** | 0% caída |
+| **WAN regional (`150ms + 1% pérdida`)** | **57.18 fps** | 0 frames sin recuperar |
+| **WAN intercontinental (`240ms + 2% pérdida`)** | **56.27 fps** | 0 frames sin recuperar |
+| **WAN intercontinental (`240ms + 3% pérdida`)** | **54.45 fps** | 0 frames sin recuperar |
+| **Enlace real China↔LA Telecom IPv6** (~298–310ms RTT + limitación, 3.5 Mbps 720p60) | **47.81 fps** (**7,6×** vs 6.33 fps) | **157.8 ms** latencia p50 (**203×** menor que 32,044 ms) |
+| **Cloud 60s 5.11% pérdida + jitter 40–80ms** | **2/2 PASS** | 3,272 frames · brecha máx `303.1 ms` (Run `50453302776`) |
+
+### Referencia comparativa (`240ms + 2% pérdida` WAN intercontinental)
+
+| Herramienta | FPS entregados (`240ms + 2%`) | Notas |
+| :--- | :---: | :--- |
+| **Vela v0.8 (`vela-rtc`, Chaos Proxy\*)** | **56.27 fps** | 0 sin recuperar · más **47.81 fps** China↔LA IPv6 y **120.0 fps** USB/LAN |
+| **TailRemote v2.1†** | **53.2 fps** | 56.1 fps LAN (6.5% caída) |
+| **Moonlight + Sunshine†** | **49.3 fps** | `rd-bench` publicado |
+| **Parsec†** | **45.8 fps** | 11 congelaciones graves |
+| **RustDesk†** | **33.0 fps** | `rd-bench` publicado |
+| **Windows RDP†** | **21.0 fps** | `rd-bench` publicado |
+| **AnyDesk / TeamViewer / Chrome RD†** | **11–13 fps** | Presentación de diapositivas |
+
+> **Transparencia metodológica:**  
+> **\*** Vela `56.27 fps` (`240ms / 2%`) y `119.77 fps` (LAN) se miden con QUIC cifrado real + H.264 mediante nuestro Chaos Proxy open source ([`scripts/run-vela-rtc-rdbench.py`](../../scripts/run-vela-rtc-rdbench.py)); `47.81 fps` en un enlace real Telecom IPv6 ~300ms China↔LA.  
+> **†** Las cifras de competidores se citan de las capturas reales `rd-bench` publicadas por TailRemote. Un vídeo comparativo sin cortes en la misma máquina se está grabando con `v0.8.0-rc.2+`.
+
+---
+
+## Comparativa en el día a día
+
+| Qué importa | **Vela v0.8** | TailRemote v2.1 | Parsec / Moonlight | RustDesk / AnyDesk / TeamViewer / RDP |
+| :--- | :---: | :---: | :---: | :---: |
+| **Redes malas y pérdida** | Reparación local 0 ms (**56.27 fps** @ 240ms/2%) | 53.2 fps (sin FEC 0-RTT) | 45.8–49.3 fps (Parsec: 11 freezes) | 11–33 fps (diapositivas) |
+| **Conexión sin VPN** | Sin VPN · P2P e IPv6 integrados, sin cuenta | Requiere Tailscale / VPN | Moonlight: VPN/puertos; Parsec: nube | Relays en nube, cuentas o autoalojado |
+| **Segunda pantalla sin apagón** | Proporción exacta, monitor principal encendido, retorno auto | Solo macOS headless | Apagones / proporción errónea (Warp pago) | Sin pantalla virtual adaptativa |
+| **USB-C cableado 120 Hz** | Prioridad auto (**120.0 fps**) | No | Sin prioridad USB-C auto | No |
+| **Escritura y tacto móvil** | Gestos Mac, escritura directa, vibración, huella | Solo navegador | Entrada móvil incómoda | UI de escritorio reducida, sin vibración |
+| **Control IA open source** | CLI + MCP integrados, sandbox virtual, doble `Esc` | Solo script de instalación | No | No |
+| **Precio y privacidad** | Gratis · AGPL-3.0 + MIT · cero telemetría | Gratis · AGPL-3.0 | Moonlight GPL · Parsec freemium | Cuentas, suscripciones o muros de pago |
+
+- **Limitaciones honestas**: aún no hay visor iOS/iPadOS ni host Linux; en Windows la pantalla virtual usa [MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) / SudoVDA (open source gratuito) y la vibración `ViGEmBus`.
 
 ---
 
@@ -54,24 +113,21 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 ### Descargas (canales anti-404)
 
-Todas las versiones incluyen `SHA256SUMS.txt` y manifiestos de actualización firmados con Ed25519 (`*.json.sig`).
+Todas las versiones incluyen `SHA256SUMS.txt` y manifiestos firmados con Ed25519 (`*.json.sig`).
 
-| Plataforma | Requisitos | **Prelanzamiento `v0.8.0-rc.1`** *(disponible — incluye `vela-rtc` y `vela` CLI/MCP)* | **Canal Stable GA** *(enlaces seguros pre-GA)* |
+| Plataforma | Requisitos | **Prelanzamiento `v0.8.0-rc.1`** *(disponible)* | **Canal Stable GA** *(seguro pre-GA)* |
 | :--- | :--- | :--- | :--- |
 | **macOS** (Host + Viewer + `vela` CLI) | macOS 15.0+ (Apple Silicon) | [`Vela-macos-arm64.dmg`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-macos-arm64.dmg) · [`.zip`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-macos-arm64.zip) | `brew install --cask --no-quarantine surfire/tap/vela`<br />[`Latest Stable (.dmg)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg) |
 | **Windows** (Host + Viewer) | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.0-rc.1-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-0.8.0-rc.1-win64-setup.exe) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-windows-x64-portable.zip) | [`Página Latest Stable`](https://github.com/Surfire/Vela/releases/latest) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
 | **Android** (Teléfono / Tablet / Plegable) | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-android-arm64.apk) | [`Latest Stable (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
 
-> **Gatekeeper de macOS y persistencia de permisos**:  
-> Las compilaciones comunitarias de macOS usan firma ad-hoc. Tras arrastrar `VelaHost.app` a `/Applications`, ejecuta una sola vez:
-> ```sh
-> xattr -dr com.apple.quarantine /Applications/VelaHost.app
-> ```
-> Para conservar los permisos de Grabación de Pantalla y Accesibilidad entre actualizaciones, ejecuta una vez `./scripts/setup-local-signing.sh`.
+> **Gatekeeper de macOS y permisos**: tras copiar desde DMG manual, ejecuta una vez `xattr -dr com.apple.quarantine /Applications/VelaHost.app`. `./scripts/setup-local-signing.sh` conserva permisos entre actualizaciones.
 
 ---
 
-## Arquitectura: `vela-rtc`, transporte sin VPN y Remote Computer Use open source
+## Bajo el capó
+
+Detalles técnicos completos en [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md).
 
 <div align="center">
 <picture>
@@ -83,47 +139,16 @@ Todas las versiones incluyen `SHA256SUMS.txt` y manifiestos de actualización fi
 
 <br />
 
-- **Motor `vela-rtc` en Rust puro**: `DelayBoundedBbr` (Direct QUIC) / `P2pDelayBoundedCubic` (`iroh` P2P) + `UnifiedRateController` + GCC + **FEC Reed-Solomon 0-RTT** + Pacer suave + **IPv6 doble pila** + piso RFC 9000 `1200 B` (PMTUD desactivado), manteniendo `StreamPerFrame` sin sobrecarga en LAN/USB-C.
-- **120 Hz sin copias y pantalla virtual sin apagón**: macOS `CGVirtualDisplay` (`60s` closed-GOP + nitidez tras detener el scroll), Windows VDD estabilizado + HDR PQ 10-bit, Android NDK sin GC + **`AdaptivePlayoutPacer`** (rotación fluida, reanudación instantánea, mandos con doble vibración y desbloqueo biométrico).
-- **Remote Computer Use open source (`vela` CLI + stdio `vela mcp` + `SKILL.md`)**: superposición cian de solo lectura (**`vela guide`**), árbol AX/UIA con corte de 80 ms (cero lectura de contraseñas), **escalera no intrusiva de 3 niveles (L1 semántico en segundo plano / L2 sandbox de pantalla virtual / L3 pantalla principal)**, `dry-run` por defecto y parada de emergencia **doble `Esc`**.
-
----
-
-## Comparativa y limitaciones actuales
-
-| Capacidad | **Vela v0.8 (AGPL-3.0 + Protocolo MIT)** | TailRemote v2.1 | Moonlight + Sunshine | Parsec | RustDesk | AnyDesk / TeamViewer |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Recuperación WAN con pérdida** | **`vela-rtc`** (FEC RS 0-RTT + GCC + Pacer) | WebRTC C propio | UDP RTP/FEC | BUD propietario | TCP / UDP / Relay | DeskRT propietario |
-| **Acceso remoto sin VPN** | `iroh` P2P integrado + IPv6 doble pila | Requiere Tailscale | Manual / VPN | Broker en nube | Autoalojado / Relay | Relay en nube |
-| **Pantalla virtual sin apagón** | macOS nativo + Win VDD (retorno auto) | macOS headless | VDD externo | Pago (Warp) | Limitado | No |
-| **Modo cableado USB-C** | Prioridad auto (`adb reverse`) | No | Manual | No | No | No |
-| **Móvil 120 Hz + vibración** | Android NDK + `AdaptivePlayoutPacer` + vibración | Solo navegador | Nativo + vibración | Android beta | Nativo (sin vibración) | Nativo |
-| **Sandbox Agent CLI / MCP** | `vela` CLI + `mcp` + `vela guide` + L1/L2/L3 | Solo `SKILL.md` | No | No | No | No |
-| **Cliente iOS / iPadOS** | **Aún no** | Cualquier navegador | Sí | No | Sí | Sí |
-
-- **Limitaciones actuales**: todavía no hay visor iOS/iPadOS ni host Linux; en Windows la pantalla virtual usa MTT VDD / SudoVDA (gratuito open source) y la vibración de mandos `ViGEmBus`.
-
----
-
-## Benchmarks reales (`rd-bench`)
-
-Seguimos una regla estricta de **misma metodología**: nunca mezclamos simulaciones de transporte pre-codificadas ni cifras fabricadas en tablas comparativas entre aplicaciones. Actualmente estamos capturando las pruebas reales en el mismo hardware y la misma red con [`LewisOrton/remote-desktop-benchmark`](https://github.com/LewisOrton/remote-desktop-benchmark) sin modificar (**Vela v0.8** frente a **TailRemote v2.1**, **Moonlight**, **Parsec**, **RustDesk** y **AnyDesk**), y se publicarán con las grabaciones sin comprimir a 40 Mbps, comandos completos de reproducción y `SHA256SUMS.txt`.
-
-<!-- UPCOMING_RDBENCH_SVG_SLOT: Restaurar docs/assets/benchmark-template-{dark,light}.svg al publicar las capturas reales
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/benchmark-template-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/benchmark-template-light.svg" />
-  <img src="../../docs/assets/benchmark-template-dark.svg" width="900" alt="Comparativa Vela v0.8 y espacios rd-bench" />
-</picture>
-</div>
--->
+- **Motor `vela-rtc` en Rust puro**: **`DelayBoundedBbr`** (Direct QUIC `quinn`) / **`P2pDelayBoundedCubic`** (`iroh` P2P) + **`UnifiedRateController`** + **GCC** + **FEC Reed-Solomon 0-RTT** + **`2.0 ms` Micro-Burst Pacer** + **IPv6 doble pila** + piso RFC 9000 **`1200 B`** (PMTUD desactivado); **`StreamPerFrame`** en LAN/USB-C.
+- **120 Hz sin copias y pantallas virtuales**: macOS **`CGVirtualDisplay`** (`60s` closed-GOP + nitidez tras detener scroll), Windows VDD + HDR PQ 10-bit (BT.2020), Android NDK sin GC **`AMediaCodec`** + **`AdaptivePlayoutPacer`** + `libaaudio.so`.
+- **Entrada, periféricos y bóveda biométrica**: Touchpad Gestures 2.0, **`rolling-sentinel`** CJK/voz, mandos con doble vibración (`ViGEmBus`), **`AndroidKeyStore`** + **`BiometricPrompt`**.
+- **Remote Computer Use open source (`vela` CLI + stdio `vela mcp` + `SKILL.md`)**: superposición cian de solo lectura (**`vela guide`**), árbol AX/UIA con corte **`80ms`** (cero lectura de contraseñas), **escalera de acción de 3 niveles (L1/L2/L3)**, **`dry-run`** por defecto y **doble `Esc`** de emergencia.
 
 ---
 
 ## Vela Pro Live *(Acompañante comercial opcional · Avance)*
 
-`Surfire/Vela` incluye toda la base open source (120 Hz, `vela-rtc`, transporte sin VPN, `vela` CLI/MCP). Si buscas un copiloto de voz y visión en tiempo real local en Apple Silicon (o BYOK) con HUD en el notch de macOS, sigue el avance de **Vela Pro Live** en [el sitio de Vela](https://surfire.github.io/Vela/) *(el acceso anticipado se publicará allí)*.
+`Surfire/Vela` incluye toda la base open source. El copiloto de voz y visión en tiempo real con HUD en el notch de macOS se anunciará por separado en [el sitio de Vela](https://surfire.github.io/Vela/).
 
 ---
 
@@ -135,6 +160,6 @@ Seguimos una regla estricta de **misma metodología**: nunca mezclamos simulacio
 
 ## Licencia y marca
 
-- **Motor principal y aplicaciones (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (con opción de **doble licencia comercial**).
-- **Protocolo, Skills y documentación**: `vela-protocol`, `SKILL.md` y la documentación permanecen bajo **licencia MIT**; las versiones históricas `v0.1–v0.7.x` permanecen permanentemente bajo **MIT**.
-- **Aviso de marca**: las licencias open source cubren únicamente el código fuente; el nombre «Vela» y los logotipos oficiales quedan reservados para lanzamientos oficiales.
+- **Motor principal y aplicaciones (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (opción de **doble licencia comercial**).
+- **Protocolo, Skills y documentación**: `vela-protocol`, `SKILL.md`, documentación y versiones `v0.1–v0.7.x` permanecen permanentemente bajo **MIT License**.
+- **Aviso de marca**: las licencias cubren solo el código; el nombre «Vela» y los logotipos oficiales quedan reservados para lanzamientos oficiales.
