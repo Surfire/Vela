@@ -4,6 +4,10 @@
 //! Runs ONLY while a connected client advertises `supports_client_cursor == true` and emits
 //! 0% idle network traffic when neither cursor position nor shape has changed.
 
+use crate::display::{
+    DisplayGeometrySnapshot, DisplayRectPx, SharedDisplayGeometry, screen_px_to_norm_rect,
+};
+use crate::lock_screen::DesktopCoordinator;
 use crate::png_util;
 use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,7 +92,8 @@ pub fn encode_rgba_png(rgba: &[u8], width: u16, height: u16) -> Option<Vec<u8>> 
     png_util::encode_rgba_to_png(rgba, u32::from(width), u32::from(height)).ok()
 }
 
-/// Normalizes a screen cursor coordinate against `monitor_bounds` `(left, top, width, height)`.
+/// Normalizes a screen cursor coordinate against `monitor_bounds` `(left, top, width, height)`
+/// using the unified physical pixel-center transform shared with `input.rs` and `input_worker.rs`.
 /// Returns `(visible_on_monitor, x_norm, y_norm)`.
 pub fn normalize_cursor_pos(
     pt_x: i32,
@@ -96,15 +101,11 @@ pub fn normalize_cursor_pos(
     cursor_showing: bool,
     monitor_bounds: (i32, i32, i32, i32),
 ) -> (bool, f32, f32) {
-    let (left, top, width, height) = monitor_bounds;
-    if !cursor_showing || width <= 0 || height <= 0 {
+    let rect = DisplayRectPx::from_tuple(monitor_bounds);
+    if !cursor_showing || !rect.contains(pt_x, pt_y) {
         return (false, 0.0, 0.0);
     }
-    if pt_x < left || pt_x >= left + width || pt_y < top || pt_y >= top + height {
-        return (false, 0.0, 0.0);
-    }
-    let xn = ((pt_x - left) as f32 / width as f32).clamp(0.0, 1.0);
-    let yn = ((pt_y - top) as f32 / height as f32).clamp(0.0, 1.0);
+    let (xn, yn) = screen_px_to_norm_rect(pt_x, pt_y, rect);
     (true, xn, yn)
 }
 
@@ -456,6 +457,22 @@ impl CursorNotifier {
     }
 }
 
+/// Normalizes a screen cursor coordinate against an immutable [`DisplayGeometrySnapshot`].
+pub fn normalize_cursor_pos_with_geometry(
+    pt_x: i32,
+    pt_y: i32,
+    cursor_showing: bool,
+    geometry: &DisplayGeometrySnapshot,
+) -> (bool, f32, f32) {
+    if !cursor_showing {
+        return (false, 0.0, 0.0);
+    }
+    match geometry.screen_px_to_norm(pt_x, pt_y) {
+        Some((xn, yn)) => (true, xn, yn),
+        None => (false, 0.0, 0.0),
+    }
+}
+
 /// Background 120Hz Win32 cursor separation tracker handle.
 /// Joins its background OS thread cleanly on [`Self::stop`] and [`Drop`].
 pub struct CursorTrackerController {
@@ -552,6 +569,56 @@ impl CursorTrackerController {
         }
     }
 
+    /// Starts polling the Win32 cursor at ~120Hz reading strictly from a shared immutable
+    /// [`SharedDisplayGeometry`] snapshot (zero per-poll Win32 monitor enumeration) and gated by
+    /// [`DesktopCoordinator`] epoch/freeze checks.
+    pub fn start_with_geometry<F>(
+        &self,
+        geometry: Arc<SharedDisplayGeometry>,
+        desktop_coordinator: Option<Arc<DesktopCoordinator>>,
+        on_update: F,
+    ) where
+        F: Fn(CursorUpdateHeader, Bytes) + Send + 'static,
+    {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut slot) = self.join_handle.lock()
+            && let Some(prev) = slot.take()
+        {
+            let _ = prev.join();
+        }
+        if let Ok(mut guard) = self.notify.0.lock() {
+            guard.pending = None;
+            guard.stopped = false;
+        }
+        let flag = Arc::clone(&self.running);
+        let notify = Arc::clone(&self.notify);
+        #[cfg(windows)]
+        {
+            let handle = std::thread::Builder::new()
+                .name("vela-win-cursor".to_string())
+                .spawn(move || {
+                    windows_impl::run_cursor_loop_with_geometry(
+                        &flag,
+                        &notify,
+                        geometry,
+                        desktop_coordinator,
+                        on_update,
+                    );
+                    flag.store(false, Ordering::SeqCst);
+                })
+                .ok();
+            if let Ok(mut slot) = self.join_handle.lock() {
+                *slot = handle;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (flag, notify, geometry, desktop_coordinator, on_update);
+        }
+    }
+
     /// Stops the background cursor tracker thread and joins it cleanly.
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
@@ -581,7 +648,10 @@ mod windows_impl {
         ACTIVE_POLL_INTERVAL, CursorEchoState, CursorNotifyState, CursorShapeMeta,
         MAX_CURSOR_DIMENSION, encode_rgba_png, fnv1a64, point_in_bounds, scale_rgba_cursor,
     };
+    use crate::display::SharedDisplayGeometry;
+    use crate::lock_screen::DesktopCoordinator;
     use bytes::Bytes;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::{Duration, Instant};
@@ -895,6 +965,142 @@ mod windows_impl {
             next_poll_at = Instant::now() + ACTIVE_POLL_INTERVAL;
         }
     }
+
+    pub fn run_cursor_loop_with_geometry<F>(
+        running: &AtomicBool,
+        notify: &(Mutex<CursorNotifyState>, Condvar),
+        geometry: Arc<SharedDisplayGeometry>,
+        desktop_coordinator: Option<Arc<DesktopCoordinator>>,
+        on_update: F,
+    ) where
+        F: Fn(CursorUpdateHeader, Bytes) + Send + 'static,
+    {
+        let mut last_desktop_attach = Instant::now();
+        let mut cached_shape: Option<CachedCursorShape> = None;
+        let mut echo_state = CursorEchoState::new();
+        let mut next_poll_at = Instant::now();
+
+        let is_system = crate::service::is_running_as_system();
+        let mut desktop_attached = if is_system {
+            crate::lock_screen::switch_current_thread_to_input_desktop_result().is_ok()
+        } else {
+            true
+        };
+
+        while running.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            let wait_for = next_poll_at.saturating_duration_since(now);
+            let pending_notify = {
+                let (lock, cvar) = notify;
+                let Ok(mut guard) = lock.lock() else {
+                    break;
+                };
+                if wait_for > Duration::ZERO && guard.pending.is_none() && !guard.stopped {
+                    let (g, _) = cvar
+                        .wait_timeout_while(guard, wait_for, |s| s.pending.is_none() && !s.stopped)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                }
+                if guard.stopped || !running.load(Ordering::Relaxed) {
+                    break;
+                }
+                guard.pending.take()
+            };
+
+            let captured_epoch = if let Some(ref coord) = desktop_coordinator {
+                if !coord.allows_cursor() {
+                    echo_state = CursorEchoState::new();
+                    next_poll_at = Instant::now() + Duration::from_millis(16);
+                    continue;
+                }
+                Some(coord.epoch())
+            } else {
+                None
+            };
+
+            let Some(active_geom) = geometry.load_active() else {
+                // Target display vanished -> pause cursor emission without falling back to primary.
+                echo_state = CursorEchoState::new();
+                next_poll_at = Instant::now() + Duration::from_millis(16);
+                continue;
+            };
+            let bounds = active_geom.capture_rect_px.to_tuple();
+
+            if let Some(pending) = pending_notify {
+                let shape_meta = cached_shape.as_ref().map(|s| &s.meta);
+                if let Some((hdr, png)) = echo_state.on_notify_pointer_moved(
+                    pending.target_px,
+                    pending.input_seq,
+                    pending.motion_at,
+                    bounds,
+                    shape_meta,
+                ) {
+                    let allowed = match (&desktop_coordinator, captured_epoch) {
+                        (Some(coord), Some(epoch)) => coord.can_publish_cursor(epoch),
+                        _ => true,
+                    };
+                    if allowed {
+                        on_update(hdr, png);
+                    }
+                }
+                next_poll_at = Instant::now() + ACTIVE_POLL_INTERVAL;
+                continue;
+            }
+
+            if is_system && !desktop_attached {
+                if last_desktop_attach.elapsed() >= Duration::from_millis(250) {
+                    desktop_attached =
+                        crate::lock_screen::switch_current_thread_to_input_desktop_result().is_ok();
+                    last_desktop_attach = Instant::now();
+                }
+                if !desktop_attached {
+                    next_poll_at = Instant::now() + Duration::from_millis(16);
+                    continue;
+                }
+            }
+
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+                if is_system && last_desktop_attach.elapsed() >= Duration::from_millis(250) {
+                    desktop_attached =
+                        crate::lock_screen::switch_current_thread_to_input_desktop_result().is_ok();
+                    last_desktop_attach = Instant::now();
+                }
+                next_poll_at = Instant::now() + Duration::from_millis(16);
+                continue;
+            }
+
+            let showing = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
+            let live_pos = (ci.ptScreenPos.x, ci.ptScreenPos.y);
+            if showing && point_in_bounds(live_pos, bounds) {
+                let raw_handle = ci.hCursor.0 as isize;
+                let needs_extract = cached_shape
+                    .as_ref()
+                    .map(|s| s.hcursor_raw != raw_handle)
+                    .unwrap_or(true);
+                if needs_extract && let Some(shape) = extract_cursor_shape(ci.hCursor) {
+                    cached_shape = Some(shape);
+                }
+            }
+
+            let shape_meta = cached_shape.as_ref().map(|s| &s.meta);
+            if let Some((hdr, png)) =
+                echo_state.on_poll_tick(live_pos, showing, Instant::now(), bounds, shape_meta)
+            {
+                let allowed = match (&desktop_coordinator, captured_epoch) {
+                    (Some(coord), Some(epoch)) => coord.can_publish_cursor(epoch),
+                    _ => true,
+                };
+                if allowed {
+                    on_update(hdr, png);
+                }
+            }
+            next_poll_at = Instant::now() + ACTIVE_POLL_INTERVAL;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -922,9 +1128,17 @@ mod tests {
 
     #[test]
     fn normalize_cursor_pos_clips_outside_target_monitor() {
+        let (vis, xn, yn) = normalize_cursor_pos(2000, 500, true, (1920, 0, 1920, 1080));
+        assert!(vis);
+        assert!((xn - (80.5 / 1920.0)).abs() < 1e-6);
+        assert!((yn - (500.5 / 1080.0)).abs() < 1e-6);
         assert_eq!(
-            normalize_cursor_pos(2000, 500, true, (1920, 0, 1920, 1080)),
-            (true, 80.0 / 1920.0, 500.0 / 1080.0)
+            crate::display::norm_to_screen_px_rect(
+                xn,
+                yn,
+                DisplayRectPx::from_tuple((1920, 0, 1920, 1080))
+            ),
+            (2000, 500)
         );
         assert_eq!(
             normalize_cursor_pos(100, 500, true, (1920, 0, 1920, 1080)),
@@ -971,8 +1185,16 @@ mod tests {
         assert!(echo.visible);
         assert!(echo.in_bounds);
         assert_eq!(echo.input_echo_seq, 7);
-        assert_eq!(echo.x_norm, 960.0 / 1920.0);
-        assert_eq!(echo.y_norm, 540.0 / 1080.0);
+        assert!((echo.x_norm - (960.5 / 1920.0)).abs() < 1e-6);
+        assert!((echo.y_norm - (540.5 / 1080.0)).abs() < 1e-6);
+        assert_eq!(
+            crate::display::norm_to_screen_px_rect(
+                echo.x_norm,
+                echo.y_norm,
+                DisplayRectPx::from_tuple(bounds)
+            ),
+            (960, 540)
+        );
         assert!(echo_png.is_empty());
 
         // Stale input_seq (6 < 7) must not regress last_applied_input_seq.
@@ -1024,8 +1246,8 @@ mod tests {
         assert!(settle.visible);
         assert!(settle.in_bounds);
         assert_eq!(settle.input_echo_seq, 7);
-        assert_eq!(settle.x_norm, 1000.0 / 1920.0);
-        assert_eq!(settle.y_norm, 540.0 / 1080.0);
+        assert!((settle.x_norm - (1000.5 / 1920.0)).abs() < 1e-6);
+        assert!((settle.y_norm - (540.5 / 1080.0)).abs() < 1e-6);
         assert!(settle_png.is_empty());
 
         // Subsequent idle tick still inside 40ms grace emits nothing (no duplicate settle flood).
@@ -1053,8 +1275,8 @@ mod tests {
             )
             .expect("live physical cursor move expected after grace expiry");
         assert_eq!(live.input_echo_seq, 7);
-        assert_eq!(live.x_norm, 1200.0 / 1920.0);
-        assert_eq!(live.y_norm, 600.0 / 1080.0);
+        assert!((live.x_norm - (1200.5 / 1920.0)).abs() < 1e-6);
+        assert!((live.y_norm - (600.5 / 1080.0)).abs() < 1e-6);
     }
 
     #[test]

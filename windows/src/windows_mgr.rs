@@ -794,29 +794,14 @@ impl WindowManager {
 
     /// Unconditionally evacuates all visible top-level user windows whose center currently lies
     /// inside `vdd_bounds` `(left, top, width, height)` onto `primary_work_area`
-    /// `(left, top, width, height)` (`rcWork`), preventing user-dragged or newly opened windows
-    /// from being stranded when the virtual display disconnects or detaches.
+    /// `(left, top, width, height)` (`rcWork`), after verifying HWND validity, owner PID != self,
+    /// and matching WTS session ID.
     pub fn evacuate_windows_from_monitor(
         &self,
         vdd_bounds: (i32, i32, i32, i32),
         primary_work_area: (i32, i32, i32, i32),
     ) -> usize {
-        if vdd_bounds.2 <= 0
-            || vdd_bounds.3 <= 0
-            || primary_work_area.2 <= 0
-            || primary_work_area.3 <= 0
-        {
-            return 0;
-        }
-        #[cfg(windows)]
-        {
-            windows_impl::evacuate_windows_from_monitor_win32(vdd_bounds, primary_work_area)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (vdd_bounds, primary_work_area);
-            0
-        }
+        evacuate_windows_from_monitor_verified(vdd_bounds, primary_work_area).0
     }
 
     /// Raises and activates `window_id`.
@@ -862,6 +847,76 @@ impl WindowManager {
             let _ = (max_width, max_height);
             Vec::new()
         }
+    }
+}
+
+/// Verifies that a window's owner PID and WTS session ID belong to the active interactive
+/// session (and never the Vela host process itself) before evacuating it across displays.
+pub fn should_evacuate_window_for_session(
+    window_pid: u32,
+    self_pid: u32,
+    window_session_id: Option<u32>,
+    expected_session_id: Option<u32>,
+) -> bool {
+    if window_pid == 0 || window_pid == self_pid {
+        return false;
+    }
+    if let Some(expected) = expected_session_id {
+        return window_session_id == Some(expected);
+    }
+    true
+}
+
+/// Verifies that a post-evacuation window rectangle no longer has its center stranded inside
+/// `vdd_bounds` and intersects `primary_work_area`.
+pub fn verify_window_evacuated_into_work_area(
+    actual_rect: (i32, i32, i32, i32),
+    vdd_bounds: (i32, i32, i32, i32),
+    primary_work_area: (i32, i32, i32, i32),
+) -> bool {
+    let (l, t, w, h) = actual_rect;
+    let cx = l.saturating_add(w.max(1) / 2);
+    let cy = t.saturating_add(h.max(1) / 2);
+    let (vl, vt, vw, vh) = vdd_bounds;
+    let still_on_vdd = vw > 0
+        && vh > 0
+        && cx >= vl
+        && cx < vl.saturating_add(vw)
+        && cy >= vt
+        && cy < vt.saturating_add(vh);
+    if still_on_vdd {
+        return false;
+    }
+    let (pl, pt, pw, ph) = primary_work_area;
+    pw > 0
+        && ph > 0
+        && l < pl.saturating_add(pw)
+        && l.saturating_add(w.max(1)) > pl
+        && t < pt.saturating_add(ph)
+        && t.saturating_add(h.max(1)) > pt
+}
+
+/// Evacuates verified top-level windows from `vdd_bounds` to `primary_work_area` (`rcWork`)
+/// using non-blocking Win32 calls, returning `(evacuated_count, all_verified_clear)`.
+pub fn evacuate_windows_from_monitor_verified(
+    vdd_bounds: (i32, i32, i32, i32),
+    primary_work_area: (i32, i32, i32, i32),
+) -> (usize, bool) {
+    if vdd_bounds.2 <= 0
+        || vdd_bounds.3 <= 0
+        || primary_work_area.2 <= 0
+        || primary_work_area.3 <= 0
+    {
+        return (0, true);
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::evacuate_windows_from_monitor_win32(vdd_bounds, primary_work_area)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (vdd_bounds, primary_work_area);
+        (0, true)
     }
 }
 
@@ -1774,9 +1829,12 @@ mod windows_impl {
     pub fn evacuate_windows_from_monitor_win32(
         vdd_bounds: (i32, i32, i32, i32),
         primary_work_area: (i32, i32, i32, i32),
-    ) -> usize {
+    ) -> (usize, bool) {
+        let self_pid = std::process::id();
+        let expected_sid = crate::service::current_windows_session_id();
         let windows = enumerate_user_windows(vdd_bounds);
         let mut evacuated = 0usize;
+        let mut all_verified = true;
 
         for win in windows {
             if !win.is_on_virtual_display {
@@ -1786,6 +1844,15 @@ mod windows_impl {
             if hwnd.0.is_null()
                 || unsafe { !IsWindow(Some(hwnd)).as_bool() }
                 || unsafe { IsIconic(hwnd).as_bool() }
+            {
+                continue;
+            }
+            let mut win_pid: u32 = 0;
+            unsafe {
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+            }
+            let win_sid = crate::service::process_session_id(win_pid);
+            if !super::should_evacuate_window_for_session(win_pid, self_pid, win_sid, expected_sid)
             {
                 continue;
             }
@@ -1820,7 +1887,7 @@ mod windows_impl {
             );
             let (new_l, new_t, new_w, new_h) = compute_evacuated_rect(win_rect, primary_work_area);
 
-            unsafe {
+            let moved_ok = unsafe {
                 // Use asynchronous cross-process window APIs (`ShowWindowAsync` + `SWP_ASYNCWINDOWPOS`)
                 // so a hung third-party UI thread can NEVER stall VDD teardown or SCM service stop!
                 if was_maximized {
@@ -1829,16 +1896,22 @@ mod windows_impl {
                 let async_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
                 // Apply twice so Per-Monitor-V2 DPI apps settle WM_DPICHANGED cleanly onto the
                 // primary monitor's work area.
-                let _ = SetWindowPos(hwnd, None, new_l, new_t, new_w, new_h, async_flags);
-                let _ = SetWindowPos(hwnd, None, new_l, new_t, new_w, new_h, async_flags);
+                let r1 = SetWindowPos(hwnd, None, new_l, new_t, new_w, new_h, async_flags).is_ok();
+                let r2 = SetWindowPos(hwnd, None, new_l, new_t, new_w, new_h, async_flags).is_ok();
                 if was_maximized {
                     let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
                 }
+                r1 || r2
+            };
+            if !moved_ok {
+                all_verified = false;
             }
             tracing::info!(
-                "Evacuated stranded window '{}' (app={}, hwnd={:#x}, was_max={}) from virtual monitor {:?} to ({}, {}, {}x{})",
+                "Evacuated stranded window '{}' (app={}, pid={}, sid={:?}, hwnd={:#x}, was_max={}) from virtual monitor {:?} to ({}, {}, {}x{})",
                 win.title,
                 win.bundle_id,
+                win_pid,
+                win_sid,
                 win.window_id,
                 was_maximized,
                 vdd_bounds,
@@ -1850,7 +1923,7 @@ mod windows_impl {
             evacuated += 1;
         }
 
-        evacuated
+        (evacuated, all_verified)
     }
 
     pub fn should_auto_follow_hwnd_win32(window_id: u32) -> bool {
@@ -3370,5 +3443,61 @@ mod tests {
         let tiny_work = (10, 20, 280, 180);
         let r4 = compute_evacuated_rect((4000, 0, 1000, 800), tiny_work);
         assert_eq!(r4, (10, 20, 280, 180));
+    }
+
+    #[test]
+    fn evacuate_window_session_filter_and_work_area_verification() {
+        // Rejects invalid PID=0, own process PID, and windows belonging to another WTS session.
+        assert!(!should_evacuate_window_for_session(
+            0,
+            1000,
+            Some(1),
+            Some(1)
+        ));
+        assert!(!should_evacuate_window_for_session(
+            1000,
+            1000,
+            Some(1),
+            Some(1)
+        ));
+        assert!(!should_evacuate_window_for_session(
+            2000,
+            1000,
+            Some(2),
+            Some(1)
+        ));
+        assert!(!should_evacuate_window_for_session(
+            2000,
+            1000,
+            None,
+            Some(1)
+        ));
+        assert!(should_evacuate_window_for_session(
+            2000,
+            1000,
+            Some(1),
+            Some(1)
+        ));
+
+        let vdd = (2560, 0, 1920, 1080);
+        let primary_work = (0, 0, 2560, 1400);
+        // Window still centered inside VDD fails verification.
+        assert!(!verify_window_evacuated_into_work_area(
+            (2700, 100, 1000, 700),
+            vdd,
+            primary_work
+        ));
+        // Window cleanly moved into primary work area passes verification.
+        assert!(verify_window_evacuated_into_work_area(
+            (200, 100, 1000, 700),
+            vdd,
+            primary_work
+        ));
+        // Window off-screen outside both VDD and primary work area fails verification.
+        assert!(!verify_window_evacuated_into_work_area(
+            (-4000, -4000, 800, 600),
+            vdd,
+            primary_work
+        ));
     }
 }

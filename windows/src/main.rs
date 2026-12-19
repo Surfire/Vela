@@ -35,14 +35,19 @@ use vela_win::diag_log;
 use vela_win::display::vdd::{
     DisplayPlacement, VirtualDisplayManager, VirtualDisplayResult, VirtualDisplaySpec,
 };
-use vela_win::display::{self, DisplayModeStatus, MonitorDescriptor};
+use vela_win::display::{
+    self, DisplayModeStatus, MonitorDescriptor, SharedDisplayGeometry,
+    build_display_geometry_snapshots,
+};
 use vela_win::gamepad::{
     ActiveGamepadSummary, GamepadManager, GamepadRumbleEvent, GamepadStatusSnapshot,
 };
 use vela_win::health::{self, SERVICE_STATE_SCHEMA_VERSION, SERVICE_STATE_TTL_MS};
 use vela_win::input;
 use vela_win::keymap::KeyTranslationMode;
-use vela_win::lock_screen::{self, LockStateMonitor, LockStateSnapshot};
+use vela_win::lock_screen::{
+    self, DesktopCapabilities, DesktopCoordinator, LockStateMonitor, LockStateSnapshot,
+};
 use vela_win::mdns::MdnsAdvertiser;
 use vela_win::pairing::{self, PairingPayload};
 use vela_win::service;
@@ -389,22 +394,22 @@ struct SessionDisplayBinding {
     is_virtual_override: Option<bool>,
 }
 
+#[cfg(test)]
 fn resolve_target_bounds_against_monitors(
     monitors: &[MonitorDescriptor],
     binding: &SessionDisplayBinding,
     vdd_active_device: Option<&str>,
     prefer_virtual_default: bool,
-) -> (i32, i32, i32, i32) {
-    if let Some(ref dev) = binding.device_name
-        && let Some(bounds) = display::find_monitor_bounds_for_device(monitors, dev)
-    {
-        return bounds;
+) -> Option<(i32, i32, i32, i32)> {
+    if let Some(ref dev) = binding.device_name {
+        // Explicit target binding must never silently fall back to physical primary when the
+        // target monitor disappears; return `None` so input halts and reselection is requested.
+        return display::find_monitor_bounds_for_device(monitors, dev);
     }
     if binding.is_virtual_override == Some(false) {
         return display::select_active_display(monitors, false)
             .1
-            .map(|m| (m.left, m.top, i32::from(m.width), i32::from(m.height)))
-            .unwrap_or((0, 0, 1920, 1080));
+            .map(|m| (m.left, m.top, i32::from(m.width), i32::from(m.height)));
     }
     let effective_prefer_virtual = binding
         .is_virtual_override
@@ -413,28 +418,11 @@ fn resolve_target_bounds_against_monitors(
         && let Some(vdd_dev) = vdd_active_device
         && let Some(bounds) = display::find_monitor_bounds_for_device(monitors, vdd_dev)
     {
-        return bounds;
+        return Some(bounds);
     }
     display::select_active_display(monitors, effective_prefer_virtual)
         .1
         .map(|m| (m.left, m.top, i32::from(m.width), i32::from(m.height)))
-        .unwrap_or((0, 0, 1920, 1080))
-}
-
-fn resolve_live_target_bounds(
-    session_target: &RwLock<SessionDisplayBinding>,
-    vdd: &VirtualDisplayManager,
-    prefer_virtual_flag: &AtomicBool,
-) -> (i32, i32, i32, i32) {
-    let binding = session_target.read().map(|g| g.clone()).unwrap_or_default();
-    let monitors = display::enumerate_monitors();
-    let vdd_dev = vdd.active_device_name();
-    resolve_target_bounds_against_monitors(
-        &monitors,
-        &binding,
-        vdd_dev.as_deref(),
-        prefer_virtual_flag.load(Ordering::Relaxed),
-    )
 }
 
 /// Live OS-backed `HostPlatform` bridging `SessionController` to Win32/WGC/MF/WASAPI/VDD/UIA backends.
@@ -445,6 +433,8 @@ struct LiveWindowsPlatform {
     prefer_virtual_flag: Arc<AtomicBool>,
     session_target: Arc<RwLock<SessionDisplayBinding>>,
     vdd: Arc<VirtualDisplayManager>,
+    desktop_coordinator: Arc<DesktopCoordinator>,
+    shared_geometry: Arc<SharedDisplayGeometry>,
     input_worker: input::Win32InputWorker,
     windows_mgr: WindowManager,
     active_app_watcher: ActiveAppWatcher,
@@ -470,19 +460,29 @@ impl LiveWindowsPlatform {
         vdd: Arc<VirtualDisplayManager>,
         host_clip_tx: broadcast::Sender<String>,
     ) -> Self {
+        let initial_lock = lock_screen::probe_lock_state();
+        let desktop_coordinator = Arc::new(DesktopCoordinator::new(
+            service::current_windows_session_id().unwrap_or(0),
+            &initial_lock,
+            DesktopCapabilities::from_system_privilege(service::is_running_as_system()),
+        ));
+        let shared_geometry = Arc::new(SharedDisplayGeometry::new());
         let cursor = CursorTrackerController::new();
-        let input_worker = input::Win32InputWorker::spawn();
+        let input_worker =
+            input::Win32InputWorker::spawn_with_epoch(desktop_coordinator.epoch_handle());
         let cursor_notifier = cursor.notifier();
         input_worker.set_pointer_move_callback(Some(Arc::new(move |pt, seq| {
             cursor_notifier.notify_pointer_moved(pt, seq);
         })));
-        Self {
+        let platform = Self {
             host_name,
             p2p_endpoint_id,
             config,
             prefer_virtual_flag,
             session_target: Arc::new(RwLock::new(SessionDisplayBinding::default())),
             vdd,
+            desktop_coordinator,
+            shared_geometry,
             input_worker,
             windows_mgr: WindowManager::new(),
             active_app_watcher: ActiveAppWatcher::new(),
@@ -506,7 +506,9 @@ impl LiveWindowsPlatform {
             client_mic: Arc::new(session::ClientMicReceiver::new()),
             gamepad_manager: Arc::new(GamepadManager::new_default()),
             ax_tree: WinAxTreeEngine::new(),
-        }
+        };
+        platform.refresh_shared_geometry(None);
+        platform
     }
 
     fn prefer_virtual(&self) -> bool {
@@ -521,8 +523,51 @@ impl LiveWindowsPlatform {
             .unwrap_or_else(|| self.prefer_virtual())
     }
 
+    fn refresh_shared_geometry(&self, encoded_override: Option<(&str, u16, u16)>) {
+        let binding = self
+            .session_target
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let monitors = display::enumerate_monitors();
+        let desktop_epoch = self.desktop_coordinator.epoch();
+        let snapshots =
+            build_display_geometry_snapshots(&monitors, desktop_epoch, encoded_override);
+        if let Some(ref explicit_dev) = binding.device_name {
+            let _ =
+                self.shared_geometry
+                    .bind_and_refresh(snapshots, None, Some(explicit_dev.as_str()));
+            return;
+        }
+        let effective_prefer_virtual = binding
+            .is_virtual_override
+            .unwrap_or_else(|| self.prefer_virtual());
+        if effective_prefer_virtual
+            && let Some(vdd_dev) = self.vdd.active_device_name()
+            && snapshots
+                .iter()
+                .any(|s| s.device_name.eq_ignore_ascii_case(&vdd_dev))
+        {
+            let _ = self
+                .shared_geometry
+                .bind_and_refresh(snapshots, None, Some(vdd_dev.as_str()));
+            return;
+        }
+        let _ = self.shared_geometry.bind_and_refresh(snapshots, None, None);
+    }
+
     fn resolved_monitor_bounds(&self) -> (i32, i32, i32, i32) {
-        resolve_live_target_bounds(&self.session_target, &self.vdd, &self.prefer_virtual_flag)
+        if let Some(geo) = self.shared_geometry.load_active() {
+            return geo.monitor_rect_px.to_tuple();
+        }
+        if self.shared_geometry.is_target_missing() {
+            return (0, 0, 1920, 1080);
+        }
+        self.refresh_shared_geometry(None);
+        self.shared_geometry
+            .load_active()
+            .map(|g| g.monitor_rect_px.to_tuple())
+            .unwrap_or((0, 0, 1920, 1080))
     }
 }
 
@@ -587,6 +632,7 @@ impl HostPlatform for LiveWindowsPlatform {
             guard.is_virtual_override = Some(is_virtual);
         }
         self.input_worker.reset_virtual_cursor();
+        self.refresh_shared_geometry(None);
     }
 
     fn clear_session_display_target(&self) {
@@ -594,6 +640,8 @@ impl HostPlatform for LiveWindowsPlatform {
             *guard = SessionDisplayBinding::default();
         }
         self.input_worker.reset_virtual_cursor();
+        self.shared_geometry.clear_binding();
+        self.refresh_shared_geometry(None);
     }
 
     fn clipboard_sync_enabled(&self) -> bool {
@@ -611,13 +659,18 @@ impl HostPlatform for LiveWindowsPlatform {
     fn ensure_virtual_display(&self, spec: VirtualDisplaySpec) -> Option<VirtualDisplayResult> {
         if !self.effective_prefer_virtual() {
             let _ = self.vdd.restore_and_release();
+            self.refresh_shared_geometry(None);
             return None;
         }
-        Some(self.vdd.ensure_display(spec))
+        let res = self.vdd.ensure_display(spec);
+        self.refresh_shared_geometry(None);
+        Some(res)
     }
 
     fn set_display_placement(&self, placement: DisplayPlacement) -> Option<VirtualDisplayResult> {
-        self.vdd.set_placement(placement)
+        let res = self.vdd.set_placement(placement);
+        self.refresh_shared_geometry(None);
+        res
     }
 
     fn active_display_device_name(&self) -> Option<String> {
@@ -640,16 +693,58 @@ impl HostPlatform for LiveWindowsPlatform {
             .unwrap_or(true);
         self.vdd.set_auto_detach_virtual_display(auto_detach);
         let _ = self.vdd.restore_and_release_with_detach(auto_detach);
+        self.refresh_shared_geometry(None);
     }
 
     fn restore_virtual_display_without_detach(&self) {
         let _ = self.vdd.restore_and_release_with_detach(false);
+        self.refresh_shared_geometry(None);
+    }
+
+    fn begin_vdd_lease_generation(&self) -> u64 {
+        self.vdd.begin_session_lease_generation()
+    }
+
+    fn restore_virtual_display_for_generation(&self, generation: u64, allow_detach: bool) {
+        let auto_detach = allow_detach
+            && self
+                .config
+                .read()
+                .map(|c| c.auto_detach_virtual_display)
+                .unwrap_or(true);
+        self.vdd.set_auto_detach_virtual_display(auto_detach);
+        let _ = self
+            .vdd
+            .restore_and_release_for_generation(generation, auto_detach);
+        self.refresh_shared_geometry(None);
+    }
+
+    fn desktop_coordinator(&self) -> Option<Arc<DesktopCoordinator>> {
+        Some(Arc::clone(&self.desktop_coordinator))
+    }
+
+    fn shared_display_geometry(&self) -> Option<Arc<SharedDisplayGeometry>> {
+        Some(Arc::clone(&self.shared_geometry))
+    }
+
+    fn set_desktop_epoch(&self, epoch: u64) {
+        self.input_worker.set_active_desktop_epoch(epoch);
     }
 
     fn inject_input(&self, event: &InputEvent) {
-        let bounds = self.resolved_monitor_bounds();
+        if !self.desktop_coordinator.allows_normal_input()
+            || self.shared_geometry.is_target_missing()
+        {
+            return;
+        }
+        let Some(geo) = self.shared_geometry.load_active() else {
+            return;
+        };
+        let bounds = geo.monitor_rect_px.to_tuple();
+        let epoch = self.desktop_coordinator.epoch();
         self.focus_arbitrator.record_remote_input_now();
-        self.input_worker.send_input(event.clone(), bounds);
+        self.input_worker
+            .send_input_with_geometry(event.clone(), bounds, Some(geo), Some(epoch));
     }
 
     fn inject_winlogon_unlock_text(
@@ -670,6 +765,11 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn inject_fast_input(&self, pkt: &FastInputPacket) {
+        if !self.desktop_coordinator.allows_normal_input()
+            || self.shared_geometry.is_target_missing()
+        {
+            return;
+        }
         self.focus_arbitrator.record_remote_input_now();
         if matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState)) {
             if let Ok(state) = GamepadState::from_fast_packet(pkt) {
@@ -677,8 +777,13 @@ impl HostPlatform for LiveWindowsPlatform {
             }
             return;
         }
-        let bounds = self.resolved_monitor_bounds();
-        self.input_worker.send_fast_input(*pkt, bounds);
+        let Some(geo) = self.shared_geometry.load_active() else {
+            return;
+        };
+        let bounds = geo.monitor_rect_px.to_tuple();
+        let epoch = self.desktop_coordinator.epoch();
+        self.input_worker
+            .send_fast_input_with_geometry(*pkt, bounds, Some(geo), Some(epoch));
     }
 
     fn release_all_keys(&self) {
@@ -695,13 +800,27 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn switch_space(&self, direction: i8) {
+        if !self.desktop_coordinator.allows_normal_input()
+            || self.shared_geometry.is_target_missing()
+        {
+            return;
+        }
+        let epoch = self.desktop_coordinator.epoch();
         self.focus_arbitrator.record_remote_input_now();
-        self.input_worker.send_switch_space(direction);
+        self.input_worker
+            .send_switch_space_epoch(direction, Some(epoch));
     }
 
     fn pinch_zoom(&self, scale_delta: f32, _x_norm: f32, _y_norm: f32) {
+        if !self.desktop_coordinator.allows_normal_input()
+            || self.shared_geometry.is_target_missing()
+        {
+            return;
+        }
+        let epoch = self.desktop_coordinator.epoch();
         self.focus_arbitrator.record_remote_input_now();
-        self.input_worker.send_pinch_zoom(scale_delta);
+        self.input_worker
+            .send_pinch_zoom_epoch(scale_delta, Some(epoch));
     }
 
     fn list_windows(&self) -> Vec<WindowInfo> {
@@ -774,20 +893,19 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn evacuate_virtual_display_windows(&self) -> usize {
+        // Strictly evacuate windows only from the virtual display explicitly owned by this
+        // session/lease — never fall back to an arbitrary user-owned virtual display.
+        let Some(owned_dev) = self.vdd.owned_virtual_device_name() else {
+            return 0;
+        };
         let monitors = display::enumerate_monitors();
         if monitors.len() < 2 {
             return 0;
         }
-        let active_dev = self.vdd.active_device_name();
-        let vdd_mon = active_dev
-            .as_deref()
-            .and_then(|dev| {
-                monitors
-                    .iter()
-                    .find(|m| m.is_virtual && m.device_name.eq_ignore_ascii_case(dev))
-            })
-            .or_else(|| monitors.iter().find(|m| m.is_virtual));
-        let Some(vdd_mon) = vdd_mon else {
+        let Some(vdd_mon) = monitors
+            .iter()
+            .find(|m| m.is_virtual && m.device_name.eq_ignore_ascii_case(&owned_dev))
+        else {
             return 0;
         };
         if vdd_mon.is_primary {
@@ -806,8 +924,8 @@ impl HostPlatform for LiveWindowsPlatform {
             i32::from(vdd_mon.width),
             i32::from(vdd_mon.height),
         );
-        self.windows_mgr
-            .evacuate_windows_from_monitor(vdd_bounds, primary_work_area)
+        vela_win::windows_mgr::evacuate_windows_from_monitor_verified(vdd_bounds, primary_work_area)
+            .0
     }
 
     fn focus_window(&self, window_id: u32) {
@@ -922,8 +1040,19 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn capture_lock_screen_frame(&self, gop_id: u32, frame_id: u32) -> Option<EncodedStillFrame> {
-        let _ = lock_screen::switch_current_thread_to_input_desktop();
-        capture_gdi_still_frame(gop_id, frame_id).ok()
+        self.capture_lock_screen_frame_checked(gop_id, frame_id)
+            .ok()
+    }
+
+    fn capture_lock_screen_frame_checked(
+        &self,
+        gop_id: u32,
+        frame_id: u32,
+    ) -> Result<EncodedStillFrame> {
+        lock_screen::capture_lock_screen_frame_with_switch(
+            lock_screen::switch_current_thread_to_winlogon_desktop_only_result,
+            |_desktop| capture_gdi_still_frame(gop_id, frame_id),
+        )
     }
 
     fn capture_snapshot(
@@ -1058,6 +1187,11 @@ impl HostPlatform for LiveWindowsPlatform {
                 .then(|| self.vdd.active_device_name())
                 .flatten()
         });
+        self.refresh_shared_geometry(
+            target_device_name
+                .as_deref()
+                .map(|dev| (dev, req.width, req.height)),
+        );
         let cfg = CaptureConfig {
             width: req.width,
             height: req.height,
@@ -1102,11 +1236,9 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn start_cursor_tracker(&self, tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {
-        let session_target = Arc::clone(&self.session_target);
-        let vdd = Arc::clone(&self.vdd);
-        let prefer_virtual = Arc::clone(&self.prefer_virtual_flag);
-        self.cursor.start_with_bounds(
-            move || resolve_live_target_bounds(&session_target, &vdd, &prefer_virtual),
+        self.cursor.start_with_geometry(
+            Arc::clone(&self.shared_geometry),
+            Some(Arc::clone(&self.desktop_coordinator)),
             move |hdr, png| {
                 let _ = tx.try_send((hdr, png));
             },
@@ -1273,6 +1405,8 @@ fn wait_session_agent_with_clipboard(
     server: Arc<VelaServer>,
     session_control: SessionControlHandle,
     state_refresh_notify: Arc<tokio::sync::Notify>,
+    vdd: Arc<VirtualDisplayManager>,
+    platform: Arc<dyn HostPlatform>,
 ) {
     use windows::Win32::Foundation::{
         CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
@@ -1286,7 +1420,8 @@ fn wait_session_agent_with_clipboard(
         GetWindowLongPtrW, HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
         PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetWindowLongPtrW,
         TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
-        WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
+        WM_DISPLAYCHANGE, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WTS_SESSION_LOGOFF,
+        WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
     };
     use windows::core::w;
 
@@ -1429,6 +1564,9 @@ fn wait_session_agent_with_clipboard(
         idx
     });
 
+    let mut last_pending_vdd_retry = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(10))
+        .unwrap_or_else(std::time::Instant::now);
     let mut running = true;
     while running {
         let wait_res = if !wait_handles.is_empty() {
@@ -1476,23 +1614,68 @@ fn wait_session_agent_with_clipboard(
             state_refresh_notify.notify_one();
         }
 
+        let mut should_retry_vdd_now = false;
+        let mut should_refresh_geometry = false;
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
             if msg.message == WM_QUIT {
                 running = false;
                 break;
             }
-            if msg.message == WM_WTSSESSION_CHANGE
-                && matches!(msg.wParam.0 as u32, WTS_SESSION_LOGON | WTS_SESSION_LOGOFF)
-            {
-                info!(
-                    "Session agent observed WM_WTSSESSION_CHANGE (event={}); refreshing event DACLs",
-                    msg.wParam.0
-                );
+            if msg.message == WM_DISPLAYCHANGE {
+                should_refresh_geometry = true;
+                should_retry_vdd_now = true;
+            }
+            if msg.message == WM_WTSSESSION_CHANGE {
+                let evt = msg.wParam.0 as u32;
+                if matches!(evt, WTS_SESSION_LOGON | WTS_SESSION_LOGOFF) {
+                    info!(
+                        "Session agent observed WM_WTSSESSION_CHANGE (event={evt}); refreshing event DACLs"
+                    );
+                }
+                if evt == WTS_SESSION_UNLOCK {
+                    info!(
+                        "Session agent observed WTS_SESSION_UNLOCK; refreshing geometry and retrying pending VDD leases."
+                    );
+                    should_refresh_geometry = true;
+                    should_retry_vdd_now = true;
+                }
             }
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+        }
+
+        if should_refresh_geometry && let Some(shared_geo) = platform.shared_display_geometry() {
+            let monitors = display::enumerate_monitors();
+            let desktop_epoch = platform
+                .desktop_coordinator()
+                .map(|c| c.epoch())
+                .unwrap_or(1);
+            let snapshots = build_display_geometry_snapshots(&monitors, desktop_epoch, None);
+            let _ = shared_geo.refresh_topology(snapshots);
+        }
+
+        // Non-blocking retry of pending VDD snapshots/leases after unlock or display topology
+        // changes (also throttled on 1s wakeup since HWND_MESSAGE misses broadcast WM_DISPLAYCHANGE).
+        let has_pending_vdd = vela_win::display::vdd::has_pending_recovery_snapshots()
+            || vela_win::display::vdd::has_pending_display_leases();
+        if has_pending_vdd
+            && (should_retry_vdd_now
+                || last_pending_vdd_retry.elapsed() >= std::time::Duration::from_secs(3))
+        {
+            let desktop_interactive = platform
+                .desktop_coordinator()
+                .map(|c| c.state().is_interactive())
+                .unwrap_or_else(|| {
+                    lock_screen::probe_lock_state()
+                        .effective_state()
+                        .is_interactive()
+                });
+            if desktop_interactive {
+                last_pending_vdd_retry = std::time::Instant::now();
+                let _ = vdd.retry_pending_recovery_on_display_change();
             }
         }
 
@@ -1672,7 +1855,8 @@ fn main() -> Result<()> {
     enable_per_monitor_v2_dpi_awareness();
 
     let opts = parse_cli_args(std::env::args_os().skip(1))?;
-    let is_service_log_mode = opts.service || opts.session_agent || service::is_running_as_system();
+    let running_as_system = service::is_running_as_system();
+    let is_service_log_mode = opts.service || running_as_system;
     let rolling_log_writer = diag_log::RollingLogWriter::new(is_service_log_mode);
     let combined_writer = diag_log::BestEffortStderr.and(rolling_log_writer);
     tracing_subscriber::fmt()
@@ -1695,7 +1879,15 @@ fn main() -> Result<()> {
         return service::uninstall_service();
     }
 
-    let is_service_agent = opts.session_agent || service::is_running_as_system();
+    // Never trust `--session-agent` CLI flag alone as privilege proof: verify real OS process
+    // token (`LocalSystem`) and interactive WTS session ID.
+    let priv_ctx = service::resolve_agent_privilege_context(
+        opts.session_agent,
+        running_as_system,
+        service::current_windows_session_id(),
+        cfg!(windows),
+    )?;
+    let is_service_agent = priv_ctx.effective_service_agent;
     let is_smoke_or_probe =
         opts.smoke || opts.probe_capture || opts.probe_encoder || opts.probe_viewer_addr.is_some();
     if is_service_agent && !is_smoke_or_probe {
@@ -1782,7 +1974,7 @@ fn main() -> Result<()> {
     // - `--session-agent` holds `Global\VelaWinSessionAgent` across console/RDP transitions.
     // - Normal GUI / Service Companion holds `Local\VelaWinHost` (matching Inno Setup `AppMutex`)
     //   so upgrades detect running GUI instances and users never spawn duplicate tray icons.
-    let _instance_guard = if opts.session_agent {
+    let _instance_guard = if is_service_agent {
         match acquire_single_instance_guard(SESSION_AGENT_MUTEX_NAME)? {
             Some(guard) => Some(guard),
             None => {
@@ -1832,6 +2024,16 @@ fn main() -> Result<()> {
 
     let prefer_virtual_flag = Arc::new(AtomicBool::new(cfg.prefer_virtual_display));
     let config_arc = Arc::new(RwLock::new(cfg.clone()));
+
+    // First recover any persistent `DisplayLease` entries orphaned by a prior agent crash/reboot
+    // before accepting client connections (evacuates windows, restores/detaches only Vela-owned
+    // leases, and retains pending entries for retry if the desktop is currently locked).
+    match vela_win::display::vdd::recover_orphaned_leases_excluding(None) {
+        vela_win::display::vdd::LeaseReclaimOutcome::NothingPending => {}
+        outcome => {
+            info!("Startup DisplayLease orphan recovery outcome: {outcome:?}");
+        }
+    }
 
     // Recover any display topology snapshot orphaned by an unexpected crash/reboot
     // or a previous partial/failed restore (retains un-restored fields on disk for retry).
@@ -2140,7 +2342,7 @@ fn main() -> Result<()> {
         .await;
     });
 
-    if opts.headless || opts.session_agent {
+    if opts.headless || is_service_agent {
         let pairing = PairingPayload::new(
             &host_name,
             &lan_ip,
@@ -2159,7 +2361,7 @@ fn main() -> Result<()> {
         }
         info!(
             "Running Vela Windows Host in {} mode (system={}); awaiting termination signal.",
-            if opts.session_agent {
+            if is_service_agent {
                 "--session-agent"
             } else {
                 "--headless"
@@ -2167,13 +2369,15 @@ fn main() -> Result<()> {
             service::is_running_as_system()
         );
         #[cfg(windows)]
-        if opts.session_agent {
+        if is_service_agent {
             wait_session_agent_with_clipboard(
                 host_clip_tx.clone(),
                 rt.handle().clone(),
                 Arc::clone(&server),
                 session_control.clone(),
                 Arc::clone(&state_refresh_notify),
+                Arc::clone(&vdd),
+                Arc::clone(&platform),
             );
         } else {
             let shutdown_notify = Arc::new(tokio::sync::Notify::new());
@@ -4108,7 +4312,8 @@ mod windows_shell {
             }
             WM_DISPLAYCHANGE => {
                 if let Some(ref vdd) = state.vdd
-                    && has_pending_recovery_snapshots()
+                    && (has_pending_recovery_snapshots()
+                        || vela_win::display::vdd::has_pending_display_leases())
                 {
                     match vdd.retry_pending_recovery_on_display_change() {
                         Some(SnapshotRestoreStatus::Complete) => {
@@ -4131,6 +4336,18 @@ mod windows_shell {
                         }
                         None => {}
                     }
+                }
+                if let Some(ref platform) = state.platform
+                    && let Some(shared_geo) = platform.shared_display_geometry()
+                {
+                    let monitors = display::enumerate_monitors();
+                    let desktop_epoch = platform
+                        .desktop_coordinator()
+                        .map(|c| c.epoch())
+                        .unwrap_or(1);
+                    let snapshots =
+                        display::build_display_geometry_snapshots(&monitors, desktop_epoch, None);
+                    let _ = shared_geo.refresh_topology(snapshots);
                 }
                 state.trigger_vdd_probe(true);
                 state.ui_window.send_to_ui(&state.build_snapshot());
@@ -4420,7 +4637,7 @@ mod tests {
                 Some(r"\\.\DISPLAY2"),
                 true,
             ),
-            (3840, 2160, 2560, 1600)
+            Some((3840, 2160, 2560, 1600))
         );
 
         // Explicit physical primary override ignores static `prefer_virtual = true` and VDD device.
@@ -4434,7 +4651,7 @@ mod tests {
                 Some(r"\\.\DISPLAY2"),
                 true,
             ),
-            (0, 0, 3840, 2160)
+            Some((0, 0, 3840, 2160))
         );
 
         // Explicit secondary physical monitor (`\\.\DISPLAY3`) maps strictly to its negative-origin bounds.
@@ -4448,10 +4665,11 @@ mod tests {
                 Some(r"\\.\DISPLAY2"),
                 true,
             ),
-            (-1920, 0, 1920, 1080)
+            Some((-1920, 0, 1920, 1080))
         );
 
-        // Unplugged secondary physical monitor falls back to physical primary, NEVER virtual display!
+        // Unplugged explicitly bound monitor MUST return `None` (never silently fall back to
+        // physical primary or virtual display).
         assert_eq!(
             resolve_target_bounds_against_monitors(
                 &monitors,
@@ -4462,7 +4680,7 @@ mod tests {
                 Some(r"\\.\DISPLAY2"),
                 true,
             ),
-            (0, 0, 3840, 2160)
+            None
         );
     }
 }

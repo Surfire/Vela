@@ -558,6 +558,24 @@ pub fn probe_gpu_encoder_pipeline_with_color(
     }
 }
 
+/// Ensures a `LocalSystem` capture thread successfully attaches to the active input desktop
+/// before opening WGC/DXGI/GDI capture resources. Propagates an explicit error and forbids
+/// continuing capture whenever desktop switching fails.
+pub fn ensure_capture_thread_desktop_for_start<FSwitch>(
+    is_system: bool,
+    switch_desktop: FSwitch,
+) -> Result<()>
+where
+    FSwitch: FnOnce() -> std::result::Result<String, crate::lock_screen::DesktopSwitchError>,
+{
+    if !is_system {
+        return Ok(());
+    }
+    switch_desktop()
+        .map(|_| ())
+        .map_err(|err| anyhow::anyhow!("capture thread desktop switch failed: {err}"))
+}
+
 /// Captures the thread's active desktop via GDI (`GetDC(None)` + `BitBlt(SRCCOPY | CAPTUREBLT)` +
 /// top-down 32bpp `GetDIBits`) as `(width, height, bgra_bytes)` with opaque alpha (`255`).
 pub fn capture_gdi_desktop_bgra() -> Result<(u16, u16, Vec<u8>)> {
@@ -1808,9 +1826,10 @@ mod windows_pipeline {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let is_system = crate::service::is_running_as_system();
-            if is_system {
-                let _ = crate::lock_screen::switch_current_thread_to_input_desktop();
-            }
+            super::ensure_capture_thread_desktop_for_start(
+                is_system,
+                crate::lock_screen::switch_current_thread_to_input_desktop_result,
+            )?;
             let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
             struct ShutdownGuard {
                 com_initialized: bool,
@@ -3981,5 +4000,32 @@ mod tests {
                 ..
             } if dev == r"\\.\DISPLAY1"
         ));
+    }
+
+    #[test]
+    fn ensure_capture_thread_desktop_for_start_propagates_switch_error_and_forbids_capture() {
+        // Non-SYSTEM interactive host does not attempt input-desktop switch.
+        let mut called = false;
+        let res = ensure_capture_thread_desktop_for_start(false, || {
+            called = true;
+            Err(crate::lock_screen::DesktopSwitchError::AccessDenied)
+        });
+        assert!(res.is_ok());
+        assert!(!called);
+
+        // LocalSystem capture thread MUST fail closed if desktop switching fails (never ignore err).
+        let err = ensure_capture_thread_desktop_for_start(true, || {
+            Err(crate::lock_screen::DesktopSwitchError::SetThreadDesktopFailed("err=170".into()))
+        })
+        .expect_err("desktop switch failure must abort capture start");
+        assert!(
+            err.to_string()
+                .contains("capture thread desktop switch failed")
+        );
+
+        // LocalSystem succeeds when desktop switch attaches cleanly.
+        assert!(
+            ensure_capture_thread_desktop_for_start(true, || Ok("Default".to_string())).is_ok()
+        );
     }
 }
