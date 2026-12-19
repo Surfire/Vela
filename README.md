@@ -168,7 +168,7 @@ Full engineering receipts for Rust developers and protocol reviewers — see [`d
 <details>
 <summary><strong>Security, zero-trust mTLS & multi-path racing details</strong></summary>
 
-- **Zero-trust transport**: Mutual Ed25519 mTLS 1.3 on every session; Stream 0 checks `AuthorizedClientsStore` with one-time pairing token rotation (unauthenticated peers rejected with QUIC `401`). Zero plaintext cloud relays.
+- **Zero-trust transport**: Direct QUIC uses TLS 1.3 with a default **ECDSA P-256** self-signed host certificate (verified via SHA-256 **TOFU / fingerprint pinning**) and an **Ed25519** client certificate, while `iroh` P2P authenticates peers by **Ed25519 `EndpointId`**. When host authentication enforcement is enabled (default for persistent hosts), Stream 0 checks `AuthorizedClientsStore` or a single-use TTL-bounded `Hello.pairing_token` before admitting a session (unauthenticated peers rejected with QUIC `401`). Zero plaintext cloud relays.
 - **Zero-VPN multi-path racing**: Happy Eyeballs races USB-C (`adb reverse`), LAN Wi-Fi (`_vela._udp`), IPv6 dual-stack direct endpoints, built-in `iroh` P2P, and any existing Tailscale/WireGuard/proxy tunnel — never hijacking Android's single `VpnService` slot.
 - **Multi-host hot standby**: Pair up to 4 Mac/Windows hosts and swipe-switch without reconnecting; background hosts pause video encoding automatically.
 - **Native Desktop-to-Desktop Viewer**: Built into both macOS (`VTDecompressionSession + IOSurface`, driverless Xbox One USB GIP) and Windows (`DXVA/D3D11`, `WASAPI`, 1:1 `WindowsNative` key passthrough).
@@ -228,7 +228,7 @@ If you want a **real-time voice + vision desktop copilot** built on top of Vela 
 
 ## License & Trademark
 
-- **Core Engine & Apps (`v0.8+`)**: Licensed under **[GNU AGPL-3.0-or-later](LICENSE)**, with a **Commercial Dual-License** available for proprietary embedding or closed-source commercial redistribution.
-- **Protocol, Skills & Documentation**: `vela-protocol`, `SKILL.md`, and documentation remain under the **MIT License**.
-- **Historical Releases (`v0.1–v0.7.x`)**: Permanently remain under the **MIT License** (non-retroactive).
+- **Core Engine & Apps (`v0.8+`)**: Licensed under **[GNU AGPL-3.0-or-later](LICENSE)** (see **[SOURCE.md](SOURCE.md)** for corresponding source archives & build instructions and **[THIRD_PARTY.md](THIRD_PARTY.md)** for third-party notices), with a **Commercial Dual-License** available for proprietary embedding or closed-source commercial redistribution.
+- **Protocol, Skills, Plugin Templates & Documentation**: `vela-protocol` ([`core/vela-protocol/LICENSE`](core/vela-protocol/LICENSE)), [`SKILL.md`](SKILL.md), plugin templates, and documentation remain under the **[MIT License](LICENSE-MIT)**.
+- **Historical Releases (`v0.1–v0.7.x`)**: Permanently remain under the **[MIT License](LICENSE-MIT)** (non-retroactive).
 - **Trademark Notice**: Open-source licenses apply to source code only and do not grant trademark rights. The **"Vela"** name and official logo assets (`docs/brand/`, `windows/assets/vela.ico`, `site/assets/brand/`) are reserved for official releases from `Surfire/Vela`. Third-party forks or commercial derivatives must use distinct names and branding.

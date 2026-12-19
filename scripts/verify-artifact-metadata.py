@@ -23,14 +23,22 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
 EXPECTED_MACOS_BUNDLE_ID = "app.vela.host"
 EXPECTED_MACOS_EXECUTABLE = "VelaHost"
 EXPECTED_WINDOWS_PRODUCT_NAME = "Vela Host"
+EXPECTED_WINDOWS_COPYRIGHT = "Copyright (c) 2026 Surfire"
 EXPECTED_ANDROID_PACKAGE = "app.vela.android"
 EXPECTED_ANDROID_JNI_LIB = "lib/arm64-v8a/libvela_ffi.so"
+REQUIRED_LICENSE_FILES: tuple[str, ...] = (
+    "LICENSE",
+    "LICENSE-MIT",
+    "THIRD_PARTY.md",
+    "SOURCE.md",
+)
 
 SEMVER_PREFIX_RE = re.compile(r"^(\d+\.\d+\.\d+)(?:[-+].*)?$")
 AAPT2_PACKAGE_RE = re.compile(
@@ -113,6 +121,43 @@ def _verify_macos_plist_bytes(
     }
 
 
+def _verify_required_files_in_dir(
+    directory: Path,
+    required_files: tuple[str, ...],
+    source_label: str,
+) -> None:
+    if not directory.is_dir():
+        raise MetadataVerificationError(f"{source_label}: missing required license directory {directory}")
+    missing: list[str] = []
+    for name in required_files:
+        candidate = directory / name
+        if not candidate.is_file() or candidate.stat().st_size == 0:
+            missing.append(name)
+    if missing:
+        raise MetadataVerificationError(
+            f"{source_label}: missing or empty license/source file(s): {', '.join(missing)}"
+        )
+
+
+def _verify_required_files_in_zip(
+    infos: dict[str, zipfile.ZipInfo],
+    prefix: str,
+    required_files: tuple[str, ...],
+    source_label: str,
+) -> None:
+    norm_infos = {k.replace("\\", "/"): v for k, v in infos.items()}
+    missing: list[str] = []
+    for name in required_files:
+        member = f"{prefix}{name}"
+        info = norm_infos.get(member)
+        if info is None or info.file_size == 0:
+            missing.append(member)
+    if missing:
+        raise MetadataVerificationError(
+            f"{source_label}: missing or empty archive license/source entry(s): {', '.join(missing)}"
+        )
+
+
 def verify_macos_app(app_path: Path, expected_version: str, expected_build: int) -> dict[str, str]:
     if not app_path.is_dir():
         raise MetadataVerificationError(f"macOS app bundle not found: {app_path}")
@@ -126,6 +171,12 @@ def verify_macos_app(app_path: Path, expected_version: str, expected_build: int)
         raise MetadataVerificationError(
             f"Missing or empty Contents/MacOS/{EXPECTED_MACOS_EXECUTABLE} in {app_path}"
         )
+
+    _verify_required_files_in_dir(
+        app_path / "Contents" / "Resources" / "Licenses",
+        REQUIRED_LICENSE_FILES,
+        source_label=str(app_path),
+    )
 
     return _verify_macos_plist_bytes(
         plist_path.read_bytes(),
@@ -161,6 +212,12 @@ def verify_macos_zip(zip_path: Path, expected_version: str, expected_build: int)
             raise MetadataVerificationError(
                 f"{zip_path}: missing or empty {binary_member}"
             )
+        _verify_required_files_in_zip(
+            infos,
+            f"{app_prefix}Contents/Resources/Licenses/",
+            REQUIRED_LICENSE_FILES,
+            source_label=str(zip_path),
+        )
         plist_bytes = zf.read(plist_member)
 
     return _verify_macos_plist_bytes(
@@ -314,11 +371,34 @@ def parse_vs_version_info_strings(data: bytes) -> dict[str, str]:
     )
 
 
+def verify_windows_portable_zip(zip_path: Path) -> None:
+    if not zip_path.is_file() or zip_path.stat().st_size == 0:
+        raise MetadataVerificationError(f"Windows portable ZIP missing or empty: {zip_path}")
+    try:
+        zf = zipfile.ZipFile(zip_path, "r")
+    except zipfile.BadZipFile as exc:
+        raise MetadataVerificationError(f"Invalid Windows portable ZIP {zip_path}: {exc}") from exc
+
+    with zf:
+        infos = {info.filename.replace("\\", "/"): info for info in zf.infolist()}
+        exe_info = infos.get("vela-win.exe")
+        if exe_info is None or exe_info.file_size == 0:
+            raise MetadataVerificationError(f"{zip_path}: missing or empty vela-win.exe")
+        _verify_required_files_in_zip(
+            infos,
+            "Licenses/",
+            REQUIRED_LICENSE_FILES,
+            source_label=str(zip_path),
+        )
+
+
 def verify_windows(
     exe_path: Path,
     expected_version: str,
     expected_build: int | None = None,
     installer_path: Path | None = None,
+    portable_zip_path: Path | None = None,
+    license_dir: Path | None = None,
 ) -> dict[str, str]:
     if not exe_path.is_file() or exe_path.stat().st_size == 0:
         raise MetadataVerificationError(f"Windows executable missing or empty: {exe_path}")
@@ -331,6 +411,7 @@ def verify_windows(
     product_version = strings.get("ProductVersion")
     file_version = strings.get("FileVersion")
     product_name = strings.get("ProductName")
+    legal_copyright = strings.get("LegalCopyright")
 
     errors: list[str] = []
     if product_version != expected_version:
@@ -350,6 +431,11 @@ def verify_windows(
             f"ProductName={product_name!r}, expected {EXPECTED_WINDOWS_PRODUCT_NAME!r}"
         )
 
+    if legal_copyright is not None and legal_copyright != EXPECTED_WINDOWS_COPYRIGHT:
+        errors.append(
+            f"LegalCopyright={legal_copyright!r}, expected {EXPECTED_WINDOWS_COPYRIGHT!r}"
+        )
+
     if installer_path is not None:
         if not installer_path.is_file() or installer_path.stat().st_size == 0:
             errors.append(f"Installer missing or empty: {installer_path}")
@@ -357,6 +443,22 @@ def verify_windows(
             errors.append(
                 f"Installer filename {installer_path.name!r} does not contain expected version {expected_version!r}"
             )
+
+    if portable_zip_path is not None:
+        try:
+            verify_windows_portable_zip(portable_zip_path)
+        except MetadataVerificationError as exc:
+            errors.append(str(exc))
+
+    if license_dir is not None:
+        try:
+            _verify_required_files_in_dir(
+                license_dir,
+                REQUIRED_LICENSE_FILES,
+                source_label=str(license_dir),
+            )
+        except MetadataVerificationError as exc:
+            errors.append(str(exc))
 
     if errors:
         raise MetadataVerificationError(f"{exe_path}: " + "; ".join(errors))
@@ -544,6 +646,12 @@ def verify_android_apk(
             raise MetadataVerificationError(
                 f"{apk_path}: missing or empty AndroidManifest.xml"
             )
+        _verify_required_files_in_zip(
+            infos,
+            "assets/licenses/",
+            REQUIRED_LICENSE_FILES,
+            source_label=str(apk_path),
+        )
         manifest_bytes = zf.read("AndroidManifest.xml")
 
     aapt2 = find_aapt2()
@@ -604,6 +712,72 @@ def verify_android_apk(
         "build": str(ver_code_raw),
         "parser": parser_used,
     }
+
+
+def verify_source_tarball(tar_path: Path, tag: str) -> None:
+    if not tar_path.is_file() or tar_path.stat().st_size == 0:
+        raise MetadataVerificationError(f"Corresponding source archive missing or empty: {tar_path}")
+    prefix = f"Vela-{tag}/"
+    required_members = [*(f"{prefix}{name}" for name in REQUIRED_LICENSE_FILES), f"{prefix}core/vela-protocol/LICENSE"]
+    try:
+        with tarfile.open(tar_path, "r:gz") as tf:
+            members = {m.name: m for m in tf.getmembers() if m.isfile()}
+    except (tarfile.TarError, OSError) as exc:
+        raise MetadataVerificationError(f"Invalid source tarball {tar_path}: {exc}") from exc
+
+    missing = [name for name in required_members if name not in members or members[name].size == 0]
+    if missing:
+        raise MetadataVerificationError(
+            f"{tar_path}: missing or empty source entry(s): {', '.join(missing)}"
+        )
+
+
+def verify_release_dir(release_dir: Path, tag: str) -> dict[str, str]:
+    """Verify combined release directory includes license attachments, exact corresponding source tarball, and archive license contents."""
+    if not release_dir.is_dir():
+        raise MetadataVerificationError(f"Release asset directory not found: {release_dir}")
+
+    _verify_required_files_in_dir(release_dir, REQUIRED_LICENSE_FILES, source_label=str(release_dir))
+
+    src_tar = release_dir / f"Vela-{tag}-src.tar.gz"
+    verify_source_tarball(src_tar, tag)
+
+    checked: list[str] = ["licenses", src_tar.name]
+
+    macos_zip = release_dir / "Vela-macos-arm64.zip"
+    if macos_zip.is_file():
+        with zipfile.ZipFile(macos_zip, "r") as zf:
+            infos = {info.filename: info for info in zf.infolist()}
+            plist_candidates = [name for name in infos if name.endswith(".app/Contents/Info.plist")]
+            if not plist_candidates:
+                raise MetadataVerificationError(f"{macos_zip}: no *.app/Contents/Info.plist found")
+            app_prefix = sorted(plist_candidates)[0][: -len("Contents/Info.plist")]
+            _verify_required_files_in_zip(
+                infos,
+                f"{app_prefix}Contents/Resources/Licenses/",
+                REQUIRED_LICENSE_FILES,
+                source_label=str(macos_zip),
+            )
+        checked.append(macos_zip.name)
+
+    win_zip = release_dir / "Vela-windows-x64-portable.zip"
+    if win_zip.is_file():
+        verify_windows_portable_zip(win_zip)
+        checked.append(win_zip.name)
+
+    android_apk = release_dir / "Vela-android-arm64.apk"
+    if android_apk.is_file():
+        with zipfile.ZipFile(android_apk, "r") as zf:
+            infos = {info.filename: info for info in zf.infolist()}
+            _verify_required_files_in_zip(
+                infos,
+                "assets/licenses/",
+                REQUIRED_LICENSE_FILES,
+                source_label=str(android_apk),
+            )
+        checked.append(android_apk.name)
+
+    return {"tag": tag, "checked": ", ".join(checked)}
 
 
 # ---------------------------------------------------------------------------
@@ -691,9 +865,21 @@ def run_self_test() -> int:
         root = Path(tmp)
 
         # 1. macOS .app & .zip positive + negative cases
-        def make_app(name: str, bundle_id: str, ver: str, build: str, with_bin: bool = True) -> Path:
+        def make_app(
+            name: str,
+            bundle_id: str,
+            ver: str,
+            build: str,
+            with_bin: bool = True,
+            omit_license: str | None = None,
+        ) -> Path:
             app = root / name
             (app / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+            lic_dir = app / "Contents" / "Resources" / "Licenses"
+            lic_dir.mkdir(parents=True, exist_ok=True)
+            for lic in REQUIRED_LICENSE_FILES:
+                if lic != omit_license:
+                    (lic_dir / lic).write_text(f"synthetic {lic}\n", encoding="utf-8")
             plist_data = {
                 "CFBundleIdentifier": bundle_id,
                 "CFBundleShortVersionString": ver,
@@ -705,107 +891,197 @@ def run_self_test() -> int:
                 (app / "Contents" / "MacOS" / EXPECTED_MACOS_EXECUTABLE).write_bytes(b"#!/bin/sh\n")
             return app
 
-        good_app = make_app("VelaHost.app", EXPECTED_MACOS_BUNDLE_ID, "0.7.4-rc.2", "26")
-        res = verify_macos_app(good_app, "0.7.4-rc.2", 26)
-        assert res["version"] == "0.7.4-rc.2" and res["build"] == "26"
+        good_app = make_app("VelaHost.app", EXPECTED_MACOS_BUNDLE_ID, "0.8.0-rc.2", "40")
+        res = verify_macos_app(good_app, "0.8.0-rc.2", 40)
+        assert res["version"] == "0.8.0-rc.2" and res["build"] == "40"
 
         good_zip = root / "Vela-macos-arm64.zip"
         with zipfile.ZipFile(good_zip, "w") as zf:
             for p in sorted(good_app.rglob("*")):
                 if p.is_file():
                     zf.write(p, p.relative_to(root).as_posix())
-        res_zip = verify_macos_zip(good_zip, "0.7.4-rc.2", 26)
+        res_zip = verify_macos_zip(good_zip, "0.8.0-rc.2", 40)
         assert res_zip["bundle_id"] == EXPECTED_MACOS_BUNDLE_ID
 
-        bad_ver_app = make_app("BadVer.app", EXPECTED_MACOS_BUNDLE_ID, "0.7.4", "26")
-        _expect_fail("macos-version-mismatch", lambda: verify_macos_app(bad_ver_app, "0.7.4-rc.2", 26))
+        no_lic_app = make_app("NoLic.app", EXPECTED_MACOS_BUNDLE_ID, "0.8.0-rc.2", "40", omit_license="SOURCE.md")
+        _expect_fail("macos-missing-license-app", lambda: verify_macos_app(no_lic_app, "0.8.0-rc.2", 40))
 
-        bad_id_app = make_app("BadId.app", "com.example.wrong", "0.7.4-rc.2", "26")
-        _expect_fail("macos-wrong-bundle-id", lambda: verify_macos_app(bad_id_app, "0.7.4-rc.2", 26))
+        no_lic_zip = root / "NoLic-macos.zip"
+        with zipfile.ZipFile(no_lic_zip, "w") as zf:
+            for p in sorted(no_lic_app.rglob("*")):
+                if p.is_file():
+                    zf.write(p, p.relative_to(root).as_posix())
+        _expect_fail("macos-missing-license-zip", lambda: verify_macos_zip(no_lic_zip, "0.8.0-rc.2", 40))
 
-        no_bin_app = make_app("NoBin.app", EXPECTED_MACOS_BUNDLE_ID, "0.7.4-rc.2", "26", with_bin=False)
-        _expect_fail("macos-missing-binary", lambda: verify_macos_app(no_bin_app, "0.7.4-rc.2", 26))
+        bad_ver_app = make_app("BadVer.app", EXPECTED_MACOS_BUNDLE_ID, "0.8.0", "40")
+        _expect_fail("macos-version-mismatch", lambda: verify_macos_app(bad_ver_app, "0.8.0-rc.2", 40))
 
-        # 2. Windows PE VS_VERSION_INFO positive + negative cases
+        bad_id_app = make_app("BadId.app", "com.example.wrong", "0.8.0-rc.2", "40")
+        _expect_fail("macos-wrong-bundle-id", lambda: verify_macos_app(bad_id_app, "0.8.0-rc.2", 40))
+
+        no_bin_app = make_app("NoBin.app", EXPECTED_MACOS_BUNDLE_ID, "0.8.0-rc.2", "40", with_bin=False)
+        _expect_fail("macos-missing-binary", lambda: verify_macos_app(no_bin_app, "0.8.0-rc.2", 40))
+
+        # 2. Windows PE VS_VERSION_INFO + portable ZIP + license dir positive + negative cases
         good_exe = root / "vela-win.exe"
         good_exe.write_bytes(
             _build_vs_version_info_blob(
                 {
                     "ProductName": EXPECTED_WINDOWS_PRODUCT_NAME,
-                    "ProductVersion": "0.7.4-rc.2",
-                    "FileVersion": "0.7.4.0",
+                    "ProductVersion": "0.8.0-rc.2",
+                    "FileVersion": "0.8.0.0",
+                    "LegalCopyright": EXPECTED_WINDOWS_COPYRIGHT,
                 }
             )
         )
-        good_installer = root / "Vela-0.7.4-rc.2-win64-setup.exe"
+        good_installer = root / "Vela-0.8.0-rc.2-win64-setup.exe"
         good_installer.write_bytes(b"setup-payload")
-        win_res = verify_windows(good_exe, "0.7.4-rc.2", expected_build=26, installer_path=good_installer)
-        assert win_res["product_version"] == "0.7.4-rc.2"
+
+        good_portable_zip = root / "Vela-windows-x64-portable.zip"
+        with zipfile.ZipFile(good_portable_zip, "w") as zf:
+            zf.writestr("vela-win.exe", b"MZ-portable")
+            for lic in REQUIRED_LICENSE_FILES:
+                zf.writestr(f"Licenses/{lic}", f"synthetic {lic}\n")
+
+        good_lic_dir = root / "win-licenses"
+        good_lic_dir.mkdir()
+        for lic in REQUIRED_LICENSE_FILES:
+            (good_lic_dir / lic).write_text(f"synthetic {lic}\n", encoding="utf-8")
+
+        win_res = verify_windows(
+            good_exe,
+            "0.8.0-rc.2",
+            expected_build=40,
+            installer_path=good_installer,
+            portable_zip_path=good_portable_zip,
+            license_dir=good_lic_dir,
+        )
+        assert win_res["product_version"] == "0.8.0-rc.2"
+
+        bad_copyright_exe = root / "vela-win-bad-copy.exe"
+        bad_copyright_exe.write_bytes(
+            _build_vs_version_info_blob(
+                {
+                    "ProductName": EXPECTED_WINDOWS_PRODUCT_NAME,
+                    "ProductVersion": "0.8.0-rc.2",
+                    "FileVersion": "0.8.0.0",
+                    "LegalCopyright": "MIT License",
+                }
+            )
+        )
+        _expect_fail("windows-bad-copyright", lambda: verify_windows(bad_copyright_exe, "0.8.0-rc.2"))
+
+        bad_portable_zip = root / "Vela-windows-no-lic.zip"
+        with zipfile.ZipFile(bad_portable_zip, "w") as zf:
+            zf.writestr("vela-win.exe", b"MZ-portable")
+            zf.writestr("Licenses/LICENSE", "agpl\n")
+        _expect_fail(
+            "windows-portable-missing-licenses",
+            lambda: verify_windows(good_exe, "0.8.0-rc.2", portable_zip_path=bad_portable_zip),
+        )
 
         bad_exe = root / "vela-win-no-rc.exe"
         bad_exe.write_bytes(
             _build_vs_version_info_blob(
                 {
                     "ProductName": EXPECTED_WINDOWS_PRODUCT_NAME,
-                    "ProductVersion": "0.7.4",
-                    "FileVersion": "0.7.4.0",
+                    "ProductVersion": "0.8.0",
+                    "FileVersion": "0.8.0.0",
+                    "LegalCopyright": EXPECTED_WINDOWS_COPYRIGHT,
                 }
             )
         )
-        _expect_fail("windows-missing-rc-suffix", lambda: verify_windows(bad_exe, "0.7.4-rc.2"))
+        _expect_fail("windows-missing-rc-suffix", lambda: verify_windows(bad_exe, "0.8.0-rc.2"))
 
-        bad_installer = root / "Vela-0.7.4-win64-setup.exe"
+        bad_installer = root / "Vela-0.8.0-win64-setup.exe"
         bad_installer.write_bytes(b"setup-payload")
         _expect_fail(
             "windows-installer-name-mismatch",
-            lambda: verify_windows(good_exe, "0.7.4-rc.2", installer_path=bad_installer),
+            lambda: verify_windows(good_exe, "0.8.0-rc.2", installer_path=bad_installer),
         )
 
         # 3. Android APK zip positive + negative cases (forcing pure-Python AXML fallback)
-        def make_apk(name: str, pkg: str, ver: str, code: int, with_so: bool = True) -> Path:
+        def make_apk(
+            name: str,
+            pkg: str,
+            ver: str,
+            code: int,
+            with_so: bool = True,
+            omit_license: str | None = None,
+        ) -> Path:
             apk = root / name
             with zipfile.ZipFile(apk, "w") as zf:
                 zf.writestr("AndroidManifest.xml", _build_synthetic_axml(pkg, ver, code))
                 if with_so:
                     zf.writestr(EXPECTED_ANDROID_JNI_LIB, b"\x7fELFsynthetic")
+                for lic in REQUIRED_LICENSE_FILES:
+                    if lic != omit_license:
+                        zf.writestr(f"assets/licenses/{lic}", f"synthetic {lic}\n")
             return apk
 
-        good_apk = make_apk("good.apk", EXPECTED_ANDROID_PACKAGE, "0.7.4-rc.2", 26)
-        # Test AXML parser directly so synthetic APK doesn't depend on aapt2 accepting minimal manifest
+        good_apk = make_apk("Vela-android-arm64.apk", EXPECTED_ANDROID_PACKAGE, "0.8.0-rc.2", 40)
         with zipfile.ZipFile(good_apk, "r") as zf:
             attrs = parse_android_manifest_axml(zf.read("AndroidManifest.xml"))
         assert attrs == {
             "package": EXPECTED_ANDROID_PACKAGE,
-            "versionName": "0.7.4-rc.2",
-            "versionCode": "26",
+            "versionName": "0.8.0-rc.2",
+            "versionCode": "40",
         }
 
         # Run verify_android_apk with find_aapt2 temporarily patched to None to verify full fallback flow
         orig_find = globals()["find_aapt2"]
         try:
             globals()["find_aapt2"] = lambda: None
-            apk_res = verify_android_apk(good_apk, "0.7.4-rc.2", 26, require_aapt2=False)
+            apk_res = verify_android_apk(good_apk, "0.8.0-rc.2", 40, require_aapt2=False)
             assert apk_res["package"] == EXPECTED_ANDROID_PACKAGE
-            assert apk_res["version"] == "0.7.4-rc.2"
-            assert apk_res["build"] == "26"
+            assert apk_res["version"] == "0.8.0-rc.2"
+            assert apk_res["build"] == "40"
 
-            no_so_apk = make_apk("no-so.apk", EXPECTED_ANDROID_PACKAGE, "0.7.4-rc.2", 26, with_so=False)
-            _expect_fail("android-missing-jni-lib", lambda: verify_android_apk(no_so_apk, "0.7.4-rc.2", 26))
+            no_so_apk = make_apk("no-so.apk", EXPECTED_ANDROID_PACKAGE, "0.8.0-rc.2", 40, with_so=False)
+            _expect_fail("android-missing-jni-lib", lambda: verify_android_apk(no_so_apk, "0.8.0-rc.2", 40))
 
-            bad_ver_apk = make_apk("bad-ver.apk", EXPECTED_ANDROID_PACKAGE, "0.7.4", 26)
-            _expect_fail("android-version-mismatch", lambda: verify_android_apk(bad_ver_apk, "0.7.4-rc.2", 26))
+            no_lic_apk = make_apk("no-lic.apk", EXPECTED_ANDROID_PACKAGE, "0.8.0-rc.2", 40, omit_license="LICENSE-MIT")
+            _expect_fail("android-missing-license", lambda: verify_android_apk(no_lic_apk, "0.8.0-rc.2", 40))
 
-            bad_pkg_apk = make_apk("bad-pkg.apk", "com.example.other", "0.7.4-rc.2", 26)
-            _expect_fail("android-wrong-package", lambda: verify_android_apk(bad_pkg_apk, "0.7.4-rc.2", 26))
+            bad_ver_apk = make_apk("bad-ver.apk", EXPECTED_ANDROID_PACKAGE, "0.8.0", 40)
+            _expect_fail("android-version-mismatch", lambda: verify_android_apk(bad_ver_apk, "0.8.0-rc.2", 40))
+
+            bad_pkg_apk = make_apk("bad-pkg.apk", "com.example.other", "0.8.0-rc.2", 40)
+            _expect_fail("android-wrong-package", lambda: verify_android_apk(bad_pkg_apk, "0.8.0-rc.2", 40))
 
             _expect_fail(
                 "android-require-aapt2-missing",
-                lambda: verify_android_apk(good_apk, "0.7.4-rc.2", 26, require_aapt2=True),
+                lambda: verify_android_apk(good_apk, "0.8.0-rc.2", 40, require_aapt2=True),
             )
         finally:
             globals()["find_aapt2"] = orig_find
 
-    print("[vela] verify-artifact-metadata.py self-test passed (macOS, Windows, Android).")
+        # 4. Combined release-dir verification (license files + corresponding source tarball + archives)
+        rel_dir = root / "release-assets"
+        rel_dir.mkdir()
+        for lic in REQUIRED_LICENSE_FILES:
+            (rel_dir / lic).write_text(f"synthetic {lic}\n", encoding="utf-8")
+        shutil.copy(good_zip, rel_dir / "Vela-macos-arm64.zip")
+        shutil.copy(good_portable_zip, rel_dir / "Vela-windows-x64-portable.zip")
+        shutil.copy(good_apk, rel_dir / "Vela-android-arm64.apk")
+
+        src_stage = root / "src-stage" / "Vela-v0.8.0-rc.2"
+        (src_stage / "core" / "vela-protocol").mkdir(parents=True)
+        for lic in REQUIRED_LICENSE_FILES:
+            (src_stage / lic).write_text(f"synthetic {lic}\n", encoding="utf-8")
+        (src_stage / "core" / "vela-protocol" / "LICENSE").write_text("synthetic LICENSE-MIT\n", encoding="utf-8")
+        src_tar = rel_dir / "Vela-v0.8.0-rc.2-src.tar.gz"
+        with tarfile.open(src_tar, "w:gz") as tf:
+            tf.add(src_stage, arcname="Vela-v0.8.0-rc.2")
+
+        rel_res = verify_release_dir(rel_dir, "v0.8.0-rc.2")
+        assert "Vela-v0.8.0-rc.2-src.tar.gz" in rel_res["checked"]
+
+        # Negative release-dir case: missing corresponding source tarball
+        src_tar.unlink()
+        _expect_fail("release-dir-missing-source-tarball", lambda: verify_release_dir(rel_dir, "v0.8.0-rc.2"))
+
+    print("[vela] verify-artifact-metadata.py self-test passed (macOS, Windows, Android, license & source gates).")
     return 0
 
 
@@ -833,13 +1109,15 @@ def build_parser() -> argparse.ArgumentParser:
     mac.add_argument("--expected-version", required=True, help="Expected CFBundleShortVersionString.")
     mac.add_argument("--expected-build", required=True, type=int, help="Expected integer CFBundleVersion.")
 
-    win = sub.add_parser("windows", help="Verify Windows PE executable and optional installer.")
+    win = sub.add_parser("windows", help="Verify Windows PE executable, optional installer, portable ZIP, and licenses.")
     win.add_argument("--exe", required=True, type=Path, help="Path to vela-win.exe.")
     win.add_argument("--expected-version", required=True, help="Expected ProductVersion (with -rc.x if any).")
     win.add_argument("--expected-build", type=int, default=None, help="Optional expected build number.")
     win.add_argument("--installer", type=Path, default=None, help="Optional path to Inno Setup installer .exe.")
+    win.add_argument("--portable-zip", type=Path, default=None, help="Optional path to Windows portable ZIP archive.")
+    win.add_argument("--license-dir", type=Path, default=None, help="Optional path to directory containing bundled license files.")
 
-    and_p = sub.add_parser("android", help="Verify Android release APK metadata and native JNI library.")
+    and_p = sub.add_parser("android", help="Verify Android release APK metadata, JNI lib, and license assets.")
     and_p.add_argument("--apk", required=True, type=Path, help="Path to Android APK.")
     and_p.add_argument("--expected-version", required=True, help="Expected android:versionName.")
     and_p.add_argument("--expected-build", required=True, type=int, help="Expected integer android:versionCode.")
@@ -848,6 +1126,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail instead of falling back to pure-Python AXML parser if aapt2 is unavailable.",
     )
+
+    rel_p = sub.add_parser("release-dir", help="Verify assembled release directory license attachments, source tarball, and archive contents.")
+    rel_p.add_argument("--dir", required=True, type=Path, help="Path to assembled release-assets directory.")
+    rel_p.add_argument("--tag", required=True, help="Release tag (e.g. v0.8.0 or v0.8.0-rc.2).")
 
     return parser
 
@@ -883,6 +1165,8 @@ def main(argv: list[str] | None = None) -> int:
                 expected_version=args.expected_version,
                 expected_build=args.expected_build,
                 installer_path=args.installer,
+                portable_zip_path=args.portable_zip,
+                license_dir=args.license_dir,
             )
             print(
                 f"[vela] Windows artifact metadata OK: ProductVersion={res['product_version']} "
@@ -901,6 +1185,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"[vela] Android APK metadata OK ({res['parser']}): package={res['package']} "
                 f"versionName={res['version']} versionCode={res['build']}"
             )
+            return 0
+
+        if args.platform == "release-dir":
+            res = verify_release_dir(args.dir, tag=args.tag)
+            print(f"[vela] Release directory license & source check OK ({res['tag']}): {res['checked']}")
             return 0
 
         parser.error(f"Unsupported platform: {args.platform}")

@@ -589,42 +589,42 @@ check("settings changes post save_config and snapshots never clobber document.ac
   assert.equal(optChannel.value, "stable");
 });
 
-// 5. RC version + build renders full `-rc.2` suffix and build number in sidebar & About badge (#28).
-check("RC version and build render completely in sidebar and About badge", () => {
+// 5. v0.8 RC & GA version + build render completely with AGPL-3.0-or-later in sidebar & About badge.
+check("v0.8 RC and GA versions render completely with AGPL-3.0-or-later in sidebar and About badge", () => {
   const ui = createUiHarness();
   ui.emitFromHost(
     makeSnapshot({
-      version: "0.7.4-rc.2",
-      build: "35",
+      version: "0.8.0-rc.2",
+      build: "40",
       config: { language: "zh-Hans" },
     })
   );
 
-  assert.equal(ui.byId.get("version-meta").textContent, "v0.7.4-rc.2 (build 35) · MIT");
-  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.7.4-rc.2 (build 35)");
+  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.0-rc.2 (build 40) · AGPL-3.0-or-later");
+  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.0-rc.2 (build 40)");
 
-  // Verify English locale also preserves the full RC suffix + build number and EN button copy.
+  // Verify English locale & GA version preserve license label and EN button copy.
   ui.emitFromHost(
     makeSnapshot({
-      version: "0.7.4-rc.2",
-      build: "35",
+      version: "0.8.0",
+      build: "40",
       config: { language: "en" },
     })
   );
-  assert.equal(ui.byId.get("version-meta").textContent, "v0.7.4-rc.2 (build 35) · MIT");
-  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.7.4-rc.2 (build 35)");
+  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.0 (build 40) · AGPL-3.0-or-later");
+  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.0 (build 40)");
   assert.equal(ui.byId.get("btn-check-updates").textContent, "Check for Updates");
 
-  // Verify empty build omits parenthesized build suffix without dropping `-rc.2`.
+  // Verify empty build omits parenthesized build suffix without dropping `-rc.2` or AGPL suffix.
   ui.emitFromHost(
     makeSnapshot({
-      version: "0.7.4-rc.2",
+      version: "0.8.0-rc.2",
       build: "",
       config: { language: "en" },
     })
   );
-  assert.equal(ui.byId.get("version-meta").textContent, "v0.7.4-rc.2 · MIT");
-  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.7.4-rc.2");
+  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.0-rc.2 · AGPL-3.0-or-later");
+  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.0-rc.2");
 });
 
 // 6. VDD health states render accurately in zh-Hans & en, coalesce duplicate clicks, drop stale
@@ -1001,8 +1001,52 @@ check("Weak-network telemetry renders honest em-dash placeholders and live metri
   assert.equal(telPath.textContent, "—");
 });
 
-// 7. Windows Inno Setup installer copy, URL, default-unchecked task, and skipifsilent stay aligned.
-check("windows/installer/vela.iss aligns MTT Virtual Display Driver copy with releases URL", () => {
+// 6d. Expired/disabled pairing token clears stale QR SVG & token text while preserving Refresh Code.
+check("Expired pairing token clears stale QR SVG and token text while keeping Refresh Code usable", () => {
+  const ui = createUiHarness();
+  const qrBox = ui.byId.get("qr-container");
+  const btnCopyQr = ui.byId.get("btn-copy-qr");
+  const btnRotate = ui.byId.get("btn-rotate-token");
+  const kvTokenRow = ui.byId.get("kv-token-row");
+  const kvToken = ui.byId.get("kv-token");
+  const qrMeta = ui.byId.get("qr-disclosure-meta");
+
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "zh-Hans" },
+    pairing_token: "live-120s-token",
+    qr_svg: "<svg id='active-qr'></svg>",
+    pairing_json: "{\"pairing_token\":\"live-120s-token\"}",
+    can_copy_pairing: true,
+    can_rotate_pairing_token: true,
+  }));
+  assert.equal(qrBox.innerHTML, "<svg id='active-qr'></svg>");
+  assert.equal(kvTokenRow.hidden, false);
+  assert.equal(kvToken.textContent, "live-120s-token");
+  assert.equal(btnCopyQr.disabled, false);
+
+  // Token expires after 120s TTL -> snapshot arrives with null token and empty qr_svg.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "zh-Hans" },
+    pairing_token: null,
+    qr_svg: "",
+    pairing_json: "",
+    can_copy_pairing: false,
+    can_rotate_pairing_token: true,
+  }));
+  assert.equal(qrBox.innerHTML, "", "expired token must wipe stale QR SVG");
+  assert.equal(kvToken.textContent, "", "expired token must clear stale token text");
+  assert.equal(kvTokenRow.hidden, true, "expired token must hide token row");
+  assert.equal(btnCopyQr.disabled, true, "expired token must disable Copy Pairing JSON");
+  assert.equal(btnRotate.hidden, false, "Refresh Code button must remain visible");
+  assert.match(qrMeta.textContent, /已过期/);
+
+  ui.clearPosted();
+  btnRotate.click();
+  assert.deepEqual(ui.postedMessages, [{ type: "rotate_pairing_token" }]);
+});
+
+// 7. Windows Inno Setup installer copy, URL, default-unchecked task, skipifsilent, and bundled Licenses stay aligned.
+check("windows/installer/vela.iss aligns MTT Virtual Display Driver copy and bundles Licenses", () => {
   const issPath = path.join(repoRoot, "windows", "installer", "vela.iss");
   const iss = fs.readFileSync(issPath, "utf8");
   assert.match(
@@ -1022,6 +1066,12 @@ check("windows/installer/vela.iss aligns MTT Virtual Display Driver copy with re
     iss,
     /Filename:\s*"https:\/\/github\.com\/VirtualDrivers\/Virtual-Display-Driver\/releases";[^\r\n]*skipifsilent;\s*Tasks:\s*vddguide/
   );
+  for (const lic of ["LICENSE", "LICENSE-MIT", "THIRD_PARTY.md", "SOURCE.md"]) {
+    assert.ok(
+      iss.includes(`Source: "..\\..\\${lic}"; DestDir: "{app}\\Licenses"`),
+      `vela.iss must install ${lic} into {app}\\Licenses`
+    );
+  }
 });
 
 console.log(`[vela] Windows UI IPC contract passed (${assertionsRun} contract suites verified).`);

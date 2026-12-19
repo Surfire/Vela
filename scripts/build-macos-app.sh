@@ -67,6 +67,15 @@ if [[ -f "$ROOT/docs/brand/Vela.icns" ]]; then
     cp "$ROOT/docs/brand/Vela.icns" "$APP_DIR/Contents/Resources/Vela.icns"
 fi
 
+mkdir -p "$APP_DIR/Contents/Resources/Licenses"
+for lic_file in LICENSE LICENSE-MIT THIRD_PARTY.md SOURCE.md; do
+    if [[ ! -s "$ROOT/$lic_file" ]]; then
+        echo "[vela] ERROR: Required license/source file missing or empty: $ROOT/$lic_file" >&2
+        exit 1
+    fi
+    cp "$ROOT/$lic_file" "$APP_DIR/Contents/Resources/Licenses/$lic_file"
+done
+
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

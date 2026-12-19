@@ -1333,9 +1333,17 @@ pub unsafe extern "C" fn vela_server_pairing_token(
 ) -> usize {
     ffi_guard(0, || {
         let Some(h) = lookup_server_handle(handle) else {
+            if !out_buf.is_null() && out_len > 0 {
+                unsafe { *out_buf = 0 };
+            }
             return 0;
         };
-        let token = h.server.pairing_token();
+        let Some(token) = h.server.active_pairing_token() else {
+            if !out_buf.is_null() && out_len > 0 {
+                unsafe { *out_buf = 0 };
+            }
+            return 0;
+        };
         copy_c_string(&token, out_buf, out_len)
     })
 }
@@ -1355,9 +1363,15 @@ pub unsafe extern "C" fn vela_server_rotate_pairing_token(
 ) -> usize {
     ffi_guard(0, || {
         let Some(h) = lookup_server_handle(handle) else {
+            if !out_buf.is_null() && out_len > 0 {
+                unsafe { *out_buf = 0 };
+            }
             return 0;
         };
         let Ok(token) = h.server.rotate_pairing_token() else {
+            if !out_buf.is_null() && out_len > 0 {
+                unsafe { *out_buf = 0 };
+            }
             return 0;
         };
         copy_c_string(&token, out_buf, out_len)
@@ -1485,6 +1499,9 @@ pub unsafe extern "C" fn vela_server_revoke_all_peers(
             return 0;
         };
         let Ok((_, token)) = h.server.revoke_all_authorized_peers_and_rotate() else {
+            if !out_buf.is_null() && out_len > 0 {
+                unsafe { *out_buf = 0 };
+            }
             return 0;
         };
         if let Some(slot) = h
@@ -7482,5 +7499,59 @@ mod tests {
             vela_client_disconnect(cli_handle);
             vela_server_stop(srv_handle);
         }
+    }
+
+    #[test]
+    fn ffi_pairing_token_returns_empty_when_disabled_and_recovers_on_manual_rotate() {
+        extern "C" fn noop_cb(_: *mut c_void, _: u32, _: *const u8, _: usize) {}
+
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(noop_cb),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!handle.is_null());
+
+        let mut buf = [0x41 as c_char; 128];
+        let n1 = unsafe { vela_server_pairing_token(handle, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(n1, 32);
+
+        // Force pairing into Disabled via RNG failure on manual rotate.
+        let inner = lookup_server_handle(handle).expect("registered server handle");
+        inner.server.auth().set_token_generator(Arc::new(|| {
+            Err(vela_transport::TransportError::Tls(
+                "injected FFI RNG fail".into(),
+            ))
+        }));
+        buf.fill(0x41 as c_char);
+        let n_fail =
+            unsafe { vela_server_rotate_pairing_token(handle, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(n_fail, 0);
+        assert_eq!(buf[0], 0, "failed rotate must NUL-terminate out_buf");
+
+        // Subsequent vela_server_pairing_token MUST return 0 and clear out_buf (no stale token).
+        buf.fill(0x42 as c_char);
+        let n_empty = unsafe { vela_server_pairing_token(handle, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(n_empty, 0);
+        assert_eq!(
+            buf[0], 0,
+            "disabled pairing token must return empty C string"
+        );
+
+        // Restore RNG and manually rotate -> fresh 32-char token returned cleanly.
+        inner
+            .server
+            .auth()
+            .set_token_generator(Arc::new(vela_transport::tls::generate_pairing_token));
+        let n_ok = unsafe { vela_server_rotate_pairing_token(handle, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(n_ok, 32);
+        let n_live = unsafe { vela_server_pairing_token(handle, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(n_live, 32);
+
+        unsafe { vela_server_stop(handle) };
     }
 }

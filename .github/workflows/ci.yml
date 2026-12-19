@@ -163,6 +163,10 @@ jobs:
             --zip /tmp/vela-ci-dist/Vela-macos-arm64.zip \
             --expected-version "$EXPECTED_VERSION" \
             --expected-build "$EXPECTED_BUILD"
+          python3 -B scripts/verify-artifact-metadata.py macos \
+            --dmg /tmp/vela-ci-dist/Vela-macos-arm64.dmg \
+            --expected-version "$EXPECTED_VERSION" \
+            --expected-build "$EXPECTED_BUILD"
 
   verify-android:
     needs: [scope]
@@ -337,7 +341,17 @@ jobs:
           if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
             throw "Expected installer not produced: $installerPath"
           }
-          python -B scripts/verify-artifact-metadata.py windows --exe "windows/target/release/vela-win.exe" --installer "$installerPath" --expected-version "$version"
+          $portableStage = Join-Path $env:RUNNER_TEMP "vela-ci-portable-stage"
+          if (Test-Path $portableStage) { Remove-Item -Recurse -Force $portableStage }
+          New-Item -ItemType Directory -Force -Path (Join-Path $portableStage "Licenses") | Out-Null
+          Copy-Item -Path $exe -Destination (Join-Path $portableStage "vela-win.exe") -Force
+          foreach ($lic in @("LICENSE", "LICENSE-MIT", "THIRD_PARTY.md", "SOURCE.md")) {
+            Copy-Item -Path $lic -Destination (Join-Path (Join-Path $portableStage "Licenses") $lic) -Force
+          }
+          $portableZip = Join-Path $outDir "Vela-windows-x64-portable.zip"
+          Compress-Archive -Path (Join-Path $portableStage "*") -DestinationPath $portableZip -Force
+          Remove-Item -Recurse -Force $portableStage
+          python -B scripts/verify-artifact-metadata.py windows --exe "windows/target/release/vela-win.exe" --installer "$installerPath" --portable-zip "$portableZip" --expected-version "$version"
 
   ci-gate:
     name: CI Gate

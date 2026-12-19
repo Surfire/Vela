@@ -1,6 +1,6 @@
 # Third-Party Dependencies & Attribution
 
-Vela's original source code is released under the [MIT License](LICENSE). Third-party crates, libraries, platform SDKs, and optional external drivers retain their respective licenses.
+Vela's core engine and applications (`v0.8+`) are released under the [GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)](LICENSE) (with a Commercial Dual-License option; see [SOURCE.md](SOURCE.md) for corresponding source instructions). The `vela-protocol` wire crate ([`core/vela-protocol/LICENSE`](core/vela-protocol/LICENSE)), `SKILL.md`, plugin templates, and documentation remain under the [MIT License](LICENSE-MIT), and historical `v0.1–v0.7.x` releases remain permanently under MIT. Third-party crates, libraries, platform SDKs, and optional external drivers retain their respective licenses.
 
 ## Inspecting Pinned Dependencies
 

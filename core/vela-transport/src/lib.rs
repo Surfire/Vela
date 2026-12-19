@@ -1846,13 +1846,25 @@ impl IncomingClient {
                         client_id,
                         client_name,
                         ..
-                    } => self.auth.verify_token_and_enroll_with_pubkey(
+                    } => match self.auth.verify_token_and_enroll_with_pubkey(
                         peer_id,
                         peer_ed25519_pubkey.as_deref(),
                         token,
                         client_id.clone(),
                         Some(client_name.clone()),
-                    )?,
+                    ) {
+                        Ok(true) => true,
+                        Ok(false) => false,
+                        Err(err) => {
+                            tracing::warn!(
+                                "Rejecting pairing enrollment for peer {peer_id}: atomic persistence/RNG failed ({err})"
+                            );
+                            conn.close_with_code(401, b"unauthorized");
+                            return Err(TransportError::Unauthorized(format!(
+                                "peer {peer_id} enrollment rejected"
+                            )));
+                        }
+                    },
                     _ => false,
                 };
 
@@ -1929,12 +1941,20 @@ impl VelaServer {
         cert_dir: Option<&Path>,
         auth_enforced: bool,
     ) -> Result<Self, TransportError> {
+        let auth = Arc::new(HostAuthManager::new(cert_dir, auth_enforced)?);
+        Self::bind_with_auth_manager(bind_addr, cert_dir, auth)
+    }
+
+    pub fn bind_with_auth_manager(
+        bind_addr: SocketAddr,
+        cert_dir: Option<&Path>,
+        auth: Arc<HostAuthManager>,
+    ) -> Result<Self, TransportError> {
         tls::install_crypto_provider();
         let identity = match cert_dir {
             Some(dir) => HostIdentity::load_or_generate(dir)?,
             None => HostIdentity::generate_ephemeral()?,
         };
-        let auth = Arc::new(HostAuthManager::new(cert_dir, auth_enforced)?);
         let rtc_cwnd_floor = Arc::new(AtomicU64::new(0));
         let mut server_config = tls::build_server_config(&identity)?;
         server_config.transport_config(build_transport_config_with_rtc_floor(
@@ -2012,6 +2032,10 @@ impl VelaServer {
 
     pub fn auth(&self) -> &Arc<HostAuthManager> {
         &self.auth
+    }
+
+    pub fn active_pairing_token(&self) -> Option<String> {
+        self.auth.active_pairing_token()
     }
 
     pub fn pairing_token(&self) -> String {
@@ -11728,5 +11752,230 @@ mod tests {
         .expect("p2p direct winner");
         assert_eq!(winner3.0, "p2p_direct");
         assert!(started3.elapsed() < Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn pairing_ttl_expiry_and_persist_failure_close_quic_401_without_hello_replay_or_token_leak()
+     {
+        let cert_dir = std::env::temp_dir().join(format!(
+            "vela_quic_ttl_fault_test_{}_{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&cert_dir);
+
+        let base = Instant::now();
+        let elapsed_secs = Arc::new(AtomicU64::new(0));
+        let clock_secs = elapsed_secs.clone();
+        let clock: tls::MonotonicClock =
+            Arc::new(move || base + Duration::from_secs(clock_secs.load(Ordering::SeqCst)));
+
+        let auth = Arc::new(
+            HostAuthManager::new_with_hooks(
+                Some(&cert_dir),
+                true,
+                tls::DEFAULT_PAIRING_TOKEN_TTL,
+                clock,
+                Arc::new(tls::generate_pairing_token),
+                tls::AuthPersistOps::real(),
+            )
+            .unwrap(),
+        );
+        let server = Arc::new(
+            VelaServer::bind_with_auth_manager(
+                "127.0.0.1:0".parse().unwrap(),
+                Some(&cert_dir),
+                auth.clone(),
+            )
+            .unwrap(),
+        );
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let client_a = ClientIdentity::generate_ephemeral().unwrap();
+        let client_b = ClientIdentity::generate_ephemeral().unwrap();
+        let client_c = ClientIdentity::generate_ephemeral().unwrap();
+
+        let hello_replayed_count = Arc::new(AtomicUsize::new(0));
+        let srv = server.clone();
+        let hello_replayed_srv = hello_replayed_count.clone();
+        let srv_task = tokio::spawn(async move {
+            while let Some(inc) = srv.accept_incoming().await {
+                let hello_counter = hello_replayed_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(session) = inc.accept().await else {
+                        return;
+                    };
+                    while let Ok(msg) = session.recv_control().await {
+                        match msg {
+                            ControlMessage::Hello { .. } => {
+                                hello_counter.fetch_add(1, Ordering::SeqCst);
+                                let _ = session
+                                    .send_control(&ControlMessage::HelloAck {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        host_name: "TtlHost".into(),
+                                        display_width: 1280,
+                                        display_height: 720,
+                                        scale: 2,
+                                        orientation: Orientation::Landscape,
+                                        active_codec: VideoCodec::Hevc,
+                                    })
+                                    .await;
+                            }
+                            ControlMessage::Ping { ts_us } => {
+                                let _ = session
+                                    .send_control(&ControlMessage::Pong {
+                                        ts_us,
+                                        rtt_us: 50,
+                                        fps: 60,
+                                        bitrate_kbps: 10_000,
+                                    })
+                                    .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. Enroll Client A within TTL (t=10s).
+        elapsed_secs.store(10, Ordering::SeqCst);
+        let tok_a = server.active_pairing_token().unwrap();
+        let (sess_a, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_a, Duration::from_secs(2))
+                .await
+                .unwrap();
+        sess_a
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "ClientA".into(),
+                width: 1280,
+                height: 720,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: Some(tok_a),
+                client_id: Some("a".into()),
+            })
+            .await
+            .unwrap();
+        let ack_a = tokio::time::timeout(Duration::from_secs(2), sess_a.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ack_a, ControlMessage::HelloAck { .. }));
+        assert_eq!(hello_replayed_count.load(Ordering::SeqCst), 1);
+        sess_a.close();
+
+        // 2. Advance past TTL boundary (t=130s >= 10s+120s): Client B with expired token MUST be closed with 401.
+        let tok_b = server.active_pairing_token().unwrap();
+        elapsed_secs.store(130, Ordering::SeqCst);
+        assert_eq!(server.active_pairing_token(), None);
+        let (sess_b, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_b, Duration::from_secs(2))
+                .await
+                .unwrap();
+        sess_b
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "ExpiredB".into(),
+                width: 1280,
+                height: 720,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: Some(tok_b.clone()),
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        let err_b = tokio::time::timeout(Duration::from_secs(2), sess_b.recv_control())
+            .await
+            .unwrap()
+            .expect_err("expired pairing token must be closed with 401");
+        assert!(
+            matches!(err_b, TransportError::Unauthorized(_))
+                && err_b.to_string().contains("401")
+                && !err_b.to_string().contains(&tok_b),
+            "expired rejection must return 401 without leaking token, got: {err_b}"
+        );
+        assert_eq!(hello_replayed_count.load(Ordering::SeqCst), 1);
+        assert_eq!(server.authorized_peer_count(), 1);
+
+        // 3. Manually rotate token, inject atomic rename failure -> Client C MUST get 401, zero Hello replay, zero ghost auth!
+        let tok_c = server.rotate_pairing_token().unwrap();
+        auth.set_persist_ops(tls::AuthPersistOps {
+            write_tmp: Arc::new(|p, b| std::fs::write(p, b)),
+            rename: Arc::new(|_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected rename failure",
+                ))
+            }),
+        });
+        let (sess_c, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_c, Duration::from_secs(2))
+                .await
+                .unwrap();
+        sess_c
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "FaultC".into(),
+                width: 1280,
+                height: 720,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: Some(tok_c.clone()),
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        let err_c = tokio::time::timeout(Duration::from_secs(2), sess_c.recv_control())
+            .await
+            .unwrap()
+            .expect_err("persist failure must close QUIC connection with 401");
+        assert!(
+            matches!(err_c, TransportError::Unauthorized(_))
+                && err_c.to_string().contains("401")
+                && !err_c.to_string().contains(&tok_c),
+            "persist failure must close with 401 and never leak token, got: {err_c}"
+        );
+        assert_eq!(
+            hello_replayed_count.load(Ordering::SeqCst),
+            1,
+            "failed enrollment must NEVER replay Hello"
+        );
+        assert_eq!(server.authorized_peer_count(), 1);
+        assert_eq!(
+            server.active_pairing_token(),
+            None,
+            "failed enrollment must disable pairing rather than restoring old token"
+        );
+
+        // 4. Already-enrolled Client A STILL reconnects cleanly over Direct QUIC even while pairing is Disabled!
+        let (reconn_a, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_a, Duration::from_secs(2))
+                .await
+                .unwrap();
+        reconn_a
+            .send_control(&ControlMessage::Ping { ts_us: 9001 })
+            .await
+            .unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(2), reconn_a.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(pong, ControlMessage::Pong { ts_us: 9001, .. }));
+        reconn_a.close();
+
+        // Also confirm unified P2P identity authorization for Client A survived unchanged.
+        let a_pk_hex = tls::format_fingerprint_hex(&client_a.ed25519_pubkey().unwrap());
+        assert!(auth.is_authorized(&format!("p2p:{a_pk_hex}")));
+
+        server.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        let _ = std::fs::remove_dir_all(&cert_dir);
     }
 }

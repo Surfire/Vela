@@ -735,31 +735,32 @@
 
     const verLabel = s.build ? `v${s.version} (build ${s.build})` : `v${s.version}`;
     const verMeta = document.getElementById("version-meta");
-    if (verMeta) verMeta.textContent = `${verLabel} · MIT`;
+    if (verMeta) verMeta.textContent = `${verLabel} · AGPL-3.0-or-later`;
     const verPill = document.getElementById("about-version-pill");
     if (verPill) verPill.textContent = verLabel;
 
     const hostBadge = document.getElementById("host-name-badge");
     if (hostBadge) hostBadge.textContent = s.host_name || "Windows PC";
 
+    const hasValidPairing = !!(s.pairing_token && s.qr_svg && s.can_copy_pairing !== false);
     const qrBox = document.getElementById("qr-container");
     if (qrBox) {
-      qrBox.innerHTML = s.qr_svg ? s.qr_svg : "";
+      qrBox.innerHTML = hasValidPairing ? s.qr_svg : "";
     }
     const btnCopyQr = document.getElementById("btn-copy-qr");
     if (btnCopyQr) {
-      btnCopyQr.disabled = s.can_copy_pairing === false || !s.pairing_json;
+      btnCopyQr.disabled = !hasValidPairing || !s.pairing_json;
     }
 
     // QR Privacy Shield: once >= 1 device has paired, auto-shield the QR & plaintext pairing_token
     // so casual screenshots shared to group chats never expose live credentials.
     const peerCount = Number(s.authorized_peer_count || 0);
-    if (peerCount > lastAuthorizedPeerCount) {
+    if (peerCount > lastAuthorizedPeerCount || !hasValidPairing) {
       qrRevealed = false;
       clearTimeout(qrAutoShieldTimer);
     }
     lastAuthorizedPeerCount = peerCount;
-    const isShielded = peerCount > 0 && !qrRevealed;
+    const isShielded = hasValidPairing && peerCount > 0 && !qrRevealed;
     if (qrBox) qrBox.classList.toggle("is-shielded", isShielded);
     const shieldEl = document.getElementById("qr-privacy-shield");
     if (shieldEl) shieldEl.hidden = !isShielded;
@@ -770,7 +771,7 @@
         : `${peerCount} paired device(s) · Protected from screenshots`;
     }
     const btnHideQr = document.getElementById("btn-hide-qr");
-    if (btnHideQr) btnHideQr.hidden = !(peerCount > 0 && qrRevealed);
+    if (btnHideQr) btnHideQr.hidden = !(hasValidPairing && peerCount > 0 && qrRevealed);
 
     const kvPeerCount = document.getElementById("kv-peer-count");
     if (kvPeerCount) {
@@ -809,10 +810,11 @@
     const kvTokenRow = document.getElementById("kv-token-row");
     const kvToken = document.getElementById("kv-token");
     if (kvTokenRow && kvToken) {
-      if (s.pairing_token) {
+      if (hasValidPairing && s.pairing_token) {
         kvTokenRow.hidden = false;
         kvToken.textContent = isShielded ? "••••••••••••••••" : s.pairing_token;
       } else {
+        kvToken.textContent = "";
         kvTokenRow.hidden = true;
       }
     }
@@ -936,7 +938,9 @@
     if (qrDisclosureMeta) {
       qrDisclosureMeta.textContent = isConnected
         ? (zh ? "连接中自动收起" : "Collapsed while connected")
-        : (zh ? "一次性二维码" : "One-Time QR");
+        : !hasValidPairing
+          ? (zh ? "配对码已过期 · 点击刷新" : "Code Expired · Refresh")
+          : (zh ? "一次性二维码" : "One-Time QR");
     }
 
     const updatePill = document.getElementById("update-pill");

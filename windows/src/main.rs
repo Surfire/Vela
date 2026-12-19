@@ -2111,7 +2111,7 @@ fn main() -> Result<()> {
     };
     let fp = server.fingerprint_hex();
     let p2p_endpoint_id = server.p2p_endpoint_id().unwrap_or_default();
-    let initial_pairing_token = Some(server.pairing_token());
+    let initial_pairing_token = server.active_pairing_token();
     let actual_port = server.local_addr()?.port();
     let actual_usb_bridge_port = server.usb_bridge_port();
     info!(
@@ -2234,7 +2234,7 @@ fn main() -> Result<()> {
                     port: actual_port,
                     fingerprint: fp.clone(),
                     p2p_endpoint_id: p2p_endpoint_id.clone(),
-                    pairing_token: Some(server_for_state.pairing_token()),
+                    pairing_token: server_for_state.active_pairing_token(),
                     authorized_peer_count: server_for_state.authorized_peer_count(),
                     vdd_driver: cur_vdd.to_string(),
                     connected: snap.connected,
@@ -2715,7 +2715,12 @@ mod windows_shell {
                     svc.vdd_driver
                 };
                 let trusted = svc_health.identity_trusted && !svc.fingerprint.trim().is_empty();
+                let pairing_token = svc.pairing_token.and_then(|t| {
+                    let trimmed = t.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                });
                 if trusted {
+                    let can_copy = pairing_token.is_some();
                     EffectiveHostIdentity {
                         host_name: svc.host_name,
                         lan_ip: svc.lan_ip,
@@ -2723,7 +2728,7 @@ mod windows_shell {
                         port: svc.port,
                         fp: svc.fingerprint,
                         p2p_endpoint_id: svc.p2p_endpoint_id,
-                        pairing_token: svc.pairing_token,
+                        pairing_token,
                         authorized_peer_count: svc.authorized_peer_count,
                         vdd_driver,
                         session,
@@ -2732,7 +2737,7 @@ mod windows_shell {
                             usb: usb_health,
                         },
                         service_mode_active,
-                        can_copy_pairing: true,
+                        can_copy_pairing: can_copy,
                     }
                 } else {
                     EffectiveHostIdentity {
@@ -2755,7 +2760,10 @@ mod windows_shell {
                     }
                 }
             } else {
-                let can_copy = svc_health.identity_trusted && !self.fp.trim().is_empty();
+                let pairing_token = self.server.as_ref().and_then(|s| s.active_pairing_token());
+                let can_copy = svc_health.identity_trusted
+                    && !self.fp.trim().is_empty()
+                    && pairing_token.is_some();
                 EffectiveHostIdentity {
                     host_name: self.host_name.clone(),
                     lan_ip: self.lan_ip.clone(),
@@ -2763,7 +2771,7 @@ mod windows_shell {
                     port: self.port,
                     fp: self.fp.clone(),
                     p2p_endpoint_id: self.p2p_endpoint_id.clone(),
-                    pairing_token: self.server.as_ref().map(|s| s.pairing_token()),
+                    pairing_token,
                     authorized_peer_count: self
                         .server
                         .as_ref()
@@ -2787,22 +2795,23 @@ mod windows_shell {
             if self.companion_state.is_some() && id.port != 0 {
                 cfg.port = id.port;
             }
-            let (pairing_json, qr_svg) = if id.can_copy_pairing && !id.fp.is_empty() {
-                let pairing = PairingPayload::new(
-                    &id.host_name,
-                    &id.lan_ip,
-                    &id.ts_ip,
-                    id.port,
-                    &id.fp,
-                    &id.p2p_endpoint_id,
-                )
-                .with_pairing_token(id.pairing_token.clone());
-                let json = pairing.to_json();
-                let svg = pairing.to_qr_svg().unwrap_or_default();
-                (json, svg)
-            } else {
-                (String::new(), String::new())
-            };
+            let (pairing_json, qr_svg) =
+                if id.can_copy_pairing && !id.fp.is_empty() && id.pairing_token.is_some() {
+                    let pairing = PairingPayload::new(
+                        &id.host_name,
+                        &id.lan_ip,
+                        &id.ts_ip,
+                        id.port,
+                        &id.fp,
+                        &id.p2p_endpoint_id,
+                    )
+                    .with_pairing_token(id.pairing_token.clone());
+                    let json = pairing.to_json();
+                    let svg = pairing.to_qr_svg().unwrap_or_default();
+                    (json, svg)
+                } else {
+                    (String::new(), String::new())
+                };
             let disp = self
                 .platform
                 .as_ref()
@@ -2886,11 +2895,17 @@ mod windows_shell {
                 } else {
                     format!("Connected · {}", id.session.client_name)
                 }
-            } else if !id.can_copy_pairing {
+            } else if !id.health.service.identity_trusted {
                 if is_zh {
                     "等待服务恢复".to_string()
                 } else {
                     "Waiting for Service".to_string()
+                }
+            } else if !id.can_copy_pairing {
+                if is_zh {
+                    "配对码已过期 · 请刷新".to_string()
+                } else {
+                    "Pairing Code Expired · Refresh".to_string()
                 }
             } else if is_zh {
                 format!("等待扫码连接 · :{}", id.port)
@@ -3314,9 +3329,16 @@ mod windows_shell {
                 }
                 UiToHost::CopyPairingJson => {
                     let id = self.effective_identity();
-                    if !id.can_copy_pairing || id.fp.trim().is_empty() {
+                    if !id.can_copy_pairing || id.fp.trim().is_empty() || id.pairing_token.is_none()
+                    {
+                        let msg = if id.health.service.identity_trusted && !id.fp.trim().is_empty()
+                        {
+                            "配对码已过期或不可用，请点击「刷新配对码」重新生成 / Pairing code expired; click Refresh Code"
+                        } else {
+                            "后台服务状态异常或配对身份已失效，暂不可复制配对 JSON / Service unavailable; pairing JSON disabled"
+                        };
                         self.ui_window.send_to_ui(&HostToUi::Toast {
-                            message: "后台服务状态异常或配对身份已失效，暂不可复制配对 JSON / Service unavailable; pairing JSON disabled".to_string(),
+                            message: msg.to_string(),
                             is_error: true,
                         });
                         return;

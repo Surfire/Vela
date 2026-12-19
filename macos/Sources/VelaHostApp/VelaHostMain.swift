@@ -61,7 +61,7 @@ struct VelaHostMain {
         }
 
         print("==================================================")
-        print("  Vela Host (MIT) listening on UDP :\(info.port)")
+        print("  Vela Host (AGPL-3.0-or-later) listening on UDP :\(info.port)")
         print("  TLS Fingerprint (SHA-256):")
         print("  \(info.fingerprint)")
         print("  Accessibility Trusted: \(controller.inputEngine.isAccessibilityTrusted())")

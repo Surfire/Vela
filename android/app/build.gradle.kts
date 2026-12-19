@@ -1,7 +1,37 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+abstract class CopyVelaLicenseAssetsTask : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val licenseFiles: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copyLicenses() {
+        val targetDir = outputDir.get().asFile.resolve("licenses")
+        targetDir.mkdirs()
+        licenseFiles.files.forEach { src ->
+            require(src.isFile && src.length() > 0L) {
+                "Required Vela license/source file missing or empty: ${src.absolutePath}"
+            }
+            src.copyTo(targetDir.resolve(src.name), overwrite = true)
+        }
+    }
 }
 
 android {
@@ -95,6 +125,25 @@ android {
             )
             it.systemProperty("robolectric.dependency.repo.id", "google-maven-central")
         }
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        val capName = variant.name.replaceFirstChar { it.uppercaseChar() }
+        val licenseTask = tasks.register<CopyVelaLicenseAssetsTask>("generate${capName}VelaLicenseAssets") {
+            val repoRoot = rootProject.projectDir.parentFile
+            licenseFiles.from(
+                repoRoot.resolve("LICENSE"),
+                repoRoot.resolve("LICENSE-MIT"),
+                repoRoot.resolve("THIRD_PARTY.md"),
+                repoRoot.resolve("SOURCE.md"),
+            )
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            licenseTask,
+            CopyVelaLicenseAssetsTask::outputDir,
+        )
     }
 }
 

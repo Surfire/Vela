@@ -85,6 +85,10 @@ Name: "vddguide"; Description: "{cm:VddGuideTask}"; GroupDescription: "{cm:Servi
 
 [Files]
 Source: "{#MySourceExe}"; DestDir: "{app}"; DestName: "vela-win.exe"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}\Licenses"; Flags: ignoreversion
+Source: "..\..\LICENSE-MIT"; DestDir: "{app}\Licenses"; Flags: ignoreversion
+Source: "..\..\THIRD_PARTY.md"; DestDir: "{app}\Licenses"; Flags: ignoreversion
+Source: "..\..\SOURCE.md"; DestDir: "{app}\Licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Vela Host"; Filename: "{app}\vela-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\vela-win.exe"
@@ -112,6 +116,7 @@ Filename: "{app}\vela-win.exe"; Parameters: "--uninstall-service"; RunOnceId: "U
 Type: files; Name: "{app}\*.log"
 Type: files; Name: "{app}\*.tmp"
 Type: files; Name: "{app}\*.old"
+Type: dirifempty; Name: "{app}\Licenses"
 Type: dirifempty; Name: "{app}"
 
 [Code]

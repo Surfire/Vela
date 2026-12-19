@@ -30,4 +30,4 @@ Run the checks relevant to your change before requesting review (see [CONTRIBUTI
 - [ ] Preserves QUIC Stream-per-Frame, `max_udp_payload_size <= 1120`, and `gop_id` epoch fencing
 - [ ] Never auto-appends `\r`/`\n` for terminal/IDE voice input and keeps Android gestures conflict-free
 - [ ] Contains no personal IPs, hostnames, paths, certificates, keystores, or private screenshots
-- [ ] I agree that my contribution is licensed under the [MIT License](../LICENSE)
+- [ ] I agree that my contribution is licensed under the applicable module license ([AGPL-3.0-or-later](../LICENSE) for core engine & apps, [MIT](../LICENSE-MIT) for `vela-protocol`, `SKILL.md`, plugin templates, and docs) and the contributor terms in [CONTRIBUTING.md](../CONTRIBUTING.md)

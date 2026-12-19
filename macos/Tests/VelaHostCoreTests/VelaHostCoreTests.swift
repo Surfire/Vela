@@ -8622,4 +8622,31 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertFalse(esc.recordKeyDown(keyCode: DoubleEscDetector.escapeKeyCode, at: 11.20))
         XCTAssertTrue(esc.recordKeyDown(keyCode: DoubleEscDetector.escapeKeyCode, at: 11.64))
     }
+
+    func testPairingTokenClearsWithoutStaleFallbackOnStop() throws {
+        let certDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-pairing-clear-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: certDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: certDir) }
+
+        let ctrl = HostSessionController(
+            workspaceProfileStore: WorkspaceProfileStore(fileURL: certDir.appendingPathComponent("profiles.json"))
+        )
+        _ = try XCTUnwrap(ctrl.start(bindAddr: "127.0.0.1:0", certDir: certDir.path, enableP2P: false))
+        let initial = ctrl.pairingToken
+        XCTAssertEqual(initial.count, 32, "live server must expose a 32-hex pairing token")
+
+        let rotated = try XCTUnwrap(ctrl.rotatePairingToken())
+        XCTAssertEqual(rotated.count, 32)
+        XCTAssertNotEqual(rotated, initial)
+        XCTAssertEqual(ctrl.pairingToken, rotated)
+
+        ctrl.stop()
+        XCTAssertEqual(
+            ctrl.pairingToken,
+            "",
+            "stopped server must never fall back to a stale cached pairing token"
+        )
+        XCTAssertNil(ctrl.rotatePairingToken())
+    }
 }

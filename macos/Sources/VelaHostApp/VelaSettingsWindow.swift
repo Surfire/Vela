@@ -930,7 +930,7 @@ struct VelaAboutSettingsTab: View {
                 // Inline update status badge
                 updateStatusView
 
-                // Action buttons: Check Update + GitHub + MIT License
+                // Action buttons: Check Update + GitHub + AGPL-3.0-or-later
                 HStack(spacing: 8) {
                     Button {
                         updateStore.checkForUpdates(userInitiated: true)
@@ -954,7 +954,7 @@ struct VelaAboutSettingsTab: View {
                     .disabled(updateStore.isChecking || updateStore.isInstalling)
 
                     secondaryLinkButton(title: "GitHub", icon: "link", url: VelaUpdater.repositoryURL)
-                    secondaryLinkButton(title: "MIT License", icon: "doc.text", url: VelaUpdater.licenseURL)
+                    secondaryLinkButton(title: "AGPL-3.0-or-later", icon: "doc.text", url: VelaUpdater.licenseURL)
                 }
                 .padding(.top, 2)
 
