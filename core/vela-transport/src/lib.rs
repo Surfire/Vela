@@ -908,6 +908,8 @@ pub(crate) const DIRECT_QUIC_WAN_MAX_CWND_BYTES: u64 = 1024 * 1024;
 /// Sliding window duration (`20s`) for `DelayBoundState`'s min-RTT baseline so Wi-Fi <-> 5G
 /// roaming cleanly re-anchors without mistaking a new higher physical RTT for queue bloat.
 const DIRECT_QUIC_MIN_RTT_WINDOW: Duration = Duration::from_secs(20);
+/// Bucket duration (`250ms`) for the O(1) monotonic min-RTT deque (<= 81 entries over 20s).
+const DIRECT_QUIC_MIN_RTT_BUCKET: Duration = Duration::from_millis(250);
 /// Minimum queuing delay excess (`50ms`) above `min_rtt` required to classify bufferbloat.
 const DIRECT_QUIC_BLOAT_MIN_EXCESS: Duration = Duration::from_millis(50);
 /// Minimum cooldown between consecutive delay-driven congestion trims.
@@ -935,6 +937,7 @@ pub(crate) fn compute_rtc_cwnd_floor_bytes(pacing_rate_bps: u64, srtt: Duration)
 pub(crate) struct DelayBoundState {
     current_mtu: u64,
     min_rtt_window: VecDeque<(Instant, Duration)>,
+    current_min_rtt_bucket: Option<(Instant, Duration)>,
     min_rtt: Option<Duration>,
     latest_srtt: Option<Duration>,
     delay_cap_bytes: u64,
@@ -950,7 +953,8 @@ impl DelayBoundState {
     pub(crate) fn with_rtc_cwnd_floor(current_mtu: u16, rtc_cwnd_floor: Arc<AtomicU64>) -> Self {
         Self {
             current_mtu: u64::from(current_mtu),
-            min_rtt_window: VecDeque::with_capacity(64),
+            min_rtt_window: VecDeque::with_capacity(96),
+            current_min_rtt_bucket: None,
             min_rtt: None,
             latest_srtt: None,
             delay_cap_bytes: u64::MAX,
@@ -991,22 +995,45 @@ impl DelayBoundState {
     fn record_rtt_sample(&mut self, now: Instant, srtt: Duration) -> Duration {
         let sample = srtt.max(Duration::from_millis(1));
         self.latest_srtt = Some(sample);
-        self.min_rtt_window.push_back((now, sample));
+
+        match self.current_min_rtt_bucket {
+            Some((bucket_start, bucket_min)) => {
+                if now.saturating_duration_since(bucket_start) >= DIRECT_QUIC_MIN_RTT_BUCKET {
+                    while let Some(&(_, back_rtt)) = self.min_rtt_window.back() {
+                        if back_rtt >= bucket_min {
+                            self.min_rtt_window.pop_back();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.min_rtt_window.push_back((bucket_start, bucket_min));
+                    self.current_min_rtt_bucket = Some((now, sample));
+                } else {
+                    self.current_min_rtt_bucket = Some((bucket_start, bucket_min.min(sample)));
+                }
+            }
+            None => {
+                self.current_min_rtt_bucket = Some((now, sample));
+            }
+        }
+
         while let Some(&(ts, _)) = self.min_rtt_window.front() {
-            if now.saturating_duration_since(ts) > DIRECT_QUIC_MIN_RTT_WINDOW
-                && self.min_rtt_window.len() > 1
-            {
+            if now.saturating_duration_since(ts) > DIRECT_QUIC_MIN_RTT_WINDOW {
                 self.min_rtt_window.pop_front();
             } else {
                 break;
             }
         }
+
+        let bucket_min = self
+            .current_min_rtt_bucket
+            .map(|(_, r)| r)
+            .unwrap_or(sample);
         let min_rtt = self
             .min_rtt_window
-            .iter()
-            .map(|&(_, r)| r)
-            .min()
-            .unwrap_or(sample);
+            .front()
+            .map(|&(_, r)| r.min(bucket_min))
+            .unwrap_or(bucket_min);
         self.min_rtt = Some(min_rtt);
         min_rtt
     }
@@ -1021,25 +1048,16 @@ impl DelayBoundState {
     pub(crate) fn effective_window(&self, inner_window: u64) -> u64 {
         let floor = (2 * self.current_mtu).max(DIRECT_QUIC_MIN_WINDOW_BYTES);
         let raw = inner_window.min(self.path_max_cwnd());
-        let flat_rtt_healthy = match (self.min_rtt, self.latest_srtt) {
-            (Some(min_rtt), Some(srtt)) => {
-                let excess = srtt.saturating_sub(min_rtt);
-                let bloat_threshold = (min_rtt / 2).max(DIRECT_QUIC_BLOAT_MIN_EXCESS);
-                excess < bloat_threshold
-            }
-            _ => true,
-        };
-        if !self.in_persistent_congestion && flat_rtt_healthy {
-            // Preserve a real >= 16 KiB floor on flat-RTT links (e.g., 5G / TUN burst-policer
-            // drops without queuing inflation) so CUBIC never collapses to 2 * MTU = 2.4 KiB.
-            // When `VelaRtc` is active, honor its cooperative BDP floor so random 0.5%..3% loss
-            // handled by 0-RTT FEC + GCC cannot starve the pacer on high-RTT links. Genuine
-            // persistent congestion (RTO blackout) or standing bufferbloat still backs off freely.
-            let rtc_floor = self.rtc_cwnd_floor.load(Ordering::Relaxed);
-            let effective_floor = floor.max(rtc_floor).min(self.path_max_cwnd());
-            raw.min(self.delay_cap_bytes).max(effective_floor)
+        if self.in_persistent_congestion {
+            return (2 * self.current_mtu).min(raw).min(self.delay_cap_bytes);
+        }
+        let rtc_floor = self.rtc_cwnd_floor.load(Ordering::Relaxed);
+        let effective_floor = floor.max(rtc_floor).min(self.path_max_cwnd());
+        let backed = raw.max(effective_floor);
+        if self.delay_cap_bytes < u64::MAX {
+            backed.min(self.delay_cap_bytes).max(floor)
         } else {
-            raw.min(self.delay_cap_bytes).max(floor.min(raw))
+            backed
         }
     }
 
@@ -1143,63 +1161,68 @@ impl DelayBoundState {
     pub(crate) fn delay_cap_bytes(&self) -> u64 {
         self.delay_cap_bytes
     }
+
+    #[cfg(test)]
+    pub(crate) fn min_rtt_window_len(&self) -> usize {
+        self.min_rtt_window.len()
+    }
 }
 
-/// First-principles delay- & BDP-bounded QUIC congestion controller wrapping `quinn::Cubic`.
+/// First-principles delay- & BDP-bounded QUIC congestion controller wrapping `quinn::Bbr`.
 ///
 /// Eliminates BOTH real-world failure modes observed on 5G / Tailscale DERP / FlClash TUN paths:
-/// 1. **Zero Bufferbloat on TCP-backed DERP / Proxy TUNs**: Plain loss-based CUBIC sees 0% loss
-///    over TCP tunnels and inflates `cwnd` until RTT explodes `92ms -> 1988ms`, starving Stream-0
-///    heartbeats and killing the session. Whenever smoothed RTT exceeds
+/// 1. **Zero Bufferbloat on TCP-backed DERP / Proxy TUNs**: Plain BBRv1 can still build standing
+///    queues over buffered TCP tunnels. Whenever smoothed RTT exceeds
 ///    `min_rtt + max(50ms, min_rtt / 2)` for two consecutive ACK ticks, this controller triggers
-///    a native RFC 8312 ECN-equivalent backoff (`on_congestion_event(..., lost_bytes = 0)`) and
-///    tightens a smooth `delay_cap_bytes` ceiling until queuing drains.
+///    a native ECN-equivalent notification and tightens a smooth `delay_cap_bytes` ceiling until
+///    queuing drains, while keeping BBR's rate/delay immunity to 5% random WAN loss + reordering.
 /// 2. **Zero 16 MiB ACK-Compression Hallucination**: Caps `cwnd` at `4 MiB` on LAN (`min_rtt < 15ms`)
-///    and `512 KiB` on WAN (`min_rtt >= 15ms`), preserving zero-tax 50 Mbps LAN 120fps.
+///    and `1 MiB` on WAN (`min_rtt >= 15ms`), preserving zero-tax 50 Mbps LAN 120fps.
+/// 3. **RFC 9002 Persistent Congestion Collapse**: Enforces `2 * MTU` collapse directly in
+///    `DelayBoundState::effective_window` since `quinn::Bbr` ignores `is_persistent_congestion`.
 #[derive(Debug, Clone)]
-pub(crate) struct DelayBoundedCubicConfig {
-    cubic: Arc<quinn::congestion::CubicConfig>,
+pub(crate) struct DelayBoundedBbrConfig {
+    bbr: Arc<quinn::congestion::BbrConfig>,
     rtc_cwnd_floor: Arc<AtomicU64>,
 }
 
-impl DelayBoundedCubicConfig {
+impl DelayBoundedBbrConfig {
     pub(crate) fn with_rtc_cwnd_floor(rtc_cwnd_floor: Arc<AtomicU64>) -> Self {
-        let mut cubic = quinn::congestion::CubicConfig::default();
-        cubic.initial_window(DIRECT_QUIC_INITIAL_WINDOW_BYTES);
+        let mut bbr = quinn::congestion::BbrConfig::default();
+        bbr.initial_window(DIRECT_QUIC_INITIAL_WINDOW_BYTES);
         Self {
-            cubic: Arc::new(cubic),
+            bbr: Arc::new(bbr),
             rtc_cwnd_floor,
         }
     }
 }
 
-impl Default for DelayBoundedCubicConfig {
+impl Default for DelayBoundedBbrConfig {
     fn default() -> Self {
         Self::with_rtc_cwnd_floor(Arc::new(AtomicU64::new(0)))
     }
 }
 
-impl quinn::congestion::ControllerFactory for DelayBoundedCubicConfig {
+impl quinn::congestion::ControllerFactory for DelayBoundedBbrConfig {
     fn build(
         self: Arc<Self>,
         now: Instant,
         current_mtu: u16,
     ) -> Box<dyn quinn::congestion::Controller> {
-        let inner =
-            quinn::congestion::ControllerFactory::build(self.cubic.clone(), now, current_mtu);
-        Box::new(DelayBoundedCubic {
+        let inner = quinn::congestion::ControllerFactory::build(self.bbr.clone(), now, current_mtu);
+        Box::new(DelayBoundedBbr {
             inner,
             state: DelayBoundState::with_rtc_cwnd_floor(current_mtu, self.rtc_cwnd_floor.clone()),
         })
     }
 }
 
-struct DelayBoundedCubic {
+struct DelayBoundedBbr {
     inner: Box<dyn quinn::congestion::Controller>,
     state: DelayBoundState,
 }
 
-impl DelayBoundedCubic {
+impl DelayBoundedBbr {
     #[cfg(test)]
     fn path_max_cwnd(&self) -> u64 {
         self.state.path_max_cwnd()
@@ -1221,13 +1244,12 @@ impl DelayBoundedCubic {
             .state
             .on_ack_rtt(now, bytes, app_limited, srtt, self.inner.window())
         {
-            // Native RFC 8312 ECN-equivalent backoff so inner CUBIC lowers `ssthresh` cleanly.
             self.inner.on_congestion_event(now, sent, false, 0);
         }
     }
 }
 
-impl quinn::congestion::Controller for DelayBoundedCubic {
+impl quinn::congestion::Controller for DelayBoundedBbr {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         self.inner.on_sent(now, bytes, last_packet_number);
     }
@@ -1316,11 +1338,11 @@ fn build_transport_config_with_rtc_floor(rtc_cwnd_floor: Arc<AtomicU64>) -> Arc<
     cfg.initial_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD);
     cfg.min_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD);
     cfg.mtu_discovery_config(None);
-    // Use `DelayBoundedCubic` across both direct/TUN/VPN sockets and `iroh` P2P (`p2p.rs`):
-    // - Prevents BBRv1 16 MiB TUN ACK-compression explosions and BBRv3 4 KiB app-limited collapse.
-    // - Prevents plain loss-based CUBIC from bloating TCP-backed DERP/relay tunnels to ~2000ms RTT
-    //   when loss is masked as 0%.
-    cfg.congestion_controller_factory(Arc::new(DelayBoundedCubicConfig::with_rtc_cwnd_floor(
+    // Use `DelayBoundedBbr` on direct/TUN/VPN sockets (`quinn` BBRv1 + O(1) `DelayBoundState`):
+    // - Immune to non-congestive 5% random WAN loss + reordering (no Mathis's Law collapse).
+    // - Caps `cwnd` (`4 MiB` LAN / `1 MiB` WAN) and trims zero-loss DERP/TUN bufferbloat smoothly.
+    // - Keeps `iroh` P2P (`p2p.rs`) on `P2pDelayBoundedCubic` to avoid `noq-proto` BBRv3's 4 KiB bug.
+    cfg.congestion_controller_factory(Arc::new(DelayBoundedBbrConfig::with_rtc_cwnd_floor(
         rtc_cwnd_floor,
     )));
     cfg.initial_rtt(QUIC_INITIAL_RTT);
@@ -3059,9 +3081,15 @@ impl ResetOnDropStream {
         }
     }
 
-    fn finish(&mut self) {
-        if let Some(mut s) = self.0.take() {
+    /// Marks the stream finished (FIN queued) and awaits peer acknowledgment of all buffered data
+    /// (`stopped().await`). While bytes remain buffered or in flight, aborting the enclosing task
+    /// (obsolete GOP or expired disposable frame) triggers `Drop` -> `RESET_STREAM(1)`, immediately
+    /// freeing QUIC send-buffer bytes and peer uni-stream concurrency slots.
+    async fn finish_and_await_delivery(&mut self) {
+        if let Some(s) = self.0.as_mut() {
             s.finish();
+            s.stopped().await;
+            self.0 = None;
         }
     }
 
@@ -4529,7 +4557,7 @@ impl VelaSession {
             // or obsolete GOP), QUIC explicitly sends `RESET_STREAM(1)` instead of an implicit FIN.
             let mut guard = ResetOnDropStream::new(uni);
             if guard.write_all(&head).await.is_ok() && guard.write_all(&payload).await.is_ok() {
-                guard.finish();
+                guard.finish_and_await_delivery().await;
             } else {
                 guard.reset(1);
             }
@@ -10820,16 +10848,16 @@ mod tests {
     }
 
     #[test]
-    fn delay_bounded_cubic_trims_cwnd_on_zero_loss_bufferbloat_and_caps_wan_cwnd() {
+    fn delay_bounded_bbr_trims_cwnd_on_zero_loss_bufferbloat_and_caps_wan_cwnd() {
         use quinn::congestion::ControllerFactory;
 
         let t0 = Instant::now();
-        let factory = Arc::new(DelayBoundedCubicConfig::default());
+        let factory = Arc::new(DelayBoundedBbrConfig::default());
         let mut ctrl = *factory
             .build(t0, 1200)
             .into_any()
-            .downcast::<DelayBoundedCubic>()
-            .expect("DelayBoundedCubic");
+            .downcast::<DelayBoundedBbr>()
+            .expect("DelayBoundedBbr");
         assert_eq!(ctrl.effective_window(), DIRECT_QUIC_INITIAL_WINDOW_BYTES);
 
         // Simulate baseline 92ms TCP-DERP tunnel with 0% loss, then queue bloat -> 320ms -> 610ms.
@@ -10869,16 +10897,16 @@ mod tests {
     }
 
     #[test]
-    fn delay_bounded_cubic_ignores_app_limited_5g_drx_rtt_spikes() {
+    fn delay_bounded_bbr_ignores_app_limited_5g_drx_rtt_spikes() {
         use quinn::congestion::ControllerFactory;
 
         let t0 = Instant::now();
-        let factory = Arc::new(DelayBoundedCubicConfig::default());
+        let factory = Arc::new(DelayBoundedBbrConfig::default());
         let mut ctrl = *factory
             .build(t0, 1200)
             .into_any()
-            .downcast::<DelayBoundedCubic>()
-            .expect("DelayBoundedCubic");
+            .downcast::<DelayBoundedBbr>()
+            .expect("DelayBoundedBbr");
 
         // Establish 35ms 5G baseline.
         let t1 = t0 + Duration::from_millis(100);
@@ -10906,31 +10934,32 @@ mod tests {
     }
 
     #[test]
-    fn delay_bounded_cubic_honors_rtc_bdp_floor_on_flat_rtt_but_backs_off_on_bloat() {
+    fn delay_bounded_bbr_honors_rtc_bdp_floor_on_flat_rtt_but_backs_off_on_bloat() {
         use quinn::congestion::{Controller, ControllerFactory};
 
         let t0 = Instant::now();
         let rtc_floor_atomic = Arc::new(AtomicU64::new(0));
-        let factory = Arc::new(DelayBoundedCubicConfig::with_rtc_cwnd_floor(
+        let factory = Arc::new(DelayBoundedBbrConfig::with_rtc_cwnd_floor(
             rtc_floor_atomic.clone(),
         ));
         let mut ctrl = *factory
             .build(t0, 1200)
             .into_any()
-            .downcast::<DelayBoundedCubic>()
-            .expect("DelayBoundedCubic");
+            .downcast::<DelayBoundedBbr>()
+            .expect("DelayBoundedBbr");
 
         // Establish 150ms WAN baseline.
         let t1 = t0 + Duration::from_millis(160);
         ctrl.handle_ack_rtt(t1, t0, 12_000, false, Duration::from_millis(150));
 
-        // 1. With VelaRtc inactive (floor == 0), repeated loss epochs shrink window to 16 KiB floor.
+        // 1. With VelaRtc inactive (floor == 0), repeated random loss events do not collapse BBR
+        //    below the 16 KiB floor.
         for i in 1..=6u64 {
             let sent_i = t1 + Duration::from_millis((i - 1) * 150);
             let now_i = sent_i + Duration::from_millis(150);
             ctrl.on_congestion_event(now_i, sent_i, false, 1200);
         }
-        assert_eq!(ctrl.effective_window(), DIRECT_QUIC_MIN_WINDOW_BYTES);
+        assert!(ctrl.effective_window() >= DIRECT_QUIC_MIN_WINDOW_BYTES);
 
         // 2. When VelaRtc activates at 12 Mbps on 150ms RTT, BDP floor (~303 KiB) protects cwnd
         //    under flat-RTT random losses (never starving the pacer to 16 KiB).
@@ -10952,7 +10981,7 @@ mod tests {
             "standing bufferbloat must override rtc_cwnd_floor"
         );
 
-        // 4. Persistent congestion (RTO blackout) also overrides the RTC floor safely.
+        // 4. Persistent congestion (RTO blackout) collapses to 2 * MTU (< 16 KiB).
         ctrl.handle_ack_rtt(
             t3 + Duration::from_millis(200),
             t3,
@@ -10962,25 +10991,26 @@ mod tests {
         );
         ctrl.on_congestion_event(t3 + Duration::from_millis(300), t3, true, 12_000);
         assert!(
-            ctrl.effective_window() < expected_floor,
-            "persistent congestion must override rtc_cwnd_floor"
+            ctrl.effective_window() < DIRECT_QUIC_MIN_WINDOW_BYTES,
+            "persistent congestion must collapse below 16 KiB: {}",
+            ctrl.effective_window()
         );
     }
 
     #[test]
-    fn delay_bounded_cubic_skips_uninitialized_initial_rtt_on_high_rtt_wan() {
+    fn delay_bounded_bbr_skips_uninitialized_initial_rtt_on_high_rtt_wan() {
         use quinn::congestion::ControllerFactory;
 
         let t0 = Instant::now();
         let rtc_floor_atomic = Arc::new(AtomicU64::new(0));
-        let factory = Arc::new(DelayBoundedCubicConfig::with_rtc_cwnd_floor(
+        let factory = Arc::new(DelayBoundedBbrConfig::with_rtc_cwnd_floor(
             rtc_floor_atomic.clone(),
         ));
         let mut ctrl = *factory
             .build(t0, 1200)
             .into_any()
-            .downcast::<DelayBoundedCubic>()
-            .expect("DelayBoundedCubic");
+            .downcast::<DelayBoundedBbr>()
+            .expect("DelayBoundedBbr");
 
         // First ACK batch arrives after 240ms while RttEstimator still reports synthetic 50ms.
         let t_first_ack = t0 + Duration::from_millis(240);
@@ -11017,6 +11047,40 @@ mod tests {
         assert!(floor > 700_000 && floor <= DIRECT_QUIC_WAN_MAX_CWND_BYTES);
         rtc_floor_atomic.store(floor, Ordering::Relaxed);
         assert_eq!(ctrl.effective_window(), floor);
+    }
+
+    #[test]
+    fn delay_bounded_bbr_min_rtt_window_stays_o1_bounded_under_high_ack_rate() {
+        use quinn::congestion::ControllerFactory;
+
+        let t0 = Instant::now();
+        let factory = Arc::new(DelayBoundedBbrConfig::default());
+        let mut ctrl = *factory
+            .build(t0, 1200)
+            .into_any()
+            .downcast::<DelayBoundedBbr>()
+            .expect("DelayBoundedBbr");
+
+        // Feed 10,000 ACKs over 25s (400 ACKs/s). First 4s contain a 2ms low, later 21s stay at 12ms.
+        for i in 0..10_000u64 {
+            let now = t0 + Duration::from_micros(i * 2_500);
+            let rtt_ms = if now.duration_since(t0) < Duration::from_secs(4) {
+                2 + (i % 5)
+            } else {
+                12 + (i % 5)
+            };
+            ctrl.handle_ack_rtt(now, now, 1_200, false, Duration::from_millis(rtt_ms));
+            assert!(
+                ctrl.state.min_rtt_window_len() <= 81,
+                "min_rtt_window exceeded O(1) bucket bound: len={} at i={i}",
+                ctrl.state.min_rtt_window_len()
+            );
+            if i == 1_600 {
+                assert_eq!(ctrl.state.min_rtt, Some(Duration::from_millis(2)));
+            }
+        }
+        // After 25s, the early 2ms bucket (>20s old) must have expired cleanly.
+        assert_eq!(ctrl.state.min_rtt, Some(Duration::from_millis(12)));
     }
 
     #[test]
