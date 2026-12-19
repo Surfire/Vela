@@ -98,6 +98,7 @@ pub struct RtcSenderEngine {
     latest_gop_id: u32,
     pli_pending_gop: Option<u32>,
     last_pli_handled_gop: Option<u32>,
+    pending_roam_idr: bool,
     frames_enqueued: u64,
     shards_enqueued: u64,
     parity_shards_enqueued: u64,
@@ -144,6 +145,7 @@ impl RtcSenderEngine {
             latest_gop_id: 0,
             pli_pending_gop: None,
             last_pli_handled_gop: None,
+            pending_roam_idr: false,
             frames_enqueued: 0,
             shards_enqueued: 0,
             parity_shards_enqueued: 0,
@@ -480,14 +482,84 @@ impl RtcSenderEngine {
             .on_stream_sample(mode, now, sample, ref_stalled)
     }
 
+    pub fn on_stream_sample_for_epoch(
+        &mut self,
+        epoch: u64,
+        now: Instant,
+        sample: TransportStatsSample,
+        ref_stalled: bool,
+    ) -> AbrAction {
+        let mode = self.router.current_mode();
+        self.rate_ctrl
+            .on_stream_sample_for_epoch(epoch, mode, now, sample, ref_stalled)
+    }
+
+    pub fn path_epoch(&self) -> u64 {
+        self.rate_ctrl.path_epoch()
+    }
+
     pub fn current_abr_action(&self) -> AbrAction {
         self.rate_ctrl.current_action(self.router.current_mode())
     }
 
-    /// Seeds the unified rate controller and Micro-Burst pacer to `(kbps, fps)`.
+    /// Cold-start rate seeding that keeps startup ramp enabled and clears stale BWE/action state.
+    pub fn seed_cold_start(&mut self, kbps: u32, fps: u8, now: Instant) {
+        let action = self.rate_ctrl.seed_cold_start(kbps, fps, now);
+        self.sync_pacer_rate(action.target_bitrate_kbps);
+    }
+
+    /// Seeds the unified rate controller and Micro-Burst pacer to `(kbps, fps)` for converged
+    /// mode transitions (e.g. `StreamPerFrame <-> VelaRtc`).
     pub fn seed_rate(&mut self, kbps: u32, fps: u8, now: Instant) {
         let action = self.rate_ctrl.seed_rate(kbps, fps, now);
         self.sync_pacer_rate(action.target_bitrate_kbps);
+    }
+
+    /// Fully resets BWE, pacer, NACK ring, router hysteresis, and feedback windows on a genuine
+    /// path switch (`new_epoch > self.path_epoch()`), installs the new conservative seed bitrate,
+    /// and schedules a new GOP IDR on the next frame without forcing a socket rebind.
+    pub fn on_path_changed(
+        &mut self,
+        new_epoch: u64,
+        initial_kbps: u32,
+        fps: u8,
+        now: Instant,
+    ) -> bool {
+        if !self
+            .rate_ctrl
+            .reset_on_path_change(new_epoch, initial_kbps, fps, now)
+        {
+            return false;
+        }
+        self.pacer.reset_on_roam(now);
+        let action = self.current_abr_action();
+        self.pacer
+            .set_target_bitrate_kbps(action.target_bitrate_kbps);
+        self.nack_ring.clear();
+        self.router.reset_on_roam(now);
+        self.observed_loss_rate = 0.0;
+        self.recent_feedback_loss_rate = 0.0;
+        self.last_feedback_at = None;
+        self.pli_pending_gop = None;
+        self.last_pli_handled_gop = None;
+        self.pending_roam_idr = true;
+        self.send_samples.clear();
+        self.send_window_bytes = 0;
+        self.sent_packet_sizes.clear();
+        self.highest_acked_seq = None;
+        self.acked_samples.clear();
+        self.acked_window_bytes = 0;
+        self.acked_first_at = None;
+        self.last_acked_at = None;
+        self.recent_acked_kbps = None;
+        self.last_proven_acked_kbps = None;
+        self.last_acked_packet_sent_at = None;
+        self.last_feedback_seq = None;
+        true
+    }
+
+    pub fn has_pending_roam_idr(&self) -> bool {
+        self.pending_roam_idr
     }
 
     /// Smooth, monotonic effective loss rate passed to the FEC parity allocator: preserves 99.8%+
@@ -665,6 +737,14 @@ impl RtcSenderEngine {
         payload: &[u8],
         now: Instant,
     ) -> Result<bool, ProtocolError> {
+        if self.pending_roam_idr {
+            if header.is_keyframe() {
+                self.pending_roam_idr = false;
+            } else {
+                // Establish a clean new GOP IDR immediately after path roaming.
+                return Ok(true);
+            }
+        }
         let mut drop_prior_gop = true;
         if header.is_keyframe() && header.gop_id >= self.latest_gop_id {
             if header.gop_id > self.latest_gop_id {
@@ -745,6 +825,20 @@ impl RtcSenderEngine {
 
     pub fn next_send_deadline(&self) -> Option<Instant> {
         self.pacer.next_send_deadline()
+    }
+
+    /// Epoch-guarded [`Self::on_feedback`]: ignores feedback from an obsolete `path_epoch`.
+    pub fn on_feedback_for_epoch(
+        &mut self,
+        epoch: u64,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+    ) -> AbrAction {
+        if epoch != self.rate_ctrl.path_epoch() {
+            return self.current_abr_action();
+        }
+        self.on_feedback(feedback, now, rtt)
     }
 
     /// Processes a receiver `0x18 VideoFeedbackDatagram`: updates GCC ABR 3.0, updates pacing
@@ -878,12 +972,16 @@ impl RtcSenderEngine {
         self.pacer.reset_on_roam(now);
         self.nack_ring.clear();
         self.rate_ctrl.reset_on_roam(now);
+        let action = self.current_abr_action();
+        self.pacer
+            .set_target_bitrate_kbps(action.target_bitrate_kbps);
         self.router.reset_on_roam(now);
         self.observed_loss_rate = 0.0;
         self.recent_feedback_loss_rate = 0.0;
         self.last_feedback_at = None;
         self.pli_pending_gop = None;
         self.last_pli_handled_gop = None;
+        self.pending_roam_idr = true;
         self.send_samples.clear();
         self.send_window_bytes = 0;
         self.sent_packet_sizes.clear();
@@ -1596,5 +1694,57 @@ mod tests {
             sh3.gop_id, 3,
             "PLI recovery keyframe must drop obsolete prior GOP immediately"
         );
+    }
+
+    #[test]
+    fn on_path_changed_resets_pacer_rejects_stale_epoch_and_requests_new_gop_idr() {
+        let t0 = Instant::now();
+        let mut sender = RtcSenderEngine::new(
+            45_000,
+            50_000,
+            120,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
+        sender.set_peer_capabilities(1, 1080, 0x03, true);
+        let _ = sender.evaluate_mode(t0, Duration::from_millis(2), 0.0, Some(1080));
+        assert!(sender.pacer_rate_bps() > 40_000_000);
+
+        let t1 = t0 + Duration::from_millis(500);
+        assert!(sender.on_path_changed(1, 4_000, 30, t1));
+        assert_eq!(sender.path_epoch(), 1);
+        assert_eq!(sender.current_abr_action().target_bitrate_kbps, 4_000);
+        assert!(
+            sender.pacer_rate_bps() <= 5_000_000,
+            "pacer must immediately reset to new 4 Mbps seed, got {} bps",
+            sender.pacer_rate_bps()
+        );
+        assert!(sender.has_pending_roam_idr());
+
+        // Stale epoch 0 feedback must not overwrite epoch 1 rate state.
+        let stale_fb = VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: 9,
+            echo_send_ts_us: 1000,
+            hold_time_us: 0,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: 9,
+            pli_gop_id: 0,
+            loss_rate_q16: 0,
+            twcc_samples: Vec::new(),
+            nack_entries: Vec::new(),
+        };
+        let after_stale = sender.on_feedback_for_epoch(0, &stale_fb, t1, Duration::from_millis(2));
+        assert_eq!(after_stale.target_bitrate_kbps, 4_000);
+
+        // Next non-keyframe after roam MUST demand a new GOP IDR and keep pending_roam_idr set.
+        let (p_hdr, p_pay) = make_frame(1, 2, false, 1024);
+        assert!(sender.enqueue_video_frame(&p_hdr, &p_pay, t1).unwrap());
+        assert!(sender.has_pending_roam_idr());
+
+        // Keyframe clears pending_roam_idr cleanly.
+        let (k_hdr, k_pay) = make_frame(2, 1, true, 1024);
+        let _ = sender.enqueue_video_frame(&k_hdr, &k_pay, t1).unwrap();
+        assert!(!sender.has_pending_roam_idr());
     }
 }

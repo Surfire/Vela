@@ -636,6 +636,97 @@
     }
   }
 
+  function formatPathKind(kind, zh) {
+    switch (kind) {
+      case "usb_bridge": return zh ? "USB-C 桥接" : "USB-C Bridge";
+      case "lan_direct": return zh ? "局域网直连" : "LAN Direct";
+      case "wan_direct": return zh ? "公网直连" : "WAN Direct";
+      case "relay": return zh ? "中继" : "Relay";
+      case "unknown": return zh ? "待确认" : "Unconfirmed";
+      default: return "—";
+    }
+  }
+
+  function formatTransportMode(mode, zh) {
+    switch (mode) {
+      case "stream_per_frame": return "QUIC Stream";
+      case "vela_rtc": return "Vela RTC";
+      default: return "—";
+    }
+  }
+
+  function formatAdaptationReason(reason, zh) {
+    switch (reason) {
+      case "cold_start": return zh ? "冷启动保守起步" : "Cold Start";
+      case "healthy": return zh ? "链路稳定" : "Healthy";
+      case "roam_reset": return zh ? "切换路径重置" : "Roam Reset";
+      case "congestion_bitrate": return zh ? "拥塞降码率" : "Congestion Bitrate";
+      case "congestion_resolution": return zh ? "拥塞降分辨率" : "Congestion Scale";
+      case "recovery": return zh ? "逐步恢复" : "Recovering";
+      default: return "—";
+    }
+  }
+
+  function formatKbpsMbps(kbps) {
+    if (typeof kbps !== "number" || !Number.isFinite(kbps) || kbps < 0) return null;
+    if (kbps >= 1000) return `${(kbps / 1000).toFixed(1)} Mbps`;
+    return `${Math.round(kbps)} kbps`;
+  }
+
+  function renderWeaknetTelemetry(session, isConnected, zh) {
+    const row = document.getElementById("live-telemetry-row");
+    const elPath = document.getElementById("tel-path-kind");
+    const elMode = document.getElementById("tel-transport-mode");
+    const elLoss = document.getElementById("tel-loss");
+    const elBitrate = document.getElementById("tel-bitrate");
+    const elRes = document.getElementById("tel-encode-res");
+    const elAdapt = document.getElementById("tel-adaptation");
+
+    if (!isConnected || !session) {
+      if (row) row.hidden = true;
+      if (elPath) elPath.textContent = "—";
+      if (elMode) elMode.textContent = "—";
+      if (elLoss) elLoss.textContent = "—";
+      if (elBitrate) elBitrate.textContent = "—";
+      if (elRes) elRes.textContent = "—";
+      if (elAdapt) elAdapt.textContent = "—";
+      return;
+    }
+
+    if (row) row.hidden = false;
+    if (elPath) elPath.textContent = formatPathKind(session.path_kind, zh);
+    if (elMode) elMode.textContent = formatTransportMode(session.transport_mode, zh);
+    if (elLoss) {
+      const lp = session.loss_permille;
+      elLoss.textContent = (typeof lp === "number" && Number.isFinite(lp) && lp >= 0)
+        ? (zh ? `丢包 ${(lp / 10).toFixed(1)}%` : `Loss ${(lp / 10).toFixed(1)}%`)
+        : "—";
+    }
+    if (elBitrate) {
+      const actual = formatKbpsMbps(session.actual_send_kbps);
+      const target = (typeof session.bitrate_kbps === "number" && session.bitrate_kbps > 0)
+        ? formatKbpsMbps(session.bitrate_kbps)
+        : null;
+      if (actual && target) {
+        elBitrate.textContent = `${actual} / ${target}`;
+      } else if (actual) {
+        elBitrate.textContent = actual;
+      } else if (target) {
+        elBitrate.textContent = target;
+      } else {
+        elBitrate.textContent = "—";
+      }
+    }
+    if (elRes) {
+      const w = session.encode_width;
+      const h = session.encode_height;
+      elRes.textContent = (typeof w === "number" && w > 0 && typeof h === "number" && h > 0)
+        ? `${w}×${h}`
+        : "—";
+    }
+    if (elAdapt) elAdapt.textContent = formatAdaptationReason(session.adaptation_reason, zh);
+  }
+
   function renderState(s) {
     currentState = s;
     applyLocale();
@@ -771,7 +862,13 @@
       pillText.textContent = zh
         ? `已连接 · ${peerDisplayName}`
         : `Connected · ${peerDisplayName}`;
-      if (rttBadge) rttBadge.textContent = `${s.session.rtt_ms || 1} ms`;
+      if (rttBadge) {
+        const rtt = s.session && s.session.rtt_ms;
+        rttBadge.textContent = (typeof rtt === "number" && Number.isFinite(rtt) && rtt > 0)
+          ? `${Math.round(rtt)} ms`
+          : "—";
+      }
+      renderWeaknetTelemetry(s.session, true, zh);
       if (heroStateBadge) {
         heroStateBadge.className = "badge green";
         heroStateBadge.textContent = zh ? "远程会话进行中" : "Session Active";
@@ -793,7 +890,8 @@
     } else {
       pill.className = "status-pill neutral";
       pillText.textContent = zh ? "等待连接" : "Ready to Pair";
-      if (rttBadge) rttBadge.textContent = "-- ms";
+      if (rttBadge) rttBadge.textContent = "—";
+      renderWeaknetTelemetry(null, false, zh);
       if (heroStateBadge) {
         heroStateBadge.className = "badge subtle";
         heroStateBadge.textContent = zh ? "等待连接" : "Ready";

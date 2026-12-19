@@ -78,7 +78,9 @@ use vela_protocol::{
 };
 use vela_transport::abr::{ABR_HARD_MAX_KBPS, AbrAction, TransportStatsSample};
 use vela_transport::rtc::VideoTransportMode;
-use vela_transport::{ClientPermissionTier, HostAuthManager, VelaServer, VelaSession};
+use vela_transport::{
+    ClientPermissionTier, HostAuthManager, InitialVideoCapabilities, VelaServer, VelaSession,
+};
 
 /// Maximum decoded clipboard image size (16 MiB).
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -178,6 +180,44 @@ pub struct SessionStatusSnapshot {
     pub protocol_data_seen: bool,
     /// Coarse transport kind (`"usb_bridge"`, `"direct_udp"`, `"p2p"`, `"none"`).
     pub transport_kind: String,
+    /// Verified path classification (`"usb_bridge"`, `"lan_direct"`, `"wan_direct"`, `"relay"`, `"unknown"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_kind: Option<String>,
+    /// Active video transport mode (`"stream_per_frame"` or `"vela_rtc"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_mode: Option<String>,
+    /// Observed packet loss rate in permille (`0..=1000`); `None` when unmeasured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_permille: Option<u32>,
+    /// Observed actual send bitrate in kbps; `None` when unmeasured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_send_kbps: Option<u32>,
+    /// Concise adaptation reason token (e.g. `"healthy"`, `"roam_reset"`, `"congestion_bitrate"`, `"congestion_resolution"`, `"recovery"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptation_reason: Option<String>,
+    /// Active encoder output width (may be downscaled below physical/VDD mode during congestion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_width: Option<u16>,
+    /// Active encoder output height (may be downscaled below physical/VDD mode during congestion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_height: Option<u16>,
+}
+
+fn transport_mode_wire(mode: VideoTransportMode) -> &'static str {
+    match mode {
+        VideoTransportMode::StreamPerFrame => "stream_per_frame",
+        VideoTransportMode::VelaRtc => "vela_rtc",
+    }
+}
+
+fn coarse_transport_kind_for_identity(id: vela_transport::PathIdentity) -> &'static str {
+    if id.is_usb_bridge {
+        "usb_bridge"
+    } else if id.is_p2p {
+        "p2p"
+    } else {
+        "direct_udp"
+    }
 }
 
 /// Parameters negotiated from `Hello` / `ClientCapabilities` / `SetOrientation` / `VideoQualityControl`
@@ -1582,21 +1622,24 @@ async fn handle_session_with_options(
     came_from_supersede: bool,
     host_auth: Option<Arc<HostAuthManager>>,
 ) -> Result<()> {
-    let remote_ip = session.remote_address().ip();
     let remote_addr = session.remote_label();
-    let is_usb_loopback = session.is_via_usb_bridge();
-    let transport_kind = if is_usb_loopback {
-        "usb_bridge"
-    } else if remote_addr.starts_with("p2p:") {
-        "p2p"
-    } else {
-        "direct_udp"
+    let initial_caps = InitialVideoCapabilities {
+        max_bitrate_kbps: ABR_HARD_MAX_KBPS,
+        max_fps: 60,
     };
+    let initial_policy = session.current_initial_video_policy(initial_caps);
+    let initial_path_id = session.path_identity();
+    let is_usb_loopback = initial_path_id.is_usb_bridge;
+    let transport_kind = coarse_transport_kind_for_identity(initial_path_id);
     let dedup = Arc::new(Mutex::new(ClipboardDedup::default()));
-    let initial_bitrate_kbps = initial_bitrate_kbps_for_ip(remote_ip);
-    let _ = session.set_abr_caps(ABR_HARD_MAX_KBPS, 60);
-    session.seed_abr_rate(initial_bitrate_kbps, 60);
+    let initial_bitrate_kbps = initial_policy.initial_bitrate_kbps;
+    let _ = session.set_abr_caps(ABR_HARD_MAX_KBPS, initial_policy.max_fps);
+    session.seed_abr_cold_start(initial_bitrate_kbps, initial_policy.initial_fps);
     let latest_abr = Arc::new(Mutex::new(session.current_abr_action()));
+    let resolution_ladder = Arc::new(Mutex::new(crate::capture::EncodeResolutionLadder::new(
+        1920, 1080,
+    )));
+    let (res_change_tx, mut res_change_rx) = mpsc::channel::<(u16, u16, &'static str)>(4);
     let pending_offers = PendingFileOfferRegistry::new();
     let sent_icon_bundles = Arc::new(Mutex::new(HashSet::<String>::new()));
     let session_start = Instant::now();
@@ -1649,6 +1692,13 @@ async fn handle_session_with_options(
         hello_completed: false,
         protocol_data_seen: false,
         transport_kind: transport_kind.to_string(),
+        path_kind: Some(initial_policy.path_kind.as_wire().to_string()),
+        transport_mode: Some(transport_mode_wire(session.video_transport_mode()).to_string()),
+        loss_permille: None,
+        actual_send_kbps: None,
+        adaptation_reason: Some("cold_start".to_string()),
+        encode_width: None,
+        encode_height: None,
     };
     let _ = status_tx.send(status.clone());
 
@@ -1844,6 +1894,8 @@ async fn handle_session_with_options(
         let ctrl_ref = Arc::clone(&video_handles.shared_ctrl);
         let paused_abr = Arc::clone(&video_paused_flag);
         let status_tx_abr = status_tx.clone();
+        let ladder_ref = Arc::clone(&resolution_ladder);
+        let res_tx = res_change_tx.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1853,6 +1905,12 @@ async fn handle_session_with_options(
             let mut last_applied: Option<AbrAction> = None;
             let mut last_logged_state: Option<(VideoTransportMode, u32, u8)> = None;
             let mut last_log_at = Instant::now();
+            let mut ticks_since_publish: u32 = 0;
+            let mut last_published_path_kind = initial_policy.path_kind.as_wire().to_string();
+            let mut last_published_mode =
+                transport_mode_wire(sess_abr.video_transport_mode()).to_string();
+            let mut last_adaptation_reason = "cold_start";
+            let mut path_baseline_kbps = initial_policy.initial_bitrate_kbps;
             loop {
                 tick.tick().await;
                 if sess_abr.is_closed() {
@@ -1862,6 +1920,49 @@ async fn handle_session_with_options(
                 let elapsed = now.saturating_duration_since(prev_tick_at);
                 let rtt = sess_abr.rtt();
                 let cur_stats = sess_abr.connection_abr_stats_snapshot();
+                let caps_now = sess_abr.abr_caps();
+                if let Some((_new_epoch, new_id, new_policy, roam_action)) = sess_abr
+                    .poll_path_change_and_reset(InitialVideoCapabilities {
+                        max_bitrate_kbps: caps_now.0,
+                        max_fps: caps_now.1,
+                    })
+                {
+                    path_baseline_kbps = new_policy.initial_bitrate_kbps;
+                    last_adaptation_reason = "roam_reset";
+                    if let Ok(mut slot) = latest_ref.lock() {
+                        *slot = roam_action;
+                    }
+                    if let Ok(guard) = ctrl_ref.lock()
+                        && let Some(ctrl) = guard.as_ref()
+                    {
+                        ctrl.set_target_bitrate_kbps(roam_action.target_bitrate_kbps);
+                        ctrl.set_target_fps(roam_action.target_fps);
+                        ctrl.request_keyframe();
+                    }
+                    last_applied = Some(roam_action);
+                    let pk = new_policy.path_kind.as_wire().to_string();
+                    let tk = coarse_transport_kind_for_identity(new_id).to_string();
+                    let tm = transport_mode_wire(sess_abr.video_transport_mode()).to_string();
+                    last_published_path_kind = pk.clone();
+                    last_published_mode = tm.clone();
+                    ticks_since_publish = 0;
+                    status_tx_abr.send_modify(|s| {
+                        s.via_usb_bridge = new_id.is_usb_bridge;
+                        s.transport_kind = tk;
+                        s.path_kind = Some(pk);
+                        s.transport_mode = Some(tm);
+                        s.bitrate_kbps = if paused_abr.load(Ordering::Relaxed) {
+                            0
+                        } else {
+                            roam_action.target_bitrate_kbps
+                        };
+                        s.adaptation_reason = Some(last_adaptation_reason.to_string());
+                    });
+                    prev_stats = cur_stats;
+                    prev_tick_at = now;
+                    continue;
+                }
+                let sample_epoch = sess_abr.path_epoch();
                 let actual_send_kbps = if elapsed >= Duration::from_millis(100) {
                     let sent_bytes_delta =
                         cur_stats.sent_bytes.saturating_sub(prev_stats.sent_bytes);
@@ -1890,12 +1991,70 @@ async fn handle_session_with_options(
                 prev_tick_at = now;
 
                 let mode = sess_abr.video_transport_mode();
-                let action = sess_abr.on_stream_abr_sample(sample, false);
+                let action = sess_abr.on_stream_abr_sample_for_epoch(sample_epoch, sample, false);
+                if action.target_bitrate_kbps > path_baseline_kbps {
+                    path_baseline_kbps = action.target_bitrate_kbps;
+                }
                 if let Ok(mut slot) = latest_ref.lock() {
                     *slot = action;
                 }
-                let rtt_ms = (rtt.as_micros().min(u32::MAX as u128) as u32 / 1000).max(1);
+                let rtc_tel = sess_abr.rtc_sender_telemetry();
+                let loss_permille = if mode == VideoTransportMode::VelaRtc
+                    && rtc_tel.feedback_received > 0
+                {
+                    Some(
+                        (rtc_tel.recent_feedback_loss_rate.clamp(0.0, 1.0) * 1000.0).round() as u32,
+                    )
+                } else if sample.sent_packets_delta > 0 {
+                    let rate = (sample.lost_packets_delta as f64
+                        / sample.sent_packets_delta as f64)
+                        .clamp(0.0, 1.0);
+                    Some((rate * 1000.0).round() as u32)
+                } else {
+                    None
+                };
+                let rtt_ms = if rtt.is_zero() {
+                    0
+                } else {
+                    (rtt.as_micros().min(u32::MAX as u128) as u32 / 1000).max(1)
+                };
                 let is_paused = paused_abr.load(Ordering::Relaxed);
+                let is_congested = !is_paused
+                    && (loss_permille.is_some_and(|l| l >= 20)
+                        || sample.congestion_events_delta >= 2
+                        || rtc_tel.bandwidth_usage
+                            == vela_transport::rtc::BandwidthUsage::Overusing
+                        || (rtt_ms >= 140 && action.target_bitrate_kbps <= 4_500));
+                let bitrate_reduced = action.target_bitrate_kbps
+                    <= (path_baseline_kbps.saturating_mul(85) / 100)
+                    || action.target_bitrate_kbps <= 5_000;
+                let is_healthy = !is_paused
+                    && loss_permille.is_none_or(|l| l <= 5)
+                    && sample.congestion_events_delta == 0
+                    && rtc_tel.bandwidth_usage != vela_transport::rtc::BandwidthUsage::Overusing
+                    && rtt_ms > 0
+                    && rtt_ms < 100;
+
+                if !is_paused {
+                    let step = ladder_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_sample(now, is_congested, bitrate_reduced, is_healthy);
+                    if let Some((new_w, new_h, stepped_down)) = step {
+                        let reason = if stepped_down {
+                            "congestion_resolution"
+                        } else {
+                            "recovery"
+                        };
+                        last_adaptation_reason = reason;
+                        let _ = res_tx.try_send((new_w, new_h, reason));
+                    } else if is_congested {
+                        last_adaptation_reason = "congestion_bitrate";
+                    } else if is_healthy && last_adaptation_reason != "cold_start" {
+                        last_adaptation_reason = "healthy";
+                    }
+                }
+
                 let should_log_abr = !is_paused
                     && match last_logged_state {
                         None => true,
@@ -1911,9 +2070,8 @@ async fn handle_session_with_options(
                 if should_log_abr {
                     last_logged_state = Some((mode, action.target_bitrate_kbps, action.target_fps));
                     last_log_at = now;
-                    let rtc_tel = sess_abr.rtc_sender_telemetry();
                     info!(
-                        "[abr] mode={:?} target={}kbps {}fps rtt={}ms cwnd={}KiB send={}kbps lost={}/{} cong={} rtc(loss={:.1}% acked={}k fec={}% rtx={} pli={} locked={})",
+                        "[abr] mode={:?} target={}kbps {}fps rtt={}ms cwnd={}KiB send={}kbps lost={}/{} cong={} rtc(loss={:.1}% acked={}k fec={}% rtx={} pli={} locked={}) reason={}",
                         mode,
                         action.target_bitrate_kbps,
                         action.target_fps,
@@ -1929,9 +2087,11 @@ async fn handle_session_with_options(
                         rtc_tel.retransmits_sent,
                         rtc_tel.pli_received,
                         rtc_tel.stream_locked,
+                        last_adaptation_reason,
                     );
                 }
-                if last_applied != Some(action) {
+                let action_changed = last_applied != Some(action);
+                if action_changed {
                     last_applied = Some(action);
                     if let Ok(guard) = ctrl_ref.lock()
                         && let Some(ctrl) = guard.as_ref()
@@ -1939,6 +2099,22 @@ async fn handle_session_with_options(
                         ctrl.set_target_bitrate_kbps(action.target_bitrate_kbps);
                         ctrl.set_target_fps(action.target_fps);
                     }
+                }
+                let cur_path_kind = sess_abr.path_identity().kind.as_wire().to_string();
+                let cur_mode_wire = transport_mode_wire(mode).to_string();
+                ticks_since_publish = ticks_since_publish.saturating_add(1);
+                let important_change = action_changed
+                    || cur_path_kind != last_published_path_kind
+                    || cur_mode_wire != last_published_mode;
+                if important_change || ticks_since_publish >= 4 {
+                    ticks_since_publish = 0;
+                    last_published_path_kind = cur_path_kind.clone();
+                    last_published_mode = cur_mode_wire.clone();
+                    let cur_enc = ladder_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_dimensions();
+                    let reason_owned = last_adaptation_reason.to_string();
                     status_tx_abr.send_modify(|s| {
                         s.rtt_ms = rtt_ms;
                         s.bitrate_kbps = if is_paused {
@@ -1946,6 +2122,13 @@ async fn handle_session_with_options(
                         } else {
                             action.target_bitrate_kbps
                         };
+                        s.path_kind = Some(cur_path_kind);
+                        s.transport_mode = Some(cur_mode_wire);
+                        s.loss_permille = loss_permille;
+                        s.actual_send_kbps = actual_send_kbps;
+                        s.adaptation_reason = Some(reason_owned);
+                        s.encode_width = if is_paused { None } else { Some(cur_enc.0) };
+                        s.encode_height = if is_paused { None } else { Some(cur_enc.1) };
                     });
                 }
             }
@@ -2039,6 +2222,63 @@ async fn handle_session_with_options(
                         recv_res = &mut recv_fut => match recv_res {
                             Ok(m) => break (m, false),
                             Err(_) => break 'session_loop,
+                        },
+                        Some((new_w, new_h, reason)) = res_change_rx.recv() => {
+                            if has_completed_hello && !video_paused && (new_w != current_enc_width || new_h != current_enc_height) {
+                                current_enc_width = new_w;
+                                current_enc_height = new_h;
+                                let effective_color = effective_video_color_mode(
+                                    current_color_mode,
+                                    client_supports_hevc_10bit,
+                                );
+                                let desktop_is_hdr =
+                                    platform.is_active_display_hdr(active_device_name.as_deref());
+                                let profile = resolve_capture_color_profile(
+                                    current_codec,
+                                    effective_color,
+                                    desktop_is_hdr,
+                                );
+                                let (color_primaries, color_transfer) =
+                                    display_color_metadata_for_profile(profile);
+                                let _ = session
+                                    .send_control(&ControlMessage::DisplayChanged {
+                                        width: new_w,
+                                        height: new_h,
+                                        scale: current_enc_scale,
+                                        orientation: current_enc_orientation,
+                                        color_primaries,
+                                        color_transfer,
+                                    })
+                                    .await;
+                                let cur_action = session.current_abr_action();
+                                let req = VideoSessionRequest {
+                                    width: new_w,
+                                    height: new_h,
+                                    fps: cur_action.target_fps.min(session.abr_caps().1).max(30),
+                                    bitrate_kbps: cur_action.target_bitrate_kbps.max(2_000),
+                                    codec: current_codec,
+                                    hide_cursor: client_cursor_enabled,
+                                    color_mode: effective_color,
+                                    target_device_name: active_device_name.clone(),
+                                };
+                                video_handles
+                                    .restart(
+                                        &session,
+                                        &platform,
+                                        req,
+                                        current_enc_scale,
+                                        profile,
+                                        telemetry.clone(),
+                                        Arc::clone(&latest_abr),
+                                        Some(capture_target_tx.clone()),
+                                    )
+                                    .await;
+                                status_tx.send_modify(|s| {
+                                    s.encode_width = Some(new_w);
+                                    s.encode_height = Some(new_h);
+                                    s.adaptation_reason = Some(reason.to_string());
+                                });
+                            }
                         },
                         Some(_rebuild_epoch) = desktop_rebuild_rx.recv() => {
                             if has_completed_hello && !video_paused {
@@ -2315,14 +2555,9 @@ async fn handle_session_with_options(
             }
 
             if has_completed_hello && !matches!(msg, ControlMessage::Hello { .. }) {
-                let live_via_usb = session.is_via_usb_bridge();
-                let live_kind = if live_via_usb {
-                    "usb_bridge"
-                } else if session.remote_label().starts_with("p2p:") {
-                    "p2p"
-                } else {
-                    "direct_udp"
-                };
+                let live_path = session.path_identity();
+                let live_via_usb = live_path.is_usb_bridge;
+                let live_kind = coarse_transport_kind_for_identity(live_path);
                 if !status.protocol_data_seen
                     || status.via_usb_bridge != live_via_usb
                     || status.transport_kind != live_kind
@@ -2330,7 +2565,14 @@ async fn handle_session_with_options(
                     status.protocol_data_seen = true;
                     status.via_usb_bridge = live_via_usb;
                     status.transport_kind = live_kind.to_string();
-                    let _ = status_tx.send(status.clone());
+                    let pk = live_path.kind.as_wire().to_string();
+                    let tk = status.transport_kind.clone();
+                    status_tx.send_modify(|s| {
+                        s.protocol_data_seen = true;
+                        s.via_usb_bridge = live_via_usb;
+                        s.transport_kind = tk;
+                        s.path_kind = Some(pk);
+                    });
                 }
             }
 
@@ -2485,17 +2727,28 @@ async fn handle_session_with_options(
                     current_enc_scale = resolved_scale;
                     current_enc_orientation = resolved_orientation;
                     active_device_name = resolved_dev;
+                    resolution_ladder
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reset_base(enc_w, enc_h);
 
+                    let live_path = session.path_identity();
                     status.client_name = client_name.clone();
-                    status.via_usb_bridge = session.is_via_usb_bridge();
-                    status.transport_kind = if status.via_usb_bridge {
-                        "usb_bridge".to_string()
-                    } else if session.remote_label().starts_with("p2p:") {
-                        "p2p".to_string()
-                    } else {
-                        "direct_udp".to_string()
-                    };
-                    let _ = status_tx.send(status.clone());
+                    status.via_usb_bridge = live_path.is_usb_bridge;
+                    status.transport_kind =
+                        coarse_transport_kind_for_identity(live_path).to_string();
+                    let cn = status.client_name.clone();
+                    let via_usb = status.via_usb_bridge;
+                    let tk = status.transport_kind.clone();
+                    let pk = live_path.kind.as_wire().to_string();
+                    status_tx.send_modify(|s| {
+                        s.client_name = cn;
+                        s.via_usb_bridge = via_usb;
+                        s.transport_kind = tk;
+                        s.path_kind = Some(pk);
+                        s.encode_width = Some(enc_w);
+                        s.encode_height = Some(enc_h);
+                    });
 
                     session
                         .send_control(&ControlMessage::HelloAck {
@@ -2719,11 +2972,12 @@ async fn handle_session_with_options(
 
                     if !video_paused {
                         let abr_max_fps = session.abr_caps().1;
+                        let auth_action = session.current_abr_action();
                         let req = VideoSessionRequest {
                             width: enc_w,
                             height: enc_h,
-                            fps: abr_max_fps,
-                            bitrate_kbps: initial_bitrate_kbps,
+                            fps: auth_action.target_fps.min(abr_max_fps).max(30),
+                            bitrate_kbps: auth_action.target_bitrate_kbps.max(2_000),
                             codec: prefer_codec,
                             hide_cursor: client_cursor_enabled,
                             color_mode: effective_color,
@@ -2744,15 +2998,27 @@ async fn handle_session_with_options(
                     }
                     has_completed_hello = true;
                     status.hello_completed = true;
-                    status.via_usb_bridge = session.is_via_usb_bridge();
-                    status.transport_kind = if status.via_usb_bridge {
-                        "usb_bridge".to_string()
-                    } else if session.remote_label().starts_with("p2p:") {
-                        "p2p".to_string()
-                    } else {
-                        "direct_udp".to_string()
-                    };
-                    let _ = status_tx.send(status.clone());
+                    let live_path = session.path_identity();
+                    status.via_usb_bridge = live_path.is_usb_bridge;
+                    status.transport_kind =
+                        coarse_transport_kind_for_identity(live_path).to_string();
+                    let via_usb = status.via_usb_bridge;
+                    let tk = status.transport_kind.clone();
+                    let pk = live_path.kind.as_wire().to_string();
+                    let cur_action = session.current_abr_action();
+                    status_tx.send_modify(|s| {
+                        s.hello_completed = true;
+                        s.via_usb_bridge = via_usb;
+                        s.transport_kind = tk;
+                        s.path_kind = Some(pk);
+                        s.bitrate_kbps = if video_paused {
+                            0
+                        } else {
+                            cur_action.target_bitrate_kbps
+                        };
+                        s.encode_width = Some(enc_w);
+                        s.encode_height = Some(enc_h);
+                    });
 
                     info!(
                         "Vela Windows session handshake complete with '{}' ({}x{}, codec={:?}, color={}, profile={}, target={}, device={:?}, usb={})",
@@ -3477,7 +3743,9 @@ async fn handle_session_with_options(
                         }
                     }
                     status.audio_streaming = enabled;
-                    let _ = status_tx.send(status.clone());
+                    status_tx.send_modify(|s| {
+                        s.audio_streaming = enabled;
+                    });
                 }
                 ControlMessage::AudioMicControl { mic_enabled } => {
                     client_mic.set_enabled(mic_enabled);
@@ -3497,7 +3765,10 @@ async fn handle_session_with_options(
                         message: "虚拟手柄初始化任务异常中断".to_string(),
                     });
                     status.active_gamepads = platform.active_gamepads();
-                    let _ = status_tx.send(status.clone());
+                    let gps = status.active_gamepads.clone();
+                    status_tx.send_modify(|s| {
+                        s.active_gamepads = gps;
+                    });
                     session.send_control(&gp_status.to_control_message()).await?;
                 }
                 ControlMessage::GamepadDisconnect { slot } => {
@@ -3513,7 +3784,10 @@ async fn handle_session_with_options(
                                 message: String::new(),
                             });
                     status.active_gamepads = platform.active_gamepads();
-                    let _ = status_tx.send(status.clone());
+                    let gps = status.active_gamepads.clone();
+                    status_tx.send_modify(|s| {
+                        s.active_gamepads = gps;
+                    });
                     session.send_control(&gp_status.to_control_message()).await?;
                 }
                 ControlMessage::AxInspectRequest { x_norm, y_norm } => {
@@ -4317,7 +4591,9 @@ async fn handle_session_with_options(
                             warm_pause_deadline = None;
                         }
                         status.bitrate_kbps = 0;
-                        let _ = status_tx.send(status.clone());
+                        status_tx.send_modify(|s| {
+                            s.bitrate_kbps = 0;
+                        });
                     } else {
                         warm_pause_deadline = None;
                         video_paused = false;
@@ -4325,7 +4601,9 @@ async fn handle_session_with_options(
                         let action = *latest_abr.lock().unwrap_or_else(|e| e.into_inner());
                         let resume_kbps = action.target_bitrate_kbps.max(2_000);
                         status.bitrate_kbps = resume_kbps;
-                        let _ = status_tx.send(status.clone());
+                        status_tx.send_modify(|s| {
+                            s.bitrate_kbps = resume_kbps;
+                        });
 
                         if has_completed_hello {
                             if client_cursor_enabled && cursor_pump_task.is_none() {
@@ -4440,25 +4718,38 @@ async fn handle_session_with_options(
                     let ping_start = Instant::now();
                     let rtt = session.rtt();
                     let rtt_us = rtt.as_micros().min(u32::MAX as u128) as u32;
+                    let rtt_ms_honest = if rtt.is_zero() {
+                        0
+                    } else {
+                        (rtt_us / 1000).max(1)
+                    };
                     let action = *latest_abr.lock().unwrap_or_else(|e| e.into_inner());
-                    status.rtt_ms = (rtt_us / 1000).max(1);
+                    status.rtt_ms = rtt_ms_honest;
                     status.bitrate_kbps = if video_paused {
                         0
                     } else {
                         action.target_bitrate_kbps
                     };
-                    status.via_usb_bridge = session.is_via_usb_bridge();
-                    status.transport_kind = if status.via_usb_bridge {
-                        "usb_bridge".to_string()
-                    } else if session.remote_label().starts_with("p2p:") {
-                        "p2p".to_string()
-                    } else {
-                        "direct_udp".to_string()
-                    };
+                    let live_path = session.path_identity();
+                    status.via_usb_bridge = live_path.is_usb_bridge;
+                    status.transport_kind =
+                        coarse_transport_kind_for_identity(live_path).to_string();
                     if has_completed_hello {
                         status.protocol_data_seen = true;
                     }
-                    let _ = status_tx.send(status.clone());
+                    let via_usb = status.via_usb_bridge;
+                    let tk = status.transport_kind.clone();
+                    let pk = live_path.kind.as_wire().to_string();
+                    let pds = status.protocol_data_seen;
+                    let br = status.bitrate_kbps;
+                    status_tx.send_modify(|s| {
+                        s.rtt_ms = rtt_ms_honest;
+                        s.bitrate_kbps = br;
+                        s.via_usb_bridge = via_usb;
+                        s.transport_kind = tk;
+                        s.path_kind = Some(pk);
+                        s.protocol_data_seen = pds;
+                    });
                     if let Some(ctrl) = video_handles.control() {
                         ctrl.set_target_bitrate_kbps(action.target_bitrate_kbps);
                         ctrl.set_target_fps(action.target_fps);

@@ -16,14 +16,188 @@ use std::time::{Duration, Instant};
 
 use vela_protocol::VideoFeedbackDatagram;
 
-use crate::abr::{ABR_MIN_KBPS, AbrAction, AbrController, TransportStatsSample};
+use crate::abr::{
+    ABR_APP_LIMITED_MIN_RTT_MS, ABR_HARD_MAX_FPS, ABR_HARD_MAX_KBPS, ABR_MIN_FPS, ABR_MIN_KBPS,
+    AbrAction, AbrController, TransportStatsSample,
+};
 use crate::rtc::gcc::{BandwidthUsage, GccController};
 use crate::rtc::router::VideoTransportMode;
+
+/// Default conservative startup bitrates (kbps) by verified transport path class.
+pub const STARTUP_USB_KBPS: u32 = 45_000;
+pub const STARTUP_LAN_KBPS: u32 = 35_000;
+pub const STARTUP_WAN_DEFAULT_KBPS: u32 = 6_000;
+pub const STARTUP_WAN_GOOD_KBPS: u32 = 8_000;
+pub const STARTUP_RELAY_OR_UNKNOWN_KBPS: u32 = 4_000;
+/// Audio headroom (kbps) reserved on constrained (`<= 8 Mbps`) links alongside FEC overhead.
+pub const STARTUP_AUDIO_RESERVE_KBPS: u32 = 96;
+/// Observed RTT ceiling for promoting WAN direct startup from 6 Mbps to 8 Mbps.
+pub const STARTUP_GOOD_WAN_MAX_RTT: Duration = Duration::from_millis(60);
+/// Observed RTT threshold above which even direct paths start conservatively at 4 Mbps / 30 fps.
+pub const STARTUP_HIGH_RTT_THRESHOLD: Duration = Duration::from_millis(120);
+
+/// Verified transport path classification derived strictly from live transport provenance
+/// (`UsbBridgeServer`, `iroh` selected path type, direct socket address, and observed RTT) —
+/// never from formatted display strings or blind private-IP guesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransportPathKind {
+    UsbBridge,
+    LanDirect,
+    WanDirect,
+    Relay,
+    Unknown,
+}
+
+impl TransportPathKind {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::UsbBridge => "usb_bridge",
+            Self::LanDirect => "lan_direct",
+            Self::WanDirect => "wan_direct",
+            Self::Relay => "relay",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Structured path identity carrying the verified path class and an opaque internal hash key
+/// (never exposing raw IPs or peer IDs in telemetry/UI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PathIdentity {
+    pub kind: TransportPathKind,
+    pub is_usb_bridge: bool,
+    pub is_p2p: bool,
+    pub is_direct_ip: bool,
+    pub opaque_key: u64,
+}
+
+impl Default for PathIdentity {
+    fn default() -> Self {
+        Self {
+            kind: TransportPathKind::Unknown,
+            is_usb_bridge: false,
+            is_p2p: false,
+            is_direct_ip: false,
+            opaque_key: 0,
+        }
+    }
+}
+
+impl PathIdentity {
+    /// Returns `true` only when the underlying transport path genuinely switched (USB <-> LAN <->
+    /// WAN <-> Relay, or selected remote endpoint changed). Single-tick RTT jitter on the same
+    /// path returns `false`.
+    pub fn is_path_switch_from(self, prev: Self) -> bool {
+        self.kind != prev.kind
+            || self.is_usb_bridge != prev.is_usb_bridge
+            || self.is_p2p != prev.is_p2p
+            || self.is_direct_ip != prev.is_direct_ip
+            || self.opaque_key != prev.opaque_key
+    }
+}
+
+/// Negotiated or host-configured capability envelope for [`initial_video_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitialVideoCapabilities {
+    pub max_bitrate_kbps: u32,
+    pub max_fps: u8,
+}
+
+impl Default for InitialVideoCapabilities {
+    fn default() -> Self {
+        Self {
+            max_bitrate_kbps: ABR_HARD_MAX_KBPS,
+            max_fps: 60,
+        }
+    }
+}
+
+/// Conservative startup video policy chosen for a newly connected or roamed transport path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitialVideoPolicy {
+    pub path_kind: TransportPathKind,
+    pub initial_bitrate_kbps: u32,
+    pub max_bitrate_kbps: u32,
+    pub initial_fps: u8,
+    pub max_fps: u8,
+}
+
+/// Pure startup policy selector using verified path provenance, observed RTT, and capabilities.
+///
+/// - Confirmed `UsbBridge`: `45_000` kbps
+/// - Confirmed `LanDirect`: `35_000` kbps (downgraded to WAN/Relay if observed RTT contradicts LAN)
+/// - `WanDirect`: `6_000` kbps default (up to `8_000` kbps when RTT `<= 60ms`, `4_000` when `>= 120ms`)
+/// - `Relay` / high RTT / `Unknown`: `4_000` kbps
+pub fn initial_video_policy(
+    path: TransportPathKind,
+    observed_rtt: Option<Duration>,
+    capabilities: InitialVideoCapabilities,
+) -> InitialVideoPolicy {
+    let max_fps = capabilities.max_fps.clamp(ABR_MIN_FPS, ABR_HARD_MAX_FPS);
+    let max_kbps = capabilities
+        .max_bitrate_kbps
+        .clamp(ABR_MIN_KBPS, ABR_HARD_MAX_KBPS);
+    let rtt_ms = observed_rtt
+        .filter(|d| !d.is_zero())
+        .map(|d| d.as_secs_f64() * 1000.0);
+    let good_wan_ms = STARTUP_GOOD_WAN_MAX_RTT.as_secs_f64() * 1000.0;
+    let high_rtt_ms = STARTUP_HIGH_RTT_THRESHOLD.as_secs_f64() * 1000.0;
+
+    let (effective_kind, raw_initial_kbps, desired_fps) = match path {
+        TransportPathKind::UsbBridge => (TransportPathKind::UsbBridge, STARTUP_USB_KBPS, 60),
+        TransportPathKind::LanDirect => match rtt_ms {
+            Some(ms) if ms >= high_rtt_ms => (
+                TransportPathKind::Relay,
+                STARTUP_RELAY_OR_UNKNOWN_KBPS,
+                ABR_MIN_FPS,
+            ),
+            Some(ms) if ms >= ABR_APP_LIMITED_MIN_RTT_MS => {
+                let kbps = if ms <= good_wan_ms {
+                    STARTUP_WAN_GOOD_KBPS
+                } else {
+                    STARTUP_WAN_DEFAULT_KBPS
+                };
+                (TransportPathKind::WanDirect, kbps, 60)
+            }
+            _ => (TransportPathKind::LanDirect, STARTUP_LAN_KBPS, 60),
+        },
+        TransportPathKind::WanDirect => match rtt_ms {
+            Some(ms) if ms >= high_rtt_ms => (
+                TransportPathKind::WanDirect,
+                STARTUP_RELAY_OR_UNKNOWN_KBPS,
+                ABR_MIN_FPS,
+            ),
+            Some(ms) if ms <= good_wan_ms => {
+                (TransportPathKind::WanDirect, STARTUP_WAN_GOOD_KBPS, 60)
+            }
+            _ => (TransportPathKind::WanDirect, STARTUP_WAN_DEFAULT_KBPS, 60),
+        },
+        TransportPathKind::Relay => (
+            TransportPathKind::Relay,
+            STARTUP_RELAY_OR_UNKNOWN_KBPS,
+            ABR_MIN_FPS,
+        ),
+        TransportPathKind::Unknown => (
+            TransportPathKind::Unknown,
+            STARTUP_RELAY_OR_UNKNOWN_KBPS,
+            ABR_MIN_FPS,
+        ),
+    };
+
+    InitialVideoPolicy {
+        path_kind: effective_kind,
+        initial_bitrate_kbps: raw_initial_kbps.clamp(ABR_MIN_KBPS, max_kbps),
+        max_bitrate_kbps: max_kbps,
+        initial_fps: desired_fps.min(max_fps),
+        max_fps,
+    }
+}
 
 pub struct UnifiedRateController {
     stream: AbrController,
     gcc: GccController,
     rtc_media_action: Option<AbrAction>,
+    path_epoch: u64,
 }
 
 impl UnifiedRateController {
@@ -34,7 +208,12 @@ impl UnifiedRateController {
             stream,
             gcc,
             rtc_media_action: None,
+            path_epoch: 0,
         }
+    }
+
+    pub fn path_epoch(&self) -> u64 {
+        self.path_epoch
     }
 
     pub fn max_kbps(&self) -> u32 {
@@ -106,6 +285,52 @@ impl UnifiedRateController {
         }
     }
 
+    /// Seeds the controller for a cold start or newly initialized path while keeping startup ramp
+    /// enabled so healthy WAN/Relay links starting at 4/6 Mbps can ramp quickly.
+    ///
+    /// Unlike [`Self::seed_rate`] (used for converged mode switches), this clears all prior RTT,
+    /// EWMA, cwnd, ceiling, and `rtc_media_action` state.
+    pub fn seed_cold_start(&mut self, kbps: u32, fps: u8, now: Instant) -> AbrAction {
+        self.stream.reset_for_path(kbps, fps);
+        self.gcc.reset_for_path(kbps, fps, now);
+        self.rtc_media_action = None;
+        self.stream.current_action()
+    }
+
+    /// Resets the entire unified rate controller for a genuine path switch (`new_epoch > self.path_epoch`).
+    /// Stale or duplicate epochs are ignored so late pre-roam feedback never overwrites fresh state.
+    pub fn reset_on_path_change(
+        &mut self,
+        new_epoch: u64,
+        initial_kbps: u32,
+        fps: u8,
+        now: Instant,
+    ) -> bool {
+        if new_epoch <= self.path_epoch {
+            return false;
+        }
+        self.path_epoch = new_epoch;
+        self.stream.reset_for_path(initial_kbps, fps);
+        self.gcc.reset_for_path(initial_kbps, fps, now);
+        self.rtc_media_action = None;
+        true
+    }
+
+    /// Epoch-guarded [`Self::on_stream_sample`]: samples carrying an obsolete `path_epoch` are ignored.
+    pub fn on_stream_sample_for_epoch(
+        &mut self,
+        epoch: u64,
+        active_mode: VideoTransportMode,
+        now: Instant,
+        sample: TransportStatsSample,
+        ref_stalled: bool,
+    ) -> AbrAction {
+        if epoch != self.path_epoch {
+            return self.current_action(active_mode);
+        }
+        self.on_stream_sample(active_mode, now, sample, ref_stalled)
+    }
+
     /// Feeds a periodic QUIC transport sample (`StreamPerFrame` path).
     ///
     /// **Single-source-of-truth invariant**: while `active_mode == VideoTransportMode::VelaRtc`,
@@ -149,6 +374,36 @@ impl UnifiedRateController {
         )
     }
 
+    /// Epoch-guarded [`Self::on_rtc_feedback_with_send_epoch`]: feedback carrying an obsolete
+    /// `path_epoch` is strictly ignored so pre-roam feedback cannot overwrite fresh path state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_rtc_feedback_for_epoch(
+        &mut self,
+        epoch: u64,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+        send_kbps: u32,
+        effective_acked_kbps: Option<u32>,
+        last_acked_packet_sent_at: Option<Instant>,
+        fec_ratio: f64,
+        observed_loss_rate: f64,
+    ) -> AbrAction {
+        if epoch != self.path_epoch {
+            return self.current_action(VideoTransportMode::VelaRtc);
+        }
+        self.on_rtc_feedback_with_send_epoch(
+            feedback,
+            now,
+            rtt,
+            send_kbps,
+            effective_acked_kbps,
+            last_acked_packet_sent_at,
+            fec_ratio,
+            observed_loss_rate,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn on_rtc_feedback_with_send_epoch(
         &mut self,
@@ -176,7 +431,16 @@ impl UnifiedRateController {
                     ((f64::from(gcc_action.target_bitrate_kbps)) * (1.0 + fec_ratio)).round() as u32
                         > acked
                 })) {
-            let media_kbps = ((f64::from(gcc_action.target_bitrate_kbps)) / (1.0 + fec_ratio))
+            let audio_reserve = if gcc_action.target_bitrate_kbps >= 4_000
+                && gcc_action.target_bitrate_kbps <= 8_000
+            {
+                f64::from(STARTUP_AUDIO_RESERVE_KBPS)
+            } else {
+                0.0
+            };
+            let media_kbps = (((f64::from(gcc_action.target_bitrate_kbps)) - audio_reserve)
+                .max(f64::from(ABR_MIN_KBPS))
+                / (1.0 + fec_ratio))
                 .round()
                 .max(f64::from(ABR_MIN_KBPS)) as u32;
             AbrAction {
@@ -212,7 +476,9 @@ impl UnifiedRateController {
     }
 
     pub fn reset_on_roam(&mut self, now: Instant) {
+        self.stream.reset_stats_on_roam();
         self.gcc.reset_on_roam(now);
+        self.rtc_media_action = None;
     }
 
     fn clamp_rtc_media_action(&mut self, max_kbps: u32, max_fps: u8) {
@@ -358,6 +624,213 @@ mod tests {
         assert_eq!(
             ctrl.current_action(VideoTransportMode::StreamPerFrame),
             converged_rtc
+        );
+    }
+
+    #[test]
+    fn initial_video_policy_tiers_and_private_ip_rtt_guard() {
+        let caps = InitialVideoCapabilities {
+            max_bitrate_kbps: 50_000,
+            max_fps: 120,
+        };
+
+        let usb = initial_video_policy(
+            TransportPathKind::UsbBridge,
+            Some(Duration::from_millis(1)),
+            caps,
+        );
+        assert_eq!(usb.path_kind, TransportPathKind::UsbBridge);
+        assert_eq!(usb.initial_bitrate_kbps, 45_000);
+        assert_eq!(usb.initial_fps, 60);
+
+        let lan = initial_video_policy(
+            TransportPathKind::LanDirect,
+            Some(Duration::from_millis(3)),
+            caps,
+        );
+        assert_eq!(lan.path_kind, TransportPathKind::LanDirect);
+        assert_eq!(lan.initial_bitrate_kbps, 35_000);
+
+        // Private IP exhibiting WAN RTT MUST NOT be treated as 35 Mbps LAN.
+        let tunneled_private = initial_video_policy(
+            TransportPathKind::LanDirect,
+            Some(Duration::from_millis(85)),
+            caps,
+        );
+        assert_eq!(tunneled_private.path_kind, TransportPathKind::WanDirect);
+        assert_eq!(tunneled_private.initial_bitrate_kbps, 6_000);
+
+        let good_wan = initial_video_policy(
+            TransportPathKind::WanDirect,
+            Some(Duration::from_millis(45)),
+            caps,
+        );
+        assert_eq!(good_wan.initial_bitrate_kbps, 8_000);
+
+        let default_wan = initial_video_policy(TransportPathKind::WanDirect, None, caps);
+        assert_eq!(default_wan.initial_bitrate_kbps, 6_000);
+
+        let high_rtt_wan = initial_video_policy(
+            TransportPathKind::WanDirect,
+            Some(Duration::from_millis(150)),
+            caps,
+        );
+        assert_eq!(high_rtt_wan.initial_bitrate_kbps, 4_000);
+        assert_eq!(high_rtt_wan.initial_fps, 30);
+
+        let relay = initial_video_policy(
+            TransportPathKind::Relay,
+            Some(Duration::from_millis(40)),
+            caps,
+        );
+        assert_eq!(relay.path_kind, TransportPathKind::Relay);
+        assert_eq!(relay.initial_bitrate_kbps, 4_000);
+
+        let unknown = initial_video_policy(TransportPathKind::Unknown, None, caps);
+        assert_eq!(unknown.initial_bitrate_kbps, 4_000);
+    }
+
+    #[test]
+    fn roam_45m_to_4m_resets_all_bwe_state_and_ignores_stale_epoch_feedback() {
+        let mut ctrl = UnifiedRateController::new(45_000, 50_000, 120);
+        let t0 = Instant::now();
+
+        // Warm Stream state at 45 Mbps and seed RTC action to 45 Mbps.
+        let _ = ctrl.on_stream_sample(
+            VideoTransportMode::StreamPerFrame,
+            t0,
+            TransportStatsSample {
+                rtt: Duration::from_millis(2),
+                sent_packets_delta: 400,
+                cwnd_bytes: 200 * 1024,
+                actual_send_kbps: Some(42_000),
+                ..Default::default()
+            },
+            false,
+        );
+        let _ = ctrl.seed_rate(45_000, 60, t0);
+        assert!(ctrl.latest_rtc_action().is_some());
+        assert!(ctrl.stream().rtt_window_len() > 0);
+        assert_eq!(ctrl.path_epoch(), 0);
+
+        // Switch path USB 45 Mbps -> Relay 4 Mbps at epoch 1.
+        let t_roam = t0 + Duration::from_millis(500);
+        assert!(ctrl.reset_on_path_change(1, 4_000, 30, t_roam));
+        assert_eq!(ctrl.path_epoch(), 1);
+        assert_eq!(
+            ctrl.current_action(VideoTransportMode::StreamPerFrame)
+                .target_bitrate_kbps,
+            4_000
+        );
+        assert_eq!(
+            ctrl.current_action(VideoTransportMode::VelaRtc)
+                .target_bitrate_kbps,
+            4_000
+        );
+        assert!(ctrl.latest_rtc_action().is_none());
+        assert_eq!(ctrl.stream().rtt_window_len(), 0);
+        assert_eq!(ctrl.stream().ewma_rtt_ms(), 0.0);
+        assert!(ctrl.stream().measured_ceiling_kbps().is_none());
+        assert!(ctrl.stream().in_startup_ramp());
+        assert_eq!(ctrl.gcc().rtt_window_len(), 0);
+        assert!(ctrl.gcc().in_startup());
+
+        // Duplicate/stale epoch reset is ignored.
+        assert!(!ctrl.reset_on_path_change(1, 45_000, 60, t_roam));
+        assert!(!ctrl.reset_on_path_change(0, 45_000, 60, t_roam));
+        assert_eq!(
+            ctrl.current_action(VideoTransportMode::StreamPerFrame)
+                .target_bitrate_kbps,
+            4_000
+        );
+
+        // Stale epoch 0 stream sample claiming 45 Mbps capacity MUST be ignored.
+        let stale_stream = ctrl.on_stream_sample_for_epoch(
+            0,
+            VideoTransportMode::StreamPerFrame,
+            t_roam + Duration::from_millis(250),
+            TransportStatsSample {
+                rtt: Duration::from_millis(1),
+                sent_packets_delta: 500,
+                cwnd_bytes: 512 * 1024,
+                actual_send_kbps: Some(45_000),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(stale_stream.target_bitrate_kbps, 4_000);
+
+        // Stale epoch 0 RTC feedback MUST be ignored.
+        let stale_fb = VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: 1,
+            echo_send_ts_us: 1000,
+            hold_time_us: 0,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: 1,
+            pli_gop_id: 0,
+            loss_rate_q16: 0,
+            twcc_samples: Vec::new(),
+            nack_entries: Vec::new(),
+        };
+        let stale_rtc = ctrl.on_rtc_feedback_for_epoch(
+            0,
+            &stale_fb,
+            t_roam + Duration::from_millis(250),
+            Duration::from_millis(2),
+            45_000,
+            Some(45_000),
+            None,
+            0.0,
+            0.0,
+        );
+        assert_eq!(stale_rtc.target_bitrate_kbps, 4_000);
+        assert!(ctrl.latest_rtc_action().is_none());
+
+        // Single RTT jitter spike on the same PathIdentity is NOT a roam event.
+        let id = PathIdentity {
+            kind: TransportPathKind::WanDirect,
+            is_usb_bridge: false,
+            is_p2p: true,
+            is_direct_ip: true,
+            opaque_key: 0xdead_beef,
+        };
+        assert!(!id.is_path_switch_from(id));
+    }
+
+    #[test]
+    fn fec_and_audio_reserve_keep_5mbps_link_within_wire_budget() {
+        let mut ctrl = UnifiedRateController::new(5_000, 50_000, 60);
+        let t0 = Instant::now();
+        let fb = VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: 1,
+            echo_send_ts_us: 10_000,
+            hold_time_us: 0,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: 1,
+            pli_gop_id: 0,
+            loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(0.03),
+            twcc_samples: Vec::new(),
+            nack_entries: Vec::new(),
+        };
+        let fec_ratio = 0.20;
+        let act = ctrl.on_rtc_feedback(
+            &fb,
+            t0,
+            Duration::from_millis(100),
+            5_000,
+            Some(5_000),
+            fec_ratio,
+            0.03,
+        );
+        let total_wire = (f64::from(act.target_bitrate_kbps) * (1.0 + fec_ratio)).round() as u32
+            + STARTUP_AUDIO_RESERVE_KBPS;
+        assert!(
+            total_wire <= 5_005,
+            "media={}k + fec(20%) + audio(96k) = {}k exceeded 5 Mbps wire budget",
+            act.target_bitrate_kbps,
+            total_wire
         );
     }
 }

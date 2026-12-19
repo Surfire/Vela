@@ -469,6 +469,115 @@ pub fn compute_encode_dimensions(
     )
 }
 
+/// Sustained congestion duration (`2s`) required before stepping encode resolution down one rung.
+pub const RESOLUTION_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+/// Sustained healthy duration (`8s`) required before stepping encode resolution up one rung.
+pub const RESOLUTION_UPSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Pure encoder-only resolution hysteresis ladder (`base -> 1920 -> 1600 -> 1280`).
+/// Never alters physical display settings or virtual display driver modes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodeResolutionLadder {
+    base_width: u16,
+    base_height: u16,
+    rungs: Vec<u16>,
+    rung_index: usize,
+    congested_since: Option<std::time::Instant>,
+    healthy_since: Option<std::time::Instant>,
+}
+
+impl EncodeResolutionLadder {
+    pub fn new(base_width: u16, base_height: u16) -> Self {
+        let bw = base_width.max(2) & !1;
+        let bh = base_height.max(2) & !1;
+        let base_long = bw.max(bh);
+        let mut rungs = vec![base_long];
+        for cand in [1920u16, 1600u16, 1280u16] {
+            if cand < base_long {
+                rungs.push(cand);
+            }
+        }
+        Self {
+            base_width: bw,
+            base_height: bh,
+            rungs,
+            rung_index: 0,
+            congested_since: None,
+            healthy_since: None,
+        }
+    }
+
+    pub fn rungs(&self) -> &[u16] {
+        &self.rungs
+    }
+
+    pub fn base_dimensions(&self) -> (u16, u16) {
+        (self.base_width, self.base_height)
+    }
+
+    pub fn current_dimensions(&self) -> (u16, u16) {
+        if self.rung_index == 0 {
+            return (self.base_width, self.base_height);
+        }
+        let target_long = self.rungs[self.rung_index];
+        compute_encode_dimensions(self.base_width, self.base_height, target_long, target_long)
+    }
+
+    pub fn current_long_edge(&self) -> u16 {
+        self.rungs[self.rung_index]
+    }
+
+    pub fn is_downscaled(&self) -> bool {
+        self.rung_index > 0
+    }
+
+    pub fn reset_base(&mut self, base_width: u16, base_height: u16) {
+        *self = Self::new(base_width, base_height);
+    }
+
+    /// Evaluates one telemetry tick.
+    ///
+    /// - Returns `Some((new_w, new_h, true))` after sustained congestion (`>= 2s`) while bitrate
+    ///   has already been reduced, stepping down one rung at a time.
+    /// - Returns `Some((new_w, new_h, false))` after sustained healthy ticks (`>= 8s`), stepping
+    ///   back up one rung at a time toward the negotiated base dimensions.
+    pub fn on_sample(
+        &mut self,
+        now: std::time::Instant,
+        congested: bool,
+        bitrate_reduced: bool,
+        healthy: bool,
+    ) -> Option<(u16, u16, bool)> {
+        if congested && bitrate_reduced {
+            self.healthy_since = None;
+            let since = *self.congested_since.get_or_insert(now);
+            if self.rung_index + 1 < self.rungs.len()
+                && now.saturating_duration_since(since) >= RESOLUTION_DOWNSCALE_HOLD
+            {
+                self.rung_index += 1;
+                self.congested_since = None;
+                let (w, h) = self.current_dimensions();
+                return Some((w, h, true));
+            }
+            return None;
+        }
+        self.congested_since = None;
+
+        if healthy && self.rung_index > 0 {
+            let since = *self.healthy_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= RESOLUTION_UPSCALE_HOLD {
+                self.rung_index -= 1;
+                self.healthy_since = None;
+                let (w, h) = self.current_dimensions();
+                return Some((w, h, false));
+            }
+            return None;
+        }
+        self.healthy_since = None;
+        None
+    }
+}
+
 /// Probes whether WGC + Media Foundation hardware encoding is available on this host.
 pub fn probe_capture_backend(prefer_codec: VideoCodec) -> CaptureBackendStatus {
     #[cfg(windows)]
@@ -4026,6 +4135,84 @@ mod tests {
         // LocalSystem succeeds when desktop switch attaches cleanly.
         assert!(
             ensure_capture_thread_desktop_for_start(true, || Ok("Default".to_string())).is_ok()
+        );
+    }
+
+    #[test]
+    fn encode_resolution_ladder_steps_down_2s_and_recovers_8s_with_hysteresis() {
+        let mut ladder = EncodeResolutionLadder::new(2560, 1600);
+        assert_eq!(ladder.rungs(), &[2560, 1920, 1600, 1280]);
+        assert_eq!(ladder.current_dimensions(), (2560, 1600));
+
+        let t0 = std::time::Instant::now();
+        // Congestion without reduced bitrate must NOT downscale.
+        assert!(ladder.on_sample(t0, true, false, false).is_none());
+        assert!(
+            ladder
+                .on_sample(t0 + std::time::Duration::from_secs(3), true, false, false)
+                .is_none()
+        );
+        assert_eq!(ladder.current_dimensions(), (2560, 1600));
+
+        // Sustained congestion >= 2s with reduced bitrate steps 2560 -> 1920 (one rung only).
+        assert!(ladder.on_sample(t0, true, true, false).is_none());
+        assert!(
+            ladder
+                .on_sample(
+                    t0 + std::time::Duration::from_millis(1900),
+                    true,
+                    true,
+                    false
+                )
+                .is_none()
+        );
+        let step1 = ladder.on_sample(t0 + std::time::Duration::from_secs(2), true, true, false);
+        assert_eq!(step1, Some((1920, 1200, true)));
+        assert_eq!(ladder.current_long_edge(), 1920);
+
+        // Next rung waits another full 2s -> 1600 -> 1280.
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        assert!(ladder.on_sample(t1, true, true, false).is_none());
+        assert_eq!(
+            ladder.on_sample(t1 + std::time::Duration::from_secs(2), true, true, false),
+            Some((1600, 1000, true))
+        );
+        let t2 = t1 + std::time::Duration::from_secs(2);
+        assert!(ladder.on_sample(t2, true, true, false).is_none());
+        assert_eq!(
+            ladder.on_sample(t2 + std::time::Duration::from_secs(2), true, true, false),
+            Some((1280, 800, true))
+        );
+        // Floor holds at 1280.
+        let t3 = t2 + std::time::Duration::from_secs(2);
+        assert!(
+            ladder
+                .on_sample(t3 + std::time::Duration::from_secs(5), true, true, false)
+                .is_none()
+        );
+
+        // Healthy recovery waits >= 8s per rung upward.
+        let th = t3 + std::time::Duration::from_secs(6);
+        assert!(ladder.on_sample(th, false, false, true).is_none());
+        assert!(
+            ladder
+                .on_sample(
+                    th + std::time::Duration::from_millis(7900),
+                    false,
+                    false,
+                    true
+                )
+                .is_none()
+        );
+        assert_eq!(
+            ladder.on_sample(th + std::time::Duration::from_secs(8), false, false, true),
+            Some((1600, 1000, false))
+        );
+        let th2 = th + std::time::Duration::from_secs(8);
+        assert!(ladder.on_sample(th2, false, false, true).is_none());
+        assert_eq!(
+            ladder.on_sample(th2 + std::time::Duration::from_secs(8), false, false, true),
+            Some((1920, 1200, false))
         );
     }
 }

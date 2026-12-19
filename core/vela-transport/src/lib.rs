@@ -41,7 +41,12 @@ pub use abr::{
     ABR_DEFAULT_MAX_FPS, ABR_DEFAULT_MAX_KBPS, AbrAction, AbrController, TransportStatsSample,
 };
 pub use p2p::VELA_P2P_ALPN;
-pub use rate_control::UnifiedRateController;
+pub use rate_control::{
+    InitialVideoCapabilities, InitialVideoPolicy, PathIdentity, STARTUP_AUDIO_RESERVE_KBPS,
+    STARTUP_GOOD_WAN_MAX_RTT, STARTUP_HIGH_RTT_THRESHOLD, STARTUP_LAN_KBPS,
+    STARTUP_RELAY_OR_UNKNOWN_KBPS, STARTUP_USB_KBPS, STARTUP_WAN_DEFAULT_KBPS,
+    STARTUP_WAN_GOOD_KBPS, TransportPathKind, UnifiedRateController, initial_video_policy,
+};
 pub use tls::{
     AuthorizedClientRecord, AuthorizedClientsStore, ClientIdentity, ClientPermissionTier,
     HostAuthManager, HostIdentity, client_identity_dir, default_client_identity,
@@ -537,6 +542,90 @@ impl QuicConn {
         }
     }
 
+    fn path_identity(&self, is_usb_bridge: bool, observed_rtt: Option<Duration>) -> PathIdentity {
+        if is_usb_bridge {
+            let addr = self.remote_address();
+            return PathIdentity {
+                kind: TransportPathKind::UsbBridge,
+                is_usb_bridge: true,
+                is_p2p: false,
+                is_direct_ip: true,
+                opaque_key: hash_path_key(1, &addr.to_string()),
+            };
+        }
+        let lan_rtt_confirmed =
+            observed_rtt.is_some_and(|d| !d.is_zero() && d < Duration::from_millis(15));
+        match self {
+            Self::Direct { conn, .. } => {
+                let addr = normalize_mapped_v4(conn.remote_address());
+                let ip = addr.ip();
+                let kind = if ip.is_loopback() {
+                    if lan_rtt_confirmed {
+                        TransportPathKind::LanDirect
+                    } else {
+                        TransportPathKind::Unknown
+                    }
+                } else if is_private_lan_ip(ip) {
+                    if lan_rtt_confirmed {
+                        TransportPathKind::LanDirect
+                    } else if observed_rtt.is_some() {
+                        TransportPathKind::WanDirect
+                    } else {
+                        TransportPathKind::Unknown
+                    }
+                } else {
+                    TransportPathKind::WanDirect
+                };
+                PathIdentity {
+                    kind,
+                    is_usb_bridge: false,
+                    is_p2p: false,
+                    is_direct_ip: true,
+                    opaque_key: hash_path_key(2, &addr.to_string()),
+                }
+            }
+            Self::P2p { conn, .. } => {
+                let paths = conn.paths();
+                let chosen = paths
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .or_else(|| paths.iter().next());
+                match chosen.map(|p| p.remote_addr().clone()) {
+                    Some(iroh::TransportAddr::Ip(raw_addr)) => {
+                        let addr = normalize_mapped_v4(raw_addr);
+                        let ip = addr.ip();
+                        let kind = if is_private_lan_ip(ip) && lan_rtt_confirmed {
+                            TransportPathKind::LanDirect
+                        } else {
+                            TransportPathKind::WanDirect
+                        };
+                        PathIdentity {
+                            kind,
+                            is_usb_bridge: false,
+                            is_p2p: true,
+                            is_direct_ip: true,
+                            opaque_key: hash_path_key(3, &addr.to_string()),
+                        }
+                    }
+                    Some(iroh::TransportAddr::Relay(url)) => PathIdentity {
+                        kind: TransportPathKind::Relay,
+                        is_usb_bridge: false,
+                        is_p2p: true,
+                        is_direct_ip: false,
+                        opaque_key: hash_path_key(4, url.as_str()),
+                    },
+                    _ => PathIdentity {
+                        kind: TransportPathKind::Unknown,
+                        is_usb_bridge: false,
+                        is_p2p: true,
+                        is_direct_ip: false,
+                        opaque_key: hash_path_key(5, "unknown-p2p"),
+                    },
+                }
+            }
+        }
+    }
+
     fn peer_auth_id(&self) -> Option<String> {
         match self {
             Self::Direct { conn, .. } => tls::extract_peer_client_fingerprint(conn)
@@ -762,6 +851,43 @@ fn normalize_mapped_v4(addr: SocketAddr) -> SocketAddr {
             }
         }
         other => other,
+    }
+}
+
+/// FNV-1a 64-bit hash used to build opaque `PathIdentity::opaque_key` values without exposing
+/// raw IP addresses, relay URLs, or peer IDs in telemetry or logs.
+fn hash_path_key(tag: u8, s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= u64::from(tag);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Returns `true` strictly for RFC 1918 / link-local / IPv6 ULA & link-local private LAN
+/// addresses, excluding loopback (`127/8`, `::1`) and Tailscale CGNAT (`100.64.0.0/10`).
+fn is_private_lan_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+            !v4.is_loopback() && !is_cgnat && (v4.is_private() || v4.is_link_local())
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_private_lan_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            if v6.is_loopback() {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            is_ula || is_link_local
+        }
     }
 }
 
@@ -3466,6 +3592,9 @@ pub struct VelaSession {
     rtc_cwnd_floor: Arc<AtomicU64>,
     rtc_last_shard_at: Arc<std::sync::Mutex<Option<Instant>>>,
     rtc_quic_loss_state: std::sync::Mutex<(u64, u64, f64, Instant)>,
+    path_epoch: Arc<AtomicU64>,
+    last_path_identity: std::sync::Mutex<PathIdentity>,
+    pending_stream_roam_idr: AtomicBool,
     demux_task: tokio::task::AbortHandle,
     dgram_task: tokio::task::AbortHandle,
     rtc_pacer_task: tokio::task::AbortHandle,
@@ -3513,6 +3642,8 @@ impl VelaSession {
         let latest_video_gop = Arc::new(AtomicU32::new(0));
         let rtc_peer_capable = Arc::new(AtomicBool::new(false));
         let rtc_epoch = Instant::now();
+        let initial_path_identity = conn.path_identity(false, None);
+        let path_epoch = Arc::new(AtomicU64::new(0));
         let rtc_sender = Arc::new(std::sync::Mutex::new(rtc::RtcSenderEngine::new(
             20_000,
             ABR_DEFAULT_MAX_KBPS,
@@ -3853,6 +3984,7 @@ impl VelaSession {
         let dgram_fb_notify = rtc_feedback_notify.clone();
         let dgram_last_shard = rtc_last_shard_at.clone();
         let dgram_cursor_pos = last_dgram_cursor_pos.clone();
+        let dgram_path_epoch = path_epoch.clone();
         let dgram_handle = tokio::spawn(async move {
             let mut last_fast_seq: Option<u32> = None;
             let mut last_cursor_seq: Option<u32> = None;
@@ -3920,10 +4052,16 @@ impl VelaSession {
                     }
                     Ok(DatagramKind::VideoFeedback) => {
                         if let Ok(fb) = VideoFeedbackDatagram::decode(&dgram) {
+                            let fb_epoch = dgram_path_epoch.load(Ordering::Acquire);
                             let has_pending = {
                                 let mut sender =
                                     dgram_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-                                let _ = sender.on_feedback(&fb, Instant::now(), dgram_conn.rtt());
+                                let _ = sender.on_feedback_for_epoch(
+                                    fb_epoch,
+                                    &fb,
+                                    Instant::now(),
+                                    dgram_conn.rtt(),
+                                );
                                 sender.next_send_deadline().is_some()
                             };
                             if has_pending {
@@ -4097,6 +4235,9 @@ impl VelaSession {
             rtc_cwnd_floor,
             rtc_last_shard_at,
             rtc_quic_loss_state: std::sync::Mutex::new((0, 0, 0.0, Instant::now())),
+            path_epoch,
+            last_path_identity: std::sync::Mutex::new(initial_path_identity),
+            pending_stream_roam_idr: AtomicBool::new(false),
             demux_task: demux_handle.abort_handle(),
             dgram_task: dgram_handle.abort_handle(),
             rtc_pacer_task: rtc_pacer_handle.abort_handle(),
@@ -4184,6 +4325,108 @@ impl VelaSession {
         self.server_usb_bridge_peers
             .as_ref()
             .is_some_and(|tracker| tracker.contains(self.conn.remote_address()))
+    }
+
+    /// Current monotonically increasing path epoch (bumped on every verified path switch or rebind).
+    pub fn path_epoch(&self) -> u64 {
+        self.path_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the live structured [`PathIdentity`] derived strictly from transport provenance
+    /// (USB bridge tracker, `iroh` selected path type, socket IP, and measured RTT).
+    pub fn path_identity(&self) -> PathIdentity {
+        let raw_rtt = self.conn.rtt();
+        let observed_rtt = (raw_rtt != QUIC_INITIAL_RTT && !raw_rtt.is_zero()).then_some(raw_rtt);
+        self.conn
+            .path_identity(self.is_via_usb_bridge(), observed_rtt)
+    }
+
+    /// Computes the conservative [`InitialVideoPolicy`] for the current live path and capabilities.
+    pub fn current_initial_video_policy(
+        &self,
+        capabilities: InitialVideoCapabilities,
+    ) -> InitialVideoPolicy {
+        let identity = self.path_identity();
+        let raw_rtt = self.conn.rtt();
+        let observed_rtt = (raw_rtt != QUIC_INITIAL_RTT && !raw_rtt.is_zero()).then_some(raw_rtt);
+        initial_video_policy(identity.kind, observed_rtt, capabilities)
+    }
+
+    /// Initializes the session rate controller for cold start using the conservative policy while
+    /// keeping startup ramp enabled so healthy feedback climbs promptly.
+    pub fn seed_abr_cold_start(&self, kbps: u32, fps: u8) {
+        let now = Instant::now();
+        let identity = self.path_identity();
+        *self
+            .last_path_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = identity;
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .seed_cold_start(kbps, fps, now);
+    }
+
+    /// Host-friendly path-change reset entry point that does **not** force a UDP socket rebind.
+    /// Bumps `path_epoch`, resets Stream/GCC/pacer/NACK/reassembler/congestion baselines, seeds
+    /// the new conservative policy, and requests a fresh GOP IDR.
+    pub fn on_path_changed(
+        &self,
+        new_identity: PathIdentity,
+        policy: InitialVideoPolicy,
+    ) -> Option<u64> {
+        let now = Instant::now();
+        let new_epoch = self.path_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        *self
+            .last_path_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = new_identity;
+        let reset = self
+            .rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_path_changed(
+                new_epoch,
+                policy.initial_bitrate_kbps,
+                policy.initial_fps,
+                now,
+            );
+        if !reset {
+            return None;
+        }
+        self.rtc_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_on_roam(now);
+        let (lost, sent, _, _) = self.conn.stats_snapshot_with_path();
+        *self
+            .rtc_quic_loss_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (lost, sent, 0.0, now);
+        self.pending_stream_roam_idr.store(true, Ordering::Release);
+        Some(new_epoch)
+    }
+
+    /// Checks whether the live [`PathIdentity`] switched since the last observation (ignoring
+    /// single-tick RTT jitter spikes on the same path) and, if so, runs [`Self::on_path_changed`].
+    pub fn poll_path_change_and_reset(
+        &self,
+        capabilities: InitialVideoCapabilities,
+    ) -> Option<(u64, PathIdentity, InitialVideoPolicy, AbrAction)> {
+        let current = self.path_identity();
+        let prev = *self
+            .last_path_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !current.is_path_switch_from(prev) {
+            return None;
+        }
+        let raw_rtt = self.conn.rtt();
+        let observed_rtt = (raw_rtt != QUIC_INITIAL_RTT && !raw_rtt.is_zero()).then_some(raw_rtt);
+        let policy = initial_video_policy(current.kind, observed_rtt, capabilities);
+        let new_epoch = self.on_path_changed(current, policy)?;
+        let action = self.current_abr_action();
+        Some((new_epoch, current, policy, action))
     }
 
     /// Builds the local `ControlMessage::RtcMediaCapabilities` advertisement for `vela-rtc`
@@ -4307,6 +4550,19 @@ impl VelaSession {
             .on_stream_sample(Instant::now(), sample, ref_stalled)
     }
 
+    /// Epoch-guarded [`Self::on_stream_abr_sample`]: samples captured before a path switch are ignored.
+    pub fn on_stream_abr_sample_for_epoch(
+        &self,
+        epoch: u64,
+        sample: TransportStatsSample,
+        ref_stalled: bool,
+    ) -> AbrAction {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_stream_sample_for_epoch(epoch, Instant::now(), sample, ref_stalled)
+    }
+
     /// Returns the single authoritative `AbrAction` for whichever transport mode is currently active.
     pub fn current_abr_action(&self) -> AbrAction {
         self.rtc_sender
@@ -4409,10 +4665,32 @@ impl VelaSession {
     pub async fn rebind_network(&self) -> Result<(), TransportError> {
         let res = self.conn.rebind_network().await;
         let now = Instant::now();
+        let identity = self.path_identity();
+        let new_epoch = self.path_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        *self
+            .last_path_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = identity;
+        let (max_kbps, max_fps) = self.abr_caps();
+        let raw_rtt = self.conn.rtt();
+        let observed_rtt = (raw_rtt != QUIC_INITIAL_RTT && !raw_rtt.is_zero()).then_some(raw_rtt);
+        let policy = initial_video_policy(
+            identity.kind,
+            observed_rtt,
+            InitialVideoCapabilities {
+                max_bitrate_kbps: max_kbps,
+                max_fps,
+            },
+        );
         self.rtc_sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .reset_on_roam(now);
+            .on_path_changed(
+                new_epoch,
+                policy.initial_bitrate_kbps,
+                policy.initial_fps,
+                now,
+            );
         self.rtc_receiver
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4422,6 +4700,7 @@ impl VelaSession {
             .rtc_quic_loss_state
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = (lost, sent, 0.0, now);
+        self.pending_stream_roam_idr.store(true, Ordering::Release);
         res
     }
 
@@ -4531,6 +4810,9 @@ impl VelaSession {
             }
             if let Some(res) = rtc_result {
                 let mut needs_idr = res?;
+                if header.is_keyframe() {
+                    self.pending_stream_roam_idr.store(false, Ordering::Release);
+                }
                 if entered_rtc && !header.is_keyframe() {
                     needs_idr = true;
                 }
@@ -4541,7 +4823,20 @@ impl VelaSession {
             self.rtc_pacer_queue_delay_ms.store(0, Ordering::Relaxed);
             self.rtc_cwnd_floor.store(0, Ordering::Relaxed);
         }
+        if self.pending_stream_roam_idr.load(Ordering::Acquire) {
+            if header.is_keyframe() {
+                self.pending_stream_roam_idr.store(false, Ordering::Release);
+            } else {
+                // Establish a fresh GOP IDR on StreamPerFrame immediately after path roaming.
+                return Ok(true);
+            }
+        }
         self.send_video_frame_inner(header, payload, None).await
+    }
+
+    /// Consumes the pending stream-mode roam IDR flag (`true` once after a path change or rebind).
+    pub fn take_pending_stream_roam_idr(&self) -> bool {
+        self.pending_stream_roam_idr.swap(false, Ordering::AcqRel)
     }
 
     /// Lock-free (~1ns atomic load) queued `VelaRtc` pacer delay in milliseconds (`0` on LAN
