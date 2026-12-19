@@ -535,7 +535,11 @@ fun BoxScope.SessionBottomDockBar(
                                         )
                                         DockActionSlot.VOICE -> SessionCapsuleIconButton(
                                             icon = VelaIcons.Waveform,
-                                            contentDescription = if (uiState.isListeningVoice) "停止语音输入" else "开启语音输入",
+                                            contentDescription = if (uiState.isListeningVoice) {
+                                                "停止语音输入"
+                                            } else {
+                                                "语音输入"
+                                            },
                                             active = uiState.isListeningVoice,
                                             buttonSize = dockButtonSize,
                                             iconSize = dockIconSize,

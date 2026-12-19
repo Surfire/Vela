@@ -22,6 +22,11 @@ static double normalizeRefreshRate(double refreshRate) {
     return (refreshRate >= 90.0) ? 120.0 : 60.0;
 }
 
+static BOOL doesSizeMatchOrientation(uint32_t width, uint32_t height, BOOL portrait) {
+    if (width == 0 || height == 0) return NO;
+    return portrait ? (height >= width) : (width >= height);
+}
+
 static id _Nullable createMode(uint32_t width, uint32_t height, double refreshRate) {
     Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
     if (!modeCls) return nil;
@@ -318,14 +323,31 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
         [settings setValue:modes forKey:@"modes"];
         SEL applySel = sel_registerName("applySettings:");
         BOOL applied = ((BOOL (*)(id, SEL, id))objc_msgSend)(_virtualDisplay, applySel, settings);
-        if (applied) {
-            self.currentRefreshRate = targetHz;
-            if (![self selectDisplayModeLogicalWidth:logW logicalHeight:logH scale:(uint8_t)s refreshRate:targetHz]) {
-                [self refreshCurrentModeFromDisplay];
-            }
-            [self applyPlacement:self.currentPlacement];
+        if (!applied) {
+            return NO;
         }
-        return applied;
+        // Wait boundedly for macOS WindowServer to asynchronously publish the new
+        // portrait/landscape HiDPI mode (matching initWithName:). Never return YES
+        // while CGDisplayCopyDisplayMode still reports stale opposite-orientation dimensions.
+        BOOL modeLocked = [self selectDisplayModeLogicalWidth:logW logicalHeight:logH scale:(uint8_t)s refreshRate:targetHz];
+        for (int attempt = 0; !modeLocked && attempt < 6; attempt++) {
+            usleep(40000); // 40ms bounded wait (up to 240ms total) for WindowServer mode publication
+            modeLocked = [self selectDisplayModeLogicalWidth:logW logicalHeight:logH scale:(uint8_t)s refreshRate:targetHz];
+        }
+        if (!modeLocked) {
+            [self refreshCurrentModeFromDisplay];
+        }
+        BOOL orientationSettled = doesSizeMatchOrientation(self.currentWidth, self.currentHeight, portrait);
+        if (!orientationSettled) {
+            NSLog(@"[vela-vdisplay] applyOrientationPortrait(%d) did not settle to %ux%u (live=%ux%u, displayID=%u)",
+                  portrait ? 1 : 0, logW * s, logH * s, self.currentWidth, self.currentHeight, self.displayID);
+            return NO;
+        }
+        if (self.currentRefreshRate <= 0.0) {
+            self.currentRefreshRate = targetHz;
+        }
+        [self applyPlacement:self.currentPlacement];
+        return YES;
     }
 }
 

@@ -127,9 +127,9 @@ class BackgroundResumeProbeTracker(
     }
 
     companion object {
-        const val DEFAULT_MIN_BACKGROUND_DURATION_MS: Long = 3_000L
-        const val DEFAULT_STALE_PONG_AGE_MS: Long = 6_000L
-        const val DEFAULT_PROBE_TIMEOUT_MS: Long = 1_800L
+        const val DEFAULT_MIN_BACKGROUND_DURATION_MS: Long = 1_000L
+        const val DEFAULT_STALE_PONG_AGE_MS: Long = 4_000L
+        const val DEFAULT_PROBE_TIMEOUT_MS: Long = 1_200L
     }
 }
 

@@ -173,6 +173,7 @@ internal class ImeViewportSyncState {
 
     private val activeAnimTokens = LinkedHashSet<Int>()
     private var lastAnimEventMs: Long = Long.MIN_VALUE
+    private var lastAnimEndMs: Long = Long.MIN_VALUE
 
     val isAnimationActive: Boolean
         get() = activeAnimTokens.isNotEmpty()
@@ -202,7 +203,11 @@ internal class ImeViewportSyncState {
     fun onAnimationEnd(token: Int, nowMs: Long): Boolean {
         activeAnimTokens.remove(token)
         lastAnimEventMs = nowMs
-        return activeAnimTokens.isEmpty()
+        if (activeAnimTokens.isEmpty()) {
+            lastAnimEndMs = nowMs
+            return true
+        }
+        return false
     }
 
     /**
@@ -223,7 +228,8 @@ internal class ImeViewportSyncState {
         if (activeAnimTokens.isNotEmpty()) {
             return ApplyDecision.DEFER_TO_ANIMATION
         }
-        return if (!imeReportedVisible && rawImeBottomPx <= 0) {
+        val recentlyEnded = lastAnimEndMs != Long.MIN_VALUE && (nowMs - lastAnimEndMs) in 0L..POST_ANIM_SETTLE_MS
+        return if ((!imeReportedVisible && rawImeBottomPx <= 0) || recentlyEnded) {
             ApplyDecision.APPLY_IMMEDIATE
         } else {
             ApplyDecision.APPLY_ANIMATE
@@ -269,10 +275,33 @@ internal class ImeViewportSyncState {
     fun reset() {
         activeAnimTokens.clear()
         lastAnimEventMs = Long.MIN_VALUE
+        lastAnimEndMs = Long.MIN_VALUE
     }
 
     companion object {
         const val ANIM_STALE_TIMEOUT_MS: Long = 450L
+        const val POST_ANIM_SETTLE_MS: Long = 250L
+    }
+}
+
+/**
+ * Pure JVM-testable policy preventing host `TextInputFocus` probes and non-editable taps from
+ * yanking the zoomed/panned viewport up and down while the soft keyboard is already open.
+ */
+internal object ImeViewportShiftPolicy {
+    const val SHIFT_HYSTERESIS_DP = 16f
+
+    fun shouldApplyTextFocusShift(
+        imeVisible: Boolean,
+        focusActive: Boolean,
+        currentShiftPx: Float,
+        targetShiftPx: Float,
+        hysteresisPx: Float
+    ): Boolean {
+        if (!focusActive) return false
+        if (!imeVisible) return true
+        val safeHysteresis = if (hysteresisPx.isFinite() && hysteresisPx >= 0f) hysteresisPx else 0f
+        return kotlin.math.abs(targetShiftPx - currentShiftPx) >= safeHysteresis
     }
 }
 

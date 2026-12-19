@@ -10,6 +10,7 @@ getrandom = "0.2"
 iroh.workspace = true
 noq-proto = { version = "1.6", default-features = false }
 quinn.workspace = true
+quinn-proto = { version = "0.11", default-features = false }
 rcgen.workspace = true
 rustls.workspace = true
 serde.workspace = true

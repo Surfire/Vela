@@ -18,6 +18,140 @@ public enum VelaVideoCodec: String, Sendable {
     }
 }
 
+/// Wire image format for `StillFrame (0x02)` and `SnapshotRequest`.
+public enum VelaStillFormat: String, Sendable, Equatable {
+    case webp = "WebP"
+    case png = "Png"
+    case jpeg = "Jpeg"
+
+    public var wireId: UInt8 {
+        switch self {
+        case .webp: return 1
+        case .png: return 2
+        case .jpeg: return 3
+        }
+    }
+
+    public static func fromWire(_ raw: String?) -> VelaStillFormat {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "WebP", "webp": return .webp
+        case "Jpeg", "jpeg", "jpg": return .jpeg
+        default: return .png
+        }
+    }
+}
+
+/// Host-enforced client capability tier matching Rust `ClientPermissionTier` (`0 / 1 / 2`).
+public enum VelaClientPermissionTier: UInt8, Sendable, Equatable, Hashable, CaseIterable {
+    case observeOnly = 0
+    case virtualOnly = 1
+    case fullControl = 2
+
+    public static func fromCode(_ code: UInt8) -> VelaClientPermissionTier {
+        VelaClientPermissionTier(rawValue: code) ?? .fullControl
+    }
+
+    public var wireName: String {
+        switch self {
+        case .observeOnly: return "observe_only"
+        case .virtualOnly: return "virtual_only"
+        case .fullControl: return "full_control"
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .observeOnly: return "只读观察"
+        case .virtualOnly: return "仅虚拟副屏"
+        case .fullControl: return "完全控制"
+        }
+    }
+}
+
+/// Visual teaching annotation primitive matching Rust `vela_protocol::GuideAnnotationKind`.
+public enum VelaGuideAnnotationKind: String, Sendable, Equatable {
+    case highlight = "highlight"
+    case circle = "circle"
+    case arrow = "arrow"
+    case label = "label"
+
+    public static func fromWire(_ raw: String?) -> VelaGuideAnnotationKind {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "highlight": return .highlight
+        case "arrow": return .arrow
+        case "label": return .label
+        default: return .circle
+        }
+    }
+}
+
+/// Read-only Guide overlay annotation in `norm1000` (`0..=1000`) matching Rust `GuideAnnotation`.
+public struct VelaGuideAnnotation: Sendable, Equatable {
+    public let kind: VelaGuideAnnotationKind
+    public let x1000: UInt16
+    public let y1000: UInt16
+    public let w1000: UInt16
+    public let h1000: UInt16
+    public let label: String
+    public let ttlMs: UInt32
+
+    public init(
+        kind: VelaGuideAnnotationKind,
+        x1000: UInt16,
+        y1000: UInt16,
+        w1000: UInt16 = 0,
+        h1000: UInt16 = 0,
+        label: String = "",
+        ttlMs: UInt32 = 4500
+    ) {
+        self.kind = kind
+        self.x1000 = min(x1000, 1000)
+        self.y1000 = min(y1000, 1000)
+        self.w1000 = min(w1000, 1000)
+        self.h1000 = min(h1000, 1000)
+        self.label = label
+        self.ttlMs = ttlMs
+    }
+}
+
+/// Bounded accessibility element node matching Rust `vela_protocol::AxElementNode`.
+public struct VelaAxElementNode: Sendable, Equatable {
+    public let token: String
+    public let role: String
+    public let subrole: String
+    public let name: String
+    public let value: String
+    public let rectNorm: [Double]
+    public let actions: [String]
+    public let enabled: Bool
+    public let focused: Bool
+    public let isSecure: Bool
+
+    public init(
+        token: String,
+        role: String,
+        subrole: String,
+        name: String,
+        value: String,
+        rectNorm: [Double],
+        actions: [String],
+        enabled: Bool,
+        focused: Bool,
+        isSecure: Bool
+    ) {
+        self.token = token
+        self.role = role
+        self.subrole = subrole
+        self.name = name
+        self.value = value
+        self.rectNorm = rectNorm
+        self.actions = actions
+        self.enabled = enabled
+        self.focused = focused
+        self.isSecure = isSecure
+    }
+}
+
 public enum VelaMouseButton: String, Sendable {
     case left = "Left"
     case right = "Right"
@@ -299,6 +433,127 @@ public struct VelaAppIconEntry: Codable, Sendable, Equatable {
     }
 }
 
+public struct VelaWindowLocation: Codable, Sendable, Equatable, Identifiable {
+    public let windowId: UInt32
+    public let pid: UInt32
+    public let appName: String
+    public let bundleId: String
+    public let title: String
+    public let displayId: String
+    public let displayName: String
+    public let isOnVirtualDisplay: Bool
+    public let movedByVela: Bool
+    public let originalDisplayId: String?
+    public let isFrontmost: Bool
+
+    public var id: UInt32 { windowId }
+
+    enum CodingKeys: String, CodingKey {
+        case windowId = "window_id"
+        case pid
+        case appName = "app_name"
+        case bundleId = "bundle_id"
+        case title
+        case displayId = "display_id"
+        case displayName = "display_name"
+        case isOnVirtualDisplay = "is_on_virtual_display"
+        case movedByVela = "moved_by_vela"
+        case originalDisplayId = "original_display_id"
+        case isFrontmost = "is_frontmost"
+    }
+
+    public init(
+        windowId: UInt32,
+        pid: UInt32,
+        appName: String,
+        bundleId: String,
+        title: String,
+        displayId: String,
+        displayName: String,
+        isOnVirtualDisplay: Bool,
+        movedByVela: Bool,
+        originalDisplayId: String?,
+        isFrontmost: Bool
+    ) {
+        self.windowId = windowId
+        self.pid = pid
+        self.appName = appName
+        self.bundleId = bundleId
+        self.title = title
+        self.displayId = displayId
+        self.displayName = displayName
+        self.isOnVirtualDisplay = isOnVirtualDisplay
+        self.movedByVela = movedByVela
+        self.originalDisplayId = originalDisplayId
+        self.isFrontmost = isFrontmost
+    }
+
+    public func toDict() -> [String: Any] {
+        var dict: [String: Any] = [
+            "window_id": windowId,
+            "pid": pid,
+            "app_name": appName,
+            "bundle_id": bundleId,
+            "title": title,
+            "display_id": displayId,
+            "display_name": displayName,
+            "is_on_virtual_display": isOnVirtualDisplay,
+            "moved_by_vela": movedByVela,
+            "is_frontmost": isFrontmost,
+        ]
+        if let originalDisplayId {
+            dict["original_display_id"] = originalDisplayId
+        } else {
+            dict["original_display_id"] = NSNull()
+        }
+        return dict
+    }
+}
+
+public typealias WindowLocationEntry = VelaWindowLocation
+
+public struct VelaLiveSessionControl: Codable, Sendable, Equatable {
+    public let active: Bool
+    public let provider: String?
+    public let ttsModel: String?
+    public let controlMode: String?
+    public let textInput: String?
+    public let bargeIn: Bool
+    public let confirmToken: String?
+    public let followAgentDisplay: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case active
+        case provider
+        case ttsModel = "tts_model"
+        case controlMode = "control_mode"
+        case textInput = "text_input"
+        case bargeIn = "barge_in"
+        case confirmToken = "confirm_token"
+        case followAgentDisplay = "follow_agent_display"
+    }
+
+    public init(
+        active: Bool,
+        provider: String? = nil,
+        ttsModel: String? = nil,
+        controlMode: String? = nil,
+        textInput: String? = nil,
+        bargeIn: Bool = false,
+        confirmToken: String? = nil,
+        followAgentDisplay: Bool? = nil
+    ) {
+        self.active = active
+        self.provider = provider
+        self.ttsModel = ttsModel
+        self.controlMode = controlMode
+        self.textInput = textInput
+        self.bargeIn = bargeIn
+        self.confirmToken = confirmToken
+        self.followAgentDisplay = followAgentDisplay
+    }
+}
+
 public enum IncomingControl: Sendable {
     case hello(
         clientName: String,
@@ -356,6 +611,44 @@ public enum IncomingControl: Sendable {
     case displayThumbnailsRequest(maxWidth: UInt16, maxHeight: UInt16)
     case gamepadConnect(slot: UInt8, kind: VelaGamepadKind, name: String)
     case gamepadDisconnect(slot: UInt8)
+    case snapshotRequest(
+        requestId: UInt32,
+        displayId: String?,
+        windowId: UInt32?,
+        maxWidth: UInt16,
+        format: VelaStillFormat
+    )
+    case axTreeRequest(
+        requestId: UInt32,
+        displayId: String?,
+        windowId: UInt32?,
+        maxDepth: UInt8,
+        maxNodes: UInt16
+    )
+    case axActionRequest(
+        requestId: UInt32,
+        token: String,
+        action: String,
+        text: String?
+    )
+    case guideOverlay(
+        annotations: [VelaGuideAnnotation],
+        clear: Bool
+    )
+    case liveSessionControl(VelaLiveSessionControl)
+    case windowLocationsRequest(requestId: UInt32, appFilter: String?)
+    case moveWindowToDisplay(
+        requestId: UInt32,
+        windowId: UInt32,
+        targetDisplay: String,
+        fitToDisplay: Bool
+    )
+    case rtcMediaCapabilities(
+        version: UInt16,
+        maxDatagramBytes: UInt16,
+        fecSchemes: UInt8,
+        adaptiveEnabled: Bool
+    )
     case ping(tsUs: UInt64)
     case disconnect
 }
@@ -610,6 +903,112 @@ public enum ProtocolCodec {
             guard let o = val as? [String: Any] else { return nil }
             let slot = clampedUInt8(o["slot"])
             return .gamepadDisconnect(slot: slot)
+
+        case "SnapshotRequest":
+            guard let o = val as? [String: Any] else { return nil }
+            let reqId = clampedUInt32(o["request_id"])
+            let displayId = (o["display_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let windowId: UInt32? = (o["window_id"] as? NSNumber).map { UInt32(max(0, min(Int64(UInt32.max), $0.int64Value))) }
+            let maxW = clampedUInt16(o["max_width"], default: 1280)
+            let fmt = VelaStillFormat.fromWire(o["format"] as? String)
+            return .snapshotRequest(
+                requestId: reqId,
+                displayId: displayId,
+                windowId: windowId,
+                maxWidth: maxW,
+                format: fmt
+            )
+
+        case "AxTreeRequest":
+            guard let o = val as? [String: Any] else { return nil }
+            let reqId = clampedUInt32(o["request_id"])
+            let displayId = (o["display_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let windowId: UInt32? = (o["window_id"] as? NSNumber).map { UInt32(max(0, min(Int64(UInt32.max), $0.int64Value))) }
+            let maxDepth = clampedUInt8(o["max_depth"], default: 5)
+            let maxNodes = clampedUInt16(o["max_nodes"], default: 120)
+            return .axTreeRequest(
+                requestId: reqId,
+                displayId: displayId,
+                windowId: windowId,
+                maxDepth: maxDepth,
+                maxNodes: maxNodes
+            )
+
+        case "AxActionRequest":
+            guard let o = val as? [String: Any] else { return nil }
+            let reqId = clampedUInt32(o["request_id"])
+            let token = o["token"] as? String ?? ""
+            let action = o["action"] as? String ?? ""
+            let text = o["text"] as? String
+            return .axActionRequest(
+                requestId: reqId,
+                token: token,
+                action: action,
+                text: text
+            )
+
+        case "GuideOverlay":
+            guard let o = val as? [String: Any] else { return nil }
+            let clear = (o["clear"] as? Bool) ?? false
+            let rawAnns = (o["annotations"] as? [[String: Any]]) ?? []
+            let annotations: [VelaGuideAnnotation] = rawAnns.map { a in
+                VelaGuideAnnotation(
+                    kind: VelaGuideAnnotationKind.fromWire(a["kind"] as? String),
+                    x1000: clampedUInt16(a["x_1000"]),
+                    y1000: clampedUInt16(a["y_1000"]),
+                    w1000: clampedUInt16(a["w_1000"]),
+                    h1000: clampedUInt16(a["h_1000"]),
+                    label: a["label"] as? String ?? "",
+                    ttlMs: clampedUInt32(a["ttl_ms"])
+                )
+            }
+            return .guideOverlay(annotations: annotations, clear: clear)
+
+        case "LiveSessionControl":
+            guard let o = val as? [String: Any] else { return nil }
+            let control = VelaLiveSessionControl(
+                active: (o["active"] as? Bool) ?? false,
+                provider: o["provider"] as? String,
+                ttsModel: o["tts_model"] as? String,
+                controlMode: o["control_mode"] as? String,
+                textInput: o["text_input"] as? String,
+                bargeIn: (o["barge_in"] as? Bool) ?? false,
+                confirmToken: o["confirm_token"] as? String,
+                followAgentDisplay: o["follow_agent_display"] as? Bool
+            )
+            return .liveSessionControl(control)
+
+        case "WindowLocationsRequest":
+            guard let o = val as? [String: Any] else { return nil }
+            let reqId = clampedUInt32(o["request_id"])
+            let appFilter = (o["app_filter"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            return .windowLocationsRequest(requestId: reqId, appFilter: appFilter)
+
+        case "MoveWindowToDisplay":
+            guard let o = val as? [String: Any] else { return nil }
+            let reqId = clampedUInt32(o["request_id"])
+            let windowId = clampedUInt32(o["window_id"])
+            let targetDisplay = o["target_display"] as? String ?? "virtual"
+            let fitToDisplay = (o["fit_to_display"] as? Bool) ?? true
+            return .moveWindowToDisplay(
+                requestId: reqId,
+                windowId: windowId,
+                targetDisplay: targetDisplay,
+                fitToDisplay: fitToDisplay
+            )
+
+        case "RtcMediaCapabilities":
+            guard let o = val as? [String: Any] else { return nil }
+            let version = clampedUInt16(o["version"])
+            let maxDatagramBytes = clampedUInt16(o["max_datagram_bytes"])
+            let fecSchemes = clampedUInt8(o["fec_schemes"])
+            let adaptiveEnabled = (o["adaptive_enabled"] as? Bool) ?? true
+            return .rtcMediaCapabilities(
+                version: version,
+                maxDatagramBytes: maxDatagramBytes,
+                fecSchemes: fecSchemes,
+                adaptiveEnabled: adaptiveEnabled
+            )
 
         case "Ping":
             guard let o = val as? [String: Any] else { return nil }
@@ -1160,6 +1559,164 @@ public enum ProtocolCodec {
         return encodeJSON(root)
     }
 
+    public static func axTreeResponseJSON(
+        requestId: UInt32,
+        generation: UInt32,
+        windowId: UInt32?,
+        truncated: Bool,
+        elapsedMs: UInt16,
+        elements: [VelaAxElementNode]
+    ) -> Data? {
+        let encodedNodes: [[String: Any]] = elements.map { node in
+            [
+                "token": node.token,
+                "role": node.role,
+                "subrole": node.subrole,
+                "name": node.name,
+                "value": node.isSecure ? "" : node.value,
+                "rect_norm": node.rectNorm.count == 4 ? node.rectNorm : [0.0, 0.0, 0.0, 0.0],
+                "actions": node.isSecure ? [] : node.actions,
+                "enabled": node.enabled,
+                "focused": node.focused,
+                "is_secure": node.isSecure,
+            ]
+        }
+        var body: [String: Any] = [
+            "request_id": requestId,
+            "generation": generation,
+            "truncated": truncated,
+            "elapsed_ms": elapsedMs,
+            "elements": encodedNodes,
+        ]
+        if let wid = windowId {
+            body["window_id"] = wid
+        } else {
+            body["window_id"] = NSNull()
+        }
+        return encodeJSON(["AxTreeResponse": body])
+    }
+
+    public static func axActionResponseJSON(
+        requestId: UInt32,
+        ok: Bool,
+        errorCode: String?,
+        message: String,
+        retryable: Bool
+    ) -> Data? {
+        var body: [String: Any] = [
+            "request_id": requestId,
+            "ok": ok,
+            "message": message,
+            "retryable": retryable,
+        ]
+        if let code = errorCode {
+            body["error_code"] = code
+        } else {
+            body["error_code"] = NSNull()
+        }
+        return encodeJSON(["AxActionResponse": body])
+    }
+
+    public static func agentErrorJSON(
+        requestId: UInt32,
+        code: String,
+        message: String,
+        retryable: Bool
+    ) -> Data? {
+        let body: [String: Any] = [
+            "request_id": requestId,
+            "code": code,
+            "message": message,
+            "retryable": retryable,
+        ]
+        return encodeJSON(["AgentError": body])
+    }
+
+    public static func guideOverlayJSON(_ annotations: [VelaGuideAnnotation], clear: Bool) -> Data? {
+        let encodedAnns: [[String: Any]] = annotations.map { a in
+            [
+                "kind": a.kind.rawValue,
+                "x_1000": a.x1000,
+                "y_1000": a.y1000,
+                "w_1000": a.w1000,
+                "h_1000": a.h1000,
+                "label": a.label,
+                "ttl_ms": a.ttlMs,
+            ]
+        }
+        return encodeJSON([
+            "GuideOverlay": [
+                "annotations": encodedAnns,
+                "clear": clear,
+            ]
+        ])
+    }
+
+    public static func liveSessionControlJSON(_ control: VelaLiveSessionControl) -> Data? {
+        var body: [String: Any] = [
+            "active": control.active,
+            "barge_in": control.bargeIn,
+        ]
+        body["provider"] = control.provider ?? NSNull()
+        body["tts_model"] = control.ttsModel ?? NSNull()
+        body["control_mode"] = control.controlMode ?? NSNull()
+        body["text_input"] = control.textInput ?? NSNull()
+        body["confirm_token"] = control.confirmToken ?? NSNull()
+        body["follow_agent_display"] = control.followAgentDisplay ?? NSNull()
+        return encodeJSON(["LiveSessionControl": body])
+    }
+
+    public static func liveSessionEventJSON(eventJSON: String) -> Data? {
+        encodeJSON(["LiveSessionEvent": ["event_json": eventJSON]])
+    }
+
+    public static func windowLocationsRequestJSON(requestId: UInt32, appFilter: String? = nil) -> Data? {
+        var body: [String: Any] = ["request_id": requestId]
+        body["app_filter"] = appFilter ?? NSNull()
+        return encodeJSON(["WindowLocationsRequest": body])
+    }
+
+    public static func windowLocationsResponseJSON(requestId: UInt32, windows: [VelaWindowLocation]) -> Data? {
+        encodeJSON([
+            "WindowLocationsResponse": [
+                "request_id": requestId,
+                "windows": windows.map { $0.toDict() },
+            ]
+        ])
+    }
+
+    public static func moveWindowToDisplayJSON(
+        requestId: UInt32,
+        windowId: UInt32,
+        targetDisplay: String,
+        fitToDisplay: Bool = true
+    ) -> Data? {
+        encodeJSON([
+            "MoveWindowToDisplay": [
+                "request_id": requestId,
+                "window_id": windowId,
+                "target_display": targetDisplay,
+                "fit_to_display": fitToDisplay,
+            ]
+        ])
+    }
+
+    public static func rtcMediaCapabilitiesJSON(
+        version: UInt16 = 1,
+        maxDatagramBytes: UInt16 = 1080,
+        fecSchemes: UInt8 = 3,
+        adaptiveEnabled: Bool = true
+    ) -> Data? {
+        encodeJSON([
+            "RtcMediaCapabilities": [
+                "version": version,
+                "max_datagram_bytes": maxDatagramBytes,
+                "fec_schemes": fecSchemes,
+                "adaptive_enabled": adaptiveEnabled,
+            ]
+        ])
+    }
+
     public static func pong(tsUs: UInt64, rttUs: UInt32, fps: UInt8, bitrateKbps: UInt32) -> Data? {
         encodeJSON([
             "Pong": [
@@ -1468,6 +2025,97 @@ public enum ProtocolCodec {
                 durationMs: clampedUInt16(o["duration_ms"])
             )
 
+        case "AxTreeResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            let reqId = clampedUInt32(o["request_id"])
+            let gen = clampedUInt32(o["generation"])
+            let windowId: UInt32? = (o["window_id"] as? NSNumber).map { UInt32(max(0, min(Int64(UInt32.max), $0.int64Value))) }
+            let truncated = (o["truncated"] as? Bool) ?? false
+            let elapsedMs = clampedUInt16(o["elapsed_ms"])
+            let rawElements = (o["elements"] as? [[String: Any]]) ?? []
+            let elements: [VelaAxElementNode] = rawElements.map { e in
+                let isSecure = (e["is_secure"] as? Bool) ?? false
+                let rawRect = (e["rect_norm"] as? [NSNumber])?.map { $0.doubleValue } ?? [0.0, 0.0, 0.0, 0.0]
+                let rect = rawRect.count == 4 ? rawRect : [0.0, 0.0, 0.0, 0.0]
+                return VelaAxElementNode(
+                    token: e["token"] as? String ?? "",
+                    role: e["role"] as? String ?? "",
+                    subrole: e["subrole"] as? String ?? "",
+                    name: e["name"] as? String ?? "",
+                    value: isSecure ? "" : (e["value"] as? String ?? ""),
+                    rectNorm: rect,
+                    actions: isSecure ? [] : ((e["actions"] as? [String]) ?? []),
+                    enabled: (e["enabled"] as? Bool) ?? false,
+                    focused: (e["focused"] as? Bool) ?? false,
+                    isSecure: isSecure
+                )
+            }
+            return .axTreeResponse(
+                requestId: reqId,
+                generation: gen,
+                windowId: windowId,
+                truncated: truncated,
+                elapsedMs: elapsedMs,
+                elements: elements
+            )
+
+        case "AxActionResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            return .axActionResponse(
+                requestId: clampedUInt32(o["request_id"]),
+                ok: (o["ok"] as? Bool) ?? false,
+                errorCode: o["error_code"] as? String,
+                message: o["message"] as? String ?? "",
+                retryable: (o["retryable"] as? Bool) ?? false
+            )
+
+        case "AgentError":
+            guard let o = val as? [String: Any] else { return nil }
+            return .agentError(
+                requestId: clampedUInt32(o["request_id"]),
+                code: o["code"] as? String ?? "",
+                message: o["message"] as? String ?? "",
+                retryable: (o["retryable"] as? Bool) ?? false
+            )
+
+        case "LiveSessionEvent":
+            guard let o = val as? [String: Any] else { return nil }
+            return .liveSessionEvent(eventJSON: o["event_json"] as? String ?? "")
+
+        case "WindowLocationsResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            let reqId = clampedUInt32(o["request_id"])
+            let rawWindows = (o["windows"] as? [[String: Any]]) ?? []
+            let windows: [VelaWindowLocation] = rawWindows.map { item in
+                VelaWindowLocation(
+                    windowId: clampedUInt32(item["window_id"]),
+                    pid: clampedUInt32(item["pid"]),
+                    appName: item["app_name"] as? String ?? "",
+                    bundleId: item["bundle_id"] as? String ?? "",
+                    title: item["title"] as? String ?? "",
+                    displayId: item["display_id"] as? String ?? "primary",
+                    displayName: item["display_name"] as? String ?? "",
+                    isOnVirtualDisplay: (item["is_on_virtual_display"] as? Bool) ?? false,
+                    movedByVela: (item["moved_by_vela"] as? Bool) ?? false,
+                    originalDisplayId: (item["original_display_id"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                    isFrontmost: (item["is_frontmost"] as? Bool) ?? false
+                )
+            }
+            return .windowLocationsResponse(requestId: reqId, windows: windows)
+
+        case "RtcMediaCapabilities":
+            guard let o = val as? [String: Any] else { return nil }
+            let version = clampedUInt16(o["version"])
+            let maxDatagramBytes = clampedUInt16(o["max_datagram_bytes"])
+            let fecSchemes = clampedUInt8(o["fec_schemes"])
+            let adaptiveEnabled = (o["adaptive_enabled"] as? Bool) ?? true
+            return .rtcMediaCapabilities(
+                version: version,
+                maxDatagramBytes: maxDatagramBytes,
+                fecSchemes: fecSchemes,
+                adaptiveEnabled: adaptiveEnabled
+            )
+
         default:
             return nil
         }
@@ -1516,5 +2164,34 @@ public enum VelaHostControlMessage: Sendable, Equatable {
     case displayThumbnailsResponse(thumbnails: [VelaDisplayThumbnailEntry])
     case gamepadStatus(slot: UInt8, connected: Bool, driverReady: Bool, kind: VelaGamepadKind, message: String)
     case gamepadRumble(slot: UInt8, largeMotor: UInt8, smallMotor: UInt8, durationMs: UInt16)
+    case axTreeResponse(
+        requestId: UInt32,
+        generation: UInt32,
+        windowId: UInt32?,
+        truncated: Bool,
+        elapsedMs: UInt16,
+        elements: [VelaAxElementNode]
+    )
+    case axActionResponse(
+        requestId: UInt32,
+        ok: Bool,
+        errorCode: String?,
+        message: String,
+        retryable: Bool
+    )
+    case agentError(
+        requestId: UInt32,
+        code: String,
+        message: String,
+        retryable: Bool
+    )
+    case liveSessionEvent(eventJSON: String)
+    case windowLocationsResponse(requestId: UInt32, windows: [VelaWindowLocation])
+    case rtcMediaCapabilities(
+        version: UInt16,
+        maxDatagramBytes: UInt16,
+        fecSchemes: UInt8,
+        adaptiveEnabled: Bool
+    )
     case disconnect
 }

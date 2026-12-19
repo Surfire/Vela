@@ -17,6 +17,9 @@ final class VelaMenuBarViewModel: ObservableObject {
     private static let customRelayURLKey = "vela.customRelayURL.v1"
 
     @Published var connectedClient: String?
+    @Published var isAgentConnected: Bool = false
+    @Published var activePermissionTier: VelaClientPermissionTier = .fullControl
+    @Published var activePeerId: String?
     @Published var lanIp: String = ""
     @Published var tailscaleIp: String = ""
     @Published var p2pEndpointId: String = ""
@@ -71,6 +74,8 @@ final class VelaMenuBarViewModel: ObservableObject {
     private let controller: HostSessionController?
     private let bonjour: VelaBonjourAdvertiser?
     private let defaults: UserDefaults
+    private let isPreviewInstance: Bool
+    private let emergencyStopMonitor = AgentEmergencyStopMonitor()
     private var lastQRPayload: String = ""
     private var feedbackTask: Task<Void, Never>?
     private var permissionPollTask: Task<Void, Never>?
@@ -87,6 +92,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.controller = controller
         self.bonjour = bonjour
         self.defaults = defaults
+        self.isPreviewInstance = false
         self.updateStore = updateStore
         self.hostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         self.port = port
@@ -141,6 +147,32 @@ final class VelaMenuBarViewModel: ObservableObject {
             }
         }
 
+        controller.onAgentSessionChanged = { [weak self] isAgent, tier, peerId in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAgentConnected = isAgent
+                self.activePermissionTier = tier
+                self.activePeerId = peerId
+                if isAgent {
+                    self.emergencyStopMonitor.start { [weak self] in
+                        self?.emergencyStopAgent()
+                    }
+                } else {
+                    self.emergencyStopMonitor.stop()
+                }
+            }
+        }
+
+        controller.onGuideOverlay = { annotations, clear, displayBoundsCG in
+            Task { @MainActor in
+                VelaGuideOverlayController.shared.apply(
+                    annotations: annotations,
+                    clear: clear,
+                    displayBoundsCG: displayBoundsCG
+                )
+            }
+        }
+
         refreshStatus()
         initialScreenRecordingGranted = hasScreenRecording
         bonjour.start(
@@ -178,6 +210,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.controller = nil
         self.bonjour = nil
         self.defaults = UserDefaults(suiteName: "app.vela.preview.\(UUID().uuidString)") ?? .standard
+        self.isPreviewInstance = true
         self.updateStore = updateStore
         self.hostName = previewHostName
         self.port = port
@@ -485,9 +518,32 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func stopControlling() {
+        emergencyStopMonitor.stop()
+        VelaGuideOverlayController.shared.teardown()
         controller?.disconnectActiveClient()
         connectedClient = nil
+        isAgentConnected = false
+        activePeerId = nil
         showFeedback("已停止远程控制")
+    }
+
+    func emergencyStopAgent() {
+        emergencyStopMonitor.stop()
+        VelaGuideOverlayController.shared.teardown()
+        controller?.disconnectActiveClient()
+        connectedClient = nil
+        isAgentConnected = false
+        activePeerId = nil
+        showFeedback("已通过双击 Esc 紧急断开 AI 代理")
+    }
+
+    func setActivePermissionTier(_ tier: VelaClientPermissionTier) {
+        if controller?.setActiveClientPermissionTier(tier) == true {
+            activePermissionTier = tier
+            showFeedback("已切换 AI 权限为：\(tier.displayTitle)")
+        } else {
+            showFeedback("当前连接暂不支持修改权限等级")
+        }
     }
 
     func returnAllWindows() {
@@ -537,6 +593,8 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func quitApp() {
+        emergencyStopMonitor.stop()
+        VelaGuideOverlayController.shared.teardown()
         bonjour?.stop()
         controller?.stop()
         NSApplication.shared.terminate(nil)
@@ -715,7 +773,9 @@ struct VelaMenuBarPopoverView: View {
             return "需开启屏幕录制"
         }
         if model.isConnected {
-            return "远程控制中"
+            return model.isAgentConnected
+                ? "AI 代理已接入 · \(model.activePermissionTier.displayTitle)"
+                : "远程控制中"
         }
         return "等待扫码连接"
     }
@@ -742,22 +802,24 @@ struct VelaMenuBarPopoverView: View {
         return VelaEditorialCard(padding: 12) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    Image(systemName: "iphone.gen3")
+                    Image(systemName: model.isAgentConnected ? "cpu" : "iphone.gen3")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(model.corePermissionsGranted ? palette.green : palette.amber)
+                        .foregroundStyle(model.corePermissionsGranted ? (model.isAgentConnected ? palette.accent : palette.green) : palette.amber)
                         .frame(width: 26, height: 26)
                         .background(
-                            model.corePermissionsGranted ? palette.greenSoft : palette.amberSoft,
+                            model.corePermissionsGranted ? (model.isAgentConnected ? palette.accentSoft : palette.greenSoft) : palette.amberSoft,
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                         )
 
                     VStack(alignment: .leading, spacing: 1.5) {
-                        Text(clientName)
+                        Text(model.isAgentConnected ? "AI 代理 · \(clientName)" : clientName)
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(palette.inkPrimary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Text(model.corePermissionsGranted ? "画面与键鼠控制已就绪" : "当前连接设备")
+                        Text(model.isAgentConnected
+                             ? "双击 Esc 可随时紧急断开"
+                             : (model.corePermissionsGranted ? "画面与键鼠控制已就绪" : "当前连接设备"))
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(palette.inkSecondary)
                             .lineLimit(1)
@@ -771,7 +833,7 @@ struct VelaMenuBarPopoverView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "stop.circle.fill")
                                 .font(.system(size: 10.5, weight: .semibold))
-                            Text("停止控制")
+                            Text(model.isAgentConnected ? "紧急断开" : "停止控制")
                                 .font(.system(size: 11, weight: .semibold))
                         }
                         .foregroundStyle(palette.red)
@@ -780,6 +842,38 @@ struct VelaMenuBarPopoverView: View {
                         .background(palette.redSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                }
+
+                if model.isAgentConnected {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("AI 权限分级（实时生效）")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.inkSecondary)
+
+                        HStack(spacing: 5) {
+                            ForEach(VelaClientPermissionTier.allCases, id: \.self) { tier in
+                                let selected = model.activePermissionTier == tier
+                                Button {
+                                    model.setActivePermissionTier(tier)
+                                } label: {
+                                    Text(tier.displayTitle)
+                                        .font(.system(size: 10.5, weight: selected ? .bold : .medium))
+                                        .foregroundStyle(selected ? palette.primaryCtaInk : palette.inkPrimary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            selected ? palette.primaryCtaFill : palette.wellBg,
+                                            in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                                .strokeBorder(selected ? Color.clear : palette.wellBorder, lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
                 }
 
                 if !model.hasAccessibility {
@@ -1618,6 +1712,23 @@ enum VelaUIPreviewRenderer {
                 .environment(\.colorScheme, .dark),
             outputURL: outputDir.appendingPathComponent("settings_dark.png")
         )
+
+        // 5. Phase 2 Agent Connected Popover (Dark) with live permission tier switcher
+        let agentModel = VelaMenuBarViewModel.makePreview(
+            connectedClient: "vela-cli",
+            hasScreenRecording: true,
+            hasAccessibility: true,
+            hasScreenSharing: true,
+            isQRExpanded: false
+        )
+        agentModel.isAgentConnected = true
+        agentModel.activePermissionTier = .virtualOnly
+        try renderSnapshot(
+            view: VelaMenuBarPopoverView(model: agentModel)
+                .environment(\.colorScheme, .dark),
+            outputURL: outputDir.appendingPathComponent("popover_agent_dark.png")
+        )
+
     }
 
     private static func renderSnapshot<V: View>(view: V, outputURL: URL) throws {

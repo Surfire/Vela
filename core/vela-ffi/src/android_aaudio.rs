@@ -146,6 +146,7 @@ pub(crate) struct AaudioSharedState {
     pub(crate) disconnected: AtomicBool,
     pub(crate) stopped: AtomicBool,
     pub(crate) underrun_callbacks: AtomicU64,
+    pub(crate) full_ring_drops: AtomicU64,
     last_samples: [AtomicI16; MAX_CHANNELS],
 }
 
@@ -188,6 +189,7 @@ impl AaudioSharedState {
             disconnected: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             underrun_callbacks: AtomicU64::new(0),
+            full_ring_drops: AtomicU64::new(0),
             last_samples: [AtomicI16::new(0), AtomicI16::new(0)],
         }
     }
@@ -203,6 +205,9 @@ impl AaudioSharedState {
             return -1;
         }
         let written = self.ring.push_aligned(pcm, self.channels);
+        if written == 0 && pcm.len() >= self.channels {
+            self.full_ring_drops.fetch_add(1, Ordering::Relaxed);
+        }
         written.min(i32::MAX as usize) as i32
     }
 
@@ -1160,6 +1165,11 @@ mod tests {
         assert_eq!(
             dropped, 0,
             "ring full below frame size must return 0 (never -1 or partial write)"
+        );
+        assert_eq!(
+            state.full_ring_drops.load(Ordering::Relaxed),
+            1,
+            "full-ring drop must increment full_ring_drops telemetry counter"
         );
         assert_eq!(
             state.ring.available_read(),

@@ -14,7 +14,7 @@
   <a href="https://github.com/Surfire/Vela/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Vela/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Platform-macOS_15%2B_%7C_Windows_11%2F10_x64_%7C_Android_10%2B-1e293b?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Stack-Rust_QUIC_%2B_Swift_6_%2B_Win32%2FDXGI_%2B_Kotlin-052028?style=flat-square" alt="Stack">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2d8a4e?style=flat-square" alt="MIT License"></a>
+  <a href="#开源协议商业双许可与商标声明"><img src="https://img.shields.io/badge/License-AGPL--3.0_%7C_MIT_Glue_%7C_Commercial-2d8a4e?style=flat-square" alt="AGPL-3.0 + MIT Glue + Commercial Dual-License"></a>
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@
   </a>
 </p>
 
-| **120 Hz** · 端到端硬件直出 | **1.20 ms** · 局域网实测 RTT | **1200 B** · RFC 9000 地板 · 禁 PMTUD | **0 元 · MIT** · 开源零订阅 |
+| **120 Hz** · 端到端硬件直出 | **1.20 ms** · 局域网实测 RTT | **1200 B** · RFC 9000 地板 · 禁 PMTUD | **0 元 · AGPL-3.0** · 个人开源免费 |
 | :---: | :---: | :---: | :---: |
 | Android NDK 零 GC 解码 + 原生 AAudio | Windows 10-bit HDR PQ + 高码率零闪烁 HEVC | 适配 LAN / USB / 5G IPv6 / Tailscale / iroh | 双向 Ed25519 mTLS 1.3 + 国内签名加速更新 |
 
@@ -178,7 +178,19 @@ Vela/
 
 - **更多文档**：[Vela 官网主页](https://surfire.github.io/Vela/) · [架构设计文档](docs/ARCHITECTURE.md) · [验收与性能验证矩阵](docs/VERIFICATION_MATRIX.md) · [发布与打包指南](docs/RELEASING.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方许可](THIRD_PARTY.md) · [更新日志](CHANGELOG.md)
 
-## 开源协议与商标声明
+## 开源协议、商业双许可与商标声明
 
-- **源代码许可**：本仓库源代码基于 [MIT License](LICENSE) 开源 · ♥ 用爱和 **Gemini** 打造 ✨
-- **名称与图标保留（Trademark Notice）**：MIT 协议仅授权源代码使用，不包含商标或品牌授权。**“Vela”** 名称及官方折纸翼帆图标/Logo 资产（包括 `docs/brand/`、`windows/assets/vela.ico`、`site/assets/brand/` 等）仅限本仓库（`Surfire/Vela`）的官方发行版使用。任何第三方分发、修改版或商业衍生版本均应使用独立的软件名称与图标，不得暗示由原作者官方出品或背书。
+自 **v0.8** 起，Vela 采用 **分层 Open-Core + 商业双许可（Dual-License）** 模式：
+
+- **核心引擎与应用（`Surfire/Vela` v0.8+）**：采用 **GNU AGPL-3.0-or-later** 开源协议，并提供 **Commercial Dual-License（商业双许可，类 RustDesk 模式）**。
+- **协议与生态胶水层**：`vela-protocol`、Agent `SKILL.md`、插件模板与文档保持 **MIT License**，方便第三方 MCP、Agent 与工具生态零门槛集成。
+- **商业发行版（`Vela-Pro`）**：面向企业与商业增值场景的专有发行版（**Proprietary · All Rights Reserved**）。
+- **名称与图标保留（Trademark Notice）**：开源协议仅授权源代码使用，不包含商标或品牌授权。**“Vela”** 名称及官方折纸翼帆图标/Logo 资产（包括 `docs/brand/`、`windows/assets/vela.ico`、`site/assets/brand/` 等）仅限本仓库（`Surfire/Vela`）的官方发行版使用。任何第三方分发、修改版或商业衍生版本均应使用独立的软件名称与图标，不得暗示由原作者官方出品或背书。
+- ♥ 用爱和 **Gemini** 打造 ✨
+
+### 为什么从 v0.8 开始切换为 AGPL-3.0？
+
+1. **历史版本永久不变**：`v0.1–v0.7.x` 已发布版本永久保持 **MIT License**，绝不追溯撤销。
+2. **个人与自托管用户零影响**：个人下载、编译、修改、自用与自建部署依然 **100% 免费且无任何限制**。
+3. **保障开源生态可持续演进**：防止第三方闭源换皮打包，或将 `vela-rtc` 弱网媒体引擎、虚拟副屏等核心工程直接封装为闭源付费中继 SaaS 克隆却不回馈社区。
+4. **清晰的商业双许可路径**：需要闭源集成、OEM 预装或商业分发的企业与厂商，可通过清晰的商业双许可获得授权（与 RustDesk / Grafana 相同的成熟模式）。

@@ -384,6 +384,23 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
+    fun onNetworkOffline(message: String = "网络已断开，等待网络恢复…") {
+        _state.update {
+            it.copy(
+                isConnected = false,
+                isHandshaking = false,
+                waitingForFrameRecovery = false,
+                isReconnecting = false,
+                reconnectExhausted = false,
+                liveFps = 0,
+                liveStillActive = false,
+                lastError = message,
+                statusText = message,
+                lastPongAtMs = 0L
+            )
+        }
+    }
+
     fun onNetworkRoamingReconnect(label: String, clearError: Boolean) {
         _state.update {
             it.copy(
@@ -1245,6 +1262,7 @@ class PendingDisplaySwitchTracker(
 enum class OrientationVerifyOutcomeKind {
     NONE,
     CONFIRMED,
+    ESCALATE_FIXED_ORIENTATION,
     BLOCKED_ROLLBACK
 }
 
@@ -1256,14 +1274,17 @@ data class OrientationVerifyOutcome(
 
 /**
  * Pure JVM-testable verifier for explicit user-requested Activity orientation flips
- * (`转竖屏` / `转横屏`). Confirms rotation only when the OS container actually changes orientation,
- * and rolls back to [SessionOrientationMode.AUTO] when the system, desktop windowing, or magnetic
- * keyboard dock blocks rotation.
+ * (`转竖屏` / `转横屏`). Confirms rotation only when the OS container/configuration actually
+ * changes orientation, escalates once from sensor-hinted orientation (`SENSOR_PORTRAIT` /
+ * `SENSOR_LANDSCAPE`) to fixed orientation (`PORTRAIT` / `LANDSCAPE`) when OEM tablet ROMs
+ * stall on sensor orientation, and rolls back to [SessionOrientationMode.AUTO] only if the system,
+ * desktop windowing, split-screen, or magnetic keyboard dock genuinely blocks rotation.
  */
 class OrientationChangeVerifier {
     private var nextToken: Long = 0L
     private var activeToken: Long = 0L
     private var expectedPortrait: Boolean? = null
+    private var escalatedFixed: Boolean = false
 
     val hasPending: Boolean
         get() = expectedPortrait != null
@@ -1273,6 +1294,7 @@ class OrientationChangeVerifier {
         val token = ++nextToken
         activeToken = token
         expectedPortrait = expectPortrait
+        escalatedFixed = false
         return token
     }
 
@@ -1283,8 +1305,35 @@ class OrientationChangeVerifier {
             return OrientationVerifyOutcome(OrientationVerifyOutcomeKind.NONE, expected, actualPortrait)
         }
         expectedPortrait = null
+        escalatedFixed = false
         return OrientationVerifyOutcome(
             kind = OrientationVerifyOutcomeKind.CONFIRMED,
+            expectedPortrait = expected,
+            actualPortrait = actualPortrait
+        )
+    }
+
+    @Synchronized
+    fun onEscalationCheck(token: Long, actualPortrait: Boolean): OrientationVerifyOutcome {
+        val expected = expectedPortrait ?: return OrientationVerifyOutcome(OrientationVerifyOutcomeKind.NONE)
+        if (token != activeToken) {
+            return OrientationVerifyOutcome(OrientationVerifyOutcomeKind.NONE, expected, actualPortrait)
+        }
+        if (actualPortrait == expected) {
+            expectedPortrait = null
+            escalatedFixed = false
+            return OrientationVerifyOutcome(
+                kind = OrientationVerifyOutcomeKind.CONFIRMED,
+                expectedPortrait = expected,
+                actualPortrait = actualPortrait
+            )
+        }
+        if (escalatedFixed) {
+            return OrientationVerifyOutcome(OrientationVerifyOutcomeKind.NONE, expected, actualPortrait)
+        }
+        escalatedFixed = true
+        return OrientationVerifyOutcome(
+            kind = OrientationVerifyOutcomeKind.ESCALATE_FIXED_ORIENTATION,
             expectedPortrait = expected,
             actualPortrait = actualPortrait
         )
@@ -1297,6 +1346,7 @@ class OrientationChangeVerifier {
             return OrientationVerifyOutcome(OrientationVerifyOutcomeKind.NONE, expected, actualPortrait)
         }
         expectedPortrait = null
+        escalatedFixed = false
         return if (actualPortrait == expected) {
             OrientationVerifyOutcome(
                 kind = OrientationVerifyOutcomeKind.CONFIRMED,
@@ -1315,6 +1365,7 @@ class OrientationChangeVerifier {
     @Synchronized
     fun cancel() {
         expectedPortrait = null
+        escalatedFixed = false
         nextToken += 1L
         activeToken = nextToken
     }

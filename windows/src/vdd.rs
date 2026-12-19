@@ -1248,15 +1248,271 @@ pub fn choose_safe_reattach_dimensions(modes: &[DisplayModeCandidate]) -> (u16, 
     }
 }
 
+/// Minimum settle cooldown after detaching a virtual display before attempting re-attach so
+/// Windows PnP / CCD / IddCx teardown finishes cleanly instead of colliding with reconnect.
+pub const POST_DETACH_SETTLE_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(350);
+
+/// Maximum bounded wait confirming a detached virtual display actually left live enumeration.
+pub const DETACH_SETTLE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Maximum bounded reconcile attempts when bringing a detached virtual display back online.
+pub const REATTACH_MAX_ATTEMPTS: usize = 3;
+
+/// One concrete display-mode application candidate in a prioritized fallback plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeApplyStep {
+    pub width: u16,
+    pub height: u16,
+    pub refresh_hz: u16,
+    pub pos_x: i32,
+    pub pos_y: i32,
+    pub orientation_raw: u32,
+}
+
+/// Pure-Rust representation of one inactive Windows CCD virtual display path candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CcdVirtualPathCandidate {
+    pub path_index: usize,
+    pub score: u8,
+    pub adapter_key: (i32, u32),
+    pub target_id: u32,
+}
+
+/// Ranks inactive CCD virtual display paths deterministically (highest score first, then lowest
+/// path index) and deduplicates multiple candidate paths targeting the same `(adapter, target_id)`.
+pub fn rank_ccd_virtual_path_candidates(
+    candidates: Vec<CcdVirtualPathCandidate>,
+) -> Vec<CcdVirtualPathCandidate> {
+    let mut ranked: Vec<CcdVirtualPathCandidate> =
+        candidates.into_iter().filter(|c| c.score > 0).collect();
+    ranked.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.path_index.cmp(&b.path_index))
+    });
+    let mut seen_targets = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(ranked.len());
+    for cand in ranked {
+        if seen_targets.insert((cand.adapter_key, cand.target_id)) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
+/// Returns `true` when the live display mode already matches the requested geometry, refresh rate,
+/// desktop origin, and orientation so redundant `ChangeDisplaySettingsExW` DWM resets can be skipped.
+#[allow(clippy::too_many_arguments)]
+pub const fn devmode_already_matches(
+    cur_w: u32,
+    cur_h: u32,
+    cur_hz: u32,
+    cur_x: i32,
+    cur_y: i32,
+    cur_orient: u32,
+    target_w: u16,
+    target_h: u16,
+    target_hz: u16,
+    target_x: i32,
+    target_y: i32,
+    target_orient: u32,
+) -> bool {
+    cur_w == target_w as u32
+        && cur_h == target_h as u32
+        && cur_hz == target_hz as u32
+        && cur_x == target_x
+        && cur_y == target_y
+        && cur_orient == target_orient
+}
+
+/// Returns the remaining post-detach settle wait if a virtual display was detached less than
+/// `cooldown` before `now`.
+pub fn post_detach_remaining_cooldown(
+    last_detach_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+    cooldown: std::time::Duration,
+) -> Option<std::time::Duration> {
+    let detached = last_detach_at?;
+    let elapsed = now.saturating_duration_since(detached);
+    cooldown.checked_sub(elapsed).filter(|d| !d.is_zero())
+}
+
+/// Builds a deduplicated, prioritized display-mode application ladder for `apply_devmode_win32`:
+/// 1. Primary best mode at the requested placement (`Corner` / `Right` / `Left`).
+/// 2. Placement resilience (`Corner` -> 1px diagonal contact -> flush `Right`; `Left` -> flush
+///    `Right` in case negative coordinates are rejected during rotation).
+/// 3. Portrait orientation resilience (`DMDO_90` <-> `DMDO_270`, 60Hz rotated fallback, and next
+///    enumerated native/safe portrait mode) so tablet `SetOrientation` never stalls on a single
+///    driver-rejected mode.
+pub fn build_mode_apply_plan(
+    modes: &[DisplayModeCandidate],
+    norm: VirtualDisplaySpec,
+    main_bounds: (i32, i32, i32, i32),
+    target_origin: (i32, i32),
+    is_virtual: bool,
+) -> Vec<ModeApplyStep> {
+    let chosen = choose_best_display_mode(modes, norm.width, norm.height, norm.refresh_hz);
+    let want_portrait = matches!(norm.orientation, Orientation::Portrait);
+    let (req_w, req_h, req_hz, req_orient) = match chosen {
+        Some(m) => {
+            let mode_is_portrait = m.height > m.width;
+            let (w, h) = if mode_is_portrait == want_portrait {
+                (m.width, m.height)
+            } else {
+                (m.height, m.width)
+            };
+            let orient = desired_orientation_raw(Some(m), norm.orientation);
+            (w, h, m.refresh_hz, orient)
+        }
+        None => (
+            norm.width,
+            norm.height,
+            norm.refresh_hz,
+            desired_orientation_raw(None, norm.orientation),
+        ),
+    };
+
+    let (pos_x, pos_y) = if is_virtual {
+        compute_virtual_placement_origin(main_bounds, req_w, req_h, norm.placement)
+    } else {
+        target_origin
+    };
+    let (right_x, right_y) = if is_virtual {
+        compute_virtual_placement_origin(main_bounds, req_w, req_h, DisplayPlacement::Right)
+    } else {
+        target_origin
+    };
+
+    let mut plan = Vec::with_capacity(8);
+    let mut push_unique = |step: ModeApplyStep| {
+        if !plan.contains(&step) {
+            plan.push(step);
+        }
+    };
+
+    // 1. Primary requested mode + placement.
+    push_unique(ModeApplyStep {
+        width: req_w,
+        height: req_h,
+        refresh_hz: req_hz,
+        pos_x,
+        pos_y,
+        orientation_raw: req_orient,
+    });
+
+    // 2. Placement resilience for strict Win32 GDI/CCD topology validators.
+    if is_virtual {
+        if matches!(norm.placement, DisplayPlacement::Corner) {
+            push_unique(ModeApplyStep {
+                width: req_w,
+                height: req_h,
+                refresh_hz: req_hz,
+                pos_x: pos_x.saturating_sub(1),
+                pos_y,
+                orientation_raw: req_orient,
+            });
+        }
+        if !matches!(norm.placement, DisplayPlacement::Right) {
+            push_unique(ModeApplyStep {
+                width: req_w,
+                height: req_h,
+                refresh_hz: req_hz,
+                pos_x: right_x,
+                pos_y: right_y,
+                orientation_raw: req_orient,
+            });
+        }
+    }
+
+    // 3. Portrait orientation resilience: alternate rotation & 60Hz safe rotated/native modes.
+    if want_portrait {
+        let alt_orient = match req_orient {
+            DMDO_90_RAW => Some(DMDO_270_RAW),
+            DMDO_270_RAW => Some(DMDO_90_RAW),
+            _ => Some(DMDO_90_RAW),
+        };
+        if let Some(alt) = alt_orient {
+            push_unique(ModeApplyStep {
+                width: req_w,
+                height: req_h,
+                refresh_hz: req_hz,
+                pos_x: right_x,
+                pos_y: right_y,
+                orientation_raw: alt,
+            });
+        }
+        if req_hz != 60 {
+            push_unique(ModeApplyStep {
+                width: req_w,
+                height: req_h,
+                refresh_hz: 60,
+                pos_x: right_x,
+                pos_y: right_y,
+                orientation_raw: req_orient,
+            });
+            if let Some(alt) = alt_orient {
+                push_unique(ModeApplyStep {
+                    width: req_w,
+                    height: req_h,
+                    refresh_hz: 60,
+                    pos_x: right_x,
+                    pos_y: right_y,
+                    orientation_raw: alt,
+                });
+            }
+        }
+        // Fallback to a safe enumerated portrait mode (or 1080p rotated) if custom high-res fails.
+        let safe_portrait = modes
+            .iter()
+            .copied()
+            .filter(|m| m.height > m.width && m.width >= 360 && m.height >= 360)
+            .filter(|m| m.width != req_w || m.height != req_h || m.refresh_hz != req_hz)
+            .min_by_key(|m| {
+                let native_pen: u64 = if m.orientation_raw == DMDO_DEFAULT_RAW {
+                    0
+                } else {
+                    1
+                };
+                let hz_pen = u64::from(m.refresh_hz.abs_diff(60));
+                let dist = u64::from(m.width.abs_diff(1080)) + u64::from(m.height.abs_diff(1920));
+                (native_pen, hz_pen, dist)
+            });
+        if let Some(m) = safe_portrait {
+            let (sx, sy) = if is_virtual {
+                compute_virtual_placement_origin(
+                    main_bounds,
+                    m.width,
+                    m.height,
+                    DisplayPlacement::Right,
+                )
+            } else {
+                target_origin
+            };
+            push_unique(ModeApplyStep {
+                width: m.width,
+                height: m.height,
+                refresh_hz: m.refresh_hz,
+                pos_x: sx,
+                pos_y: sy,
+                orientation_raw: m.orientation_raw,
+            });
+        }
+    }
+
+    plan
+}
+
 /// Polls `probe` in bounded intervals until an active virtual display appears with valid dimensions
-/// (IddCx swapchain bring-up after GDI/CCD re-attach typically settles in 100–800ms on Windows 11).
-pub fn poll_until_virtual_monitor_ready<F>(
+/// AND passes the caller's live capture-readiness check (`is_ready`).
+pub fn poll_until_virtual_monitor_ready_with_check<FProbe, FReady>(
     max_wait: std::time::Duration,
     poll_interval: std::time::Duration,
-    mut probe: F,
+    mut probe: FProbe,
+    mut is_ready: FReady,
 ) -> Option<MonitorDescriptor>
 where
-    F: FnMut() -> Vec<MonitorDescriptor>,
+    FProbe: FnMut() -> Vec<MonitorDescriptor>,
+    FReady: FnMut(&str) -> bool,
 {
     let deadline = std::time::Instant::now() + max_wait;
     let step = poll_interval.max(std::time::Duration::from_millis(5));
@@ -1264,7 +1520,7 @@ where
         let monitors = probe();
         if let Some(vm) = monitors
             .into_iter()
-            .find(|m| m.is_virtual && m.width >= 360 && m.height >= 360)
+            .find(|m| m.is_virtual && m.width >= 360 && m.height >= 360 && is_ready(&m.device_name))
         {
             return Some(vm);
         }
@@ -1274,6 +1530,108 @@ where
         }
         std::thread::sleep((deadline - now).min(step));
     }
+}
+
+/// Polls `probe` in bounded intervals until an active virtual display appears with valid dimensions
+/// (IddCx swapchain bring-up after GDI/CCD re-attach typically settles in 100–800ms on Windows 11).
+pub fn poll_until_virtual_monitor_ready<F>(
+    max_wait: std::time::Duration,
+    poll_interval: std::time::Duration,
+    probe: F,
+) -> Option<MonitorDescriptor>
+where
+    F: FnMut() -> Vec<MonitorDescriptor>,
+{
+    poll_until_virtual_monitor_ready_with_check(max_wait, poll_interval, probe, |_| true)
+}
+
+/// Polls `probe` in bounded intervals until `device_name` is no longer present in active monitor
+/// enumeration, confirming Windows CCD/DWM actually finished detaching the virtual output.
+pub fn poll_until_virtual_monitor_detached<F>(
+    device_name: &str,
+    max_wait: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut probe: F,
+) -> bool
+where
+    F: FnMut() -> Vec<MonitorDescriptor>,
+{
+    let needle = device_name.trim();
+    if needle.is_empty() {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + max_wait;
+    let step = poll_interval.max(std::time::Duration::from_millis(5));
+    loop {
+        let still_active = probe()
+            .iter()
+            .any(|m| m.device_name.eq_ignore_ascii_case(needle));
+        if !still_active {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep((deadline - now).min(step));
+    }
+}
+
+/// Idempotent, bounded virtual-display attach reconciler against live OS monitor truth.
+///
+/// Honors any remaining `post_detach_wait` settle cooldown after a recent disconnect reclaim,
+/// accepts an already-online capture-ready virtual display immediately, and otherwise executes up
+/// to `max_attempts` bounded re-attach rounds with backoff until live enumeration + `is_ready`
+/// confirm the virtual display is truly online and capture-bindable.
+pub fn reconcile_virtual_display_attach<FProbe, FReady, FAttach, FSleep>(
+    max_attempts: usize,
+    post_detach_wait: Option<std::time::Duration>,
+    mut probe: FProbe,
+    mut is_ready: FReady,
+    mut attempt_reattach: FAttach,
+    mut sleep: FSleep,
+) -> Option<MonitorDescriptor>
+where
+    FProbe: FnMut() -> Vec<MonitorDescriptor>,
+    FReady: FnMut(&str) -> bool,
+    FAttach: FnMut(usize) -> Option<MonitorDescriptor>,
+    FSleep: FnMut(std::time::Duration),
+{
+    if let Some(wait) = post_detach_wait
+        && !wait.is_zero()
+    {
+        sleep(wait);
+    }
+
+    let find_ready_virtual = |monitors: Vec<MonitorDescriptor>, ready: &mut FReady| {
+        monitors
+            .into_iter()
+            .find(|m| m.is_virtual && m.width >= 360 && m.height >= 360 && ready(&m.device_name))
+    };
+
+    if let Some(vm) = find_ready_virtual(probe(), &mut is_ready) {
+        return Some(vm);
+    }
+
+    let rounds = max_attempts.max(1);
+    for attempt in 1..=rounds {
+        if let Some(vm) = attempt_reattach(attempt)
+            && vm.is_virtual
+            && vm.width >= 360
+            && vm.height >= 360
+            && is_ready(&vm.device_name)
+        {
+            return Some(vm);
+        }
+        if let Some(vm) = find_ready_virtual(probe(), &mut is_ready) {
+            return Some(vm);
+        }
+        if attempt < rounds {
+            let backoff_ms = (150u64.saturating_mul(attempt as u64)).min(350);
+            sleep(std::time::Duration::from_millis(backoff_ms));
+        }
+    }
+    None
 }
 
 /// Polls `probe` briefly after `ChangeDisplaySettingsExW` until `device_name` reflects the newly
@@ -1324,6 +1682,11 @@ struct ManagerState {
     /// Last virtual display device name detached by Vela on session disconnect, preferred
     /// for seamless auto-reattach on the next session.
     last_detached_virtual_device: Option<String>,
+    /// Timestamp when the most recent virtual display detach completed, used to enforce a brief
+    /// settle cooldown so immediate back-to-back reconnects never collide with in-flight PnP/CCD
+    /// teardown.
+    #[cfg(windows)]
+    last_detach_at: Option<std::time::Instant>,
     /// Pre-mutation baselines keyed by normalized uppercase Win32 device name so mutating display B
     /// never overwrites an un-restored pending baseline for display A.
     snapshots: BTreeMap<String, DisplaySnapshot>,
@@ -1870,33 +2233,92 @@ impl VirtualDisplayManager {
             );
             return false;
         }
-        match windows_impl::detach_virtual_display_win32(dev_name) {
-            Ok(()) => {
+
+        // Prefer modern CCD SetDisplayConfig detach FIRST so Windows keeps the user's extended
+        // topology in its DisplayConfig database and does NOT poison the GDI video registry with
+        // a 0x0 disabled mode; fall back to legacy GDI detach only if CCD declines/fails.
+        let mut detached = match windows_impl::detach_virtual_display_ccd_win32(dev_name) {
+            Ok(true) => {
                 info!(
-                    "Auto-detached Windows virtual display '{}' from desktop topology",
+                    "Auto-detached Windows virtual display '{}' via CCD SetDisplayConfig",
                     dev_name
                 );
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.last_detached_virtual_device = Some(dev_name.to_string());
-                }
                 true
             }
-            Err(code) => {
-                warn!(
-                    "Failed to auto-detach Windows virtual display '{}': ChangeDisplaySettingsExW returned {} ({})",
-                    dev_name,
-                    code,
-                    disp_change_code_name(code)
+            Ok(false) => {
+                info!(
+                    "CCD detach found no removable active path for '{}'; falling back to GDI ChangeDisplaySettingsExW",
+                    dev_name
                 );
                 false
             }
+            Err(code) => {
+                warn!(
+                    "CCD SetDisplayConfig detach failed for '{}' (code={code}); falling back to GDI ChangeDisplaySettingsExW",
+                    dev_name
+                );
+                false
+            }
+        };
+
+        if !detached {
+            match windows_impl::detach_virtual_display_win32(dev_name) {
+                Ok(()) => {
+                    info!(
+                        "Auto-detached Windows virtual display '{}' via GDI ChangeDisplaySettingsExW",
+                        dev_name
+                    );
+                    detached = true;
+                }
+                Err(code) => {
+                    warn!(
+                        "Failed to auto-detach Windows virtual display '{}': ChangeDisplaySettingsExW returned {} ({})",
+                        dev_name,
+                        code,
+                        disp_change_code_name(code)
+                    );
+                }
+            }
         }
+
+        if !detached {
+            return false;
+        }
+
+        // Verify detach end-state against live OS enumeration so a rapid reconnect never binds to
+        // a half-detached phantom display that disappears 100ms later.
+        let confirmed_gone = poll_until_virtual_monitor_detached(
+            dev_name,
+            DETACH_SETTLE_MAX_WAIT,
+            std::time::Duration::from_millis(40),
+            enumerate_monitors,
+        );
+        if !confirmed_gone {
+            warn!(
+                "Virtual display '{}' remained visible in EnumDisplayDevicesW after {}ms detach settle wait",
+                dev_name,
+                DETACH_SETTLE_MAX_WAIT.as_millis()
+            );
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.last_detached_virtual_device = Some(dev_name.to_string());
+            guard.last_detach_at = Some(std::time::Instant::now());
+        }
+        true
     }
 
     /// Retries any pending orphaned recovery snapshots upon a `WM_DISPLAYCHANGE` notification
     /// (e.g. a previously detached display just reattached), while skipping any display currently
     /// owned by an active remote session and guarding against re-entrant `WM_DISPLAYCHANGE`.
+    ///
+    /// Uses non-blocking `op_lock.try_lock()` so `WM_DISPLAYCHANGE` messages triggered synchronously
+    /// or asynchronously by Vela's own `ensure_display` / `set_placement` / `restore_and_release`
+    /// never deadlock the Win32 GUI thread and NEVER self-sabotage an in-flight display mutation
+    /// before `active_device` is committed.
     pub fn retry_pending_recovery_on_display_change(&self) -> Option<SnapshotRestoreStatus> {
+        let Ok(_op_guard) = self.op_lock.try_lock() else {
+            return None;
+        };
         if self
             .recovery_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2028,10 +2450,24 @@ impl VirtualDisplayManager {
         let mut monitors = enumerate_monitors();
         let driver = detect_installed_vdd_driver();
         let mut primary = find_primary_monitor(&monitors);
-        let mut virtual_mon = monitors.iter().find(|m| m.is_virtual).cloned();
+        let mut virtual_mon = monitors
+            .iter()
+            .find(|m| {
+                m.is_virtual
+                    && m.width >= 360
+                    && m.height >= 360
+                    && crate::display::is_monitor_capture_ready(&m.device_name)
+            })
+            .cloned();
+
+        let (preferred_dev, last_detach_at) = self
+            .state
+            .lock()
+            .map(|g| (g.last_detached_virtual_device.clone(), g.last_detach_at))
+            .unwrap_or((None, None));
 
         info!(
-            "ensure_display_win32: req={}x{}@{}Hz orient={:?} scale={}x placement={:?} driver={:?} active_monitors={} has_virtual={}",
+            "ensure_display_win32: req={}x{}@{}Hz orient={:?} scale={}x placement={:?} driver={:?} active_monitors={} has_ready_virtual={} preferred_dev={:?}",
             norm.width,
             norm.height,
             norm.refresh_hz,
@@ -2040,116 +2476,151 @@ impl VirtualDisplayManager {
             norm.placement,
             driver,
             monitors.len(),
-            virtual_mon.is_some()
+            virtual_mon.is_some(),
+            preferred_dev
         );
 
-        // If the virtual display was previously auto-detached (or sits inactive in Windows display
-        // topology) while a supported VDD driver is installed, re-attach it cleanly before proceeding:
-        // 1. Try GDI `ChangeDisplaySettingsExW` in a guaranteed-safe native landscape mode first,
-        //    polling briefly for IddCx swapchain bring-up.
-        // 2. If GDI re-attach fails or the monitor does not surface, fall back to Windows CCD
-        //    `SetDisplayConfig` (targeted virtual path activation, then `SDC_TOPOLOGY_EXTEND`) and
-        //    wait up to 1500ms for `enumerate_monitors()` to observe the active virtual display.
+        // If no capture-ready virtual monitor is currently online while a supported VDD driver is
+        // installed (e.g. previously auto-detached on disconnect, or Windows PnP/CCD still settling
+        // after a recent teardown), run the bounded idempotent attach reconciler:
+        // 1. Honor any remaining post-detach settle cooldown so reconnect never races teardown.
+        // 2. Try modern Windows CCD SetDisplayConfig (ranked candidate virtual paths with auto-mode
+        //    negotiation, then preserved modes, then clean SDC_TOPOLOGY_EXTEND | SDC_APPLY).
+        // 3. Fall back to legacy GDI ChangeDisplaySettingsExW seeded from an enumerated mode.
+        // 4. Verify live OS end-state (`enumerate_monitors` + live `HMONITOR` capture readiness).
         if virtual_mon.is_none() && driver.is_available() {
-            let preferred_dev = self.last_detached_virtual_device();
-            let main_bounds =
-                compute_physical_desktop_bounds(&monitors).unwrap_or((0, 0, 1920, 1080));
-
-            if let Some(detached_dev) =
-                windows_impl::find_detached_virtual_device_win32(preferred_dev.as_deref())
-            {
-                let detached_modes = windows_impl::enumerate_modes_win32(&detached_dev);
-                let (safe_w, safe_h, safe_hz) = choose_safe_reattach_dimensions(&detached_modes);
-                let (attach_x, attach_y) = compute_virtual_placement_origin(
-                    main_bounds,
-                    safe_w,
-                    safe_h,
-                    DisplayPlacement::Right,
-                );
+            let post_detach_wait = post_detach_remaining_cooldown(
+                last_detach_at,
+                std::time::Instant::now(),
+                POST_DETACH_SETTLE_COOLDOWN,
+            );
+            if let Some(wait) = post_detach_wait {
                 info!(
-                    "Found detached virtual display '{}' (preferred={:?}); attempting GDI auto-reattach at ({}, {}) {}x{}@{}Hz",
-                    detached_dev, preferred_dev, attach_x, attach_y, safe_w, safe_h, safe_hz
-                );
-                match windows_impl::reattach_virtual_display_win32(
-                    &detached_dev,
-                    safe_w,
-                    safe_h,
-                    safe_hz,
-                    attach_x,
-                    attach_y,
-                ) {
-                    Ok(()) => {
-                        virtual_mon = poll_until_virtual_monitor_ready(
-                            std::time::Duration::from_millis(500),
-                            std::time::Duration::from_millis(50),
-                            enumerate_monitors,
-                        );
-                        if virtual_mon.is_some() {
-                            info!(
-                                "GDI auto-reattached detached Windows virtual display '{}'",
-                                detached_dev
-                            );
-                        } else {
-                            warn!(
-                                "GDI auto-reattach returned success for '{}' but monitor did not become active within 500ms; engaging CCD SetDisplayConfig fallback",
-                                detached_dev
-                            );
-                        }
-                    }
-                    Err(code) => {
-                        warn!(
-                            "GDI auto-reattach failed for '{}': ChangeDisplaySettingsExW returned {} ({}); engaging CCD SetDisplayConfig fallback",
-                            detached_dev,
-                            code,
-                            disp_change_code_name(code)
-                        );
-                    }
-                }
-            } else {
-                info!(
-                    "No detached virtual display adapter found via EnumDisplayDevicesW (driver={:?}, preferred={:?}); attempting CCD SetDisplayConfig fallback",
-                    driver, preferred_dev
+                    "Waiting {}ms post-detach settle cooldown before reconciling virtual display",
+                    wait.as_millis()
                 );
             }
 
-            if virtual_mon.is_none() {
-                match windows_impl::reattach_virtual_display_ccd_win32(preferred_dev.as_deref()) {
-                    Ok(true) => {
-                        virtual_mon = poll_until_virtual_monitor_ready(
-                            std::time::Duration::from_millis(1500),
-                            std::time::Duration::from_millis(50),
-                            enumerate_monitors,
-                        );
-                        if virtual_mon.is_some() {
-                            info!(
-                                "CCD SetDisplayConfig successfully re-attached Windows virtual display"
-                            );
-                        } else {
+            virtual_mon = reconcile_virtual_display_attach(
+                REATTACH_MAX_ATTEMPTS,
+                post_detach_wait,
+                enumerate_monitors,
+                crate::display::is_monitor_capture_ready,
+                |attempt| {
+                    info!(
+                        "VDD attach reconciliation attempt {attempt}/{REATTACH_MAX_ATTEMPTS} (driver={:?}, preferred={:?})",
+                        driver, preferred_dev
+                    );
+
+                    // 1. Modern CCD targeted re-attach FIRST (native WDDM/IddCx path on Win10/11).
+                    match windows_impl::reattach_virtual_display_ccd_win32(preferred_dev.as_deref())
+                    {
+                        Ok(true) => {
+                            if let Some(vm) = poll_until_virtual_monitor_ready_with_check(
+                                std::time::Duration::from_millis(1200),
+                                std::time::Duration::from_millis(50),
+                                enumerate_monitors,
+                                crate::display::is_monitor_capture_ready,
+                            ) {
+                                info!(
+                                    "CCD SetDisplayConfig brought virtual display '{}' online ({}x{}@{}Hz) on attempt {attempt}",
+                                    vm.device_name, vm.width, vm.height, vm.refresh_hz
+                                );
+                                return Some(vm);
+                            }
                             warn!(
-                                "CCD SetDisplayConfig succeeded but virtual display still did not enumerate within 1500ms"
+                                "CCD SetDisplayConfig succeeded on attempt {attempt} but no capture-ready virtual monitor surfaced within 1200ms"
+                            );
+                        }
+                        Ok(false) => {
+                            info!(
+                                "CCD SetDisplayConfig found no inactive virtual paths on attempt {attempt}; trying GDI reattach"
+                            );
+                        }
+                        Err(code) => {
+                            warn!(
+                                "CCD SetDisplayConfig re-attach failed on attempt {attempt} with Win32 status {code}; trying GDI reattach"
                             );
                         }
                     }
-                    Ok(false) => {
+
+                    // 2. GDI ChangeDisplaySettingsExW fallback for drivers that expose an inactive
+                    //    GDI adapter node without an active CCD target path.
+                    let live_mons = enumerate_monitors();
+                    let main_bounds =
+                        compute_physical_desktop_bounds(&live_mons).unwrap_or((0, 0, 1920, 1080));
+                    if let Some(detached_dev) =
+                        windows_impl::find_detached_virtual_device_win32(preferred_dev.as_deref())
+                    {
+                        let detached_modes = windows_impl::enumerate_modes_win32(&detached_dev);
+                        let (safe_w, safe_h, safe_hz) =
+                            choose_safe_reattach_dimensions(&detached_modes);
+                        let (attach_x, attach_y) = compute_virtual_placement_origin(
+                            main_bounds,
+                            safe_w,
+                            safe_h,
+                            DisplayPlacement::Right,
+                        );
                         info!(
-                            "CCD SetDisplayConfig found no inactive virtual display paths to activate"
+                            "Attempting GDI auto-reattach for '{}' at ({}, {}) {}x{}@{}Hz (attempt {attempt})",
+                            detached_dev, attach_x, attach_y, safe_w, safe_h, safe_hz
                         );
+                        match windows_impl::reattach_virtual_display_win32(
+                            &detached_dev,
+                            safe_w,
+                            safe_h,
+                            safe_hz,
+                            attach_x,
+                            attach_y,
+                        ) {
+                            Ok(()) => {
+                                if let Some(vm) = poll_until_virtual_monitor_ready_with_check(
+                                    std::time::Duration::from_millis(800),
+                                    std::time::Duration::from_millis(50),
+                                    enumerate_monitors,
+                                    crate::display::is_monitor_capture_ready,
+                                ) {
+                                    info!(
+                                        "GDI auto-reattached Windows virtual display '{}' ({}x{}@{}Hz) on attempt {attempt}",
+                                        vm.device_name, vm.width, vm.height, vm.refresh_hz
+                                    );
+                                    return Some(vm);
+                                }
+                                warn!(
+                                    "GDI auto-reattach returned success for '{}' on attempt {attempt} but monitor was not capture-ready within 800ms",
+                                    detached_dev
+                                );
+                            }
+                            Err(code) => {
+                                warn!(
+                                    "GDI auto-reattach failed for '{}' on attempt {attempt}: ChangeDisplaySettingsExW returned {} ({})",
+                                    detached_dev,
+                                    code,
+                                    disp_change_code_name(code)
+                                );
+                            }
+                        }
                     }
-                    Err(code) => {
-                        warn!("CCD SetDisplayConfig re-attach failed with Win32 status {code}");
-                    }
-                }
-            }
+                    None
+                },
+                std::thread::sleep,
+            );
 
             if virtual_mon.is_some() {
                 if let Ok(mut guard) = self.state.lock() {
                     guard.last_detached_virtual_device = None;
+                    guard.last_detach_at = None;
                 }
                 monitors = enumerate_monitors();
                 primary = find_primary_monitor(&monitors);
                 virtual_mon = monitors
                     .iter()
-                    .find(|m| m.is_virtual)
+                    .find(|m| {
+                        m.is_virtual
+                            && m.width >= 360
+                            && m.height >= 360
+                            && crate::display::is_monitor_capture_ready(&m.device_name)
+                    })
                     .cloned()
                     .or(virtual_mon);
             }
@@ -2173,7 +2644,7 @@ impl VirtualDisplayManager {
                     monitor: primary,
                     reason: if driver.is_available() {
                         format!(
-                            "{} detected, but no virtual monitor is currently attached",
+                            "{} detected, but no capture-ready virtual monitor could be attached",
                             driver.display_name()
                         )
                     } else {
@@ -2227,91 +2698,81 @@ impl VirtualDisplayManager {
         }
 
         let modes = windows_impl::enumerate_modes_win32(&target.device_name);
-        let chosen = choose_best_display_mode(&modes, norm.width, norm.height, norm.refresh_hz);
+        let main_bounds = compute_physical_desktop_bounds(&monitors).unwrap_or((0, 0, 1920, 1080));
+        let apply_plan = build_mode_apply_plan(
+            &modes,
+            norm,
+            main_bounds,
+            (target.left, target.top),
+            is_virtual,
+        );
         info!(
-            "VDD mode selection for '{}': enumerated={} modes, requested={}x{}@{}Hz ({:?}), chosen={:?}",
+            "VDD mode selection for '{}': enumerated={} modes, requested={}x{}@{}Hz ({:?}), plan_steps={}, primary={:?}",
             target.device_name,
             modes.len(),
             norm.width,
             norm.height,
             norm.refresh_hz,
             norm.orientation,
-            chosen
-        );
-        let (req_w, req_h, req_hz, req_orient) = match chosen {
-            Some(m) => {
-                let want_portrait = matches!(norm.orientation, Orientation::Portrait);
-                let mode_is_portrait = m.height > m.width;
-                let (w, h) = if mode_is_portrait == want_portrait {
-                    (m.width, m.height)
-                } else {
-                    (m.height, m.width)
-                };
-                let orient = desired_orientation_raw(Some(m), norm.orientation);
-                (w, h, m.refresh_hz, orient)
-            }
-            None => (
-                norm.width,
-                norm.height,
-                norm.refresh_hz,
-                desired_orientation_raw(None, norm.orientation),
-            ),
-        };
-
-        let main_bounds = compute_physical_desktop_bounds(&monitors).unwrap_or((0, 0, 1920, 1080));
-        let (pos_x, pos_y) = if is_virtual {
-            compute_virtual_placement_origin(main_bounds, req_w, req_h, norm.placement)
-        } else {
-            (target.left, target.top)
-        };
-
-        let mut mode_applied = windows_impl::apply_devmode_win32(
-            &target.device_name,
-            req_w,
-            req_h,
-            req_hz,
-            pos_x,
-            pos_y,
-            req_orient,
+            apply_plan.len(),
+            apply_plan.first()
         );
 
-        // If pure diagonal corner placement (main_right, main_bottom) is rejected by a strict
-        // Win32 GDI topology validator, retry with non-overlapping 1px bottom-right contact.
-        if mode_applied.is_err() && is_virtual && matches!(norm.placement, DisplayPlacement::Corner)
-        {
-            if let Err(first_code) = mode_applied {
-                warn!(
-                    "Corner placement ChangeDisplaySettingsExW failed for '{}' ({}x{}@{}Hz orient={} at ({}, {}), code={} [{}]); retrying with 1px contact",
-                    target.device_name,
-                    req_w,
-                    req_h,
-                    req_hz,
-                    req_orient,
-                    pos_x,
-                    pos_y,
-                    first_code,
-                    disp_change_code_name(first_code)
-                );
-            }
-            mode_applied = windows_impl::apply_devmode_win32(
+        let mut applied_step: Option<ModeApplyStep> = None;
+        let mut last_err_code: Option<i32> = None;
+        for (idx, step) in apply_plan.iter().copied().enumerate() {
+            match windows_impl::apply_devmode_win32(
                 &target.device_name,
-                req_w,
-                req_h,
-                req_hz,
-                pos_x.saturating_sub(1),
-                pos_y,
-                req_orient,
-            );
+                step.width,
+                step.height,
+                step.refresh_hz,
+                step.pos_x,
+                step.pos_y,
+                step.orientation_raw,
+            ) {
+                Ok(()) => {
+                    if idx > 0 {
+                        info!(
+                            "VDD mode fallback step #{} succeeded for '{}': {}x{}@{}Hz orient={} at ({}, {})",
+                            idx + 1,
+                            target.device_name,
+                            step.width,
+                            step.height,
+                            step.refresh_hz,
+                            step.orientation_raw,
+                            step.pos_x,
+                            step.pos_y
+                        );
+                    }
+                    applied_step = Some(step);
+                    break;
+                }
+                Err(code) => {
+                    last_err_code = Some(code);
+                    warn!(
+                        "ChangeDisplaySettingsExW step #{}/{} failed for '{}' ({}x{}@{}Hz orient={} at ({}, {}), code={} [{}])",
+                        idx + 1,
+                        apply_plan.len(),
+                        target.device_name,
+                        step.width,
+                        step.height,
+                        step.refresh_hz,
+                        step.orientation_raw,
+                        step.pos_x,
+                        step.pos_y,
+                        code,
+                        disp_change_code_name(code)
+                    );
+                }
+            }
         }
-
-        if let Err(code) = mode_applied {
+        if applied_step.is_none()
+            && let Some(code) = last_err_code
+        {
             warn!(
-                "ChangeDisplaySettingsExW failed for '{}' ({}x{}@{}Hz, orient={}, code={} [{}]); keeping live monitor mode",
+                "All {} ChangeDisplaySettingsExW mode steps failed for '{}' (last code={} [{}]); verifying live monitor state",
+                apply_plan.len(),
                 target.device_name,
-                req_w,
-                req_h,
-                req_hz,
-                req_orient,
                 code,
                 disp_change_code_name(code)
             );
@@ -2320,14 +2781,14 @@ impl VirtualDisplayManager {
         // Apply per-monitor DPI scaling via CCD `DisplayConfigSetDeviceInfo` (best-effort).
         let dpi_applied = windows_impl::apply_dpi_scale_win32(&target.device_name, norm.scale);
 
-        // Re-read actual live monitor state after applying changes (polling briefly so IddCx/DWM
-        // finishes publishing rotated portrait/landscape geometry before capture opens).
-        let final_monitor = if mode_applied.is_ok() {
+        // Verify LIVE OS end-state after applying changes: NEVER fabricate a phantom VirtualActive
+        // descriptor when the virtual monitor vanished or lost capture readiness mid-transition!
+        let mut final_monitor_opt = if let Some(step) = applied_step {
             poll_until_monitor_matches_mode(
                 &target.device_name,
-                req_w,
-                req_h,
-                std::time::Duration::from_millis(300),
+                step.width,
+                step.height,
+                std::time::Duration::from_millis(400),
                 std::time::Duration::from_millis(30),
                 enumerate_monitors,
             )
@@ -2335,15 +2796,60 @@ impl VirtualDisplayManager {
             enumerate_monitors()
                 .into_iter()
                 .find(|m| m.device_name.eq_ignore_ascii_case(&target.device_name))
+        };
+
+        if is_virtual {
+            let target_ready = final_monitor_opt.as_ref().is_some_and(|m| {
+                m.is_virtual
+                    && m.width >= 360
+                    && m.height >= 360
+                    && crate::display::is_monitor_capture_ready(&m.device_name)
+            });
+            if !target_ready {
+                final_monitor_opt = poll_until_virtual_monitor_ready_with_check(
+                    std::time::Duration::from_millis(450),
+                    std::time::Duration::from_millis(45),
+                    enumerate_monitors,
+                    crate::display::is_monitor_capture_ready,
+                );
+            }
         }
-        .unwrap_or(MonitorDescriptor {
-            left: pos_x,
-            top: pos_y,
-            width: req_w,
-            height: req_h,
-            refresh_hz: req_hz,
-            ..target
-        });
+
+        let Some(final_monitor) = final_monitor_opt else {
+            let live_monitors = enumerate_monitors();
+            let live_primary = find_primary_monitor(&live_monitors).or(primary);
+            warn!(
+                "Live OS verification found '{}' offline/not capture-ready after mode apply; falling back honestly to physical display",
+                target.device_name
+            );
+            if is_virtual {
+                let recovery_path =
+                    config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
+                let dev_key = normalize_device_key(&target.device_name);
+                if let Ok(mut guard) = self.state.lock() {
+                    if guard
+                        .active_device
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&target.device_name))
+                    {
+                        guard.active_device = None;
+                        guard.active_spec = None;
+                        guard.active_is_virtual = false;
+                    }
+                    guard.snapshots.remove(&dev_key);
+                    guard.original_devmodes.remove(&dev_key);
+                }
+                remove_recovery_snapshot_device_at(&recovery_path, &target.device_name);
+            }
+            return VirtualDisplayResult::FallbackPhysical {
+                driver_detected: driver,
+                monitor: live_primary,
+                reason: format!(
+                    "virtual display '{}' went offline during configuration; fell back safely to physical monitor",
+                    target.device_name
+                ),
+            };
+        };
 
         // Always report the actual OS monitor DPI readback (`final_monitor.scale`), never lying
         // with `norm.scale` when CCD clamped `desired_rel` to `max_scale_rel`.
@@ -2404,9 +2910,10 @@ impl Drop for VirtualDisplayManager {
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        DISPLAY_CLASS_REGISTRY_SUBKEY, DisplayModeCandidate, DisplaySnapshot,
-        SUDOVDA_REGISTRY_SUBKEY, VddDriverKind, compute_relative_dpi_scale_step,
-        detect_driver_kind, disp_change_code_name,
+        CcdVirtualPathCandidate, DISPLAY_CLASS_REGISTRY_SUBKEY, DisplayModeCandidate,
+        DisplaySnapshot, SUDOVDA_REGISTRY_SUBKEY, VddDriverKind, compute_relative_dpi_scale_step,
+        detect_driver_kind, devmode_already_matches, disp_change_code_name,
+        rank_ccd_virtual_path_candidates,
     };
     use crate::display::is_virtual_display_adapter;
     use tracing::{info, warn};
@@ -2417,11 +2924,11 @@ mod windows_impl {
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, DISPLAYCONFIG_PATH_INFO,
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
         DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
-        QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
-        SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+        QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig,
+        SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
         SetDisplayConfig,
     };
-    use windows::Win32::Foundation::{ERROR_SUCCESS, LUID, POINTL};
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID, POINTL};
     use windows::Win32::Graphics::Gdi::{
         CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
         DEVMODE_DISPLAY_ORIENTATION, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
@@ -2739,6 +3246,29 @@ mod windows_impl {
             return Err(-1);
         }
 
+        let cur_pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+        let cur_orient = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
+        if devmode_already_matches(
+            dm.dmPelsWidth,
+            dm.dmPelsHeight,
+            dm.dmDisplayFrequency,
+            cur_pos.x,
+            cur_pos.y,
+            cur_orient,
+            width,
+            height,
+            refresh_hz,
+            pos_x,
+            pos_y,
+            orientation_raw,
+        ) {
+            info!(
+                "Display '{}' already matches requested mode {}x{}@{}Hz orient={} at ({}, {}); skipping redundant ChangeDisplaySettingsExW",
+                device_name, width, height, refresh_hz, orientation_raw, pos_x, pos_y
+            );
+            return Ok(());
+        }
+
         dm.dmPelsWidth = u32::from(width);
         dm.dmPelsHeight = u32::from(height);
         dm.dmDisplayFrequency = u32::from(refresh_hz);
@@ -2976,9 +3506,17 @@ mod windows_impl {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
-        // Seed DEVMODEW from the driver's saved registry or first enumerated mode so IddCx drivers
-        // receive valid `dmBitsPerPel`, `dmDisplayFrequency`, and driver-extra defaults.
+        // Seed DEVMODEW from the driver's first enumerated valid mode BEFORE registry settings so
+        // a previously GDI-detached `0x0` registry entry never poisons re-attach defaults.
         let seeded = unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR::from_raw(dev_w.as_ptr()),
+                ENUM_DISPLAY_SETTINGS_MODE(0),
+                &mut dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+        } || (unsafe {
             EnumDisplaySettingsExW(
                 PCWSTR::from_raw(dev_w.as_ptr()),
                 ENUM_REGISTRY_SETTINGS,
@@ -2986,14 +3524,8 @@ mod windows_impl {
                 ENUM_DISPLAY_SETTINGS_FLAGS(0),
             )
             .as_bool()
-                || EnumDisplaySettingsExW(
-                    PCWSTR::from_raw(dev_w.as_ptr()),
-                    ENUM_DISPLAY_SETTINGS_MODE(0),
-                    &mut dm,
-                    ENUM_DISPLAY_SETTINGS_FLAGS(0),
-                )
-                .as_bool()
-        };
+        } && dm.dmPelsWidth >= 360
+            && dm.dmPelsHeight >= 360);
         if !seeded {
             dm = DEVMODEW {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,
@@ -3037,38 +3569,148 @@ mod windows_impl {
     const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
     const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = 0xFFFF_FFFF;
 
-    /// Fallback re-attach using Windows CCD (`QueryDisplayConfig(QDC_ALL_PATHS)` +
-    /// `SetDisplayConfig`) for Windows 11 builds where `ChangeDisplaySettingsExW` cannot re-enable
-    /// an IddCx virtual display path previously marked inactive in the DisplayConfig database.
-    pub fn reattach_virtual_display_ccd_win32(preferred_device: Option<&str>) -> Result<bool, i32> {
-        let pref = preferred_device.map(str::trim).filter(|s| !s.is_empty());
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        let sz_err =
-            unsafe { GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count) };
-        if sz_err != ERROR_SUCCESS || path_count == 0 {
-            return Err(sz_err.0 as i32);
+    /// Queries Windows CCD paths and modes with the documented `ERROR_INSUFFICIENT_BUFFER` retry
+    /// loop so concurrent topology transitions never cause transient query failures.
+    fn query_display_config_win32(
+        flags: QUERY_DISPLAY_CONFIG_FLAGS,
+    ) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), i32> {
+        for _ in 0..4 {
+            let mut path_count = 0u32;
+            let mut mode_count = 0u32;
+            let sz_err =
+                unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
+            if sz_err != ERROR_SUCCESS {
+                return Err(sz_err.0 as i32);
+            }
+            if path_count == 0 {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            let q_err = unsafe {
+                QueryDisplayConfig(
+                    flags,
+                    &mut path_count,
+                    paths.as_mut_ptr(),
+                    &mut mode_count,
+                    modes.as_mut_ptr(),
+                    None,
+                )
+            };
+            if q_err == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if q_err != ERROR_SUCCESS {
+                return Err(q_err.0 as i32);
+            }
+            paths.truncate(path_count as usize);
+            modes.truncate(mode_count as usize);
+            return Ok((paths, modes));
+        }
+        Err(ERROR_INSUFFICIENT_BUFFER.0 as i32)
+    }
+
+    /// Detaches a non-primary virtual display cleanly via Windows CCD (`SetDisplayConfig`) by
+    /// omitting ONLY its active path without writing a `0x0` GDI registry mode or overwriting
+    /// Windows' saved extended DisplayConfig topology database.
+    pub fn detach_virtual_display_ccd_win32(device_name: &str) -> Result<bool, i32> {
+        let needle = device_name.trim();
+        if needle.is_empty() {
+            return Ok(false);
+        }
+        let (paths, modes) = query_display_config_win32(QDC_ONLY_ACTIVE_PATHS)?;
+        if paths.len() < 2 {
+            return Ok(false);
         }
 
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        let q_err = unsafe {
-            QueryDisplayConfig(
-                QDC_ALL_PATHS,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                None,
+        let mut target_idx: Option<usize> = None;
+        for (idx, p) in paths.iter().enumerate() {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: p.sourceInfo.adapterId,
+                    id: p.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            let rc = unsafe {
+                DisplayConfigGetDeviceInfo(
+                    (&raw mut src_name).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
+                )
+            };
+            if rc == ERROR_SUCCESS.0 as i32 {
+                let gdi = utf16_z_to_string(&src_name.viewGdiDeviceName);
+                if gdi.eq_ignore_ascii_case(needle) {
+                    target_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        let Some(remove_idx) = target_idx else {
+            return Ok(false);
+        };
+
+        let remaining: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| idx != remove_idx)
+            .map(|(_, p)| *p)
+            .collect();
+        if remaining.is_empty() {
+            return Ok(false);
+        }
+
+        let rc = unsafe {
+            SetDisplayConfig(
+                Some(&remaining),
+                Some(&modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
             )
         };
-        if q_err != ERROR_SUCCESS {
-            return Err(q_err.0 as i32);
+        if rc == ERROR_SUCCESS.0 as i32 {
+            return Ok(true);
         }
-        paths.truncate(path_count as usize);
-        modes.truncate(mode_count as usize);
+
+        let remaining_auto: Vec<DISPLAYCONFIG_PATH_INFO> = remaining
+            .iter()
+            .map(|p| {
+                let mut out = *p;
+                out.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                out.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                out
+            })
+            .collect();
+        let rc2 = unsafe {
+            SetDisplayConfig(
+                Some(&remaining_auto),
+                None,
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            )
+        };
+        if rc2 == ERROR_SUCCESS.0 as i32 {
+            Ok(true)
+        } else {
+            Err(rc2)
+        }
+    }
+
+    /// Re-attaches an inactive IddCx virtual display path using Windows CCD (`QueryDisplayConfig`
+    /// + `SetDisplayConfig`).
+    ///
+    /// Iterates ALL ranked inactive virtual paths (trying MSDN auto-mode negotiation with
+    /// `modeInfoArray = None` and `DISPLAYCONFIG_PATH_MODE_IDX_INVALID` on every path first, then
+    /// preserved modes), and falls back cleanly to valid `SDC_TOPOLOGY_EXTEND | SDC_APPLY` (never
+    /// combining illegal `SDC_SAVE_TO_DATABASE` / `SDC_ALLOW_CHANGES` with `SDC_TOPOLOGY_EXTEND`).
+    pub fn reattach_virtual_display_ccd_win32(preferred_device: Option<&str>) -> Result<bool, i32> {
+        let pref = preferred_device.map(str::trim).filter(|s| !s.is_empty());
+        let (paths, modes) = query_display_config_win32(QDC_ALL_PATHS)?;
+        if paths.is_empty() {
+            return Ok(false);
+        }
 
         let mut active_sources = std::collections::HashSet::<(i32, u32, u32)>::new();
+        let mut active_targets = std::collections::HashSet::<(i32, u32, u32)>::new();
         for p in &paths {
             if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 {
                 active_sources.insert((
@@ -3076,10 +3718,15 @@ mod windows_impl {
                     p.sourceInfo.adapterId.LowPart,
                     p.sourceInfo.id,
                 ));
+                active_targets.insert((
+                    p.targetInfo.adapterId.HighPart,
+                    p.targetInfo.adapterId.LowPart,
+                    p.targetInfo.id,
+                ));
             }
         }
 
-        let mut best_idx: Option<(u8, usize)> = None;
+        let mut candidates = Vec::new();
         for (idx, p) in paths.iter().enumerate() {
             if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 || !p.targetInfo.targetAvailable.as_bool()
             {
@@ -3090,7 +3737,12 @@ mod windows_impl {
                 p.sourceInfo.adapterId.LowPart,
                 p.sourceInfo.id,
             );
-            if active_sources.contains(&src_key) {
+            let tgt_key = (
+                p.targetInfo.adapterId.HighPart,
+                p.targetInfo.adapterId.LowPart,
+                p.targetInfo.id,
+            );
+            if active_sources.contains(&src_key) || active_targets.contains(&tgt_key) {
                 continue;
             }
 
@@ -3167,13 +3819,60 @@ mod windows_impl {
                 }
             }
 
-            if score > 0 && best_idx.as_ref().is_none_or(|(best_s, _)| score > *best_s) {
-                best_idx = Some((score, idx));
+            if score > 0 {
+                candidates.push(CcdVirtualPathCandidate {
+                    path_index: idx,
+                    score,
+                    adapter_key: (
+                        p.targetInfo.adapterId.HighPart,
+                        p.targetInfo.adapterId.LowPart,
+                    ),
+                    target_id: p.targetInfo.id,
+                });
             }
         }
 
-        if let Some((_, target_idx)) = best_idx {
-            let next_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+        let ranked = rank_ccd_virtual_path_candidates(candidates);
+        for cand in ranked {
+            let target_idx = cand.path_index;
+
+            // Attempt 1 (official MSDN mode-auto pattern): pass `modeInfoArray = None` with every
+            // path's `modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID` so Windows CCD cleanly
+            // synthesizes valid source & target modes for the newly activated IddCx output.
+            let next_paths_auto: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+                .iter()
+                .enumerate()
+                .filter(|&(idx, p)| (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 || idx == target_idx)
+                .map(|(idx, p)| {
+                    let mut out = *p;
+                    if idx == target_idx {
+                        out.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+                    }
+                    out.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                    out.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                    out
+                })
+                .collect();
+
+            let rc_auto = unsafe {
+                SetDisplayConfig(
+                    Some(&next_paths_auto),
+                    None,
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                )
+            };
+            if rc_auto == ERROR_SUCCESS.0 as i32 {
+                info!(
+                    "CCD SetDisplayConfig(auto-modes) activated virtual display path idx={target_idx} (score={}, paths={})",
+                    cand.score,
+                    next_paths_auto.len()
+                );
+                return Ok(true);
+            }
+
+            // Attempt 2: preserve existing active paths' mode entries and let CCD resolve only the
+            // newly activated virtual path.
+            let next_paths_modes: Vec<DISPLAYCONFIG_PATH_INFO> = paths
                 .iter()
                 .enumerate()
                 .filter(|&(idx, p)| (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 || idx == target_idx)
@@ -3188,47 +3887,83 @@ mod windows_impl {
                 })
                 .collect();
 
-            let rc = unsafe {
+            let rc_modes = unsafe {
                 SetDisplayConfig(
-                    Some(&next_paths),
+                    Some(&next_paths_modes),
                     Some(&modes),
-                    SDC_APPLY
-                        | SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                        | SDC_ALLOW_CHANGES
-                        | SDC_SAVE_TO_DATABASE,
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
                 )
             };
-            if rc == ERROR_SUCCESS.0 as i32 {
+            if rc_modes == ERROR_SUCCESS.0 as i32 {
                 info!(
-                    "CCD SetDisplayConfig activated inactive virtual display path (paths={})",
-                    next_paths.len()
+                    "CCD SetDisplayConfig(with-modes) activated virtual display path idx={target_idx} (score={}, paths={})",
+                    cand.score,
+                    next_paths_modes.len()
                 );
                 return Ok(true);
             }
+
             warn!(
-                "Targeted CCD SetDisplayConfig failed with code {rc}; retrying SDC_TOPOLOGY_EXTEND"
+                "Targeted CCD SetDisplayConfig failed for path idx={target_idx} (score={}, auto_rc={rc_auto}, modes_rc={rc_modes})",
+                cand.score
             );
         }
 
-        // Final documented CCD fallback: extend desktop onto connected inactive outputs.
-        let ext_rc = unsafe {
-            SetDisplayConfig(
-                None,
-                None,
-                SDC_TOPOLOGY_EXTEND | SDC_APPLY | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
-            )
-        };
+        // Final documented CCD fallback: valid Win+P Extend (`SDC_TOPOLOGY_EXTEND | SDC_APPLY`
+        // strictly without disallowed `SDC_SAVE_TO_DATABASE` / `SDC_ALLOW_CHANGES`).
+        let ext_rc = unsafe { SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY) };
         if ext_rc == ERROR_SUCCESS.0 as i32 {
-            info!("CCD SetDisplayConfig(SDC_TOPOLOGY_EXTEND) succeeded");
+            info!("CCD SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) succeeded");
             Ok(true)
         } else {
             Err(ext_rc)
         }
     }
 
-    /// Restores a previously snapshotted `DEVMODEW` atomically.
+    /// Restores a previously snapshotted `DEVMODEW` atomically, skipping no-op resets and trying
+    /// dynamic `CDS_TYPE(0)` before registry-backed commit to minimize DWM/DXGI disruption.
     pub fn restore_devmode_win32(device_name: &str, saved: &DEVMODEW) -> Result<(), i32> {
         let dev_w = to_wide_null(device_name);
+        let saved_pos = unsafe { saved.Anonymous1.Anonymous2.dmPosition };
+        let saved_orient = unsafe { saved.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
+
+        let mut cur_dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR::from_raw(dev_w.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut cur_dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+        } {
+            let cur_pos = unsafe { cur_dm.Anonymous1.Anonymous2.dmPosition };
+            let cur_orient = unsafe { cur_dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
+            if let (Ok(sw), Ok(sh), Ok(shz)) = (
+                u16::try_from(saved.dmPelsWidth),
+                u16::try_from(saved.dmPelsHeight),
+                u16::try_from(saved.dmDisplayFrequency),
+            ) && devmode_already_matches(
+                cur_dm.dmPelsWidth,
+                cur_dm.dmPelsHeight,
+                cur_dm.dmDisplayFrequency,
+                cur_pos.x,
+                cur_pos.y,
+                cur_orient,
+                sw,
+                sh,
+                shz,
+                saved_pos.x,
+                saved_pos.y,
+                saved_orient,
+            ) {
+                return Ok(());
+            }
+        }
+
         let mut dm = *saved;
         dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
         dm.dmFields = DM_PELSWIDTH
@@ -3236,6 +3971,19 @@ mod windows_impl {
             | DM_DISPLAYFREQUENCY
             | DM_POSITION
             | DM_DISPLAYORIENTATION;
+
+        let dyn_direct = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR::from_raw(dev_w.as_ptr()),
+                Some(&raw const dm),
+                None,
+                CDS_TYPE(0),
+                None,
+            )
+        };
+        if dyn_direct == DISP_CHANGE_SUCCESSFUL {
+            return Ok(());
+        }
 
         let staged = unsafe {
             ChangeDisplaySettingsExW(
@@ -3260,32 +4008,7 @@ mod windows_impl {
 
     /// Finds the CCD `(adapter_id, source_id)` matching a Win32 GDI device name (`\\.\DISPLAYx`).
     fn find_ccd_source_for_device(device_name: &str) -> Option<(LUID, u32)> {
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        let sz_err = unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-        };
-        if sz_err != ERROR_SUCCESS || path_count == 0 {
-            return None;
-        }
-
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        let q_err = unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                None,
-            )
-        };
-        if q_err != ERROR_SUCCESS {
-            return None;
-        }
-        paths.truncate(path_count as usize);
-
+        let (paths, _modes) = query_display_config_win32(QDC_ONLY_ACTIVE_PATHS).ok()?;
         for path in &paths {
             let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -4857,5 +5580,285 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disconnect_reclaim_sets_cooldown_and_reconciles_immediate_reconnect_with_renumbered_vdd() {
+        let phys = physical_monitor();
+        let virt_old = virtual_monitor();
+        let virt_renumbered = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY3".to_string(),
+            adapter_string: "Parsec Virtual Display Adapter".to_string(),
+            ..virt_old.clone()
+        };
+
+        // 1. Detach end-state polling confirms DISPLAY2 leaves live enumeration on poll #3.
+        let mut detach_polls = 0usize;
+        let detached = poll_until_virtual_monitor_detached(
+            r"\\.\DISPLAY2",
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(5),
+            || {
+                detach_polls += 1;
+                if detach_polls < 3 {
+                    vec![phys.clone(), virt_old.clone()]
+                } else {
+                    vec![phys.clone()]
+                }
+            },
+        );
+        assert!(detached);
+        assert_eq!(detach_polls, 3);
+
+        // 2. Post-detach settle cooldown returns exact remaining wait and None once elapsed.
+        let now = std::time::Instant::now();
+        let detach_ts = now - std::time::Duration::from_millis(120);
+        let rem = post_detach_remaining_cooldown(
+            Some(detach_ts),
+            now,
+            std::time::Duration::from_millis(350),
+        );
+        assert_eq!(rem, Some(std::time::Duration::from_millis(230)));
+        assert_eq!(
+            post_detach_remaining_cooldown(
+                Some(now - std::time::Duration::from_millis(500)),
+                now,
+                std::time::Duration::from_millis(350),
+            ),
+            None
+        );
+
+        // 3. Reconnect reconciler honors post-detach settle wait, survives transient attempt #1
+        //    failure while PnP/CCD settles, rejects unready HMONITOR, and succeeds cleanly once
+        //    renumbered DISPLAY3 reports live capture readiness — zero manual VDD restart!
+        let mut sleeps = Vec::new();
+        let mut reattach_attempts = Vec::new();
+        let mut ready_checks = 0usize;
+        let reconciled = reconcile_virtual_display_attach(
+            REATTACH_MAX_ATTEMPTS,
+            Some(std::time::Duration::from_millis(230)),
+            || vec![phys.clone()],
+            |dev| {
+                ready_checks += 1;
+                // First readiness check for DISPLAY3 simulates HMONITOR not yet bound; second passes.
+                dev.eq_ignore_ascii_case(r"\\.\DISPLAY3") && ready_checks >= 2
+            },
+            |attempt| {
+                reattach_attempts.push(attempt);
+                match attempt {
+                    1 => None,                          // Transient CCD/PnP lag immediately after detach
+                    2 => Some(virt_renumbered.clone()), // Not capture-ready yet on check #1
+                    3 => Some(virt_renumbered.clone()), // Capture-ready on check #2
+                    _ => None,
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(reattach_attempts, vec![1, 2, 3]);
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_millis(230),
+                std::time::Duration::from_millis(150),
+                std::time::Duration::from_millis(300),
+            ]
+        );
+        assert_eq!(
+            reconciled.expect("reconciled DISPLAY3").device_name,
+            r"\\.\DISPLAY3"
+        );
+
+        // 4. End-state truth: when live monitor NEVER becomes capture-ready, reconciler MUST
+        //    return None instead of fabricating a phantom VirtualActive!
+        let unready_res = reconcile_virtual_display_attach(
+            2,
+            None,
+            || vec![phys.clone(), virt_old.clone()],
+            |_| false,
+            |_| Some(virt_old.clone()),
+            |_| {},
+        );
+        assert!(
+            unready_res.is_none(),
+            "reconciler must never accept a virtual display that is not capture-ready"
+        );
+    }
+
+    #[test]
+    fn wm_displaychange_recovery_skips_while_vdd_op_lock_is_held_and_never_clobbers_active_display()
+    {
+        use std::sync::{Arc, mpsc};
+
+        let mgr = Arc::new(VirtualDisplayManager::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let mgr_bg = Arc::clone(&mgr);
+        let worker = std::thread::spawn(move || {
+            let _op = mgr_bg.op_lock.lock().unwrap();
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+
+        entered_rx.recv().unwrap();
+
+        // Simulate WM_DISPLAYCHANGE arriving synchronously/asynchronously on the GUI thread while
+        // `ensure_display` holds `op_lock` (before `active_device` has been committed): MUST return
+        // `None` immediately without blocking or reverting the in-flight virtual display!
+        let t0 = std::time::Instant::now();
+        let status = mgr.retry_pending_recovery_on_display_change();
+        assert!(status.is_none());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "retry_pending_recovery_on_display_change must never block WM_DISPLAYCHANGE while op_lock is held"
+        );
+
+        let _ = release_tx.send(());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn ccd_virtual_path_ranking_prioritizes_preferred_and_deduplicates_targets() {
+        let candidates = vec![
+            CcdVirtualPathCandidate {
+                path_index: 5,
+                score: 0, // non-virtual path -> filtered out
+                adapter_key: (0, 1),
+                target_id: 1,
+            },
+            CcdVirtualPathCandidate {
+                path_index: 3,
+                score: 6, // MttVDD duplicate source for same target_id=10
+                adapter_key: (0, 2),
+                target_id: 10,
+            },
+            CcdVirtualPathCandidate {
+                path_index: 1,
+                score: 10, // exact preferred_device match on target_id=10
+                adapter_key: (0, 2),
+                target_id: 10,
+            },
+            CcdVirtualPathCandidate {
+                path_index: 4,
+                score: 8, // secondary SudoVDA target_id=20
+                adapter_key: (0, 3),
+                target_id: 20,
+            },
+            CcdVirtualPathCandidate {
+                path_index: 2,
+                score: 2, // generic indirect virtual fallback target_id=30
+                adapter_key: (0, 4),
+                target_id: 30,
+            },
+        ];
+
+        let ranked = rank_ccd_virtual_path_candidates(candidates);
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|c| (c.path_index, c.score, c.target_id))
+                .collect::<Vec<_>>(),
+            vec![(1, 10, 10), (4, 8, 20), (2, 2, 30)]
+        );
+    }
+
+    #[test]
+    fn portrait_set_orientation_mode_apply_plan_falls_back_across_placement_rotation_and_hz() {
+        // Driver only exposes landscape modes + one 60Hz rotated portrait fallback:
+        let modes = vec![
+            DisplayModeCandidate {
+                width: 2960,
+                height: 1848,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 1080,
+                height: 1920,
+                refresh_hz: 60,
+                orientation_raw: DMDO_90_RAW,
+            },
+        ];
+        let spec = VirtualDisplaySpec {
+            width: 1848,
+            height: 2960,
+            refresh_hz: 120,
+            scale: 2,
+            orientation: Orientation::Portrait,
+            placement: DisplayPlacement::Corner,
+        }
+        .normalized();
+        let main_bounds = (0, 0, 2560, 1440);
+        let plan = build_mode_apply_plan(&modes, spec, main_bounds, (2560, 0), true);
+
+        // Primary picks the exact enumerated portrait candidate (1080x1920@60 DMDO_90) at Corner,
+        // then tries 1px Corner contact, flush Right, and alternate rotation DMDO_270 at Right.
+        assert_eq!(plan[0].width, 1080);
+        assert_eq!(plan[0].height, 1920);
+        assert_eq!(plan[0].orientation_raw, DMDO_90_RAW);
+        assert_eq!((plan[0].pos_x, plan[0].pos_y), (2560, 1440));
+        assert_eq!((plan[1].pos_x, plan[1].pos_y), (2559, 1440));
+        assert_eq!((plan[2].pos_x, plan[2].pos_y), (2560, 0));
+        assert!(
+            plan.iter()
+                .any(|s| s.orientation_raw == DMDO_270_RAW && s.pos_x == 2560 && s.pos_y == 0),
+            "portrait plan must include DMDO_270 fallback at flush Right: {plan:?}"
+        );
+
+        // Landscape-only driver (Parsec VDD / IddSampleDriver without rotated mode list):
+        let landscape_only = vec![DisplayModeCandidate {
+            width: 2960,
+            height: 1848,
+            refresh_hz: 120,
+            orientation_raw: DMDO_DEFAULT_RAW,
+        }];
+        let rotated_plan =
+            build_mode_apply_plan(&landscape_only, spec, main_bounds, (2560, 0), true);
+        assert_eq!(rotated_plan[0].width, 1848);
+        assert_eq!(rotated_plan[0].height, 2960);
+        assert_eq!(rotated_plan[0].refresh_hz, 120);
+        assert_eq!(rotated_plan[0].orientation_raw, DMDO_90_RAW);
+        assert!(
+            rotated_plan
+                .iter()
+                .any(|s| s.width == 1848 && s.height == 2960 && s.orientation_raw == DMDO_270_RAW),
+            "landscape-only portrait rotation must include DMDO_270 fallback"
+        );
+        assert!(
+            rotated_plan
+                .iter()
+                .any(|s| s.width == 1848 && s.height == 2960 && s.refresh_hz == 60),
+            "120Hz rotated portrait plan must include 60Hz rotated fallback"
+        );
+
+        // Verify no-op DEVMODE short-circuit check matches exact 6-tuple and rejects any delta.
+        assert!(devmode_already_matches(
+            1848,
+            2960,
+            120,
+            2560,
+            0,
+            DMDO_90_RAW,
+            1848,
+            2960,
+            120,
+            2560,
+            0,
+            DMDO_90_RAW
+        ));
+        assert!(!devmode_already_matches(
+            1848,
+            2960,
+            120,
+            2560,
+            0,
+            DMDO_90_RAW,
+            1848,
+            2960,
+            60,
+            2560,
+            0,
+            DMDO_90_RAW
+        ));
     }
 }

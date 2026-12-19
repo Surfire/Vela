@@ -218,14 +218,31 @@ async fn run_server_bridge_conn(
     write_timeout: Duration,
 ) -> Result<(), std::io::Error> {
     configure_bridge_tcp_stream(&tcp);
-    let local_bind: SocketAddr = if target_udp.is_ipv6() {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
+    let (udp, _resolved_target) = if target_udp.is_ipv6() {
+        let v6_local = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+        match UdpSocket::bind(v6_local).await {
+            Ok(sock) if sock.connect(target_udp).await.is_ok() => (Arc::new(sock), target_udp),
+            Ok(_) | Err(_) if target_udp.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST) => {
+                // Fall back to IPv4 loopback when IPv6 loopback is unavailable but the server is
+                // bound dual-stack on `[::]:port`.
+                let v4_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target_udp.port());
+                let sock =
+                    UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+                sock.connect(v4_target).await?;
+                (Arc::new(sock), v4_target)
+            }
+            Err(e) => return Err(e),
+            Ok(sock) => {
+                sock.connect(target_udp).await?;
+                (Arc::new(sock), target_udp)
+            }
+        }
     } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+        sock.connect(target_udp).await?;
+        (Arc::new(sock), target_udp)
     };
-    let udp = Arc::new(UdpSocket::bind(local_bind).await?);
     configure_bridge_udp_socket(&udp);
-    udp.connect(target_udp).await?;
 
     let (tcp_r, mut tcp_w) = tcp.into_split();
     let mut tcp_r = BufReader::with_capacity(64 * 1024, tcp_r);
@@ -652,5 +669,52 @@ mod tests {
         feeder.abort();
         drop(client_tcp);
         shutdown.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn usb_bridge_server_forwards_ipv6_unspecified_target_cleanly() {
+        // Bind a dual-stack `[::]:0` UDP socket (if IPv6 is enabled on this host) and verify
+        // `UsbBridgeServer::bind(0, "[::]:port")` roundtrips datagrams cleanly.
+        let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) else {
+            return;
+        };
+        if sock.set_only_v6(false).is_err() {
+            return;
+        }
+        let bind_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+        if sock.bind(&bind_v6.into()).is_err() {
+            return;
+        }
+        let _ = sock.set_nonblocking(true);
+        let std_udp: std::net::UdpSocket = sock.into();
+        let server_udp = UdpSocket::from_std(std_udp).unwrap();
+        let unspecified_v6 = server_udp.local_addr().unwrap();
+        assert!(unspecified_v6.is_ipv6() && unspecified_v6.ip().is_unspecified());
+
+        let srv = UsbBridgeServer::bind(0, unspecified_v6).unwrap();
+        let (local_udp_addr, _cli) = UsbBridgeClient::connect(srv.port()).await.unwrap();
+
+        let client_sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_sender
+            .send_to(b"vela-usb-v6", local_udp_addr)
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 64];
+        let (n, peer) =
+            tokio::time::timeout(Duration::from_secs(2), server_udp.recv_from(&mut buf))
+                .await
+                .expect("dual-stack UDP server must receive forwarded USB datagram")
+                .unwrap();
+        assert_eq!(&buf[..n], b"vela-usb-v6");
+
+        server_udp.send_to(b"vela-usb-ack", peer).await.unwrap();
+        let (rn, _) =
+            tokio::time::timeout(Duration::from_secs(2), client_sender.recv_from(&mut buf))
+                .await
+                .expect("client must receive USB reply from dual-stack server")
+                .unwrap();
+        assert_eq!(&buf[..rn], b"vela-usb-ack");
+        srv.close();
     }
 }

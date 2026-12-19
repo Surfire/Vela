@@ -1,6 +1,6 @@
 {
-  "schema_version": "0.7.0",
-  "description": "Canonical cross-platform JSON & Postcard golden test vectors for all 47 Vela ControlMessage discriminants (0..=46), all 8 InputEvent variants, and frozen legacy v0.1/v0.3 Postcard wire frames (shared across Rust, Swift, Kotlin, and Windows).",
+  "schema_version": "0.8.0",
+  "description": "Canonical cross-platform JSON & Postcard golden test vectors for all 59 Vela ControlMessage discriminants (0..=58), all 8 InputEvent variants, and frozen legacy v0.1/v0.3 Postcard wire frames (shared across Rust, Swift, Kotlin, and Windows).",
   "vectors": [
     {
       "name": "hello_legacy_without_optional_auth_fields",
@@ -316,6 +316,101 @@
       "name": "gamepad_rumble_timed",
       "canonical_json": "{\"GamepadRumble\":{\"slot\":1,\"large_motor\":255,\"small_motor\":128,\"duration_ms\":250}}",
       "expected_discriminant": 46
+    },
+    {
+      "name": "snapshot_request_virtual_png",
+      "canonical_json": "{\"SnapshotRequest\":{\"request_id\":101,\"display_id\":\"virtual\",\"window_id\":null,\"max_width\":1280,\"format\":\"Png\"}}",
+      "expected_discriminant": 47
+    },
+    {
+      "name": "ax_tree_request_window",
+      "canonical_json": "{\"AxTreeRequest\":{\"request_id\":102,\"display_id\":null,\"window_id\":74978,\"max_depth\":5,\"max_nodes\":120}}",
+      "expected_discriminant": 48
+    },
+    {
+      "name": "ax_tree_response_with_secure_node",
+      "canonical_json": "{\"AxTreeResponse\":{\"request_id\":102,\"generation\":7,\"window_id\":74978,\"truncated\":false,\"elapsed_ms\":34,\"elements\":[{\"token\":\"s00000007:0\",\"role\":\"AXButton\",\"subrole\":\"\",\"name\":\"Run\",\"value\":\"\",\"rect_norm\":[0.1,0.2,0.15,0.05],\"actions\":[\"AXPress\"],\"enabled\":true,\"focused\":false,\"is_secure\":false},{\"token\":\"s00000007:1\",\"role\":\"AXTextField\",\"subrole\":\"AXSecureTextField\",\"name\":\"Password\",\"value\":\"\",\"rect_norm\":[0.1,0.3,0.4,0.05],\"actions\":[],\"enabled\":true,\"focused\":true,\"is_secure\":true}]}}",
+      "expected_discriminant": 49
+    },
+    {
+      "name": "ax_action_request_press",
+      "canonical_json": "{\"AxActionRequest\":{\"request_id\":103,\"token\":\"s00000007:0\",\"action\":\"press\",\"text\":null}}",
+      "expected_discriminant": 50
+    },
+    {
+      "name": "ax_action_response_ok",
+      "canonical_json": "{\"AxActionResponse\":{\"request_id\":103,\"ok\":true,\"error_code\":null,\"message\":\"\",\"retryable\":false}}",
+      "expected_discriminant": 51
+    },
+    {
+      "name": "agent_error_tier_denied",
+      "canonical_json": "{\"AgentError\":{\"request_id\":101,\"code\":\"TIER_DENIED\",\"message\":\"observe_only tier blocks write input\",\"retryable\":false}}",
+      "expected_discriminant": 52
+    },
+    {
+      "name": "guide_overlay_circle_and_clear",
+      "legacy_json": "{\"GuideOverlay\":{\"annotations\":[{\"kind\":\"circle\",\"x_1000\":500,\"y_1000\":300}]}}",
+      "canonical_json": "{\"GuideOverlay\":{\"annotations\":[{\"kind\":\"circle\",\"x_1000\":500,\"y_1000\":300,\"w_1000\":0,\"h_1000\":0,\"label\":\"\",\"ttl_ms\":0}],\"clear\":false}}",
+      "expected_discriminant": 53
+    },
+    {
+      "name": "guide_overlay_highlight_labeled",
+      "canonical_json": "{\"GuideOverlay\":{\"annotations\":[{\"kind\":\"highlight\",\"x_1000\":120,\"y_1000\":240,\"w_1000\":300,\"h_1000\":80,\"label\":\"Click Run\",\"ttl_ms\":4000}],\"clear\":false}}",
+      "expected_discriminant": 53
+    },
+    {
+      "name": "live_session_control_minimal",
+      "legacy_json": "{\"LiveSessionControl\":{\"active\":true}}",
+      "canonical_json": "{\"LiveSessionControl\":{\"active\":true,\"provider\":null,\"tts_model\":null,\"control_mode\":null,\"text_input\":null,\"barge_in\":false,\"confirm_token\":null,\"follow_agent_display\":null}}",
+      "expected_discriminant": 54
+    },
+    {
+      "name": "live_session_control_full",
+      "canonical_json": "{\"LiveSessionControl\":{\"active\":true,\"provider\":\"mira\",\"tts_model\":\"moss-tts-nano\",\"control_mode\":\"live\",\"text_input\":\"把微信移到虚拟屏\",\"barge_in\":true,\"confirm_token\":\"cfm_0123456789abcdef\",\"follow_agent_display\":true}}",
+      "expected_discriminant": 54
+    },
+    {
+      "name": "live_session_event",
+      "canonical_json": "{\"LiveSessionEvent\":{\"event_json\":\"{\\\"event\\\":\\\"turn_complete\\\"}\"}}",
+      "expected_discriminant": 55
+    },
+    {
+      "name": "window_locations_request_all",
+      "legacy_json": "{\"WindowLocationsRequest\":{\"request_id\":201}}",
+      "canonical_json": "{\"WindowLocationsRequest\":{\"request_id\":201,\"app_filter\":null}}",
+      "expected_discriminant": 56
+    },
+    {
+      "name": "window_locations_request_filtered",
+      "canonical_json": "{\"WindowLocationsRequest\":{\"request_id\":202,\"app_filter\":\"WeChat\"}}",
+      "expected_discriminant": 56
+    },
+    {
+      "name": "window_locations_response",
+      "canonical_json": "{\"WindowLocationsResponse\":{\"request_id\":202,\"windows\":[{\"window_id\":42,\"pid\":1337,\"app_name\":\"WeChat\",\"bundle_id\":\"com.tencent.xinWeChat\",\"title\":\"Chat\",\"display_id\":\"virtual\",\"display_name\":\"Vela Virtual\",\"is_on_virtual_display\":true,\"moved_by_vela\":true,\"original_display_id\":\"primary\",\"is_frontmost\":true}]}}",
+      "expected_discriminant": 57
+    },
+    {
+      "name": "move_window_to_display_default_fit",
+      "legacy_json": "{\"MoveWindowToDisplay\":{\"request_id\":203,\"window_id\":42,\"target_display\":\"virtual\"}}",
+      "canonical_json": "{\"MoveWindowToDisplay\":{\"request_id\":203,\"window_id\":42,\"target_display\":\"virtual\",\"fit_to_display\":true}}",
+      "expected_discriminant": 58
+    },
+    {
+      "name": "move_window_to_display_physical",
+      "canonical_json": "{\"MoveWindowToDisplay\":{\"request_id\":204,\"window_id\":42,\"target_display\":\"physical:5\",\"fit_to_display\":false}}",
+      "expected_discriminant": 58
+    },
+    {
+      "name": "rtc_media_capabilities_default_adaptive",
+      "legacy_json": "{\"RtcMediaCapabilities\":{\"version\":1,\"max_datagram_bytes\":1080,\"fec_schemes\":3}}",
+      "canonical_json": "{\"RtcMediaCapabilities\":{\"version\":1,\"max_datagram_bytes\":1080,\"fec_schemes\":3,\"adaptive_enabled\":true}}",
+      "expected_discriminant": 59
+    },
+    {
+      "name": "rtc_media_capabilities_disabled",
+      "canonical_json": "{\"RtcMediaCapabilities\":{\"version\":1,\"max_datagram_bytes\":1080,\"fec_schemes\":1,\"adaptive_enabled\":false}}",
+      "expected_discriminant": 59
     }
   ]
 }

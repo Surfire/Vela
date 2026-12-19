@@ -108,6 +108,25 @@ size_t vela_server_rotate_pairing_token(
 /// Returns the number of persistently enrolled client devices in `authorized_clients.json`.
 size_t vela_server_authorized_peer_count(const VelaServerHandle *handle);
 
+/// Returns the live host-enforced permission tier (`0 = observe_only`, `1 = virtual_only`,
+/// `2 = full_control`) for the currently active session's verified peer.
+uint8_t vela_server_active_client_permission_tier(const VelaServerHandle *handle);
+
+/// Copies the verified `peer_id` of the currently active session into `out_buf` (NUL-terminated).
+size_t vela_server_active_client_peer_id(
+    const VelaServerHandle *handle,
+    char *out_buf,
+    size_t out_len
+);
+
+/// Updates the persisted permission tier (`0 = observe_only`, `1 = virtual_only`,
+/// `2 = full_control`) for an enrolled `peer_id` in `authorized_clients.json`.
+bool vela_server_set_peer_permission_tier(
+    const VelaServerHandle *handle,
+    const char *peer_id,
+    uint8_t tier
+);
+
 /// Emergency security reset: revokes all persistently enrolled clients, closes any active
 /// session immediately, and rotates the host pairing token.
 size_t vela_server_revoke_all_peers(
@@ -152,6 +171,16 @@ uint16_t vela_server_port(const VelaServerHandle *handle);
 /// Enqueues a JSON-encoded ControlMessage onto the active session's strictly ordered FIFO control pump.
 /// Returns true if accepted into the bounded queue; actual QUIC transmission happens asynchronously.
 bool vela_server_send_control_json(const VelaServerHandle *handle, const uint8_t *json_utf8, size_t len);
+
+/// Updates the host's live direct network endpoints JSON (`lan_ipv4`, `tailscale_ip`,
+/// `global_ipv6s`, `port`) stored on `handle`. Immediately pushes `ControlMessage::HostDirectEndpoints`
+/// to the active session ONLY if the peer has negotiated `vela-rtc` capabilities; legacy peers
+/// never receive discriminant 60.
+bool vela_server_set_direct_endpoints(
+    const VelaServerHandle *handle,
+    const uint8_t *json_ptr,
+    size_t json_len
+);
 
 /// Enqueues an encoded video frame (Annex-B H.264/HEVC) onto the active session's strictly ordered
 /// FIFO QUIC Stream-per-Frame sender pump, returning a granular `VELA_SEND_*` status code
@@ -232,11 +261,35 @@ bool vela_server_send_cursor_update(
     size_t png_len
 );
 
+/// Extended cursor update C-ABI carrying `in_bounds` (preserving real coordinates across typing
+/// auto-hide) and `input_echo_seq` (16-bit causal echo of the latest applied `FastInput.aux` seq).
+bool vela_server_send_cursor_update_ex(
+    const VelaServerHandle *handle,
+    bool visible,
+    uint16_t hot_x,
+    uint16_t hot_y,
+    uint16_t width,
+    uint16_t height,
+    float x_norm,
+    float y_norm,
+    uint64_t shape_hash,
+    const uint8_t *png_bytes,
+    size_t png_len,
+    bool in_bounds,
+    uint16_t input_echo_seq
+);
+
 /// Updates the active session's ABR frame-rate and bitrate ceilings (up to 120 fps / 50_000 kbps).
 bool vela_server_set_target_fps_cap(
     const VelaServerHandle *handle,
     uint8_t max_fps,
     uint32_t max_bitrate_kbps
+);
+
+/// Returns the active session's lock-free `VelaRtc` pacer queued wire delay in milliseconds
+/// (`0` on LAN `StreamPerFrame` sessions or when idle/disconnected).
+uint32_t vela_server_video_queue_delay_ms(
+    const VelaServerHandle *handle
 );
 
 /// Enqueues a low-priority offloaded binary asset (`0x07`, asset_kind: 1=AppIcon,

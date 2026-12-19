@@ -5,13 +5,14 @@ members = [
     "vela-transport",
     "vela-rfb",
     "vela-ffi",
+    "vela-cli",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.7.5"
+version = "0.8.0"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 authors = ["Surfire"]
 
 [workspace.dependencies]

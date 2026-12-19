@@ -5,8 +5,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MACOS_DIR="$ROOT/macos"
 APP_DIR="${VELA_BUILD_APP_DIR:-$MACOS_DIR/build/VelaHost.app}"
 _VELA_VERSION_EXPLICIT="${VELA_VERSION+1}"
-VELA_VERSION="${VELA_VERSION:-0.7.5}"
-VELA_BUILD_NUMBER="${VELA_BUILD_NUMBER:-27}"
+VELA_VERSION="${VELA_VERSION:-0.8.0}"
+VELA_BUILD_NUMBER="${VELA_BUILD_NUMBER:-38}"
 if [[ -z "$_VELA_VERSION_EXPLICIT" ]] && command -v git >/dev/null 2>&1; then
     if _GIT_EXACT_TAG="$(git -C "$ROOT" describe --tags --exact-match 2>/dev/null)" && [[ "$_GIT_EXACT_TAG" == v* ]]; then
         VELA_VERSION="${_GIT_EXACT_TAG#v}"
@@ -14,17 +14,39 @@ if [[ -z "$_VELA_VERSION_EXPLICIT" ]] && command -v git >/dev/null 2>&1; then
 fi
 VELA_SKIP_SIGN="${VELA_SKIP_SIGN:-0}"
 LIB_PATH="$MACOS_DIR/Sources/CVelaCore/lib/libvela_ffi.a"
+HDR_PATH="$MACOS_DIR/Sources/CVelaCore/include/vela_ffi.h"
+VELA_CLI_BIN="$ROOT/core/target/release/vela"
 
-if [[ ! -f "$LIB_PATH" ]]; then
-    echo "[vela] libvela_ffi.a missing; building Rust vela-ffi first..."
+needs_rust_rebuild=0
+if [[ "${VELA_FORCE_RUST_REBUILD:-0}" == "1" ]]; then
+    needs_rust_rebuild=1
+elif [[ ! -f "$LIB_PATH" || ! -f "$HDR_PATH" || ! -x "$VELA_CLI_BIN" ]]; then
+    needs_rust_rebuild=1
+elif [[ -n "$(find "$ROOT/core" -path "$ROOT/core/target" -prune -o -type f -newer "$LIB_PATH" -print -quit 2>/dev/null || true)" ]]; then
+    needs_rust_rebuild=1
+elif [[ -n "$(find "$ROOT/core" -path "$ROOT/core/target" -prune -o -type f -newer "$VELA_CLI_BIN" -print -quit 2>/dev/null || true)" ]]; then
+    needs_rust_rebuild=1
+fi
+
+if [[ "$needs_rust_rebuild" == "1" ]]; then
+    echo "[vela] Building Rust vela-ffi + vela CLI (stale, missing, or VELA_FORCE_RUST_REBUILD=1)..."
     "$ROOT/scripts/build-rust-macos.sh"
+fi
+
+if [[ ! -x "$VELA_CLI_BIN" ]]; then
+    echo "[vela] ERROR: Expected bundled vela CLI binary not found at $VELA_CLI_BIN" >&2
+    exit 1
+fi
+
+BIN_DIR="$(cd "$MACOS_DIR" && swift build -c release --show-bin-path)"
+BIN_PATH="$BIN_DIR/vela-host"
+if [[ -f "$BIN_PATH" && -f "$LIB_PATH" && "$LIB_PATH" -nt "$BIN_PATH" ]]; then
+    echo "[vela] Static libvela_ffi.a is newer than $BIN_PATH; removing stale binary to force relink..."
+    rm -f "$BIN_PATH"
 fi
 
 echo "[vela] Building release vela-host binary..."
 (cd "$MACOS_DIR" && swift build -c release)
-
-BIN_DIR="$(cd "$MACOS_DIR" && swift build -c release --show-bin-path)"
-BIN_PATH="$BIN_DIR/vela-host"
 
 if [[ ! -x "$BIN_PATH" ]]; then
     echo "[vela] ERROR: Expected release binary not found at $BIN_PATH" >&2
@@ -38,6 +60,8 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/VelaHost"
 chmod +x "$APP_DIR/Contents/MacOS/VelaHost"
+cp "$VELA_CLI_BIN" "$APP_DIR/Contents/MacOS/vela"
+chmod +x "$APP_DIR/Contents/MacOS/vela"
 
 if [[ -f "$ROOT/docs/brand/Vela.icns" ]]; then
     cp "$ROOT/docs/brand/Vela.icns" "$APP_DIR/Contents/Resources/Vela.icns"
@@ -76,6 +100,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Vela Host 需要屏幕录制权限以将虚拟副屏实时串流至已配对的 Android 设备。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Vela Live 语音助手需要麦克风权限以支持与 AI 进行实时语音对话和随时语音打断。</string>
 </dict>
 </plist>
 EOF
@@ -94,6 +120,7 @@ else
     fi
     echo "[vela] Signing $APP_DIR (identity=$SIGN_IDENTITY)..."
     /usr/bin/xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
+    /usr/bin/codesign --force --sign "$SIGN_IDENTITY" --timestamp=none --identifier "app.vela.cli" "$APP_DIR/Contents/MacOS/vela"
     /usr/bin/codesign --force --sign "$SIGN_IDENTITY" --timestamp=none --identifier "app.vela.host" "$APP_DIR"
     /usr/bin/codesign --verify --deep --strict --all-architectures "$APP_DIR"
 fi

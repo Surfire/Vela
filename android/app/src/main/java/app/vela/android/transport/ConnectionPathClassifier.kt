@@ -57,6 +57,68 @@ object ConnectionPathClassifier {
         return ConnectionPathKind.REMOTE_DIRECT
     }
 
+    /**
+     * Normalizes a bare or bracketed global unicast IPv6 literal (`2000::/3`, first hex nibble
+     * `2` or `3`) to lowercase unbracketed form, returning `null` for loopback (`::1`), link-local
+     * (`fe80::`), ULA (`fc00::/7`), multicast (`ff00::/8`), IPv4, scoped literals (`%`), or whitespace.
+     */
+    fun normalizeGlobalUnicastIpv6(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() } || trimmed.contains('%')) return null
+        val bare = if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+            trimmed.substring(1, trimmed.length - 1)
+        } else if (trimmed.startsWith("[") || trimmed.endsWith("]")) {
+            return null
+        } else {
+            trimmed
+        }
+        if (bare.isEmpty() || !bare.contains(':') || bare.contains('.')) return null
+        if (!bare.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' }) {
+            return null
+        }
+        val lower = bare.lowercase()
+        // Reject leading "::" (loopback, unspecified, IPv4-mapped) and require non-empty first hextet
+        if (lower.startsWith(":")) return null
+        // Allow at most one "::" compression marker and no ":::"
+        if (lower.contains(":::")) return null
+        val doubleColonIdx = lower.indexOf("::")
+        if (doubleColonIdx >= 0 && lower.indexOf("::", doubleColonIdx + 2) >= 0) return null
+
+        val firstColon = lower.indexOf(':')
+        if (firstColon !in 1..4) return null
+        val firstHextet = lower.substring(0, firstColon).toIntOrNull(16) ?: return null
+        // Global unicast 2000::/3 corresponds to first hextet in 0x2000..0x3FFF
+        if (firstHextet !in 0x2000..0x3FFF) return null
+
+        // Validate remaining hextet lengths (1..4 hex chars) and group count (<=8, or exactly 8 without "::")
+        val groups = lower.split(':')
+        val hasCompression = doubleColonIdx >= 0
+        if (!hasCompression && groups.size != 8) return null
+        if (hasCompression && groups.count { it.isNotEmpty() } >= 8) return null
+        for (g in groups) {
+            if (g.length > 4) return null
+        }
+        return lower
+    }
+
+    fun isGlobalUnicastIpv6(raw: String): Boolean = normalizeGlobalUnicastIpv6(raw) != null
+
+    /**
+     * Formats a host/IP literal with [port], ALWAYS bracketing bare IPv6 literals (`[240e:...]:47890`).
+     * Preserves an existing explicit port (`host:port` or `[ipv6]:port`).
+     */
+    fun formatHostPort(rawHost: String, port: Int): String {
+        val clean = rawHost.trim()
+        if (clean.isEmpty()) return ""
+        return when {
+            clean.startsWith("[") && clean.contains("]:") -> clean
+            clean.startsWith("[") && clean.endsWith("]") -> "$clean:$port"
+            clean.count { it == ':' } == 1 -> clean
+            clean.contains(':') -> "[$clean]:$port"
+            else -> "$clean:$port"
+        }
+    }
+
     private fun extractHost(addr: String): String {
         if (addr.startsWith("[")) {
             val endBracket = addr.indexOf(']')

@@ -549,12 +549,11 @@ final class VelaHostCoreTests: XCTestCase {
         ))
     }
 
-    func testAutoShowKeyboardOpaqueElectronIBeamFallbackGatesPrecisionCleanly() {
+    func testAutoShowKeyboardSessionManualAXAndAncestorGates() {
         let winBounds = CGRect(x: 0, y: 39, width: 1800, height: 1068)
 
-        // 1. Electron/Chromium (Antigravity, VS Code, Codex) with DOM AX lazily off:
-        //    focusedPid=0, directHitRole="AXScrollArea" with 0 children -> allow I-Beam check.
-        XCTAssertTrue(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+        // 1. Electron/Chromium (Antigravity, VS Code, Codex) with DOM AX lazily off -> enable once.
+        XCTAssertTrue(InputAndAXEngine.shouldEnableSessionManualAX(
             clickPoint: CGPoint(x: 900, y: 980),
             windowBounds: winBounds,
             focusedPid: 0,
@@ -562,11 +561,25 @@ final class VelaHostCoreTests: XCTestCase {
             focusedRole: "",
             focusedIsEditable: false,
             directHitRole: "AXScrollArea",
-            directHitHasChildren: false
+            directHitHasChildren: false,
+            alreadyAttempted: false
         ))
 
-        // 2. Chromium browser where AXFocusedUIElement is opaque AXGroup wrapper and hit is empty AXScrollArea -> allow.
-        XCTAssertTrue(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+        // 2. Already attempted for this PID -> MUST NOT re-trigger.
+        XCTAssertFalse(InputAndAXEngine.shouldEnableSessionManualAX(
+            clickPoint: CGPoint(x: 900, y: 980),
+            windowBounds: winBounds,
+            focusedPid: 0,
+            hitPid: 33780,
+            focusedRole: "",
+            focusedIsEditable: false,
+            directHitRole: "AXScrollArea",
+            directHitHasChildren: false,
+            alreadyAttempted: true
+        ))
+
+        // 3. Chromium browser where AXFocusedUIElement is opaque AXGroup wrapper and hit is empty AXScrollArea -> allow.
+        XCTAssertTrue(InputAndAXEngine.shouldEnableSessionManualAX(
             clickPoint: CGPoint(x: 600, y: 400),
             windowBounds: winBounds,
             focusedPid: 52477,
@@ -574,11 +587,12 @@ final class VelaHostCoreTests: XCTestCase {
             focusedRole: "AXGroup",
             focusedIsEditable: false,
             directHitRole: "AXScrollArea",
-            directHitHasChildren: false
+            directHitHasChildren: false,
+            alreadyAttempted: false
         ))
 
-        // 3. Titlebar click inside opaque Electron app -> MUST reject (never pop while dragging window).
-        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+        // 4. Titlebar click inside opaque Electron app -> MUST reject.
+        XCTAssertFalse(InputAndAXEngine.shouldEnableSessionManualAX(
             clickPoint: CGPoint(x: 900, y: 55),
             windowBounds: winBounds,
             focusedPid: 0,
@@ -586,11 +600,12 @@ final class VelaHostCoreTests: XCTestCase {
             focusedRole: "",
             focusedIsEditable: false,
             directHitRole: "AXScrollArea",
-            directHitHasChildren: false
+            directHitHasChildren: false,
+            alreadyAttempted: false
         ))
 
-        // 4. Accessible app stale-focus rejection (e.g. WeChat top chat click while bottom input still focused) -> MUST reject.
-        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+        // 5. Accessible app stale-focus rejection -> MUST reject.
+        XCTAssertFalse(InputAndAXEngine.shouldEnableSessionManualAX(
             clickPoint: CGPoint(x: 300, y: 260),
             windowBounds: winBounds,
             focusedPid: 42,
@@ -598,11 +613,12 @@ final class VelaHostCoreTests: XCTestCase {
             focusedRole: "AXTextArea",
             focusedIsEditable: true,
             directHitRole: "AXScrollArea",
-            directHitHasChildren: false
+            directHitHasChildren: false,
+            alreadyAttempted: false
         ))
 
-        // 5. Accessible app tapping read-only AXStaticText (or AXButton/AXLink) -> MUST reject!
-        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+        // 6. Accessible app tapping read-only AXStaticText -> MUST reject.
+        XCTAssertFalse(InputAndAXEngine.shouldEnableSessionManualAX(
             clickPoint: CGPoint(x: 300, y: 400),
             windowBounds: winBounds,
             focusedPid: 0,
@@ -610,11 +626,12 @@ final class VelaHostCoreTests: XCTestCase {
             focusedRole: "",
             focusedIsEditable: false,
             directHitRole: "AXStaticText",
-            directHitHasChildren: false
+            directHitHasChildren: false,
+            alreadyAttempted: false
         ))
 
-        // 6. Populated AXWebArea / AXScrollArea (live AX tree with children) -> MUST reject!
-        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+        // 7. Populated AXWebArea / AXScrollArea (live AX tree with children) -> MUST reject.
+        XCTAssertFalse(InputAndAXEngine.shouldEnableSessionManualAX(
             clickPoint: CGPoint(x: 300, y: 400),
             windowBounds: winBounds,
             focusedPid: 0,
@@ -622,8 +639,127 @@ final class VelaHostCoreTests: XCTestCase {
             focusedRole: "",
             focusedIsEditable: false,
             directHitRole: "AXWebArea",
-            directHitHasChildren: true
+            directHitHasChildren: true,
+            alreadyAttempted: false
         ))
+
+        // Ancestor editability guard: accept real input roles and editable groups, reject full-page containers.
+        XCTAssertTrue(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXTextArea", isAXEditable: false))
+        XCTAssertTrue(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXTextField", isAXEditable: false))
+        XCTAssertTrue(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXGroup", isAXEditable: true))
+        XCTAssertFalse(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXGroup", isAXEditable: false))
+        XCTAssertFalse(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXStaticText", isAXEditable: false))
+        XCTAssertFalse(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXWebArea", isAXEditable: true))
+        XCTAssertFalse(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXWindow", isAXEditable: true))
+    }
+
+    func testCapturePipelineStaticKeyframeFallbackAndPixelBufferEncode() throws {
+        // Pure gate checks
+        XCTAssertTrue(CapturePipeline.shouldEmitStaticKeyframeFallback(
+            forceNextKeyframe: true,
+            isWarmPaused: false,
+            hasActiveStream: true,
+            hasCompressionSession: true,
+            nowNs: 1_000_000_000,
+            lastSyntheticKeyframeNs: 0
+        ))
+        XCTAssertFalse(CapturePipeline.shouldEmitStaticKeyframeFallback(
+            forceNextKeyframe: false,
+            isWarmPaused: false,
+            hasActiveStream: true,
+            hasCompressionSession: true,
+            nowNs: 1_000_000_000,
+            lastSyntheticKeyframeNs: 0
+        ))
+        XCTAssertFalse(CapturePipeline.shouldEmitStaticKeyframeFallback(
+            forceNextKeyframe: true,
+            isWarmPaused: true,
+            hasActiveStream: true,
+            hasCompressionSession: true,
+            nowNs: 1_000_000_000,
+            lastSyntheticKeyframeNs: 0
+        ))
+        // Throttled within 200ms
+        XCTAssertFalse(CapturePipeline.shouldEmitStaticKeyframeFallback(
+            forceNextKeyframe: true,
+            isWarmPaused: false,
+            hasActiveStream: true,
+            hasCompressionSession: true,
+            nowNs: 1_150_000_000,
+            lastSyntheticKeyframeNs: 1_000_000_000
+        ))
+        XCTAssertTrue(CapturePipeline.shouldEmitStaticKeyframeFallback(
+            forceNextKeyframe: true,
+            isWarmPaused: false,
+            hasActiveStream: true,
+            hasCompressionSession: true,
+            nowNs: 1_200_000_000,
+            lastSyntheticKeyframeNs: 1_000_000_000
+        ))
+
+        // Real CGImage -> CVPixelBuffer -> VideoToolbox hardware encode smoke test
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: 128,
+            height: 128,
+            bitsPerComponent: 8,
+            bytesPerRow: 128 * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ), let img = ctx.makeImage() else {
+            XCTFail("Failed to build test CGImage")
+            return
+        }
+        guard let pb = CapturePipeline.makePixelBuffer(from: img, width: 128, height: 128) else {
+            XCTFail("makePixelBuffer returned nil")
+            return
+        }
+        XCTAssertEqual(CVPixelBufferGetWidth(pb), 128)
+        XCTAssertEqual(CVPixelBufferGetHeight(pb), 128)
+
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func setTrue() { lock.lock(); value = true; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let gotEncoded = FlagBox()
+        let encodeSem = DispatchSemaphore(value: 0)
+        var sessionOut: VTCompressionSession?
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: 128,
+            height: 128,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true] as CFDictionary,
+            imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: CapturePipeline.pixelFormat(for: .sdr8Bit420, codec: .hevc)] as CFDictionary,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &sessionOut
+        )
+        XCTAssertEqual(createStatus, noErr)
+        guard let session = sessionOut else { return }
+        defer { VTCompressionSessionInvalidate(session) }
+        let frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
+        let encodeStatus = VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: pb,
+            presentationTimeStamp: CMTime(value: 0, timescale: 60),
+            duration: CMTime(value: 1, timescale: 60),
+            frameProperties: frameProps,
+            infoFlagsOut: nil
+        ) { status, _, sampleBuffer in
+            if status == noErr, sampleBuffer != nil {
+                gotEncoded.setTrue()
+            }
+            encodeSem.signal()
+        }
+        XCTAssertEqual(encodeStatus, noErr, "VTCompressionSessionEncodeFrame must accept 32BGRA fallback pixel buffer")
+        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        _ = encodeSem.wait(timeout: .now() + 2.0)
+        XCTAssertTrue(gotEncoded.get(), "VideoToolbox must emit a real encoded frame from the fallback pixel buffer")
     }
 
     func testFindWindowOwnerPidSkipsEmptyDesktopAndSystemChrome() {
@@ -1018,16 +1154,36 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(CapturePipeline.minBitrateKbps, 2_000)
         XCTAssertEqual(CapturePipeline.maxBitrateKbps, 25_000)
         XCTAssertEqual(CapturePipeline.maxFrameDelayCount, 0)
-        XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalFrames, 600)
-        XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalSeconds, 10.0)
+        XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalFrames, 3600)
+        XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalSeconds, 60.0)
         XCTAssertEqual(CapturePipeline.idleStillDelayMs, 250)
         XCTAssertFalse(CapturePipeline.autoStillOverlayEnabled, "SCScreenshotManager 250ms auto-still must stay disabled by default to prevent macOS replayd/TCC 2-3fps feedback storms")
 
-        // Verify DataRateLimits (~1.35x AverageBitRate bytes/sec over 1.0s)
+        // Verify VBV DataRateLimits (1.35x / 0.5s >= 6 Mbps; tightened 1.15x / 0.20s < 6 Mbps)
+        XCTAssertEqual(CapturePipeline.dataRateLimitBurstMultiplier, 1.35, accuracy: 0.001)
+        XCTAssertEqual(CapturePipeline.dataRateLimitWindowSeconds, 0.5, accuracy: 0.001)
         let limits = CapturePipeline.dataRateLimits(forBitrateKbps: 20_000)
         XCTAssertEqual(limits.count, 2)
-        XCTAssertEqual(limits[0].intValue, 3_375_000)
-        XCTAssertEqual(limits[1].doubleValue, 1.0, accuracy: 0.001)
+        XCTAssertEqual(limits[0].intValue, 1_687_500)
+        XCTAssertEqual(limits[1].doubleValue, 0.5, accuracy: 0.001)
+        let lowRateLimits = CapturePipeline.dataRateLimits(forBitrateKbps: 4_000)
+        XCTAssertEqual(lowRateLimits.count, 2)
+        XCTAssertEqual(lowRateLimits[0].intValue, 115_000)
+        XCTAssertEqual(lowRateLimits[1].doubleValue, 0.20, accuracy: 0.001)
+
+        // Verify WAN encoder 0.85x motion headroom & 1.00x/1.65x post-scroll settle profile
+        let lanProfile = CapturePipeline.encoderBitrateProfile(forEffectiveBitrateKbps: 20_000, isPostScrollSettle: false)
+        XCTAssertEqual(lanProfile.averageBitrateKbps, 20_000)
+        XCTAssertEqual(lanProfile.dataRateLimits[0].intValue, 1_687_500)
+
+        let wanMotion = CapturePipeline.encoderBitrateProfile(forEffectiveBitrateKbps: 10_000, isPostScrollSettle: false)
+        XCTAssertEqual(wanMotion.averageBitrateKbps, 8_500)
+        XCTAssertEqual(wanMotion.dataRateLimits[0].intValue, 717_188)
+
+        let wanSettle = CapturePipeline.encoderBitrateProfile(forEffectiveBitrateKbps: 10_000, isPostScrollSettle: true)
+        XCTAssertEqual(wanSettle.averageBitrateKbps, 10_000)
+        XCTAssertEqual(wanSettle.dataRateLimits[0].intValue, 1_031_250)
+        XCTAssertEqual(wanSettle.dataRateLimits[1].doubleValue, 0.5, accuracy: 0.001)
 
         // Verify bitrate clamping floor (2_000) and ceiling (25_000)
         XCTAssertEqual(CapturePipeline.clampBitrateKbps(500), 2_000)
@@ -1078,7 +1234,7 @@ final class VelaHostCoreTests: XCTestCase {
             XCTAssertEqual(status, noErr, "Expected VTCompressionSession VUI property to succeed with noErr, got \(status)")
         }
 
-        // Also verify hardware HEVC + LowLatencyRateControl session accepts all 3 VUI keys when available
+        // Also verify hardware HEVC + LowLatencyRateControl session accepts all 3 VUI keys and VBV DataRateLimits
         var hevcSessionOut: VTCompressionSession?
         let hevcSpec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
@@ -1098,6 +1254,9 @@ final class VelaHostCoreTests: XCTestCase {
         )
         if hevcStatus == noErr, let hevcSession = hevcSessionOut {
             defer { VTCompressionSessionInvalidate(hevcSession) }
+            XCTAssertEqual(VTSessionSetProperty(hevcSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue), noErr)
+            XCTAssertEqual(VTSessionSetProperty(hevcSession, key: kVTCompressionPropertyKey_AverageBitRate, value: 4_000_000 as CFNumber), noErr)
+            XCTAssertEqual(VTSessionSetProperty(hevcSession, key: kVTCompressionPropertyKey_DataRateLimits, value: lowRateLimits as CFArray), noErr)
             let hevcVuiStatuses = CapturePipeline.applyUnifiedColorProperties(to: hevcSession)
             XCTAssertEqual(hevcVuiStatuses, [noErr, noErr, noErr])
             let p3VuiStatuses = CapturePipeline.applyColorProperties(to: hevcSession, colorMode: .hdr10Bit420, codec: .hevc)
@@ -3234,7 +3393,7 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testVelaUpdaterHostAllowlistDefaultVersionAndBundleBuildVerification() throws {
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.7.5")
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.0")
 
         // Strict GitHub host allowlist
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.4.0/Vela.zip")!))
@@ -4180,14 +4339,14 @@ final class VelaHostCoreTests: XCTestCase {
             .appendingPathComponent("core/vela-protocol/tests/golden_control_vectors.json", isDirectory: false)
         let rawData = try Data(contentsOf: vectorsURL)
         let rootObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: rawData) as? [String: Any])
-        XCTAssertEqual(rootObj["schema_version"] as? String, "0.7.0")
+        XCTAssertEqual(rootObj["schema_version"] as? String, "0.8.0")
         let vectors = try XCTUnwrap(rootObj["vectors"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(vectors.count, 61)
+        XCTAssertGreaterThanOrEqual(vectors.count, 79)
 
         // Discriminants that are bidirectional (decoded by BOTH Host `decodeControl` and Client `decodeHostControl`)
-        let bidirectionalDiscriminants: Set<Int> = [14, 17, 29, 30, 31, 32]
+        let bidirectionalDiscriminants: Set<Int> = [14, 17, 29, 30, 31, 32, 59]
         // Discriminants that are Host -> Client only
-        let hostOnlyDiscriminants: Set<Int> = [1, 3, 5, 6, 9, 13, 16, 20, 21, 23, 24, 25, 38, 42, 45, 46]
+        let hostOnlyDiscriminants: Set<Int> = [1, 3, 5, 6, 9, 13, 16, 20, 21, 23, 24, 25, 38, 42, 45, 46, 49, 51, 52, 55, 57]
 
         var verifiedVectors = 0
         var seenDiscriminants: Set<Int> = []
@@ -4483,12 +4642,254 @@ final class VelaHostCoreTests: XCTestCase {
                     .gamepadRumble(slot: 1, largeMotor: 255, smallMotor: 128, durationMs: 250)
                 )
 
+            case "snapshot_request_virtual_png":
+                if case let .snapshotRequest(reqId, displayId, windowId, maxWidth, format) = decodedClient {
+                    XCTAssertEqual(reqId, 101)
+                    XCTAssertEqual(displayId, "virtual")
+                    XCTAssertNil(windowId)
+                    XCTAssertEqual(maxWidth, 1280)
+                    XCTAssertEqual(format, .png)
+                } else {
+                    XCTFail("Expected .snapshotRequest for \(name)")
+                }
+
+            case "ax_tree_request_window":
+                if case let .axTreeRequest(reqId, displayId, windowId, maxDepth, maxNodes) = decodedClient {
+                    XCTAssertEqual(reqId, 102)
+                    XCTAssertNil(displayId)
+                    XCTAssertEqual(windowId, 74978)
+                    XCTAssertEqual(maxDepth, 5)
+                    XCTAssertEqual(maxNodes, 120)
+                } else {
+                    XCTFail("Expected .axTreeRequest for \(name)")
+                }
+
+            case "ax_tree_response_with_secure_node":
+                if case let .axTreeResponse(reqId, gen, windowId, truncated, elapsedMs, elements) = decodedHost {
+                    XCTAssertEqual(reqId, 102)
+                    XCTAssertEqual(gen, 7)
+                    XCTAssertEqual(windowId, 74978)
+                    XCTAssertFalse(truncated)
+                    XCTAssertEqual(elapsedMs, 34)
+                    XCTAssertEqual(elements.count, 2)
+                    XCTAssertEqual(elements[0].token, "s00000007:0")
+                    XCTAssertFalse(elements[0].isSecure)
+                    XCTAssertTrue(elements[1].isSecure)
+                    XCTAssertEqual(elements[1].value, "")
+                    XCTAssertTrue(elements[1].actions.isEmpty)
+                } else {
+                    XCTFail("Expected .axTreeResponse for \(name)")
+                }
+
+            case "ax_action_request_press":
+                if case let .axActionRequest(reqId, token, action, text) = decodedClient {
+                    XCTAssertEqual(reqId, 103)
+                    XCTAssertEqual(token, "s00000007:0")
+                    XCTAssertEqual(action, "press")
+                    XCTAssertNil(text)
+                } else {
+                    XCTFail("Expected .axActionRequest for \(name)")
+                }
+
+            case "ax_action_response_ok":
+                XCTAssertEqual(
+                    decodedHost,
+                    .axActionResponse(requestId: 103, ok: true, errorCode: nil, message: "", retryable: false)
+                )
+
+            case "agent_error_tier_denied":
+                XCTAssertEqual(
+                    decodedHost,
+                    .agentError(
+                        requestId: 101,
+                        code: "TIER_DENIED",
+                        message: "observe_only tier blocks write input",
+                        retryable: false
+                    )
+                )
+
+            case "guide_overlay_circle_and_clear":
+                if case let .guideOverlay(annotations, clear) = decodedClient {
+                    XCTAssertFalse(clear)
+                    XCTAssertEqual(annotations.count, 1)
+                    XCTAssertEqual(annotations[0].kind, .circle)
+                    XCTAssertEqual(annotations[0].x1000, 500)
+                    XCTAssertEqual(annotations[0].y1000, 300)
+                } else {
+                    XCTFail("Expected .guideOverlay for \(name)")
+                }
+
+            case "guide_overlay_highlight_labeled":
+                if case let .guideOverlay(annotations, clear) = decodedClient {
+                    XCTAssertFalse(clear)
+                    XCTAssertEqual(annotations.count, 1)
+                    XCTAssertEqual(annotations[0].kind, .highlight)
+                    XCTAssertEqual(annotations[0].label, "Click Run")
+                    XCTAssertEqual(annotations[0].ttlMs, 4000)
+                } else {
+                    XCTFail("Expected .guideOverlay for \(name)")
+                }
+
+            case "live_session_control_minimal":
+                if case let .liveSessionControl(ctrl) = decodedClient {
+                    XCTAssertTrue(ctrl.active)
+                    XCTAssertNil(ctrl.provider)
+                    XCTAssertFalse(ctrl.bargeIn)
+                } else {
+                    XCTFail("Expected .liveSessionControl for \(name)")
+                }
+
+            case "live_session_control_full":
+                if case let .liveSessionControl(ctrl) = decodedClient {
+                    XCTAssertTrue(ctrl.active)
+                    XCTAssertEqual(ctrl.provider, "mira")
+                    XCTAssertEqual(ctrl.ttsModel, "moss-tts-nano")
+                    XCTAssertEqual(ctrl.controlMode, "live")
+                    XCTAssertEqual(ctrl.textInput, "把微信移到虚拟屏")
+                    XCTAssertTrue(ctrl.bargeIn)
+                    XCTAssertEqual(ctrl.confirmToken, "cfm_0123456789abcdef")
+                    XCTAssertEqual(ctrl.followAgentDisplay, true)
+                } else {
+                    XCTFail("Expected .liveSessionControl for \(name)")
+                }
+
+            case "live_session_event":
+                XCTAssertEqual(decodedHost, .liveSessionEvent(eventJSON: "{\"event\":\"turn_complete\"}"))
+
+            case "window_locations_request_all":
+                if case let .windowLocationsRequest(reqId, filter) = decodedClient {
+                    XCTAssertEqual(reqId, 201)
+                    XCTAssertNil(filter)
+                } else {
+                    XCTFail("Expected .windowLocationsRequest for \(name)")
+                }
+
+            case "window_locations_request_filtered":
+                if case let .windowLocationsRequest(reqId, filter) = decodedClient {
+                    XCTAssertEqual(reqId, 202)
+                    XCTAssertEqual(filter, "WeChat")
+                } else {
+                    XCTFail("Expected .windowLocationsRequest for \(name)")
+                }
+
+            case "window_locations_response":
+                if case let .windowLocationsResponse(reqId, windows) = decodedHost {
+                    XCTAssertEqual(reqId, 202)
+                    XCTAssertEqual(windows.count, 1)
+                    XCTAssertEqual(windows[0].windowId, 42)
+                    XCTAssertEqual(windows[0].appName, "WeChat")
+                    XCTAssertEqual(windows[0].displayId, "virtual")
+                    XCTAssertTrue(windows[0].isOnVirtualDisplay)
+                    XCTAssertTrue(windows[0].movedByVela)
+                    XCTAssertEqual(windows[0].originalDisplayId, "primary")
+                    XCTAssertTrue(windows[0].isFrontmost)
+                } else {
+                    XCTFail("Expected .windowLocationsResponse for \(name)")
+                }
+
+            case "move_window_to_display_default_fit":
+                if case let .moveWindowToDisplay(reqId, winId, targetDisplay, fit) = decodedClient {
+                    XCTAssertEqual(reqId, 203)
+                    XCTAssertEqual(winId, 42)
+                    XCTAssertEqual(targetDisplay, "virtual")
+                    XCTAssertTrue(fit)
+                } else {
+                    XCTFail("Expected .moveWindowToDisplay for \(name)")
+                }
+
+            case "move_window_to_display_physical":
+                if case let .moveWindowToDisplay(reqId, winId, targetDisplay, fit) = decodedClient {
+                    XCTAssertEqual(reqId, 204)
+                    XCTAssertEqual(winId, 42)
+                    XCTAssertEqual(targetDisplay, "physical:5")
+                    XCTAssertFalse(fit)
+                } else {
+                    XCTFail("Expected .moveWindowToDisplay for \(name)")
+                }
+
+            case "rtc_media_capabilities_default_adaptive":
+                if case let .rtcMediaCapabilities(version, maxDatagram, fecSchemes, adaptive) = decodedClient {
+                    XCTAssertEqual(version, 1)
+                    XCTAssertEqual(maxDatagram, 1080)
+                    XCTAssertEqual(fecSchemes, 3)
+                    XCTAssertTrue(adaptive)
+                } else {
+                    XCTFail("Expected client .rtcMediaCapabilities for \(name)")
+                }
+                XCTAssertEqual(
+                    decodedHost,
+                    .rtcMediaCapabilities(
+                        version: 1,
+                        maxDatagramBytes: 1080,
+                        fecSchemes: 3,
+                        adaptiveEnabled: true
+                    )
+                )
+                if let legacy {
+                    let legacyData = Data(legacy.utf8)
+                    if case let .rtcMediaCapabilities(v, maxD, fec, adaptive) = ProtocolCodec.decodeControl(legacyData) {
+                        XCTAssertEqual(v, 1)
+                        XCTAssertEqual(maxD, 1080)
+                        XCTAssertEqual(fec, 3)
+                        XCTAssertTrue(adaptive, "Omitted adaptive_enabled must default to true")
+                    } else {
+                        XCTFail("Expected legacy client .rtcMediaCapabilities for \(name)")
+                    }
+                    XCTAssertEqual(
+                        ProtocolCodec.decodeHostControl(legacyData),
+                        .rtcMediaCapabilities(
+                            version: 1,
+                            maxDatagramBytes: 1080,
+                            fecSchemes: 3,
+                            adaptiveEnabled: true
+                        )
+                    )
+                }
+
+            case "rtc_media_capabilities_disabled":
+                if case let .rtcMediaCapabilities(version, maxDatagram, fecSchemes, adaptive) = decodedClient {
+                    XCTAssertEqual(version, 1)
+                    XCTAssertEqual(maxDatagram, 1080)
+                    XCTAssertEqual(fecSchemes, 1)
+                    XCTAssertFalse(adaptive)
+                } else {
+                    XCTFail("Expected client .rtcMediaCapabilities for \(name)")
+                }
+                XCTAssertEqual(
+                    decodedHost,
+                    .rtcMediaCapabilities(
+                        version: 1,
+                        maxDatagramBytes: 1080,
+                        fecSchemes: 1,
+                        adaptiveEnabled: false
+                    )
+                )
+
             default:
                 break
             }
         }
         XCTAssertEqual(verifiedVectors, vectors.count, "Every vector in golden_control_vectors.json must be decoded with zero silent skips")
-        XCTAssertEqual(seenDiscriminants, Set(0...46), "All 47 ControlMessage discriminants (0..=46) must be verified")
+        XCTAssertEqual(seenDiscriminants, Set(0...59), "All 60 ControlMessage discriminants (0..=59) must be verified")
+
+        let rtcCapsData = try XCTUnwrap(ProtocolCodec.rtcMediaCapabilitiesJSON(
+            version: 1,
+            maxDatagramBytes: 1080,
+            fecSchemes: 3,
+            adaptiveEnabled: true
+        ))
+        if case let .rtcMediaCapabilities(v, maxD, fec, adaptive) = ProtocolCodec.decodeControl(rtcCapsData) {
+            XCTAssertEqual(v, 1)
+            XCTAssertEqual(maxD, 1080)
+            XCTAssertEqual(fec, 3)
+            XCTAssertTrue(adaptive)
+        } else {
+            XCTFail("Expected rtcMediaCapabilitiesJSON client decode roundtrip")
+        }
+        XCTAssertEqual(
+            ProtocolCodec.decodeHostControl(rtcCapsData),
+            .rtcMediaCapabilities(version: 1, maxDatagramBytes: 1080, fecSchemes: 3, adaptiveEnabled: true)
+        )
 
         let reqRoundtripData = try XCTUnwrap(ProtocolCodec.displayThumbnailsRequestJSON(maxWidth: 384, maxHeight: 240))
         if case let .displayThumbnailsRequest(maxW, maxH) = ProtocolCodec.decodeControl(reqRoundtripData) {
@@ -6492,9 +6893,9 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {
-        // 1. defaultVersion & defaultBuild synced to "0.7.5" / "27"
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.7.5")
-        XCTAssertEqual(VelaUpdater.defaultBuild, "27")
+        // 1. defaultVersion & defaultBuild synced to "0.8.0" / "38"
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.0")
+        XCTAssertEqual(VelaUpdater.defaultBuild, "38")
 
         // 2. github.com pinned to /surfire/vela/releases/ in isAllowedDownloadURL
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-macos-arm64.zip")!))
@@ -6717,6 +7118,57 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(0.0), 0)
         XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(0.25), 1)
         XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(-0.25), -1)
+
+        // Causal sequence & typing-hide coordinate preservation
+        XCTAssertTrue(CursorOverlayTracker.isNewerInputSeq(1, than: 0))
+        XCTAssertTrue(CursorOverlayTracker.isNewerInputSeq(2, than: 1))
+        XCTAssertTrue(CursorOverlayTracker.isNewerInputSeq(1, than: UInt16.max))
+        XCTAssertFalse(CursorOverlayTracker.isNewerInputSeq(0, than: 10))
+        XCTAssertFalse(CursorOverlayTracker.isNewerInputSeq(10, than: 10))
+        XCTAssertFalse(CursorOverlayTracker.isNewerInputSeq(9, than: 10))
+
+        let bounds = CGRect(x: 100, y: 200, width: 500, height: 1000)
+        // Prefers pendingSyntheticPoint while WindowServer IPC is still committing (<40ms)
+        let pendingState = CursorOverlayTracker.resolvePolledCursorState(
+            liveLocation: CGPoint(x: 150, y: 300),
+            bounds: bounds,
+            pendingSyntheticPoint: CGPoint(x: 350, y: 700),
+            elapsedSinceSyntheticNs: 5_000_000
+        )
+        XCTAssertTrue(pendingState.inBounds)
+        XCTAssertEqual(pendingState.xNorm, 0.5, accuracy: 0.001)
+        XCTAssertEqual(pendingState.yNorm, 0.5, accuracy: 0.001)
+        XCTAssertFalse(pendingState.clearPending)
+
+        // After 40ms grace, clears pending and adopts live system cursor
+        let settledState = CursorOverlayTracker.resolvePolledCursorState(
+            liveLocation: CGPoint(x: 200, y: 1050),
+            bounds: bounds,
+            pendingSyntheticPoint: CGPoint(x: 350, y: 700),
+            elapsedSinceSyntheticNs: 45_000_000
+        )
+        XCTAssertTrue(settledState.inBounds)
+        XCTAssertEqual(settledState.xNorm, 0.2, accuracy: 0.001)
+        XCTAssertEqual(settledState.yNorm, 0.85, accuracy: 0.001)
+        XCTAssertTrue(settledState.clearPending)
+
+        // VelaDecodedCursorUpdate decodes 0xAC meta word (inBounds + inputEchoSeq) when has_image == 0
+        var metaPacket = Data(repeating: 0, count: 30)
+        metaPacket[0] = 0 // visible = false (typing hidden)
+        metaPacket[1] = 0 // hasImage = false
+        let xBits = Float(0.35).bitPattern.bigEndian
+        let yBits = Float(0.86).bitPattern.bigEndian
+        withUnsafeBytes(of: xBits) { metaPacket.replaceSubrange(10..<14, with: $0) }
+        withUnsafeBytes(of: yBits) { metaPacket.replaceSubrange(14..<18, with: $0) }
+        let metaWord: UInt32 = (0xAC00_0000 | (0x03 << 16) | 1234).bigEndian
+        withUnsafeBytes(of: metaWord) { metaPacket.replaceSubrange(26..<30, with: $0) }
+        let decodedMeta = VelaDecodedCursorUpdate.decode(metaPacket)
+        XCTAssertNotNil(decodedMeta)
+        XCTAssertFalse(decodedMeta!.visible)
+        XCTAssertTrue(decodedMeta!.inBounds)
+        XCTAssertEqual(decodedMeta!.inputEchoSeq, 1234)
+        XCTAssertEqual(decodedMeta!.xNorm, 0.35, accuracy: 0.001)
+        XCTAssertEqual(decodedMeta!.yNorm, 0.86, accuracy: 0.001)
         XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(12.6), 13)
         XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(-7.4), -7)
 
@@ -7841,5 +8293,136 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(counter.snapshot().q, 1)
         XCTAssertEqual(counter.snapshot().ins, 0, "Must never invoke AX insert when focused element belongs to selfPid")
         XCTAssertEqual(counter.snapshot().cg, 2)
+    }
+
+    func testV08AxTreePoliciesSnapshotDimsAndPermissionTierGate() throws {
+        // 1. Secure password field predicate (hard zero-read OS invariant)
+        XCTAssertTrue(AxTreeSnapshotEngine.isSecureElement(role: "AXSecureTextField", subrole: ""))
+        XCTAssertTrue(AxTreeSnapshotEngine.isSecureElement(role: "AXTextField", subrole: "AXSecureTextField"))
+        XCTAssertTrue(AxTreeSnapshotEngine.isSecureElement(role: "AXTextField", subrole: "AXPasswordField"))
+        XCTAssertFalse(AxTreeSnapshotEngine.isSecureElement(role: "AXTextField", subrole: "AXSearchField"))
+        XCTAssertFalse(AxTreeSnapshotEngine.isSecureElement(role: "AXButton", subrole: ""))
+
+        // 2. Snapshot-bound element token formatting & parsing
+        let tok = AxTreeSnapshotEngine.formatToken(generation: 0x0000_002a, index: 13)
+        XCTAssertEqual(tok, "s0000002a:13")
+        let parsed = try XCTUnwrap(AxTreeSnapshotEngine.parseToken(tok))
+        XCTAssertEqual(parsed.generation, 42)
+        XCTAssertEqual(parsed.index, 13)
+        XCTAssertNil(AxTreeSnapshotEngine.parseToken("s00000000:0"))
+        XCTAssertNil(AxTreeSnapshotEngine.parseToken("bad:1"))
+        XCTAssertNil(AxTreeSnapshotEngine.parseToken("s123:0"))
+
+        // 3. Hard depth/node bounds clamping
+        let defaultLimits = AxTreeSnapshotEngine.clampLimits(maxDepth: 0, maxNodes: 0)
+        XCTAssertEqual(defaultLimits.depth, 5)
+        XCTAssertEqual(defaultLimits.nodes, 120)
+        let cappedLimits = AxTreeSnapshotEngine.clampLimits(maxDepth: 99, maxNodes: 9999)
+        XCTAssertEqual(cappedLimits.depth, 6)
+        XCTAssertEqual(cappedLimits.nodes, 150)
+
+        // 4. Rect normalization clamping
+        let container = CGRect(x: 100, y: 200, width: 1000, height: 500)
+        let rect = CGRect(x: 350, y: 300, width: 250, height: 100)
+        let norm = AxTreeSnapshotEngine.normalizeRect(rect, in: container)
+        XCTAssertEqual(norm[0], 0.25, accuracy: 0.0001)
+        XCTAssertEqual(norm[1], 0.20, accuracy: 0.0001)
+        XCTAssertEqual(norm[2], 0.25, accuracy: 0.0001)
+        XCTAssertEqual(norm[3], 0.20, accuracy: 0.0001)
+
+        // 5. Snapshot dimension calculation (even, clamped <= 3840)
+        let dims1280 = CapturePipeline.computeSnapshotDimensions(sourceWidth: 3008, sourceHeight: 1692, maxWidth: 1280)
+        XCTAssertEqual(dims1280.width, 1280)
+        XCTAssertEqual(dims1280.height % 2, 0)
+        XCTAssertEqual(dims1280.height, 720)
+        let dimsNative = CapturePipeline.computeSnapshotDimensions(sourceWidth: 6016, sourceHeight: 3384, maxWidth: 0)
+        XCTAssertEqual(dimsNative.width, 3840)
+
+        // 6. Secure field value/actions scrubbed even if passed into ProtocolCodec encoder
+        let dirtySecure = VelaAxElementNode(
+            token: "s00000001:0",
+            role: "AXTextField",
+            subrole: "AXSecureTextField",
+            name: "Password",
+            value: "SHOULD_NEVER_LEAK",
+            rectNorm: [0.1, 0.2, 0.3, 0.05],
+            actions: ["AXPress"],
+            enabled: true,
+            focused: true,
+            isSecure: true
+        )
+        let encodedTree = try XCTUnwrap(ProtocolCodec.axTreeResponseJSON(
+            requestId: 1,
+            generation: 1,
+            windowId: 42,
+            truncated: false,
+            elapsedMs: 12,
+            elements: [dirtySecure]
+        ))
+        if case let .axTreeResponse(_, _, _, _, _, elems) = ProtocolCodec.decodeHostControl(encodedTree) {
+            XCTAssertEqual(elems.count, 1)
+            XCTAssertTrue(elems[0].isSecure)
+            XCTAssertEqual(elems[0].value, "")
+            XCTAssertTrue(elems[0].actions.isEmpty)
+        } else {
+            XCTFail("Expected .axTreeResponse roundtrip")
+        }
+
+        // 7. Host permission tier enforcement matrix
+        let clickMsg = IncomingControl.pointerButton(xNorm: 0.5, yNorm: 0.5, button: .left, down: true, useCurrentPos: false)
+        let snapMsg = IncomingControl.snapshotRequest(requestId: 1, displayId: "primary", windowId: nil, maxWidth: 1280, format: .png)
+        let switchPrimary = IncomingControl.displayTargetControl(target: "primary")
+        let switchVirtual = IncomingControl.displayTargetControl(target: "virtual")
+        let borrowMsg = IncomingControl.confirmFocusBorrow(xNorm: 0.5, yNorm: 0.5, button: .left)
+
+        // ObserveOnly allows snapshots, denies clicks & target switching
+        XCTAssertNil(HostSessionController.checkPermissionTier(.observeOnly, for: snapMsg, activeDisplayTargetId: "primary"))
+        XCTAssertNotNil(HostSessionController.checkPermissionTier(.observeOnly, for: clickMsg, activeDisplayTargetId: "virtual"))
+        XCTAssertNotNil(HostSessionController.checkPermissionTier(.observeOnly, for: switchVirtual, activeDisplayTargetId: "virtual"))
+
+        // VirtualOnly allows virtual clicks & switching to virtual, denies primary clicks / primary switch / borrow
+        XCTAssertNil(HostSessionController.checkPermissionTier(.virtualOnly, for: snapMsg, activeDisplayTargetId: "primary"))
+        XCTAssertNil(HostSessionController.checkPermissionTier(.virtualOnly, for: clickMsg, activeDisplayTargetId: "virtual"))
+        XCTAssertNil(HostSessionController.checkPermissionTier(.virtualOnly, for: switchVirtual, activeDisplayTargetId: "primary"))
+        XCTAssertNotNil(HostSessionController.checkPermissionTier(.virtualOnly, for: clickMsg, activeDisplayTargetId: "primary"))
+        XCTAssertNotNil(HostSessionController.checkPermissionTier(.virtualOnly, for: switchPrimary, activeDisplayTargetId: "virtual"))
+        XCTAssertNotNil(HostSessionController.checkPermissionTier(.virtualOnly, for: borrowMsg, activeDisplayTargetId: "virtual"))
+
+        // FullControl allows all
+        XCTAssertNil(HostSessionController.checkPermissionTier(.fullControl, for: clickMsg, activeDisplayTargetId: "primary"))
+        XCTAssertNil(HostSessionController.checkPermissionTier(.fullControl, for: borrowMsg, activeDisplayTargetId: "primary"))
+
+        // 8. Phase 2 GuideOverlay allowed in ObserveOnly + JSON roundtrip
+        let guideAnn = VelaGuideAnnotation(
+            kind: .highlight,
+            x1000: 150,
+            y1000: 250,
+            w1000: 300,
+            h1000: 90,
+            label: "Click Export",
+            ttlMs: 4000
+        )
+        let guideMsg = IncomingControl.guideOverlay(annotations: [guideAnn], clear: false)
+        XCTAssertNil(HostSessionController.checkPermissionTier(.observeOnly, for: guideMsg, activeDisplayTargetId: "primary"))
+        let guideData = try XCTUnwrap(ProtocolCodec.guideOverlayJSON([guideAnn], clear: false))
+        if case let .guideOverlay(decodedAnns, decodedClear) = ProtocolCodec.decodeControl(guideData) {
+            XCTAssertFalse(decodedClear)
+            XCTAssertEqual(decodedAnns, [guideAnn])
+        } else {
+            XCTFail("Expected .guideOverlay roundtrip")
+        }
+
+        // 9. Phase 2 Double-Esc emergency stop state machine
+        var esc = DoubleEscDetector(windowSeconds: 0.45)
+        XCTAssertFalse(esc.recordKeyDown(keyCode: DoubleEscDetector.escapeKeyCode, at: 10.0))
+        XCTAssertTrue(esc.recordKeyDown(keyCode: DoubleEscDetector.escapeKeyCode, at: 10.30))
+        // Immediately resets so 3rd Esc does not double-trigger
+        XCTAssertFalse(esc.recordKeyDown(keyCode: DoubleEscDetector.escapeKeyCode, at: 10.45))
+        // Non-Esc key clears armed state
+        XCTAssertFalse(esc.recordKeyDown(keyCode: 36, at: 10.50))
+        XCTAssertFalse(esc.recordKeyDown(keyCode: DoubleEscDetector.escapeKeyCode, at: 10.60))
+        // Outside window does not trigger, inside window triggers
+        XCTAssertFalse(esc.recordKeyDown(keyCode: DoubleEscDetector.escapeKeyCode, at: 11.20))
+        XCTAssertTrue(esc.recordKeyDown(keyCode: DoubleEscDetector.escapeKeyCode, at: 11.64))
     }
 }

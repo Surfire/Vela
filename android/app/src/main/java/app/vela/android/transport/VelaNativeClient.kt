@@ -49,6 +49,7 @@ interface VelaNativeCallback {
     ) {}
     fun onCursorUpdate(
         visible: Boolean,
+        inBounds: Boolean,
         hotX: Int,
         hotY: Int,
         width: Int,
@@ -56,6 +57,7 @@ interface VelaNativeCallback {
         xNorm: Float,
         yNorm: Float,
         shapeHash: Long,
+        inputEchoSeq: Int,
         pngBytes: ByteArray?
     ) {}
     /** Additive Wave 1 NDK Zero-GC first-frame notification. */
@@ -321,6 +323,7 @@ class VelaNativeClient internal constructor(
             }
             override fun onCursorUpdate(
                 visible: Boolean,
+                inBounds: Boolean,
                 hotX: Int,
                 hotY: Int,
                 width: Int,
@@ -328,10 +331,12 @@ class VelaNativeClient internal constructor(
                 xNorm: Float,
                 yNorm: Float,
                 shapeHash: Long,
+                inputEchoSeq: Int,
                 pngBytes: ByteArray?
             ) = dispatchOrBuffer {
                 callback.onCursorUpdate(
                     visible,
+                    inBounds,
                     hotX,
                     hotY,
                     width,
@@ -339,6 +344,7 @@ class VelaNativeClient internal constructor(
                     xNorm,
                     yNorm,
                     shapeHash,
+                    inputEchoSeq,
                     pngBytes
                 )
             }
@@ -528,14 +534,14 @@ class VelaNativeClient internal constructor(
         bridge.sendFastInput(h, op, flags, aux, f0, f1, f2, f3, f4)
     }
 
-    fun sendFastPointerMove(xNorm: Float, yNorm: Float) {
-        if (!sendFastInput(FAST_INPUT_OP_POINTER_MOVE, 0, 0, xNorm, yNorm, 0f, 0f, 0f)) {
+    fun sendFastPointerMove(xNorm: Float, yNorm: Float, inputSeq: Int = 0) {
+        if (!sendFastInput(FAST_INPUT_OP_POINTER_MOVE, 0, inputSeq and 0xFFFF, xNorm, yNorm, 0f, 0f, 0f)) {
             sendPointerMove(xNorm, yNorm)
         }
     }
 
-    fun sendFastPointerDelta(dx: Float, dy: Float) {
-        if (!sendFastInput(FAST_INPUT_OP_POINTER_DELTA, 0, 0, dx, dy, 0f, 0f, 0f)) {
+    fun sendFastPointerDelta(dx: Float, dy: Float, inputSeq: Int = 0) {
+        if (!sendFastInput(FAST_INPUT_OP_POINTER_DELTA, 0, inputSeq and 0xFFFF, dx, dy, 0f, 0f, 0f)) {
             sendPointerDelta(dx, dy)
         }
     }
@@ -558,9 +564,10 @@ class VelaNativeClient internal constructor(
         pressure: Float,
         tiltX: Float,
         tiltY: Float,
-        flags: Int
+        flags: Int,
+        inputSeq: Int = 0
     ) {
-        if (!sendFastInput(FAST_INPUT_OP_STYLUS, flags, 0, xNorm, yNorm, pressure, tiltX, tiltY)) {
+        if (!sendFastInput(FAST_INPUT_OP_STYLUS, flags, inputSeq and 0xFFFF, xNorm, yNorm, pressure, tiltX, tiltY)) {
             sendPointerMove(xNorm, yNorm)
         }
     }
@@ -981,6 +988,44 @@ class VelaNativeClient internal constructor(
                 JSONObject().put("ts_us", tsUs.coerceAtLeast(0L))
             ).toString()
         )
+
+    fun sendLiveSessionControl(
+        active: Boolean,
+        provider: String? = null,
+        ttsModel: String? = null,
+        controlMode: String? = null,
+        textInput: String? = null,
+        bargeIn: Boolean = false,
+        confirmToken: String? = null,
+        followAgentDisplay: Boolean? = null
+    ): Boolean {
+        val body = JSONObject().apply {
+            put("active", active)
+            put("provider", provider?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            put("tts_model", ttsModel?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            put("control_mode", controlMode?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            put("text_input", textInput?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            put("barge_in", bargeIn)
+            put("confirm_token", confirmToken?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            put("follow_agent_display", followAgentDisplay ?: JSONObject.NULL)
+        }
+        return sendControlJson(JSONObject().put("LiveSessionControl", body).toString())
+    }
+
+    fun sendRtcMediaCapabilities(
+        version: Int = 1,
+        maxDatagramBytes: Int = 1080,
+        fecSchemes: Int = 3,
+        adaptiveEnabled: Boolean = true
+    ): Boolean {
+        val body = JSONObject().apply {
+            put("version", version.coerceIn(0, 65535))
+            put("max_datagram_bytes", maxDatagramBytes.coerceIn(0, 65535))
+            put("fec_schemes", fecSchemes.coerceIn(0, 255))
+            put("adaptive_enabled", adaptiveEnabled)
+        }
+        return sendControlJson(JSONObject().put("RtcMediaCapabilities", body).toString())
+    }
 
     fun sendDisconnect() = sendControlJson("\"Disconnect\"")
 

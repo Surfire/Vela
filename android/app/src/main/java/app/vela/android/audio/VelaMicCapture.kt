@@ -11,6 +11,7 @@ import android.os.Process
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -134,23 +135,36 @@ internal object AndroidMicCaptureBackend : MicCaptureBackend {
                     } catch (_: Throwable) {
                         null
                     }
+                    val started = AtomicBoolean(false)
+                    val stopped = AtomicBoolean(false)
+                    val released = AtomicBoolean(false)
                     return object : MicAudioInput {
-                        override fun startRecording() = rec.startRecording()
+                        override fun startRecording() {
+                            if (released.get() || stopped.get()) return
+                            if (started.compareAndSet(false, true)) {
+                                rec.startRecording()
+                            }
+                        }
                         override fun read(buffer: ByteArray, offset: Int, size: Int): Int =
                             rec.read(buffer, offset, size)
                         override fun stop() {
-                            try {
-                                rec.stop()
-                            } catch (_: Throwable) {
+                            if (stopped.compareAndSet(false, true) && started.get()) {
+                                try {
+                                    rec.stop()
+                                } catch (_: Throwable) {
+                                }
                             }
                         }
                         override fun release() {
-                            try {
-                                aec?.release()
-                            } catch (_: Throwable) {
+                            if (!released.compareAndSet(false, true)) return
+                            if (stopped.compareAndSet(false, true) && started.get()) {
+                                try {
+                                    rec.stop()
+                                } catch (_: Throwable) {
+                                }
                             }
                             try {
-                                rec.stop()
+                                aec?.release()
                             } catch (_: Throwable) {
                             }
                             try {
@@ -248,6 +262,63 @@ internal object AndroidMicCaptureBackend : MicCaptureBackend {
 
     private const val CODEC_INPUT_TIMEOUT_US: Long = 5_000L
     private const val CODEC_OUTPUT_TIMEOUT_US: Long = 2_000L
+}
+
+/**
+ * Idempotent lifecycle wrapper guaranteeing `delegate.stop()` and `delegate.release()` each
+ * execute at most ONCE across concurrent UI teardown (`VelaMicCapture.stop()`) and worker `finally`.
+ */
+internal class IdempotentMicAudioInput(
+    private val delegate: MicAudioInput
+) : MicAudioInput {
+    private val state = AtomicInteger(STATE_INIT)
+
+    override fun startRecording() {
+        if (state.compareAndSet(STATE_INIT, STATE_RECORDING)) {
+            delegate.startRecording()
+        }
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, size: Int): Int =
+        delegate.read(buffer, offset, size)
+
+    override fun stop() {
+        while (true) {
+            when (val cur = state.get()) {
+                STATE_RECORDING -> {
+                    if (state.compareAndSet(STATE_RECORDING, STATE_STOPPED)) {
+                        delegate.stop()
+                        return
+                    }
+                }
+                STATE_INIT -> {
+                    if (state.compareAndSet(STATE_INIT, STATE_STOPPED)) {
+                        return
+                    }
+                }
+                else -> return
+            }
+        }
+    }
+
+    override fun release() {
+        val prev = state.getAndSet(STATE_RELEASED)
+        if (prev == STATE_RELEASED) return
+        if (prev == STATE_RECORDING) {
+            try {
+                delegate.stop()
+            } catch (_: Throwable) {
+            }
+        }
+        delegate.release()
+    }
+
+    private companion object {
+        const val STATE_INIT = 0
+        const val STATE_RECORDING = 1
+        const val STATE_STOPPED = 2
+        const val STATE_RELEASED = 3
+    }
 }
 
 /**
@@ -358,11 +429,12 @@ class VelaMicCapture internal constructor(
 
         try {
             if (!isGenerationActive(myGeneration)) return
-            recorder = backend.createAudioInput(sampleRate)
-            if (recorder == null) {
+            val rawRecorder = backend.createAudioInput(sampleRate)
+            if (rawRecorder == null) {
                 errorMsg = "无法初始化麦克风录音"
                 return
             }
+            recorder = IdempotentMicAudioInput(rawRecorder)
             synchronized(lock) {
                 if (!isGenerationActive(myGeneration)) {
                     return

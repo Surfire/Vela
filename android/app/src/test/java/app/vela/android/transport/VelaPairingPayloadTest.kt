@@ -218,4 +218,27 @@ class VelaPairingPayloadTest {
         assertNull(VelaPairingPayload.parse("""{"host":"Mac","port":47890,"ips":["192.168.1.10"],"p2p":"bad id"}"""))
         assertNull(VelaPairingPayload.parse("""{"host":"Mac","port":47890,"ips":["192.168.1.10"],"pairing_token":"bad tok"}"""))
     }
+
+    @Test
+    fun parsesOptionalGlobalIpv6FromCompactQrAndCanonicalIps() {
+        val compact = """{"v":1,"name":"M4 Mac","lan":"192.168.1.42","ts":"100.64.12.34","ipv6":"240e:390:1234::42","port":47890,"fp":"$validFpLower"}"""
+        val parsed = VelaPairingPayload.parse(compact)
+        assertNotNull(parsed)
+        assertEquals("240e:390:1234::42", parsed!!.ipv6Ip)
+        assertEquals("192.168.1.42", parsed.lanIp)
+        assertEquals("100.64.12.34", parsed.tailscaleIp)
+
+        val canonicalWithV6 = """{"host":"Studio","port":47890,"fp":"$validFpLower","ips":["192.168.1.42","240e:390:1234::99","100.64.12.34"]}"""
+        val parsedCanonical = VelaPairingPayload.parse(canonicalWithV6)
+        assertNotNull(parsedCanonical)
+        assertEquals("192.168.1.42", parsedCanonical!!.lanIp)
+        assertEquals("240e:390:1234::99", parsedCanonical.ipv6Ip)
+        assertEquals("100.64.12.34", parsedCanonical.tailscaleIp)
+
+        // IPv6-only QR payload succeeds; whitespace in ipv6 fails closed
+        val v6Only = VelaPairingPayload.parse("""{"v":1,"name":"RemoteMac","ipv6":"240e:390::7","port":47890}""")
+        assertNotNull(v6Only)
+        assertEquals("240e:390::7", v6Only!!.ipv6Ip)
+        assertNull(VelaPairingPayload.parse("""{"v":1,"name":"RemoteMac","ipv6":"240e:390::7 ","port":47890}"""))
+    }
 }

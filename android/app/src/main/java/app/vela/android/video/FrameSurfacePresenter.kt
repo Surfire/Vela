@@ -546,17 +546,52 @@ internal class VideoDecodeRouteState<S : Any> {
     var activeSurface: S? = null
         private set
 
+    @Volatile
+    var boundHostId: String? = null
+        private set
+
+    @Volatile
+    var boundGeneration: Int? = null
+        private set
+
+    /**
+     * Returns `true` ONLY when NDK currently holds [surface] for the exact `(hostId, generation)`
+     * connection lease. Any generation bump or host switch invalidates the lease immediately.
+     */
     @Synchronized
-    fun onSurfaceAvailable(surface: S, tryAttachNdk: Boolean, attachNdk: (S) -> Boolean): Boolean {
-        if (tryAttachNdk && ndkActive && activeSurface === surface) {
+    fun isBoundTo(surface: S?, hostId: String?, generation: Int?): Boolean =
+        surface != null &&
+            ndkActive &&
+            activeSurface === surface &&
+            boundHostId == hostId &&
+            boundGeneration == generation
+
+    @Synchronized
+    fun onSurfaceAvailable(
+        surface: S,
+        tryAttachNdk: Boolean,
+        hostId: String? = null,
+        generation: Int? = null,
+        attachNdk: (S) -> Boolean
+    ): Boolean {
+        if (tryAttachNdk &&
+            ndkActive &&
+            activeSurface === surface &&
+            boundHostId == hostId &&
+            boundGeneration == generation
+        ) {
             return true
         }
         activeSurface = surface
         if (tryAttachNdk && attachNdk(surface)) {
             ndkActive = true
+            boundHostId = hostId
+            boundGeneration = generation
             return true
         }
         ndkActive = false
+        boundHostId = null
+        boundGeneration = null
         return false
     }
 
@@ -565,6 +600,8 @@ internal class VideoDecodeRouteState<S : Any> {
         activeSurface = null
         val wasNdk = ndkActive
         ndkActive = false
+        boundHostId = null
+        boundGeneration = null
         return wasNdk
     }
 
@@ -572,6 +609,8 @@ internal class VideoDecodeRouteState<S : Any> {
     fun onDisconnected(): Boolean {
         val wasNdk = ndkActive
         ndkActive = false
+        boundHostId = null
+        boundGeneration = null
         return wasNdk
     }
 
@@ -581,26 +620,37 @@ internal class VideoDecodeRouteState<S : Any> {
             return VideoFallbackAction(shouldDetachNdk = false, surfaceToReattachToKotlin = null)
         }
         ndkActive = false
+        boundHostId = null
+        boundGeneration = null
         val surf = activeSurface?.takeIf(isSurfaceValid)
         return VideoFallbackAction(shouldDetachNdk = true, surfaceToReattachToKotlin = surf)
     }
 
     /**
-     * Atomically transitions [ndkActive] across a host switch so Tokio `onSlotVideoFrame`
-     * callbacks cannot observe an intermediate `ndkActive == false` window while the incoming
-     * slot has already attached the NDK surface and resumed video.
+     * Atomically transitions [ndkActive] and the `(boundHostId, boundGeneration)` lease across a
+     * host switch so Tokio `onSlotVideoFrame` callbacks cannot observe an intermediate
+     * `ndkActive == false` window while the incoming slot has already attached the NDK surface and
+     * resumed video.
      */
     @Synchronized
     fun <R> withHostSwitchTransition(
         surface: S?,
         isSurfaceValid: (S) -> Boolean,
+        resolveBinding: ((R) -> Pair<String?, Int?>)? = null,
         performSwitch: () -> Pair<R, Boolean>
     ): R {
         ndkActive = false
+        boundHostId = null
+        boundGeneration = null
         val (result, attachedNdk) = performSwitch()
         if (surface != null && isSurfaceValid(surface)) {
             activeSurface = surface
             ndkActive = attachedNdk
+            if (attachedNdk && resolveBinding != null) {
+                val (hostId, generation) = resolveBinding(result)
+                boundHostId = hostId
+                boundGeneration = generation
+            }
         } else {
             ndkActive = false
         }
@@ -796,6 +846,7 @@ class FrameSurfacePresenter(
     private var codecSessionId: Long = 0L
     private var configuredKey: VideoCodecConfigKey? = null
     private val continuityGate = KotlinVideoContinuityGate()
+    private val playoutPacer = AdaptivePlayoutPacer()
     private val videoSizeLock = Any()
     private var lastReportedVideoWidth = 0
     private var lastReportedVideoHeight = 0
@@ -1386,7 +1437,21 @@ class FrameSurfacePresenter(
                                     try {
                                         val shouldRender = info.size > 0 &&
                                             (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
-                                        activeCodec.releaseOutputBuffer(index, shouldRender)
+                                        if (shouldRender) {
+                                            val targetIntervalNs = (1_000_000_000.0 / targetRefreshHz.coerceIn(60f, 120f)).toLong()
+                                            val renderTsNs = playoutPacer.computeRenderTimestampNs(
+                                                System.nanoTime(),
+                                                info.presentationTimeUs,
+                                                targetIntervalNs
+                                            )
+                                            if (renderTsNs != null) {
+                                                activeCodec.releaseOutputBuffer(index, renderTsNs)
+                                            } else {
+                                                activeCodec.releaseOutputBuffer(index, true)
+                                            }
+                                        } else {
+                                            activeCodec.releaseOutputBuffer(index, false)
+                                        }
                                         if (shouldRender) {
                                             val meta = consumeInFlightMetaLocked(info.presentationTimeUs)
                                             val cfg = configuredKey
@@ -1528,6 +1593,7 @@ class FrameSurfacePresenter(
         pendingFrames.clear()
         availableInputIndices.clear()
         continuityGate.reset()
+        playoutPacer.reset()
         inFlightFrames.clear()
         try {
             codec?.stop()

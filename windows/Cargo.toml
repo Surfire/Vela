@@ -2,9 +2,9 @@
 
 [package]
 name = "vela-win"
-version = "0.7.5"
+version = "0.8.0"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 authors = ["Surfire"]
 description = "Native Windows 10/11 Host for Vela remote desktop (QUIC Stream-per-Frame + WGC + Media Foundation + WASAPI + WebView2)"
 

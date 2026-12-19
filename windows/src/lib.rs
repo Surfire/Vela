@@ -4,6 +4,7 @@
 //! Native Win32/WGC/MediaFoundation/WASAPI/WebView2 backends are gated behind `#[cfg(windows)]`.
 
 pub mod audio;
+pub mod ax_tree;
 pub mod capture;
 pub mod clipboard;
 pub mod config;

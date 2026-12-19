@@ -13,6 +13,7 @@ private func _velaCGSCurrentCursorSeed() -> Int32
 /// Snapshot of the macOS system cursor ready for binary `CursorUpdate` emission.
 public struct VelaCursorUpdate: Sendable, Equatable {
     public let visible: Bool
+    public let inBounds: Bool
     public let hotX: UInt16
     public let hotY: UInt16
     public let width: UInt16
@@ -20,6 +21,7 @@ public struct VelaCursorUpdate: Sendable, Equatable {
     public let xNorm: Float
     public let yNorm: Float
     public let shapeHash: UInt64
+    public let inputEchoSeq: UInt16
     /// Populated ONLY when `shapeHash` changed since the last emission; empty otherwise (30-byte update).
     public let pngBytes: Data
 
@@ -32,9 +34,12 @@ public struct VelaCursorUpdate: Sendable, Equatable {
         xNorm: Float,
         yNorm: Float,
         shapeHash: UInt64,
-        pngBytes: Data
+        pngBytes: Data,
+        inBounds: Bool? = nil,
+        inputEchoSeq: UInt16 = 0
     ) {
         self.visible = visible
+        self.inBounds = inBounds ?? visible
         self.hotX = hotX
         self.hotY = hotY
         self.width = width
@@ -42,6 +47,7 @@ public struct VelaCursorUpdate: Sendable, Equatable {
         self.xNorm = xNorm
         self.yNorm = yNorm
         self.shapeHash = shapeHash
+        self.inputEchoSeq = inputEchoSeq
         self.pngBytes = pngBytes
     }
 }
@@ -207,10 +213,51 @@ public final class CursorOverlayTracker: @unchecked Sendable {
     public static let maxCursorDimension: Int = 64
     private static let activePollIntervalNs: UInt64 = 8_333_333 // ~120Hz (8.33ms)
     private static let idlePollIntervalNs: UInt64 = 100_000_000 // 10Hz idle backoff
+    private static let reliableSettleIdleTicks: Int = 3 // ~25ms after motion settles -> 1 reliable 0x06 anchor
     private static let idleBackoffThresholdTicks: Int = 30 // ~250ms without motion
+    private static let syntheticEchoGraceNs: UInt64 = 40_000_000 // 40ms grace while WindowServer commits CGEvent.post
     /// Keep publishing authoritative cursor coordinates for 2s after active remote pointer motion
     /// even if macOS temporarily keeps `CGCursorIsVisible() == 0` after keyboard input (`setHiddenUntilMouseMoves`).
     public static let remoteMotionVisibilityGraceNs: UInt64 = 2_000_000_000
+
+    /// Wrapping 16-bit sequence check ignoring `0` (used for causal `FastInput.aux` echoes).
+    public static func isNewerInputSeq(_ candidate: UInt16, than current: UInt16) -> Bool {
+        guard candidate != 0 else { return false }
+        guard current != 0 else { return true }
+        let diff = candidate &- current
+        return diff != 0 && diff < 32_768
+    }
+
+    /// Resolves effective cursor coordinates for polling: prefers an in-bounds `pendingSyntheticPoint`
+    /// while WindowServer is still asynchronously committing `CGEvent.post`, and always computes
+    /// real normalized coordinates whenever the point is inside `bounds` (even if `visible == false`).
+    public static func resolvePolledCursorState(
+        liveLocation: CGPoint,
+        bounds: CGRect,
+        pendingSyntheticPoint: CGPoint?,
+        elapsedSinceSyntheticNs: UInt64?
+    ) -> (inBounds: Bool, xNorm: Float, yNorm: Float, clearPending: Bool) {
+        guard bounds.width > 0, bounds.height > 0 else {
+            return (false, 0, 0, true)
+        }
+        let keepSynthetic: Bool
+        if let pt = pendingSyntheticPoint,
+           bounds.contains(pt),
+           let elapsed = elapsedSinceSyntheticNs,
+           elapsed < syntheticEchoGraceNs {
+            keepSynthetic = true
+        } else {
+            keepSynthetic = false
+        }
+        let chosen = keepSynthetic ? pendingSyntheticPoint! : liveLocation
+        let inBounds = bounds.contains(chosen)
+        if inBounds {
+            let xNorm = Float(max(0.0, min(1.0, (chosen.x - bounds.minX) / bounds.width)))
+            let yNorm = Float(max(0.0, min(1.0, (chosen.y - bounds.minY) / bounds.height)))
+            return (true, xNorm, yNorm, !keepSynthetic)
+        }
+        return (false, 0, 0, !keepSynthetic)
+    }
 
     /// Pure visibility resolver preventing post-typing `CGCursorIsVisible() == 0` stalls from cutting off
     /// authoritative cursor coordinates while the remote user is actively moving the pointer.
@@ -236,14 +283,19 @@ public final class CursorOverlayTracker: @unchecked Sendable {
 
     // Accessed exclusively on `pollQueue`
     private var lastVisible: Bool?
+    private var lastInBounds: Bool?
     private var lastXNorm: Float = -1
     private var lastYNorm: Float = -1
     private var lastSentShapeHash: UInt64 = 0
+    private var lastAppliedInputSeq: UInt16 = 0
     private var lastObservedCursorSeed: Int32?
     private var tickCount: UInt64 = 0
     private var consecutiveIdleTicks: Int = 0
     private var isBackedOff: Bool = false
+    private var hasPendingReliableSettle: Bool = false
     private var lastRemotePointerMotionNs: UInt64 = 0
+    private var pendingSyntheticPoint: CGPoint?
+    private var pendingSyntheticPointNs: UInt64 = 0
 
     // Latest shape snapshot sampled safely on MainActor
     private var latestShape: CachedCursorShape?
@@ -345,14 +397,19 @@ public final class CursorOverlayTracker: @unchecked Sendable {
         pollQueue.async { [weak self] in
             guard let self else { return }
             self.lastVisible = nil
+            self.lastInBounds = nil
             self.lastXNorm = -1
             self.lastYNorm = -1
             self.lastSentShapeHash = 0
+            self.lastAppliedInputSeq = 0
             self.lastObservedCursorSeed = nil
             self.tickCount = 0
             self.consecutiveIdleTicks = 0
             self.isBackedOff = false
+            self.hasPendingReliableSettle = false
             self.lastRemotePointerMotionNs = 0
+            self.pendingSyntheticPoint = nil
+            self.pendingSyntheticPointNs = 0
             let initialSeed = _velaCGSCurrentCursorSeed()
             self.lastObservedCursorSeed = initialSeed
             self.requestShapeRefreshIfNeeded(seed: initialSeed)
@@ -391,16 +448,59 @@ public final class CursorOverlayTracker: @unchecked Sendable {
         oldTimer?.cancel()
     }
 
-    /// Immediately pushes the latest cursor position when FastInput moves the pointer and
-    /// restores 120Hz active polling cadence out of idle backoff.
-    public func notifyPointerMoved() {
+    /// Restores 120Hz active polling cadence out of idle backoff when FastInput moves the pointer.
+    /// When `targetPoint` is supplied (already computed by `InputAndAXEngine`), immediately emits
+    /// a causal echo containing `inputEchoSeq` without waiting for WindowServer IPC to commit
+    /// `CGEvent.post` or the next 8.33ms polling tick.
+    public func notifyPointerMoved(targetPoint: CGPoint? = nil, inputSeq: UInt16 = 0) {
         let running = lock.withLock { isRunning }
         guard running else { return }
         let motionNs = DispatchTime.now().uptimeNanoseconds
         pollQueue.async { [weak self] in
             guard let self else { return }
             self.lastRemotePointerMotionNs = motionNs
-            self.pollTick(forceActiveCadence: true)
+            self.consecutiveIdleTicks = 0
+            self.hasPendingReliableSettle = true
+            if Self.isNewerInputSeq(inputSeq, than: self.lastAppliedInputSeq) {
+                self.lastAppliedInputSeq = inputSeq
+            }
+            self.rescheduleTimerOnPollQueue(backedOff: false)
+
+            guard let pt = targetPoint else { return }
+            let (isActive, boundsProvider, callback, shape) = self.lock.withLock {
+                (self.isRunning, self.displayBoundsProvider, self.onUpdate, self.latestShape)
+            }
+            guard isActive, let boundsProvider, let callback else { return }
+            let bounds = boundsProvider()
+            guard bounds.width > 0, bounds.height > 0, bounds.contains(pt) else { return }
+
+            self.pendingSyntheticPoint = pt
+            self.pendingSyntheticPointNs = motionNs
+            let xNorm = Float(max(0.0, min(1.0, (pt.x - bounds.minX) / bounds.width)))
+            let yNorm = Float(max(0.0, min(1.0, (pt.y - bounds.minY) / bounds.height)))
+            let shapeHash = shape?.shapeHash ?? 0
+            let includePng = shapeHash != 0 && shapeHash != self.lastSentShapeHash
+            if includePng {
+                self.lastSentShapeHash = shapeHash
+            }
+            self.lastVisible = true
+            self.lastInBounds = true
+            self.lastXNorm = xNorm
+            self.lastYNorm = yNorm
+            let echo = VelaCursorUpdate(
+                visible: true,
+                hotX: shape?.hotX ?? 0,
+                hotY: shape?.hotY ?? 0,
+                width: shape?.width ?? 0,
+                height: shape?.height ?? 0,
+                xNorm: xNorm,
+                yNorm: yNorm,
+                shapeHash: shapeHash,
+                pngBytes: includePng ? (shape?.pngBytes ?? Data()) : Data(),
+                inBounds: true,
+                inputEchoSeq: self.lastAppliedInputSeq
+            )
+            callback(echo)
         }
     }
 
@@ -462,8 +562,22 @@ public final class CursorOverlayTracker: @unchecked Sendable {
 
         let bounds = boundsProvider()
         let systemCursorVisible = _velaCGCursorIsVisible() != 0
-        let inBounds = bounds.width > 0 && bounds.height > 0 && bounds.contains(loc)
         let nowNs = DispatchTime.now().uptimeNanoseconds
+        let elapsedSyntheticNs: UInt64? = (pendingSyntheticPoint != nil && nowNs >= pendingSyntheticPointNs)
+            ? (nowNs - pendingSyntheticPointNs)
+            : nil
+        let resolved = Self.resolvePolledCursorState(
+            liveLocation: loc,
+            bounds: bounds,
+            pendingSyntheticPoint: pendingSyntheticPoint,
+            elapsedSinceSyntheticNs: elapsedSyntheticNs
+        )
+        if resolved.clearPending {
+            pendingSyntheticPoint = nil
+        }
+        let inBounds = resolved.inBounds
+        let xNorm = resolved.xNorm
+        let yNorm = resolved.yNorm
         let elapsedRemoteNs: UInt64? = (lastRemotePointerMotionNs > 0 && nowNs >= lastRemotePointerMotionNs)
             ? (nowNs - lastRemotePointerMotionNs)
             : nil
@@ -472,15 +586,6 @@ public final class CursorOverlayTracker: @unchecked Sendable {
             cursorInBounds: inBounds,
             elapsedSinceRemoteMotionNs: elapsedRemoteNs
         )
-        let xNorm: Float
-        let yNorm: Float
-        if visible {
-            xNorm = Float(max(0.0, min(1.0, (loc.x - bounds.minX) / bounds.width)))
-            yNorm = Float(max(0.0, min(1.0, (loc.y - bounds.minY) / bounds.height)))
-        } else {
-            xNorm = 0
-            yNorm = 0
-        }
 
         tickCount &+= 1
         // Gate shape refresh on CGSCurrentCursorSeed() so idle polls skip MainActor, NSCursor.currentSystem,
@@ -496,24 +601,50 @@ public final class CursorOverlayTracker: @unchecked Sendable {
         let shapeHash = shape?.shapeHash ?? 0
         let posChanged = abs(xNorm - lastXNorm) > 1e-4 || abs(yNorm - lastYNorm) > 1e-4
         let visChanged = (lastVisible != visible)
+        let inBoundsChanged = (lastInBounds != inBounds)
         let shapeChanged = visible && shapeHash != 0 && shapeHash != lastSentShapeHash
 
-        if visChanged || (visible && posChanged) || shapeChanged || forceActiveCadence {
+        if visChanged || inBoundsChanged || (inBounds && posChanged) || shapeChanged || forceActiveCadence {
             consecutiveIdleTicks = 0
             rescheduleTimerOnPollQueue(backedOff: false)
         } else {
             consecutiveIdleTicks += 1
+            if hasPendingReliableSettle,
+               consecutiveIdleTicks == Self.reliableSettleIdleTicks,
+               lastVisible == true,
+               visible {
+                // Emit ONE duplicate-coordinate settle anchor once cursor motion comes to rest
+                // (~25ms idle); `VelaSession::send_cursor_update` routes identical coordinates
+                // reliably over `0x06`, preventing a dropped final `0x16` datagram from leaving
+                // the client cursor stranded behind the host OS cursor.
+                hasPendingReliableSettle = false
+                let settle = VelaCursorUpdate(
+                    visible: true,
+                    hotX: shape?.hotX ?? 0,
+                    hotY: shape?.hotY ?? 0,
+                    width: shape?.width ?? 0,
+                    height: shape?.height ?? 0,
+                    xNorm: xNorm,
+                    yNorm: yNorm,
+                    shapeHash: shapeHash,
+                    pngBytes: Data(),
+                    inBounds: inBounds,
+                    inputEchoSeq: lastAppliedInputSeq
+                )
+                callback(settle)
+            }
             if consecutiveIdleTicks >= Self.idleBackoffThresholdTicks {
                 rescheduleTimerOnPollQueue(backedOff: true)
             }
             return
         }
 
-        guard visChanged || (visible && posChanged) || shapeChanged else {
+        guard visChanged || inBoundsChanged || (inBounds && posChanged) || shapeChanged else {
             return
         }
 
         lastVisible = visible
+        lastInBounds = inBounds
         lastXNorm = xNorm
         lastYNorm = yNorm
 
@@ -521,6 +652,7 @@ public final class CursorOverlayTracker: @unchecked Sendable {
         if includePng {
             lastSentShapeHash = shapeHash
         }
+        hasPendingReliableSettle = visible && posChanged && !visChanged && !includePng
 
         let update = VelaCursorUpdate(
             visible: visible,
@@ -531,7 +663,9 @@ public final class CursorOverlayTracker: @unchecked Sendable {
             xNorm: xNorm,
             yNorm: yNorm,
             shapeHash: shapeHash,
-            pngBytes: includePng ? (shape?.pngBytes ?? Data()) : Data()
+            pngBytes: includePng ? (shape?.pngBytes ?? Data()) : Data(),
+            inBounds: inBounds,
+            inputEchoSeq: lastAppliedInputSeq
         )
         callback(update)
     }

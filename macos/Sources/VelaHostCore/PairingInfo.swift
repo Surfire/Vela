@@ -12,9 +12,31 @@ public enum VelaIPv4Kind: Sendable, Equatable {
     case other
 }
 
+/// Discovered local IPv6 interface/address candidate paired with macOS `SIOCGIFAFLAG_IN6` address flags.
+public struct VelaIPv6Candidate: Sendable, Equatable {
+    public let iface: String
+    public let address: String
+    public let flags6: Int32
+
+    public init(iface: String, address: String, flags6: Int32 = 0) {
+        self.iface = iface
+        self.address = address
+        self.flags6 = flags6
+    }
+}
+
 /// Compact QR pairing payload shared byte-for-byte with the Android & Desktop clients:
-/// `{"v":1,"name":"<hostName>","os":"macos","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>","p2p":"<optional-endpoint-id>","pairing_token":"<optional-token>"}`
+/// `{"v":1,"name":"<hostName>","os":"macos","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>","p2p":"<optional-endpoint-id>","pairing_token":"<optional-token>","ipv6":"<optional-global-ipv6>"}`
 public struct VelaPairingInfo: Sendable, Equatable {
+    /// macOS `netinet6/in6_var.h` IPv6 address flags (`SIOCGIFAFLAG_IN6`).
+    public static let in6IffTentative: Int32 = 0x0002
+    public static let in6IffDuplicated: Int32 = 0x0004
+    public static let in6IffDetached: Int32 = 0x0008
+    public static let in6IffDeprecated: Int32 = 0x0010
+    public static let in6IffTemporary: Int32 = 0x0080
+    /// macOS `_IOWR('i', 73, struct in6_ifreq)` (`sizeof(struct in6_ifreq) == 288`).
+    private static let siocgifaflagIn6: UInt = 0xc1206949
+
     public let hostName: String
     public let lanIp: String
     public let tailscaleIp: String
@@ -22,6 +44,7 @@ public struct VelaPairingInfo: Sendable, Equatable {
     public let fingerprint: String
     public let p2pEndpointId: String?
     public let pairingToken: String?
+    public let ipv6: String?
 
     public init(
         hostName: String,
@@ -30,7 +53,8 @@ public struct VelaPairingInfo: Sendable, Equatable {
         port: UInt16,
         fingerprint: String,
         p2pEndpointId: String? = nil,
-        pairingToken: String? = nil
+        pairingToken: String? = nil,
+        ipv6: String? = nil
     ) {
         self.hostName = hostName
         self.lanIp = lanIp
@@ -41,6 +65,8 @@ public struct VelaPairingInfo: Sendable, Equatable {
         self.p2pEndpointId = trimmedP2P.isEmpty ? nil : trimmedP2P
         let trimmedToken = pairingToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.pairingToken = trimmedToken.isEmpty ? nil : trimmedToken
+        let trimmedIpv6 = ipv6?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.ipv6 = trimmedIpv6.isEmpty ? nil : trimmedIpv6
     }
 
     private struct QRPayload: Codable {
@@ -53,10 +79,11 @@ public struct VelaPairingInfo: Sendable, Equatable {
         let fp: String
         let p2p: String?
         let pairing_token: String?
+        let ipv6: String?
     }
 
     /// Serializes pairing metadata into the exact compact JSON contract expected by Android & Desktop clients.
-    /// Includes `"p2p"` and `"pairing_token"` only when non-empty.
+    /// Includes `"p2p"`, `"pairing_token"`, and `"ipv6"` only when non-empty.
     public func toQRJSONString() -> String {
         let payload = QRPayload(
             v: 1,
@@ -67,7 +94,8 @@ public struct VelaPairingInfo: Sendable, Equatable {
             port: port,
             fp: fingerprint,
             p2p: p2pEndpointId,
-            pairing_token: pairingToken
+            pairing_token: pairingToken,
+            ipv6: ipv6
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -86,6 +114,7 @@ public struct VelaPairingInfo: Sendable, Equatable {
         let os: String?
         let lan: String?
         let ts: String?
+        let ipv6: String?
         let ips: [String]?
         let port: UInt16
         let fp: String?
@@ -157,6 +186,7 @@ public struct VelaPairingInfo: Sendable, Equatable {
         // like `"192.168.1.10\n"` or `" 192.168.1.10 "` fail closed matching `core/vela-domain`.
         guard var lan = validateOptionalNoWhitespaceField(decoded.lan),
               var ts = validateOptionalNoWhitespaceField(decoded.ts),
+              var ipv6 = validateOptionalNoWhitespaceField(decoded.ipv6),
               let p2p = validateOptionalNoWhitespaceField(decoded.p2p),
               let token = validateOptionalNoWhitespaceField(decoded.pairing_token) else {
             return nil
@@ -173,7 +203,9 @@ public struct VelaPairingInfo: Sendable, Equatable {
                 if containsWhitespaceOrControl(rawIp) {
                     return nil
                 }
-                if isTailscaleIPv4(rawIp) {
+                if isGlobalUnicastIPv6(rawIp) {
+                    if ipv6.isEmpty { ipv6 = rawIp }
+                } else if isTailscaleIPv4(rawIp) {
                     if ts.isEmpty { ts = rawIp }
                 } else if lan.isEmpty {
                     lan = rawIp
@@ -188,7 +220,7 @@ public struct VelaPairingInfo: Sendable, Equatable {
             return nil
         }
 
-        guard !lan.isEmpty || !ts.isEmpty || !p2p.isEmpty else { return nil }
+        guard !lan.isEmpty || !ts.isEmpty || !ipv6.isEmpty || !p2p.isEmpty else { return nil }
         return VelaPairingInfo(
             hostName: hostName,
             lanIp: lan,
@@ -196,7 +228,8 @@ public struct VelaPairingInfo: Sendable, Equatable {
             port: decoded.port,
             fingerprint: cleanFp,
             p2pEndpointId: p2p.isEmpty ? nil : p2p,
-            pairingToken: token.isEmpty ? nil : token
+            pairingToken: token.isEmpty ? nil : token,
+            ipv6: ipv6.isEmpty ? nil : ipv6
         )
     }
 
@@ -401,6 +434,176 @@ public struct VelaPairingInfo: Sendable, Equatable {
         return (preferredLan, tsCandidates.first?.ip ?? "")
     }
 
+    /// Returns `true` iff `ip` is a valid global unicast IPv6 literal in `2000::/3`
+    /// (first hex nibble `2` or `3`), strictly excluding link-local (`fe80::`), ULA (`fc00::/7`),
+    /// loopback (`::1`), multicast (`ff00::/8`), scoped literals, and IPv4.
+    public static func isGlobalUnicastIPv6(_ ip: String) -> Bool {
+        guard !ip.isEmpty,
+              !containsWhitespaceOrControl(ip),
+              !ip.contains("%"),
+              !ip.contains("["),
+              !ip.contains("]") else {
+            return false
+        }
+        var in6 = in6_addr()
+        let rc = ip.withCString { inet_pton(AF_INET6, $0, &in6) }
+        guard rc == 1 else { return false }
+        let firstByte = withUnsafeBytes(of: in6) { raw -> UInt8 in
+            raw.first ?? 0
+        }
+        return (firstByte & 0xE0) == 0x20
+    }
+
+    /// Returns `true` iff an IPv6 candidate is a non-deprecated, non-tentative, non-duplicated
+    /// global unicast (`2000::/3`) address on a physical macOS `en*` interface.
+    public static func isEligibleGlobalIPv6Candidate(
+        address: String,
+        ifaceName: String,
+        flags6: Int32
+    ) -> Bool {
+        guard ifaceName.hasPrefix("en") else { return false }
+        guard isGlobalUnicastIPv6(address) else { return false }
+        let invalidMask = in6IffDeprecated | in6IffTentative | in6IffDuplicated | in6IffDetached
+        return (flags6 & invalidMask) == 0
+    }
+
+    /// Queries macOS SystemConfiguration (`State:/Network/Global/IPv6`, falling back to IPv4)
+    /// for the OS-designated primary physical interface.
+    public static func primaryIPv6InterfaceName() -> String? {
+        if let store = SCDynamicStoreCreate(nil, "app.vela.host.net6" as CFString, nil, nil),
+           let dict = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv6" as CFString) as? [String: Any],
+           let primary = dict["PrimaryInterface"] as? String,
+           !primary.isEmpty {
+            return primary
+        }
+        return primaryIPv4InterfaceName()
+    }
+
+    /// Selects up to `maxCount` (default 2) preferred global unicast IPv6 addresses on physical `en*`
+    /// interfaces: non-temporary stable global IPv6 strictly first, followed by active temporary
+    /// global IPv6, preferring `primaryInterface` and lowest `en*` index deterministically.
+    public static func selectPreferredGlobalIPv6s(
+        candidates: [VelaIPv6Candidate],
+        primaryInterface: String?,
+        maxCount: Int = 2
+    ) -> [String] {
+        guard maxCount > 0 else { return [] }
+        let eligible = candidates.filter {
+            isEligibleGlobalIPv6Candidate(address: $0.address, ifaceName: $0.iface, flags6: $0.flags6)
+        }
+        guard !eligible.isEmpty else { return [] }
+
+        let sorted = eligible.sorted { lhs, rhs in
+            let lTemp = (lhs.flags6 & in6IffTemporary) != 0
+            let rTemp = (rhs.flags6 & in6IffTemporary) != 0
+            if lTemp != rTemp { return !lTemp && rTemp }
+
+            if let primary = primaryInterface {
+                let lPrimary = lhs.iface == primary
+                let rPrimary = rhs.iface == primary
+                if lPrimary != rPrimary { return lPrimary && !rPrimary }
+            }
+
+            let lNum = Int(lhs.iface.dropFirst(2)) ?? Int.max
+            let rNum = Int(rhs.iface.dropFirst(2)) ?? Int.max
+            if lNum != rNum { return lNum < rNum }
+            if lhs.iface != rhs.iface { return lhs.iface < rhs.iface }
+            return lhs.address.lowercased() < rhs.address.lowercased()
+        }
+
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(min(maxCount, sorted.count))
+        for item in sorted {
+            let normalized = item.address.lowercased()
+            if seen.insert(normalized).inserted {
+                result.append(normalized)
+                if result.count >= maxCount {
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    private static func queryIPv6AddressFlags(
+        socketFd: Int32,
+        ifaceName: String,
+        addrPtr: UnsafePointer<sockaddr>
+    ) -> Int32? {
+        guard socketFd >= 0 else { return nil }
+        // Exact macOS `struct in6_ifreq` layout: 288 bytes (8-byte aligned),
+        // `ifr_name[16]` at offset 0, `ifr_ifru.ifru_addr` (sockaddr_in6) and
+        // output `ifr_ifru.ifru_flags6` (Int32) both at offset 16.
+        var reqStorage = [UInt64](repeating: 0, count: 36)
+        let copyAddrLen = min(Int(addrPtr.pointee.sa_len), MemoryLayout<sockaddr_in6>.size)
+        guard copyAddrLen > 0 else { return nil }
+
+        let nameBytes = Array(ifaceName.utf8.prefix(Int(IFNAMSIZ) - 1))
+        let flags: Int32? = reqStorage.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return nil }
+            for (idx, byte) in nameBytes.enumerated() {
+                rawBuf[idx] = byte
+            }
+            memcpy(base.advanced(by: 16), addrPtr, copyAddrLen)
+            let rc = ioctl(socketFd, siocgifaflagIn6, base)
+            guard rc == 0 else { return nil }
+            return rawBuf.load(fromByteOffset: 16, as: Int32.self)
+        }
+        return flags
+    }
+
+    /// Auto-detects up to 2 active, non-deprecated, non-tentative, non-duplicated global unicast
+    /// (`2000::/3`) IPv6 addresses on physical `en*` interfaces via `getifaddrs` + `SIOCGIFAFLAG_IN6`.
+    /// Prefers non-temporary stable global IPv6 first, followed by active temporary global IPv6.
+    public static func detectLocalGlobalIPv6s() -> [String] {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+            return []
+        }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        let sockFd = socket(AF_INET6, SOCK_DGRAM, 0)
+        guard sockFd >= 0 else { return [] }
+        defer { close(sockFd) }
+
+        var candidates: [VelaIPv6Candidate] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let ptr = cursor {
+            defer { cursor = ptr.pointee.ifa_next }
+
+            let flags = Int32(ptr.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard let addr = ptr.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET6) else { continue }
+
+            let ifaceName = String(cString: ptr.pointee.ifa_name)
+            guard ifaceName.hasPrefix("en") else { continue }
+
+            var sin6 = sockaddr_in6()
+            let copyLen = min(Int(addr.pointee.sa_len), MemoryLayout<sockaddr_in6>.size)
+            guard copyLen >= MemoryLayout<sockaddr_in6>.size else { continue }
+            memcpy(&sin6, addr, MemoryLayout<sockaddr_in6>.size)
+
+            var addrBuf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            var in6Addr = sin6.sin6_addr
+            guard inet_ntop(AF_INET6, &in6Addr, &addrBuf, socklen_t(addrBuf.count)) != nil else { continue }
+            let nullIdx = addrBuf.firstIndex(of: 0) ?? addrBuf.count
+            let ip = String(decoding: addrBuf.prefix(nullIdx).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            guard isGlobalUnicastIPv6(ip) else { continue }
+
+            guard let flags6 = queryIPv6AddressFlags(socketFd: sockFd, ifaceName: ifaceName, addrPtr: addr) else {
+                continue
+            }
+            candidates.append(VelaIPv6Candidate(iface: ifaceName, address: ip, flags6: flags6))
+        }
+
+        return selectPreferredGlobalIPv6s(
+            candidates: candidates,
+            primaryInterface: primaryIPv6InterfaceName(),
+            maxCount: 2
+        )
+    }
+
     /// Renders a razor-sharp QR code `NSImage` using native CoreImage (`CIQRCodeGenerator`)
     /// with error-correction level `M` and nearest-neighbor scaling.
     public static func makeQRImage(from payload: String, scale: CGFloat = 8) -> NSImage? {
@@ -442,28 +645,40 @@ public struct VelaPairingInfo: Sendable, Equatable {
     }
 }
 
-/// Non-blocking snapshot of the Mac host's LAN, Tailscale, and optional USB Ethernet reachability for UI display.
+/// Non-blocking snapshot of the Mac host's LAN, Tailscale, Global IPv6, and optional USB Ethernet reachability for UI display.
 public struct VelaNetworkSummary: Sendable, Equatable {
     public let lanIp: String
     public let tailscaleIp: String
     public let magicDNSSuffix: String?
     public let usbEthernetIp: String?
+    public let globalIPv6s: [String]
 
+    public var ipv6: String? { globalIPv6s.first }
     public var hasLan: Bool { !lanIp.isEmpty }
     public var hasTailscale: Bool { !tailscaleIp.isEmpty }
+    public var hasIPv6: Bool { !globalIPv6s.isEmpty }
     public var hasUsbEthernet: Bool { !(usbEthernetIp ?? "").isEmpty }
 
-    public init(lanIp: String, tailscaleIp: String, magicDNSSuffix: String? = nil, usbEthernetIp: String? = nil) {
+    public init(
+        lanIp: String,
+        tailscaleIp: String,
+        magicDNSSuffix: String? = nil,
+        usbEthernetIp: String? = nil,
+        globalIPv6s: [String] = []
+    ) {
         self.lanIp = lanIp
         self.tailscaleIp = tailscaleIp
         self.magicDNSSuffix = magicDNSSuffix
         self.usbEthernetIp = usbEthernetIp
+        self.globalIPv6s = globalIPv6s
     }
 
-    /// Detects live LAN IPv4, Tailscale IPv4, optional USB Ethernet IPv4, and optional `*.ts.net` MagicDNS search suffix without spawning subprocesses.
+    /// Detects live LAN IPv4, Tailscale IPv4, active global unicast IPv6, optional USB Ethernet IPv4,
+    /// and optional `*.ts.net` MagicDNS search suffix without spawning subprocesses.
     public static func detect() -> VelaNetworkSummary {
         let detected = VelaPairingInfo.detectLocalIPv4s()
         let usbIp = VelaPairingInfo.detectUsbEthernetIPv4()
+        let ipv6s = VelaPairingInfo.detectLocalGlobalIPv6s()
         let suffix: String?
         if !detected.tailscale.isEmpty,
            let resolv = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) {
@@ -475,7 +690,8 @@ public struct VelaNetworkSummary: Sendable, Equatable {
             lanIp: detected.lan,
             tailscaleIp: detected.tailscale,
             magicDNSSuffix: suffix,
-            usbEthernetIp: usbIp
+            usbEthernetIp: usbIp,
+            globalIPv6s: ipv6s
         )
     }
 

@@ -3,8 +3,8 @@ package app.vela.android.input
 import android.view.Choreographer
 
 sealed class CoalescedInputEvent {
-    data class PointerMove(val xNorm: Float, val yNorm: Float) : CoalescedInputEvent()
-    data class PointerDelta(val dx: Float, val dy: Float) : CoalescedInputEvent()
+    data class PointerMove(val xNorm: Float, val yNorm: Float, val inputSeq: Int = 0) : CoalescedInputEvent()
+    data class PointerDelta(val dx: Float, val dy: Float, val inputSeq: Int = 0) : CoalescedInputEvent()
     data class Scroll(
         val xNorm: Float,
         val yNorm: Float,
@@ -18,7 +18,8 @@ sealed class CoalescedInputEvent {
         val pressure: Float,
         val tiltX: Float,
         val tiltY: Float,
-        val flags: Int
+        val flags: Int,
+        val inputSeq: Int = 0
     ) : CoalescedInputEvent()
 }
 
@@ -35,10 +36,12 @@ class InputCoalescer {
     private var hasMove = false
     private var moveX = 0f
     private var moveY = 0f
+    private var moveSeq = 0
 
     private var hasDelta = false
     private var deltaX = 0f
     private var deltaY = 0f
+    private var deltaSeq = 0
 
     private var hasScroll = false
     private var scrollX = 0f
@@ -54,7 +57,7 @@ class InputCoalescer {
     val hasPending: Boolean
         get() = orderedEvents.isNotEmpty() || hasMove || hasDelta || hasScroll || pendingStylus != null
 
-    fun enqueuePointerMove(xNorm: Float, yNorm: Float) {
+    fun enqueuePointerMove(xNorm: Float, yNorm: Float, inputSeq: Int = 0) {
         // If we had an accumulated relative delta before an absolute move, materialize it first.
         if (hasDelta) {
             commitPendingDelta()
@@ -62,9 +65,10 @@ class InputCoalescer {
         hasMove = true
         moveX = xNorm
         moveY = yNorm
+        if (inputSeq != 0) moveSeq = inputSeq
     }
 
-    fun enqueuePointerDelta(dx: Float, dy: Float) {
+    fun enqueuePointerDelta(dx: Float, dy: Float, inputSeq: Int = 0) {
         if (dx == 0f && dy == 0f) return
         if (hasMove) {
             commitPendingMove()
@@ -72,6 +76,7 @@ class InputCoalescer {
         hasDelta = true
         deltaX += dx
         deltaY += dy
+        if (inputSeq != 0) deltaSeq = inputSeq
     }
 
     fun enqueueScroll(xNorm: Float, yNorm: Float, dx: Float, dy: Float, phase: String) {
@@ -92,19 +97,22 @@ class InputCoalescer {
         pressure: Float,
         tiltX: Float,
         tiltY: Float,
-        flags: Int
+        flags: Int,
+        inputSeq: Int = 0
     ) {
         val prev = pendingStylus
         if (prev != null && prev.flags != flags) {
             orderedEvents.add(prev)
         }
+        val effectiveSeq = if (inputSeq != 0) inputSeq else (prev?.inputSeq ?: 0)
         pendingStylus = CoalescedInputEvent.Stylus(
             xNorm = xNorm,
             yNorm = yNorm,
             pressure = pressure,
             tiltX = tiltX,
             tiltY = tiltY,
-            flags = flags
+            flags = flags,
+            inputSeq = effectiveSeq
         )
     }
 
@@ -139,9 +147,11 @@ class InputCoalescer {
         hasMove = false
         moveX = 0f
         moveY = 0f
+        moveSeq = 0
         hasDelta = false
         deltaX = 0f
         deltaY = 0f
+        deltaSeq = 0
         hasScroll = false
         scrollX = 0f
         scrollY = 0f
@@ -154,18 +164,20 @@ class InputCoalescer {
 
     private fun commitPendingMove() {
         if (!hasMove) return
-        orderedEvents.add(CoalescedInputEvent.PointerMove(moveX, moveY))
+        orderedEvents.add(CoalescedInputEvent.PointerMove(moveX, moveY, moveSeq))
         hasMove = false
+        moveSeq = 0
     }
 
     private fun commitPendingDelta() {
         if (!hasDelta) return
         if (deltaX != 0f || deltaY != 0f) {
-            orderedEvents.add(CoalescedInputEvent.PointerDelta(deltaX, deltaY))
+            orderedEvents.add(CoalescedInputEvent.PointerDelta(deltaX, deltaY, deltaSeq))
         }
         hasDelta = false
         deltaX = 0f
         deltaY = 0f
+        deltaSeq = 0
     }
 
     private fun commitPendingScroll() {
@@ -192,34 +204,61 @@ class InputCoalescer {
 }
 
 /**
- * Main-thread VSYNC scheduler binding [InputCoalescer] to Android [Choreographer].
- * Batches high-rate touch/mouse/stylus motion onto 1 packet per VSYNC frame while
- * guaranteeing immediate pre-click / pre-key flushing for discrete events.
+ * Main-thread adaptive input scheduler binding [InputCoalescer] to Android [Choreographer].
+ * - Touch motion (already batched by Android per VSYNC) flushes immediately with **0ms extra wait**
+ *   whenever `nowMs - lastFlushMs >= immediateIntervalMs` (4ms default).
+ * - High-rate external mouse / gaming polling (`< 4ms` between events) coalesces cleanly onto the
+ *   next Choreographer VSYNC frame so we never flood the wire.
+ * - Guarantees immediate pre-click / pre-key flushing for discrete events.
  */
 class VsyncInputDispatcher(
-    private val sink: (CoalescedInputEvent) -> Unit
+    private val sink: (CoalescedInputEvent) -> Unit,
+    private val immediateIntervalMs: Long = DEFAULT_IMMEDIATE_INTERVAL_MS,
+    private val uptimeMsProvider: () -> Long = { android.os.SystemClock.uptimeMillis() }
 ) {
     private val coalescer = InputCoalescer()
     private var frameScheduled = false
     private var released = false
+    private var lastFlushMs = Long.MIN_VALUE
 
     private val frameCallback = Choreographer.FrameCallback {
         frameScheduled = false
         if (!released) {
+            lastFlushMs = uptimeMsProvider()
             coalescer.flush(sink)
         }
     }
 
-    fun enqueuePointerMove(xNorm: Float, yNorm: Float) {
-        if (released) return
-        coalescer.enqueuePointerMove(xNorm, yNorm)
-        scheduleFrame()
+    private fun canFlushImmediately(nowMs: Long): Boolean {
+        if (frameScheduled || coalescer.hasPending) return false
+        val prev = lastFlushMs
+        return prev == Long.MIN_VALUE || (nowMs - prev) >= immediateIntervalMs
     }
 
-    fun enqueuePointerDelta(dx: Float, dy: Float) {
+    fun enqueuePointerMove(xNorm: Float, yNorm: Float, inputSeq: Int = 0) {
         if (released) return
-        coalescer.enqueuePointerDelta(dx, dy)
-        scheduleFrame()
+        val nowMs = uptimeMsProvider()
+        val immediate = canFlushImmediately(nowMs)
+        coalescer.enqueuePointerMove(xNorm, yNorm, inputSeq)
+        if (immediate) {
+            lastFlushMs = nowMs
+            coalescer.flush(sink)
+        } else {
+            scheduleFrame()
+        }
+    }
+
+    fun enqueuePointerDelta(dx: Float, dy: Float, inputSeq: Int = 0) {
+        if (released) return
+        val nowMs = uptimeMsProvider()
+        val immediate = canFlushImmediately(nowMs)
+        coalescer.enqueuePointerDelta(dx, dy, inputSeq)
+        if (immediate) {
+            lastFlushMs = nowMs
+            coalescer.flush(sink)
+        } else {
+            scheduleFrame()
+        }
     }
 
     fun enqueueScroll(xNorm: Float, yNorm: Float, dx: Float, dy: Float, phase: String) {
@@ -239,10 +278,11 @@ class VsyncInputDispatcher(
         tiltX: Float,
         tiltY: Float,
         flags: Int,
-        immediate: Boolean = false
+        immediate: Boolean = false,
+        inputSeq: Int = 0
     ) {
         if (released) return
-        coalescer.enqueueStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags)
+        coalescer.enqueueStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags, inputSeq)
         if (immediate) {
             flushNow()
         } else {
@@ -259,6 +299,7 @@ class VsyncInputDispatcher(
             } catch (_: Throwable) {
             }
         }
+        lastFlushMs = uptimeMsProvider()
         coalescer.flush(sink)
     }
 
@@ -281,7 +322,12 @@ class VsyncInputDispatcher(
             Choreographer.getInstance().postFrameCallback(frameCallback)
         } catch (_: Throwable) {
             frameScheduled = false
+            lastFlushMs = uptimeMsProvider()
             coalescer.flush(sink)
         }
+    }
+
+    companion object {
+        const val DEFAULT_IMMEDIATE_INTERVAL_MS: Long = 4L
     }
 }

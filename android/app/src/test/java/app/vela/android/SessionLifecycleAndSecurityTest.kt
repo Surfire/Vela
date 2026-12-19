@@ -4,12 +4,23 @@ import app.vela.android.prefs.DeviceFormFactor
 import app.vela.android.prefs.SavedVelaHost
 import app.vela.android.prefs.TargetDisplaySpec
 import app.vela.android.security.VelaCredentialVault
+import app.vela.android.session.ActiveSessionOwnership
+import app.vela.android.session.ConnectionLivenessWatchdog
+import app.vela.android.session.HostDirectEndpointsPayload
 import app.vela.android.session.HostSessionSlot
 import app.vela.android.session.HostSessionSpec
 import app.vela.android.session.HostSessionTransport
+import app.vela.android.session.LivenessCheckResult
 import app.vela.android.session.MultiHostSessionHub
+import app.vela.android.session.NetworkLostAction
+import app.vela.android.session.NetworkRoamingAction
+import app.vela.android.session.NetworkRoamingPolicy
 import app.vela.android.session.PendingIncomingFileOffer
+import app.vela.android.session.RelayDirectUpgradePolicy
+import app.vela.android.session.SessionNewIntentAction
 import app.vela.android.session.VirtualDisplayOrientationSpec
+import app.vela.android.session.decideSessionNewIntentAction
+import app.vela.android.transport.ConnectionPathKind
 import app.vela.android.transport.VelaNativeBridge
 import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
@@ -74,8 +85,12 @@ class SessionLifecycleAndSecurityTest {
     }
 
     private class NoopTransport : HostSessionTransport<String> {
+        var attachedCount = 0
         var detachedCount = 0
-        override fun attachVideoSurface(surface: String): Boolean = true
+        override fun attachVideoSurface(surface: String): Boolean {
+            attachedCount++
+            return true
+        }
         override fun detachVideoSurface() { detachedCount++ }
         override fun sendVideoStreamControl(paused: Boolean): Boolean = true
         override fun sendDisplayTarget(target: String): Boolean = true
@@ -165,21 +180,32 @@ class SessionLifecycleAndSecurityTest {
         )
         val slot = hub.openOrGetSlot(HostSessionSpec("mac-1", "Mac", "macos"), makeActive = true)!!
         val gen1 = ++slot.connectGeneration
-        hub.onSlotConnected("mac-1", "192.168.1.10:47890", "ok", currentSurface = "surf-1")
+        hub.onSlotConnected("mac-1", "192.168.1.10:47890", "ok", currentSurface = "surf-1", connectGeneration = gen1)
         hub.onSlotHelloAcked("mac-1", connectGeneration = gen1)
         assertTrue(slot.surfaceAttached)
+        assertEquals(gen1, slot.surfaceAttachedGeneration)
 
-        // Roaming or manual reconnect advances slot to generation 2
+        // Roaming or manual reconnect advances slot to generation 2: the gen-1 surface lease
+        // immediately stops reporting as attached for gen-2 even before onSlotDisconnected arrives.
         val gen2 = ++slot.connectGeneration
         assertFalse("Generation 1 callback must be rejected", SlotGenerationGate.isCurrent(slot, gen1))
         assertTrue("Generation 2 callback must be accepted", SlotGenerationGate.isCurrent(slot, gen2))
+        assertFalse("Gen-2 must not inherit gen-1 surfaceAttached lease", slot.surfaceAttached)
 
-        // Simulate stale gen-1 onError / onDisconnected handler checking SlotGenerationGate
+        // Gen-2 connects and attaches surface under its own generation lease
+        assertTrue(hub.onSlotConnected("mac-1", "100.64.0.10:47890", "ok", currentSurface = "surf-1", connectGeneration = gen2))
+        assertNotNull(hub.onSlotHelloAcked("mac-1", connectGeneration = gen2))
+        assertTrue(slot.surfaceAttached)
+        assertEquals(gen2, slot.surfaceAttachedGeneration)
+
+        // Simulate stale gen-1 onError / onDisconnected handler checking SlotGenerationGate & hub gate
         if (SlotGenerationGate.isCurrent(hub.getSlot("mac-1"), gen1)) {
             hub.onSlotDisconnected("mac-1")
         }
+        assertNull("Hub must also ignore stale gen-1 disconnect", hub.onSlotDisconnected("mac-1", connectGeneration = gen1))
         assertTrue("Gen-2 slot must remain connected with surface attached", slot.isConnected)
         assertTrue(slot.surfaceAttached)
+        assertEquals(gen2, slot.surfaceAttachedGeneration)
         assertEquals(0, transport.detachedCount)
     }
 
@@ -641,5 +667,624 @@ class SessionLifecycleAndSecurityTest {
         assertTrue(resolvedUnlocked.isPortrait)
         assertEquals(1260, resolvedUnlocked.pixelWidth)
         assertEquals(2800, resolvedUnlocked.pixelHeight)
+    }
+
+    @Test
+    fun claimingSecondSessionInstanceImmediatelySupersedesFirstAndSerializesTeardownBeforeDial() {
+        val ownership = ActiveSessionOwnership()
+        val teardownExecutor = Executors.newSingleThreadExecutor()
+        val bridge = CountingBridge()
+        val firstClient = VelaNativeClient(bridge)
+        val secondClient = VelaNativeClient(bridge)
+        val firstSuperseded = AtomicBoolean(false)
+        val firstTeardownCompleted = AtomicBoolean(false)
+        val secondDialSawFirstClosed = AtomicBoolean(false)
+
+        try {
+            // Instance #1 claims ownership and opens a native connection
+            val token1 = ownership.claim {
+                firstSuperseded.set(true)
+                firstClient.markPermanentlyClosed()
+                teardownExecutor.execute {
+                    Thread.sleep(40L)
+                    firstClient.disconnect()
+                    firstTeardownCompleted.set(true)
+                }
+            }
+            assertTrue(ownership.isOwner(token1))
+            val ok1 = firstClient.connectEx(
+                endpoints = listOf("192.168.1.250:47890"),
+                pinnedFingerprint = "",
+                p2pEndpointId = "",
+                p2pEnabled = false,
+                customRelayUrl = "",
+                callback = object : VelaNativeCallback {
+                    override fun onConnected(remoteAddr: String, fingerprintHex: String) {}
+                    override fun onDisconnected(reason: String) {}
+                    override fun onError(error: String) {}
+                    override fun onControlJson(json: String) {}
+                    override fun onVideoFrame(gopId: Int, frameId: Int, ptsUs: Long, width: Int, height: Int, codec: Int, flags: Int, payload: ByteArray) {}
+                    override fun onStillFrame(gopId: Int, frameId: Int, width: Int, height: Int, format: Int, payload: ByteArray) {}
+                }
+            )
+            assertTrue(ok1)
+            assertEquals(1, bridge.liveHandles.get())
+
+            // Instance #2 claims ownership while Instance #1 is still alive in the back stack
+            val token2 = ownership.claim {}
+            assertTrue("Instance #1 must be synchronously superseded", firstSuperseded.get())
+            assertFalse("Instance #1 must immediately lose ownership", ownership.isOwner(token1))
+            assertTrue("Instance #2 must hold ownership", ownership.isOwner(token2))
+            assertTrue("Instance #1 client must be permanently closed immediately", firstClient.isPermanentlyClosed)
+
+            // Instance #2 dials through SessionConnectGate: MUST wait for Instance #1's teardown
+            val canDial2 = SessionConnectGate.awaitTeardownAndShouldDial(
+                teardownExecutor = teardownExecutor,
+                timeoutMs = 1500L
+            ) {
+                ownership.isOwner(token2) && !secondClient.isPermanentlyClosed
+            }
+            assertTrue(canDial2)
+            assertTrue("Instance #1 teardown must complete before Instance #2 dials", firstTeardownCompleted.get())
+            secondDialSawFirstClosed.set(bridge.liveHandles.get() == 0)
+            assertTrue("Instance #1 native handle must be closed before Instance #2 dials", secondDialSawFirstClosed.get())
+
+            // Delayed onDestroy() of superseded Instance #1 must NOT release Instance #2's ownership or stop FGS
+            assertFalse(
+                "Delayed onDestroy() of superseded instance must not release active owner",
+                ownership.releaseIfOwner(token1)
+            )
+            assertTrue(ownership.isOwner(token2))
+
+            // Active Instance #2 onDestroy() releases cleanly
+            assertTrue(ownership.releaseIfOwner(token2))
+            assertFalse(ownership.isOwner(token2))
+        } finally {
+            teardownExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun sessionNewIntentDecisionCoversResumeKeepReconnectSwitchAndOpen() {
+        assertEquals(
+            SessionNewIntentAction.IGNORE_RESUME_ONLY,
+            decideSessionNewIntentAction(
+                hasExplicitTarget = false,
+                targetHostId = "",
+                activeHostId = "mac-1",
+                activeIsLiveOrConnecting = true,
+                hasExistingSlot = true
+            )
+        )
+        assertEquals(
+            SessionNewIntentAction.KEEP_ACTIVE_HOST,
+            decideSessionNewIntentAction(
+                hasExplicitTarget = true,
+                targetHostId = "mac-1",
+                activeHostId = "mac-1",
+                activeIsLiveOrConnecting = true,
+                hasExistingSlot = true
+            )
+        )
+        assertEquals(
+            SessionNewIntentAction.RECONNECT_ACTIVE_HOST,
+            decideSessionNewIntentAction(
+                hasExplicitTarget = true,
+                targetHostId = "mac-1",
+                activeHostId = "mac-1",
+                activeIsLiveOrConnecting = false,
+                hasExistingSlot = true
+            )
+        )
+        assertEquals(
+            SessionNewIntentAction.SWITCH_EXISTING_SLOT,
+            decideSessionNewIntentAction(
+                hasExplicitTarget = true,
+                targetHostId = "win-2",
+                activeHostId = "mac-1",
+                activeIsLiveOrConnecting = true,
+                hasExistingSlot = true
+            )
+        )
+        assertEquals(
+            SessionNewIntentAction.OPEN_ADDITIONAL_SLOT,
+            decideSessionNewIntentAction(
+                hasExplicitTarget = true,
+                targetHostId = "win-3",
+                activeHostId = "mac-1",
+                activeIsLiveOrConnecting = true,
+                hasExistingSlot = false
+            )
+        )
+    }
+
+    @Test
+    fun networkRoamingPolicyForcesReconnectOnLanToCellUpgradesOnCellToWifiAndGuardsUsb() {
+        // Wi-Fi LAN_DIRECT -> Cellular MUST reconnect immediately (NEVER lie "rebind succeeded" on 192.168.x.x)
+        assertEquals(
+            NetworkRoamingAction.RECONNECT_IMMEDIATELY,
+            NetworkRoamingPolicy.decideRoamingAction(
+                currentPathKind = ConnectionPathKind.LAN_DIRECT,
+                isNewWifi = false,
+                isNewCellular = true,
+                hasLanIpCandidate = true
+            )
+        )
+        // Cellular Tailscale/P2P -> Home Wi-Fi with saved LAN IP upgrades cleanly back to raw LAN
+        assertEquals(
+            NetworkRoamingAction.UPGRADE_TO_LAN_RECONNECT,
+            NetworkRoamingPolicy.decideRoamingAction(
+                currentPathKind = ConnectionPathKind.TAILSCALE_DIRECT,
+                isNewWifi = true,
+                isNewCellular = false,
+                hasLanIpCandidate = true
+            )
+        )
+        assertEquals(
+            NetworkRoamingAction.UPGRADE_TO_LAN_RECONNECT,
+            NetworkRoamingPolicy.decideRoamingAction(
+                currentPathKind = ConnectionPathKind.P2P_RELAY,
+                isNewWifi = true,
+                isNewCellular = false,
+                hasLanIpCandidate = true
+            )
+        )
+        // Tailscale/P2P on Cellular roam verifies liveness via real Pong before claiming smooth migration
+        assertEquals(
+            NetworkRoamingAction.REBIND_AND_VERIFY_PONG,
+            NetworkRoamingPolicy.decideRoamingAction(
+                currentPathKind = ConnectionPathKind.TAILSCALE_DIRECT,
+                isNewWifi = false,
+                isNewCellular = true,
+                hasLanIpCandidate = true
+            )
+        )
+        // USB wired bridge is untouched by Wi-Fi/Cellular switches or drops
+        assertEquals(
+            NetworkRoamingAction.KEEP_USB_NO_OP,
+            NetworkRoamingPolicy.decideRoamingAction(
+                currentPathKind = ConnectionPathKind.USB_WIRED,
+                isNewWifi = false,
+                isNewCellular = true,
+                hasLanIpCandidate = true
+            )
+        )
+        assertEquals(
+            NetworkLostAction.KEEP_USB_NO_OP,
+            NetworkRoamingPolicy.decideNetworkLostAction(
+                currentPathKind = ConnectionPathKind.USB_WIRED,
+                hasRemainingDefaultNetwork = false
+            )
+        )
+        assertEquals(
+            NetworkLostAction.LAN_WIFI_LOST_IMMEDIATE_NOTICE,
+            NetworkRoamingPolicy.decideNetworkLostAction(
+                currentPathKind = ConnectionPathKind.LAN_DIRECT,
+                hasRemainingDefaultNetwork = false
+            )
+        )
+    }
+
+    @Test
+    fun heartbeatLivenessWatchdogWarnsAt4500msAndTriggersDeadReconnectAt7500ms() {
+        val base = 10_000L
+        assertEquals(
+            LivenessCheckResult.HEALTHY,
+            ConnectionLivenessWatchdog.evaluate(base + 3_000L, base, isConnected = true, isForeground = true)
+        )
+        assertEquals(
+            LivenessCheckResult.WARN_PROBING,
+            ConnectionLivenessWatchdog.evaluate(base + 5_000L, base, isConnected = true, isForeground = true)
+        )
+        assertEquals(
+            LivenessCheckResult.DEAD_RECONNECT,
+            ConnectionLivenessWatchdog.evaluate(base + 9_500L, base, isConnected = true, isForeground = true)
+        )
+        // High-RTT WAN / DERP scales thresholds adaptively instead of killing jittery links at 9.5s
+        assertEquals(
+            LivenessCheckResult.WARN_PROBING,
+            ConnectionLivenessWatchdog.evaluate(base + 9_500L, base, isConnected = true, isForeground = true, rttMs = 1_500f)
+        )
+        assertEquals(
+            LivenessCheckResult.DEAD_RECONNECT,
+            ConnectionLivenessWatchdog.evaluate(base + 12_000L, base, isConnected = true, isForeground = true, rttMs = 1_500f)
+        )
+        // Backgrounded or already disconnected sessions never fire spurious foreground watchdog reconnects
+        assertEquals(
+            LivenessCheckResult.HEALTHY,
+            ConnectionLivenessWatchdog.evaluate(base + 20_000L, base, isConnected = true, isForeground = false)
+        )
+        assertEquals(
+            LivenessCheckResult.HEALTHY,
+            ConnectionLivenessWatchdog.evaluate(base + 20_000L, base, isConnected = false, isForeground = true)
+        )
+    }
+
+    @Test
+    fun roamingDirectReconnectResetsDecodeRouteAndReattachesNdkSurfaceToNewHandle() {
+        val route = app.vela.android.video.VideoDecodeRouteState<String>()
+        val surface = "SurfaceView#1"
+        var attachCount = 0
+
+        // 1. Initial Wi-Fi LAN connection attaches NDK surface once.
+        assertTrue(route.onSurfaceAvailable(surface, tryAttachNdk = true) {
+            attachCount += 1
+            true
+        })
+        assertTrue(route.ndkActive)
+        assertEquals(1, attachCount)
+
+        // 2. Wi-Fi -> 5G roaming calls initiateConnectForSlot directly without waiting for old
+        //    onDisconnected: resetting route MUST clear ndkActive while keeping activeSurface
+        //    ready so the newly connected 5G native handle actually receives attachNdk(surface).
+        assertTrue(route.onDisconnected())
+        assertFalse(route.ndkActive)
+        assertEquals(surface, route.activeSurface)
+
+        assertTrue(route.onSurfaceAvailable(surface, tryAttachNdk = true) {
+            attachCount += 1
+            true
+        })
+        assertTrue(route.ndkActive)
+        assertEquals(2, attachCount)
+    }
+
+    @Test
+    fun generationLeaseNeverShortCircuitsAcrossGenerationBumpOrHostSwitchWithoutOnDisconnected() {
+        val route = app.vela.android.video.VideoDecodeRouteState<String>()
+        val surface = "SurfaceView#1"
+        var attachCount = 0
+
+        // 1. Bind NDK to (mac-1, gen=1) on SurfaceView#1
+        assertTrue(
+            route.onSurfaceAvailable(
+                surface = surface,
+                tryAttachNdk = true,
+                hostId = "mac-1",
+                generation = 1
+            ) {
+                attachCount += 1
+                true
+            }
+        )
+        assertTrue(route.ndkActive)
+        assertEquals("mac-1", route.boundHostId)
+        assertEquals(1, route.boundGeneration)
+        assertTrue(route.isBoundTo(surface, "mac-1", 1))
+        assertEquals(1, attachCount)
+
+        // 2. Repeated surfaceChanged for the EXACT same (surface, hostId, generation) short-circuits
+        assertTrue(
+            route.onSurfaceAvailable(
+                surface = surface,
+                tryAttachNdk = true,
+                hostId = "mac-1",
+                generation = 1
+            ) {
+                attachCount += 1
+                true
+            }
+        )
+        assertEquals("Same lease must short-circuit without redundant attach", 1, attachCount)
+
+        // 3. Direct roaming reconnect advances gen=1 -> gen=2 WITHOUT calling onDisconnected():
+        //    onSurfaceAvailable MUST re-bind unconditionally instead of short-circuiting on stale gen=1!
+        assertFalse(route.isBoundTo(surface, "mac-1", 2))
+        assertTrue(
+            route.onSurfaceAvailable(
+                surface = surface,
+                tryAttachNdk = true,
+                hostId = "mac-1",
+                generation = 2
+            ) {
+                attachCount += 1
+                true
+            }
+        )
+        assertEquals("New generation without onDisconnected MUST invoke attachNdk", 2, attachCount)
+        assertEquals("mac-1", route.boundHostId)
+        assertEquals(2, route.boundGeneration)
+        assertTrue(route.isBoundTo(surface, "mac-1", 2))
+
+        // 4. Host switch mac-1 -> win-2 on the EXACT same surface & generation=2 WITHOUT onDisconnected():
+        //    onSurfaceAvailable MUST re-bind unconditionally for the new host!
+        assertFalse(route.isBoundTo(surface, "win-2", 2))
+        assertTrue(
+            route.onSurfaceAvailable(
+                surface = surface,
+                tryAttachNdk = true,
+                hostId = "win-2",
+                generation = 2
+            ) {
+                attachCount += 1
+                true
+            }
+        )
+        assertEquals("Host switch without onDisconnected MUST invoke attachNdk", 3, attachCount)
+        assertEquals("win-2", route.boundHostId)
+        assertEquals(2, route.boundGeneration)
+
+        // 5. withHostSwitchTransition binds incoming (hostId, generation) atomically
+        val switchedLabel = route.withHostSwitchTransition(
+            surface = surface,
+            isSurfaceValid = { true },
+            resolveBinding = { "mac-1" to 3 }
+        ) {
+            "switched-to-mac-gen3" to true
+        }
+        assertEquals("switched-to-mac-gen3", switchedLabel)
+        assertTrue(route.isBoundTo(surface, "mac-1", 3))
+        assertTrue(
+            route.onSurfaceAvailable(
+                surface = surface,
+                tryAttachNdk = true,
+                hostId = "mac-1",
+                generation = 3
+            ) {
+                attachCount += 1
+                true
+            }
+        )
+        assertEquals("Post-switch exact lease short-circuits cleanly", 3, attachCount)
+
+        // 6. Failed attach clears ndkActive and lease metadata cleanly
+        assertFalse(
+            route.onSurfaceAvailable(
+                surface = surface,
+                tryAttachNdk = true,
+                hostId = "mac-1",
+                generation = 4
+            ) {
+                attachCount += 1
+                false
+            }
+        )
+        assertEquals(4, attachCount)
+        assertFalse(route.ndkActive)
+        assertNull(route.boundHostId)
+        assertNull(route.boundGeneration)
+    }
+
+    @Test
+    fun hubDerivedSurfaceAttachedInvalidatesOnGenerationBumpAndStillDetachesStaleLease() {
+        val transport = NoopTransport()
+        val hub = MultiHostSessionHub<String>(
+            isSurfaceValid = { true },
+            transportFactory = { transport to null }
+        )
+        val slot = hub.openOrGetSlot(HostSessionSpec("mac-1", "Mac", "macos"), makeActive = true)!!
+        val gen1 = ++slot.connectGeneration
+        assertTrue(hub.onSlotConnected("mac-1", "192.168.1.10:47890", "ok", currentSurface = "surf-1", connectGeneration = gen1))
+        assertNotNull(hub.onSlotHelloAcked("mac-1", connectGeneration = gen1))
+        assertEquals(1, transport.attachedCount)
+        assertTrue(slot.surfaceAttached)
+        assertEquals(gen1, slot.surfaceAttachedGeneration)
+
+        // Direct roaming reconnect bumps connectGeneration without calling onSlotDisconnected:
+        // derived surfaceAttached becomes false immediately, while detachAllSurfaces STILL detaches gen-1!
+        val gen2 = ++slot.connectGeneration
+        assertFalse("Derived surfaceAttached must become false on generation bump", slot.surfaceAttached)
+        assertEquals(gen1, slot.surfaceAttachedGeneration)
+        hub.detachAllSurfaces()
+        assertEquals("Stale gen-1 native surface must still be detached", 1, transport.detachedCount)
+        assertNull(slot.surfaceAttachedGeneration)
+
+        // Gen-2 connects (without surface pre-attach), then HelloAck attaches surface for gen-2
+        assertFalse(hub.onSlotConnected("mac-1", "100.64.0.10:47890", "ok", currentSurface = null, attachSurfaceIfActive = false, connectGeneration = gen2))
+        assertFalse(slot.surfaceAttached)
+        val ack2 = hub.onSlotHelloAcked("mac-1", connectGeneration = gen2, currentSurface = "surf-1", attachSurfaceIfActive = true)
+        assertNotNull(ack2)
+        assertTrue(ack2!!.attachedNdkSurface)
+        assertTrue(slot.surfaceAttached)
+        assertEquals(gen2, slot.surfaceAttachedGeneration)
+        assertEquals(2, transport.attachedCount)
+    }
+
+    @Test
+    fun hostSessionSpecOrdersCandidatesLanIpv4ThenTailscaleThenBracketedGlobalIpv6() {
+        val spec = HostSessionSpec(
+            hostId = "mac-v6",
+            hostName = "M4 Mac",
+            lanIp = "192.168.1.86",
+            ephemeralLanHints = listOf("192.168.1.99"),
+            globalIpv6s = listOf("240e:390:1234::1", "2409:8a1e::2"),
+            remoteIp = "100.97.36.39",
+            port = 47890
+        )
+        assertEquals(
+            listOf(
+                "192.168.1.86:47890",
+                "192.168.1.99:47890",
+                "100.97.36.39:47890",
+                "[240e:390:1234::1]:47890",
+                "[2409:8a1e::2]:47890"
+            ),
+            spec.connectEndpoints
+        )
+        assertTrue(spec.hasDirectWanCandidate)
+        assertEquals("240e:390:1234::1", spec.ipv6Ip)
+    }
+
+    @Test
+    fun parsesHostDirectEndpointsInBothSerdeTaggedAndFlatFormatsAndSanitizesIpv6() {
+        val serdeTagged = org.json.JSONObject(
+            """{"HostDirectEndpoints":{"lan_ipv4":"192.168.1.86","tailscale_ip":"100.97.36.39","global_ipv6s":["240e:390:1234::1","fe80::1","::1","fd00::1"],"port":47890}}"""
+        )
+        val parsedTagged = HostDirectEndpointsPayload.parse(serdeTagged)
+        assertNotNull(parsedTagged)
+        assertEquals("192.168.1.86", parsedTagged!!.lanIpv4)
+        assertEquals("100.97.36.39", parsedTagged.tailscaleIp)
+        assertEquals(listOf("240e:390:1234::1"), parsedTagged.globalIpv6s)
+        assertEquals(47890, parsedTagged.port)
+
+        val flat = org.json.JSONObject(
+            """{"type":"host_direct_endpoints","lan_ipv4":"10.0.0.5","tailscale_ip":"","global_ipv6s":["2409:8a1e::42"],"port":47900}"""
+        )
+        val parsedFlat = HostDirectEndpointsPayload.parse(flat)
+        assertNotNull(parsedFlat)
+        assertEquals("10.0.0.5", parsedFlat!!.lanIpv4)
+        assertEquals("", parsedFlat.tailscaleIp)
+        assertEquals(listOf("2409:8a1e::42"), parsedFlat.globalIpv6s)
+        assertEquals(47900, parsedFlat.port)
+
+        assertNull(HostDirectEndpointsPayload.parse(org.json.JSONObject("""{"Pong":{"ts_us":1}}""")))
+    }
+
+    @Test
+    fun roamingAndRelayDirectUpgradePoliciesEnforceVpnTogglePromotionCooldownAndSingleAttemptPerEpoch() {
+        // Turning off FlClash VPN on 5G while on P2P_RELAY with global IPv6 upgrades to direct!
+        assertEquals(
+            NetworkRoamingAction.UPGRADE_TO_DIRECT_RECONNECT,
+            NetworkRoamingPolicy.decideRoamingAction(
+                currentPathKind = ConnectionPathKind.P2P_RELAY,
+                isNewWifi = false,
+                isNewCellular = true,
+                hasLanIpCandidate = true,
+                hasDirectWanCandidate = true,
+                vpnToggled = true
+            )
+        )
+        // Without any direct WAN candidate, VPN toggle probes Pong safely instead of blind reconnect
+        assertEquals(
+            NetworkRoamingAction.REBIND_AND_VERIFY_PONG,
+            NetworkRoamingPolicy.decideRoamingAction(
+                currentPathKind = ConnectionPathKind.P2P_RELAY,
+                isNewWifi = false,
+                isNewCellular = true,
+                hasLanIpCandidate = true,
+                hasDirectWanCandidate = false,
+                vpnToggled = true
+            )
+        )
+
+        val connectedAt = 10_000L
+        // Before 10s cooldown -> blocked
+        assertFalse(
+            RelayDirectUpgradePolicy.shouldAttemptUpgrade(
+                currentPathKind = ConnectionPathKind.P2P_RELAY,
+                measuredRttMs = 325f,
+                hasLocallyReachableDirectCandidate = true,
+                isConnected = true,
+                isForeground = true,
+                isRemoteLocked = false,
+                nowMs = connectedAt + 5_000L,
+                connectedAtMs = connectedAt,
+                lastUpgradeAttemptAtMs = 0L,
+                currentNetworkEpoch = 1L,
+                lastAttemptedNetworkEpoch = -1L
+            )
+        )
+        // Low-RTT relay (<150ms) -> blocked
+        assertFalse(
+            RelayDirectUpgradePolicy.shouldAttemptUpgrade(
+                currentPathKind = ConnectionPathKind.P2P_RELAY,
+                measuredRttMs = 80f,
+                hasLocallyReachableDirectCandidate = true,
+                isConnected = true,
+                isForeground = true,
+                isRemoteLocked = false,
+                nowMs = connectedAt + 12_000L,
+                connectedAtMs = connectedAt,
+                lastUpgradeAttemptAtMs = 0L,
+                currentNetworkEpoch = 1L,
+                lastAttemptedNetworkEpoch = -1L
+            )
+        )
+        // No locally reachable direct route (e.g. FlClash still blocking IPv6) -> blocked (zero video disruption!)
+        assertFalse(
+            RelayDirectUpgradePolicy.shouldAttemptUpgrade(
+                currentPathKind = ConnectionPathKind.P2P_RELAY,
+                measuredRttMs = 325f,
+                hasLocallyReachableDirectCandidate = false,
+                isConnected = true,
+                isForeground = true,
+                isRemoteLocked = false,
+                nowMs = connectedAt + 12_000L,
+                connectedAtMs = connectedAt,
+                lastUpgradeAttemptAtMs = 0L,
+                currentNetworkEpoch = 1L,
+                lastAttemptedNetworkEpoch = -1L
+            )
+        )
+        // High-RTT relay (>=150ms), >=10s cooldown, locally reachable direct route, fresh epoch -> ALLOWED!
+        assertTrue(
+            RelayDirectUpgradePolicy.shouldAttemptUpgrade(
+                currentPathKind = ConnectionPathKind.P2P_RELAY,
+                measuredRttMs = 325f,
+                hasLocallyReachableDirectCandidate = true,
+                isConnected = true,
+                isForeground = true,
+                isRemoteLocked = false,
+                nowMs = connectedAt + 12_000L,
+                connectedAtMs = connectedAt,
+                lastUpgradeAttemptAtMs = 0L,
+                currentNetworkEpoch = 1L,
+                lastAttemptedNetworkEpoch = -1L
+            )
+        )
+        // Same network epoch already attempted -> BLOCKED forever in this epoch (zero connect storms!)
+        assertFalse(
+            RelayDirectUpgradePolicy.shouldAttemptUpgrade(
+                currentPathKind = ConnectionPathKind.P2P_RELAY,
+                measuredRttMs = 325f,
+                hasLocallyReachableDirectCandidate = true,
+                isConnected = true,
+                isForeground = true,
+                isRemoteLocked = false,
+                nowMs = connectedAt + 60_000L,
+                connectedAtMs = connectedAt,
+                lastUpgradeAttemptAtMs = connectedAt + 12_000L,
+                currentNetworkEpoch = 1L,
+                lastAttemptedNetworkEpoch = 1L
+            )
+        )
+        // Next network epoch + cooldown elapsed -> ALLOWED again!
+        assertTrue(
+            RelayDirectUpgradePolicy.shouldAttemptUpgrade(
+                currentPathKind = ConnectionPathKind.P2P_RELAY,
+                measuredRttMs = 325f,
+                hasLocallyReachableDirectCandidate = true,
+                isConnected = true,
+                isForeground = true,
+                isRemoteLocked = false,
+                nowMs = connectedAt + 25_000L,
+                connectedAtMs = connectedAt,
+                lastUpgradeAttemptAtMs = connectedAt + 12_000L,
+                currentNetworkEpoch = 2L,
+                lastAttemptedNetworkEpoch = 1L
+            )
+        )
+
+        // Official Tailscale app (`100.64.0.0/10` OS interface present) -> reachable.
+        assertTrue(
+            RelayDirectUpgradePolicy.isTailscaleCandidateLocallyReachable(
+                localTailscaleIpv4Present = true,
+                activeVpnPresent = false,
+                socketRoutableOverVpn = false
+            )
+        )
+        // FlClash 0.9.6+ Concord `mesh.tailscale`: no `100.x` OS iface, but active VPN + routable socket -> reachable.
+        assertTrue(
+            RelayDirectUpgradePolicy.isTailscaleCandidateLocallyReachable(
+                localTailscaleIpv4Present = false,
+                activeVpnPresent = true,
+                socketRoutableOverVpn = true
+            )
+        )
+        // No Tailscale interface and no VPN (or unroutable) -> NOT reachable.
+        assertFalse(
+            RelayDirectUpgradePolicy.isTailscaleCandidateLocallyReachable(
+                localTailscaleIpv4Present = false,
+                activeVpnPresent = false,
+                socketRoutableOverVpn = true
+            )
+        )
+        assertFalse(
+            RelayDirectUpgradePolicy.isTailscaleCandidateLocallyReachable(
+                localTailscaleIpv4Present = false,
+                activeVpnPresent = true,
+                socketRoutableOverVpn = false
+            )
+        )
     }
 }

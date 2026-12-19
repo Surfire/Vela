@@ -107,6 +107,13 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private var slotColorMetadata: [String: (primaries: String?, transfer: String?)] = [:]
     private var slotGamepadStatus: [String: (driverReady: Bool, warningMessage: String?)] = [:]
     private var announcedGamepadSlotsByHost: [String: Set<UInt8>] = [:]
+    private var lastLoggedViewerVideoKeyBySlot: [String: String] = [:]
+    private var lastLoggedViewerStatsAtBySlot: [String: TimeInterval] = [:]
+    private var autoReconnectAttemptBySlot: [String: Int] = [:]
+    private var autoReconnectTasksBySlot: [String: DispatchWorkItem] = [:]
+    private static let autoReconnectDelaysSec: [Double] = [0.35, 0.70, 1.20, 2.00]
+    private var gamepadRetryAttemptBySlot: [String: Int] = [:]
+    private var gamepadRetryTasksBySlot: [String: DispatchWorkItem] = [:]
     private var gamepadBridge: MacGamepadSessionBridge?
     private var clipboardSync: ClipboardSyncManager?
     private var pingTimer: Timer?
@@ -229,6 +236,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 slot.liveFps = stats.fps
             }
             if stats.width > 0 && stats.height > 0 {
+                let videoKey = "\(stats.width)x\(stats.height)|\(stats.codec.rawValue)|\(stats.isTenBit)"
+                if self.lastLoggedViewerVideoKeyBySlot[slotId] != videoKey {
+                    self.lastLoggedViewerVideoKeyBySlot[slotId] = videoKey
+                    let hostName = self.sessionPool.slot(for: slotId)?.hostName ?? slotId
+                    VelaDiagnosticLog.log(
+                        "viewer",
+                        "Video stream active host=\(hostName) res=\(stats.width)x\(stats.height) codec=\(stats.codec.rawValue) tenBit=\(stats.isTenBit) fps=\(stats.fps)"
+                    )
+                }
                 let sz = CGSize(width: Int(stats.width), height: Int(stats.height))
                 if self.canvasView.remoteVideoSize != sz {
                     self.canvasView.remoteVideoSize = sz
@@ -480,6 +496,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
         slotScreenLockInfo.removeValue(forKey: slotId)
         slotColorMetadata.removeValue(forKey: slotId)
+        lastLoggedViewerVideoKeyBySlot.removeValue(forKey: slotId)
         if let bridge = bridges.removeValue(forKey: slotId) {
             bridge.cancel()
         }
@@ -500,9 +517,58 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
     }
 
+    private func cancelAutoReconnect(forSlotId slotId: String) {
+        autoReconnectTasksBySlot.removeValue(forKey: slotId)?.cancel()
+        autoReconnectAttemptBySlot.removeValue(forKey: slotId)
+    }
+
+    private func cancelAllAutoReconnects() {
+        for (_, work) in autoReconnectTasksBySlot {
+            work.cancel()
+        }
+        autoReconnectTasksBySlot.removeAll()
+        autoReconnectAttemptBySlot.removeAll()
+    }
+
+    private func scheduleAutoReconnectAttempt(slotId: String, attempt: Int) {
+        guard attempt >= 1, attempt <= Self.autoReconnectDelaysSec.count else { return }
+        autoReconnectTasksBySlot.removeValue(forKey: slotId)?.cancel()
+        autoReconnectAttemptBySlot[slotId] = attempt
+        let delay = Self.autoReconnectDelaysSec[attempt - 1]
+        let total = Self.autoReconnectDelaysSec.count
+        let status = attempt == 1
+            ? "正在切换远程桌面会话…"
+            : "正在重连远程桌面会话（第 \(attempt)/\(total) 次）…"
+        sessionPool.updateSlot(slotId) { slot in
+            if slot.isConnecting && !slot.isConnected {
+                slot.statusText = status
+                slot.failureMessage = nil
+            }
+        }
+        syncPublishedFromPool()
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.autoReconnectTasksBySlot.removeValue(forKey: slotId)
+            guard self.autoReconnectAttemptBySlot[slotId] == attempt else { return }
+            guard let dialRes = self.sessionPool.beginScheduledReconnectDial(slotId, statusMessage: status) else {
+                self.autoReconnectAttemptBySlot.removeValue(forKey: slotId)
+                return
+            }
+            VelaDiagnosticLog.log(
+                "viewer",
+                "Auto-reconnect dial host=\(dialRes.slot.hostName) attempt=\(attempt)/\(total) epoch=\(dialRes.connectionEpoch)"
+            )
+            self.launchBridgeDial(slotId: dialRes.slotId, epoch: dialRes.connectionEpoch, host: dialRes.slot.savedHost)
+        }
+        autoReconnectTasksBySlot[slotId] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     /// Retries a failed connection tab in place at its original tab index with a freshly bumped epoch
     /// and restores window/keyboard focus back to that tab.
     func retrySlot(_ slotId: String) {
+        cancelAutoReconnect(forSlotId: slotId)
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
         bridges.removeValue(forKey: slotId)?.cancel()
         guard let retryRes = sessionPool.retrySlot(slotId) else { return }
@@ -567,6 +633,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         let supportsEdr = (activeScreen()?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
         let advertisedColorPrimaries = "display_p3"
         let advertisedColorTransfer = supportsEdr ? "pq" : "srgb"
+        lastLoggedViewerVideoKeyBySlot.removeValue(forKey: slotId)
+        lastLoggedViewerStatsAtBySlot.removeValue(forKey: slotId)
+        VelaDiagnosticLog.log(
+            "viewer",
+            "Dial start host=\(host.name) epoch=\(epoch) target=\(initialTarget.width)x\(initialTarget.height)@\(targetHz)Hz hasDirect=\(candidatesCSV != nil) hasP2P=\(!trimmedP2P.isEmpty)"
+        )
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -617,9 +689,22 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                     guard route.isValid, self.bridges[currentSlotId] === bridge else { return }
                     route.invalidate()
                     self.slotRoutes.removeValue(forKey: currentSlotId)
+                    self.bridges.removeValue(forKey: currentSlotId)?.cancel()
+                    if let attempt = self.autoReconnectAttemptBySlot[currentSlotId],
+                       attempt < Self.autoReconnectDelaysSec.count
+                    {
+                        VelaDiagnosticLog.log(
+                            "viewer",
+                            level: "INFO",
+                            "Auto-reconnect attempt \(attempt)/\(Self.autoReconnectDelaysSec.count) dial failed host=\(host.name) epoch=\(epoch); scheduling retry"
+                        )
+                        self.scheduleAutoReconnectAttempt(slotId: currentSlotId, attempt: attempt + 1)
+                        return
+                    }
+                    self.cancelAutoReconnect(forSlotId: currentSlotId)
                     let msg = "连接「\(host.name)」失败：请确认网络可达、端口放行及首次配对码"
+                    VelaDiagnosticLog.log("viewer", level: "WARN", "Dial failed host=\(host.name) epoch=\(epoch)")
                     guard let failed = self.sessionPool.markSlotFailed(forEpoch: epoch, message: msg) else { return }
-                    self.bridges.removeValue(forKey: failed.slotId)?.cancel()
                     if failed.wasActive {
                         self.resetSharedDecoderAndCanvas(removingDisplayedImage: true)
                         self.syncPublishedFromPool()
@@ -647,8 +732,54 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         gamepadBridge?.setInputPaused(false)
     }
 
+    private func cancelGamepadDriverRetry(forSlotId slotId: String) {
+        gamepadRetryTasksBySlot.removeValue(forKey: slotId)?.cancel()
+        gamepadRetryAttemptBySlot.removeValue(forKey: slotId)
+    }
+
+    private func cancelAllGamepadDriverRetries() {
+        for (_, work) in gamepadRetryTasksBySlot {
+            work.cancel()
+        }
+        gamepadRetryTasksBySlot.removeAll()
+        gamepadRetryAttemptBySlot.removeAll()
+    }
+
+    private func scheduleGamepadDriverRetryIfNeeded(forSlotId slotId: String) {
+        guard gamepadRetryTasksBySlot[slotId] == nil else { return }
+        let currentAttempt = gamepadRetryAttemptBySlot[slotId] ?? 0
+        let hasLocalGamepads = !(gamepadBridge?.connectedSlotsSnapshot().isEmpty ?? true)
+        guard VelaViewerSessionPool.shouldScheduleGamepadDriverRetry(
+            driverReady: false,
+            hasLocalGamepads: hasLocalGamepads,
+            currentAttempt: currentAttempt
+        ) else {
+            return
+        }
+        let nextAttempt = currentAttempt + 1
+        let delay = VelaViewerSessionPool.gamepadDriverRetryDelaysSec[currentAttempt]
+        gamepadRetryAttemptBySlot[slotId] = nextAttempt
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.gamepadRetryTasksBySlot.removeValue(forKey: slotId)
+            guard self.gamepadRetryAttemptBySlot[slotId] == nextAttempt else { return }
+            self.reannounceConnectedGamepads(toSlotId: slotId)
+        }
+        gamepadRetryTasksBySlot[slotId] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     func retryConflictedGamepads() {
         gamepadBridge?.retryConflictedUsbDevices()
+    }
+
+    /// Manually retries both local USB exclusive-access conflicts and remote ViGEmBus attachment
+    /// (re-sending `GamepadConnect` to the active Windows host without requiring a full reconnect).
+    func retryRemoteGamepadAttach() {
+        gamepadBridge?.retryConflictedUsbDevices()
+        guard let slotId = activeHostId else { return }
+        cancelGamepadDriverRetry(forSlotId: slotId)
+        reannounceConnectedGamepads(toSlotId: slotId)
     }
 
     func dismissGamepadWarning() {
@@ -702,12 +833,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     func disconnectSlot(_ slotId: String) {
+        cancelAutoReconnect(forSlotId: slotId)
+        cancelGamepadDriverRetry(forSlotId: slotId)
         inputLifecycleCoordinator.prepareDisconnectSlot(slotId) { [weak self] outgoingId, release in
             self?.sendReleasedInput(release, toSlotId: outgoingId)
         }
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
         slotScreenLockInfo.removeValue(forKey: slotId)
         slotColorMetadata.removeValue(forKey: slotId)
+        lastLoggedViewerVideoKeyBySlot.removeValue(forKey: slotId)
         slotGamepadStatus.removeValue(forKey: slotId)
         if let bridge = bridges.removeValue(forKey: slotId) {
             detachAnnouncedGamepads(fromSlotId: slotId, using: bridge)
@@ -735,6 +869,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     func disconnect() {
+        cancelAllAutoReconnects()
+        cancelAllGamepadDriverRetries()
         inputLifecycleCoordinator.prepareDisconnectAll { [weak self] outgoingId, release in
             self?.sendReleasedInput(release, toSlotId: outgoingId)
         }
@@ -746,6 +882,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotScreenLockInfo.removeAll()
         slotColorMetadata.removeAll()
         slotGamepadStatus.removeAll()
+        lastLoggedViewerVideoKeyBySlot.removeAll()
         let allIds = sessionPool.clearAll()
         for id in allIds {
             if let bridge = bridges.removeValue(forKey: id) {
@@ -1222,16 +1359,64 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             if !outcome.fingerprint.isEmpty && outcome.isActive && pinnedFingerprint.isEmpty {
                 pinnedFingerprint = outcome.fingerprint
             }
+            let connectedHostName = sessionPool.slot(for: rawSlotId)?.hostName ?? rawSlotId
+            VelaDiagnosticLog.log(
+                "viewer",
+                "Transport connected host=\(connectedHostName) epoch=\(epoch) remote=\(remote) wan=\(isWan)"
+            )
             syncPublishedFromPool()
 
         case let .disconnected(reason):
             guard let liveSlot = sessionPool.slot(for: rawSlotId) else { return }
+            VelaDiagnosticLog.log(
+                "viewer",
+                level: liveSlot.isConnected ? "WARN" : "INFO",
+                "Disconnected host=\(liveSlot.hostName) epoch=\(epoch) wasConnected=\(liveSlot.isConnected) reason=\(reason)"
+            )
             route.invalidate()
             slotRoutes.removeValue(forKey: rawSlotId)
             slotScreenLockInfo.removeValue(forKey: rawSlotId)
             slotColorMetadata.removeValue(forKey: rawSlotId)
             slotGamepadStatus.removeValue(forKey: rawSlotId)
             announcedGamepadSlotsByHost.removeValue(forKey: rawSlotId)
+            cancelGamepadDriverRetry(forSlotId: rawSlotId)
+            lastLoggedViewerVideoKeyBySlot.removeValue(forKey: rawSlotId)
+            lastLoggedViewerStatsAtBySlot.removeValue(forKey: rawSlotId)
+            if VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(
+                reason: reason,
+                wasConnected: liveSlot.isConnected
+            ), let reconnect = sessionPool.beginAutoReconnect(
+                forEpoch: epoch,
+                statusMessage: "正在切换远程桌面会话…"
+            ) {
+                bridges.removeValue(forKey: reconnect.slotId)?.cancel()
+                if reconnect.wasActive {
+                    // Flush HEVC decoder cleanly for the incoming session's IDR while keeping the
+                    // last frame visible underneath the brief session-handoff status.
+                    resetSharedDecoderAndCanvas(removingDisplayedImage: false)
+                }
+                if !sessionPool.hasAnyConnectedSlot {
+                    stopSessionSidecars()
+                }
+                VelaDiagnosticLog.log(
+                    "viewer",
+                    "Session handoff detected host=\(reconnect.hostName) epoch=\(epoch); starting silent auto-reconnect"
+                )
+                scheduleAutoReconnectAttempt(slotId: reconnect.slotId, attempt: 1)
+                return
+            }
+            if let attempt = autoReconnectAttemptBySlot[rawSlotId],
+               attempt < Self.autoReconnectDelaysSec.count
+            {
+                bridges.removeValue(forKey: rawSlotId)?.cancel()
+                VelaDiagnosticLog.log(
+                    "viewer",
+                    "Auto-reconnect attempt \(attempt)/\(Self.autoReconnectDelaysSec.count) dropped before HelloAck host=\(liveSlot.hostName) epoch=\(epoch); retrying"
+                )
+                scheduleAutoReconnectAttempt(slotId: rawSlotId, attempt: attempt + 1)
+                return
+            }
+            cancelAutoReconnect(forSlotId: rawSlotId)
             let msg = VelaViewerSessionPool.formatDisconnectMessage(
                 reason: reason,
                 wasConnected: liveSlot.isConnected,
@@ -1282,6 +1467,13 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 slotId: outcome.slotId,
                 remoteAddr: outcome.slot.remoteAddress,
                 fingerprint: outcome.slot.verifiedFingerprint
+            )
+            cancelAutoReconnect(forSlotId: initialSlotId)
+            cancelAutoReconnect(forSlotId: outcome.slotId)
+            cancelAutoReconnect(forSlotId: finalSlotId)
+            VelaDiagnosticLog.log(
+                "viewer",
+                "HelloAck host=\(hostName) epoch=\(epoch) res=\(displayWidth)x\(displayHeight) scale=\(scale) codec=\(activeCodec.rawValue) targetHz=\(outcome.targetRefreshHz)"
             )
             let stillActive = sessionPool.isSlotActive(finalSlotId)
             ensureSessionSidecarsRunning()
@@ -1367,6 +1559,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
         case let .displayChanged(width, height, scale, _, colorPrimaries, colorTransfer):
             let slotId = initialSlotId
+            let hostName = sessionPool.slot(for: slotId)?.hostName ?? slotId
+            VelaDiagnosticLog.log(
+                "viewer",
+                "DisplayChanged host=\(hostName) res=\(width)x\(height) scale=\(scale) primaries=\(colorPrimaries ?? "default") transfer=\(colorTransfer ?? "default")"
+            )
             slotColorMetadata[slotId] = (primaries: colorPrimaries, transfer: colorTransfer)
             sessionPool.updateSlot(slotId) { slot in
                 slot.remoteResolvedScale = scale
@@ -1385,12 +1582,14 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             maybeAutoCorrectOversizedDpi(slotId: slotId, width: width, height: height, scale: scale)
 
         case let .pong(tsUs, rttUs, _, bitrateKbps):
+            // Prefer QUIC's smoothed transport RTT (`rttUs`) over single-packet wall-clock
+            // `nowUs - tsUs` so transient main-actor/control-loop stalls do not skew auto-Hz.
             let nowUs = UInt64(Date().timeIntervalSince1970 * 1_000_000)
             let measuredRtt: Int?
-            if tsUs > 0 && nowUs >= tsUs && (nowUs - tsUs) < 10_000_000 {
-                measuredRtt = max(1, Int((nowUs - tsUs) / 1_000))
-            } else if rttUs > 0 {
+            if rttUs > 0 {
                 measuredRtt = max(1, Int(rttUs / 1_000))
+            } else if tsUs > 0 && nowUs >= tsUs && (nowUs - tsUs) < 10_000_000 {
+                measuredRtt = max(1, Int((nowUs - tsUs) / 1_000))
             } else {
                 measuredRtt = nil
             }
@@ -1403,11 +1602,28 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             ) else { return }
             if let desiredHzUpdate = outcome.desiredRefreshHzUpdate,
                let hzMsg = ProtocolCodec.refreshRateControl(targetHz: desiredHzUpdate) {
+                let hostName = sessionPool.slot(for: outcome.slotId)?.hostName ?? outcome.slotId
+                VelaDiagnosticLog.log(
+                    "viewer",
+                    "Auto refresh-rate switch host=\(hostName) targetHz=\(desiredHzUpdate) rtt=\(measuredRtt ?? 0)ms"
+                )
                 _ = bridges[outcome.slotId]?.sendControlJSON(hzMsg)
             }
             if outcome.isActive {
                 if let measuredRtt { liveRttMs = measuredRtt }
                 remoteBitrateKbps = bitrateKbps
+                let nowSec = CFAbsoluteTimeGetCurrent()
+                let lastLogged = lastLoggedViewerStatsAtBySlot[outcome.slotId] ?? 0
+                if nowSec - lastLogged >= 10.0 {
+                    lastLoggedViewerStatsAtBySlot[outcome.slotId] = nowSec
+                    let slot = sessionPool.slot(for: outcome.slotId)
+                    let hostName = slot?.hostName ?? outcome.slotId
+                    let targetHz = slot?.lastAppliedRefreshHz ?? 0
+                    VelaDiagnosticLog.log(
+                        "viewer",
+                        "Stats host=\(hostName) rtt=\(measuredRtt ?? 0)ms fps=\(liveFps) bitrate=\(bitrateKbps)kbps targetHz=\(targetHz)"
+                    )
+                }
             }
 
         case let .clipboardPush(text):
@@ -1444,6 +1660,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
         case let .screenLockState(locked, screenSharingAvailable, suggestedUsername):
             let slotId = initialSlotId
+            let hostName = sessionPool.slot(for: slotId)?.hostName ?? slotId
+            VelaDiagnosticLog.log(
+                "viewer",
+                "ScreenLockState host=\(hostName) locked=\(locked) screenSharing=\(screenSharingAvailable)"
+            )
             slotScreenLockInfo[slotId] = (
                 locked: locked,
                 screenSharingAvailable: screenSharingAvailable,
@@ -1471,13 +1692,24 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 statusText = "桌面端暂不支持接收文件（已自动拒收「\(safeName)」）"
             }
 
-        case let .gamepadStatus(_, connected, driverReady, _, message):
+        case let .gamepadStatus(gpSlot, _, driverReady, _, message):
             let slotId = initialSlotId
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             let warning: String? = (!driverReady && !trimmed.isEmpty) ? trimmed : nil
-            slotGamepadStatus[slotId] = (driverReady: driverReady && connected, warningMessage: warning)
+            slotGamepadStatus[slotId] = (driverReady: driverReady, warningMessage: warning)
+            if driverReady {
+                cancelGamepadDriverRetry(forSlotId: slotId)
+            } else {
+                // Allow subsequent manual/auto retries to re-send `GamepadConnect` for this slot
+                // once the user finishes installing or enabling ViGEmBus on Windows.
+                if var announced = announcedGamepadSlotsByHost[slotId] {
+                    announced.remove(gpSlot)
+                    announcedGamepadSlotsByHost[slotId] = announced
+                }
+                scheduleGamepadDriverRetryIfNeeded(forSlotId: slotId)
+            }
             if isActive {
-                activeGamepadDriverReady = driverReady && connected
+                activeGamepadDriverReady = driverReady
                 activeGamepadWarningMessage = warning
             }
 
@@ -1494,7 +1726,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         case .fileResponse, .fileProgress,
              .activeAppChanged, .windowListResponse, .axInspectResponse,
              .appIconsResponse, .textInputFocus, .windowThumbnailsResponse,
-             .displayThumbnailsResponse:
+             .displayThumbnailsResponse, .axTreeResponse, .axActionResponse,
+             .agentError, .liveSessionEvent, .windowLocationsResponse,
+             .rtcMediaCapabilities:
             break
 
         case .disconnect:
@@ -1613,6 +1847,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         gamepadBridge?.stop()
         gamepadBridge = nil
         announcedGamepadSlotsByHost.removeAll()
+        cancelAllGamepadDriverRetries()
         gamepadSummary = MacGamepadSummaryState()
         activeGamepadDriverReady = true
         activeGamepadWarningMessage = nil
@@ -1694,6 +1929,33 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             }
         }
         announcedGamepadSlotsByHost[activeSlot.id] = announced
+    }
+
+    private func reannounceConnectedGamepads(toSlotId slotId: String) {
+        guard let slot = sessionPool.slot(for: slotId),
+              activeHostSupportsGamepadPassthrough(slot),
+              let bridge = bridges[slotId],
+              let connected = gamepadBridge?.connectedSlotsSnapshot(),
+              !connected.isEmpty else {
+            return
+        }
+        announcedGamepadSlotsByHost.removeValue(forKey: slotId)
+        var announced: Set<UInt8> = []
+        for (gpSlot, device) in connected {
+            if let msg = ProtocolCodec.gamepadConnectJSON(
+                slot: gpSlot,
+                kind: device.targetKind,
+                name: device.name
+            ) {
+                _ = bridge.sendControlJSON(msg)
+                announced.insert(gpSlot)
+            }
+        }
+        announcedGamepadSlotsByHost[slotId] = announced
+        VelaDiagnosticLog.log(
+            "viewer",
+            "Re-announced \(announced.count) gamepad slot(s) to host=\(slot.hostName)"
+        )
     }
 
     private func handleLocalGamepadConnected(slot: UInt8, device: VelaGamepadDeviceInfo) {
@@ -1864,8 +2126,22 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             if let movedColor = slotColorMetadata.removeValue(forKey: slotId) {
                 slotColorMetadata[recon.finalSlotId] = movedColor
             }
+            if let movedAttempt = autoReconnectAttemptBySlot.removeValue(forKey: slotId) {
+                autoReconnectAttemptBySlot[recon.finalSlotId] = movedAttempt
+            }
+            if let movedTask = autoReconnectTasksBySlot.removeValue(forKey: slotId) {
+                autoReconnectTasksBySlot[recon.finalSlotId] = movedTask
+            }
+            if let movedGpAttempt = gamepadRetryAttemptBySlot.removeValue(forKey: slotId) {
+                gamepadRetryAttemptBySlot[recon.finalSlotId] = movedGpAttempt
+            }
+            if let movedGpTask = gamepadRetryTasksBySlot.removeValue(forKey: slotId) {
+                gamepadRetryTasksBySlot[recon.finalSlotId] = movedGpTask
+            }
         }
         if let dupId = recon.duplicateSlotIdToClose, dupId != recon.finalSlotId {
+            cancelAutoReconnect(forSlotId: dupId)
+            cancelGamepadDriverRetry(forSlotId: dupId)
             slotRoutes.removeValue(forKey: dupId)?.invalidate()
             slotScreenLockInfo.removeValue(forKey: dupId)
             slotColorMetadata.removeValue(forKey: dupId)
@@ -2067,6 +2343,15 @@ struct VelaDesktopViewerView: View {
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.95))
                                 .lineLimit(2)
+                            Button("重新检测") {
+                                model.retryRemoteGamepadAttach()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.primaryCtaInk)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(palette.primaryCtaFill, in: Capsule())
                             Button {
                                 model.dismissGamepadWarning()
                             } label: {
@@ -2294,8 +2579,8 @@ struct VelaDesktopViewerView: View {
         let bg: Color = hasWarning ? palette.amberSoft : (isMacTarget ? Color.white.opacity(0.10) : palette.greenSoft)
 
         return Button {
-            if !conflicts.isEmpty {
-                model.retryConflictedGamepads()
+            if !conflicts.isEmpty || !model.activeGamepadDriverReady || model.activeGamepadWarningMessage != nil {
+                model.retryRemoteGamepadAttach()
             }
         } label: {
             HStack(spacing: 4) {

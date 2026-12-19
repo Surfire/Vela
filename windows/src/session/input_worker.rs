@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use vela_protocol::{ControlMessage, FastInputOp, FastInputPacket, InputEvent, MouseButton};
-use vela_transport::VelaSession;
+use vela_transport::{ClientPermissionTier, HostAuthManager, VelaSession};
 
 pub use crate::input::Win32InputWorker;
 
@@ -537,10 +537,17 @@ pub(crate) fn spawn_fast_input_task(
     session_start: Instant,
     is_locked_flag: Arc<AtomicBool>,
     last_remote_input_ms: Arc<AtomicU64>,
+    host_auth: Option<Arc<HostAuthManager>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stylus_gate = FastInputStylusGate::new();
         while let Ok(pkt) = session.recv_fast_input().await {
+            if let Some(ref auth) = host_auth
+                && let Some(peer_id) = session.peer_auth_id()
+                && auth.permission_tier(peer_id) == ClientPermissionTier::ObserveOnly
+            {
+                continue;
+            }
             let is_gamepad = matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState));
             let locked = is_locked_flag.load(Ordering::Relaxed);
             let decision = if locked || is_gamepad {
@@ -662,6 +669,7 @@ mod tests {
             Instant::now(),
             Arc::clone(&locked),
             Arc::clone(&last_input),
+            None,
         );
 
         let stylus_down = FastInputPacket {

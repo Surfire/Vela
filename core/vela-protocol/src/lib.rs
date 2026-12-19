@@ -30,6 +30,7 @@ pub enum UniStreamKind {
     CursorUpdate = 0x06,
     BinaryAsset = 0x07,
     ClientAudioFrame = 0x08,
+    RtcCapabilities = 0x09,
 }
 
 impl TryFrom<u8> for UniStreamKind {
@@ -44,6 +45,7 @@ impl TryFrom<u8> for UniStreamKind {
             0x06 => Ok(Self::CursorUpdate),
             0x07 => Ok(Self::BinaryAsset),
             0x08 => Ok(Self::ClientAudioFrame),
+            0x09 => Ok(Self::RtcCapabilities),
             _ => Err(ProtocolError::UnknownStreamKind(v)),
         }
     }
@@ -213,7 +215,18 @@ impl VideoFrameHeader {
     }
 }
 
-/// Fixed 13-byte header (after 1-byte UniStreamKind) for Hybrid Still-Sharpness frames.
+/// Reserved `StillFrameHeader.gop_id` sentinel marking an on-demand `SnapshotRequest`
+/// response on `UniStreamKind::StillFrame (0x02)` (correlated by `frame_id = request_id`).
+/// Live 250ms idle sharpness frames always use ordinary GOP epochs (`< u32::MAX`).
+pub const SNAPSHOT_GOP_ID: u32 = u32::MAX;
+
+/// Hard upper bounds enforced on host-side sparse AX/UIA tree capture and snapshots.
+pub const AX_TREE_MAX_DEPTH: u8 = 6;
+pub const AX_TREE_MAX_NODES: u16 = 150;
+pub const SNAPSHOT_MAX_WIDTH: u16 = 3840;
+
+/// Fixed 13-byte header (after 1-byte UniStreamKind) for Hybrid Still-Sharpness frames
+/// and on-demand `SnapshotRequest` frames (`gop_id == SNAPSHOT_GOP_ID`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StillFrameHeader {
     pub gop_id: u32,
@@ -630,7 +643,18 @@ impl GamepadState {
 
 /// Fixed 30-byte big-endian header framed on a persistent `UniStreamKind::CursorUpdate` (`0x06`)
 /// uni-stream: `[visible:u8, has_image:u8, hot_x:u16, hot_y:u16, width:u16, height:u16, x_norm:f32,
-/// y_norm:f32, shape_hash:u64, img_len:u32]`, followed by `img_len` bytes of PNG when `img_len > 0`.
+/// y_norm:f32, shape_hash:u64, img_len_or_meta:u32]`, followed by `img_len` bytes of PNG when
+/// `has_image == 1`.
+///
+/// When `has_image == 0` (`img_len == 0`), bytes `26..30` carry an optional backward-compatible
+/// metadata word tagged with magic byte `0xAC`:
+/// `[0xAC, flags:u8, input_echo_seq:u16]` where:
+/// - `META_FLAG_HAS_INPUT_ECHO` (`0x01`): `input_echo_seq` carries the latest applied 16-bit
+///   client `FastInputPacket.aux` sequence number (`1..=65535`).
+/// - `META_FLAG_IN_BOUNDS` (`0x02`): the cursor's geometric coordinate lies inside the streamed
+///   display bounds even if `visible == false` (e.g. macOS typing auto-hide).
+///
+/// Legacy peers that write `0x0000_0000` decode cleanly as `(in_bounds = visible, input_echo_seq = 0)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CursorUpdateHeader {
     pub visible: bool,
@@ -642,10 +666,16 @@ pub struct CursorUpdateHeader {
     pub y_norm: f32,
     pub shape_hash: u64,
     pub img_len: u32,
+    pub in_bounds: bool,
+    pub input_echo_seq: u16,
 }
 
 impl CursorUpdateHeader {
     pub const WIRE_LEN: usize = 30;
+    pub const META_MAGIC_MASK: u32 = 0xFF00_0000;
+    pub const META_MAGIC_VALUE: u32 = 0xAC00_0000;
+    pub const META_FLAG_HAS_INPUT_ECHO: u8 = 0x01;
+    pub const META_FLAG_IN_BOUNDS: u8 = 0x02;
 
     pub fn encode(&self, dst: &mut BytesMut) {
         dst.reserve(Self::WIRE_LEN);
@@ -658,7 +688,20 @@ impl CursorUpdateHeader {
         dst.put_f32(self.x_norm);
         dst.put_f32(self.y_norm);
         dst.put_u64(self.shape_hash);
-        dst.put_u32(self.img_len);
+        if self.img_len > 0 {
+            dst.put_u32(self.img_len);
+        } else {
+            let mut flags: u8 = 0;
+            if self.input_echo_seq != 0 {
+                flags |= Self::META_FLAG_HAS_INPUT_ECHO;
+            }
+            if self.in_bounds || self.visible {
+                flags |= Self::META_FLAG_IN_BOUNDS;
+            }
+            let meta =
+                Self::META_MAGIC_VALUE | ((flags as u32) << 16) | (self.input_echo_seq as u32);
+            dst.put_u32(meta);
+        }
     }
 
     pub fn decode_body(mut src: &[u8]) -> Result<Self, ProtocolError> {
@@ -678,6 +721,20 @@ impl CursorUpdateHeader {
         let y_norm = src.get_f32();
         let shape_hash = src.get_u64();
         let raw_img_len = src.get_u32();
+        let (img_len, in_bounds, input_echo_seq) = if has_image {
+            (raw_img_len, visible, 0)
+        } else if (raw_img_len & Self::META_MAGIC_MASK) == Self::META_MAGIC_VALUE {
+            let flags = ((raw_img_len >> 16) & 0xFF) as u8;
+            let ib = visible || (flags & Self::META_FLAG_IN_BOUNDS) != 0;
+            let echo = if (flags & Self::META_FLAG_HAS_INPUT_ECHO) != 0 {
+                (raw_img_len & 0xFFFF) as u16
+            } else {
+                0
+            };
+            (0, ib, echo)
+        } else {
+            (0, visible, 0)
+        };
         Ok(Self {
             visible,
             hot_x,
@@ -687,7 +744,9 @@ impl CursorUpdateHeader {
             x_norm,
             y_norm,
             shape_hash,
-            img_len: if has_image { raw_img_len } else { 0 },
+            img_len,
+            in_bounds,
+            input_echo_seq,
         })
     }
 }
@@ -698,6 +757,8 @@ impl CursorUpdateHeader {
 pub enum DatagramKind {
     FastInput = 0x15,
     CursorPosition = 0x16,
+    VideoShard = 0x17,
+    VideoFeedback = 0x18,
 }
 
 impl TryFrom<u8> for DatagramKind {
@@ -707,8 +768,452 @@ impl TryFrom<u8> for DatagramKind {
         match v {
             0x15 => Ok(Self::FastInput),
             0x16 => Ok(Self::CursorPosition),
+            0x17 => Ok(Self::VideoShard),
+            0x18 => Ok(Self::VideoFeedback),
             _ => Err(ProtocolError::UnknownDatagramKind(v)),
         }
+    }
+}
+
+/// Current `vela-rtc` QUIC-Datagram media engine protocol revision.
+pub const RTC_PROTOCOL_VERSION: u16 = 1;
+/// Hard ceiling on total wire bytes for any `vela-rtc` QUIC datagram (`0x17` or `0x18`),
+/// keeping ample headroom inside the RFC 9000 `1200` B UDP payload floor.
+pub const RTC_MAX_DATAGRAM_BYTES: usize = 1080;
+/// Maximum payload bytes carried inside a single `0x17 VideoShard` datagram (`1080 - 30 = 1050`).
+pub const RTC_MAX_SHARD_PAYLOAD_BYTES: usize = RTC_MAX_DATAGRAM_BYTES - VideoShardHeader::WIRE_LEN;
+/// Maximum source data shards per `GF(2^8)` FEC sub-block (bounds RS matrix latency and fits inside a `u64` NACK bitmap).
+pub const RTC_MAX_BLOCK_DATA_SHARDS: u8 = 48;
+/// Maximum total shards (`K + R`) per `GF(2^8)` Reed-Solomon sub-block.
+pub const RTC_MAX_BLOCK_TOTAL_SHARDS: u8 = 255;
+/// Maximum TWCC-lite arrival samples packed into one `0x18 VideoFeedback` datagram.
+pub const RTC_MAX_FEEDBACK_TWCC_SAMPLES: usize = 48;
+/// Maximum shard-level NACK entries packed into one `0x18 VideoFeedback` datagram.
+pub const RTC_MAX_FEEDBACK_NACK_ENTRIES: usize = 16;
+/// Hard safety cap on total `[VideoFrameHeader || encoded_video_payload]` bytes carried over `vela-rtc` (`16 MiB`).
+pub const RTC_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Supported FEC schemes bitmask advertised in `ControlMessage::RtcMediaCapabilities` and
+/// `UniStreamKind::RtcCapabilities` (`0x09`).
+pub const RTC_FEC_XOR: u8 = 0x01;
+pub const RTC_FEC_RS_GF256: u8 = 0x02;
+
+/// Flag bit carried in `RtcCapabilitiesHeader` wire byte 5 (`flags`).
+pub const RTC_CAPS_FLAG_ADAPTIVE_ENABLED: u8 = 0x01;
+
+/// Fixed 6-byte big-endian body (after 1-byte `UniStreamKind::RtcCapabilities = 0x09`) for
+/// backward-compatible `vela-rtc` capability advertisement.
+///
+/// Unlike Stream-0 `ControlMessage::RtcMediaCapabilities` (discriminant `59`), legacy v0.6/v0.7
+/// peers safely ignore unknown `UniStreamKind` uni-streams with `STOP_SENDING(0)` without breaking
+/// Stream-0 postcard framing or disconnecting the QUIC session across Direct QUIC, USB-C, and
+/// `iroh` P2P.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtcCapabilitiesHeader {
+    pub version: u16,
+    pub max_datagram_bytes: u16,
+    pub fec_schemes: u8,
+    pub adaptive_enabled: bool,
+}
+
+impl RtcCapabilitiesHeader {
+    pub const WIRE_LEN: usize = 6;
+
+    /// Encodes the 6-byte body WITHOUT the leading `UniStreamKind::RtcCapabilities` (`0x09`) byte.
+    pub fn encode_body(&self, dst: &mut BytesMut) {
+        dst.reserve(Self::WIRE_LEN);
+        dst.put_u16(self.version);
+        dst.put_u16(self.max_datagram_bytes);
+        dst.put_u8(self.fec_schemes);
+        dst.put_u8(if self.adaptive_enabled {
+            RTC_CAPS_FLAG_ADAPTIVE_ENABLED
+        } else {
+            0
+        });
+    }
+
+    /// Encodes `UniStreamKind::RtcCapabilities = 0x09` + 6-byte body (7 bytes total).
+    pub fn encode(&self, dst: &mut BytesMut) {
+        dst.reserve(1 + Self::WIRE_LEN);
+        dst.put_u8(UniStreamKind::RtcCapabilities as u8);
+        self.encode_body(dst);
+    }
+
+    /// Decodes from a buffer positioned immediately AFTER the 1-byte `UniStreamKind::RtcCapabilities`.
+    pub fn decode_body(mut src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::WIRE_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::WIRE_LEN,
+                actual: src.len(),
+            });
+        }
+        let version = src.get_u16();
+        let max_datagram_bytes = src.get_u16();
+        let fec_schemes = src.get_u8();
+        let flags = src.get_u8();
+        Ok(Self {
+            version,
+            max_datagram_bytes,
+            fec_schemes,
+            adaptive_enabled: (flags & RTC_CAPS_FLAG_ADAPTIVE_ENABLED) != 0,
+        })
+    }
+
+    /// Converts this uni-stream advertisement into the equivalent `ControlMessage::RtcMediaCapabilities`
+    /// payload for uniform higher-layer telemetry and host/client event callbacks.
+    pub fn into_control_message(self) -> ControlMessage {
+        ControlMessage::RtcMediaCapabilities {
+            version: self.version,
+            max_datagram_bytes: self.max_datagram_bytes,
+            fec_schemes: self.fec_schemes,
+            adaptive_enabled: self.adaptive_enabled,
+        }
+    }
+}
+
+/// Flags carried in `VideoShardHeader.flags`.
+pub const RTC_SHARD_FLAG_KEYFRAME: u8 = 0x01;
+pub const RTC_SHARD_FLAG_DISPOSABLE: u8 = 0x02;
+pub const RTC_SHARD_FLAG_RETRANSMIT: u8 = 0x04;
+
+/// Flags carried in `VideoFeedbackDatagram.flags`.
+pub const RTC_FEEDBACK_FLAG_PLI: u8 = 0x01;
+
+/// Fixed 30-byte wire header (including leading `0x17` kind byte) for a FEC-protected `vela-rtc`
+/// video shard datagram. The FEC-protected frame payload begins with the 22-byte
+/// `VideoFrameHeader` body followed by the encoded H.264/HEVC bitstream bytes, so metadata
+/// survives even if shard 0 is lost and recovered via FEC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoShardHeader {
+    pub flags: u8,
+    pub transport_seq: u32,
+    pub gop_id: u32,
+    pub frame_id: u32,
+    pub send_ts_us: u32,
+    /// Exact unpadded byte length of `[VideoFrameHeader (22 B) || encoded_video_payload]`.
+    pub frame_len: u32,
+    pub block_idx: u8,
+    pub block_count: u8,
+    pub data_shards_k: u8,
+    pub parity_shards_r: u8,
+    pub shard_idx: u8,
+    pub payload_len: u16,
+}
+
+impl VideoShardHeader {
+    pub const WIRE_LEN: usize = 30;
+
+    pub fn is_keyframe(&self) -> bool {
+        (self.flags & RTC_SHARD_FLAG_KEYFRAME) != 0
+    }
+
+    pub fn is_disposable(&self) -> bool {
+        (self.flags & RTC_SHARD_FLAG_DISPOSABLE) != 0
+    }
+
+    pub fn is_retransmit(&self) -> bool {
+        (self.flags & RTC_SHARD_FLAG_RETRANSMIT) != 0
+    }
+
+    pub fn is_parity(&self) -> bool {
+        self.shard_idx >= self.data_shards_k
+    }
+
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        let frame_len = self.frame_len as usize;
+        if !(VideoFrameHeader::WIRE_LEN..=RTC_MAX_FRAME_BYTES).contains(&frame_len) {
+            return Err(ProtocolError::InvalidDatagram(
+                "video shard frame_len out of bounds",
+            ));
+        }
+        if self.block_count == 0 || self.block_idx >= self.block_count {
+            return Err(ProtocolError::InvalidDatagram(
+                "video shard block index out of bounds",
+            ));
+        }
+        if self.data_shards_k == 0 || self.data_shards_k > RTC_MAX_BLOCK_DATA_SHARDS {
+            return Err(ProtocolError::InvalidDatagram(
+                "video shard data_shards_k out of bounds",
+            ));
+        }
+        let total_shards = u16::from(self.data_shards_k) + u16::from(self.parity_shards_r);
+        if total_shards > u16::from(RTC_MAX_BLOCK_TOTAL_SHARDS)
+            || u16::from(self.shard_idx) >= total_shards
+        {
+            return Err(ProtocolError::InvalidDatagram(
+                "video shard shard_idx or parity_shards_r out of bounds",
+            ));
+        }
+        let payload_len = usize::from(self.payload_len);
+        if payload_len == 0 || payload_len > RTC_MAX_SHARD_PAYLOAD_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "video shard payload_len out of bounds",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self, dst: &mut [u8; Self::WIRE_LEN]) -> Result<(), ProtocolError> {
+        self.validate()?;
+        dst[0] = DatagramKind::VideoShard as u8;
+        dst[1] = self.flags;
+        dst[2..6].copy_from_slice(&self.transport_seq.to_be_bytes());
+        dst[6..10].copy_from_slice(&self.gop_id.to_be_bytes());
+        dst[10..14].copy_from_slice(&self.frame_id.to_be_bytes());
+        dst[14..18].copy_from_slice(&self.send_ts_us.to_be_bytes());
+        dst[18..22].copy_from_slice(&self.frame_len.to_be_bytes());
+        dst[22] = self.block_idx;
+        dst[23] = self.block_count;
+        dst[24] = self.data_shards_k;
+        dst[25] = self.parity_shards_r;
+        dst[26] = self.shard_idx;
+        dst[27] = 0; // reserved
+        dst[28..30].copy_from_slice(&self.payload_len.to_be_bytes());
+        Ok(())
+    }
+
+    pub fn encode_datagram(&self, payload: &[u8], dst: &mut BytesMut) -> Result<(), ProtocolError> {
+        if payload.len() != usize::from(self.payload_len) {
+            return Err(ProtocolError::InvalidDatagram(
+                "video shard payload slice length mismatch",
+            ));
+        }
+        let mut hdr = [0u8; Self::WIRE_LEN];
+        self.encode(&mut hdr)?;
+        let total_len = Self::WIRE_LEN + payload.len();
+        if total_len > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "video shard datagram exceeds 1080B wire cap",
+            ));
+        }
+        dst.reserve(total_len);
+        dst.extend_from_slice(&hdr);
+        dst.extend_from_slice(payload);
+        Ok(())
+    }
+
+    pub fn decode_datagram(src: &[u8]) -> Result<(Self, &[u8]), ProtocolError> {
+        if src.len() < Self::WIRE_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::WIRE_LEN,
+                actual: src.len(),
+            });
+        }
+        if src.len() > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "video shard datagram exceeds 1080B wire cap",
+            ));
+        }
+        if DatagramKind::try_from(src[0])? != DatagramKind::VideoShard {
+            return Err(ProtocolError::UnknownDatagramKind(src[0]));
+        }
+        let header = Self {
+            flags: src[1],
+            transport_seq: u32::from_be_bytes([src[2], src[3], src[4], src[5]]),
+            gop_id: u32::from_be_bytes([src[6], src[7], src[8], src[9]]),
+            frame_id: u32::from_be_bytes([src[10], src[11], src[12], src[13]]),
+            send_ts_us: u32::from_be_bytes([src[14], src[15], src[16], src[17]]),
+            frame_len: u32::from_be_bytes([src[18], src[19], src[20], src[21]]),
+            block_idx: src[22],
+            block_count: src[23],
+            data_shards_k: src[24],
+            parity_shards_r: src[25],
+            shard_idx: src[26],
+            payload_len: u16::from_be_bytes([src[28], src[29]]),
+        };
+        header.validate()?;
+        let expected_total = Self::WIRE_LEN + usize::from(header.payload_len);
+        if src.len() != expected_total {
+            return Err(ProtocolError::InvalidDatagram(
+                "video shard wire length does not match payload_len",
+            ));
+        }
+        Ok((header, &src[Self::WIRE_LEN..]))
+    }
+}
+
+/// 12-byte TWCC-lite arrival timestamp record carried inside `0x18 VideoFeedbackDatagram`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TwccArrivalSample {
+    pub transport_seq: u32,
+    pub send_ts_us: u32,
+    pub recv_ts_us: u32,
+}
+
+impl TwccArrivalSample {
+    pub const WIRE_LEN: usize = 12;
+}
+
+/// 18-byte shard-level selective NACK entry carried inside `0x18 VideoFeedbackDatagram`.
+/// Bit `i` (`0..64`) in `missing_bitmap` requests shard `base_shard_idx + i`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardNackEntry {
+    pub gop_id: u32,
+    pub frame_id: u32,
+    pub block_idx: u8,
+    pub base_shard_idx: u8,
+    pub missing_bitmap: u64,
+}
+
+impl ShardNackEntry {
+    pub const WIRE_LEN: usize = 18;
+}
+
+/// Compact receiver-to-sender `0x18 VideoFeedback` datagram carrying TWCC-lite arrival timings,
+/// shard-level NACK bitmaps, sliding-window loss rate, decoded watermark, and optional PLI.
+/// Maximum wire size is `30 + 48*12 + 16*18 = 894` B (`<= 1080` B).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFeedbackDatagram {
+    pub flags: u8,
+    pub feedback_seq: u32,
+    pub echo_send_ts_us: u32,
+    pub hold_time_us: u32,
+    pub highest_decoded_gop_id: u32,
+    pub highest_decoded_frame_id: u32,
+    pub pli_gop_id: u32,
+    pub loss_rate_q16: u16,
+    pub twcc_samples: Vec<TwccArrivalSample>,
+    pub nack_entries: Vec<ShardNackEntry>,
+}
+
+impl VideoFeedbackDatagram {
+    pub const FIXED_HEADER_LEN: usize = 30;
+
+    pub fn is_pli(&self) -> bool {
+        (self.flags & RTC_FEEDBACK_FLAG_PLI) != 0
+    }
+
+    pub fn loss_rate(&self) -> f64 {
+        f64::from(self.loss_rate_q16) / f64::from(u16::MAX)
+    }
+
+    pub fn quantize_loss_rate(rate: f64) -> u16 {
+        (rate.clamp(0.0, 1.0) * f64::from(u16::MAX)).round() as u16
+    }
+
+    pub fn wire_len(&self) -> usize {
+        Self::FIXED_HEADER_LEN
+            + self.twcc_samples.len() * TwccArrivalSample::WIRE_LEN
+            + self.nack_entries.len() * ShardNackEntry::WIRE_LEN
+    }
+
+    pub fn encode(&self, dst: &mut BytesMut) -> Result<(), ProtocolError> {
+        if self.twcc_samples.len() > RTC_MAX_FEEDBACK_TWCC_SAMPLES {
+            return Err(ProtocolError::InvalidDatagram(
+                "video feedback twcc_samples exceeds max limit",
+            ));
+        }
+        if self.nack_entries.len() > RTC_MAX_FEEDBACK_NACK_ENTRIES {
+            return Err(ProtocolError::InvalidDatagram(
+                "video feedback nack_entries exceeds max limit",
+            ));
+        }
+        let total_len = self.wire_len();
+        if total_len > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "video feedback datagram exceeds 1080B wire cap",
+            ));
+        }
+        dst.reserve(total_len);
+        dst.put_u8(DatagramKind::VideoFeedback as u8);
+        dst.put_u8(self.flags);
+        dst.put_u32(self.feedback_seq);
+        dst.put_u32(self.echo_send_ts_us);
+        dst.put_u32(self.hold_time_us);
+        dst.put_u32(self.highest_decoded_gop_id);
+        dst.put_u32(self.highest_decoded_frame_id);
+        dst.put_u32(self.pli_gop_id);
+        dst.put_u16(self.loss_rate_q16);
+        dst.put_u8(self.twcc_samples.len() as u8);
+        dst.put_u8(self.nack_entries.len() as u8);
+        for s in &self.twcc_samples {
+            dst.put_u32(s.transport_seq);
+            dst.put_u32(s.send_ts_us);
+            dst.put_u32(s.recv_ts_us);
+        }
+        for n in &self.nack_entries {
+            dst.put_u32(n.gop_id);
+            dst.put_u32(n.frame_id);
+            dst.put_u8(n.block_idx);
+            dst.put_u8(n.base_shard_idx);
+            dst.put_u64(n.missing_bitmap);
+        }
+        Ok(())
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::FIXED_HEADER_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::FIXED_HEADER_LEN,
+                actual: src.len(),
+            });
+        }
+        if src.len() > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "video feedback datagram exceeds 1080B wire cap",
+            ));
+        }
+        if DatagramKind::try_from(src[0])? != DatagramKind::VideoFeedback {
+            return Err(ProtocolError::UnknownDatagramKind(src[0]));
+        }
+        let mut cur = &src[1..];
+        let flags = cur.get_u8();
+        let feedback_seq = cur.get_u32();
+        let echo_send_ts_us = cur.get_u32();
+        let hold_time_us = cur.get_u32();
+        let highest_decoded_gop_id = cur.get_u32();
+        let highest_decoded_frame_id = cur.get_u32();
+        let pli_gop_id = cur.get_u32();
+        let loss_rate_q16 = cur.get_u16();
+        let twcc_count = usize::from(cur.get_u8());
+        let nack_count = usize::from(cur.get_u8());
+        if twcc_count > RTC_MAX_FEEDBACK_TWCC_SAMPLES {
+            return Err(ProtocolError::InvalidDatagram(
+                "video feedback twcc_count exceeds max limit",
+            ));
+        }
+        if nack_count > RTC_MAX_FEEDBACK_NACK_ENTRIES {
+            return Err(ProtocolError::InvalidDatagram(
+                "video feedback nack_count exceeds max limit",
+            ));
+        }
+        let expected_rem =
+            twcc_count * TwccArrivalSample::WIRE_LEN + nack_count * ShardNackEntry::WIRE_LEN;
+        if cur.len() != expected_rem {
+            return Err(ProtocolError::InvalidDatagram(
+                "video feedback wire length mismatch",
+            ));
+        }
+        let mut twcc_samples = Vec::with_capacity(twcc_count);
+        for _ in 0..twcc_count {
+            twcc_samples.push(TwccArrivalSample {
+                transport_seq: cur.get_u32(),
+                send_ts_us: cur.get_u32(),
+                recv_ts_us: cur.get_u32(),
+            });
+        }
+        let mut nack_entries = Vec::with_capacity(nack_count);
+        for _ in 0..nack_count {
+            nack_entries.push(ShardNackEntry {
+                gop_id: cur.get_u32(),
+                frame_id: cur.get_u32(),
+                block_idx: cur.get_u8(),
+                base_shard_idx: cur.get_u8(),
+                missing_bitmap: cur.get_u64(),
+            });
+        }
+        Ok(Self {
+            flags,
+            feedback_seq,
+            echo_send_ts_us,
+            hold_time_us,
+            highest_decoded_gop_id,
+            highest_decoded_frame_id,
+            pli_gop_id,
+            loss_rate_q16,
+            twcc_samples,
+            nack_entries,
+        })
     }
 }
 
@@ -929,6 +1434,86 @@ pub enum GamepadKind {
     #[default]
     Xbox360,
     DualShock4,
+}
+
+/// Single bounded accessibility node returned by `ControlMessage::AxTreeResponse`.
+///
+/// Security invariant: whenever `is_secure` is `true` (macOS `AXSecureTextField` /
+/// `AXPasswordField` or Windows UIA `IsPassword`), the host MUST NOT read the control's
+/// value/selected-text attribute and MUST emit `value: ""`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AxElementNode {
+    /// Snapshot-bound generation token formatted as `"s<8hex>:<index>"`.
+    pub token: String,
+    pub role: String,
+    #[serde(default)]
+    pub subrole: String,
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    /// Normalized bounding box `[x, y, width, height]` in `[0.0, 1.0]` inside the target display/window.
+    pub rect_norm: [f32; 4],
+    #[serde(default)]
+    pub actions: Vec<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub is_secure: bool,
+}
+
+/// Visual annotation primitive rendered by the Host in read-only Guide mode ("point without clicking").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuideAnnotationKind {
+    Highlight,
+    Circle,
+    Arrow,
+    Label,
+}
+
+/// Single `norm1000` (`0..=1000`) read-only overlay annotation rendered on the Host's active display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuideAnnotation {
+    pub kind: GuideAnnotationKind,
+    pub x_1000: u16,
+    pub y_1000: u16,
+    #[serde(default)]
+    pub w_1000: u16,
+    #[serde(default)]
+    pub h_1000: u16,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub ttl_ms: u32,
+}
+
+/// Rich cross-display window placement entry returned by `ControlMessage::WindowLocationsResponse` (`57`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowLocationEntry {
+    pub window_id: u32,
+    pub pid: u32,
+    pub app_name: String,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default)]
+    pub title: String,
+    pub display_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub is_on_virtual_display: bool,
+    #[serde(default)]
+    pub moved_by_vela: bool,
+    #[serde(default)]
+    pub original_display_id: Option<String>,
+    #[serde(default)]
+    pub is_frontmost: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Reliable Stream 0 control-plane messages exchanged between Vela Host and Client.
@@ -1223,6 +1808,150 @@ pub enum ControlMessage {
         small_motor: u8,
         #[serde(default)]
         duration_ms: u16,
+    },
+    // --- v0.8 trailing variants (MUST stay appended at tail for v0.1..v0.7 postcard compatibility) ---
+    /// Discriminant 47 — Client -> Host: on-demand single-frame snapshot request (works even when
+    /// live video capture is paused). Host replies on `UniStreamKind::StillFrame (0x02)` with
+    /// `gop_id = SNAPSHOT_GOP_ID` (`u32::MAX`) and `frame_id = request_id`, or sends `AgentError`.
+    SnapshotRequest {
+        request_id: u32,
+        #[serde(default)]
+        display_id: Option<String>,
+        #[serde(default)]
+        window_id: Option<u32>,
+        #[serde(default)]
+        max_width: u16,
+        format: StillFormat,
+    },
+    /// Discriminant 48 — Client -> Host: on-demand bounded sparse accessibility tree capture
+    /// (enforces 80ms per-call timeout, depth/node caps, and zero-read on secure password fields).
+    AxTreeRequest {
+        request_id: u32,
+        #[serde(default)]
+        display_id: Option<String>,
+        #[serde(default)]
+        window_id: Option<u32>,
+        #[serde(default)]
+        max_depth: u8,
+        #[serde(default)]
+        max_nodes: u16,
+    },
+    /// Discriminant 49 — Host -> Client: bounded sparse accessibility tree with snapshot-bound tokens.
+    AxTreeResponse {
+        request_id: u32,
+        generation: u32,
+        #[serde(default)]
+        window_id: Option<u32>,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        elapsed_ms: u16,
+        #[serde(default)]
+        elements: Vec<AxElementNode>,
+    },
+    /// Discriminant 50 — Client -> Host: execute a semantic accessibility action against a
+    /// snapshot-bound `element_token` (`"s<8hex>:<index>"`) without stealing cursor/focus.
+    AxActionRequest {
+        request_id: u32,
+        token: String,
+        action: String,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    /// Discriminant 51 — Host -> Client: structured execution result for `AxActionRequest`.
+    AxActionResponse {
+        request_id: u32,
+        ok: bool,
+        #[serde(default)]
+        error_code: Option<String>,
+        #[serde(default)]
+        message: String,
+        #[serde(default)]
+        retryable: bool,
+    },
+    /// Discriminant 52 — Host -> Client: fail-fast structured error correlated by `request_id`
+    /// (`0` when unsolicited, e.g. `TIER_DENIED` on write input).
+    AgentError {
+        request_id: u32,
+        code: String,
+        #[serde(default)]
+        message: String,
+        #[serde(default)]
+        retryable: bool,
+    },
+    /// Discriminant 53 — Client -> Host: read-only visual guidance overlay ("Guide mode":
+    /// draw click-through highlights/circles/arrows/labels in `norm1000` without injecting input).
+    /// Allowed in `ObserveOnly`, `VirtualOnly`, and `FullControl` permission tiers.
+    GuideOverlay {
+        #[serde(default)]
+        annotations: Vec<GuideAnnotation>,
+        #[serde(default)]
+        clear: bool,
+    },
+    /// Discriminant 54 — Client -> Host: mobile/remote Live Voice+Vision session control.
+    LiveSessionControl {
+        active: bool,
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        tts_model: Option<String>,
+        #[serde(default)]
+        control_mode: Option<String>,
+        #[serde(default)]
+        text_input: Option<String>,
+        #[serde(default)]
+        barge_in: bool,
+        #[serde(default)]
+        confirm_token: Option<String>,
+        #[serde(default)]
+        follow_agent_display: Option<bool>,
+    },
+    /// Discriminant 55 — Host -> Client: serialized `BridgeEvent` JSON emitted during Live sessions.
+    LiveSessionEvent {
+        event_json: String,
+    },
+    /// Discriminant 56 — Client -> Host: query rich cross-display window locations (optional app filter).
+    WindowLocationsRequest {
+        request_id: u32,
+        #[serde(default)]
+        app_filter: Option<String>,
+    },
+    /// Discriminant 57 — Host -> Client: cross-display window placement list correlated by `request_id`.
+    WindowLocationsResponse {
+        request_id: u32,
+        #[serde(default)]
+        windows: Vec<WindowLocationEntry>,
+    },
+    /// Discriminant 58 — Client -> Host: move a window to `"virtual"`, `"primary"`, or `"physical:<id>"`.
+    MoveWindowToDisplay {
+        request_id: u32,
+        window_id: u32,
+        target_display: String,
+        #[serde(default = "default_true")]
+        fit_to_display: bool,
+    },
+    /// Discriminant 59 — Bidirectional: advertises `vela-rtc` QUIC-Datagram media engine support
+    /// and negotiated limits. Older v0.1..v0.8.0 peers never send this variant, so sessions remain
+    /// on zero-tax QUIC Stream-per-Frame with full backward wire compatibility.
+    RtcMediaCapabilities {
+        version: u16,
+        max_datagram_bytes: u16,
+        fec_schemes: u8,
+        #[serde(default = "default_true")]
+        adaptive_enabled: bool,
+    },
+    /// Discriminant 60 — Host -> Client: advertises live host direct network endpoints (LAN IPv4,
+    /// Tailscale IP, global unicast IPv6 addresses, and UDP port) for zero-config direct/IPv6
+    /// roaming. Sent ONLY after peer advertises `RtcMediaCapabilities` (`0x09` or Stream-0 `59`)
+    /// so legacy v0.1..v0.8.0 clients never encounter discriminant 60.
+    HostDirectEndpoints {
+        #[serde(default)]
+        lan_ipv4: String,
+        #[serde(default)]
+        tailscale_ip: String,
+        #[serde(default)]
+        global_ipv6s: Vec<String>,
+        port: u16,
     },
 }
 
@@ -1829,6 +2558,8 @@ mod tests {
             y_norm: 0.75,
             shape_hash: 0xDEAD_BEEF_CAFE_BABE,
             img_len: 1024,
+            in_bounds: true,
+            input_echo_seq: 0,
         };
         let mut buf = BytesMut::new();
         with_img.encode(&mut buf);
@@ -1838,24 +2569,55 @@ mod tests {
         let decoded = CursorUpdateHeader::decode_body(&buf).unwrap();
         assert_eq!(decoded, with_img);
 
-        let pos_only = CursorUpdateHeader {
+        let pos_only_hidden_in_bounds = CursorUpdateHeader {
             visible: false,
             hot_x: 0,
             hot_y: 0,
             width: 0,
             height: 0,
-            x_norm: 0.5,
-            y_norm: 0.5,
+            x_norm: 0.35,
+            y_norm: 0.85,
             shape_hash: 0xDEAD_BEEF_CAFE_BABE,
             img_len: 0,
+            in_bounds: true,
+            input_echo_seq: 42,
         };
         let mut buf2 = BytesMut::new();
-        pos_only.encode(&mut buf2);
+        pos_only_hidden_in_bounds.encode(&mut buf2);
         assert_eq!(buf2.len(), 30);
         assert_eq!(buf2[0], 0); // visible
         assert_eq!(buf2[1], 0); // has_image
         let decoded2 = CursorUpdateHeader::decode_body(&buf2).unwrap();
-        assert_eq!(decoded2, pos_only);
+        assert_eq!(decoded2, pos_only_hidden_in_bounds);
+
+        let pos_only_oob = CursorUpdateHeader {
+            visible: false,
+            hot_x: 0,
+            hot_y: 0,
+            width: 0,
+            height: 0,
+            x_norm: 0.0,
+            y_norm: 0.0,
+            shape_hash: 0xDEAD_BEEF_CAFE_BABE,
+            img_len: 0,
+            in_bounds: false,
+            input_echo_seq: 0,
+        };
+        let mut buf_oob = BytesMut::new();
+        pos_only_oob.encode(&mut buf_oob);
+        assert_eq!(
+            CursorUpdateHeader::decode_body(&buf_oob).unwrap(),
+            pos_only_oob
+        );
+
+        // Legacy 30-byte payload with has_image=0 and raw_img_len=0 decodes safely
+        let mut legacy = buf2.clone();
+        legacy[26..30].copy_from_slice(&0u32.to_be_bytes());
+        let decoded_legacy = CursorUpdateHeader::decode_body(&legacy).unwrap();
+        assert!(!decoded_legacy.visible);
+        assert!(!decoded_legacy.in_bounds);
+        assert_eq!(decoded_legacy.input_echo_seq, 0);
+        assert_eq!(decoded_legacy.img_len, 0);
 
         assert!(matches!(
             CursorUpdateHeader::decode_body(&[0u8; 29]),
@@ -2011,6 +2773,8 @@ mod tests {
                 y_norm: 0.65,
                 shape_hash: 0x1234_5678,
                 img_len: 0,
+                in_bounds: true,
+                input_echo_seq: 1234,
             },
         };
         let mut cur_wire = [0u8; CursorPositionDatagram::WIRE_LEN];
@@ -2364,6 +3128,136 @@ mod tests {
                 large_motor: 120,
                 small_motor: 40,
                 duration_ms: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn v08_live_and_spatial_window_variants_roundtrip_and_discriminants() {
+        let msgs = vec![
+            (
+                54u8,
+                ControlMessage::LiveSessionControl {
+                    active: true,
+                    provider: Some("mira".into()),
+                    tts_model: Some("moss-tts-nano".into()),
+                    control_mode: Some("live".into()),
+                    text_input: Some("把微信移到虚拟屏".into()),
+                    barge_in: true,
+                    confirm_token: Some("cfm_abc".into()),
+                    follow_agent_display: Some(true),
+                },
+            ),
+            (
+                55u8,
+                ControlMessage::LiveSessionEvent {
+                    event_json: r#"{"event":"turn_complete"}"#.into(),
+                },
+            ),
+            (
+                56u8,
+                ControlMessage::WindowLocationsRequest {
+                    request_id: 201,
+                    app_filter: Some("WeChat".into()),
+                },
+            ),
+            (
+                57u8,
+                ControlMessage::WindowLocationsResponse {
+                    request_id: 201,
+                    windows: vec![WindowLocationEntry {
+                        window_id: 42,
+                        pid: 1337,
+                        app_name: "WeChat".into(),
+                        bundle_id: "com.tencent.xinWeChat".into(),
+                        title: "Chat".into(),
+                        display_id: "virtual".into(),
+                        display_name: "Vela Virtual".into(),
+                        is_on_virtual_display: true,
+                        moved_by_vela: true,
+                        original_display_id: Some("primary".into()),
+                        is_frontmost: true,
+                    }],
+                },
+            ),
+            (
+                58u8,
+                ControlMessage::MoveWindowToDisplay {
+                    request_id: 202,
+                    window_id: 42,
+                    target_display: "virtual".into(),
+                    fit_to_display: true,
+                },
+            ),
+        ];
+
+        for (expected_discriminant, msg) in msgs {
+            let wire = encode_control(&msg).unwrap();
+            assert_eq!(wire[4], expected_discriminant);
+            assert_eq!(decode_control(&wire[4..]).unwrap(), msg);
+            let json = serde_json::to_string(&msg).unwrap();
+            let reparsed: ControlMessage = serde_json::from_str(&json).unwrap();
+            assert_eq!(reparsed, msg);
+        }
+
+        // MoveWindowToDisplay omitting `fit_to_display` defaults to `true`.
+        let min_move: ControlMessage = serde_json::from_str(
+            r#"{"MoveWindowToDisplay":{"request_id":9,"window_id":12,"target_display":"primary"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            min_move,
+            ControlMessage::MoveWindowToDisplay {
+                request_id: 9,
+                window_id: 12,
+                target_display: "primary".into(),
+                fit_to_display: true,
+            }
+        );
+    }
+
+    #[test]
+    fn host_direct_endpoints_discriminant_60_roundtrip_and_bounds() {
+        let caps = ControlMessage::RtcMediaCapabilities {
+            version: RTC_PROTOCOL_VERSION,
+            max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+            fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+            adaptive_enabled: true,
+        };
+        assert_eq!(encode_control(&caps).unwrap()[4], 59);
+
+        let ep = ControlMessage::HostDirectEndpoints {
+            lan_ipv4: "192.168.1.42".into(),
+            tailscale_ip: "100.64.0.9".into(),
+            global_ipv6s: vec!["240e:390:1234::1".into(), "2409:8a00::2".into()],
+            port: 47890,
+        };
+        let wire = encode_control(&ep).unwrap();
+        let declared_len = u32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]) as usize;
+        assert_eq!(declared_len, wire.len() - 4);
+        assert_eq!(wire[4], 60, "HostDirectEndpoints MUST be discriminant 60");
+        assert_eq!(decode_control(&wire[4..]).unwrap(), ep);
+
+        // Truncated postcard & trailing garbage fail closed.
+        assert!(decode_control(&wire[4..wire.len() - 1]).is_err());
+        let mut trailing = wire[4..].to_vec();
+        trailing.push(0x00);
+        assert!(decode_control(&trailing).is_err());
+
+        // Canonical JSON roundtrip + optional default fields.
+        let json = serde_json::to_string(&ep).unwrap();
+        let reparsed: ControlMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(reparsed, ep);
+
+        let minimal: ControlMessage =
+            serde_json::from_str(r#"{"HostDirectEndpoints":{"port":47890}}"#).unwrap();
+        assert_eq!(
+            minimal,
+            ControlMessage::HostDirectEndpoints {
+                lan_ipv4: String::new(),
+                tailscale_ip: String::new(),
+                global_ipv6s: Vec::new(),
+                port: 47890,
             }
         );
     }

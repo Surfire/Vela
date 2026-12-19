@@ -27,6 +27,8 @@ pub struct ClientMicStats {
 }
 
 type MicFrameSink = Box<dyn Fn(&AudioFrameHeader, &[u8]) + Send + Sync>;
+/// Callback invoked on `0x08` client mic frames while Mobile Live is active.
+pub type LiveMicFrameSink = std::sync::Arc<dyn Fn(&AudioFrameHeader, &[u8]) -> bool + Send + Sync>;
 
 /// Clean, testable virtual-microphone receiver hook wired to `AudioMicControl` and `0x08` streams.
 ///
@@ -42,6 +44,7 @@ pub struct ClientMicReceiver {
     last_sample_rate: AtomicU32,
     last_channels: AtomicU8,
     sink: Mutex<Option<MicFrameSink>>,
+    live_sink: Mutex<Option<LiveMicFrameSink>>,
 }
 
 impl ClientMicReceiver {
@@ -56,6 +59,13 @@ impl ClientMicReceiver {
     {
         if let Ok(mut guard) = self.sink.lock() {
             *guard = sink.map(|f| Box::new(f) as MicFrameSink);
+        }
+    }
+
+    /// Attaches a Mobile Vela Live uplink callback invoked for `0x08` frames while Live is active.
+    pub fn set_live_sink(&self, sink: Option<LiveMicFrameSink>) {
+        if let Ok(mut guard) = self.live_sink.lock() {
+            *guard = sink;
         }
     }
 
@@ -77,7 +87,13 @@ impl ClientMicReceiver {
         if payload.is_empty() || payload.len() > MAX_CLIENT_MIC_FRAME_BYTES {
             return false;
         }
-        if !self.enabled.load(Ordering::Relaxed) {
+        let mic_enabled = self.enabled.load(Ordering::Relaxed);
+        let live_cb = self.live_sink.lock().ok().and_then(|g| g.clone());
+        let live_consumed = live_cb
+            .as_ref()
+            .map(|cb| cb(header, payload))
+            .unwrap_or(false);
+        if !mic_enabled && !live_consumed {
             self.dropped_disabled.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -89,7 +105,8 @@ impl ClientMicReceiver {
             .store(header.sample_rate, Ordering::Relaxed);
         self.last_channels.store(header.channels, Ordering::Relaxed);
 
-        if let Ok(guard) = self.sink.lock()
+        if mic_enabled
+            && let Ok(guard) = self.sink.lock()
             && let Some(cb) = guard.as_ref()
         {
             cb(header, payload);
@@ -101,6 +118,9 @@ impl ClientMicReceiver {
     /// `clear_stats()` is called (or resets active state safely between sessions).
     pub fn on_session_ended(&self) {
         self.enabled.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.live_sink.lock() {
+            *guard = None;
+        }
     }
 
     /// Resets active flag and all frame/byte counters.

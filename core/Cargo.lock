@@ -3325,8 +3325,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "vela-cli"
+version = "0.8.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "crc32fast",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "vela-domain",
+ "vela-protocol",
+ "vela-transport",
+]
+
+[[package]]
 name = "vela-domain"
-version = "0.7.5"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -3338,7 +3357,7 @@ dependencies = [
 
 [[package]]
 name = "vela-ffi"
-version = "0.7.5"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "jni 0.21.1",
@@ -3352,7 +3371,7 @@ dependencies = [
 
 [[package]]
 name = "vela-protocol"
-version = "0.7.5"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "postcard",
@@ -3363,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "vela-rfb"
-version = "0.7.5"
+version = "0.8.0"
 dependencies = [
  "aes",
  "flate2",
@@ -3377,13 +3396,14 @@ dependencies = [
 
 [[package]]
 name = "vela-transport"
-version = "0.7.5"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "getrandom 0.2.17",
  "iroh",
  "noq-proto",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustls",
  "serde",

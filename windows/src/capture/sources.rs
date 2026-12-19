@@ -2,6 +2,8 @@
 //! DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1` with FP16/BGRA8 format negotiation +
 //! `IDXGIOutput6::GetDesc1` HDR detection), and GDI fallback (for `WinSta0\Winlogon` / disconnected RDP).
 
+use crate::display::{MonitorDescriptor, find_primary_monitor, select_active_display};
+
 /// Bounded kernel wait timeout (ms) for `IDXGIOutputDuplication::AcquireNextFrame` during
 /// steady-state capture so WDDM wakes the capture thread in `<0.2ms` upon desktop present while
 /// blocking at 0% CPU when idle and staying responsive (`<= 8ms`) to stop/pause/keyframe/still.
@@ -9,6 +11,62 @@ pub const DXGI_ACQUIRE_STEADY_WAIT_MS: u32 = 8;
 
 /// Initial frame wait timeout (ms) on a freshly opened or switched DXGI Desktop Duplication output.
 pub const DXGI_ACQUIRE_INITIAL_WAIT_MS: u32 = 16;
+
+/// Consecutive initial `DXGI_ERROR_WAIT_TIMEOUT` polls (~192ms) before DXGI Desktop Duplication
+/// seeds a single initial desktop frame via GDI so a freshly switched 100%-static virtual display
+/// emits its first IDR keyframe promptly without waiting for desktop animation.
+pub const DXGI_STATIC_BOOTSTRAP_TIMEOUT_THRESHOLD: u32 = 12;
+
+/// Returns `true` when DXGI Desktop Duplication has not yet received any frame since opening and
+/// has timed out repeatedly on a static display, warranting a one-shot initial GDI frame seed.
+pub const fn dxgi_should_bootstrap_initial_frame(
+    has_previous_frame: bool,
+    initial_timeout_count: u32,
+) -> bool {
+    !has_previous_frame && initial_timeout_count >= DXGI_STATIC_BOOTSTRAP_TIMEOUT_THRESHOLD
+}
+
+/// Pure-Rust target monitor resolution state machine for capture start & mid-session recovery.
+///
+/// - Preserves strict target binding (`target_device_name`) during normal mode switches so capture
+///   never leaks the physical display while a virtual display is rotating or re-attaching.
+/// - When `allow_virtual_rebind` is enabled after bounded retries and `prefer_virtual` is true,
+///   rebinds cleanly to another live virtual display (e.g. if Windows renumbered `DISPLAY2 -> DISPLAY3`).
+/// - When `allow_physical_fallback` is enabled after sustained virtual display unavailability,
+///   falls back honestly to the primary physical display instead of hanging capture forever.
+pub fn resolve_target_monitor_from_list(
+    monitors: &[MonitorDescriptor],
+    prefer_virtual: bool,
+    target_device_name: Option<&str>,
+    allow_virtual_rebind: bool,
+    allow_physical_fallback: bool,
+) -> Option<(String, bool)> {
+    if let Some(target) = target_device_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(exact) = monitors
+            .iter()
+            .find(|m| m.device_name.eq_ignore_ascii_case(target))
+        {
+            return Some((exact.device_name.clone(), exact.is_virtual));
+        }
+        if allow_virtual_rebind
+            && prefer_virtual
+            && let Some(rebound) = monitors
+                .iter()
+                .find(|m| m.is_virtual && m.width >= 360 && m.height >= 360)
+        {
+            return Some((rebound.device_name.clone(), true));
+        }
+        if allow_physical_fallback && let Some(primary) = find_primary_monitor(monitors) {
+            return Some((primary.device_name, primary.is_virtual));
+        }
+        return None;
+    }
+
+    if let Some(chosen) = select_active_display(monitors, prefer_virtual).1 {
+        return Some((chosen.device_name, chosen.is_virtual));
+    }
+    None
+}
 
 /// Computes the `IDXGIOutputDuplication::AcquireNextFrame` timeout in milliseconds:
 /// - `0` when the encoder already has queued/in-flight output (or an immediate keyframe can be
@@ -52,12 +110,15 @@ pub fn dxgi_should_process_frame(
 
 #[cfg(windows)]
 pub(crate) mod win32 {
-    use super::{dxgi_acquire_wait_ms, dxgi_should_process_frame};
+    use super::{
+        dxgi_acquire_wait_ms, dxgi_should_bootstrap_initial_frame, dxgi_should_process_frame,
+        resolve_target_monitor_from_list,
+    };
     use crate::capture::gpu_yuv::resolve_dxgi_capture_rotation;
     use crate::capture::gpu_yuv::win32::{
         GpuRotationBlitter, create_d3d11_device, create_d3d11_device_for_adapter,
     };
-    use crate::display::{target_hmonitor, target_hmonitor_for_device};
+    use crate::display::{enumerate_monitors, target_hmonitor, target_hmonitor_for_device};
     use anyhow::{Context, Result, anyhow};
     use windows::Graphics::Capture::{
         Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
@@ -66,6 +127,7 @@ pub(crate) mod win32 {
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
+    use windows::Win32::Foundation::E_ACCESSDENIED;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
@@ -76,9 +138,11 @@ pub(crate) mod win32 {
         DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
-        DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
-        IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource,
+        CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+        DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
+        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIFactory1,
+        IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource,
     };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
@@ -93,6 +157,51 @@ pub(crate) mod win32 {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     use windows::core::Interface;
 
+    /// Resolves an exact Windows display device name (e.g. `r"\\.\DISPLAY2"`) to its live
+    /// `HMONITOR`, optionally permitting virtual-display rebind (when Windows renumbers a VDD
+    /// across driver resets) or clean physical-primary fallback after bounded start retries.
+    pub(crate) fn resolve_target_hmonitor_with_rebind(
+        prefer_virtual: bool,
+        target_device_name: Option<&str>,
+        allow_virtual_rebind: bool,
+        allow_physical_fallback: bool,
+    ) -> Option<(HMONITOR, Option<String>, bool)> {
+        let monitors = enumerate_monitors();
+        if let Some((resolved_dev, is_virtual)) = resolve_target_monitor_from_list(
+            &monitors,
+            prefer_virtual,
+            target_device_name,
+            allow_virtual_rebind,
+            allow_physical_fallback,
+        ) {
+            if let Some(hmon) = target_hmonitor_for_device(&resolved_dev) {
+                return Some((hmon, Some(resolved_dev), is_virtual));
+            }
+            tracing::debug!(
+                "[vela-win-capture] resolved device '{}' has no live HMONITOR yet; awaiting fast retry",
+                resolved_dev
+            );
+            if !allow_physical_fallback {
+                return None;
+            }
+        }
+
+        if let Some(target) = target_device_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(exact) = target_hmonitor_for_device(target) {
+                return Some((exact, Some(target.to_string()), prefer_virtual));
+            }
+            if allow_physical_fallback {
+                return target_hmonitor(false).map(|hm| (hm, None, false));
+            }
+            tracing::debug!(
+                "[vela-win-capture] target device '{}' not ready yet; awaiting fast retry without leaking physical monitor",
+                target
+            );
+            return None;
+        }
+        target_hmonitor(prefer_virtual).map(|hm| (hm, None, prefer_virtual))
+    }
+
     /// Resolves an exact Windows display device name (e.g. `r"\\.\DISPLAY2"`) STRICTLY to its
     /// `HMONITOR`. During VDD mode switches, if `target_device_name` is explicitly requested and
     /// temporarily absent, returns `None` so capture retries in `80ms` instead of silently leaking
@@ -101,17 +210,8 @@ pub(crate) mod win32 {
         prefer_virtual: bool,
         target_device_name: Option<&str>,
     ) -> Option<HMONITOR> {
-        if let Some(target) = target_device_name.map(str::trim).filter(|s| !s.is_empty()) {
-            let found = target_hmonitor_for_device(target);
-            if found.is_none() {
-                tracing::debug!(
-                    "[vela-win-capture] target device '{}' not ready yet; awaiting fast retry without leaking physical monitor",
-                    target
-                );
-            }
-            return found;
-        }
-        target_hmonitor(prefer_virtual)
+        resolve_target_hmonitor_with_rebind(prefer_virtual, target_device_name, false, false)
+            .map(|(hm, _, _)| hm)
     }
 
     /// Probes via `IDXGIOutput6::GetDesc1` whether `hmonitor` is actively outputting Windows HDR
@@ -169,9 +269,13 @@ pub(crate) mod win32 {
             rotator: Option<GpuRotationBlitter>,
             dupl_rotation_raw: i32,
             output_rotation_raw: i32,
+            mon_left: i32,
+            mon_top: i32,
             mon_w: u32,
             mon_h: u32,
             hide_cursor: bool,
+            initial_timeout_count: u32,
+            bootstrap_bgra_buf: Vec<u8>,
         },
         Gdi {
             left: i32,
@@ -267,9 +371,13 @@ pub(crate) mod win32 {
                     rotator,
                     dupl_rotation_raw,
                     output_rotation_raw,
+                    mon_left,
+                    mon_top,
                     mon_w,
                     mon_h,
                     hide_cursor,
+                    initial_timeout_count,
+                    bootstrap_bgra_buf,
                 } => {
                     let total_wait_ms =
                         dxgi_acquire_wait_ms(last_frame_tex.is_some(), has_pending_encoder_output);
@@ -402,7 +510,10 @@ pub(crate) mod win32 {
                                 };
                                 let _ = unsafe { duplication.ReleaseFrame() };
                                 match res_tex? {
-                                    Some(tex) => return Ok(AcquireTextureOutcome::Frame(tex)),
+                                    Some(tex) => {
+                                        *initial_timeout_count = 0;
+                                        return Ok(AcquireTextureOutcome::Frame(tex));
+                                    }
                                     None if wait_deadline.is_some()
                                         && attempt < MAX_POINTER_ONLY_SKIPS =>
                                     {
@@ -420,6 +531,74 @@ pub(crate) mod win32 {
                                 }
                             }
                             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                                if last_frame_tex.is_none() {
+                                    *initial_timeout_count =
+                                        initial_timeout_count.saturating_add(1);
+                                    if dxgi_should_bootstrap_initial_frame(
+                                        false,
+                                        *initial_timeout_count,
+                                    ) && capture_monitor_gdi_bgra(
+                                        *mon_left,
+                                        *mon_top,
+                                        *mon_w,
+                                        *mon_h,
+                                        bootstrap_bgra_buf,
+                                    )
+                                    .is_ok()
+                                    {
+                                        let tex_desc = D3D11_TEXTURE2D_DESC {
+                                            Width: *mon_w,
+                                            Height: *mon_h,
+                                            MipLevels: 1,
+                                            ArraySize: 1,
+                                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                            SampleDesc: DXGI_SAMPLE_DESC {
+                                                Count: 1,
+                                                Quality: 0,
+                                            },
+                                            Usage: D3D11_USAGE_DEFAULT,
+                                            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0
+                                                | D3D11_BIND_RENDER_TARGET.0)
+                                                as u32,
+                                            CPUAccessFlags: 0,
+                                            MiscFlags: 0,
+                                        };
+                                        let mut seed_tex: Option<ID3D11Texture2D> = None;
+                                        if unsafe {
+                                            device.CreateTexture2D(
+                                                &tex_desc,
+                                                None,
+                                                Some(&mut seed_tex),
+                                            )
+                                        }
+                                        .is_ok()
+                                            && let Some(dst_tex) = seed_tex
+                                        {
+                                            let row_pitch = (*mon_w) * 4;
+                                            unsafe {
+                                                context.UpdateSubresource(
+                                                    &dst_tex,
+                                                    0,
+                                                    None,
+                                                    bootstrap_bgra_buf.as_ptr().cast(),
+                                                    row_pitch,
+                                                    0,
+                                                );
+                                            }
+                                            *last_frame_tex = Some(dst_tex.clone());
+                                            *last_frame_rtv = None;
+                                            *initial_timeout_count = 0;
+                                            bootstrap_bgra_buf.clear();
+                                            bootstrap_bgra_buf.shrink_to_fit();
+                                            tracing::info!(
+                                                "[vela-win-capture] seeded initial static DXGI frame ({}x{}) via one-shot GDI snapshot",
+                                                *mon_w,
+                                                *mon_h
+                                            );
+                                            return Ok(AcquireTextureOutcome::Frame(dst_tex));
+                                        }
+                                    }
+                                }
                                 return Ok(if total_wait_ms > 0 {
                                     AcquireTextureOutcome::TimedOutAfterWait
                                 } else {
@@ -428,7 +607,47 @@ pub(crate) mod win32 {
                             }
                             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                                 return Err(anyhow!(
-                                    "DXGI Desktop Duplication access lost (desktop switched or mode changed)"
+                                    "DXGI_ERROR_ACCESS_LOST: DXGI Desktop Duplication access lost (desktop switched or mode changed)"
+                                ));
+                            }
+                            Err(e) if e.code() == DXGI_ERROR_DEVICE_REMOVED => {
+                                return Err(anyhow!(
+                                    "DXGI_ERROR_DEVICE_REMOVED: GPU/IddCx adapter removed during display transition"
+                                ));
+                            }
+                            Err(e) if e.code() == DXGI_ERROR_DEVICE_RESET => {
+                                return Err(anyhow!(
+                                    "DXGI_ERROR_DEVICE_RESET: GPU/IddCx adapter reset during display transition"
+                                ));
+                            }
+                            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => {
+                                return Err(anyhow!(
+                                    "DXGI_ERROR_NOT_FOUND: DXGI output disappeared during display switch"
+                                ));
+                            }
+                            Err(e) if e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => {
+                                return Err(anyhow!(
+                                    "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: DXGI output transiently unavailable during display switch"
+                                ));
+                            }
+                            Err(e) if e.code() == DXGI_ERROR_INVALID_CALL => {
+                                return Err(anyhow!(
+                                    "DXGI_ERROR_INVALID_CALL: DXGI duplication invalidated by display topology change"
+                                ));
+                            }
+                            Err(e) if e.code() == DXGI_ERROR_SESSION_DISCONNECTED => {
+                                return Err(anyhow!(
+                                    "DXGI_ERROR_SESSION_DISCONNECTED: Windows desktop session switched"
+                                ));
+                            }
+                            Err(e) if e.code() == DXGI_ERROR_UNSUPPORTED => {
+                                return Err(anyhow!(
+                                    "DXGI_ERROR_UNSUPPORTED: DXGI output unsupported during mode/topology transition"
+                                ));
+                            }
+                            Err(e) if e.code() == E_ACCESSDENIED => {
+                                return Err(anyhow!(
+                                    "E_ACCESSDENIED: DXGI desktop access transiently denied during display/desktop switch"
                                 ));
                             }
                             Err(e) => return Err(e.into()),
@@ -648,9 +867,13 @@ pub(crate) mod win32 {
                         rotator: None,
                         dupl_rotation_raw,
                         output_rotation_raw,
+                        mon_left: rect.left,
+                        mon_top: rect.top,
                         mon_w: u32::from(mon_w),
                         mon_h: u32::from(mon_h),
                         hide_cursor,
+                        initial_timeout_count: 0,
+                        bootstrap_bgra_buf: Vec::new(),
                     },
                     mon_w,
                     mon_h,
@@ -759,14 +982,29 @@ pub(crate) mod win32 {
                 }
             }
         } else {
-            match open_wgc_source(hmonitor, hide_cursor, want_fp16, desktop_is_hdr) {
-                Ok(opened) => Ok(opened),
-                Err(wgc_err) => {
-                    tracing::warn!(
-                        "[vela-win-capture] WGC start failed ({wgc_err:#}); trying DXGI Desktop Duplication"
+            match open_dxgi_duplication_for_monitor(hmonitor, hide_cursor, want_fp16) {
+                Ok(opened) => {
+                    tracing::info!(
+                        "[vela-win-capture] using zero-copy DXGI Desktop Duplication ({}x{}, system=false, hdr={}, fp16={}, hide_cursor={})",
+                        opened.mon_w,
+                        opened.mon_h,
+                        opened.desktop_is_hdr,
+                        opened.is_fp16,
+                        hide_cursor
                     );
-                    open_dxgi_duplication_for_monitor(hmonitor, hide_cursor, want_fp16)
-                        .map_err(|_| wgc_err)
+                    Ok(opened)
+                }
+                Err(dxgi_err) => {
+                    tracing::warn!(
+                        "[vela-win-capture] DXGI Desktop Duplication unavailable ({dxgi_err:#}); trying Windows.Graphics.Capture"
+                    );
+                    open_wgc_source(hmonitor, hide_cursor, want_fp16, desktop_is_hdr).map_err(
+                        |wgc_err| {
+                            anyhow!(
+                                "DXGI Desktop Duplication failed ({dxgi_err:#}); WGC start failed ({wgc_err:#})"
+                            )
+                        },
+                    )
                 }
             }
         }

@@ -3,6 +3,7 @@ package app.vela.android.session
 import android.view.Surface
 import app.vela.android.MacWindowItem
 import app.vela.android.prefs.SavedVelaHost
+import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.ReconnectBackoff
 import app.vela.android.transport.VelaNativeClient
 
@@ -76,34 +77,44 @@ data class HostSessionSpec(
     val pairingToken: String = "",
     val rfbUsername: String = "",
     val preferredDisplayTarget: String? = null,
-    val ephemeralLanHints: List<String> = emptyList()
+    val ephemeralLanHints: List<String> = emptyList(),
+    val globalIpv6s: List<String> = emptyList()
 ) {
+    val ipv6Ip: String
+        get() = globalIpv6s.firstOrNull().orEmpty()
+
+    val hasDirectWanCandidate: Boolean
+        get() = globalIpv6s.isNotEmpty() || remoteIp.isNotBlank()
+
     val effectivePreferredDisplayTarget: String
         get() = preferredDisplayTarget?.trim()?.takeIf { it.isNotEmpty() }
             ?: SavedVelaHost.DEFAULT_MOBILE_DISPLAY_TARGET
 
+    /**
+     * Ordered direct QUIC connect candidates fed into `connectEx` alongside USB (auto-prioritized
+     * in Rust) and iroh P2P fallback:
+     * LAN IPv4 -> ephemeral mDNS LAN hints -> Tailscale / remote IP -> Direct Global IPv6 (`[240e:...]:port`).
+     * Keeping Tailscale ahead of raw global IPv6 ensures a healthy Tailscale tunnel is never beaten
+     * by a VPN/FlClash-proxied IPv6 route, while zero-VPN 5G still races global IPv6 immediately.
+     */
     val connectEndpoints: List<String>
         get() = buildList {
             val seen = HashSet<String>()
-            fun addHostIp(rawIp: String) {
-                val clean = rawIp.trim()
-                if (clean.isEmpty()) return
-                val ep = if (clean.contains(':') && !clean.startsWith("[")) "[$clean]:$port" else "$clean:$port"
-                if (seen.add(ep)) add(ep)
+            fun addFormatted(raw: String) {
+                val ep = ConnectionPathClassifier.formatHostPort(raw, port)
+                if (ep.isNotEmpty() && seen.add(ep)) add(ep)
             }
-            addHostIp(lanIp)
+            addFormatted(lanIp)
             for (hint in ephemeralLanHints) {
-                val clean = hint.trim()
-                if (clean.isEmpty()) continue
-                val ep = when {
-                    clean.startsWith("[") && clean.contains("]:") -> clean
-                    clean.count { it == ':' } == 1 -> clean
-                    clean.contains(':') -> "[$clean]:$port"
-                    else -> "$clean:$port"
-                }
-                if (seen.add(ep)) add(ep)
+                addFormatted(hint)
             }
-            addHostIp(remoteIp)
+            addFormatted(remoteIp)
+            for (v6 in globalIpv6s) {
+                val normalized = ConnectionPathClassifier.normalizeGlobalUnicastIpv6(v6) ?: v6.trim()
+                if (normalized.isNotEmpty()) {
+                    addFormatted(normalized)
+                }
+            }
         }
 
     companion object {
@@ -118,7 +129,8 @@ data class HostSessionSpec(
             p2pEndpointId = host.p2pEndpointId,
             pairingToken = host.pairingToken,
             rfbUsername = host.rfbUsername,
-            preferredDisplayTarget = host.preferredDisplayTarget
+            preferredDisplayTarget = host.preferredDisplayTarget,
+            globalIpv6s = host.globalIpv6s
         )
     }
 }
@@ -180,6 +192,14 @@ class HostSessionSlot<S : Any>(
     @Volatile
     var lastPongAtMs: Long = 0L
     @Volatile
+    var lastInboundTrafficAtMs: Long = 0L
+    @Volatile
+    var connectedAtMs: Long = 0L
+    @Volatile
+    var lastRelayUpgradeAttemptAtMs: Long = 0L
+    @Volatile
+    var lastRelayUpgradeNetworkEpoch: Long = -1L
+    @Volatile
     var remoteVideoWidth: Int = 0
     @Volatile
     var remoteVideoHeight: Int = 0
@@ -200,7 +220,22 @@ class HostSessionSlot<S : Any>(
     @Volatile
     var intentionalDisconnect: Boolean = false
     @Volatile
-    var surfaceAttached: Boolean = false
+    var surfaceAttachedGeneration: Int? = null
+
+    /**
+     * Generation-bound surface lease view: `true` ONLY when a native surface is attached for the
+     * slot's current [connectGeneration]. Any generation increment immediately invalidates the
+     * lease without requiring an intermediate `onSlotDisconnected` call.
+     */
+    val surfaceAttached: Boolean
+        get() = surfaceAttachedGeneration != null && surfaceAttachedGeneration == connectGeneration
+
+    /**
+     * Whether the underlying transport still holds ANY native surface attachment (including a
+     * superseded generation) that must be detached on teardown, demotion, or error.
+     */
+    internal val hasAnySurfaceAttached: Boolean
+        get() = surfaceAttachedGeneration != null
     @Volatile
     var videoPausedByStandby: Boolean = false
     @Volatile
@@ -359,7 +394,8 @@ class MultiHostSessionHub<S : Any>(
             val existing = slots[spec.hostId]
             if (existing != null) {
                 existing.spec = spec.copy(
-                    preferredDisplayTarget = spec.preferredDisplayTarget ?: existing.spec.preferredDisplayTarget
+                    preferredDisplayTarget = spec.preferredDisplayTarget ?: existing.spec.preferredDisplayTarget,
+                    globalIpv6s = spec.globalIpv6s.ifEmpty { existing.spec.globalIpv6s }
                 )
                 existingSlot = existing
                 shouldSwitchExisting = makeActive && activeHostId != existing.hostId
@@ -419,12 +455,14 @@ class MultiHostSessionHub<S : Any>(
         val slot: HostSessionSlot<S>
         val isActive: Boolean
         val shouldDetachPriorSurface: Boolean
+        val attachGeneration: Int
 
         synchronized(hubLock) {
             slot = slots[hostId] ?: return false
             if (connectGeneration != null && connectGeneration != slot.connectGeneration) {
                 return false
             }
+            attachGeneration = slot.connectGeneration
             slot.isTransportConnected = true
             slot.connectedAddr = remoteAddr
             slot.pendingConnectedLabel = connectedLabel
@@ -447,20 +485,38 @@ class MultiHostSessionHub<S : Any>(
             slot.lastSyncedVirtualSpec = null
             slot.lastDisplayThumbnailRequestMs = -1L
             slot.lastPongAtMs = 0L
+            slot.lastInboundTrafficAtMs = 0L
             slot.status = HostSlotStatus.HANDSHAKING
 
             isActive = (hostId == activeHostId)
-            shouldDetachPriorSurface = !isActive && slot.surfaceAttached
-            if (shouldDetachPriorSurface) {
-                slot.surfaceAttached = false
-            }
+            shouldDetachPriorSurface = !isActive && slot.hasAnySurfaceAttached
+            // A freshly connected transport handle never inherits the previous handle's
+            // native ANativeWindow; always clear `surfaceAttachedGeneration` until explicitly attached.
+            slot.surfaceAttachedGeneration = null
         }
 
         return if (isActive) {
             if (attachSurfaceIfActive && currentSurface != null && isSurfaceValid(currentSurface)) {
-                val attached = slot.transport.attachVideoSurface(currentSurface)
-                synchronized(hubLock) {
-                    slot.surfaceAttached = attached
+                val rawAttached = slot.transport.attachVideoSurface(currentSurface)
+                var rollbackStaleAttach = false
+                val attached = synchronized(hubLock) {
+                    if (rawAttached &&
+                        slot.connectGeneration == attachGeneration &&
+                        hostId == activeHostId &&
+                        slot.canAttachSurface
+                    ) {
+                        slot.surfaceAttachedGeneration = attachGeneration
+                        true
+                    } else {
+                        if (rawAttached) rollbackStaleAttach = true
+                        if (slot.surfaceAttachedGeneration == attachGeneration) {
+                            slot.surfaceAttachedGeneration = null
+                        }
+                        false
+                    }
+                }
+                if (rollbackStaleAttach) {
+                    slot.transport.detachVideoSurface()
                 }
                 attached
             } else {
@@ -498,6 +554,7 @@ class MultiHostSessionHub<S : Any>(
         val shouldDetachStandbySurface: Boolean
         val shouldPauseStandby: Boolean
         val shouldMuteStandbyAudio: Boolean
+        val attachGeneration: Int
 
         synchronized(hubLock) {
             slot = slots[hostId] ?: return null
@@ -507,6 +564,7 @@ class MultiHostSessionHub<S : Any>(
             if (!slot.isTransportConnected) {
                 return null
             }
+            attachGeneration = slot.connectGeneration
             slot.helloAcked = true
             slot.hasConnectedOnce = true
             resolvedLabel = connectedLabel?.takeIf { it.isNotBlank() }
@@ -534,9 +592,9 @@ class MultiHostSessionHub<S : Any>(
                 shouldAttachActiveSurface = false
                 shouldSendActiveAudio = false
                 activeAudioEnabled = false
-                shouldDetachStandbySurface = slot.surfaceAttached
+                shouldDetachStandbySurface = slot.hasAnySurfaceAttached
                 if (shouldDetachStandbySurface) {
-                    slot.surfaceAttached = false
+                    slot.surfaceAttachedGeneration = null
                 }
                 shouldPauseStandby = slot.supportsV06Controls && !slot.videoPausedByStandby
                 shouldMuteStandbyAudio = slot.hostAudioSupported
@@ -546,9 +604,26 @@ class MultiHostSessionHub<S : Any>(
         if (isActive) {
             var attached = alreadyAttached
             if (shouldAttachActiveSurface && currentSurface != null) {
-                attached = slot.transport.attachVideoSurface(currentSurface)
-                synchronized(hubLock) {
-                    slot.surfaceAttached = attached
+                val rawAttached = slot.transport.attachVideoSurface(currentSurface)
+                var rollbackStaleAttach = false
+                attached = synchronized(hubLock) {
+                    if (rawAttached &&
+                        slot.connectGeneration == attachGeneration &&
+                        hostId == activeHostId &&
+                        slot.canAttachSurface
+                    ) {
+                        slot.surfaceAttachedGeneration = attachGeneration
+                        true
+                    } else {
+                        if (rawAttached) rollbackStaleAttach = true
+                        if (slot.surfaceAttachedGeneration == attachGeneration) {
+                            slot.surfaceAttachedGeneration = null
+                        }
+                        false
+                    }
+                }
+                if (rollbackStaleAttach) {
+                    slot.transport.detachVideoSurface()
                 }
             }
             if (shouldSendActiveAudio) {
@@ -871,12 +946,14 @@ class MultiHostSessionHub<S : Any>(
         val targetActiveDisplayId: String
         val targetAudioSupported: Boolean
         val targetAudioEnabled: Boolean
+        val targetGeneration: Int
         var sameHost = false
         var sameHostShouldSwitchDisplay = false
         var sameHostAttached = false
 
         synchronized(hubLock) {
             target = slots[targetHostId] ?: return null
+            targetGeneration = target.connectGeneration
             previousId = activeHostId
             if (previousId == targetHostId) {
                 sameHost = true
@@ -953,9 +1030,26 @@ class MultiHostSessionHub<S : Any>(
         var switchedDisplayTarget: String? = null
         if (targetConnected) {
             if (currentSurface != null && isSurfaceValid(currentSurface)) {
-                attached = target.transport.attachVideoSurface(currentSurface)
-                synchronized(hubLock) {
-                    target.surfaceAttached = attached
+                val rawAttached = target.transport.attachVideoSurface(currentSurface)
+                var rollbackStaleAttach = false
+                attached = synchronized(hubLock) {
+                    if (rawAttached &&
+                        target.connectGeneration == targetGeneration &&
+                        activeHostId == targetHostId &&
+                        target.canAttachSurface
+                    ) {
+                        target.surfaceAttachedGeneration = targetGeneration
+                        true
+                    } else {
+                        if (rawAttached) rollbackStaleAttach = true
+                        if (target.surfaceAttachedGeneration == targetGeneration) {
+                            target.surfaceAttachedGeneration = null
+                        }
+                        false
+                    }
+                }
+                if (rollbackStaleAttach) {
+                    target.transport.detachVideoSurface()
                 }
             }
             if (cleanTargetDisplay != null &&
@@ -999,9 +1093,26 @@ class MultiHostSessionHub<S : Any>(
             if (targetCanAttachSurface && currentSurface != null && isSurfaceValid(currentSurface)) {
                 // Transport is up and handshaking: pre-attach surface so frame #0 IDR is never
                 // dropped, while sending zero control packets before `HelloAck`.
-                attached = target.transport.attachVideoSurface(currentSurface)
-                synchronized(hubLock) {
-                    target.surfaceAttached = attached
+                val rawAttached = target.transport.attachVideoSurface(currentSurface)
+                var rollbackStaleAttach = false
+                attached = synchronized(hubLock) {
+                    if (rawAttached &&
+                        target.connectGeneration == targetGeneration &&
+                        activeHostId == targetHostId &&
+                        target.canAttachSurface
+                    ) {
+                        target.surfaceAttachedGeneration = targetGeneration
+                        true
+                    } else {
+                        if (rawAttached) rollbackStaleAttach = true
+                        if (target.surfaceAttachedGeneration == targetGeneration) {
+                            target.surfaceAttachedGeneration = null
+                        }
+                        false
+                    }
+                }
+                if (rollbackStaleAttach) {
+                    target.transport.detachVideoSurface()
                 }
             }
         }
@@ -1019,19 +1130,59 @@ class MultiHostSessionHub<S : Any>(
 
     /**
      * Attaches [surface] ONLY to the active slot if its transport is connected
-     * (either `HANDSHAKING` for frame #0 pre-attach or `ACTIVE`).
+     * (either `HANDSHAKING` for frame #0 pre-attach or `ACTIVE`), binding the lease strictly to
+     * the slot's current `connectGeneration`.
      */
     fun attachSurfaceToActive(surface: S): Boolean {
-        val slot = synchronized(hubLock) {
+        val slot: HostSessionSlot<S>
+        val attachGeneration: Int
+        val attachHostId: String
+        synchronized(hubLock) {
             val s = activeHostId?.let { slots[it] } ?: return false
             if (!s.canAttachSurface || !isSurfaceValid(surface)) return false
-            s
+            slot = s
+            attachGeneration = s.connectGeneration
+            attachHostId = s.hostId
         }
-        val attached = slot.transport.attachVideoSurface(surface)
-        synchronized(hubLock) {
-            slot.surfaceAttached = attached
+        val rawAttached = slot.transport.attachVideoSurface(surface)
+        var rollbackStaleAttach = false
+        val attached = synchronized(hubLock) {
+            if (rawAttached &&
+                slot.connectGeneration == attachGeneration &&
+                activeHostId == attachHostId &&
+                slot.canAttachSurface
+            ) {
+                slot.surfaceAttachedGeneration = attachGeneration
+                true
+            } else {
+                if (rawAttached) rollbackStaleAttach = true
+                if (slot.surfaceAttachedGeneration == attachGeneration) {
+                    slot.surfaceAttachedGeneration = null
+                }
+                false
+            }
+        }
+        if (rollbackStaleAttach) {
+            slot.transport.detachVideoSurface()
         }
         return attached
+    }
+
+    /**
+     * Detaches any attached surface from [hostId] (including a superseded generation lease).
+     */
+    fun detachSurfaceForSlot(hostId: String): Boolean {
+        val slot: HostSessionSlot<S>
+        val hadSurface: Boolean
+        synchronized(hubLock) {
+            slot = slots[hostId] ?: return false
+            hadSurface = slot.hasAnySurfaceAttached
+            slot.surfaceAttachedGeneration = null
+        }
+        if (hadSurface) {
+            slot.transport.detachVideoSurface()
+        }
+        return hadSurface
     }
 
     /**
@@ -1039,9 +1190,9 @@ class MultiHostSessionHub<S : Any>(
      */
     fun detachAllSurfaces() {
         val toDetach = synchronized(hubLock) {
-            slots.values.filter { it.surfaceAttached }.also { list ->
+            slots.values.filter { it.hasAnySurfaceAttached }.also { list ->
                 for (s in list) {
-                    s.surfaceAttached = false
+                    s.surfaceAttachedGeneration = null
                 }
             }
         }
@@ -1088,8 +1239,9 @@ class MultiHostSessionHub<S : Any>(
             slot.lastSyncedVirtualSpec = null
             slot.lastDisplayThumbnailRequestMs = -1L
             slot.lastPongAtMs = 0L
-            hadSurface = slot.surfaceAttached
-            slot.surfaceAttached = false
+            slot.lastInboundTrafficAtMs = 0L
+            hadSurface = slot.hasAnySurfaceAttached
+            slot.surfaceAttachedGeneration = null
             slot.authRejected = authRejected
             slot.status = HostSlotStatus.DISCONNECTED
             slot.statusText = statusText
@@ -1124,8 +1276,8 @@ class MultiHostSessionHub<S : Any>(
             closing = slots.remove(hostId) ?: return null
             slotOrder.remove(hostId)
             closing.intentionalDisconnect = true
-            hadSurface = closing.surfaceAttached
-            closing.surfaceAttached = false
+            hadSurface = closing.hasAnySurfaceAttached
+            closing.surfaceAttachedGeneration = null
             wasConnected = closing.isConnected
             wasActive = (activeHostId == hostId)
             if (wasActive) {
@@ -1189,8 +1341,8 @@ class MultiHostSessionHub<S : Any>(
             for (id in slotOrder) {
                 val slot = slots[id] ?: continue
                 slot.intentionalDisconnect = true
-                val hadSurface = slot.surfaceAttached
-                slot.surfaceAttached = false
+                val hadSurface = slot.hasAnySurfaceAttached
+                slot.surfaceAttachedGeneration = null
                 val wasConnected = slot.isConnected
                 closed.add(Triple(slot, hadSurface, wasConnected))
             }
@@ -1278,8 +1430,8 @@ class MultiHostSessionHub<S : Any>(
         val shouldMuteAudio: Boolean
 
         synchronized(hubLock) {
-            hadSurface = slot.surfaceAttached
-            slot.surfaceAttached = false
+            hadSurface = slot.hasAnySurfaceAttached
+            slot.surfaceAttachedGeneration = null
             wasConnected = slot.isConnected
             if (wasConnected) {
                 slot.status = HostSlotStatus.WARM_STANDBY

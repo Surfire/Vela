@@ -416,6 +416,59 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Host-enforced capability tier bound to an enrolled peer in `AuthorizedClientsStore`.
+///
+/// Legacy `authorized_clients.json` entries without this field deserialize as `FullControl`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientPermissionTier {
+    /// Read-only observation (`SnapshotRequest`, `AxTreeRequest`, `AxInspectRequest`, window/display list).
+    /// All input injection, semantic actions, window moves, clipboard push, and file offers are rejected.
+    ObserveOnly,
+    /// Full observation + input/AX actions strictly confined to the isolated `"virtual"` display
+    /// (blocks switching to `"primary"` / `"physical:*"` and blocks `ConfirmFocusBorrow`).
+    VirtualOnly,
+    /// Full existing host control (still governed by 1.5s HID guard and secure-field zero-read).
+    #[default]
+    FullControl,
+}
+
+impl ClientPermissionTier {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::ObserveOnly => 0,
+            Self::VirtualOnly => 1,
+            Self::FullControl => 2,
+        }
+    }
+
+    pub const fn from_u8(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::ObserveOnly),
+            1 => Some(Self::VirtualOnly),
+            2 => Some(Self::FullControl),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ObserveOnly => "observe_only",
+            Self::VirtualOnly => "virtual_only",
+            Self::FullControl => "full_control",
+        }
+    }
+
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "observe_only" | "observe-only" | "observe" => Some(Self::ObserveOnly),
+            "virtual_only" | "virtual-only" | "virtual" => Some(Self::VirtualOnly),
+            "full_control" | "full-control" | "full" => Some(Self::FullControl),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuthorizedClientRecord {
     /// Cryptographic peer identifier (`"tls:<64hex>"` for mTLS client cert SHA-256 or
@@ -431,6 +484,9 @@ pub struct AuthorizedClientRecord {
     pub client_name: Option<String>,
     #[serde(default)]
     pub enrolled_at_unix: u64,
+    /// Host-enforced permission tier for this peer (`observe_only` / `virtual_only` / `full_control`).
+    #[serde(default)]
+    pub permission_tier: ClientPermissionTier,
 }
 
 fn normalize_ed25519_pubkey_hex(raw: Option<&str>) -> Option<String> {
@@ -566,6 +622,9 @@ impl AuthorizedClientsStore {
         client_name: Option<String>,
     ) -> Result<(), TransportError> {
         let pk = infer_ed25519_pubkey(&peer_id, ed25519_pubkey);
+        let preserved_tier = self
+            .find_permission_tier(&peer_id, pk.as_deref())
+            .unwrap_or_default();
         if let Some(ref pk_hex) = pk {
             // Keep one canonical record per cryptographic device keypair so peer counts and
             // revocation stay atomic across LAN mTLS and iroh P2P.
@@ -579,9 +638,68 @@ impl AuthorizedClientsStore {
             client_id,
             client_name,
             enrolled_at_unix: now_unix_secs(),
+            permission_tier: preserved_tier,
         };
         self.records.insert(peer_id, rec);
         self.persist()
+    }
+
+    fn find_permission_tier(
+        &self,
+        peer_id: &str,
+        ed25519_pubkey: Option<&str>,
+    ) -> Option<ClientPermissionTier> {
+        if let Some(rec) = self.records.get(peer_id) {
+            return Some(rec.permission_tier);
+        }
+        if let Some(pk) = infer_ed25519_pubkey(peer_id, ed25519_pubkey) {
+            let p2p_key = format!("p2p:{pk}");
+            return self
+                .records
+                .values()
+                .find(|rec| {
+                    rec.ed25519_pubkey.as_deref() == Some(pk.as_str()) || rec.peer_id == p2p_key
+                })
+                .map(|rec| rec.permission_tier);
+        }
+        None
+    }
+
+    pub fn permission_tier(&self, peer_id: &str) -> ClientPermissionTier {
+        self.permission_tier_identity(peer_id, None)
+    }
+
+    pub fn permission_tier_identity(
+        &self,
+        peer_id: &str,
+        ed25519_pubkey: Option<&str>,
+    ) -> ClientPermissionTier {
+        self.find_permission_tier(peer_id, ed25519_pubkey)
+            .unwrap_or_default()
+    }
+
+    pub fn set_permission_tier(
+        &mut self,
+        peer_id: &str,
+        tier: ClientPermissionTier,
+    ) -> Result<bool, TransportError> {
+        let mut updated = false;
+        if let Some(rec) = self.records.get_mut(peer_id) {
+            rec.permission_tier = tier;
+            updated = true;
+        } else if let Some(pk) = infer_ed25519_pubkey(peer_id, None) {
+            let p2p_key = format!("p2p:{pk}");
+            for rec in self.records.values_mut() {
+                if rec.ed25519_pubkey.as_deref() == Some(pk.as_str()) || rec.peer_id == p2p_key {
+                    rec.permission_tier = tier;
+                    updated = true;
+                }
+            }
+        }
+        if updated {
+            self.persist()?;
+        }
+        Ok(updated)
     }
 
     pub fn revoke(&mut self, peer_id: &str) -> Result<bool, TransportError> {
@@ -787,6 +905,26 @@ impl HostAuthManager {
             .unwrap_or_else(|e| e.into_inner())
             .store
             .list()
+    }
+
+    pub fn permission_tier(&self, peer_id: &str) -> ClientPermissionTier {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .permission_tier(peer_id)
+    }
+
+    pub fn set_permission_tier(
+        &self,
+        peer_id: &str,
+        tier: ClientPermissionTier,
+    ) -> Result<bool, TransportError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .set_permission_tier(peer_id, tier)
     }
 
     pub fn authorized_peer_count(&self) -> usize {
@@ -1082,6 +1220,86 @@ mod tests {
                 & 0o777;
             assert_eq!(store_mode, 0o600);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_tier_defaults_legacy_records_persists_and_resolves_across_p2p_pubkey() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela_tls_tier_test_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy v0.7 authorized_clients.json without `permission_tier` defaults to FullControl.
+        let legacy_pk = "a".repeat(64);
+        let legacy_peer = format!("tls:{}", "b".repeat(64));
+        let legacy_json = format!(
+            r#"{{"version":1,"clients":[{{"peer_id":"{legacy_peer}","ed25519_pubkey":"{legacy_pk}","client_id":"agent-1","client_name":"Vela CLI","enrolled_at_unix":1700000000}}]}}"#
+        );
+        fs::write(dir.join(AuthorizedClientsStore::FILENAME), legacy_json).unwrap();
+
+        let mut store = AuthorizedClientsStore::load_or_create(&dir).unwrap();
+        assert_eq!(
+            store.permission_tier(&legacy_peer),
+            ClientPermissionTier::FullControl
+        );
+
+        // 2. Downgrade via peer_id -> persists and resolves for both tls:<fp> and p2p:<pk>.
+        assert!(
+            store
+                .set_permission_tier(&legacy_peer, ClientPermissionTier::ObserveOnly)
+                .unwrap()
+        );
+        assert_eq!(
+            store.permission_tier(&legacy_peer),
+            ClientPermissionTier::ObserveOnly
+        );
+        assert_eq!(
+            store.permission_tier(&format!("p2p:{legacy_pk}")),
+            ClientPermissionTier::ObserveOnly
+        );
+
+        let reloaded = AuthorizedClientsStore::load_or_create(&dir).unwrap();
+        assert_eq!(
+            reloaded.permission_tier(&legacy_peer),
+            ClientPermissionTier::ObserveOnly
+        );
+        assert_eq!(
+            reloaded.permission_tier(&format!("p2p:{legacy_pk}")),
+            ClientPermissionTier::ObserveOnly
+        );
+
+        // 3. Re-enrolling same keypair preserves tier (cannot self-escalate via re-enroll).
+        store
+            .enroll_with_pubkey(
+                legacy_peer.clone(),
+                Some(&legacy_pk),
+                Some("agent-1".into()),
+                Some("Vela CLI".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.permission_tier(&legacy_peer),
+            ClientPermissionTier::ObserveOnly
+        );
+
+        // 4. Setting VirtualOnly via p2p:<pk> updates canonical record.
+        assert!(
+            store
+                .set_permission_tier(
+                    &format!("p2p:{legacy_pk}"),
+                    ClientPermissionTier::VirtualOnly
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store.permission_tier(&legacy_peer),
+            ClientPermissionTier::VirtualOnly
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

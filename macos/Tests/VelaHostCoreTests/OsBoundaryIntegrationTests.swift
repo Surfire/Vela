@@ -1268,4 +1268,68 @@ final class OsBoundaryIntegrationTests: XCTestCase {
         )
         XCTAssertEqual(nilPreLanding, CGPoint(x: 900, y: 584))
     }
+
+    func testTouchpadCursorReconcilesWithLiveOSCursorAndDoesNotDriftDuringActiveHid() throws {
+        final class CursorTestState: @unchecked Sendable {
+            var hidIdleSec: TimeInterval = 5.0
+            var nowSec: TimeInterval = 100.0
+            var liveCursor: CGPoint? = CGPoint(x: 1900, y: 1400)
+        }
+
+        let physicalBounds = CGRect(x: -1080, y: -1920, width: 1080, height: 1920)
+        let virtualBounds = CGRect(x: 1800, y: 1169, width: 528, height: 1120)
+
+        let state = CursorTestState()
+        let collector = RealCGEventCollector()
+
+        let engine = InputAndAXEngine(hidIdleProvider: { state.hidIdleSec })
+        engine.uptimeProviderForTest = { state.nowSec }
+        engine.liveCursorLocationProviderForTest = { state.liveCursor }
+        engine.syntheticCGEventInterceptorForTest = { collector.append($0) }
+
+        // 1. Touchpad delta starts from the live OS cursor shown by CursorOverlayTracker (not display center).
+        engine.movePointerDelta(dx: 20, dy: -10, displayBounds: virtualBounds)
+        let firstMove = try XCTUnwrap(collector.snapshot().last)
+        XCTAssertEqual(firstMove.type, .mouseMoved)
+        XCTAssertEqual(firstMove.location.x, 1920, accuracy: 0.5)
+        XCTAssertEqual(firstMove.location.y, 1390, accuracy: 0.5)
+
+        // 2. Rapid 120Hz burst (<60ms) must accumulate smoothly without being pulled back by lagging WindowServer IPC.
+        state.nowSec += 0.008 // liveCursor still lags at (1900, 1400)
+        engine.movePointerDelta(dx: 15, dy: 5, displayBounds: virtualBounds)
+        let secondMove = try XCTUnwrap(collector.snapshot().last)
+        XCTAssertEqual(secondMove.location.x, 1935, accuracy: 0.5)
+        XCTAssertEqual(secondMove.location.y, 1395, accuracy: 0.5)
+
+        // 3. While Mac physical HID is active (<1.5s), movePointerDelta & movePointerAbsolute must NOT drift virtualCursorPos.
+        collector.clear()
+        state.hidIdleSec = 0.2
+        state.nowSec += 0.010
+        engine.movePointerDelta(dx: 100, dy: 100, displayBounds: virtualBounds)
+        engine.movePointerAbsolute(xNorm: 0.9, yNorm: 0.9, displayBounds: virtualBounds)
+        XCTAssertTrue(collector.snapshot().isEmpty, "Active Mac HID must suppress synthetic pointer events")
+        XCTAssertEqual(engine.currentVirtualCursorPoint(in: virtualBounds).x, 1935, accuracy: 0.5)
+        XCTAssertEqual(engine.currentVirtualCursorPoint(in: virtualBounds).y, 1395, accuracy: 0.5)
+
+        // 4. Once settled (>=60ms) and physical mouse moved elsewhere on physical display, touchpad tap
+        //    (useCurrentPos: true) MUST click at the live OS cursor shown to the user — never stale virtualCursorPos.
+        state.hidIdleSec = 5.0
+        state.nowSec += 0.250
+        state.liveCursor = CGPoint(x: -500, y: -900)
+        collector.clear()
+        XCTAssertEqual(
+            engine.dispatchPointerButton(
+                xNorm: 0.1,
+                yNorm: 0.1,
+                button: .left,
+                down: true,
+                useCurrentPos: true,
+                displayBounds: physicalBounds
+            ),
+            .handled
+        )
+        let downEv = try XCTUnwrap(collector.events(ofType: .leftMouseDown).first)
+        XCTAssertEqual(downEv.location.x, -500, accuracy: 0.5)
+        XCTAssertEqual(downEv.location.y, -900, accuracy: 0.5)
+    }
 }

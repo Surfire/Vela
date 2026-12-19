@@ -133,6 +133,9 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
     public var didAutoCorrectDpiForSession: Bool
     public var isLikelyWanRoute: Bool
     public var lastAppliedRefreshHz: UInt16
+    public var autoRefreshCandidateHz: UInt16
+    public var autoRefreshCandidateStreak: Int
+    public var lastAutoRefreshSwitchAt: TimeInterval
     public var lastRequestedTarget: VelaViewerDisplayTarget?
     public var focusNoticeText: String?
     public var pendingFocusNoticePoint: VelaNormalizedPoint
@@ -170,6 +173,9 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
         self.didAutoCorrectDpiForSession = false
         self.isLikelyWanRoute = false
         self.lastAppliedRefreshHz = 0
+        self.autoRefreshCandidateHz = 0
+        self.autoRefreshCandidateStreak = 0
+        self.lastAutoRefreshSwitchAt = 0
         self.lastRequestedTarget = nil
         self.focusNoticeText = nil
         self.pendingFocusNoticePoint = VelaNormalizedPoint()
@@ -254,6 +260,30 @@ public struct VelaViewerHelloAckOutcome: Sendable, Equatable {
         self.slot = slot
         self.targetRefreshHz = targetRefreshHz
         self.commands = commands
+    }
+}
+
+/// Atomic outcome of marking a connected slot for bounded silent auto-reconnect
+/// (e.g., Windows WTS session handoff `session 2 -> session 1` closing cleanly with code 0).
+public struct VelaViewerAutoReconnectOutcome: Sendable, Equatable {
+    public let slotId: String
+    public let hostName: String
+    public let wasActive: Bool
+    public let bumpedEpoch: UInt64
+    public let slot: VelaViewerHostSlotState
+
+    public init(
+        slotId: String,
+        hostName: String,
+        wasActive: Bool,
+        bumpedEpoch: UInt64,
+        slot: VelaViewerHostSlotState
+    ) {
+        self.slotId = slotId
+        self.hostName = hostName
+        self.wasActive = wasActive
+        self.bumpedEpoch = bumpedEpoch
+        self.slot = slot
     }
 }
 
@@ -439,6 +469,32 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
         return trimmed.isEmpty ? "已断开连接" : "已断开 · \(trimmed)"
     }
 
+    /// Returns `true` ONLY when an already-connected session was cleanly closed by the peer host
+    /// with `server shutdown (code 0)` (such as Windows `VelaHostService` handing off between
+    /// lock-screen WTS Session 2 and logged-in desktop Session 1, or an in-place host restart).
+    public static func shouldAutoReconnectOnDisconnect(reason: String, wasConnected: Bool) -> Bool {
+        guard wasConnected else { return false }
+        let lower = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.contains("server shutdown (code 0)")
+    }
+
+    /// Bounded retry delays (seconds, ~55s total) for silently re-announcing attached gamepads
+    /// after Windows reports ViGEmBus unavailable, allowing seamless recovery right after the user
+    /// finishes installing or enabling ViGEmBus without reconnecting the Viewer.
+    public static let gamepadDriverRetryDelaysSec: [Double] = [4.0, 6.0, 8.0, 10.0, 12.0, 15.0]
+
+    /// Pure policy deciding whether to schedule another background `GamepadConnect` retry when a
+    /// remote Windows host reports `driver_ready == false`.
+    public static func shouldScheduleGamepadDriverRetry(
+        driverReady: Bool,
+        hasLocalGamepads: Bool,
+        currentAttempt: Int
+    ) -> Bool {
+        guard !driverReady else { return false }
+        guard hasLocalGamepads else { return false }
+        return currentAttempt >= 0 && currentAttempt < gamepadDriverRetryDelaysSec.count
+    }
+
     public var activeSlotId: String? {
         lock.withLock { activeSlotIdStorage }
     }
@@ -620,13 +676,23 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
         }
     }
 
+    /// Hysteresis thresholds for auto refresh-rate adaptation (`preferredRefreshHz == 0`):
+    /// prevents transient LAN Wi-Fi / 4K game RTT blips (e.g. 16ms) from oscillating `120 <-> 60Hz`
+    /// every 2s and forcing remote display mode changes or encoder restarts.
+    public static let autoRefreshDowngradeRttMs: Int = 35
+    public static let autoRefreshUpgradeRttMs: Int = 15
+    public static let autoRefreshRequiredConsecutivePongs: Int = 5
+    public static let autoRefreshSwitchCooldownSec: TimeInterval = 30.0
+
     /// Atomically records heartbeat `Pong` telemetry and computes any auto refresh-rate adjustment
-    /// under a single lock acquisition (eliminating `updateSlot` -> `activeSlot` lock re-entrancy).
+    /// under a single lock acquisition (eliminating `updateSlot` -> `activeSlot` lock re-entrancy),
+    /// applying Schmitt-trigger RTT hysteresis, consecutive-Pong debouncing, and a cooldown window.
     public func recordPong(
         epoch: UInt64,
         measuredRttMs: Int?,
         bitrateKbps: UInt32,
-        screenMaxHz: UInt16
+        screenMaxHz: UInt16,
+        now: TimeInterval = CFAbsoluteTimeGetCurrent()
     ) -> VelaViewerPongOutcome? {
         lock.withLock {
             guard let slotId = resolveSlotIdLocked(forEpoch: epoch),
@@ -639,17 +705,42 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             }
             entry.remoteBitrateKbps = bitrateKbps
             var desiredHzUpdate: UInt16?
-            if entry.preferredRefreshHz == 0 {
-                let desired = Self.computeTargetRefreshHz(
-                    preferredHz: 0,
-                    screenMaxHz: screenMaxHz,
-                    rttMs: entry.liveRttMs,
-                    isLikelyWanRoute: entry.isLikelyWanRoute
-                )
-                if desired != entry.lastAppliedRefreshHz {
-                    entry.lastAppliedRefreshHz = desired
-                    desiredHzUpdate = desired
+            if entry.preferredRefreshHz == 0, let rtt = entry.liveRttMs {
+                let highHz = min(120, max(60, screenMaxHz))
+                let currentHz = entry.lastAppliedRefreshHz > 0 ? entry.lastAppliedRefreshHz : highHz
+                let candidateHz: UInt16?
+                if currentHz > 60 && rtt > Self.autoRefreshDowngradeRttMs {
+                    candidateHz = 60
+                } else if currentHz < highHz && rtt <= Self.autoRefreshUpgradeRttMs {
+                    candidateHz = highHz
+                } else {
+                    candidateHz = nil
                 }
+
+                if let targetHz = candidateHz, targetHz != currentHz {
+                    if entry.autoRefreshCandidateHz == targetHz {
+                        entry.autoRefreshCandidateStreak += 1
+                    } else {
+                        entry.autoRefreshCandidateHz = targetHz
+                        entry.autoRefreshCandidateStreak = 1
+                    }
+                    let cooldownElapsed = entry.lastAutoRefreshSwitchAt <= 0
+                        || (now - entry.lastAutoRefreshSwitchAt) >= Self.autoRefreshSwitchCooldownSec
+                    if entry.autoRefreshCandidateStreak >= Self.autoRefreshRequiredConsecutivePongs
+                        && cooldownElapsed {
+                        entry.lastAppliedRefreshHz = targetHz
+                        entry.autoRefreshCandidateHz = 0
+                        entry.autoRefreshCandidateStreak = 0
+                        entry.lastAutoRefreshSwitchAt = now
+                        desiredHzUpdate = targetHz
+                    }
+                } else {
+                    entry.autoRefreshCandidateHz = 0
+                    entry.autoRefreshCandidateStreak = 0
+                }
+            } else {
+                entry.autoRefreshCandidateHz = 0
+                entry.autoRefreshCandidateStreak = 0
             }
             slotsStorage[slotId] = entry
             return VelaViewerPongOutcome(
@@ -781,6 +872,85 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
                 wasConnected: wasConnected,
                 bumpedEpoch: bumped,
                 slot: entry
+            )
+        }
+    }
+
+    /// Transitions an already-connected slot into a clean, non-error reconnecting state
+    /// while invalidating the closed epoch so late transport events are ignored.
+    public func beginAutoReconnect(
+        forEpoch epoch: UInt64,
+        statusMessage: String = "正在切换远程桌面会话…"
+    ) -> VelaViewerAutoReconnectOutcome? {
+        lock.withLock {
+            guard let slotId = resolveSlotIdLocked(forEpoch: epoch),
+                  var entry = slotsStorage[slotId] else {
+                return nil
+            }
+            if epochToSlotIdStorage[epoch] == slotId {
+                epochToSlotIdStorage.removeValue(forKey: epoch)
+            }
+            nextEpochStorage &+= 1
+            let bumped = nextEpochStorage
+
+            let wasActive = (activeSlotIdStorage == slotId)
+            entry.connectionEpoch = 0
+            entry.isConnecting = true
+            entry.isTransportConnected = false
+            entry.isConnected = false
+            entry.isStandby = !wasActive
+            entry.failureMessage = nil
+            entry.statusText = statusMessage
+            entry.didApplyInitialDisplayTarget = false
+            entry.didAutoCorrectDpiForSession = false
+            entry.liveFps = 0
+            entry.liveRttMs = nil
+            slotsStorage[slotId] = entry
+
+            return VelaViewerAutoReconnectOutcome(
+                slotId: slotId,
+                hostName: entry.hostName,
+                wasActive: wasActive,
+                bumpedEpoch: bumped,
+                slot: entry
+            )
+        }
+    }
+
+    /// Allocates a fresh connection epoch for a slot already in pending auto-reconnect state
+    /// (`isConnecting == true && !isConnected`) without changing tab focus unless already active.
+    public func beginScheduledReconnectDial(
+        _ slotId: String,
+        statusMessage: String
+    ) -> VelaViewerRetrySlotResult? {
+        lock.withLock {
+            guard var entry = slotsStorage[slotId],
+                  entry.isConnecting && !entry.isConnected else {
+                return nil
+            }
+            if entry.connectionEpoch != 0, epochToSlotIdStorage[entry.connectionEpoch] == slotId {
+                epochToSlotIdStorage.removeValue(forKey: entry.connectionEpoch)
+            }
+            nextEpochStorage &+= 1
+            let newEpoch = nextEpochStorage
+            entry.connectionEpoch = newEpoch
+            entry.isConnecting = true
+            entry.isTransportConnected = false
+            entry.isConnected = false
+            entry.failureMessage = nil
+            entry.statusText = statusMessage
+            entry.didApplyInitialDisplayTarget = false
+            entry.didAutoCorrectDpiForSession = false
+            entry.liveFps = 0
+            entry.liveRttMs = nil
+            slotsStorage[slotId] = entry
+            epochToSlotIdStorage[newEpoch] = slotId
+
+            return VelaViewerRetrySlotResult(
+                slotId: slotId,
+                connectionEpoch: newEpoch,
+                slot: entry,
+                commands: []
             )
         }
     }
@@ -1220,6 +1390,9 @@ private extension VelaViewerHostSlotState {
         self.didAutoCorrectDpiForSession = source.didAutoCorrectDpiForSession
         self.isLikelyWanRoute = source.isLikelyWanRoute
         self.lastAppliedRefreshHz = source.lastAppliedRefreshHz
+        self.autoRefreshCandidateHz = source.autoRefreshCandidateHz
+        self.autoRefreshCandidateStreak = source.autoRefreshCandidateStreak
+        self.lastAutoRefreshSwitchAt = source.lastAutoRefreshSwitchAt
         self.lastRequestedTarget = source.lastRequestedTarget
         self.focusNoticeText = source.focusNoticeText
         self.pendingFocusNoticePoint = source.pendingFocusNoticePoint

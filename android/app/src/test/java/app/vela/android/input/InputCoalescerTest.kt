@@ -93,4 +93,29 @@ class InputCoalescerTest {
         assertEquals(CoalescedInputEvent.Stylus(0.3f, 0.3f, 0.8f, 0.2f, 0.3f, contactFlags), drained[1])
         assertEquals(CoalescedInputEvent.Stylus(0.3f, 0.3f, 0f, 0.2f, 0.3f, 0), drained[2])
     }
+
+    @Test
+    fun dispatcherFlushesImmediatelyWithZeroExtraVsyncWaitAndPreservesLatestSeq() {
+        var nowMs = 100L
+        val received = mutableListOf<CoalescedInputEvent>()
+        val dispatcher = VsyncInputDispatcher(
+            sink = { received.add(it) },
+            immediateIntervalMs = 4L,
+            uptimeMsProvider = { nowMs }
+        )
+        dispatcher.enqueuePointerDelta(5f, 2f, inputSeq = 11)
+        assertEquals(1, received.size)
+        assertEquals(CoalescedInputEvent.PointerDelta(5f, 2f, 11), received[0])
+
+        nowMs += 8L
+        dispatcher.enqueuePointerMove(0.4f, 0.6f, inputSeq = 12)
+        assertEquals(2, received.size)
+        assertEquals(CoalescedInputEvent.PointerMove(0.4f, 0.6f, 12), received[1])
+
+        // Coalescer preserves latest non-zero seq across merged deltas
+        val coalescer = InputCoalescer()
+        coalescer.enqueuePointerDelta(2f, 1f, inputSeq = 20)
+        coalescer.enqueuePointerDelta(3f, 4f, inputSeq = 21)
+        assertEquals(listOf(CoalescedInputEvent.PointerDelta(5f, 5f, 21)), coalescer.drainPending())
+    }
 }

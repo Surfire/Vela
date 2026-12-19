@@ -14,7 +14,7 @@
   <a href="https://github.com/Surfire/Vela/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Vela/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Platform-macOS_15%2B_%7C_Windows_11%2F10_x64_%7C_Android_10%2B-1e293b?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Stack-Rust_QUIC_%2B_Swift_6_%2B_Win32%2FDXGI_%2B_Kotlin-052028?style=flat-square" alt="Stack">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2d8a4e?style=flat-square" alt="MIT License"></a>
+  <a href="#license-commercial-dual-licensing--trademark-notice"><img src="https://img.shields.io/badge/License-AGPL--3.0_%7C_MIT_Glue_%7C_Commercial-2d8a4e?style=flat-square" alt="AGPL-3.0 + MIT Glue + Commercial Dual-License"></a>
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@
   </a>
 </p>
 
-| **120 Hz** · End-to-end hardware pipeline | **1.20 ms** · Measured LAN QUIC RTT | **1200 B** · RFC 9000 floor · PMTUD off | **$0 · MIT** · 100% open source |
+| **120 Hz** · End-to-end hardware pipeline | **1.20 ms** · Measured LAN QUIC RTT | **1200 B** · RFC 9000 floor · PMTUD off | **$0 · AGPL-3.0** · Free for personal use |
 | :---: | :---: | :---: | :---: |
 | Zero-GC NDK decode + native AAudio | Windows 10-bit HDR PQ + flicker-free HEVC | LAN / USB / 5G IPv6 / Tailscale / iroh P2P | Mutual Ed25519 mTLS 1.3 + signed CDN updates |
 
@@ -134,7 +134,19 @@ Download verified binaries (with `SHA256SUMS.txt`) from [GitHub Releases](https:
 - **Verification Commands**: See [CONTRIBUTING.md](CONTRIBUTING.md) for full `core`, `macos`, `windows`, and `android` test & packaging commands.
 - **Documentation**: [Website](https://surfire.github.io/Vela/?lang=en) · [Architecture](docs/ARCHITECTURE.md) · [Verification Matrix](docs/VERIFICATION_MATRIX.md) · [Releasing Guide](docs/RELEASING.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY.md) · [Changelog](CHANGELOG.md)
 
-## License & Trademark Notice
+## License, Commercial Dual-Licensing & Trademark Notice
 
-- **Source Code**: Licensed under the [MIT License](LICENSE) · Built with ♥ and **Gemini** ✨
-- **Name & Official Icon**: The MIT License applies to the source code and does not grant trademark or branding rights. The **Vela** name and official origami wing-sail icon/logo assets (`docs/brand/`, `windows/assets/vela.ico`, `site/assets/brand/`) are reserved for official releases published from `Surfire/Vela`. Third-party forks, redistributions, or commercial derivatives must use a distinct name and icon and must not imply official endorsement.
+Starting in **v0.8**, Vela uses a **Tiered Open-Core + Commercial Dual-License** model:
+
+- **Core Engine & Apps (`Surfire/Vela` v0.8+)**: Licensed under **GNU AGPL-3.0-or-later** with a **Commercial Dual-License** option (RustDesk-style).
+- **Protocol & Ecosystem Glue**: `vela-protocol`, Agent `SKILL.md`, plugin templates, and documentation remain under the **MIT License** for zero-friction third-party MCP, Agent, and tooling integrations.
+- **`Vela-Pro` Commercial Edition**: Proprietary (**All Rights Reserved**).
+- **Name & Official Icon (Trademark Notice)**: Open-source licenses apply to the source code and do not grant trademark or branding rights. The **Vela** name and official origami wing-sail icon/logo assets (`docs/brand/`, `windows/assets/vela.ico`, `site/assets/brand/`) are reserved for official releases published from `Surfire/Vela`. Third-party forks, redistributions, or commercial derivatives must use a distinct name and icon and must not imply official endorsement.
+- Built with ♥ and **Gemini** ✨
+
+### Why AGPL-3.0 Starting in v0.8?
+
+1. **Historical versions remain unchanged**: `v0.1–v0.7.x` releases remain permanently under the **MIT License** and are never retroactively revoked.
+2. **Zero impact on personal & self-hosted users**: Downloading, compiling, modifying, and running Vela for personal or self-hosted use remains **100% free with zero restrictions**.
+3. **Sustainable open-source development**: Prevents closed-source rebranding/repackaging or proprietary paid relay SaaS clones that monetize `vela-rtc` and virtual display engineering without contributing back to the community.
+4. **Clear Commercial Dual-Licensing**: Enterprises and OEMs needing closed-source integration or commercial redistribution have a straightforward commercial license path (following the proven RustDesk / Grafana model).

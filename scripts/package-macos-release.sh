@@ -29,12 +29,15 @@ if [ "$ALLOW_UNSIGNED" = "1" ]; then
     VELA_CODESIGN_IDENTITY="-" VELA_BUILD_APP_DIR="$app" scripts/build-macos-app.sh
 else
     VELA_SKIP_SIGN=1 VELA_BUILD_APP_DIR="$app" scripts/build-macos-app.sh
-    set -- --force --deep --sign "$VELA_SIGN_IDENTITY" --options runtime --timestamp
+    set -- --force --sign "$VELA_SIGN_IDENTITY" --options runtime --timestamp
     if [ -n "${VELA_SIGN_KEYCHAIN:-}" ]; then
         keychain=$(absolute_path "$VELA_SIGN_KEYCHAIN")
         set -- "$@" --keychain "$keychain"
     fi
-    /usr/bin/codesign "$@" "$app"
+    if [ -x "$app/Contents/MacOS/vela" ]; then
+        /usr/bin/codesign "$@" --identifier "app.vela.cli" "$app/Contents/MacOS/vela"
+    fi
+    /usr/bin/codesign "$@" --deep "$app"
     /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 fi
 

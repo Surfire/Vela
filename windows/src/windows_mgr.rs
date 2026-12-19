@@ -6,13 +6,15 @@
 #[path = "interaction.rs"]
 pub mod interaction;
 
-use crate::display::{MonitorDescriptor, selectable_monitor_targets};
+use crate::display::{
+    DisplayTargetRequest, MonitorDescriptor, parse_display_target, selectable_monitor_targets,
+};
 use crate::png_util;
 use base64::Engine as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
-use vela_protocol::{DisplayThumbnailEntry, WindowInfo, WindowThumbnailEntry};
+use vela_protocol::{DisplayThumbnailEntry, WindowInfo, WindowLocationEntry, WindowThumbnailEntry};
 
 /// Maximum wall-clock budget for batch window return during disconnect/service shutdown
 /// (well below `SESSION_AGENT_GRACEFUL_SHUTDOWN_MS = 3_000ms`).
@@ -43,10 +45,542 @@ pub struct SavedWindowRect {
     pub was_maximized: bool,
 }
 
-/// Manages window enumeration, pull/return state, app icon extraction, and thumbnail capture.
+/// Bounds and work-area metadata for an active host display target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayPlacementBounds {
+    pub display_id: String,
+    pub label: String,
+    pub device_name: String,
+    pub is_virtual: bool,
+    pub is_primary: bool,
+    pub monitor_rect: (i32, i32, i32, i32),
+    pub work_area: (i32, i32, i32, i32),
+}
+
+/// Snapshot of a window moved by Vela, preserving its true original display & rect across hops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovedWindowRecord {
+    pub window_id: u32,
+    pub pid: u32,
+    pub app_name: String,
+    pub bundle_id: String,
+    pub original_display_id: String,
+    pub current_display_id: String,
+    pub original_rect: SavedWindowRect,
+}
+
+/// Raw OS window metadata prior to merging Vela move tracking state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawSpatialWindow {
+    pub window_id: u32,
+    pub pid: u32,
+    pub app_name: String,
+    pub bundle_id: String,
+    pub title: String,
+    pub display_id: String,
+    pub is_frontmost: bool,
+    pub rect: (i32, i32, i32, i32),
+}
+
+/// Successful spatial move result returned to `AxActionResponse` / `WindowsLocalExecutor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveWindowOutcome {
+    pub window_id: u32,
+    pub app_name: String,
+    pub display_id: String,
+    pub original_display_id: String,
+    pub moved_by_vela: bool,
+}
+
+impl MoveWindowOutcome {
+    pub fn to_ax_message_json(&self) -> String {
+        serde_json::json!({
+            "window_id": self.window_id,
+            "app_name": self.app_name,
+            "display_id": self.display_id,
+            "original_display_id": self.original_display_id,
+            "moved_by_vela": self.moved_by_vela,
+        })
+        .to_string()
+    }
+}
+
+/// Pure testable spatial window state tracker shared by `PullWindow` and `MoveWindowToDisplay`.
+#[derive(Debug, Default)]
+pub struct WindowSpatialTracker {
+    records: HashMap<u32, MovedWindowRecord>,
+}
+
+impl WindowSpatialTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn get(&self, window_id: u32) -> Option<&MovedWindowRecord> {
+        self.records.get(&window_id)
+    }
+
+    /// Records a move of `window_id` to `new_display_id`.
+    /// On the first move, snapshots `original_display_id` and `original_rect`; subsequent hops
+    /// preserve the true origin while updating `current_display_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_move(
+        &mut self,
+        window_id: u32,
+        pid: u32,
+        app_name: String,
+        bundle_id: String,
+        original_display_id: String,
+        new_display_id: String,
+        original_rect: SavedWindowRect,
+    ) -> MovedWindowRecord {
+        if let Some(existing) = self.records.get_mut(&window_id) {
+            existing.current_display_id = new_display_id;
+            if existing.app_name.is_empty() && !app_name.is_empty() {
+                existing.app_name = app_name;
+            }
+            if existing.bundle_id.is_empty() && !bundle_id.is_empty() {
+                existing.bundle_id = bundle_id;
+            }
+            if existing.pid == 0 && pid > 0 {
+                existing.pid = pid;
+            }
+            return existing.clone();
+        }
+        let rec = MovedWindowRecord {
+            window_id,
+            pid,
+            app_name,
+            bundle_id,
+            original_display_id,
+            current_display_id: new_display_id,
+            original_rect,
+        };
+        self.records.insert(window_id, rec.clone());
+        rec
+    }
+
+    pub fn remove_return(&mut self, window_id: u32) -> Option<MovedWindowRecord> {
+        self.records.remove(&window_id)
+    }
+
+    pub fn drain_all(&mut self) -> Vec<MovedWindowRecord> {
+        self.records.drain().map(|(_, rec)| rec).collect()
+    }
+
+    pub fn moved_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.records.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+}
+
+const CATEGORY_ALIAS_GROUPS: &[(&[&str], &[&str], bool)] = &[
+    (
+        &["browser", "浏览器"],
+        &[
+            "chrome", "msedge", "edge", "firefox", "brave", "arc", "opera", "vivaldi", "safari",
+        ],
+        false,
+    ),
+    (
+        &["terminal", "终端", "命令行"],
+        &[
+            "windowsterminal",
+            "wt",
+            "cmd",
+            "powershell",
+            "pwsh",
+            "terminal",
+            "iterm",
+        ],
+        false,
+    ),
+    (
+        &["code", "代码", "编辑器"],
+        &[
+            "code",
+            "vscode",
+            "visual studio code",
+            "com.microsoft.vscode",
+            "cursor",
+            "windsurf",
+        ],
+        true,
+    ),
+    (
+        &["music", "音乐", "网易云", "网易云音乐"],
+        &["qqmusic", "cloudmusic", "netease", "spotify", "music"],
+        false,
+    ),
+    (
+        &["文档", "office"],
+        &["wps", "et", "wpp", "winword", "excel", "powerpnt"],
+        false,
+    ),
+];
+
+const APP_SYNONYM_GROUPS: &[&[&str]] = &[
+    &["wechat", "weixin", "微信"],
+    &["wxwork", "wecom", "企业微信"],
+    &["chrome", "google chrome", "谷歌", "谷歌浏览器"],
+    &["msedge", "microsoft edge", "edge", "微软浏览器"],
+    &["notepad", "notepad++", "记事本"],
+    &["feishu", "lark", "飞书"],
+    &["dingtalk", "ding", "钉钉"],
+    &[
+        "explorer",
+        "file explorer",
+        "finder",
+        "访达",
+        "资源管理器",
+        "文件资源管理器",
+    ],
+    &["systemsettings", "settings", "设置", "系统设置"],
+    &["calc", "calculator", "calculatorapp", "计算器"],
+];
+
+fn normalize_exe_stem(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    trimmed.strip_suffix(".exe").unwrap_or(&trimmed).to_string()
+}
+
+fn is_code_keyword(q: &str) -> bool {
+    matches!(q, "code" | "代码")
+}
+
+fn is_exact_code_app(app_stem: &str, bundle_stem: &str) -> bool {
+    const CODE_EXACT: &[&str] = &[
+        "code",
+        "vscode",
+        "visual studio code",
+        "com.microsoft.vscode",
+        "cursor",
+        "windsurf",
+    ];
+    CODE_EXACT
+        .iter()
+        .any(|c| app_stem == *c || bundle_stem == *c)
+}
+
+struct NormalizedAppFields {
+    app_lower: String,
+    app_stem: String,
+    bundle_lower: String,
+    bundle_stem: String,
+    title_lower: String,
+    is_uwp_host: bool,
+}
+
+impl NormalizedAppFields {
+    fn from_raw(app_name: &str, bundle_id: &str, title: &str) -> Self {
+        let app_stem = normalize_exe_stem(app_name);
+        let is_uwp_host = app_stem == "applicationframehost";
+        Self {
+            app_lower: app_name.trim().to_ascii_lowercase(),
+            app_stem,
+            bundle_lower: bundle_id.trim().to_ascii_lowercase(),
+            bundle_stem: normalize_exe_stem(bundle_id),
+            title_lower: title.trim().to_ascii_lowercase(),
+            is_uwp_host,
+        }
+    }
+
+    fn matches_token(&self, token: &str, exact_only: bool) -> bool {
+        if exact_only {
+            return self.app_stem == token || self.bundle_stem == token;
+        }
+        self.app_lower == token
+            || self.app_stem == token
+            || self.bundle_lower == token
+            || self.bundle_stem == token
+            || (token.len() >= 3
+                && (self.app_stem.contains(token) || self.bundle_stem.contains(token)))
+            || (self.is_uwp_host && self.title_lower.contains(token))
+    }
+}
+
+/// Fuzzy CN/EN application filter matcher across `app_name`, `bundle_id`, and `title`,
+/// guarding against false positives (e.g. `"code"` / `"代码"` must not match `"Xcode"` or `"codex"`,
+/// and querying `"chrome"` must not match `"msedge.exe"`).
+pub fn matches_app_filter(app_name: &str, bundle_id: &str, title: &str, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let fields = NormalizedAppFields::from_raw(app_name, bundle_id, title);
+
+    if is_code_keyword(&q) {
+        return is_exact_code_app(&fields.app_stem, &fields.bundle_stem);
+    }
+
+    if fields.app_lower.contains(&q)
+        || fields.app_stem.contains(&q)
+        || fields.bundle_lower.contains(&q)
+        || fields.bundle_stem.contains(&q)
+        || fields.title_lower.contains(&q)
+    {
+        return true;
+    }
+
+    for (queries, targets, exact_only) in CATEGORY_ALIAS_GROUPS {
+        if queries.contains(&q.as_str())
+            && targets
+                .iter()
+                .any(|&target| fields.matches_token(target, *exact_only))
+        {
+            return true;
+        }
+    }
+
+    for group in APP_SYNONYM_GROUPS {
+        if group.contains(&q.as_str())
+            && group
+                .iter()
+                .any(|&synonym| fields.matches_token(synonym, false))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Mapping from Win32 monitor `device_name` to work area `(left, top, width, height)`.
+pub type MonitorWorkAreaMap = HashMap<String, (i32, i32, i32, i32)>;
+
+/// Converts enumerated [`MonitorDescriptor`]s into [`DisplayPlacementBounds`] with canonical IDs.
+pub fn display_placement_bounds_from_monitors(
+    monitors: &[MonitorDescriptor],
+    work_areas: Option<&MonitorWorkAreaMap>,
+) -> Vec<DisplayPlacementBounds> {
+    selectable_monitor_targets(monitors)
+        .into_iter()
+        .map(|(display_id, m)| {
+            let display_id = if m.is_virtual {
+                "virtual".to_string()
+            } else {
+                display_id
+            };
+            let monitor_rect = (m.left, m.top, i32::from(m.width), i32::from(m.height));
+            let work_area = work_areas
+                .and_then(|map| map.get(&m.device_name).copied())
+                .filter(|r| r.2 > 0 && r.3 > 0)
+                .unwrap_or(monitor_rect);
+            let label = if m.is_virtual {
+                "Vela 虚拟屏".to_string()
+            } else if m.is_primary {
+                "Primary".to_string()
+            } else if !m.adapter_string.trim().is_empty() {
+                m.adapter_string.trim().to_string()
+            } else {
+                display_id.clone()
+            };
+            DisplayPlacementBounds {
+                display_id,
+                label,
+                device_name: m.device_name,
+                is_virtual: m.is_virtual,
+                is_primary: m.is_primary,
+                monitor_rect,
+                work_area,
+            }
+        })
+        .collect()
+}
+
+/// Strictly resolves a protocol display target (`"virtual"`, `"primary"`, `"physical:<id>"`)
+/// without silent fallback to another display when the requested target is missing.
+pub fn resolve_strict_display_target<'a>(
+    displays: &'a [DisplayPlacementBounds],
+    raw_target: &str,
+) -> Result<&'a DisplayPlacementBounds, (String, String, bool)> {
+    let Some(parsed) = parse_display_target(raw_target) else {
+        return Err((
+            "INVALID_PARAM".to_string(),
+            format!("invalid display target: {raw_target}"),
+            false,
+        ));
+    };
+    match parsed {
+        DisplayTargetRequest::Virtual => displays
+            .iter()
+            .find(|d| d.is_virtual || d.display_id.eq_ignore_ascii_case("virtual"))
+            .ok_or_else(|| {
+                (
+                    "TARGET_NOT_FOUND".to_string(),
+                    "virtual display is not active".to_string(),
+                    true,
+                )
+            }),
+        DisplayTargetRequest::Primary => displays
+            .iter()
+            .find(|d| {
+                d.display_id.eq_ignore_ascii_case("primary") || (d.is_primary && !d.is_virtual)
+            })
+            .or_else(|| displays.iter().find(|d| !d.is_virtual))
+            .ok_or_else(|| {
+                (
+                    "TARGET_NOT_FOUND".to_string(),
+                    "primary display not found".to_string(),
+                    true,
+                )
+            }),
+        DisplayTargetRequest::Physical(dev) => {
+            let physical_id = format!("physical:{dev}");
+            displays
+                .iter()
+                .find(|d| {
+                    !d.is_virtual
+                        && (d.display_id.eq_ignore_ascii_case(&physical_id)
+                            || d.device_name.eq_ignore_ascii_case(&dev)
+                            || (!d.device_name.is_empty()
+                                && d.device_name
+                                    .trim_start_matches(r"\\.\")
+                                    .eq_ignore_ascii_case(&dev)))
+                })
+                .ok_or_else(|| {
+                    (
+                        "TARGET_NOT_FOUND".to_string(),
+                        format!("display '{raw_target}' not found"),
+                        false,
+                    )
+                })
+        }
+    }
+}
+
+/// Computes destination `(left, top, width, height)` for a spatial move onto `target`.
+/// - `fit_to_display == true`: fits/clamps window size cleanly within `target.work_area` and centers.
+/// - `fit_to_display == false`: preserves original size (up to non-zero floor) and centers onto `target.work_area`, keeping titlebar visible inside the target bounds.
+pub fn compute_spatial_target_rect(
+    original: (i32, i32, i32, i32),
+    target: &DisplayPlacementBounds,
+    fit_to_display: bool,
+) -> (i32, i32, i32, i32) {
+    let (wl, wt, ww, wh) = if target.work_area.2 > 0 && target.work_area.3 > 0 {
+        target.work_area
+    } else {
+        target.monitor_rect
+    };
+    if ww <= 0 || wh <= 0 {
+        return (original.0, original.1, original.2.max(1), original.3.max(1));
+    }
+    if fit_to_display {
+        let (_, _, ow, oh) = original;
+        return compute_evacuated_rect(
+            (original.0, original.1, ow.max(1), oh.max(1)),
+            (wl, wt, ww, wh),
+        );
+    }
+    let new_w = original.2.max(200.min(ww));
+    let new_h = original.3.max(150.min(wh));
+    let desired_x = wl + (ww - new_w) / 2;
+    let desired_y = wt + (wh - new_h) / 2;
+    let clamped_x = desired_x.clamp(wl, wl + (ww - 80).max(0));
+    let clamped_y = desired_y.clamp(wt, wt + (wh - 40).max(0));
+    (clamped_x, clamped_y, new_w, new_h)
+}
+
+/// Builds protocol [`WindowLocationEntry`] values, enforcing the `self_pid` exclusion red line
+/// and enriching `moved_by_vela` + `original_display_id` from `tracker`.
+pub fn build_window_location_entries(
+    raw_windows: &[RawSpatialWindow],
+    displays: &[DisplayPlacementBounds],
+    tracker: &WindowSpatialTracker,
+    app_filter: Option<&str>,
+    self_pid: u32,
+) -> Vec<WindowLocationEntry> {
+    let filter = app_filter.map(str::trim).filter(|s| !s.is_empty());
+    let display_labels: HashMap<&str, (&str, bool)> = displays
+        .iter()
+        .map(|d| (d.display_id.as_str(), (d.label.as_str(), d.is_virtual)))
+        .collect();
+    let mut entries: Vec<WindowLocationEntry> = raw_windows
+        .iter()
+        .filter(|w| w.window_id != 0 && w.pid > 0 && w.pid != self_pid)
+        .filter(|w| {
+            filter
+                .map(|q| matches_app_filter(&w.app_name, &w.bundle_id, &w.title, q))
+                .unwrap_or(true)
+        })
+        .map(|w| {
+            let tracked = tracker.get(w.window_id);
+            let display_id = if !w.display_id.is_empty() {
+                w.display_id.clone()
+            } else if let Some(rec) = tracked {
+                rec.current_display_id.clone()
+            } else {
+                "primary".to_string()
+            };
+            let (display_name, is_on_virtual) = display_labels
+                .get(display_id.as_str())
+                .map(|(lbl, is_v)| ((*lbl).to_string(), *is_v))
+                .unwrap_or_else(|| {
+                    let is_v = display_id.eq_ignore_ascii_case("virtual");
+                    let name = if is_v {
+                        "Vela 虚拟屏".to_string()
+                    } else if display_id.eq_ignore_ascii_case("primary") {
+                        "Primary".to_string()
+                    } else {
+                        display_id.clone()
+                    };
+                    (name, is_v)
+                });
+            WindowLocationEntry {
+                window_id: w.window_id,
+                pid: w.pid,
+                app_name: w.app_name.clone(),
+                bundle_id: w.bundle_id.clone(),
+                title: w.title.clone(),
+                display_id,
+                display_name,
+                is_on_virtual_display: is_on_virtual,
+                moved_by_vela: tracked.is_some(),
+                original_display_id: tracked.map(|r| r.original_display_id.clone()),
+                is_frontmost: w.is_frontmost,
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.is_frontmost
+            .cmp(&a.is_frontmost)
+            .then_with(|| b.moved_by_vela.cmp(&a.moved_by_vela))
+            .then_with(|| a.app_name.cmp(&b.app_name))
+            .then_with(|| a.window_id.cmp(&b.window_id))
+    });
+    entries
+}
+
+/// Resolves the best matching `window_id` for an app query from `entries`, prioritizing moved
+/// windows (when `prefer_moved_by_vela` is true for `return_window`) and frontmost windows.
+pub fn resolve_window_id_in_locations(
+    entries: &[WindowLocationEntry],
+    app_query: &str,
+    prefer_moved_by_vela: bool,
+) -> Option<u32> {
+    let q = app_query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    entries
+        .iter()
+        .filter(|e| matches_app_filter(&e.app_name, &e.bundle_id, &e.title, q))
+        .max_by_key(|e| (prefer_moved_by_vela && e.moved_by_vela, e.is_frontmost))
+        .map(|e| e.window_id)
+}
+
+/// Manages window enumeration, cross-display spatial moves, pull/return state, app icons, and thumbnails.
 #[derive(Default)]
 pub struct WindowManager {
-    saved_rects: Mutex<HashMap<u32, SavedWindowRect>>,
+    spatial: Mutex<WindowSpatialTracker>,
 }
 
 impl WindowManager {
@@ -67,14 +601,139 @@ impl WindowManager {
         }
     }
 
-    /// Pulls `window_id` onto the target monitor, remembering its prior geometry for return.
+    /// Returns active displays (`DisplayPlacementBounds`) using live Win32 monitor + work area queries.
+    pub fn display_placement_bounds(&self) -> Vec<DisplayPlacementBounds> {
+        #[cfg(windows)]
+        {
+            windows_impl::enumerate_display_placement_bounds_win32()
+        }
+        #[cfg(not(windows))]
+        {
+            let monitors = crate::display::enumerate_monitors();
+            display_placement_bounds_from_monitors(&monitors, None)
+        }
+    }
+
+    /// Lists windows with live display IDs, optional CN/EN `app_filter`, and Vela spatial move metadata.
+    pub fn list_window_locations(&self, app_filter: Option<&str>) -> Vec<WindowLocationEntry> {
+        #[cfg(windows)]
+        {
+            let displays = windows_impl::enumerate_display_placement_bounds_win32();
+            let raw = windows_impl::enumerate_spatial_windows_win32(&displays);
+            let Ok(tracker) = self.spatial.lock() else {
+                return Vec::new();
+            };
+            build_window_location_entries(&raw, &displays, &tracker, app_filter, std::process::id())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = app_filter;
+            Vec::new()
+        }
+    }
+
+    /// Resolves a window ID matching `app_query` using CN/EN fuzzy alias rules.
+    pub fn resolve_window_id_by_app(
+        &self,
+        app_query: &str,
+        prefer_moved_by_vela: bool,
+    ) -> Option<u32> {
+        let entries = self.list_window_locations(None);
+        resolve_window_id_in_locations(&entries, app_query, prefer_moved_by_vela)
+    }
+
+    /// Number of windows currently moved/pulled by Vela and awaiting return.
+    pub fn moved_window_count(&self) -> usize {
+        self.spatial.lock().map(|t| t.len()).unwrap_or(0)
+    }
+
+    /// Sorted window IDs currently tracked as moved by Vela.
+    pub fn moved_window_ids(&self) -> Vec<u32> {
+        self.spatial
+            .lock()
+            .map(|t| t.moved_ids())
+            .unwrap_or_default()
+    }
+
+    /// Moves `window_id` onto `target_display` (`"virtual"`, `"primary"`, `"physical:<id>"`),
+    /// snapshotting its true original rect + display ID on the first hop.
+    pub fn move_window_to_display(
+        &self,
+        window_id: u32,
+        target_display: &str,
+        fit_to_display: bool,
+    ) -> Result<MoveWindowOutcome, (String, String, bool)> {
+        if window_id == 0 {
+            return Err((
+                "INVALID_PARAM".to_string(),
+                "window_id must be non-zero".to_string(),
+                false,
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let displays = windows_impl::enumerate_display_placement_bounds_win32();
+            let target = resolve_strict_display_target(&displays, target_display)?;
+            let outcome = windows_impl::move_window_spatial_win32(
+                window_id,
+                &displays,
+                target,
+                fit_to_display,
+            )?;
+            let mut tracker = self.spatial.lock().map_err(|_| {
+                (
+                    "INTERNAL_ERROR".to_string(),
+                    "window spatial tracker mutex poisoned".to_string(),
+                    false,
+                )
+            })?;
+            let rec = tracker.record_move(
+                window_id,
+                outcome.pid,
+                outcome.app_name.clone(),
+                outcome.bundle_id.clone(),
+                outcome.origin_display_id.clone(),
+                target.display_id.clone(),
+                outcome.prev_rect,
+            );
+            Ok(MoveWindowOutcome {
+                window_id,
+                app_name: rec.app_name,
+                display_id: rec.current_display_id,
+                original_display_id: rec.original_display_id,
+                moved_by_vela: true,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (window_id, target_display, fit_to_display);
+            Err((
+                "UNSUPPORTED_PLATFORM".to_string(),
+                "Win32 window move is only available on Windows".to_string(),
+                false,
+            ))
+        }
+    }
+
+    /// Pulls `window_id` onto the target monitor, remembering its true original display & geometry.
     pub fn pull_window(&self, window_id: u32, target_monitor: (i32, i32, i32, i32)) {
         #[cfg(windows)]
         {
+            let displays = windows_impl::enumerate_display_placement_bounds_win32();
+            let origin_display_id = windows_impl::window_display_id_win32(window_id, &displays);
             if let Some(prev) = windows_impl::move_window_to_monitor(window_id, target_monitor)
-                && let Ok(mut map) = self.saved_rects.lock()
+                && let Ok(mut tracker) = self.spatial.lock()
             {
-                map.entry(window_id).or_insert(prev);
+                let (pid, app_name, bundle_id) = windows_impl::window_identity_win32(window_id);
+                tracker.record_move(
+                    window_id,
+                    pid,
+                    app_name,
+                    bundle_id,
+                    origin_display_id,
+                    "virtual".to_string(),
+                    prev,
+                );
             }
         }
         #[cfg(not(windows))]
@@ -83,32 +742,38 @@ impl WindowManager {
         }
     }
 
-    /// Restores a previously pulled window to its original physical monitor coordinates.
+    /// Restores a previously moved or pulled window to its original display and coordinates.
     pub fn return_window(&self, window_id: u32) {
-        let saved = self
-            .saved_rects
+        let removed = self
+            .spatial
             .lock()
             .ok()
-            .and_then(|mut map| map.remove(&window_id));
+            .and_then(|mut tracker| tracker.remove_return(window_id));
         #[cfg(windows)]
-        if let Some(rect) = saved {
-            windows_impl::restore_window_rect(window_id, rect);
+        if let Some(rec) = removed {
+            windows_impl::restore_window_rect(window_id, rec.original_rect);
         }
         #[cfg(not(windows))]
         {
-            let _ = saved;
+            let _ = removed;
         }
     }
 
-    /// Returns all previously pulled windows back to their original positions using non-blocking
+    /// Returns all previously moved/pulled windows back to their original positions using non-blocking
     /// `ShowWindowAsync` + `SetWindowPos(..., SWP_ASYNCWINDOWPOS)` bounded within
     /// [`WINDOW_RETURN_SHUTDOWN_BUDGET`] so a hung external process can never stall teardown.
     pub fn return_all_windows(&self) {
         let entries: Vec<(u32, SavedWindowRect)> = self
-            .saved_rects
+            .spatial
             .lock()
             .ok()
-            .map(|mut map| map.drain().collect())
+            .map(|mut tracker| {
+                tracker
+                    .drain_all()
+                    .into_iter()
+                    .map(|rec| (rec.window_id, rec.original_rect))
+                    .collect()
+            })
             .unwrap_or_default();
         if entries.is_empty() {
             return;
@@ -729,12 +1394,14 @@ pub fn capture_display_thumbnails(
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        APP_ICON_SIZE, MAX_WINDOW_THUMBNAILS, MonitorDescriptor, SavedWindowRect, bgra_to_rgba,
-        capture_display_thumbnails_with, compute_evacuated_rect, compute_pulled_rect,
-        compute_thumbnail_dimensions, encode_bgra_thumbnail_base64, encode_rgba_png_base64,
-        is_auto_follow_window_size, is_center_in_monitor, scale_rgba_bilinear,
+        APP_ICON_SIZE, DisplayPlacementBounds, MAX_WINDOW_THUMBNAILS, MonitorDescriptor,
+        SavedWindowRect, bgra_to_rgba, capture_display_thumbnails_with, compute_evacuated_rect,
+        compute_pulled_rect, compute_thumbnail_dimensions, encode_bgra_thumbnail_base64,
+        encode_rgba_png_base64, is_auto_follow_window_size, is_center_in_monitor,
+        scale_rgba_bilinear,
     };
     use crate::png_util;
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::path::Path;
     use vela_protocol::{DisplayThumbnailEntry, WindowInfo, WindowThumbnailEntry};
@@ -1632,6 +2299,310 @@ mod windows_impl {
         }
         thumbnails
     }
+
+    pub struct Win32SpatialMoveResult {
+        pub prev_rect: SavedWindowRect,
+        pub origin_display_id: String,
+        pub pid: u32,
+        pub app_name: String,
+        pub bundle_id: String,
+    }
+
+    fn monitor_work_areas_win32() -> HashMap<String, (i32, i32, i32, i32)> {
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+        };
+        let mut map = HashMap::<String, (i32, i32, i32, i32)>::new();
+        unsafe extern "system" fn cb(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let out = unsafe { &mut *(lparam.0 as *mut HashMap<String, (i32, i32, i32, i32)>) };
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() }
+            {
+                let nul = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                let dev = String::from_utf16_lossy(&info.szDevice[..nul]);
+                let rc = info.monitorInfo.rcWork;
+                out.insert(
+                    dev,
+                    (
+                        rc.left,
+                        rc.top,
+                        (rc.right - rc.left).max(0),
+                        (rc.bottom - rc.top).max(0),
+                    ),
+                );
+            }
+            BOOL(1)
+        }
+        let ptr = &mut map as *mut _ as isize;
+        let _ = unsafe { EnumDisplayMonitors(None, None, Some(cb), LPARAM(ptr)) };
+        map
+    }
+
+    pub fn enumerate_display_placement_bounds_win32() -> Vec<DisplayPlacementBounds> {
+        let monitors = crate::display::enumerate_monitors();
+        let work_areas = monitor_work_areas_win32();
+        super::display_placement_bounds_from_monitors(&monitors, Some(&work_areas))
+    }
+
+    pub fn window_identity_win32(window_id: u32) -> (u32, String, String) {
+        let hwnd = HWND(window_id as isize as *mut c_void);
+        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+            return (0, String::new(), String::new());
+        }
+        let mut pid: u32 = 0;
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let (app_name, bundle_id) = process_exe_info(pid);
+        (pid, app_name, bundle_id)
+    }
+
+    pub fn window_display_id_win32(window_id: u32, displays: &[DisplayPlacementBounds]) -> String {
+        let hwnd = HWND(window_id as isize as *mut c_void);
+        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+            return "primary".to_string();
+        }
+        let mut rect = RECT::default();
+        let rect_tuple = if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
+            (
+                rect.left,
+                rect.top,
+                (rect.right - rect.left).max(1),
+                (rect.bottom - rect.top).max(1),
+            )
+        } else {
+            (0, 0, 1, 1)
+        };
+        resolve_hwnd_display_id(hwnd, displays, rect_tuple)
+    }
+
+    fn resolve_hwnd_display_id(
+        hwnd: HWND,
+        displays: &[DisplayPlacementBounds],
+        rect: (i32, i32, i32, i32),
+    ) -> String {
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+        };
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if !hmon.0.is_null() {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() }
+            {
+                let nul = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                let dev = String::from_utf16_lossy(&info.szDevice[..nul]);
+                if let Some(found) = displays
+                    .iter()
+                    .find(|d| !d.device_name.is_empty() && d.device_name.eq_ignore_ascii_case(&dev))
+                {
+                    return found.display_id.clone();
+                }
+            }
+        }
+        let cx = rect.0 + rect.2 / 2;
+        let cy = rect.1 + rect.3 / 2;
+        if let Some(found) = displays.iter().find(|d| {
+            let (ml, mt, mw, mh) = d.monitor_rect;
+            cx >= ml && cx < ml + mw && cy >= mt && cy < mt + mh
+        }) {
+            return found.display_id.clone();
+        }
+        displays
+            .iter()
+            .find(|d| d.display_id.eq_ignore_ascii_case("primary") || d.is_primary)
+            .map(|d| d.display_id.clone())
+            .unwrap_or_else(|| "primary".to_string())
+    }
+
+    pub fn enumerate_spatial_windows_win32(
+        displays: &[DisplayPlacementBounds],
+    ) -> Vec<super::RawSpatialWindow> {
+        struct EnumCtx<'a> {
+            displays: &'a [DisplayPlacementBounds],
+            shell: HWND,
+            fg: HWND,
+            self_pid: u32,
+            out: Vec<super::RawSpatialWindow>,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx<'_>) };
+            if !is_eligible_user_window(hwnd, ctx.shell) {
+                return BOOL(1);
+            }
+            let mut pid: u32 = 0;
+            let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
+            let (app_name, bundle_id) = process_exe_info(pid);
+            let mut title_buf = [0u16; 256];
+            let title_len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+            let title = if title_len > 0 {
+                String::from_utf16_lossy(&title_buf[..title_len as usize])
+            } else {
+                String::new()
+            };
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+                return BOOL(1);
+            }
+            let rect_tuple = (
+                rect.left,
+                rect.top,
+                (rect.right - rect.left).max(1),
+                (rect.bottom - rect.top).max(1),
+            );
+            let display_id = resolve_hwnd_display_id(hwnd, ctx.displays, rect_tuple);
+            ctx.out.push(super::RawSpatialWindow {
+                window_id: hwnd.0 as isize as u32,
+                pid,
+                app_name,
+                bundle_id,
+                title,
+                display_id,
+                is_frontmost: hwnd == ctx.fg,
+                rect: rect_tuple,
+            });
+            BOOL(1)
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        let shell = unsafe { GetShellWindow() };
+        let mut ctx = EnumCtx {
+            displays,
+            shell,
+            fg,
+            self_pid: std::process::id(),
+            out: Vec::new(),
+        };
+        let ptr = (&raw mut ctx) as isize;
+        let _ = unsafe { EnumWindows(Some(cb), LPARAM(ptr)) };
+        ctx.out
+    }
+
+    pub fn move_window_spatial_win32(
+        window_id: u32,
+        displays: &[DisplayPlacementBounds],
+        target: &DisplayPlacementBounds,
+        fit_to_display: bool,
+    ) -> Result<Win32SpatialMoveResult, (String, String, bool)> {
+        let hwnd = HWND(window_id as isize as *mut c_void);
+        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+            return Err((
+                "TARGET_NOT_FOUND".to_string(),
+                format!("window #{window_id} does not exist"),
+                true,
+            ));
+        }
+        let mut pid: u32 = 0;
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 || pid == std::process::id() {
+            return Err((
+                "PERMISSION_DENIED".to_string(),
+                "cannot move Vela host own window".to_string(),
+                false,
+            ));
+        }
+        if is_cloaked(hwnd) || unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            return Err((
+                "TARGET_NOT_FOUND".to_string(),
+                format!("window #{window_id} is not visible"),
+                true,
+            ));
+        }
+
+        let was_maximized = unsafe { IsZoomed(hwnd).as_bool() };
+        let was_minimized = unsafe { IsIconic(hwnd).as_bool() };
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let have_wp = unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok();
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() && !have_wp {
+            return Err((
+                "TARGET_NOT_FOUND".to_string(),
+                format!("window #{window_id} rect unavailable"),
+                true,
+            ));
+        }
+        let prev_rect = if (was_maximized || was_minimized) && have_wp {
+            let nr = wp.rcNormalPosition;
+            if nr.right > nr.left && nr.bottom > nr.top {
+                SavedWindowRect {
+                    left: nr.left,
+                    top: nr.top,
+                    width: (nr.right - nr.left).max(1),
+                    height: (nr.bottom - nr.top).max(1),
+                    was_maximized,
+                }
+            } else {
+                SavedWindowRect {
+                    left: rect.left,
+                    top: rect.top,
+                    width: (rect.right - rect.left).max(1),
+                    height: (rect.bottom - rect.top).max(1),
+                    was_maximized,
+                }
+            }
+        } else {
+            SavedWindowRect {
+                left: rect.left,
+                top: rect.top,
+                width: (rect.right - rect.left).max(1),
+                height: (rect.bottom - rect.top).max(1),
+                was_maximized,
+            }
+        };
+
+        let cur_tuple = (
+            prev_rect.left,
+            prev_rect.top,
+            prev_rect.width,
+            prev_rect.height,
+        );
+        let origin_display_id = resolve_hwnd_display_id(hwnd, displays, cur_tuple);
+
+        if was_maximized || was_minimized {
+            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        }
+        let (new_l, new_t, new_w, new_h) =
+            super::compute_spatial_target_rect(cur_tuple, target, fit_to_display);
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        // Double SetWindowPos settles Per-Monitor-V2 WM_DPICHANGED resizing without stealing focus.
+        if let Err(err) = unsafe { SetWindowPos(hwnd, None, new_l, new_t, new_w, new_h, flags) } {
+            return Err((
+                "PERMISSION_DENIED".to_string(),
+                format!("SetWindowPos rejected move for window #{window_id}: {err}"),
+                false,
+            ));
+        }
+        let _ = unsafe { SetWindowPos(hwnd, None, new_l, new_t, new_w, new_h, flags) };
+        if was_maximized && !fit_to_display {
+            let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+        }
+
+        let (app_name, bundle_id) = process_exe_info(pid);
+        Ok(Win32SpatialMoveResult {
+            prev_rect,
+            origin_display_id,
+            pid,
+            app_name,
+            bundle_id,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1639,6 +2610,248 @@ mod tests {
     use super::*;
     use flate2::read::ZlibDecoder;
     use std::io::Read as _;
+
+    #[test]
+    fn spatial_tracker_preserves_original_rect_and_display_across_multi_hop_moves() {
+        let mut tracker = WindowSpatialTracker::new();
+        let orig_rect = SavedWindowRect {
+            left: 120,
+            top: 80,
+            width: 1280,
+            height: 820,
+            was_maximized: true,
+        };
+        let r1 = tracker.record_move(
+            42,
+            1001,
+            "WeChat".into(),
+            "WeChat.exe".into(),
+            "primary".into(),
+            "virtual".into(),
+            orig_rect,
+        );
+        assert_eq!(r1.original_display_id, "primary");
+        assert_eq!(r1.current_display_id, "virtual");
+
+        // Second hop: virtual -> physical:2 must KEEP original_display_id="primary" & orig_rect!
+        let second_rect = SavedWindowRect {
+            left: 1920,
+            top: 0,
+            width: 1080,
+            height: 700,
+            was_maximized: false,
+        };
+        let r2 = tracker.record_move(
+            42,
+            1001,
+            "WeChat".into(),
+            "WeChat.exe".into(),
+            "virtual".into(),
+            r"physical:\\.\DISPLAY2".into(),
+            second_rect,
+        );
+        assert_eq!(r2.original_display_id, "primary");
+        assert_eq!(r2.original_rect, orig_rect);
+        assert_eq!(r2.current_display_id, r"physical:\\.\DISPLAY2");
+
+        let restored = tracker.remove_return(42).expect("tracked window");
+        assert_eq!(restored.original_display_id, "primary");
+        assert_eq!(restored.original_rect, orig_rect);
+        assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn cn_en_app_matcher_handles_aliases_uwp_and_guards_code_false_positives() {
+        assert!(matches_app_filter(
+            "WeChat.exe",
+            "WeChat.exe",
+            "微信",
+            "微信"
+        ));
+        assert!(matches_app_filter(
+            "msedge.exe",
+            "msedge.exe",
+            "Docs",
+            "浏览器"
+        ));
+        assert!(matches_app_filter(
+            "chrome.exe",
+            "chrome.exe",
+            "Home",
+            "谷歌"
+        ));
+        assert!(matches_app_filter(
+            "WindowsTerminal.exe",
+            "WindowsTerminal.exe",
+            "PowerShell",
+            "终端"
+        ));
+        assert!(matches_app_filter(
+            "notepad.exe",
+            "notepad.exe",
+            "todo.txt",
+            "记事本"
+        ));
+        assert!(matches_app_filter(
+            "Feishu.exe",
+            "Feishu.exe",
+            "Messages",
+            "飞书"
+        ));
+        assert!(matches_app_filter(
+            "DingTalk.exe",
+            "DingTalk.exe",
+            "Work",
+            "钉钉"
+        ));
+        assert!(matches_app_filter(
+            "WXWork.exe",
+            "WXWork.exe",
+            "Corp",
+            "企业微信"
+        ));
+        assert!(matches_app_filter("Code.exe", "Code.exe", "vela", "代码"));
+        assert!(matches_app_filter(
+            "Cursor.exe",
+            "Cursor.exe",
+            "main.rs",
+            "code"
+        ));
+        assert!(matches_app_filter(
+            "ApplicationFrameHost.exe",
+            "ApplicationFrameHost.exe",
+            "计算器",
+            "calculator"
+        ));
+        // Must NOT false-match Xcode / codex / Notepad title mentioning code, nor confuse browsers.
+        assert!(!matches_app_filter(
+            "Xcode.exe",
+            "Xcode.exe",
+            "Project",
+            "代码"
+        ));
+        assert!(!matches_app_filter("codex.exe", "codex.exe", "CLI", "code"));
+        assert!(!matches_app_filter(
+            "msedge.exe",
+            "msedge.exe",
+            "Docs",
+            "chrome"
+        ));
+        assert!(!matches_app_filter(
+            "Code.exe", "Code.exe", "repo", "cursor"
+        ));
+        assert!(!matches_app_filter(
+            "notepad.exe",
+            "notepad.exe",
+            "code notes.txt",
+            "代码"
+        ));
+    }
+
+    #[test]
+    fn spatial_display_resolution_rect_fit_and_self_pid_exclusion() {
+        let displays = vec![
+            DisplayPlacementBounds {
+                display_id: "primary".into(),
+                label: "Primary".into(),
+                device_name: r"\\.\DISPLAY1".into(),
+                is_virtual: false,
+                is_primary: true,
+                monitor_rect: (0, 0, 1920, 1080),
+                work_area: (0, 0, 1920, 1040),
+            },
+            DisplayPlacementBounds {
+                display_id: r"physical:\\.\DISPLAY2".into(),
+                label: "Dell U2723QE".into(),
+                device_name: r"\\.\DISPLAY2".into(),
+                is_virtual: false,
+                is_primary: false,
+                monitor_rect: (1920, 0, 2560, 1440),
+                work_area: (1920, 0, 2560, 1400),
+            },
+            DisplayPlacementBounds {
+                display_id: "virtual".into(),
+                label: "Vela 虚拟屏".into(),
+                device_name: r"\\.\DISPLAY3".into(),
+                is_virtual: true,
+                is_primary: false,
+                monitor_rect: (-1080, 0, 1080, 1920),
+                work_area: (-1080, 0, 1080, 1920),
+            },
+        ];
+
+        assert_eq!(
+            resolve_strict_display_target(&displays, "virtual")
+                .unwrap()
+                .display_id,
+            "virtual"
+        );
+        assert_eq!(
+            resolve_strict_display_target(&displays, "physical:DISPLAY2")
+                .unwrap()
+                .display_id,
+            r"physical:\\.\DISPLAY2"
+        );
+        assert_eq!(
+            resolve_strict_display_target(&displays, "physical:9999")
+                .unwrap_err()
+                .0,
+            "TARGET_NOT_FOUND"
+        );
+
+        let fitted = compute_spatial_target_rect((50, 50, 1600, 1000), &displays[2], true);
+        assert!(fitted.0 >= -1080 && fitted.0 + fitted.2 <= 0);
+        assert!(fitted.2 <= 1080 && fitted.3 <= 1920);
+
+        let kept = compute_spatial_target_rect((50, 50, 1600, 1000), &displays[2], false);
+        assert_eq!((kept.2, kept.3), (1600, 1000));
+        assert!(kept.0 >= -1080 && kept.1 >= 0);
+
+        let mut tracker = WindowSpatialTracker::new();
+        tracker.record_move(
+            101,
+            200,
+            "WeChat.exe".into(),
+            "WeChat.exe".into(),
+            "primary".into(),
+            "virtual".into(),
+            SavedWindowRect {
+                left: 100,
+                top: 100,
+                width: 900,
+                height: 700,
+                was_maximized: false,
+            },
+        );
+        let raw = vec![
+            RawSpatialWindow {
+                window_id: 99,
+                pid: 9999,
+                app_name: "vela-win.exe".into(),
+                bundle_id: "vela-win.exe".into(),
+                title: "Vela".into(),
+                display_id: "primary".into(),
+                is_frontmost: false,
+                rect: (0, 0, 500, 500),
+            },
+            RawSpatialWindow {
+                window_id: 101,
+                pid: 200,
+                app_name: "WeChat.exe".into(),
+                bundle_id: "WeChat.exe".into(),
+                title: "微信".into(),
+                display_id: "virtual".into(),
+                is_frontmost: true,
+                rect: (-1000, 100, 900, 700),
+            },
+        ];
+        let entries = build_window_location_entries(&raw, &displays, &tracker, Some("微信"), 9999);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].window_id, 101);
+        assert!(entries[0].moved_by_vela);
+        assert_eq!(entries[0].original_display_id.as_deref(), Some("primary"));
+        assert!(entries[0].is_on_virtual_display);
+    }
 
     #[test]
     fn pull_rect_centers_and_clamps_to_target_monitor() {

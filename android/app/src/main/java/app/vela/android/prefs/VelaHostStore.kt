@@ -2,6 +2,7 @@ package app.vela.android.prefs
 
 import android.content.Context
 import android.content.SharedPreferences
+import app.vela.android.transport.ConnectionPathClassifier
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -24,14 +25,18 @@ data class SavedVelaHost(
     val pairingToken: String = "",
     val preferredDisplayTarget: String? = null,
     val lastDisplayName: String = "",
-    val lastSessionOutcome: String = ""
+    val lastSessionOutcome: String = "",
+    val globalIpv6s: List<String> = emptyList()
 ) {
+    val ipv6Ip: String
+        get() = globalIpv6s.firstOrNull().orEmpty()
+
     val effectivePreferredDisplayTarget: String
         get() = preferredDisplayTarget?.trim()?.takeIf { it.isNotEmpty() }
             ?: DEFAULT_MOBILE_DISPLAY_TARGET
 
     val hasAnyEndpoint: Boolean
-        get() = lanIp.isNotBlank() || remoteIp.isNotBlank() || p2pEndpointId.isNotBlank()
+        get() = lanIp.isNotBlank() || remoteIp.isNotBlank() || globalIpv6s.isNotEmpty() || p2pEndpointId.isNotBlank()
 
     val normalizedOs: String
         get() = when {
@@ -82,10 +87,34 @@ data class SavedVelaHost(
         if (cleanLastOutcome.isNotEmpty()) {
             put("last_session_outcome", cleanLastOutcome)
         }
+        val cleanIpv6s = sanitizeGlobalIpv6s(globalIpv6s)
+        if (cleanIpv6s.isNotEmpty()) {
+            put("ipv6_ip", cleanIpv6s.first())
+            val v6Arr = JSONArray()
+            cleanIpv6s.forEach { v6Arr.put(it) }
+            put("global_ipv6s", v6Arr)
+        }
     }
 
     companion object {
         const val DEFAULT_MOBILE_DISPLAY_TARGET = "virtual"
+        const val MAX_PERSISTED_GLOBAL_IPV6S = 4
+
+        fun sanitizeGlobalIpv6s(rawList: List<String>, singleIpv6: String? = null): List<String> {
+            val out = ArrayList<String>(MAX_PERSISTED_GLOBAL_IPV6S)
+            fun addIfValid(candidate: String?) {
+                if (candidate.isNullOrBlank()) return
+                val normalized = ConnectionPathClassifier.normalizeGlobalUnicastIpv6(candidate) ?: return
+                if (normalized !in out && out.size < MAX_PERSISTED_GLOBAL_IPV6S) {
+                    out.add(normalized)
+                }
+            }
+            for (item in rawList) {
+                addIfValid(item)
+            }
+            addIfValid(singleIpv6)
+            return out
+        }
 
         fun isValidTlsFingerprintHex(raw: String): Boolean {
             val clean = raw.trim().filter { !it.isWhitespace() && it != ':' }.lowercase()
@@ -128,6 +157,19 @@ data class SavedVelaHost(
                 obj.optString("fingerprint"),
                 obj.optString("p2p_endpoint_id")
             )
+            val parsedIpv6List = buildList {
+                val arr = obj.optJSONArray("global_ipv6s")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val entry = arr.optString(i).trim()
+                        if (entry.isNotEmpty()) add(entry)
+                    }
+                }
+            }
+            val cleanGlobalIpv6s = sanitizeGlobalIpv6s(
+                rawList = parsedIpv6List,
+                singleIpv6 = obj.optString("ipv6_ip").trim()
+            )
             return SavedVelaHost(
                 id = id,
                 name = obj.optString("name").trim().ifEmpty { "My Computer" },
@@ -142,7 +184,8 @@ data class SavedVelaHost(
                 pairingToken = obj.optString("pairing_token").trim(),
                 preferredDisplayTarget = preferredTarget,
                 lastDisplayName = obj.optString("last_display_name").trim(),
-                lastSessionOutcome = obj.optString("last_session_outcome").trim().lowercase()
+                lastSessionOutcome = obj.optString("last_session_outcome").trim().lowercase(),
+                globalIpv6s = cleanGlobalIpv6s
             )
         }
     }
@@ -221,7 +264,9 @@ object VelaHostStore {
         hostOs: String = "",
         rfbUsername: String? = null,
         markConnectedNow: Boolean = false,
-        pairingToken: String? = null
+        pairingToken: String? = null,
+        ipv6Ip: String? = null,
+        globalIpv6s: List<String>? = null
     ): Pair<Snapshot, SavedVelaHost> = upsertHost(
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
         explicitHostId = explicitHostId,
@@ -234,7 +279,9 @@ object VelaHostStore {
         hostOs = hostOs,
         rfbUsername = rfbUsername,
         markConnectedNow = markConnectedNow,
-        pairingToken = pairingToken
+        pairingToken = pairingToken,
+        ipv6Ip = ipv6Ip,
+        globalIpv6s = globalIpv6s
     )
 
     internal fun upsertHost(
@@ -249,7 +296,9 @@ object VelaHostStore {
         hostOs: String = "",
         rfbUsername: String? = null,
         markConnectedNow: Boolean = false,
-        pairingToken: String? = null
+        pairingToken: String? = null,
+        ipv6Ip: String? = null,
+        globalIpv6s: List<String>? = null
     ): Pair<Snapshot, SavedVelaHost> {
         val current = load(prefs).hosts.toMutableList()
         val cleanName = name.trim().ifEmpty { "My Computer" }
@@ -259,6 +308,11 @@ object VelaHostStore {
         val (cleanFp, cleanP2p) = SavedVelaHost.sanitizeFingerprintAndP2p(fingerprint, p2pEndpointId)
         val cleanOs = hostOs.trim().lowercase()
         val cleanToken = pairingToken?.trim()
+        val incomingIpv6s = if (globalIpv6s != null || ipv6Ip != null) {
+            SavedVelaHost.sanitizeGlobalIpv6s(globalIpv6s.orEmpty(), ipv6Ip)
+        } else {
+            null
+        }
 
         val matchIdx = findMatchingIndex(
             hosts = current,
@@ -283,7 +337,8 @@ object VelaHostStore {
                 rfbUsername = rfbUsername?.trim() ?: prev.rfbUsername,
                 lastConnectedMs = if (now > 0L) now else prev.lastConnectedMs,
                 pairingToken = cleanToken ?: prev.pairingToken,
-                lastSessionOutcome = if (cleanToken != null && cleanToken.isNotEmpty()) "" else prev.lastSessionOutcome
+                lastSessionOutcome = if (cleanToken != null && cleanToken.isNotEmpty()) "" else prev.lastSessionOutcome,
+                globalIpv6s = incomingIpv6s?.takeIf { it.isNotEmpty() } ?: prev.globalIpv6s
             )
             current[matchIdx] = merged
             merged
@@ -299,7 +354,8 @@ object VelaHostStore {
                 hostOs = cleanOs,
                 rfbUsername = rfbUsername?.trim().orEmpty(),
                 lastConnectedMs = now,
-                pairingToken = cleanToken.orEmpty()
+                pairingToken = cleanToken.orEmpty(),
+                globalIpv6s = incomingIpv6s.orEmpty()
             )
             current.add(created)
             created
@@ -316,6 +372,9 @@ object VelaHostStore {
         p2pEndpointId: String? = null,
         hostOs: String? = null,
         lanIp: String? = null,
+        remoteIp: String? = null,
+        globalIpv6s: List<String>? = null,
+        port: Int? = null,
         rfbUsername: String? = null,
         pairingToken: String? = null,
         clearPairingToken: Boolean = false,
@@ -331,6 +390,9 @@ object VelaHostStore {
         p2pEndpointId = p2pEndpointId,
         hostOs = hostOs,
         lanIp = lanIp,
+        remoteIp = remoteIp,
+        globalIpv6s = globalIpv6s,
+        port = port,
         rfbUsername = rfbUsername,
         pairingToken = pairingToken,
         clearPairingToken = clearPairingToken,
@@ -348,6 +410,9 @@ object VelaHostStore {
         p2pEndpointId: String? = null,
         hostOs: String? = null,
         lanIp: String? = null,
+        remoteIp: String? = null,
+        globalIpv6s: List<String>? = null,
+        port: Int? = null,
         rfbUsername: String? = null,
         pairingToken: String? = null,
         clearPairingToken: Boolean = false,
@@ -360,6 +425,7 @@ object VelaHostStore {
         val snap = load(prefs)
         val targetId = hostId?.takeIf { it.isNotBlank() } ?: snap.selectedHostId ?: return snap
         val nowMs = if (markConnectedNow) System.currentTimeMillis() else 0L
+        val sanitizedIpv6s = globalIpv6s?.let { SavedVelaHost.sanitizeGlobalIpv6s(it) }
         val updated = snap.hosts.map { host ->
             if (host.id != targetId) {
                 host
@@ -391,11 +457,15 @@ object VelaHostStore {
                 val resolvedP2p = p2pEndpointId?.trim()?.takeIf { it.isNotEmpty() }
                     ?: extractedP2pFromFp?.takeIf { host.p2pEndpointId.isBlank() }
                     ?: host.p2pEndpointId
+                val resolvedPort = port?.takeIf { it in 1..65535 } ?: host.port
                 host.copy(
                     fingerprint = resolvedFingerprint,
                     p2pEndpointId = resolvedP2p,
                     hostOs = hostOs?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: host.hostOs,
                     lanIp = lanIp?.trim()?.takeIf { it.isNotEmpty() } ?: host.lanIp,
+                    remoteIp = remoteIp?.trim()?.takeIf { it.isNotEmpty() } ?: host.remoteIp,
+                    port = resolvedPort,
+                    globalIpv6s = sanitizedIpv6s ?: host.globalIpv6s,
                     rfbUsername = rfbUsername?.trim()?.takeIf { it.isNotEmpty() } ?: host.rfbUsername,
                     lastConnectedMs = if (nowMs > 0L) nowMs else host.lastConnectedMs,
                     pairingToken = resolvedToken,
