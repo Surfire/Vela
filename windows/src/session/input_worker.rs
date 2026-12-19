@@ -6,7 +6,7 @@ use super::HostPlatform;
 use crate::input::{
     STYLUS_FLAG_CONTACT, STYLUS_FLAG_HOVER, apply_clamped_delta_in_monitor, is_point_in_monitor,
 };
-use crate::lock_screen::is_sas_key_chord;
+use crate::lock_screen::{DesktopCoordinator, is_sas_key_chord};
 use crate::windows_mgr::interaction::FocusDecision;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -28,31 +28,25 @@ pub const AUTO_FOLLOW_REMOTE_WINDOW_MS: u64 = 4_000;
 pub(crate) const MAC_KEYCODE_RETURN: u16 = 36;
 pub(crate) const MAC_KEYCODE_KP_ENTER: u16 = 76;
 
-/// Maps normalized `[0.0, 1.0]` pointer coordinates into desktop pixel coordinates inside `bounds`
-/// `(left, top, width, height)`.
+/// Maps normalized `[0.0, 1.0]` pointer coordinates into physical desktop pixel coordinates
+/// inside `bounds` `(left, top, width, height)` using the unified transform shared with
+/// `display_geometry.rs`, `input.rs`, and `cursor.rs`.
 pub fn norm_to_screen_px(x_norm: f32, y_norm: f32, bounds: (i32, i32, i32, i32)) -> (i32, i32) {
-    let (left, top, width, height) = bounds;
-    let sx =
-        left + ((f64::from(x_norm.clamp(0.0, 1.0)) * f64::from((width - 1).max(0))).round() as i32);
-    let sy =
-        top + ((f64::from(y_norm.clamp(0.0, 1.0)) * f64::from((height - 1).max(0))).round() as i32);
-    (sx, sy)
+    crate::display::norm_to_screen_px_rect(
+        x_norm,
+        y_norm,
+        crate::display::DisplayRectPx::from_tuple(bounds),
+    )
 }
 
-/// Converts desktop pixel coordinates `(sx, sy)` into normalized `[0.0, 1.0]` coordinates inside `bounds`.
+/// Converts physical desktop pixel coordinates `(sx, sy)` into pixel-center normalized
+/// `[0.0, 1.0]` coordinates inside `bounds`. Exact inverse of [`norm_to_screen_px`].
 pub fn screen_px_to_norm(sx: i32, sy: i32, bounds: (i32, i32, i32, i32)) -> (f32, f32) {
-    let (left, top, width, height) = bounds;
-    let xn = if width > 1 {
-        ((sx - left) as f32 / (width - 1) as f32).clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    let yn = if height > 1 {
-        ((sy - top) as f32 / (height - 1) as f32).clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    (xn, yn)
+    crate::display::screen_px_to_norm_rect(
+        sx,
+        sy,
+        crate::display::DisplayRectPx::from_tuple(bounds),
+    )
 }
 
 /// Returns `true` when pointer movement between button down & up is `<= 8px` (non-drag click).
@@ -177,15 +171,21 @@ impl SessionInputState {
 
     /// Handles one `ControlMessage::Input(event)` and returns `true` when auto-follow should be
     /// nudged after a short input debounce.
+    ///
+    /// Enforces [`DesktopCoordinator`] isolation (freezing all normal input during `Locked`,
+    /// `SecurePrompt`, `AccessDenied`, `Transitioning`, and post-unlock `awaiting_interactive_keyframe`)
+    /// and stops input cleanly whenever the bound target display has disappeared.
     pub(crate) async fn handle_input_event(
         &mut self,
         event: InputEvent,
         session: &Arc<VelaSession>,
         platform: &Arc<dyn HostPlatform>,
-        is_locked_flag: &AtomicBool,
+        desktop_coordinator: &Arc<DesktopCoordinator>,
         last_remote_input_ms: &AtomicU64,
     ) -> Result<bool> {
         let mut trigger_auto_follow = false;
+        let normal_input_allowed =
+            desktop_coordinator.allows_normal_input() && !platform.is_display_target_missing();
         match event {
             InputEvent::PointerButton {
                 x_norm,
@@ -194,6 +194,9 @@ impl SessionInputState {
                 down: true,
                 use_current_pos,
             } => {
+                if !normal_input_allowed {
+                    return Ok(false);
+                }
                 let bounds = platform.target_monitor_bounds();
                 if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
                     self.suppressed_button_mask |= mouse_button_bit(button);
@@ -254,6 +257,9 @@ impl SessionInputState {
                     if button == MouseButton::Left {
                         self.left_down_px = None;
                     }
+                } else if !normal_input_allowed {
+                    self.left_down_px = None;
+                    return Ok(false);
                 } else {
                     last_remote_input_ms
                         .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
@@ -287,7 +293,7 @@ impl SessionInputState {
                             allow_auto_follow = false;
                         }
                     }
-                    if allow_auto_follow && !is_locked_flag.load(Ordering::Relaxed) {
+                    if allow_auto_follow && desktop_coordinator.allows_normal_input() {
                         trigger_auto_follow = true;
                     }
                 }
@@ -297,6 +303,9 @@ impl SessionInputState {
                 y_norm,
                 button,
             } => {
+                if !normal_input_allowed {
+                    return Ok(false);
+                }
                 self.suppressed_button_mask &= !mouse_button_bit(button);
                 self.left_down_px = None;
                 last_remote_input_ms
@@ -313,11 +322,14 @@ impl SessionInputState {
                     let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
                     platform.probe_editable_focus_after_click(sx, sy, bounds);
                 }
-                if !is_locked_flag.load(Ordering::Relaxed) {
+                if desktop_coordinator.allows_normal_input() {
                     trigger_auto_follow = true;
                 }
             }
             InputEvent::SemanticTap { x_norm, y_norm } => {
+                if !normal_input_allowed {
+                    return Ok(false);
+                }
                 if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
                     session
                         .send_control(&ControlMessage::FocusRequiredNotice {
@@ -334,7 +346,7 @@ impl SessionInputState {
                     let bounds = platform.target_monitor_bounds();
                     let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
                     platform.probe_editable_focus_after_click(sx, sy, bounds);
-                    if !is_locked_flag.load(Ordering::Relaxed) {
+                    if desktop_coordinator.allows_normal_input() {
                         trigger_auto_follow = true;
                     }
                 }
@@ -350,9 +362,15 @@ impl SessionInputState {
                 {
                     return Ok(false);
                 }
-                let is_locked = is_locked_flag.load(Ordering::Relaxed);
                 let sas = is_sas_key_chord(mac_keycode, modifiers);
-                if !is_locked && !sas {
+                if sas {
+                    if !desktop_coordinator.allows_sas_chord() {
+                        return Ok(false);
+                    }
+                } else if !normal_input_allowed {
+                    return Ok(false);
+                }
+                if !sas {
                     if down {
                         if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
                             if self.suppressed_keycodes.insert(mac_keycode) {
@@ -391,7 +409,7 @@ impl SessionInputState {
                     modifiers,
                     down,
                 });
-                if down && !sas && !is_locked {
+                if down && !sas && desktop_coordinator.allows_normal_input() {
                     trigger_auto_follow = true;
                 }
             }
@@ -399,7 +417,10 @@ impl SessionInputState {
                 text,
                 bracketed_paste_if_multiline,
             } => {
-                if is_locked_flag.load(Ordering::SeqCst) {
+                if desktop_coordinator.state() == crate::lock_screen::DesktopState::Locked {
+                    if !desktop_coordinator.allows_winlogon_unlock_input() {
+                        return Ok(false);
+                    }
                     let now_ms = elapsed_ms(self.session_start).max(1);
                     last_remote_input_ms.store(now_ms, Ordering::Relaxed);
                     if !text.is_empty() && !self.unlock_typing_active.swap(true, Ordering::SeqCst) {
@@ -435,7 +456,7 @@ impl SessionInputState {
                         }
                     }
                 } else {
-                    if text.is_empty() {
+                    if !normal_input_allowed || text.is_empty() {
                         return Ok(false);
                     }
                     if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
@@ -460,6 +481,9 @@ impl SessionInputState {
                 }
             }
             other => {
+                if !normal_input_allowed {
+                    return Ok(false);
+                }
                 last_remote_input_ms
                     .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
                 platform.record_remote_input();
@@ -528,14 +552,14 @@ impl FastInputStylusGate {
 }
 
 /// Spawns the dedicated binary `FastInputPacket` (`0x05`) receiver task for one `VelaSession`.
-/// Suppresses cursor/pointer injection while Windows is locked (`WinSta0\Winlogon`) or while local
-/// physical HID is actively protected (`FocusDecision::RequireBorrow`), EXCEPT stylus lift/exit
-/// packets whenever pen contact or hover range is currently active so strokes never stick down.
+/// Suppresses ALL fast input (pointer, scroll, stylus, AND virtual gamepad) whenever
+/// [`DesktopCoordinator`] freezes input (`Locked`, `SecurePrompt`, `AccessDenied`, `Transitioning`,
+/// or awaiting post-unlock real keyframe) or when the target display has disappeared.
 pub(crate) fn spawn_fast_input_task(
     session: Arc<VelaSession>,
     platform: Arc<dyn HostPlatform>,
     session_start: Instant,
-    is_locked_flag: Arc<AtomicBool>,
+    desktop_coordinator: Arc<DesktopCoordinator>,
     last_remote_input_ms: Arc<AtomicU64>,
     host_auth: Option<Arc<HostAuthManager>>,
 ) -> tokio::task::JoinHandle<()> {
@@ -549,13 +573,14 @@ pub(crate) fn spawn_fast_input_task(
                 continue;
             }
             let is_gamepad = matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState));
-            let locked = is_locked_flag.load(Ordering::Relaxed);
-            let decision = if locked || is_gamepad {
+            let isolated_or_frozen =
+                !desktop_coordinator.allows_normal_input() || platform.is_display_target_missing();
+            let decision = if isolated_or_frozen || is_gamepad {
                 FocusDecision::Allow
             } else {
                 platform.check_focus_click(false)
             };
-            if !stylus_gate.should_forward(&pkt, locked, decision) {
+            if !stylus_gate.should_forward(&pkt, isolated_or_frozen, decision) {
                 continue;
             }
             if decision != FocusDecision::RequireBorrow {
@@ -661,13 +686,17 @@ mod tests {
             require_borrow: AtomicBool::new(false),
             fast_inputs: Mutex::new(Vec::new()),
         });
-        let locked = Arc::new(AtomicBool::new(false));
+        let desktop_coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &crate::lock_screen::LockStateSnapshot::default(),
+            crate::lock_screen::DesktopCapabilities::default(),
+        ));
         let last_input = Arc::new(AtomicU64::new(0));
         let task = spawn_fast_input_task(
             Arc::clone(&server_session),
             Arc::clone(&platform) as Arc<dyn HostPlatform>,
             Instant::now(),
-            Arc::clone(&locked),
+            Arc::clone(&desktop_coord),
             Arc::clone(&last_input),
             None,
         );
@@ -875,7 +904,11 @@ mod tests {
 
         let platform = Arc::new(StubInputPlatform::new(true));
         let platform_dyn: Arc<dyn HostPlatform> = platform.clone();
-        let is_locked = AtomicBool::new(false);
+        let desktop_coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &crate::lock_screen::LockStateSnapshot::default(),
+            crate::lock_screen::DesktopCapabilities::from_system_privilege(true),
+        ));
         let last_remote_ms = AtomicU64::new(0);
         let mut state = SessionInputState::new(Instant::now());
 
@@ -888,7 +921,7 @@ mod tests {
                 },
                 &server_session,
                 &platform_dyn,
-                &is_locked,
+                &desktop_coord,
                 &last_remote_ms,
             )
             .await
@@ -914,7 +947,7 @@ mod tests {
                     },
                     &server_session,
                     &platform_dyn,
-                    &is_locked,
+                    &desktop_coord,
                     &last_remote_ms,
                 )
                 .await
@@ -930,7 +963,7 @@ mod tests {
                     },
                     &server_session,
                     &platform_dyn,
-                    &is_locked,
+                    &desktop_coord,
                     &last_remote_ms,
                 )
                 .await
@@ -954,7 +987,7 @@ mod tests {
                 },
                 &server_session,
                 &platform_dyn,
-                &is_locked,
+                &desktop_coord,
                 &last_remote_ms,
             )
             .await
@@ -974,7 +1007,7 @@ mod tests {
                     },
                     &server_session,
                     &platform_dyn,
-                    &is_locked,
+                    &desktop_coord,
                     &last_remote_ms,
                 )
                 .await
@@ -990,7 +1023,7 @@ mod tests {
                 },
                 &server_session,
                 &platform_dyn,
-                &is_locked,
+                &desktop_coord,
                 &last_remote_ms,
             )
             .await
@@ -998,7 +1031,14 @@ mod tests {
         assert_eq!(platform.injected.lock().unwrap().len(), 3);
 
         // 5. Locked Winlogon desktop TextCommit bypasses RequireBorrow and unlocks cleanly
-        is_locked.store(true, Ordering::SeqCst);
+        desktop_coord.on_state_change(&crate::lock_screen::LockStateSnapshot {
+            state: crate::lock_screen::DesktopState::Locked,
+            locked: true,
+            secure_desktop: true,
+            desktop_name: "Winlogon".into(),
+            service_unlock_available: true,
+            suggested_username: String::new(),
+        });
         let _ = state
             .handle_input_event(
                 InputEvent::TextCommit {
@@ -1007,7 +1047,7 @@ mod tests {
                 },
                 &server_session,
                 &platform_dyn,
-                &is_locked,
+                &desktop_coord,
                 &last_remote_ms,
             )
             .await

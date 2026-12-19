@@ -6,10 +6,12 @@
 
 use crate::keymap::mac_modifiers;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use vela_protocol::DesktopStateKind;
 
 /// Default background poll interval for `LockStateMonitor` (low CPU, zero GPU/hot-path cost).
 pub const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(350);
@@ -20,10 +22,49 @@ pub const MAC_KEYCODE_FORWARD_DELETE: u16 = 117;
 /// macOS ANSI keycode for Backspace (`Delete` on Mac keyboards).
 pub const MAC_KEYCODE_BACKSPACE: u16 = 51;
 
+/// Explicit five-state Windows desktop classification.
+///
+/// Invariants (D1/D2):
+/// - NEVER infer `SecurePrompt` (UAC) solely from the `"Winlogon"` desktop name.
+/// - NEVER infer `Locked` solely from `OpenInputDesktop` returning `ERROR_ACCESS_DENIED`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopState {
+    #[default]
+    Interactive,
+    Locked,
+    SecurePrompt,
+    AccessDenied,
+    Transitioning,
+}
+
+impl DesktopState {
+    pub const fn to_wire(self) -> DesktopStateKind {
+        match self {
+            Self::Interactive => DesktopStateKind::Interactive,
+            Self::Locked => DesktopStateKind::Locked,
+            Self::SecurePrompt => DesktopStateKind::SecurePrompt,
+            Self::AccessDenied => DesktopStateKind::AccessDenied,
+            Self::Transitioning => DesktopStateKind::Transitioning,
+        }
+    }
+
+    pub const fn is_interactive(self) -> bool {
+        matches!(self, Self::Interactive)
+    }
+
+    pub const fn is_isolated(self) -> bool {
+        !self.is_interactive()
+    }
+}
+
 /// Point-in-time snapshot of the active Windows desktop and session lock state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockStateSnapshot {
-    /// True when the active Windows session is locked, at the Winlogon desktop, or showing a screen saver.
+    /// Explicit five-state desktop classification.
+    #[serde(default)]
+    pub state: DesktopState,
+    /// True when the active Windows session is confirmed locked (or screen saver active).
     pub locked: bool,
     /// True when the active input desktop is the elevated secure desktop (`Winlogon` / UAC).
     pub secure_desktop: bool,
@@ -39,6 +80,7 @@ pub struct LockStateSnapshot {
 impl Default for LockStateSnapshot {
     fn default() -> Self {
         Self {
+            state: DesktopState::Interactive,
             locked: false,
             secure_desktop: false,
             desktop_name: "Default".to_string(),
@@ -48,10 +90,28 @@ impl Default for LockStateSnapshot {
     }
 }
 
+impl LockStateSnapshot {
+    /// Derives the authoritative 5-state classification, tolerating callers that construct a
+    /// legacy snapshot with `locked: true` and default `state`.
+    pub fn effective_state(&self) -> DesktopState {
+        if self.state != DesktopState::Interactive {
+            return self.state;
+        }
+        if self.locked {
+            DesktopState::Locked
+        } else if self.secure_desktop {
+            DesktopState::SecurePrompt
+        } else {
+            DesktopState::Interactive
+        }
+    }
+}
+
 /// Classifies a Win32 desktop name returned by `GetUserObjectInformationW(..., UOI_NAME, ...)`
 /// into `(locked, secure_desktop)`.
 ///
-/// - `"Winlogon"` -> `(true, true)` (lock screen or UAC secure desktop)
+/// - `"Winlogon"` -> `(true, true)` (secure desktop; callers MUST combine with WTS lock & UAC
+///   process evidence before deciding between `Locked`, `SecurePrompt`, and `Transitioning`)
 /// - `"Screen-saver"` / `"ScreenSaver"` -> `(true, false)`
 /// - `"Default"` (or other normal desktop names) -> `(false, false)`
 pub fn classify_desktop_name(desktop_name: &str) -> (bool, bool) {
@@ -67,12 +127,21 @@ pub fn classify_desktop_name(desktop_name: &str) -> (bool, bool) {
     }
 }
 
-/// Combines Win32 desktop-name inspection, `OpenInputDesktop` access-denied hints, and
-/// WTS `WTSSessionInfoEx` lock flags into a normalized `LockStateSnapshot`.
-pub fn resolve_lock_state(
+/// Combines Win32 desktop-name inspection, `OpenInputDesktop` access-denied hints, WTS
+/// `WTSSessionInfoEx` lock flags, and optional UAC consent-UI process confirmation into a
+/// normalized five-state [`LockStateSnapshot`].
+///
+/// Strict classification invariants:
+/// 1. `"Winlogon"` alone NEVER classifies as `SecurePrompt` (UAC): requires `wts_session_locked ==
+///    Some(false)` AND `consent_ui_active == Some(true)`. Otherwise `"Winlogon"` + `Some(true)` ->
+///    `Locked`, and ambiguous `"Winlogon"` -> `Transitioning`.
+/// 2. `open_input_desktop_denied == true` NEVER implies `Locked` on its own: without explicit
+///    `wts_session_locked == Some(true)`, classifies strictly as `AccessDenied` (`locked = false`).
+pub fn resolve_lock_state_v2(
     desktop_name: Option<&str>,
     open_input_desktop_denied: bool,
     wts_session_locked: Option<bool>,
+    consent_ui_active: Option<bool>,
     service_unlock_available: bool,
     suggested_username: String,
 ) -> LockStateSnapshot {
@@ -80,46 +149,463 @@ pub fn resolve_lock_state(
 
     if let Some(raw_name) = desktop_name {
         let trimmed = raw_name.trim();
-        let name = if trimmed.is_empty() {
-            "Default".to_string()
-        } else {
-            trimmed.to_string()
-        };
-        let (desk_locked, secure_desktop) = classify_desktop_name(&name);
-        let locked = desk_locked || wts_session_locked.unwrap_or(false);
+        if trimmed.is_empty() {
+            return LockStateSnapshot {
+                state: DesktopState::Transitioning,
+                locked: false,
+                secure_desktop: false,
+                desktop_name: "Unknown".to_string(),
+                service_unlock_available,
+                suggested_username: clean_user,
+            };
+        }
+        let name = trimmed.to_string();
+        if is_winlogon_desktop_name(&name) {
+            return match (wts_session_locked, consent_ui_active) {
+                (Some(true), _) => LockStateSnapshot {
+                    state: DesktopState::Locked,
+                    locked: true,
+                    secure_desktop: true,
+                    desktop_name: name,
+                    service_unlock_available,
+                    suggested_username: clean_user,
+                },
+                (Some(false), Some(true)) => LockStateSnapshot {
+                    state: DesktopState::SecurePrompt,
+                    locked: false,
+                    secure_desktop: true,
+                    desktop_name: name,
+                    service_unlock_available,
+                    suggested_username: clean_user,
+                },
+                _ => LockStateSnapshot {
+                    state: DesktopState::Transitioning,
+                    locked: false,
+                    secure_desktop: true,
+                    desktop_name: name,
+                    service_unlock_available,
+                    suggested_username: clean_user,
+                },
+            };
+        }
+        let (desk_locked, _) = classify_desktop_name(&name);
+        if desk_locked {
+            return LockStateSnapshot {
+                state: DesktopState::Locked,
+                locked: true,
+                secure_desktop: false,
+                desktop_name: name,
+                service_unlock_available,
+                suggested_username: clean_user,
+            };
+        }
+        if wts_session_locked == Some(true) {
+            return LockStateSnapshot {
+                state: DesktopState::Transitioning,
+                locked: true,
+                secure_desktop: false,
+                desktop_name: name,
+                service_unlock_available,
+                suggested_username: clean_user,
+            };
+        }
         return LockStateSnapshot {
-            locked,
-            secure_desktop,
+            state: DesktopState::Interactive,
+            locked: false,
+            secure_desktop: false,
             desktop_name: name,
             service_unlock_available,
             suggested_username: clean_user,
         };
     }
 
-    if open_input_desktop_denied {
-        // Non-SYSTEM processes receive ERROR_ACCESS_DENIED from OpenInputDesktop
-        // specifically when Winlogon (lock screen or UAC secure desktop) is active.
+    if wts_session_locked == Some(true) {
         return LockStateSnapshot {
+            state: DesktopState::Locked,
             locked: true,
-            secure_desktop: true,
+            secure_desktop: open_input_desktop_denied,
             desktop_name: "Winlogon".to_string(),
             service_unlock_available,
             suggested_username: clean_user,
         };
     }
 
-    let locked = wts_session_locked.unwrap_or(false);
+    if open_input_desktop_denied {
+        return LockStateSnapshot {
+            state: DesktopState::AccessDenied,
+            locked: false,
+            secure_desktop: false,
+            desktop_name: "AccessDenied".to_string(),
+            service_unlock_available,
+            suggested_username: clean_user,
+        };
+    }
+
     LockStateSnapshot {
-        locked,
+        state: DesktopState::Transitioning,
+        locked: false,
         secure_desktop: false,
-        desktop_name: if locked {
-            "Winlogon".to_string()
-        } else {
-            "Default".to_string()
-        },
+        desktop_name: "Unknown".to_string(),
         service_unlock_available,
         suggested_username: clean_user,
     }
+}
+
+/// Convenience wrapper around [`resolve_lock_state_v2`] when no separate UAC consent-UI process
+/// probe is supplied (`consent_ui_active = None`).
+pub fn resolve_lock_state(
+    desktop_name: Option<&str>,
+    open_input_desktop_denied: bool,
+    wts_session_locked: Option<bool>,
+    service_unlock_available: bool,
+    suggested_username: String,
+) -> LockStateSnapshot {
+    resolve_lock_state_v2(
+        desktop_name,
+        open_input_desktop_denied,
+        wts_session_locked,
+        None,
+        service_unlock_available,
+        suggested_username,
+    )
+}
+
+/// Real desktop capabilities owned by the session agent process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopCapabilities {
+    pub running_as_system: bool,
+    pub can_switch_desktop: bool,
+    pub can_capture_secure_desktop: bool,
+    pub can_send_sas: bool,
+}
+
+impl DesktopCapabilities {
+    pub const fn from_system_privilege(running_as_system: bool) -> Self {
+        Self {
+            running_as_system,
+            can_switch_desktop: running_as_system,
+            can_capture_secure_desktop: running_as_system,
+            can_send_sas: running_as_system,
+        }
+    }
+}
+
+/// Point-in-time read-only view of [`DesktopCoordinator`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopCoordinatorSnapshot {
+    pub session_id: u32,
+    pub desktop_epoch: u64,
+    pub state: DesktopState,
+    pub capabilities: DesktopCapabilities,
+    pub desktop_name: String,
+    pub suggested_username: String,
+    pub awaiting_interactive_keyframe: bool,
+}
+
+/// Explicit transition actions emitted by [`DesktopCoordinator::on_state_change`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopTransitionAction {
+    pub changed: bool,
+    pub prev_state: DesktopState,
+    pub next_state: DesktopState,
+    pub desktop_epoch: u64,
+    pub release_held_inputs: bool,
+    pub cancel_unlock_typing: bool,
+    pub rebuild_interactive_capture: bool,
+    pub input_frozen: bool,
+}
+
+struct DesktopCoordinatorInner {
+    state: DesktopState,
+    capabilities: DesktopCapabilities,
+    desktop_name: String,
+    suggested_username: String,
+    awaiting_interactive_keyframe: bool,
+    interactive_keyframe_epoch: Option<u64>,
+}
+
+/// Agent-owned single source of truth coordinating Windows desktop transitions, epoch fencing,
+/// input/capture/output freeze, and post-unlock real-keyframe resumption.
+pub struct DesktopCoordinator {
+    session_id: u32,
+    desktop_epoch: Arc<AtomicU64>,
+    inner: RwLock<DesktopCoordinatorInner>,
+}
+
+impl DesktopCoordinator {
+    pub fn new(
+        session_id: u32,
+        initial: &LockStateSnapshot,
+        capabilities: DesktopCapabilities,
+    ) -> Self {
+        let initial_state = initial.effective_state();
+        Self {
+            session_id,
+            desktop_epoch: Arc::new(AtomicU64::new(1)),
+            inner: RwLock::new(DesktopCoordinatorInner {
+                state: initial_state,
+                capabilities,
+                desktop_name: initial.desktop_name.clone(),
+                suggested_username: initial.suggested_username.clone(),
+                awaiting_interactive_keyframe: false,
+                interactive_keyframe_epoch: if initial_state.is_interactive() {
+                    Some(1)
+                } else {
+                    None
+                },
+            }),
+        }
+    }
+
+    pub fn session_id(&self) -> u32 {
+        self.session_id
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.desktop_epoch.load(Ordering::Acquire)
+    }
+
+    /// Shared lock-free epoch handle for worker threads (`Win32InputWorker`, capture/cursor pumps)
+    /// to drop stale-epoch work without taking any lock on the hot path.
+    pub fn epoch_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.desktop_epoch)
+    }
+
+    pub fn state(&self) -> DesktopState {
+        self.inner
+            .read()
+            .map(|g| g.state)
+            .unwrap_or(DesktopState::Transitioning)
+    }
+
+    pub fn capabilities(&self) -> DesktopCapabilities {
+        self.inner
+            .read()
+            .map(|g| g.capabilities)
+            .unwrap_or_default()
+    }
+
+    pub fn awaiting_interactive_keyframe(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| g.awaiting_interactive_keyframe)
+            .unwrap_or(true)
+    }
+
+    pub fn snapshot(&self) -> DesktopCoordinatorSnapshot {
+        let epoch = self.epoch();
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        DesktopCoordinatorSnapshot {
+            session_id: self.session_id,
+            desktop_epoch: epoch,
+            state: g.state,
+            capabilities: g.capabilities,
+            desktop_name: g.desktop_name.clone(),
+            suggested_username: g.suggested_username.clone(),
+            awaiting_interactive_keyframe: g.awaiting_interactive_keyframe,
+        }
+    }
+
+    /// Applies an observed [`LockStateSnapshot`]. Any change in [`DesktopState`] atomically
+    /// increments `desktop_epoch`, freezes normal outputs/inputs, requests release of held inputs,
+    /// and (when returning to `Interactive`) requires a real new keyframe before unfreezing input.
+    pub fn on_state_change(&self, next: &LockStateSnapshot) -> DesktopTransitionAction {
+        let next_state = next.effective_state();
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        g.desktop_name = next.desktop_name.clone();
+        g.suggested_username = next.suggested_username.clone();
+        if next.service_unlock_available && !g.capabilities.running_as_system {
+            g.capabilities = DesktopCapabilities::from_system_privilege(true);
+        }
+
+        let prev_state = g.state;
+        if prev_state == next_state {
+            let epoch = self.desktop_epoch.load(Ordering::Acquire);
+            return DesktopTransitionAction {
+                changed: false,
+                prev_state,
+                next_state,
+                desktop_epoch: epoch,
+                release_held_inputs: false,
+                cancel_unlock_typing: false,
+                rebuild_interactive_capture: false,
+                input_frozen: !next_state.is_interactive() || g.awaiting_interactive_keyframe,
+            };
+        }
+
+        let new_epoch = self.desktop_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        g.state = next_state;
+        let returning_to_interactive = next_state.is_interactive() && !prev_state.is_interactive();
+        g.awaiting_interactive_keyframe = returning_to_interactive;
+        if !next_state.is_interactive() {
+            g.interactive_keyframe_epoch = None;
+        }
+
+        DesktopTransitionAction {
+            changed: true,
+            prev_state,
+            next_state,
+            desktop_epoch: new_epoch,
+            release_held_inputs: next_state.is_isolated(),
+            cancel_unlock_typing: next_state != DesktopState::Locked,
+            rebuild_interactive_capture: returning_to_interactive,
+            input_frozen: !next_state.is_interactive() || g.awaiting_interactive_keyframe,
+        }
+    }
+
+    /// Marks that a real keyframe belonging to `frame_epoch` has been produced on the rebuilt
+    /// interactive desktop capture pipeline, unfreezing ordinary input & cursor publishing.
+    pub fn mark_interactive_keyframe_delivered(&self, frame_epoch: u64) -> bool {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let cur_epoch = self.desktop_epoch.load(Ordering::Acquire);
+        if frame_epoch != cur_epoch
+            || g.state != DesktopState::Interactive
+            || !g.awaiting_interactive_keyframe
+        {
+            return false;
+        }
+        g.awaiting_interactive_keyframe = false;
+        g.interactive_keyframe_epoch = Some(frame_epoch);
+        true
+    }
+
+    /// True strictly when ordinary pointer/keyboard/scroll/space/zoom/gamepad input is permitted.
+    pub fn allows_normal_input(&self) -> bool {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.state == DesktopState::Interactive && !g.awaiting_interactive_keyframe
+    }
+
+    /// True strictly when Winlogon credential typing is permitted (`Locked` + `LocalSystem`).
+    pub fn allows_winlogon_unlock_input(&self) -> bool {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.state == DesktopState::Locked && g.capabilities.can_send_sas
+    }
+
+    /// True strictly when an explicit user-initiated SAS (`Ctrl+Alt+Del`) chord may invoke `SendSAS`.
+    pub fn allows_sas_chord(&self) -> bool {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.capabilities.can_send_sas
+            && matches!(g.state, DesktopState::Locked | DesktopState::Interactive)
+    }
+
+    /// True when normal interactive video capture/emission is active.
+    pub fn allows_normal_video(&self) -> bool {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.state == DesktopState::Interactive
+    }
+
+    /// Pre-send epoch verification for normal video frames (discards stale-epoch frames).
+    pub fn can_publish_video(&self, frame_epoch: u64) -> bool {
+        let cur = self.desktop_epoch.load(Ordering::Acquire);
+        if cur != frame_epoch {
+            return false;
+        }
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.state == DesktopState::Interactive
+            && self.desktop_epoch.load(Ordering::Acquire) == frame_epoch
+    }
+
+    /// Pre-send epoch verification for privileged Winlogon/SecurePrompt GDI still frames.
+    pub fn can_publish_lock_still(&self, frame_epoch: u64) -> bool {
+        let cur = self.desktop_epoch.load(Ordering::Acquire);
+        if cur != frame_epoch {
+            return false;
+        }
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.capabilities.can_capture_secure_desktop
+            && matches!(g.state, DesktopState::Locked | DesktopState::SecurePrompt)
+            && self.desktop_epoch.load(Ordering::Acquire) == frame_epoch
+    }
+
+    /// True when on-demand snapshot capture is allowed (strictly interactive + unfrozen).
+    pub fn allows_snapshot(&self) -> bool {
+        self.allows_normal_input()
+    }
+
+    /// Pre-send epoch verification for on-demand snapshots.
+    pub fn can_publish_snapshot(&self, captured_epoch: u64) -> bool {
+        self.desktop_epoch.load(Ordering::Acquire) == captured_epoch && self.allows_snapshot()
+    }
+
+    /// True when display/window thumbnail capture is allowed (strictly interactive + unfrozen).
+    pub fn allows_thumbnails(&self) -> bool {
+        self.allows_normal_input()
+    }
+
+    /// Pre-send epoch verification for window/display thumbnails.
+    pub fn can_publish_thumbnails(&self, captured_epoch: u64) -> bool {
+        self.desktop_epoch.load(Ordering::Acquire) == captured_epoch && self.allows_thumbnails()
+    }
+
+    /// True when live cursor updates may be published.
+    pub fn allows_cursor(&self) -> bool {
+        self.allows_normal_input()
+    }
+
+    /// Pre-send epoch verification for cursor updates.
+    pub fn can_publish_cursor(&self, captured_epoch: u64) -> bool {
+        self.desktop_epoch.load(Ordering::Acquire) == captured_epoch && self.allows_cursor()
+    }
+
+    /// Builds the trailing `ControlMessage::DesktopStateV2` (`61`) payload for negotiated peers.
+    pub fn to_desktop_state_v2(&self) -> vela_protocol::ControlMessage {
+        let snap = self.snapshot();
+        vela_protocol::ControlMessage::DesktopStateV2 {
+            session_id: snap.session_id,
+            desktop_epoch: snap.desktop_epoch,
+            state: snap.state.to_wire(),
+            desktop_name: snap.desktop_name,
+            can_capture_secure_desktop: snap.capabilities.can_capture_secure_desktop,
+            can_send_sas: snap.capabilities.can_send_sas,
+            input_frozen: !self.allows_normal_input(),
+            suggested_username: snap.suggested_username,
+        }
+    }
+}
+
+/// Explicit failure reason returned when thread desktop switching fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopSwitchError {
+    AccessDenied,
+    PolicyMismatch { active: String },
+    OpenFailed(String),
+    SetThreadDesktopFailed(String),
+    UnsupportedPlatform,
+}
+
+impl fmt::Display for DesktopSwitchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AccessDenied => write!(f, "OpenInputDesktop access denied"),
+            Self::PolicyMismatch { active } => {
+                write!(f, "active desktop '{active}' rejected by switch policy")
+            }
+            Self::OpenFailed(detail) => write!(f, "OpenInputDesktop failed: {detail}"),
+            Self::SetThreadDesktopFailed(detail) => write!(f, "SetThreadDesktop failed: {detail}"),
+            Self::UnsupportedPlatform => {
+                write!(f, "desktop switching is only supported on Windows")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DesktopSwitchError {}
+
+/// Pure helper enforcing zero-capture-on-desktop-switch-failure for lock-screen GDI capture.
+///
+/// If `switch_desktop()` returns `Err`, `capture()` MUST NOT be invoked and the explicit error is
+/// propagated to the caller.
+pub fn capture_lock_screen_frame_with_switch<T, FSwitch, FCap>(
+    switch_desktop: FSwitch,
+    capture: FCap,
+) -> anyhow::Result<T>
+where
+    FSwitch: FnOnce() -> Result<String, DesktopSwitchError>,
+    FCap: FnOnce(&str) -> anyhow::Result<T>,
+{
+    let desktop_name = switch_desktop()
+        .map_err(|err| anyhow::anyhow!("lock-screen desktop switch failed: {err}"))?;
+    capture(&desktop_name)
 }
 
 /// Deduplicating state tracker that emits a `LockStateSnapshot` only when state changes.
@@ -339,20 +825,42 @@ where
 }
 
 /// Switches the calling thread to the currently active Windows input desktop (`Default`, `Winlogon`,
+/// or `Screen-saver`) and returns the verified desktop name or an explicit [`DesktopSwitchError`].
+pub fn switch_current_thread_to_input_desktop_result() -> Result<String, DesktopSwitchError> {
+    #[cfg(windows)]
+    {
+        windows_impl::switch_current_thread_desktop_result_win32(
+            DesktopSwitchPolicy::AnyActiveInput,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        Err(DesktopSwitchError::UnsupportedPlatform)
+    }
+}
+
+/// Switches the calling thread strictly to `"Winlogon"` and returns `"Winlogon"` or an explicit
+/// [`DesktopSwitchError`] (refusing `"Default"` or any other desktop).
+pub fn switch_current_thread_to_winlogon_desktop_only_result() -> Result<String, DesktopSwitchError>
+{
+    #[cfg(windows)]
+    {
+        windows_impl::switch_current_thread_desktop_result_win32(DesktopSwitchPolicy::WinlogonOnly)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(DesktopSwitchError::UnsupportedPlatform)
+    }
+}
+
+/// Switches the calling thread to the currently active Windows input desktop (`Default`, `Winlogon`,
 /// or `Screen-saver`) via `OpenInputDesktop` + `SetThreadDesktop`.
 ///
 /// When running as `LocalSystem`, calling this on capture and input threads allows both GDI
 /// lock-screen capture and `SendInput` to operate seamlessly across `WinSta0\Winlogon` and UAC
 /// secure desktops. Always closes the opened `HDESK` handle cleanly.
 pub fn switch_current_thread_to_input_desktop() -> bool {
-    #[cfg(windows)]
-    {
-        windows_impl::switch_current_thread_to_input_desktop_win32()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    switch_current_thread_to_input_desktop_result().is_ok()
 }
 
 /// Opens the currently active Windows input desktop, verifies its `UOI_NAME` is strictly
@@ -360,14 +868,7 @@ pub fn switch_current_thread_to_input_desktop() -> bool {
 /// via `SetThreadDesktop`. Returns `false` if the active desktop is not `"Winlogon"` or if the
 /// switch fails — guaranteeing Winlogon unlock typing can NEVER leak onto an unlocked desktop.
 pub fn switch_current_thread_to_winlogon_desktop_only() -> bool {
-    #[cfg(windows)]
-    {
-        windows_impl::switch_current_thread_to_winlogon_desktop_only_win32()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    switch_current_thread_to_winlogon_desktop_only_result().is_ok()
 }
 
 /// Triggers the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) by dynamically loading
@@ -459,7 +960,8 @@ impl Drop for LockStateMonitor {
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        DesktopSwitchPolicy, LockStateSnapshot, resolve_lock_state, transition_thread_desktop,
+        DesktopSwitchError, DesktopSwitchPolicy, LockStateSnapshot, is_winlogon_desktop_name,
+        resolve_lock_state_v2, transition_thread_desktop,
     };
     use crate::service;
     use anyhow::{Context, Result};
@@ -640,14 +1142,65 @@ mod windows_impl {
         (wts_locked, username)
     }
 
+    fn query_consent_ui_active_in_current_session_win32() -> Option<bool> {
+        use windows::Win32::System::RemoteDesktop::{WTS_PROCESS_INFOW, WTSEnumerateProcessesW};
+
+        let cur_sid = service::current_windows_session_id()?;
+        let mut proc_ptr: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        if unsafe {
+            WTSEnumerateProcessesW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                0,
+                1,
+                &mut proc_ptr,
+                &mut count,
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        let _guard = WtsMemoryGuard(proc_ptr as *mut c_void);
+        if proc_ptr.is_null() || count == 0 {
+            return Some(false);
+        }
+        let procs = unsafe { std::slice::from_raw_parts(proc_ptr, count as usize) };
+        let mut found_consent = false;
+        for proc_info in procs {
+            if proc_info.SessionId != cur_sid || proc_info.pProcessName.is_null() {
+                continue;
+            }
+            let name = unsafe { proc_info.pProcessName.to_string().unwrap_or_default() };
+            let trimmed = name.trim();
+            if trimmed.eq_ignore_ascii_case("consent.exe")
+                || trimmed.eq_ignore_ascii_case("CredentialUIBroker.exe")
+            {
+                found_consent = true;
+                break;
+            }
+        }
+        Some(found_consent)
+    }
+
     pub fn probe_lock_state_win32() -> LockStateSnapshot {
         let (desktop_name, open_denied) = query_input_desktop_name();
         let (wts_locked, suggested_username) = query_wts_session_lock_and_user();
         let service_unlock_available = service::is_running_as_system();
-        resolve_lock_state(
+        let consent_ui_active = if desktop_name
+            .as_deref()
+            .is_some_and(is_winlogon_desktop_name)
+            && wts_locked == Some(false)
+        {
+            query_consent_ui_active_in_current_session_win32()
+        } else {
+            None
+        };
+        resolve_lock_state_v2(
             desktop_name.as_deref(),
             open_denied,
             wts_locked,
+            consent_ui_active,
             service_unlock_available,
             suggested_username,
         )
@@ -688,24 +1241,45 @@ mod windows_impl {
         query_desktop_handle_name(hdesk)
     }
 
-    fn switch_current_thread_desktop_win32(policy: DesktopSwitchPolicy) -> bool {
+    pub fn switch_current_thread_desktop_result_win32(
+        policy: DesktopSwitchPolicy,
+    ) -> Result<String, DesktopSwitchError> {
         let (active_name, open_denied) = query_input_desktop_name();
         if open_denied {
-            return false;
+            return Err(DesktopSwitchError::AccessDenied);
         }
-        THREAD_SWITCHED_DESKTOP.with(|slot| {
+        if let Some(ref active) = active_name
+            && policy == DesktopSwitchPolicy::WinlogonOnly
+            && !is_winlogon_desktop_name(active)
+        {
+            return Err(DesktopSwitchError::PolicyMismatch {
+                active: active.clone(),
+            });
+        }
+        let mut last_err: Option<DesktopSwitchError> = None;
+        let switched_ok = THREAD_SWITCHED_DESKTOP.with(|slot| {
             let mut cached = slot.borrow_mut();
             transition_thread_desktop(
                 &mut cached,
                 policy,
                 query_current_thread_desktop_name,
-                || active_name,
-                open_active_input_desktop_for_switch,
+                || active_name.clone(),
+                || match open_active_input_desktop_for_switch() {
+                    Some(g) => Some(g),
+                    None => {
+                        last_err = Some(DesktopSwitchError::OpenFailed(
+                            "OpenInputDesktop returned error".to_string(),
+                        ));
+                        None
+                    }
+                },
                 |guard| query_desktop_handle_name(guard.0),
                 |guard| match unsafe { SetThreadDesktop(guard.0) } {
                     Ok(()) => true,
                     Err(err) => {
                         debug!("SetThreadDesktop({policy:?}) failed: {err}");
+                        last_err =
+                            Some(DesktopSwitchError::SetThreadDesktopFailed(err.to_string()));
                         false
                     }
                 },
@@ -718,15 +1292,27 @@ mod windows_impl {
                     }
                 },
             )
-        })
+        });
+        if switched_ok {
+            let resolved = query_current_thread_desktop_name()
+                .or(active_name)
+                .unwrap_or_else(|| "Default".to_string());
+            if policy == DesktopSwitchPolicy::WinlogonOnly && !is_winlogon_desktop_name(&resolved) {
+                return Err(DesktopSwitchError::PolicyMismatch { active: resolved });
+            }
+            Ok(resolved)
+        } else {
+            Err(
+                last_err.unwrap_or_else(|| DesktopSwitchError::PolicyMismatch {
+                    active: active_name.unwrap_or_else(|| "Unknown".to_string()),
+                }),
+            )
+        }
     }
 
+    #[cfg(test)]
     pub fn switch_current_thread_to_input_desktop_win32() -> bool {
-        switch_current_thread_desktop_win32(DesktopSwitchPolicy::AnyActiveInput)
-    }
-
-    pub fn switch_current_thread_to_winlogon_desktop_only_win32() -> bool {
-        switch_current_thread_desktop_win32(DesktopSwitchPolicy::WinlogonOnly)
+        switch_current_thread_desktop_result_win32(DesktopSwitchPolicy::AnyActiveInput).is_ok()
     }
 
     pub fn trigger_sas_win32() -> Result<()> {
@@ -771,16 +1357,24 @@ mod tests {
     }
 
     #[test]
-    fn resolves_lock_state_across_system_and_user_modes() {
-        // Non-SYSTEM user getting ERROR_ACCESS_DENIED on OpenInputDesktop during Winlogon/UAC.
-        let denied = resolve_lock_state(None, true, Some(true), false, "Alice".to_string());
-        assert!(denied.locked);
-        assert!(denied.secure_desktop);
-        assert_eq!(denied.desktop_name, "Winlogon");
-        assert!(!denied.service_unlock_available);
-        assert_eq!(denied.suggested_username, "Alice");
+    fn resolves_five_state_desktop_without_false_uac_or_access_denied_lock_inference() {
+        // 1. AccessDenied WITHOUT WTS lock confirmation MUST be AccessDenied (NEVER Locked!).
+        let denied_no_wts = resolve_lock_state(None, true, None, false, "Alice".to_string());
+        assert_eq!(denied_no_wts.state, DesktopState::AccessDenied);
+        assert!(!denied_no_wts.locked);
+        assert!(!denied_no_wts.secure_desktop);
+        assert_eq!(denied_no_wts.desktop_name, "AccessDenied");
+        assert!(!denied_no_wts.service_unlock_available);
+        assert_eq!(denied_no_wts.suggested_username, "Alice");
 
-        // SYSTEM session agent directly inspecting Winlogon desktop.
+        // 2. AccessDenied WITH explicit WTS_SESSIONSTATE_LOCK IS Locked (confirmed by WTS).
+        let denied_wts_locked =
+            resolve_lock_state(None, true, Some(true), false, "Alice".to_string());
+        assert_eq!(denied_wts_locked.state, DesktopState::Locked);
+        assert!(denied_wts_locked.locked);
+        assert!(denied_wts_locked.secure_desktop);
+
+        // 3. SYSTEM session agent inspecting Winlogon with WTS locked -> Locked.
         let sys_locked = resolve_lock_state(
             Some("Winlogon"),
             false,
@@ -788,20 +1382,58 @@ mod tests {
             true,
             "  Bob  ".to_string(),
         );
+        assert_eq!(sys_locked.state, DesktopState::Locked);
         assert!(sys_locked.locked);
         assert!(sys_locked.secure_desktop);
         assert_eq!(sys_locked.desktop_name, "Winlogon");
         assert!(sys_locked.service_unlock_available);
         assert_eq!(sys_locked.suggested_username, "Bob");
 
-        // WTS reports locked even while desktop name briefly reads Default during transition.
-        let wts_locked =
-            resolve_lock_state(Some("Default"), false, Some(true), true, String::new());
-        assert!(wts_locked.locked);
-        assert!(!wts_locked.secure_desktop);
-        assert_eq!(wts_locked.desktop_name, "Default");
+        // 4. Winlogon name ALONE (without WTS unlocked + consent UI confirmation) MUST NOT infer SecurePrompt (UAC)!
+        let winlogon_only =
+            resolve_lock_state_v2(Some("Winlogon"), false, None, None, true, "Bob".to_string());
+        assert_eq!(winlogon_only.state, DesktopState::Transitioning);
+        assert!(!winlogon_only.locked);
 
-        // Normal unlocked interactive desktop.
+        let winlogon_unlocked_no_consent = resolve_lock_state_v2(
+            Some("Winlogon"),
+            false,
+            Some(false),
+            Some(false),
+            true,
+            "Bob".to_string(),
+        );
+        assert_eq!(
+            winlogon_unlocked_no_consent.state,
+            DesktopState::Transitioning
+        );
+
+        // 5. Winlogon + WTS unlocked + consent UI active -> SecurePrompt (UAC).
+        let uac = resolve_lock_state_v2(
+            Some("Winlogon"),
+            false,
+            Some(false),
+            Some(true),
+            true,
+            "Bob".to_string(),
+        );
+        assert_eq!(uac.state, DesktopState::SecurePrompt);
+        assert!(!uac.locked);
+        assert!(uac.secure_desktop);
+
+        // 6. WTS locked while desktop name still reads Default -> Transitioning (mid-switch).
+        let wts_transitioning =
+            resolve_lock_state(Some("Default"), false, Some(true), true, String::new());
+        assert_eq!(wts_transitioning.state, DesktopState::Transitioning);
+        assert!(wts_transitioning.locked);
+        assert!(!wts_transitioning.secure_desktop);
+
+        // 7. Unknown/empty desktop without AccessDenied -> Transitioning.
+        let unknown = resolve_lock_state(None, false, None, true, String::new());
+        assert_eq!(unknown.state, DesktopState::Transitioning);
+        assert!(!unknown.locked);
+
+        // 8. Normal unlocked interactive desktop -> Interactive.
         let unlocked = resolve_lock_state(
             Some("Default"),
             false,
@@ -809,9 +1441,103 @@ mod tests {
             true,
             "Carol".to_string(),
         );
+        assert_eq!(unlocked.state, DesktopState::Interactive);
         assert!(!unlocked.locked);
         assert!(!unlocked.secure_desktop);
         assert_eq!(unlocked.desktop_name, "Default");
+    }
+
+    #[test]
+    fn desktop_coordinator_enforces_epoch_isolation_and_keyframe_gate() {
+        let initial = LockStateSnapshot::default();
+        let coord = DesktopCoordinator::new(
+            1,
+            &initial,
+            DesktopCapabilities::from_system_privilege(true),
+        );
+        assert_eq!(coord.session_id(), 1);
+        assert_eq!(coord.epoch(), 1);
+        assert_eq!(coord.state(), DesktopState::Interactive);
+        assert!(coord.allows_normal_input());
+        assert!(coord.can_publish_video(1));
+        assert!(coord.can_publish_snapshot(1));
+        assert!(coord.can_publish_thumbnails(1));
+        assert!(coord.can_publish_cursor(1));
+
+        // Transition Interactive -> SecurePrompt: bumps epoch to 2, freezes normal input/video/snapshot/thumb/cursor.
+        let uac = resolve_lock_state_v2(
+            Some("Winlogon"),
+            false,
+            Some(false),
+            Some(true),
+            true,
+            "Carol".into(),
+        );
+        let t1 = coord.on_state_change(&uac);
+        assert!(t1.changed);
+        assert_eq!(t1.desktop_epoch, 2);
+        assert!(t1.release_held_inputs);
+        assert!(t1.input_frozen);
+        assert!(!coord.allows_normal_input());
+        assert!(!coord.can_publish_video(1));
+        assert!(!coord.can_publish_video(2));
+        assert!(!coord.can_publish_snapshot(1));
+        assert!(!coord.can_publish_thumbnails(1));
+        assert!(!coord.can_publish_cursor(1));
+        assert!(coord.can_publish_lock_still(2));
+        assert!(!coord.can_publish_lock_still(1));
+
+        // Return SecurePrompt -> Interactive: bumps epoch to 3, requires REAL new keyframe of epoch 3 before unfreezing input!
+        let t2 = coord.on_state_change(&LockStateSnapshot::default());
+        assert!(t2.changed);
+        assert_eq!(t2.desktop_epoch, 3);
+        assert!(t2.rebuild_interactive_capture);
+        assert!(t2.input_frozen);
+        assert!(coord.awaiting_interactive_keyframe());
+        assert!(!coord.allows_normal_input());
+        assert!(!coord.allows_cursor());
+        assert!(!coord.allows_snapshot());
+        assert!(!coord.allows_thumbnails());
+        // Video of new epoch 3 is allowed to flow so the new keyframe can be delivered.
+        assert!(coord.can_publish_video(3));
+        assert!(!coord.can_publish_video(2));
+        assert!(!coord.can_publish_lock_still(2));
+
+        // Stale-epoch keyframe cannot unfreeze input.
+        assert!(!coord.mark_interactive_keyframe_delivered(2));
+        assert!(!coord.allows_normal_input());
+
+        // Real epoch-3 keyframe unfreezes input & cursor & snapshot & thumbnails.
+        assert!(coord.mark_interactive_keyframe_delivered(3));
+        assert!(!coord.awaiting_interactive_keyframe());
+        assert!(coord.allows_normal_input());
+        assert!(coord.can_publish_cursor(3));
+        assert!(coord.can_publish_snapshot(3));
+        assert!(coord.can_publish_thumbnails(3));
+    }
+
+    #[test]
+    fn capture_lock_screen_frame_with_switch_never_captures_when_switch_fails() {
+        let mut captured = false;
+        let res = capture_lock_screen_frame_with_switch(
+            || Err(DesktopSwitchError::AccessDenied),
+            |_| {
+                captured = true;
+                Ok(42usize)
+            },
+        );
+        assert!(res.is_err());
+        assert!(
+            !captured,
+            "capture callback MUST NEVER execute when desktop switch fails"
+        );
+
+        let ok = capture_lock_screen_frame_with_switch(
+            || Ok("Winlogon".to_string()),
+            |desk| Ok(desk.to_string()),
+        )
+        .unwrap();
+        assert_eq!(ok, "Winlogon");
     }
 
     #[test]
@@ -845,6 +1571,7 @@ mod tests {
     fn tracker_deduplicates_identical_snapshots_and_emits_only_transitions() {
         let mut tracker = LockStateTracker::new();
         let unlocked = LockStateSnapshot {
+            state: DesktopState::Interactive,
             locked: false,
             secure_desktop: false,
             desktop_name: "Default".to_string(),
@@ -852,6 +1579,7 @@ mod tests {
             suggested_username: "UserA".to_string(),
         };
         let locked = LockStateSnapshot {
+            state: DesktopState::Locked,
             locked: true,
             secure_desktop: true,
             desktop_name: "Winlogon".to_string(),
@@ -873,6 +1601,7 @@ mod tests {
             LockStateSnapshot::default(),
             LockStateSnapshot::default(),
             LockStateSnapshot {
+                state: DesktopState::Locked,
                 locked: true,
                 secure_desktop: true,
                 desktop_name: "Winlogon".to_string(),
@@ -880,6 +1609,7 @@ mod tests {
                 suggested_username: "DemoUser".to_string(),
             },
             LockStateSnapshot {
+                state: DesktopState::Locked,
                 locked: true,
                 secure_desktop: true,
                 desktop_name: "Winlogon".to_string(),

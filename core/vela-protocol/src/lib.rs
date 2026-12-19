@@ -1512,6 +1512,51 @@ pub struct WindowLocationEntry {
     pub is_frontmost: bool,
 }
 
+/// Five-state desktop classification used by trailing `ControlMessage::DesktopStateV2` (`61`).
+///
+/// Never modifies the wire-frozen legacy `ControlMessage::ScreenLockState` (`24`) variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopStateKind {
+    #[default]
+    Interactive,
+    Locked,
+    SecurePrompt,
+    AccessDenied,
+    Transitioning,
+}
+
+/// Immutable physical-pixel display geometry entry carried by trailing
+/// `ControlMessage::DisplayGeometryV2` (`62`).
+///
+/// Never modifies the wire-frozen legacy `HostDisplayInfo` struct layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayGeometryEntryV2 {
+    pub epoch: u64,
+    pub stable_device_id: String,
+    pub display_id: String,
+    pub desktop_epoch: u64,
+    /// `[left, top, width, height]` in physical desktop pixels (signed origin).
+    pub monitor_rect_px: [i32; 4],
+    /// `[left, top, width, height]` work area (`rcWork`) in physical pixels.
+    pub work_area_px: [i32; 4],
+    /// `[left, top, width, height]` full virtual desktop bounding rect in physical pixels.
+    pub virtual_desktop_rect_px: [i32; 4],
+    pub dpi_x: u32,
+    pub dpi_y: u32,
+    pub dpi_percent: u32,
+    /// Display rotation in clockwise degrees (`0`, `90`, `180`, `270`).
+    pub rotation: u16,
+    /// `[left, top, width, height]` captured monitor rect in physical pixels.
+    pub capture_rect_px: [i32; 4],
+    pub encoded_width: u16,
+    pub encoded_height: u16,
+    /// `[x, y, width, height]` active content viewport inside the encoded frame.
+    pub content_viewport_px: [i32; 4],
+    pub is_primary: bool,
+    pub is_virtual: bool,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1952,6 +1997,46 @@ pub enum ControlMessage {
         #[serde(default)]
         global_ipv6s: Vec<String>,
         port: u16,
+    },
+    // --- v0.9 trailing variants (MUST stay appended at tail for v0.1..v0.8 postcard compatibility) ---
+    /// Discriminant 61 — Host -> Client: explicit 5-state desktop & epoch snapshot.
+    /// Sent ONLY after the peer advertises `ProtocolExtensionCapabilities` (`63`) with
+    /// `supports_desktop_state_v2 == true`; legacy clients continue receiving `ScreenLockState` (`24`).
+    DesktopStateV2 {
+        session_id: u32,
+        desktop_epoch: u64,
+        state: DesktopStateKind,
+        #[serde(default)]
+        desktop_name: String,
+        #[serde(default)]
+        can_capture_secure_desktop: bool,
+        #[serde(default)]
+        can_send_sas: bool,
+        #[serde(default)]
+        input_frozen: bool,
+        #[serde(default)]
+        suggested_username: String,
+    },
+    /// Discriminant 62 — Host -> Client: mixed-DPI physical-pixel display geometry snapshot.
+    /// Sent ONLY after the peer advertises `ProtocolExtensionCapabilities` (`63`) with
+    /// `supports_display_geometry_v2 == true`; legacy clients continue receiving `HostDisplaysUpdate` (`38`).
+    DisplayGeometryV2 {
+        #[serde(default)]
+        displays: Vec<DisplayGeometryEntryV2>,
+        #[serde(default)]
+        active_stable_device_id: Option<String>,
+        #[serde(default)]
+        target_reselect_required: bool,
+    },
+    /// Discriminant 63 — Bidirectional: explicit capability negotiation for v0.9+ trailing
+    /// protocol extensions (`DesktopStateV2`, `DisplayGeometryV2`). Older clients never send this
+    /// variant, guaranteeing zero unsolicited trailing discriminants on legacy sessions.
+    ProtocolExtensionCapabilities {
+        version: u16,
+        #[serde(default)]
+        supports_desktop_state_v2: bool,
+        #[serde(default)]
+        supports_display_geometry_v2: bool,
     },
 }
 
@@ -3260,5 +3345,116 @@ mod tests {
                 port: 47890,
             }
         );
+    }
+
+    #[test]
+    fn frozen_legacy_screen_lock_and_host_displays_golden_bytes_unchanged() {
+        // Frozen discriminant 24: ScreenLockState { locked: true, screen_sharing_available: false, suggested_username: "Alice" }
+        let legacy_lock_golden: &[u8] = &[24, 1, 0, 5, b'A', b'l', b'i', b'c', b'e'];
+        let lock_msg = ControlMessage::ScreenLockState {
+            locked: true,
+            screen_sharing_available: false,
+            suggested_username: "Alice".into(),
+        };
+        let encoded_lock = encode_control(&lock_msg).unwrap();
+        assert_eq!(&encoded_lock[4..], legacy_lock_golden);
+        assert_eq!(decode_control(legacy_lock_golden).unwrap(), lock_msg);
+
+        // Frozen discriminant 38: HostDisplaysUpdate with 1 HostDisplayInfo("primary", "Main", 1920, 1080, 2, true, false)
+        // Postcard layout: [38, vec_len=1, id_len=7, "primary", name_len=4, "Main", 1920 varint (0x80, 0x0f),
+        //                   1080 varint (0xb8, 0x08), scale=2, is_primary=1, is_virtual=0,
+        //                   active_id_len=7, "primary", virtual_supported=1]
+        let legacy_displays_golden: &[u8] = &[
+            38, 1, 7, b'p', b'r', b'i', b'm', b'a', b'r', b'y', 4, b'M', b'a', b'i', b'n', 0x80,
+            0x0f, 0xb8, 0x08, 2, 1, 0, 7, b'p', b'r', b'i', b'm', b'a', b'r', b'y', 1,
+        ];
+        let displays_msg = ControlMessage::HostDisplaysUpdate {
+            displays: vec![HostDisplayInfo {
+                id: "primary".into(),
+                name: "Main".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                is_primary: true,
+                is_virtual: false,
+            }],
+            active_display_id: "primary".into(),
+            virtual_supported: true,
+        };
+        let encoded_displays = encode_control(&displays_msg).unwrap();
+        assert_eq!(&encoded_displays[4..], legacy_displays_golden);
+        assert_eq!(
+            decode_control(legacy_displays_golden).unwrap(),
+            displays_msg
+        );
+    }
+
+    #[test]
+    fn v09_trailing_desktop_state_geometry_and_capabilities_golden_roundtrip() {
+        let caps = ControlMessage::ProtocolExtensionCapabilities {
+            version: 1,
+            supports_desktop_state_v2: true,
+            supports_display_geometry_v2: true,
+        };
+        let caps_golden: &[u8] = &[63, 1, 1, 1];
+        let caps_wire = encode_control(&caps).unwrap();
+        assert_eq!(&caps_wire[4..], caps_golden);
+        assert_eq!(decode_control(caps_golden).unwrap(), caps);
+
+        let desktop = ControlMessage::DesktopStateV2 {
+            session_id: 2,
+            desktop_epoch: 5,
+            state: DesktopStateKind::SecurePrompt,
+            desktop_name: "Winlogon".into(),
+            can_capture_secure_desktop: true,
+            can_send_sas: true,
+            input_frozen: true,
+            suggested_username: "Bob".into(),
+        };
+        let desktop_golden: &[u8] = &[
+            61, 2, 5, 2, 8, b'W', b'i', b'n', b'l', b'o', b'g', b'o', b'n', 1, 1, 1, 3, b'B', b'o',
+            b'b',
+        ];
+        let desktop_wire = encode_control(&desktop).unwrap();
+        assert_eq!(&desktop_wire[4..], desktop_golden);
+        assert_eq!(decode_control(desktop_golden).unwrap(), desktop);
+
+        let geom = ControlMessage::DisplayGeometryV2 {
+            displays: vec![DisplayGeometryEntryV2 {
+                epoch: 7,
+                stable_device_id: "ccd:0:1234:1".into(),
+                display_id: "physical:\\\\.\\DISPLAY2".into(),
+                desktop_epoch: 3,
+                monitor_rect_px: [-1920, 0, 1920, 1080],
+                work_area_px: [-1920, 0, 1920, 1040],
+                virtual_desktop_rect_px: [-1920, 0, 5760, 2160],
+                dpi_x: 144,
+                dpi_y: 144,
+                dpi_percent: 150,
+                rotation: 90,
+                capture_rect_px: [-1920, 0, 1920, 1080],
+                encoded_width: 1920,
+                encoded_height: 1080,
+                content_viewport_px: [0, 0, 1920, 1080],
+                is_primary: false,
+                is_virtual: false,
+            }],
+            active_stable_device_id: Some("ccd:0:1234:1".into()),
+            target_reselect_required: false,
+        };
+        let geom_wire = encode_control(&geom).unwrap();
+        assert_eq!(
+            geom_wire[4], 62,
+            "DisplayGeometryV2 MUST be discriminant 62"
+        );
+        assert_eq!(decode_control(&geom_wire[4..]).unwrap(), geom);
+
+        // Truncation and trailing garbage fail closed on every new trailing variant.
+        for wire in [&caps_wire, &desktop_wire, &geom_wire] {
+            assert!(decode_control(&wire[4..wire.len() - 1]).is_err());
+            let mut trailing = wire[4..].to_vec();
+            trailing.push(0x00);
+            assert!(decode_control(&trailing).is_err());
+        }
     }
 }

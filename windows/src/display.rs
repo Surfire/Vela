@@ -16,6 +16,18 @@ pub use crate::windows_mgr::{
 #[path = "vdd.rs"]
 pub mod vdd;
 
+/// Mixed-DPI unified physical-pixel display geometry snapshot & coordinate transforms.
+#[path = "display_geometry.rs"]
+pub mod geometry;
+
+pub use geometry::{
+    CcdDisplayMeta, ContentViewportPx, DisplayGeometrySnapshot, DisplayRectPx,
+    GeometryRefreshOutcome, SharedDisplayGeometry, build_display_geometry_snapshots,
+    compute_virtual_desktop_rect, fallback_stable_device_id, format_ccd_stable_device_id,
+    norm_to_screen_px_rect, screen_px_to_norm_rect, screen_px_to_virtual_desktop_rect,
+    stable_device_id_for_device, virtual_desktop_to_screen_px_rect,
+};
+
 /// Guided install URL surfaced in Settings UI when no IddCx virtual display driver is installed.
 pub const VIRTUAL_DISPLAY_GUIDE_URL: &str =
     "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";

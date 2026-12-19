@@ -441,6 +441,86 @@ pub fn query_service_scm_status() -> crate::health::ScmServiceStatus {
     }
 }
 
+/// Verified runtime privilege and WTS session identity for `vela-win`.
+///
+/// Security invariant (D1): `--session-agent` on the command line is NEVER treated as proof of
+/// privilege. Elevated service-agent privileges (`effective_service_agent`) are derived strictly
+/// from the real OS process token (`WinLocalSystemSid`) and verified WTS session ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentPrivilegeContext {
+    pub cli_requested_session_agent: bool,
+    pub running_as_system: bool,
+    pub wts_session_id: Option<u32>,
+    /// True strictly when the real process token is `LocalSystem` (never inferred from CLI flags).
+    pub effective_service_agent: bool,
+}
+
+/// Validates `--session-agent` invocation against the real OS process token and WTS session ID.
+///
+/// - On Windows, passing `--session-agent` without a real `LocalSystem` token fails closed.
+/// - On Windows, passing `--session-agent` inside Session 0 (`wts_session_id == Some(0)`) fails
+///   closed because the interactive session agent must execute in a non-zero user WTS session.
+/// - `effective_service_agent` is ALWAYS equal to `running_as_system` (never `cli_session_agent`).
+pub fn resolve_agent_privilege_context(
+    cli_session_agent: bool,
+    running_as_system: bool,
+    wts_session_id: Option<u32>,
+    is_windows: bool,
+) -> Result<AgentPrivilegeContext> {
+    if cli_session_agent && is_windows {
+        if !running_as_system {
+            anyhow::bail!(
+                "refusing --session-agent: real LocalSystem process token required (CLI flag is not a privilege proof)"
+            );
+        }
+        if matches!(wts_session_id, Some(0) | Some(INVALID_SESSION_ID)) {
+            anyhow::bail!(
+                "refusing --session-agent inside non-interactive WTS session {:?}",
+                wts_session_id
+            );
+        }
+    }
+    Ok(AgentPrivilegeContext {
+        cli_requested_session_agent: cli_session_agent,
+        running_as_system,
+        wts_session_id,
+        effective_service_agent: running_as_system,
+    })
+}
+
+/// Returns the Windows Terminal Services session ID owning `pid` (`None` if unavailable or non-Windows).
+pub fn process_session_id(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::process_session_id_win32(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Returns `true` when `pid` still refers to a live OS process (`false` for dead/invalid PIDs).
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::is_process_alive_win32(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Installs (or updates) `VelaHostService` as a `LocalSystem` auto-start service, enables
 /// `SoftwareSASGeneration = 3` for `SendSAS`, opens Windows Firewall inbound UDP `47890`,
 /// and starts the service cleanly.
@@ -650,10 +730,30 @@ mod windows_impl {
     }
 
     pub fn current_session_id_win32() -> Option<u32> {
+        process_session_id_win32(unsafe { GetCurrentProcessId() })
+    }
+
+    pub fn process_session_id_win32(pid: u32) -> Option<u32> {
         let mut sid = 0u32;
-        unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) }
+        unsafe { ProcessIdToSessionId(pid, &mut sid) }
             .ok()
             .map(|()| sid)
+    }
+
+    pub fn is_process_alive_win32(pid: u32) -> bool {
+        use windows::Win32::Foundation::STILL_ACTIVE;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return false;
+        };
+        let _guard = HandleGuard(handle);
+        let mut exit_code: u32 = 0;
+        if unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_err() {
+            return false;
+        }
+        exit_code == STILL_ACTIVE.0 as u32
     }
 
     fn create_session_stop_event_win32(session_id: u32) -> Result<HandleGuard> {
@@ -1829,6 +1929,36 @@ mod tests {
             build_service_command_line(&already_quoted),
             r#""C:\Vela\vela-win.exe" --service"#
         );
+    }
+
+    #[test]
+    fn session_agent_flag_never_acts_as_privilege_proof() {
+        // Non-SYSTEM caller passing --session-agent on Windows MUST be rejected fail-closed.
+        let err = resolve_agent_privilege_context(true, false, Some(1), true).unwrap_err();
+        assert!(
+            err.to_string().contains("LocalSystem"),
+            "unexpected error: {err}"
+        );
+
+        // Session 0 cannot run the interactive session agent even as LocalSystem.
+        assert!(resolve_agent_privilege_context(true, true, Some(0), true).is_err());
+        assert!(
+            resolve_agent_privilege_context(true, true, Some(INVALID_SESSION_ID), true).is_err()
+        );
+
+        // Real LocalSystem inside interactive session 1 succeeds with effective_service_agent=true.
+        let ok = resolve_agent_privilege_context(true, true, Some(1), true).unwrap();
+        assert!(ok.effective_service_agent);
+        assert!(ok.running_as_system);
+        assert_eq!(ok.wts_session_id, Some(1));
+
+        // Normal interactive user without --session-agent never gets service-agent privilege.
+        let user = resolve_agent_privilege_context(false, false, Some(1), true).unwrap();
+        assert!(!user.effective_service_agent);
+
+        // Even on non-Windows tests, passing --session-agent without LocalSystem never grants privilege.
+        let non_win = resolve_agent_privilege_context(true, false, None, false).unwrap();
+        assert!(!non_win.effective_service_agent);
     }
 
     #[test]

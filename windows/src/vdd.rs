@@ -20,9 +20,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::{info, warn};
 use vela_protocol::Orientation;
+
+/// Persistent write-before-mutate `DisplayLease` & crash-safe VDD reclaim state machine.
+#[path = "vdd_lease.rs"]
+pub mod lease;
+
+pub use lease::{
+    DISPLAY_LEASE_STORE_VERSION, DisplayLease, DisplayLeaseStatus, DisplayLeaseStore,
+    LeaseReclaimOutcome, PENDING_ATTACH_LEASE_KEY, can_safely_reclaim_lease_detach,
+    load_display_leases_from, monitor_matches_restored_snapshot, reconcile_single_lease_with_ops,
+    recover_orphaned_leases_at_with_ops, remove_display_lease_at,
+    resolve_pending_attach_orphan_device, save_display_leases_to, upsert_display_lease_at,
+};
 
 /// Official SudoMaker SudoVDA releases page surfaced in guided installer UI.
 pub const SUDOVDA_RELEASE_URL: &str = "https://github.com/SudoMaker/SudoVDA/releases";
@@ -1375,6 +1387,22 @@ pub fn has_pending_recovery_snapshots() -> bool {
     has_pending_recovery_snapshots_at(&path)
 }
 
+/// Fast check for whether `path` currently has at least one pending `DisplayLease`.
+pub fn has_pending_display_leases_at(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    load_display_leases_from(path)
+        .values()
+        .any(|lease| lease.has_any_pending() || lease.status == DisplayLeaseStatus::PendingRetry)
+}
+
+/// Fast check for whether the active process lease file has any pending `DisplayLease` entries.
+pub fn has_pending_display_leases() -> bool {
+    let path = config::vdd_display_lease_path(crate::service::is_running_as_system());
+    has_pending_display_leases_at(&path)
+}
+
 /// Shared recovery state machine used by exit restore (`restore_and_release`).
 /// Distinguishes complete, partial, and failed recovery for a single device, removing ONLY that
 /// device's entry from `path` on complete success while preserving other devices' pending entries.
@@ -1606,6 +1634,117 @@ fn device_exists_in_display_adapters(device_name: &str) -> bool {
         let _ = device_name;
         true
     }
+}
+
+/// Recovers any orphaned or `PendingRetry` persisted `DisplayLease` entries on disk (skipping
+/// `exclude_active_device`), deferring safely when the desktop is locked or isolated.
+pub fn recover_orphaned_leases_excluding(
+    exclude_active_device: Option<&str>,
+) -> LeaseReclaimOutcome {
+    let lease_path = config::vdd_display_lease_path(crate::service::is_running_as_system());
+    let desktop_unavailable = crate::lock_screen::probe_lock_state().state.is_isolated();
+    recover_orphaned_leases_at_with_ops(
+        &lease_path,
+        exclude_active_device,
+        desktop_unavailable,
+        crate::service::is_process_alive,
+        enumerate_monitors,
+        |lease, live_monitors| {
+            let Some(vdd_mon) = live_monitors
+                .iter()
+                .find(|m| m.is_virtual && m.device_name.eq_ignore_ascii_case(&lease.device_name))
+            else {
+                return true;
+            };
+            if vdd_mon.is_primary {
+                return true;
+            }
+            let Some(primary_work) = crate::display::primary_monitor_work_area().or_else(|| {
+                find_primary_monitor(live_monitors)
+                    .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
+            }) else {
+                return false;
+            };
+            let vdd_bounds = (
+                vdd_mon.left,
+                vdd_mon.top,
+                i32::from(vdd_mon.width),
+                i32::from(vdd_mon.height),
+            );
+            let (_count, verified) = crate::windows_mgr::evacuate_windows_from_monitor_verified(
+                vdd_bounds,
+                primary_work,
+            );
+            verified
+        },
+        |lease| {
+            #[cfg(windows)]
+            {
+                let live = enumerate_monitors();
+                if !can_safely_reclaim_lease_detach(lease, &live) {
+                    return false;
+                }
+                let ok = match windows_impl::detach_virtual_display_ccd_win32(&lease.device_name) {
+                    Ok(true) => true,
+                    _ => windows_impl::detach_virtual_display_win32(&lease.device_name).is_ok(),
+                };
+                if !ok {
+                    return false;
+                }
+                poll_until_virtual_monitor_detached(
+                    &lease.device_name,
+                    DETACH_SETTLE_MAX_WAIT,
+                    std::time::Duration::from_millis(40),
+                    enumerate_monitors,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = lease;
+                true
+            }
+        },
+        |snap| {
+            #[cfg(windows)]
+            {
+                if snap.width < 360 || snap.height < 360 {
+                    return Err(-2);
+                }
+                let (Ok(w), Ok(h), Ok(hz)) = (
+                    u16::try_from(snap.width),
+                    u16::try_from(snap.height),
+                    u16::try_from(snap.refresh_hz.clamp(24, 480)),
+                ) else {
+                    return Err(-2);
+                };
+                windows_impl::apply_devmode_win32(
+                    &snap.device_name,
+                    w,
+                    h,
+                    hz,
+                    snap.pos_x,
+                    snap.pos_y,
+                    snap.orientation_raw,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = snap;
+                Ok(())
+            }
+        },
+        |snap, orig_dpi_rel| {
+            #[cfg(windows)]
+            {
+                windows_impl::set_dpi_scale_rel_win32(&snap.device_name, orig_dpi_rel)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (snap, orig_dpi_rel);
+                true
+            }
+        },
+    )
 }
 
 /// Checks for orphaned pre-session `DisplaySnapshot` entries persisted before an unclean exit /
@@ -2570,6 +2709,11 @@ struct ManagerState {
     /// Virtual display device owned during this session that should be auto-detached when the
     /// session disconnects, even if the user switched mid-session to a physical display.
     detach_candidate_device: Option<String>,
+    /// True strictly when Vela attached/re-attached `detach_candidate_device` (never true for a
+    /// user's pre-existing virtual display).
+    detach_candidate_created_by_vela: bool,
+    /// Active persistent `DisplayLease` held by this manager (if any).
+    active_lease: Option<DisplayLease>,
     /// Last virtual display device name detached by Vela on session disconnect, preferred
     /// for seamless auto-reattach on the next session.
     last_detached_virtual_device: Option<String>,
@@ -2595,6 +2739,7 @@ pub struct VirtualDisplayManager {
     allow_physical_resize: bool,
     op_lock: Mutex<()>,
     auto_detach_virtual_display: AtomicBool,
+    lease_generation: AtomicU64,
     state: Mutex<ManagerState>,
     recovery_in_progress: AtomicBool,
 }
@@ -2618,9 +2763,85 @@ impl VirtualDisplayManager {
             allow_physical_resize,
             op_lock: Mutex::new(()),
             auto_detach_virtual_display: AtomicBool::new(true),
+            lease_generation: AtomicU64::new(1),
             state: Mutex::new(ManagerState::default()),
             recovery_in_progress: AtomicBool::new(false),
         }
+    }
+
+    /// Starts a new session lease generation (used for hot-reconnect handover so a superseding
+    /// session adopts the warm VDD and prevents the old session's teardown from detaching it).
+    pub fn begin_session_lease_generation(&self) -> u64 {
+        let next_gen = self.lease_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(ref mut lease) = guard.active_lease
+        {
+            lease.generation = next_gen;
+            lease.status = DisplayLeaseStatus::Active;
+            lease.updated_unix_ms = config::current_unix_ms();
+            let lease_path = config::vdd_display_lease_path(crate::service::is_running_as_system());
+            let _ = upsert_display_lease_at(&lease_path, lease);
+        }
+        next_gen
+    }
+
+    /// Returns the current monotonic session lease generation.
+    pub fn current_lease_generation(&self) -> u64 {
+        self.lease_generation.load(Ordering::Acquire)
+    }
+
+    /// Returns the virtual display Win32 device name explicitly owned by this manager's active
+    /// session/lease (`None` when no virtual display is owned by this session).
+    pub fn owned_virtual_device_name(&self) -> Option<String> {
+        let guard = self.state.lock().ok()?;
+        if guard.active_is_virtual
+            && let Some(ref dev) = guard.active_device
+            && !dev.trim().is_empty()
+        {
+            return Some(dev.clone());
+        }
+        if let Some(ref dev) = guard.detach_candidate_device
+            && !dev.trim().is_empty()
+        {
+            return Some(dev.clone());
+        }
+        guard
+            .active_lease
+            .as_ref()
+            .filter(|l| !l.device_name.trim().is_empty())
+            .map(|l| l.device_name.clone())
+    }
+
+    /// Returns a clone of the currently active persistent [`DisplayLease`], if any.
+    pub fn active_lease(&self) -> Option<DisplayLease> {
+        self.state.lock().ok().and_then(|g| g.active_lease.clone())
+    }
+
+    /// Generation-fenced disconnect reclaim: if a hot-reconnecting session already bumped
+    /// `lease_generation`, returns `false` immediately without touching the handed-over VDD.
+    pub fn restore_and_release_for_generation(
+        &self,
+        expected_gen: u64,
+        allow_detach: bool,
+    ) -> bool {
+        if self.lease_generation.load(Ordering::Acquire) != expected_gen {
+            info!(
+                "Skipping VDD reclaim for stale lease generation {expected_gen} (current={}); handed over cleanly to hot reconnect",
+                self.lease_generation.load(Ordering::Acquire)
+            );
+            return false;
+        }
+        self.restore_and_release_with_detach(allow_detach)
+    }
+
+    /// Recovers any orphaned or `PendingRetry` `DisplayLease` entries on disk (skips live active
+    /// devices and defers cleanly when the desktop is locked or isolated).
+    pub fn recover_orphaned_leases(&self) -> LeaseReclaimOutcome {
+        let Ok(_op_guard) = self.op_lock.try_lock() else {
+            return LeaseReclaimOutcome::Deferred;
+        };
+        let exclude = self.active_device_name();
+        recover_orphaned_leases_excluding(exclude.as_deref())
     }
 
     /// Configures whether the virtual display should be auto-detached from Windows display
@@ -2924,11 +3145,16 @@ impl VirtualDisplayManager {
         {
             guard.detach_candidate_device = Some(dev.clone());
         }
-        let detach_candidate = if allow_detach {
+        let detach_candidate_created_by_vela = guard.detach_candidate_created_by_vela;
+        let detach_candidate = if allow_detach && detach_candidate_created_by_vela {
             guard.detach_candidate_device.take()
         } else {
+            if allow_detach {
+                guard.detach_candidate_device = None;
+            }
             None
         };
+        let active_lease = guard.active_lease.take();
         #[cfg(windows)]
         let mut saved_devmodes = std::mem::take(&mut guard.original_devmodes);
 
@@ -2937,7 +3163,12 @@ impl VirtualDisplayManager {
         guard.active_driver = VddDriverKind::None;
         guard.active_is_virtual = false;
         guard.simulated_only = false;
+        if allow_detach {
+            guard.detach_candidate_created_by_vela = false;
+        }
         drop(guard);
+
+        let lease_path = config::vdd_display_lease_path(crate::service::is_running_as_system());
 
         if snapshots.is_empty() {
             #[cfg(windows)]
@@ -2946,10 +3177,26 @@ impl VirtualDisplayManager {
                 && self.auto_detach_virtual_display()
                 && let Some(ref dev_name) = detach_candidate
             {
-                let _ = self.try_auto_detach_win32(dev_name);
+                if self.try_auto_detach_win32(dev_name) {
+                    remove_display_lease_at(&lease_path, dev_name);
+                } else if let Some(mut lease) = active_lease {
+                    lease.status = DisplayLeaseStatus::PendingRetry;
+                    lease.pending_detach = true;
+                    lease.updated_unix_ms = config::current_unix_ms();
+                    let _ = upsert_display_lease_at(&lease_path, &lease);
+                }
+            } else if let Some(ref lease) = active_lease {
+                if !allow_detach {
+                    // Mid-session switch / handover: keep lease active in memory if still needed.
+                    if let Ok(mut g) = self.state.lock() {
+                        g.active_lease = Some(lease.clone());
+                    }
+                } else {
+                    remove_display_lease_at(&lease_path, &lease.store_key());
+                }
             }
             #[cfg(not(windows))]
-            let _ = detach_candidate;
+            let _ = (detach_candidate, active_lease, &lease_path);
             return None;
         }
 
@@ -3090,12 +3337,30 @@ impl VirtualDisplayManager {
 
         let has_remaining = !remaining_snaps.is_empty();
         if has_remaining && let Ok(mut guard) = self.state.lock() {
-            for (k, v) in remaining_snaps {
-                guard.snapshots.entry(k).or_insert(v);
+            for (k, v) in &remaining_snaps {
+                guard
+                    .snapshots
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
             }
             #[cfg(windows)]
             for (k, dm) in remaining_devmodes {
                 guard.original_devmodes.entry(k).or_insert(dm);
+            }
+        }
+
+        if let Some(mut lease) = active_lease {
+            if !has_remaining {
+                remove_display_lease_at(&lease_path, &lease.store_key());
+            } else {
+                lease.status = DisplayLeaseStatus::PendingRetry;
+                lease.updated_unix_ms = config::current_unix_ms();
+                if let Some(rem) = remaining_snaps.get(&normalize_device_key(&lease.device_name)) {
+                    lease.pending_mode_restore = rem.needs_mode_restore();
+                    lease.pending_dpi_restore = rem.needs_dpi_restore();
+                    lease.original_snapshot = Some(rem.clone());
+                }
+                let _ = upsert_display_lease_at(&lease_path, &lease);
             }
         }
 
@@ -3226,6 +3491,7 @@ impl VirtualDisplayManager {
         let _guard = ResetFlag(&self.recovery_in_progress);
 
         let active_dev = self.active_device_name();
+        let _ = recover_orphaned_leases_excluding(active_dev.as_deref());
         let status = recover_orphaned_snapshot_detailed_excluding(active_dev.as_deref());
 
         // Prune any non-active in-memory snapshots that have now been cleared from disk.
@@ -3379,7 +3645,44 @@ impl VirtualDisplayManager {
         //    negotiation, then preserved modes, then clean SDC_TOPOLOGY_EXTEND | SDC_APPLY).
         // 3. Fall back to legacy GDI ChangeDisplaySettingsExW seeded from an enumerated mode.
         // 4. Verify live OS end-state (`enumerate_monitors` + live `HMONITOR` capture readiness).
+        // Write-before-mutate (D4): persist a PendingAttach DisplayLease BEFORE invoking CCD/GDI
+        // re-attach so a crash right after bringing the virtual display online still recovers cleanly
+        // on restart without touching any pre-existing user virtual displays.
+        let lease_path = config::vdd_display_lease_path(crate::service::is_running_as_system());
+        let cur_lease_gen = self.lease_generation.load(Ordering::Acquire);
+        let pre_existing_virtuals: Vec<String> = monitors
+            .iter()
+            .filter(|m| m.is_virtual)
+            .map(|m| m.device_name.clone())
+            .collect();
+        let mut attached_by_vela_now = false;
+
         if virtual_mon.is_none() && driver.is_available() {
+            let pending_lease = DisplayLease {
+                lease_id: format!("vela-lease-{}-{}", std::process::id(), cur_lease_gen),
+                generation: cur_lease_gen,
+                owner_pid: std::process::id(),
+                wts_session_id: crate::service::current_windows_session_id(),
+                stable_device_id: String::new(),
+                device_name: String::new(),
+                created_by_vela: true,
+                auto_detach_allowed: self.auto_detach_virtual_display(),
+                pre_existing_virtual_devices: pre_existing_virtuals.clone(),
+                original_snapshot: None,
+                status: DisplayLeaseStatus::PendingAttach,
+                pending_window_evacuation: true,
+                pending_mode_restore: false,
+                pending_dpi_restore: false,
+                pending_detach: self.auto_detach_virtual_display(),
+                updated_unix_ms: config::current_unix_ms(),
+            };
+            if let Err(err) = upsert_display_lease_at(&lease_path, &pending_lease) {
+                warn!(
+                    "Failed to persist PendingAttach DisplayLease to {} before VDD re-attach: {err:#}",
+                    lease_path.display()
+                );
+            }
+
             let post_detach_wait = post_detach_remaining_cooldown(
                 last_detach_at,
                 std::time::Instant::now(),
@@ -3498,6 +3801,7 @@ impl VirtualDisplayManager {
             );
 
             if virtual_mon.is_some() {
+                attached_by_vela_now = true;
                 if let Ok(mut guard) = self.state.lock() {
                     guard.last_detached_virtual_device = None;
                     guard.last_detach_at = None;
@@ -3514,6 +3818,8 @@ impl VirtualDisplayManager {
                     })
                     .cloned()
                     .or(virtual_mon);
+            } else {
+                remove_display_lease_at(&lease_path, PENDING_ATTACH_LEASE_KEY);
             }
         }
 
@@ -3545,12 +3851,32 @@ impl VirtualDisplayManager {
             }
         };
 
+        // Determine whether this virtual display is Vela-created (re-attached now or adopted from
+        // an existing Vela lease) vs a user's pre-existing virtual display (NEVER auto-detached!).
+        let prior_disk_lease = load_display_leases_from(&lease_path)
+            .remove(&normalize_device_key(&target.device_name));
+        let prior_mem_created = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.active_lease.as_ref().and_then(|l| {
+                    l.device_name
+                        .eq_ignore_ascii_case(&target.device_name)
+                        .then_some(l.created_by_vela)
+                })
+            })
+            .unwrap_or(false);
+        let created_by_vela = is_virtual
+            && (attached_by_vela_now
+                || prior_mem_created
+                || prior_disk_lease.as_ref().is_some_and(|l| l.created_by_vela));
+        let stable_id = crate::display::stable_device_id_for_device(&target.device_name)
+            .unwrap_or_else(|| crate::display::fallback_stable_device_id(&target));
+
         // Snapshot original DEVMODEW & DPI scale before the first mutation of this target,
-        // and persist per-device to disk for crash/power-loss recovery on next boot.
-        // If a prior un-restored recovery snapshot for the SAME device already exists on disk or
-        // in memory (e.g. previous restore failed while monitor was detached), preserve that true
-        // pre-session baseline rather than overwriting it with a stuck session resolution, while
-        // NEVER clobbering pending snapshots for any other display device.
+        // and persist BOTH DisplaySnapshot and DisplayLease atomically to disk BEFORE mutating.
+        let mut lease_snapshot_for_disk: Option<DisplaySnapshot> = None;
         {
             let recovery_path =
                 config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
@@ -3560,6 +3886,7 @@ impl VirtualDisplayManager {
                     existing.pending_mode_restore = true;
                     existing.pending_dpi_restore = existing.dpi_scale_rel.is_some();
                     let _ = save_recovery_snapshot_to(&recovery_path, existing);
+                    lease_snapshot_for_disk = Some(existing.clone());
                 } else if let Some(mut persisted) =
                     load_recovery_snapshots_from(&recovery_path).remove(&dev_key)
                     && persisted.has_pending_restore()
@@ -3567,6 +3894,7 @@ impl VirtualDisplayManager {
                     persisted.pending_mode_restore = true;
                     persisted.pending_dpi_restore = persisted.dpi_scale_rel.is_some();
                     let _ = save_recovery_snapshot_to(&recovery_path, &persisted);
+                    lease_snapshot_for_disk = Some(persisted.clone());
                     guard.snapshots.insert(dev_key, persisted);
                 } else if let Some((orig_dm, mut orig_snap)) =
                     windows_impl::snapshot_devmode_win32(&target.device_name)
@@ -3582,9 +3910,49 @@ impl VirtualDisplayManager {
                             recovery_path.display()
                         );
                     }
+                    lease_snapshot_for_disk = Some(orig_snap.clone());
                     guard.original_devmodes.insert(dev_key.clone(), orig_dm);
                     guard.snapshots.insert(dev_key, orig_snap);
                 }
+            }
+        }
+        let auto_detach_allowed = created_by_vela && self.auto_detach_virtual_display();
+        let active_lease_record = DisplayLease {
+            lease_id: prior_disk_lease
+                .as_ref()
+                .map(|l| l.lease_id.clone())
+                .unwrap_or_else(|| format!("vela-lease-{}-{}", std::process::id(), cur_lease_gen)),
+            generation: cur_lease_gen,
+            owner_pid: std::process::id(),
+            wts_session_id: crate::service::current_windows_session_id(),
+            stable_device_id: stable_id,
+            device_name: target.device_name.clone(),
+            created_by_vela,
+            auto_detach_allowed,
+            pre_existing_virtual_devices: pre_existing_virtuals,
+            original_snapshot: lease_snapshot_for_disk.clone(),
+            status: DisplayLeaseStatus::Active,
+            pending_window_evacuation: is_virtual,
+            pending_mode_restore: lease_snapshot_for_disk
+                .as_ref()
+                .is_some_and(DisplaySnapshot::needs_mode_restore),
+            pending_dpi_restore: lease_snapshot_for_disk
+                .as_ref()
+                .is_some_and(DisplaySnapshot::needs_dpi_restore),
+            pending_detach: auto_detach_allowed,
+            updated_unix_ms: config::current_unix_ms(),
+        };
+        if let Err(err) = upsert_display_lease_at(&lease_path, &active_lease_record) {
+            warn!(
+                "Failed to persist Active DisplayLease to {} before mode/DPI mutation: {err:#}",
+                lease_path.display()
+            );
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_lease = Some(active_lease_record.clone());
+            if is_virtual {
+                guard.detach_candidate_device = Some(target.device_name.clone());
+                guard.detach_candidate_created_by_vela = created_by_vela;
             }
         }
 
@@ -3754,6 +4122,12 @@ impl VirtualDisplayManager {
             guard.simulated_only = false;
             if is_virtual {
                 guard.detach_candidate_device = Some(final_monitor.device_name.clone());
+                guard.detach_candidate_created_by_vela = created_by_vela;
+            }
+            if let Some(ref mut lease) = guard.active_lease {
+                lease.device_name = final_monitor.device_name.clone();
+                lease.updated_unix_ms = config::current_unix_ms();
+                let _ = upsert_display_lease_at(&lease_path, lease);
             }
         }
 
@@ -7483,5 +7857,52 @@ mod tests {
             serde_json::to_string(&VddHealthState::AdminRequired).unwrap(),
             "\"admin-required\""
         );
+    }
+
+    #[test]
+    fn hot_reconnect_lease_generation_handover_prevents_old_session_detach() {
+        let mgr = VirtualDisplayManager::new();
+        let gen1 = mgr.begin_session_lease_generation();
+        assert!(gen1 >= 2);
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            guard.active_device = Some(r"\\.\DISPLAY2".to_string());
+            guard.active_is_virtual = true;
+            guard.active_lease = Some(DisplayLease {
+                lease_id: "lease-test-1".to_string(),
+                generation: gen1,
+                owner_pid: std::process::id(),
+                wts_session_id: Some(1),
+                stable_device_id: "ccd:1:10".to_string(),
+                device_name: r"\\.\DISPLAY2".to_string(),
+                created_by_vela: true,
+                auto_detach_allowed: true,
+                pre_existing_virtual_devices: Vec::new(),
+                original_snapshot: None,
+                status: DisplayLeaseStatus::Active,
+                pending_window_evacuation: true,
+                pending_mode_restore: false,
+                pending_dpi_restore: false,
+                pending_detach: true,
+                updated_unix_ms: 1,
+            });
+        }
+        assert_eq!(
+            mgr.owned_virtual_device_name().as_deref(),
+            Some(r"\\.\DISPLAY2")
+        );
+
+        // Hot-reconnecting session bumps the lease generation before old session tears down.
+        let gen2 = mgr.begin_session_lease_generation();
+        assert_eq!(gen2, gen1 + 1);
+        assert_eq!(mgr.active_lease().unwrap().generation, gen2);
+
+        // Old session's teardown MUST skip reclaim/detach because generation moved forward.
+        assert!(!mgr.restore_and_release_for_generation(gen1, true));
+        assert_eq!(
+            mgr.owned_virtual_device_name().as_deref(),
+            Some(r"\\.\DISPLAY2")
+        );
+        assert!(mgr.active_lease().is_some());
     }
 }

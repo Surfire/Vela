@@ -839,6 +839,15 @@ pub fn vdd_recovery_snapshot_path(is_system: bool) -> PathBuf {
     }
 }
 
+/// Returns the disk path used to persist write-before-mutate `DisplayLease` records.
+pub fn vdd_display_lease_path(is_system: bool) -> PathBuf {
+    if is_system {
+        program_data_dir().join("vdd-display-lease.json")
+    } else {
+        app_data_dir().join("vdd-display-lease.json")
+    }
+}
+
 /// Returns `%ProgramData%\Vela` on Windows (resolved strictly via `SHGetKnownFolderPath(FOLDERID_ProgramData)`
 /// so environment variable spoofing cannot redirect privileged state/certs), falling back to
 /// [`app_data_dir()`] on non-Windows.
