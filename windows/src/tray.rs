@@ -11,8 +11,12 @@ pub const CMD_TRAY_OPEN_VIEWER: u16 = 2005;
 pub struct TrayMenuState {
     pub is_zh: bool,
     pub status_line: String,
+    /// Independent privacy-safe service + USB health summary line.
+    pub health_line: String,
     pub detail_line: Option<String>,
     pub update_available_version: Option<String>,
+    /// False when service identity is stale/stopped/invalid so Copy Pairing JSON is disabled.
+    pub can_copy_pairing: bool,
 }
 
 /// Controller for the Windows notification-area tray icon and menu.
@@ -236,13 +240,31 @@ impl Drop for TrayController {
     }
 }
 
+/// Formats a tray tooltip capped strictly at 127 UTF-16 code units without splitting surrogate pairs.
+pub fn format_tray_tooltip(status_line: &str, health_line: &str) -> String {
+    let raw = if health_line.trim().is_empty() {
+        format!("Vela Host · {}", status_line.trim())
+    } else {
+        format!(
+            "Vela Host · {} · {}",
+            status_line.trim(),
+            health_line.trim()
+        )
+    };
+    crate::health::truncate_utf16_no_split_surrogate(
+        &raw,
+        crate::health::TRAY_TOOLTIP_MAX_UTF16_UNITS,
+    )
+}
+
 #[cfg(any(windows, test))]
 fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
     let mut buf = [0u16; N];
     if N == 0 {
         return buf;
     }
-    for (dst, code_unit) in buf[..N - 1].iter_mut().zip(text.encode_utf16()) {
+    let truncated = crate::health::truncate_utf16_no_split_surrogate(text, N - 1);
+    for (dst, code_unit) in buf[..N - 1].iter_mut().zip(truncated.encode_utf16()) {
         *dst = code_unit;
     }
     buf
@@ -267,6 +289,14 @@ pub fn build_tray_menu_items(state: &TrayMenuState) -> Vec<TrayMenuEntry> {
         label: state.status_line.clone(),
         enabled: false,
     }];
+    let health = state.health_line.trim();
+    if !health.is_empty() {
+        items.push(TrayMenuEntry::Item {
+            id: 0,
+            label: health.to_string(),
+            enabled: false,
+        });
+    }
     if let Some(detail) = state
         .detail_line
         .as_deref()
@@ -311,7 +341,7 @@ pub fn build_tray_menu_items(state: &TrayMenuState) -> Vec<TrayMenuEntry> {
         TrayMenuEntry::Item {
             id: CMD_TRAY_COPY_PAIRING,
             label: pick("复制配对 JSON", "Copy Pairing JSON"),
-            enabled: true,
+            enabled: state.can_copy_pairing,
         },
         TrayMenuEntry::Item {
             id: CMD_TRAY_CHECK_UPDATES,
@@ -336,11 +366,25 @@ mod tests {
     fn builds_localized_tray_menu_and_encodes_tooltip() {
         let state = TrayMenuState {
             is_zh: true,
-            status_line: "等待连接 · 192.168.1.42:47890".into(),
+            status_line: "等待连接 · :47890".into(),
+            health_line: "后台服务就绪 · USB-C 有线传输".into(),
             detail_line: Some("虚拟显示器已就绪".into()),
             update_available_version: Some("0.2.0".into()),
+            can_copy_pairing: false,
         };
         let items = build_tray_menu_items(&state);
+        assert!(items.iter().any(|it| matches!(
+            it,
+            TrayMenuEntry::Item { id: 0, label, enabled: false } if label == "后台服务就绪 · USB-C 有线传输"
+        )));
+        assert!(items.iter().any(|it| matches!(
+            it,
+            TrayMenuEntry::Item {
+                id: CMD_TRAY_COPY_PAIRING,
+                enabled: false,
+                ..
+            }
+        )));
         assert!(items.iter().any(|it| matches!(
             it,
             TrayMenuEntry::Item { id: CMD_TRAY_SHOW, label, enabled: true } if label == "打开 Vela Host"
@@ -353,5 +397,15 @@ mod tests {
         let tip = encode_utf16_fixed::<16>("Vela Host");
         assert_eq!(tip[0], 'V' as u16);
         assert_eq!(tip[9], 0);
+
+        // Tooltip truncation never exceeds 127 UTF-16 units and never leaves a dangling surrogate.
+        let long_status = format!("{}😀", "状态".repeat(62));
+        let tooltip = format_tray_tooltip(&long_status, "后台服务就绪");
+        let units: Vec<u16> = tooltip.encode_utf16().collect();
+        assert!(units.len() <= 127);
+        assert!(String::from_utf16(&units).is_ok());
+        let fixed = encode_utf16_fixed::<128>(&tooltip);
+        assert_eq!(fixed[127], 0);
+        assert!(String::from_utf16(&fixed[..units.len()]).is_ok());
     }
 }

@@ -170,6 +170,14 @@ pub struct SessionStatusSnapshot {
     pub bitrate_kbps: u32,
     pub audio_streaming: bool,
     pub active_gamepads: Vec<ActiveGamepadSummary>,
+    /// True strictly when `VelaSession::is_via_usb_bridge()` confirms live USB bridge provenance.
+    pub via_usb_bridge: bool,
+    /// True only after `ControlMessage::Hello` + `HelloAck` completed.
+    pub hello_completed: bool,
+    /// True only after valid post-Hello protocol data was exchanged.
+    pub protocol_data_seen: bool,
+    /// Coarse transport kind (`"usb_bridge"`, `"direct_udp"`, `"p2p"`, `"none"`).
+    pub transport_kind: String,
 }
 
 /// Parameters negotiated from `Hello` / `ClientCapabilities` / `SetOrientation` / `VideoQualityControl`
@@ -1485,7 +1493,14 @@ async fn handle_session_with_options(
 ) -> Result<()> {
     let remote_ip = session.remote_address().ip();
     let remote_addr = session.remote_label();
-    let is_usb_loopback = remote_ip.is_loopback();
+    let is_usb_loopback = session.is_via_usb_bridge();
+    let transport_kind = if is_usb_loopback {
+        "usb_bridge"
+    } else if remote_addr.starts_with("p2p:") {
+        "p2p"
+    } else {
+        "direct_udp"
+    };
     let dedup = Arc::new(Mutex::new(ClipboardDedup::default()));
     let initial_bitrate_kbps = initial_bitrate_kbps_for_ip(remote_ip);
     let _ = session.set_abr_caps(ABR_HARD_MAX_KBPS, 60);
@@ -1524,6 +1539,10 @@ async fn handle_session_with_options(
         bitrate_kbps: initial_bitrate_kbps,
         audio_streaming: false,
         active_gamepads: Vec::new(),
+        via_usb_bridge: is_usb_loopback,
+        hello_completed: false,
+        protocol_data_seen: false,
+        transport_kind: transport_kind.to_string(),
     };
     let _ = status_tx.send(status.clone());
 
@@ -2114,6 +2133,26 @@ async fn handle_session_with_options(
                 continue;
             }
 
+            if has_completed_hello && !matches!(msg, ControlMessage::Hello { .. }) {
+                let live_via_usb = session.is_via_usb_bridge();
+                let live_kind = if live_via_usb {
+                    "usb_bridge"
+                } else if session.remote_label().starts_with("p2p:") {
+                    "p2p"
+                } else {
+                    "direct_udp"
+                };
+                if !status.protocol_data_seen
+                    || status.via_usb_bridge != live_via_usb
+                    || status.transport_kind != live_kind
+                {
+                    status.protocol_data_seen = true;
+                    status.via_usb_bridge = live_via_usb;
+                    status.transport_kind = live_kind.to_string();
+                    let _ = status_tx.send(status.clone());
+                }
+            }
+
             match msg {
                 ControlMessage::Hello {
                     protocol_version: _,
@@ -2267,6 +2306,14 @@ async fn handle_session_with_options(
                     active_device_name = resolved_dev;
 
                     status.client_name = client_name.clone();
+                    status.via_usb_bridge = session.is_via_usb_bridge();
+                    status.transport_kind = if status.via_usb_bridge {
+                        "usb_bridge".to_string()
+                    } else if session.remote_label().starts_with("p2p:") {
+                        "p2p".to_string()
+                    } else {
+                        "direct_udp".to_string()
+                    };
                     let _ = status_tx.send(status.clone());
 
                     session
@@ -2492,6 +2539,16 @@ async fn handle_session_with_options(
                             .await;
                     }
                     has_completed_hello = true;
+                    status.hello_completed = true;
+                    status.via_usb_bridge = session.is_via_usb_bridge();
+                    status.transport_kind = if status.via_usb_bridge {
+                        "usb_bridge".to_string()
+                    } else if session.remote_label().starts_with("p2p:") {
+                        "p2p".to_string()
+                    } else {
+                        "direct_udp".to_string()
+                    };
+                    let _ = status_tx.send(status.clone());
 
                     info!(
                         "Vela Windows session handshake complete with '{}' ({}x{}, codec={:?}, color={}, profile={}, target={}, device={:?}, usb={})",
@@ -4074,6 +4131,17 @@ async fn handle_session_with_options(
                     } else {
                         action.target_bitrate_kbps
                     };
+                    status.via_usb_bridge = session.is_via_usb_bridge();
+                    status.transport_kind = if status.via_usb_bridge {
+                        "usb_bridge".to_string()
+                    } else if session.remote_label().starts_with("p2p:") {
+                        "p2p".to_string()
+                    } else {
+                        "direct_udp".to_string()
+                    };
+                    if has_completed_hello {
+                        status.protocol_data_seen = true;
+                    }
                     let _ = status_tx.send(status.clone());
                     if let Some(ctrl) = video_handles.control() {
                         ctrl.set_target_bitrate_kbps(action.target_bitrate_kbps);

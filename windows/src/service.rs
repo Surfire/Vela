@@ -419,6 +419,28 @@ pub fn is_running_as_system() -> bool {
     }
 }
 
+/// Finite SCM crash-recovery restart delays (ms) for `VelaHostService` itself:
+/// 1st failure -> restart after 5s, 2nd failure -> restart after 30s, 3rd+ -> stop (`SC_ACTION_NONE`).
+pub const SERVICE_RECOVERY_RESET_PERIOD_SECS: u32 = 86_400;
+
+pub fn service_recovery_delays_ms() -> [u32; 3] {
+    [5_000, 30_000, 0]
+}
+
+/// Queries `VelaHostService` status via least-privilege SCM handles
+/// (`SC_MANAGER_CONNECT` + `SERVICE_QUERY_STATUS`). Safe to call from unprivileged interactive
+/// users on a background thread; NEVER call on the UI thread.
+pub fn query_service_scm_status() -> crate::health::ScmServiceStatus {
+    #[cfg(windows)]
+    {
+        windows_impl::query_service_scm_status_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        crate::health::ScmServiceStatus::Unsupported
+    }
+}
+
 /// Installs (or updates) `VelaHostService` as a `LocalSystem` auto-start service, enables
 /// `SoftwareSASGeneration = 3` for `SendSAS`, opens Windows Firewall inbound UDP `47890`,
 /// and starts the service cleanly.
@@ -537,9 +559,9 @@ mod windows_impl {
     use tracing::{error, info, warn};
     use vela_protocol::DEFAULT_PORT;
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING,
-        ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE,
-        ERROR_SUCCESS, HANDLE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED,
+        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+        ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS, HANDLE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Security::{
         CreateWellKnownSid, DuplicateTokenEx, EqualSid, GetTokenInformation, PSID,
@@ -560,11 +582,13 @@ mod windows_impl {
     use windows::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
         CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-        RegisterServiceCtrlHandlerExW, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
-        SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
-        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+        RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_NONE, SC_ACTION_RESTART, SC_HANDLE,
+        SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+        SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTINUE_PENDING,
         SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
-        SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_RUNNING,
+        SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+        SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
         SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
         SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
         SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
@@ -1250,6 +1274,8 @@ mod windows_impl {
                 Some(&desc as *const SERVICE_DESCRIPTIONW as *const c_void),
             )
         };
+        // Finite crash recovery strictly for VelaHostService itself (5s restart, 30s restart, then stop).
+        configure_service_recovery_actions(svc.0);
 
         set_software_sas_policy()?;
         configure_windows_firewall(true);
@@ -1402,10 +1428,94 @@ mod windows_impl {
         select_target_interactive_session(console_sid, &candidates)
     }
 
+    pub fn query_service_scm_status_win32() -> crate::health::ScmServiceStatus {
+        use crate::health::ScmServiceStatus;
+        let scm_raw =
+            match unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) } {
+                Ok(h) => h,
+                Err(err) => {
+                    return if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
+                        ScmServiceStatus::AccessDenied
+                    } else {
+                        ScmServiceStatus::QueryError
+                    };
+                }
+            };
+        let scm = ScHandleGuard(scm_raw);
+        let name_wide = to_wide_null(VELA_SERVICE_NAME);
+        let svc_raw = match unsafe {
+            OpenServiceW(
+                scm.0,
+                PCWSTR::from_raw(name_wide.as_ptr()),
+                SERVICE_QUERY_STATUS,
+            )
+        } {
+            Ok(h) => h,
+            Err(err) => {
+                return if err.code() == HRESULT::from_win32(ERROR_SERVICE_DOES_NOT_EXIST.0) {
+                    ScmServiceStatus::NotInstalled
+                } else if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
+                    ScmServiceStatus::AccessDenied
+                } else {
+                    ScmServiceStatus::QueryError
+                };
+            }
+        };
+        let svc = ScHandleGuard(svc_raw);
+        let mut status = SERVICE_STATUS::default();
+        if unsafe { QueryServiceStatus(svc.0, &mut status) }.is_err() {
+            return ScmServiceStatus::QueryError;
+        }
+        match status.dwCurrentState {
+            SERVICE_RUNNING => ScmServiceStatus::Running,
+            SERVICE_START_PENDING => ScmServiceStatus::StartPending,
+            SERVICE_STOP_PENDING => ScmServiceStatus::StopPending,
+            SERVICE_STOPPED => ScmServiceStatus::Stopped,
+            SERVICE_PAUSED | SERVICE_PAUSE_PENDING | SERVICE_CONTINUE_PENDING => {
+                ScmServiceStatus::Paused
+            }
+            _ => ScmServiceStatus::QueryError,
+        }
+    }
+
+    fn configure_service_recovery_actions(svc: SC_HANDLE) {
+        let delays = super::service_recovery_delays_ms();
+        let mut actions = [
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: delays[0],
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: delays[1],
+            },
+            SC_ACTION {
+                Type: SC_ACTION_NONE,
+                Delay: delays[2],
+            },
+        ];
+        let failure_actions = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: super::SERVICE_RECOVERY_RESET_PERIOD_SECS,
+            lpRebootMsg: PWSTR::null(),
+            lpCommand: PWSTR::null(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        if let Err(err) = unsafe {
+            ChangeServiceConfig2W(
+                svc,
+                SERVICE_CONFIG_FAILURE_ACTIONS,
+                Some(&failure_actions as *const SERVICE_FAILURE_ACTIONSW as *const c_void),
+            )
+        } {
+            warn!("ChangeServiceConfig2W(FAILURE_ACTIONS) failed: {err}");
+        }
+    }
+
     fn spawn_system_session_agent(
         exe_path: &Path,
         target_session_id: u32,
-    ) -> Result<(HandleGuard, HandleGuard)> {
+    ) -> Result<(HandleGuard, HandleGuard, u32)> {
         let stop_event = create_session_stop_event_win32(target_session_id)?;
         unsafe {
             let _ = ResetEvent(stop_event.0);
@@ -1486,7 +1596,7 @@ mod windows_impl {
             "Spawned privileged session agent pid={} in Windows session {} (sanitized LocalSystem env)",
             pi.dwProcessId, target_session_id,
         );
-        Ok((HandleGuard(pi.hProcess), stop_event))
+        Ok((HandleGuard(pi.hProcess), stop_event, pi.dwProcessId))
     }
 
     fn terminate_child(child: &mut Option<(u32, HandleGuard, HandleGuard)>) {
@@ -1578,6 +1688,26 @@ mod windows_impl {
         report_service_status(status_handle, SERVICE_RUNNING, NO_ERROR.0, 0);
         info!("{VELA_SERVICE_NAME} running (exe={})", exe_path.display());
 
+        let service_pid = std::process::id();
+        let service_instance_id = format!("svc-{service_pid}-{}", config::current_unix_ms());
+        let service_version = env!("VELA_APP_VERSION").to_string();
+        let service_build = env!("VELA_APP_BUILD").to_string();
+        let write_marker = |active_session_id: Option<u32>, agent_pid: Option<u32>| {
+            let marker = config::ServiceInstanceMarker {
+                service_instance_id: service_instance_id.clone(),
+                service_version: service_version.clone(),
+                service_build: service_build.clone(),
+                service_pid,
+                active_session_id,
+                agent_pid,
+                updated_unix_ms: config::current_unix_ms(),
+            };
+            if let Err(err) = config::write_service_instance_marker(&marker) {
+                warn!("failed to write service-instance.json: {err:#}");
+            }
+        };
+        write_marker(None, None);
+
         let mut running_child: Option<(u32, HandleGuard, HandleGuard)> = None;
         let mut last_spawn_at: Option<Instant> = None;
 
@@ -1605,6 +1735,7 @@ mod windows_impl {
                 ServiceSessionDecision::WaitNoActiveSession { terminate_existing } => {
                     if terminate_existing || !agent_alive {
                         terminate_child(&mut running_child);
+                        write_marker(None, None);
                     }
                     sleep_interruptible(Duration::from_millis(500));
                 }
@@ -1633,11 +1764,13 @@ mod windows_impl {
                     }
                     last_spawn_at = Some(Instant::now());
                     match spawn_system_session_agent(&exe_path, session_id) {
-                        Ok((guard, stop_evt)) => {
+                        Ok((guard, stop_evt, agent_pid)) => {
                             running_child = Some((session_id, guard, stop_evt));
+                            write_marker(Some(session_id), Some(agent_pid));
                         }
                         Err(err) => {
                             error!("Failed to launch session agent in session {session_id}: {err}");
+                            write_marker(Some(session_id), None);
                             sleep_interruptible(Duration::from_millis(1500));
                         }
                     }
@@ -1645,6 +1778,7 @@ mod windows_impl {
             }
         }
 
+        config::remove_service_instance_marker();
         SERVICE_STATUS_HANDLE_RAW.store(0, Ordering::SeqCst);
         report_service_status(status_handle, SERVICE_STOPPED, NO_ERROR.0, 0);
         info!("{VELA_SERVICE_NAME} stopped cleanly");
@@ -1870,6 +2004,16 @@ mod tests {
     #[test]
     fn non_windows_is_not_running_as_system() {
         assert!(!is_running_as_system());
+        assert_eq!(
+            query_service_scm_status(),
+            crate::health::ScmServiceStatus::Unsupported
+        );
+    }
+
+    #[test]
+    fn finite_service_recovery_delays_restart_twice_then_stop() {
+        assert_eq!(service_recovery_delays_ms(), [5_000, 30_000, 0]);
+        assert_eq!(SERVICE_RECOVERY_RESET_PERIOD_SECS, 86_400);
     }
 
     #[test]

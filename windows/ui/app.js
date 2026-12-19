@@ -18,6 +18,8 @@
   const MTT_VDD_RELEASES_URL =
     "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
   const SUDOVDA_RELEASES_URL = "https://github.com/SudoMaker/SudoVDA/releases";
+  const ADB_PLATFORM_TOOLS_URL =
+    "https://developer.android.com/tools/releases/platform-tools";
   const ALLOWED_VDD_GUIDE_URLS = new Set([MTT_VDD_RELEASES_URL, SUDOVDA_RELEASES_URL]);
 
   function resolveSafeVddGuideUrl(candidate) {
@@ -437,6 +439,203 @@
     toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
   }
 
+  function renderSystemHealth(s, zh) {
+    const card = document.getElementById("system-health-card");
+    const svcBadge = document.getElementById("service-health-badge");
+    const usbBadge = document.getElementById("usb-health-badge");
+    const svcHint = document.getElementById("service-health-hint");
+    const usbHint = document.getElementById("usb-health-hint");
+    const btnAdbGuide = document.getElementById("btn-adb-guide");
+    const h = (s && typeof s.health === "object" && s.health) ? s.health : null;
+    if (!h) {
+      return;
+    }
+    const svc = h.service || {};
+    const usb = h.usb || {};
+    const svcState = String(svc.state || "unknown");
+    const usbState = String(usb.state || "no-device");
+    if (card) {
+      card.setAttribute("data-service-state", svcState);
+      card.setAttribute("data-usb-state", usbState);
+    }
+
+    if (svcBadge && svcHint) {
+      const svcMap = {
+        "service-ready": {
+          cls: "badge green",
+          zh: "后台服务就绪",
+          en: "Service Ready",
+          zhHint: "SCM 服务运行中，当前会话心跳、监听与版本均已核验。",
+          enHint: "SCM running with verified session heartbeat, listener, and version match.",
+        },
+        "desktop-mode": {
+          cls: "badge",
+          zh: "桌面模式就绪",
+          en: "Desktop Mode",
+          zhHint: "正在交互桌面进程直接提供服务（非后台服务模式）。",
+          enHint: "Hosted directly in the interactive desktop process.",
+        },
+        "starting": {
+          cls: "badge amber",
+          zh: "启动中",
+          en: "Starting",
+          zhHint: "后台服务正在启动或等待会话代理就绪。",
+          enHint: "Background service is starting or awaiting session agent.",
+        },
+        "stopped": {
+          cls: "badge amber",
+          zh: "服务已停止",
+          en: "Stopped",
+          zhHint: "SCM 显示服务已停止，旧连接与配对二维码已清除。",
+          enHint: "SCM reports service stopped; stale session and QR have been cleared.",
+        },
+        "not-installed": {
+          cls: "badge subtle",
+          zh: "未安装服务",
+          en: "Not Installed",
+          zhHint: "未检测到 VelaHostService Windows 服务。",
+          enHint: "VelaHostService is not installed.",
+        },
+        "access-denied": {
+          cls: "badge amber",
+          zh: "权限受限",
+          en: "Access Denied",
+          zhHint: "最小权限 SCM 查询被拒绝，无法确认服务状态。",
+          enHint: "Least-privilege SCM query denied; service status cannot be confirmed.",
+        },
+        "stale": {
+          cls: "badge amber",
+          zh: "服务失联",
+          en: "Stale",
+          zhHint: "服务心跳缺失、超时或时间戳异常，旧配对信息已失效。",
+          enHint: "Service heartbeat missing, expired, or invalid; stale pairing cleared.",
+        },
+        "session-mismatch": {
+          cls: "badge amber",
+          zh: "会话不匹配",
+          en: "Session Mismatch",
+          zhHint: "服务代理实例或交互会话与当前桌面不匹配。",
+          enHint: "Agent instance or interactive session does not match this desktop.",
+        },
+        "upgrade-required": {
+          cls: "badge amber",
+          zh: "需升级/重启",
+          en: "Upgrade Required",
+          zhHint: "桌面端与后台服务/代理版本或状态格式不一致，请重启或升级。",
+          enHint: "Version/build mismatch or legacy service state schema detected.",
+        },
+        "unknown": {
+          cls: "badge subtle",
+          zh: "状态未知",
+          en: "Unknown",
+          zhHint: "尚未确认后台服务状态。",
+          enHint: "Background service status is not yet confirmed.",
+        },
+      };
+      const row = svcMap[svcState] || svcMap.unknown;
+      svcBadge.className = row.cls;
+      svcBadge.textContent = zh ? row.zh : row.en;
+      svcHint.textContent = zh ? row.zhHint : row.enHint;
+    }
+
+    if (usbBadge && usbHint) {
+      const usbMap = {
+        "wired-streaming": {
+          cls: "badge green",
+          zh: "USB-C 有线传输",
+          en: "USB-C Wired Streaming",
+          zhHint: "已确认桥接来源、Hello 握手与有效协议数据，当前为 USB-C 有线传输。",
+          enHint: "Verified bridge provenance, Hello handshake, and active protocol data over USB-C.",
+        },
+        "path-unconfirmed": {
+          cls: "badge amber",
+          zh: "路径待确认",
+          en: "Path Unconfirmed",
+          zhHint: "会话已连接，但尚未同时确认桥接来源、Hello 完成与有效协议数据。",
+          enHint: "Session connected, awaiting verified bridge provenance, Hello, and protocol data.",
+        },
+        "handshake": {
+          cls: "badge",
+          zh: "USB 握手中",
+          en: "USB Handshake",
+          zhHint: "已检测到桥接连接，正在等待 Hello 握手完成。",
+          enHint: "Bridge connection detected; awaiting Hello handshake completion.",
+        },
+        "bridge-ready": {
+          cls: "badge green",
+          zh: "USB 桥接就绪",
+          en: "USB Bridge Ready",
+          zhHint: "reverse --list 映射与 TCP 桥接端口均已就绪，尚未开始有线会话。",
+          enHint: "reverse --list mapping and TCP bridge port are ready; waiting for session.",
+        },
+        "mapping-verified": {
+          cls: "badge",
+          zh: "映射已核验",
+          en: "Mapping Verified",
+          zhHint: "已通过 reverse --list 核验端口映射，等待确认 TCP 桥接监听。",
+          enHint: "reverse --list verified mapping; awaiting TCP bridge listener confirmation.",
+        },
+        "mapping-pending": {
+          cls: "badge amber",
+          zh: "等待端口映射",
+          en: "Mapping Pending",
+          zhHint: "已检测到 USB 设备，正在建立或复核 adb reverse 映射。",
+          enHint: "USB device attached; establishing or verifying adb reverse mapping.",
+        },
+        "unauthorized": {
+          cls: "badge amber",
+          zh: "未授权调试",
+          en: "Unauthorized",
+          zhHint: "请在 Android 设备上允许 USB 调试授权。",
+          enHint: "Accept the USB debugging authorization prompt on your Android device.",
+        },
+        "offline": {
+          cls: "badge amber",
+          zh: "设备离线",
+          en: "Offline",
+          zhHint: "USB 设备处于 offline 状态，请重插数据线或重新开关 USB 调试。",
+          enHint: "USB device is offline; replug the cable or toggle USB debugging.",
+        },
+        "disconnected": {
+          cls: "badge subtle",
+          zh: "USB 已断开",
+          en: "USB Disconnected",
+          zhHint: "USB 设备已拔出，有线传输状态已立即撤销。",
+          enHint: "USB device unplugged; wired status revoked immediately.",
+        },
+        "network": {
+          cls: "badge",
+          zh: "网络直连/中继",
+          en: "Network Path",
+          zhHint: "当前会话经由局域网、Tailscale 或 P2P 网络传输。",
+          enHint: "Active session is flowing over LAN, Tailscale, or P2P network.",
+        },
+        "missing-tool": {
+          cls: "badge amber",
+          zh: "未检测到 ADB",
+          en: "ADB Missing",
+          zhHint: "未在交互用户环境中找到 adb.exe；可点击下方安装官方 Platform-Tools 后重检。",
+          enHint: "adb.exe not found in interactive user environment; install Platform-Tools and re-check.",
+        },
+        "no-device": {
+          cls: "badge subtle",
+          zh: "未连接 USB",
+          en: "No USB Device",
+          zhHint: "未检测到已连接的物理 USB Android 设备。",
+          enHint: "No physical USB Android device detected.",
+        },
+      };
+      const row = usbMap[usbState] || usbMap["no-device"];
+      usbBadge.className = row.cls;
+      usbBadge.textContent = zh ? row.zh : row.en;
+      usbHint.textContent = zh ? row.zhHint : row.enHint;
+    }
+
+    if (btnAdbGuide) {
+      btnAdbGuide.hidden = usbState !== "missing-tool";
+    }
+  }
+
   function renderState(s) {
     currentState = s;
     applyLocale();
@@ -453,8 +652,12 @@
     if (hostBadge) hostBadge.textContent = s.host_name || "Windows PC";
 
     const qrBox = document.getElementById("qr-container");
-    if (qrBox && s.qr_svg) {
-      qrBox.innerHTML = s.qr_svg;
+    if (qrBox) {
+      qrBox.innerHTML = s.qr_svg ? s.qr_svg : "";
+    }
+    const btnCopyQr = document.getElementById("btn-copy-qr");
+    if (btnCopyQr) {
+      btnCopyQr.disabled = s.can_copy_pairing === false || !s.pairing_json;
     }
 
     // QR Privacy Shield: once >= 1 device has paired, auto-shield the QR & plaintext pairing_token
@@ -668,10 +871,24 @@
           : "Background Service · Lock & UAC Ready";
       } else {
         svcPill.className = "service-meta";
-        svcPill.textContent = zh ? "桌面模式" : "Desktop Mode";
+        const svcState = s.health && s.health.service && s.health.service.state;
+        if (svcState === "stopped") {
+          svcPill.textContent = zh ? "后台服务已停止" : "Service Stopped";
+        } else if (svcState === "stale") {
+          svcPill.textContent = zh ? "后台服务失联" : "Service Stale";
+        } else if (svcState === "upgrade-required") {
+          svcPill.textContent = zh ? "服务需升级/重启" : "Upgrade Required";
+        } else if (svcState === "access-denied") {
+          svcPill.textContent = zh ? "服务状态受限" : "Service Access Denied";
+        } else if (svcState === "session-mismatch") {
+          svcPill.textContent = zh ? "服务会话不匹配" : "Session Mismatch";
+        } else {
+          svcPill.textContent = zh ? "桌面模式" : "Desktop Mode";
+        }
       }
     }
 
+    renderSystemHealth(s, zh);
     renderVddHealth(s, zh);
 
     const vigemBadge = document.getElementById("vigem-badge");
@@ -1173,6 +1390,18 @@
   document.getElementById("btn-refresh-display").addEventListener("click", () => {
     requestVddRefresh();
   });
+  const btnRefreshUsb = document.getElementById("btn-refresh-usb");
+  if (btnRefreshUsb) {
+    btnRefreshUsb.addEventListener("click", () => {
+      postToHost({ type: "refresh_usb" });
+    });
+  }
+  const btnAdbGuide = document.getElementById("btn-adb-guide");
+  if (btnAdbGuide) {
+    btnAdbGuide.addEventListener("click", () => {
+      postToHost({ type: "open_external_url", url: ADB_PLATFORM_TOOLS_URL });
+    });
+  }
   document.getElementById("btn-vdd-guide").addEventListener("click", () => {
     const url = resolveSafeVddGuideUrl(currentState && currentState.virtual_display_guide_url);
     vddGuidePendingRecheck = true;

@@ -12,6 +12,7 @@ pub mod cursor;
 pub mod diag_log;
 pub mod display;
 pub mod gamepad;
+pub mod health;
 pub mod input;
 pub mod keymap;
 pub mod lock_screen;
