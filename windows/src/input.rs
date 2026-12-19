@@ -7,10 +7,10 @@ use crate::keymap::{
     translate_key_chord, translate_key_chord_with_mode, vk,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use vela_protocol::{FastInputOp, FastInputPacket, InputEvent, MouseButton, ScrollPhase};
 
 /// One low-level Win32 keyboard transition emitted by `KeyboardStateTracker`.
@@ -375,6 +375,10 @@ pub fn set_key_translation_mode(mode: KeyTranslationMode) {
     }
 }
 
+/// Callback invoked after synthetic pointer input resolves a target screen pixel and optional
+/// causal `FastInputPacket.aux` sequence number (`0` for non-fast control events).
+pub type PointerMoveCallback = Arc<dyn Fn(Option<(i32, i32)>, u16) + Send + Sync + 'static>;
+
 enum InputWorkerCmd {
     Input {
         event: InputEvent,
@@ -384,6 +388,8 @@ enum InputWorkerCmd {
         pkt: FastInputPacket,
         monitor_bounds: (i32, i32, i32, i32),
     },
+    SetPointerMoveCallback(Option<PointerMoveCallback>),
+    ResetVirtualCursor,
     SwitchSpace(i8),
     PinchZoom(f32),
     ClipboardText(String),
@@ -401,7 +407,7 @@ enum InputWorkerCmd {
 pub struct Win32InputWorker {
     tx: mpsc::Sender<InputWorkerCmd>,
     pending_fast_moves: Arc<AtomicUsize>,
-    join_handle: std::sync::Mutex<Option<JoinHandle<()>>>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Win32InputWorker {
@@ -414,13 +420,24 @@ impl Win32InputWorker {
         let handle = std::thread::Builder::new()
             .name("vela-win-input".to_string())
             .spawn(move || {
+                let mut pointer_cb: Option<PointerMoveCallback> = None;
+                let mut virtual_cursor = VirtualCursorState::new();
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         InputWorkerCmd::Input {
                             event,
                             monitor_bounds,
                         } => {
-                            dispatch_input_event(&event, monitor_bounds);
+                            let target_px = dispatch_input_event_with_cursor(
+                                &event,
+                                monitor_bounds,
+                                &mut virtual_cursor,
+                            );
+                            if let Some(ref cb) = pointer_cb
+                                && target_px.is_some()
+                            {
+                                cb(target_px, 0);
+                            }
                         }
                         InputWorkerCmd::FastInput {
                             pkt,
@@ -429,7 +446,28 @@ impl Win32InputWorker {
                             if is_coalescible_fast_packet(&pkt) {
                                 pending_bg.fetch_sub(1, Ordering::Relaxed);
                             }
-                            dispatch_fast_input(&pkt, monitor_bounds);
+                            let target_px = dispatch_fast_input_with_cursor(
+                                &pkt,
+                                monitor_bounds,
+                                &mut virtual_cursor,
+                            );
+                            if let Some(ref cb) = pointer_cb
+                                && matches!(
+                                    pkt.op_kind(),
+                                    Ok(FastInputOp::PointerMove
+                                        | FastInputOp::PointerDelta
+                                        | FastInputOp::Stylus)
+                                )
+                            {
+                                cb(target_px, pkt.aux);
+                            }
+                        }
+                        InputWorkerCmd::SetPointerMoveCallback(cb) => {
+                            pointer_cb = cb;
+                        }
+                        InputWorkerCmd::ResetVirtualCursor => {
+                            virtual_cursor.reset();
+                            reset_global_virtual_cursor();
                         }
                         InputWorkerCmd::SwitchSpace(direction) => {
                             dispatch_switch_space(direction);
@@ -460,6 +498,8 @@ impl Win32InputWorker {
                         InputWorkerCmd::Shutdown => break,
                     }
                 }
+                virtual_cursor.reset();
+                reset_global_virtual_cursor();
                 release_all_held_keys();
             })
             .ok();
@@ -467,8 +507,18 @@ impl Win32InputWorker {
         Self {
             tx,
             pending_fast_moves,
-            join_handle: std::sync::Mutex::new(handle),
+            join_handle: Mutex::new(handle),
         }
+    }
+
+    /// Registers a callback fired immediately after synthetic pointer motion is resolved/sent.
+    pub fn set_pointer_move_callback(&self, cb: Option<PointerMoveCallback>) {
+        let _ = self.tx.send(InputWorkerCmd::SetPointerMoveCallback(cb));
+    }
+
+    /// Clears the cached floating-point virtual cursor position (e.g. on display switch or session stop).
+    pub fn reset_virtual_cursor(&self) {
+        let _ = self.tx.send(InputWorkerCmd::ResetVirtualCursor);
     }
 
     pub fn send_input(&self, event: InputEvent, monitor_bounds: (i32, i32, i32, i32)) {
@@ -606,6 +656,206 @@ pub fn is_point_in_monitor(pt: (i32, i32), monitor_bounds: (i32, i32, i32, i32))
         && pt.0 < ml.saturating_add(mw)
         && pt.1 >= mt
         && pt.1 < mt.saturating_add(mh)
+}
+
+/// Grace window during which `VirtualCursorState` trusts its cached floating-point cursor
+/// coordinate over lagging asynchronous `GetCursorPos()` readbacks (matching macOS `InputAndAXEngine`).
+pub const SYNTHETIC_CURSOR_GRACE: Duration = Duration::from_millis(60);
+
+/// Converts normalized `[0.0, 1.0]` coordinates inside `monitor_bounds` `(left, top, width, height)`
+/// into floating-point desktop pixel coordinates matching `map_norm_to_virtual_desktop`.
+#[inline]
+pub fn norm_to_abs_f64(
+    x_norm: f32,
+    y_norm: f32,
+    monitor_bounds: (i32, i32, i32, i32),
+) -> (f64, f64) {
+    let (ml, mt, mw, mh) = monitor_bounds;
+    let abs_x = f64::from(ml) + f64::from(x_norm.clamp(0.0, 1.0)) * f64::from(mw.max(1) - 1);
+    let abs_y = f64::from(mt) + f64::from(y_norm.clamp(0.0, 1.0)) * f64::from(mh.max(1) - 1);
+    (abs_x, abs_y)
+}
+
+/// Floating-point virtual cursor cache mirroring macOS `InputAndAXEngine.virtualCursorPos`.
+///
+/// Accumulates sub-pixel relative trackpad deltas in `f64` so slow deceleration tails never stall
+/// at `dx.round() == 0`, and prevents asynchronous Win32 `SendInput` latency from letting stale
+/// `GetCursorPos()` samples swallow rapid consecutive deltas.
+/// Automatically re-syncs to `live_pos` once `SYNTHETIC_CURSOR_GRACE` expires (preserving real
+/// physical mouse movement), on `sync_absolute`, on monitor bounds change, or on `reset`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VirtualCursorState {
+    pos: Option<(f64, f64)>,
+    last_sent_px: Option<(i32, i32)>,
+    last_bounds: Option<(i32, i32, i32, i32)>,
+    last_synthetic_write: Option<Instant>,
+}
+
+impl VirtualCursorState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Invalidates cached cursor state (e.g. session disconnect or display switch).
+    pub fn reset(&mut self) {
+        self.pos = None;
+        self.last_sent_px = None;
+        self.last_bounds = None;
+        self.last_synthetic_write = None;
+    }
+
+    /// Current cached sub-pixel position, if populated.
+    pub fn cached_pos(&self) -> Option<(f64, f64)> {
+        self.pos
+    }
+
+    fn clamp_to_bounds(x: f64, y: f64, monitor_bounds: (i32, i32, i32, i32)) -> (f64, f64) {
+        let (ml, mt, mw, mh) = monitor_bounds;
+        let w = mw.max(1);
+        let h = mh.max(1);
+        let max_x = ml.saturating_add(w - 1) as f64;
+        let max_y = mt.saturating_add(h - 1) as f64;
+        let cx = if x.is_finite() {
+            x.clamp(ml as f64, max_x)
+        } else {
+            ml.saturating_add(w / 2) as f64
+        };
+        let cy = if y.is_finite() {
+            y.clamp(mt as f64, max_y)
+        } else {
+            mt.saturating_add(h / 2) as f64
+        };
+        (cx, cy)
+    }
+
+    fn is_synthetic_fresh(&self, monitor_bounds: (i32, i32, i32, i32), now: Instant) -> bool {
+        if self.last_bounds != Some(monitor_bounds) {
+            return false;
+        }
+        let Some(pos) = self.pos else {
+            return false;
+        };
+        let px = (pos.0.round() as i32, pos.1.round() as i32);
+        if !is_point_in_monitor(px, monitor_bounds) {
+            return false;
+        }
+        self.last_synthetic_write
+            .is_some_and(|t| now >= t && now.duration_since(t) < SYNTHETIC_CURSOR_GRACE)
+    }
+
+    /// Returns `true` when the cache holds a fresh in-bounds synthetic coordinate for `monitor_bounds`.
+    pub fn has_fresh_in_bounds(&self, monitor_bounds: (i32, i32, i32, i32), now: Instant) -> bool {
+        self.is_synthetic_fresh(monitor_bounds, now)
+    }
+
+    /// Synchronizes the cached cursor position after an absolute pointer move, click, tap, or stylus event.
+    pub fn sync_absolute(
+        &mut self,
+        abs_x: f64,
+        abs_y: f64,
+        monitor_bounds: (i32, i32, i32, i32),
+        now: Instant,
+    ) -> (i32, i32) {
+        let (cx, cy) = Self::clamp_to_bounds(abs_x, abs_y, monitor_bounds);
+        let px = (cx.round() as i32, cy.round() as i32);
+        self.pos = Some((cx, cy));
+        self.last_sent_px = Some(px);
+        self.last_bounds = Some(monitor_bounds);
+        self.last_synthetic_write = Some(now);
+        px
+    }
+
+    /// Resolves the effective floating-point starting point for a relative delta update.
+    pub fn resolve_effective_point(
+        &self,
+        live_pos: Option<(i32, i32)>,
+        monitor_bounds: (i32, i32, i32, i32),
+        now: Instant,
+    ) -> (f64, f64) {
+        let (ml, mt, mw, mh) = monitor_bounds;
+        let w = mw.max(1);
+        let h = mh.max(1);
+        let bounds_match = self.last_bounds == Some(monitor_bounds);
+        let cached_in_bounds = bounds_match
+            && self.pos.is_some_and(|p| {
+                is_point_in_monitor((p.0.round() as i32, p.1.round() as i32), monitor_bounds)
+            });
+        if let Some(live) = live_pos
+            && is_point_in_monitor(live, monitor_bounds)
+        {
+            let synthetic_fresh = cached_in_bounds
+                && self
+                    .last_synthetic_write
+                    .is_some_and(|t| now >= t && now.duration_since(t) < SYNTHETIC_CURSOR_GRACE);
+            if !synthetic_fresh {
+                return (f64::from(live.0), f64::from(live.1));
+            }
+        }
+        if cached_in_bounds && let Some(pos) = self.pos {
+            return pos;
+        }
+        (
+            f64::from(ml.saturating_add(w / 2)),
+            f64::from(mt.saturating_add(h / 2)),
+        )
+    }
+
+    /// Accumulates a relative trackpad delta `(dx, dy)` in `f64` inside `monitor_bounds`.
+    /// Returns `(target_screen_px, should_send_input)`.
+    pub fn apply_delta(
+        &mut self,
+        live_pos: Option<(i32, i32)>,
+        dx: f32,
+        dy: f32,
+        monitor_bounds: (i32, i32, i32, i32),
+        now: Instant,
+    ) -> ((i32, i32), bool) {
+        let synthetic_fresh = self.is_synthetic_fresh(monitor_bounds, now);
+        let live_inside = live_pos.is_some_and(|p| is_point_in_monitor(p, monitor_bounds));
+        let prev_sent_px = if synthetic_fresh {
+            self.last_sent_px
+        } else {
+            None
+        };
+        let (base_x, base_y) = self.resolve_effective_point(live_pos, monitor_bounds, now);
+
+        let step_x = if dx.is_finite() {
+            f64::from(dx.clamp(-100_000.0, 100_000.0))
+        } else {
+            0.0
+        };
+        let step_y = if dy.is_finite() {
+            f64::from(dy.clamp(-100_000.0, 100_000.0))
+        } else {
+            0.0
+        };
+
+        let (nx_f, ny_f) = Self::clamp_to_bounds(base_x + step_x, base_y + step_y, monitor_bounds);
+        let target_px = (nx_f.round() as i32, ny_f.round() as i32);
+
+        let should_send = if synthetic_fresh {
+            prev_sent_px != Some(target_px)
+        } else {
+            !live_inside || live_pos != Some(target_px)
+        };
+
+        if step_x != 0.0
+            || step_y != 0.0
+            || !live_inside
+            || self.last_bounds != Some(monitor_bounds)
+        {
+            self.pos = Some((nx_f, ny_f));
+            self.last_bounds = Some(monitor_bounds);
+            self.last_synthetic_write = Some(now);
+            if should_send {
+                self.last_sent_px = Some(target_px);
+            } else if prev_sent_px.is_none() && live_inside {
+                self.last_sent_px = live_pos;
+            }
+        }
+
+        (target_px, should_send)
+    }
 }
 
 /// Applies a relative trackpad delta `(dx, dy)` while clamping strictly inside `monitor_bounds`
@@ -1158,52 +1408,106 @@ pub fn current_cursor_screen_pos() -> Option<(i32, i32)> {
     }
 }
 
+/// Resets the process-global Win32 virtual cursor cache (no-op on non-Windows).
+pub fn reset_global_virtual_cursor() {
+    #[cfg(windows)]
+    {
+        windows_impl::reset_virtual_cursor_win32();
+    }
+}
+
 /// Dispatches one Vela `InputEvent` using Win32 `SendInput` (no-op on non-Windows).
 /// Intercepts `Ctrl+Alt+Del` SAS chords on `down == true` via `lock_screen::trigger_secure_attention_sequence`.
 pub fn dispatch_input_event(event: &InputEvent, monitor_bounds: (i32, i32, i32, i32)) {
+    let mut local_cursor = VirtualCursorState::new();
+    let _ = dispatch_input_event_with_cursor(event, monitor_bounds, &mut local_cursor);
+}
+
+/// Dispatches one Vela `InputEvent` while maintaining `virtual_cursor` and returning the resolved
+/// target desktop pixel coordinate for pointer-moving events.
+pub fn dispatch_input_event_with_cursor(
+    event: &InputEvent,
+    monitor_bounds: (i32, i32, i32, i32),
+    virtual_cursor: &mut VirtualCursorState,
+) -> Option<(i32, i32)> {
     if let Some(down) = intercept_sas_key(event) {
         if down && let Err(err) = crate::lock_screen::trigger_secure_attention_sequence() {
             tracing::warn!("Windows SendSAS trigger failed: {err:#}");
         }
-        return;
+        return None;
     }
     #[cfg(windows)]
     {
-        windows_impl::dispatch_win32(event, monitor_bounds);
+        let _ = virtual_cursor;
+        windows_impl::dispatch_win32(event, monitor_bounds)
     }
     #[cfg(not(windows))]
     {
-        let _ = (event, monitor_bounds);
+        let now = Instant::now();
+        match event {
+            InputEvent::PointerMove { x_norm, y_norm } => {
+                let (ax, ay) = norm_to_abs_f64(*x_norm, *y_norm, monitor_bounds);
+                Some(virtual_cursor.sync_absolute(ax, ay, monitor_bounds, now))
+            }
+            InputEvent::PointerDelta { dx, dy } => {
+                let (pt, _) = virtual_cursor.apply_delta(None, *dx, *dy, monitor_bounds, now);
+                Some(pt)
+            }
+            InputEvent::PointerButton {
+                x_norm,
+                y_norm,
+                use_current_pos,
+                ..
+            } if !use_current_pos => {
+                let (ax, ay) = norm_to_abs_f64(*x_norm, *y_norm, monitor_bounds);
+                Some(virtual_cursor.sync_absolute(ax, ay, monitor_bounds, now))
+            }
+            InputEvent::SemanticTap { x_norm, y_norm }
+            | InputEvent::ConfirmFocusBorrow { x_norm, y_norm, .. } => {
+                let (ax, ay) = norm_to_abs_f64(*x_norm, *y_norm, monitor_bounds);
+                Some(virtual_cursor.sync_absolute(ax, ay, monitor_bounds, now))
+            }
+            _ => None,
+        }
     }
 }
 
 /// Dispatches one 24-byte binary `FastInputPacket` (`UniStreamKind::FastInput = 0x05`) directly
 /// to Win32 `SendInput` or native Win32 Pen `InjectSyntheticPointerInput`.
 pub fn dispatch_fast_input(pkt: &FastInputPacket, monitor_bounds: (i32, i32, i32, i32)) {
+    let mut local_cursor = VirtualCursorState::new();
+    let _ = dispatch_fast_input_with_cursor(pkt, monitor_bounds, &mut local_cursor);
+}
+
+/// Dispatches one 24-byte binary `FastInputPacket` while maintaining `virtual_cursor` and
+/// returning the resolved target desktop pixel coordinate for pointer/stylus packets.
+pub fn dispatch_fast_input_with_cursor(
+    pkt: &FastInputPacket,
+    monitor_bounds: (i32, i32, i32, i32),
+    virtual_cursor: &mut VirtualCursorState,
+) -> Option<(i32, i32)> {
     let Ok(op) = pkt.op_kind() else {
-        return;
+        return None;
     };
     match op {
-        FastInputOp::PointerMove => {
-            dispatch_input_event(
-                &InputEvent::PointerMove {
-                    x_norm: pkt.f0,
-                    y_norm: pkt.f1,
-                },
-                monitor_bounds,
-            );
-        }
-        FastInputOp::PointerDelta => {
-            dispatch_input_event(
-                &InputEvent::PointerDelta {
-                    dx: pkt.f0,
-                    dy: pkt.f1,
-                },
-                monitor_bounds,
-            );
-        }
+        FastInputOp::PointerMove => dispatch_input_event_with_cursor(
+            &InputEvent::PointerMove {
+                x_norm: pkt.f0,
+                y_norm: pkt.f1,
+            },
+            monitor_bounds,
+            virtual_cursor,
+        ),
+        FastInputOp::PointerDelta => dispatch_input_event_with_cursor(
+            &InputEvent::PointerDelta {
+                dx: pkt.f0,
+                dy: pkt.f1,
+            },
+            monitor_bounds,
+            virtual_cursor,
+        ),
         FastInputOp::Scroll => {
-            dispatch_input_event(
+            let _ = dispatch_input_event_with_cursor(
                 &InputEvent::Scroll {
                     x_norm: pkt.f0,
                     y_norm: pkt.f1,
@@ -1212,22 +1516,32 @@ pub fn dispatch_fast_input(pkt: &FastInputPacket, monitor_bounds: (i32, i32, i32
                     phase: ScrollPhase::Changed,
                 },
                 monitor_bounds,
+                virtual_cursor,
             );
+            None
         }
         FastInputOp::Stylus => {
             #[cfg(windows)]
             {
-                windows_impl::dispatch_stylus_win32(pkt, monitor_bounds);
+                let _ = virtual_cursor;
+                windows_impl::dispatch_stylus_win32(pkt, monitor_bounds)
             }
             #[cfg(not(windows))]
             {
-                let _ = map_stylus_to_pen_params(pkt, monitor_bounds);
+                let p = map_stylus_to_pen_params(pkt, monitor_bounds);
+                Some(virtual_cursor.sync_absolute(
+                    f64::from(p.screen_x),
+                    f64::from(p.screen_y),
+                    monitor_bounds,
+                    Instant::now(),
+                ))
             }
         }
         FastInputOp::GamepadState => {
             // Gamepad snapshots are routed directly to `GamepadManager` by `HostPlatform::inject_fast_input`
             // and are never coalesced with pointer moves; decode defensively if invoked via fallback.
             let _ = vela_protocol::GamepadState::from_fast_packet(pkt);
+            None
         }
     }
 }
@@ -1283,14 +1597,15 @@ mod windows_impl {
     use super::{
         HeldPointerStateTracker, KeyAction, KeyboardStateTracker, PointerReleaseAction,
         TerminalPasteShortcut, TextCommitPlan, UnlockCharPlan, UnlockInjectionOp,
-        apply_clamped_delta_in_monitor, encode_unicode_units, is_point_in_monitor,
-        map_norm_to_virtual_desktop, map_screen_px_to_virtual_desktop, map_stylus_to_pen_params,
-        plan_text_commit, run_winlogon_unlock_sequence, should_restore_clipboard_seq,
+        VirtualCursorState, apply_clamped_delta_in_monitor, encode_unicode_units,
+        is_point_in_monitor, map_norm_to_virtual_desktop, map_screen_px_to_virtual_desktop,
+        map_stylus_to_pen_params, norm_to_abs_f64, plan_text_commit, run_winlogon_unlock_sequence,
+        should_restore_clipboard_seq,
     };
     use crate::keymap::{TranslatedKeyChord, is_extended_vk, vk};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Mutex, OnceLock};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use vela_protocol::{FastInputPacket, InputEvent, MouseButton};
     use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, POINT};
     use windows::Win32::System::DataExchange::{
@@ -1352,6 +1667,18 @@ mod windows_impl {
 
     fn keyboard_state() -> &'static Mutex<KeyboardStateTracker> {
         KEYBOARD_STATE.get_or_init(|| Mutex::new(KeyboardStateTracker::new()))
+    }
+
+    static VIRTUAL_CURSOR_STATE: OnceLock<Mutex<VirtualCursorState>> = OnceLock::new();
+
+    fn virtual_cursor_state() -> &'static Mutex<VirtualCursorState> {
+        VIRTUAL_CURSOR_STATE.get_or_init(|| Mutex::new(VirtualCursorState::new()))
+    }
+
+    pub fn reset_virtual_cursor_win32() {
+        if let Ok(mut vc) = virtual_cursor_state().lock() {
+            vc.reset();
+        }
     }
 
     fn send_key_actions(actions: &[KeyAction]) {
@@ -1733,11 +2060,26 @@ mod windows_impl {
         send_inputs(&mod_ups);
     }
 
-    pub fn dispatch_stylus_win32(pkt: &FastInputPacket, monitor_bounds: (i32, i32, i32, i32)) {
+    pub fn dispatch_stylus_win32(
+        pkt: &FastInputPacket,
+        monitor_bounds: (i32, i32, i32, i32),
+    ) -> Option<(i32, i32)> {
         ensure_input_desktop_if_system();
         let params = map_stylus_to_pen_params(pkt, monitor_bounds);
+        let synced_px = virtual_cursor_state()
+            .lock()
+            .ok()
+            .map(|mut vc| {
+                vc.sync_absolute(
+                    f64::from(params.screen_x),
+                    f64::from(params.screen_y),
+                    monitor_bounds,
+                    Instant::now(),
+                )
+            })
+            .unwrap_or((params.screen_x, params.screen_y));
         let Ok(mut state) = pen_state().lock() else {
-            return;
+            return Some(synced_px);
         };
 
         if !state.init_attempted {
@@ -1770,7 +2112,7 @@ mod windows_impl {
             } else if was_in_range {
                 ptr_flags |= POINTER_FLAG_UPDATE;
             } else {
-                return;
+                return Some(synced_px);
             }
 
             let mut pen_flags = PEN_FLAG_NONE;
@@ -1815,7 +2157,7 @@ mod windows_impl {
                 false,
             );
             if ok {
-                return;
+                return Some(synced_px);
             }
         }
 
@@ -1843,6 +2185,7 @@ mod windows_impl {
         );
         drop(state);
         send_inputs(&seq);
+        Some(synced_px)
     }
 
     struct GlobalLockGuard(HGLOBAL);
@@ -2078,9 +2421,19 @@ mod windows_impl {
             });
     }
 
-    pub fn dispatch_win32(event: &InputEvent, monitor_bounds: (i32, i32, i32, i32)) {
+    pub fn dispatch_win32(
+        event: &InputEvent,
+        monitor_bounds: (i32, i32, i32, i32),
+    ) -> Option<(i32, i32)> {
+        let now = Instant::now();
         match event {
             InputEvent::PointerMove { x_norm, y_norm } => {
+                let (abs_x, abs_y) = norm_to_abs_f64(*x_norm, *y_norm, monitor_bounds);
+                let px = virtual_cursor_state()
+                    .lock()
+                    .ok()
+                    .map(|mut vc| vc.sync_absolute(abs_x, abs_y, monitor_bounds, now))
+                    .unwrap_or((abs_x.round() as i32, abs_y.round() as i32));
                 let (vx, vy) = map_norm_to_virtual_desktop(
                     *x_norm,
                     *y_norm,
@@ -2093,12 +2446,20 @@ mod windows_impl {
                     0,
                     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 )]);
+                Some(px)
             }
             InputEvent::PointerDelta { dx, dy } => {
                 let cur = current_cursor_pos();
-                let inside = cur.is_some_and(|p| is_point_in_monitor(p, monitor_bounds));
-                let (nx, ny) = apply_clamped_delta_in_monitor(cur, *dx, *dy, monitor_bounds);
-                if !inside || cur != Some((nx, ny)) {
+                let ((nx, ny), should_send) = virtual_cursor_state()
+                    .lock()
+                    .ok()
+                    .map(|mut vc| vc.apply_delta(cur, *dx, *dy, monitor_bounds, now))
+                    .unwrap_or_else(|| {
+                        let inside = cur.is_some_and(|p| is_point_in_monitor(p, monitor_bounds));
+                        let pt = apply_clamped_delta_in_monitor(cur, *dx, *dy, monitor_bounds);
+                        (pt, !inside || cur != Some(pt))
+                    });
+                if should_send {
                     let (vx, vy) = map_screen_px_to_virtual_desktop(nx, ny, virtual_desktop_rect());
                     send_inputs(&[mouse_input(
                         vx,
@@ -2107,6 +2468,7 @@ mod windows_impl {
                         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     )]);
                 }
+                Some((nx, ny))
             }
             InputEvent::PointerButton {
                 x_norm,
@@ -2116,7 +2478,13 @@ mod windows_impl {
                 use_current_pos,
             } => {
                 let mut seq = Vec::with_capacity(2);
+                let mut target_px = None;
                 if !use_current_pos {
+                    let (abs_x, abs_y) = norm_to_abs_f64(*x_norm, *y_norm, monitor_bounds);
+                    target_px = virtual_cursor_state()
+                        .lock()
+                        .ok()
+                        .map(|mut vc| vc.sync_absolute(abs_x, abs_y, monitor_bounds, now));
                     let (vx, vy) = map_norm_to_virtual_desktop(
                         *x_norm,
                         *y_norm,
@@ -2131,9 +2499,18 @@ mod windows_impl {
                     ));
                 } else {
                     let cur = current_cursor_pos();
-                    if !cur.is_some_and(|p| is_point_in_monitor(p, monitor_bounds)) {
+                    let live_in_bounds =
+                        cur.is_some_and(|p| is_point_in_monitor(p, monitor_bounds));
+                    let fresh_in_bounds = virtual_cursor_state()
+                        .lock()
+                        .ok()
+                        .is_some_and(|vc| vc.has_fresh_in_bounds(monitor_bounds, now));
+                    if !live_in_bounds && !fresh_in_bounds {
                         let (cx, cy) =
                             apply_clamped_delta_in_monitor(None, 0.0, 0.0, monitor_bounds);
+                        target_px = virtual_cursor_state().lock().ok().map(|mut vc| {
+                            vc.sync_absolute(f64::from(cx), f64::from(cy), monitor_bounds, now)
+                        });
                         let (vx, vy) =
                             map_screen_px_to_virtual_desktop(cx, cy, virtual_desktop_rect());
                         seq.push(mouse_input(
@@ -2157,6 +2534,7 @@ mod windows_impl {
                 }
                 seq.push(mouse_input(0, 0, 0, btn_flag));
                 send_inputs(&seq);
+                target_px
             }
             InputEvent::Scroll { dx, dy, .. } => {
                 let mut seq = Vec::with_capacity(2);
@@ -2169,6 +2547,7 @@ mod windows_impl {
                     seq.push(mouse_input(0, 0, h_delta as u32, MOUSEEVENTF_HWHEEL));
                 }
                 send_inputs(&seq);
+                None
             }
             InputEvent::Key {
                 mac_keycode,
@@ -2180,6 +2559,7 @@ mod windows_impl {
                     .map(|mut tracker| tracker.process_key(*mac_keycode, *modifiers, *down))
                     .unwrap_or_default();
                 send_key_actions(&actions);
+                None
             }
             InputEvent::TextCommit {
                 text,
@@ -2204,8 +2584,15 @@ mod windows_impl {
                         paste_with_transient_clipboard_win32(&payload, shortcut);
                     }
                 }
+                None
             }
             InputEvent::SemanticTap { x_norm, y_norm } => {
+                let (abs_x, abs_y) = norm_to_abs_f64(*x_norm, *y_norm, monitor_bounds);
+                let px = virtual_cursor_state()
+                    .lock()
+                    .ok()
+                    .map(|mut vc| vc.sync_absolute(abs_x, abs_y, monitor_bounds, now))
+                    .unwrap_or((abs_x.round() as i32, abs_y.round() as i32));
                 let (vx, vy) = map_norm_to_virtual_desktop(
                     *x_norm,
                     *y_norm,
@@ -2222,12 +2609,19 @@ mod windows_impl {
                     mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN),
                     mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP),
                 ]);
+                Some(px)
             }
             InputEvent::ConfirmFocusBorrow {
                 x_norm,
                 y_norm,
                 button,
             } => {
+                let (abs_x, abs_y) = norm_to_abs_f64(*x_norm, *y_norm, monitor_bounds);
+                let px = virtual_cursor_state()
+                    .lock()
+                    .ok()
+                    .map(|mut vc| vc.sync_absolute(abs_x, abs_y, monitor_bounds, now))
+                    .unwrap_or((abs_x.round() as i32, abs_y.round() as i32));
                 let (vx, vy) = map_norm_to_virtual_desktop(
                     *x_norm,
                     *y_norm,
@@ -2249,6 +2643,7 @@ mod windows_impl {
                     mouse_input(0, 0, 0, down_f),
                     mouse_input(0, 0, 0, up_f),
                 ]);
+                Some(px)
             }
         }
     }
@@ -2492,6 +2887,129 @@ mod tests {
     fn win32_input_worker_spawns_and_joins_cleanly() {
         let worker = Win32InputWorker::spawn();
         worker.release_all_keys();
+        drop(worker);
+    }
+
+    #[test]
+    fn virtual_cursor_accumulates_subpixel_deltas_and_ignores_stale_readback_during_grace() {
+        let bounds = (0, 0, 1920, 1080);
+        let t0 = Instant::now();
+        let mut vc = VirtualCursorState::new();
+
+        // Start from known live cursor at (100, 200).
+        let (pt1, send1) = vc.apply_delta(Some((100, 200)), 0.3, 0.0, bounds, t0);
+        assert_eq!(pt1, (100, 200));
+        assert!(
+            !send1,
+            "sub-0.5px move stays on pixel 100 without redundant SendInput"
+        );
+
+        // Second sub-pixel step crosses 100.5 -> sends 101 even while GetCursorPos still lags at 100!
+        let (pt2, send2) = vc.apply_delta(
+            Some((100, 200)),
+            0.3,
+            0.0,
+            bounds,
+            t0 + Duration::from_millis(8),
+        );
+        assert_eq!(pt2, (101, 200));
+        assert!(send2);
+
+        // 8 more 0.3px steps (total 10 * 0.3 = 3.0px) must land at exactly 103 with zero loss.
+        let mut last_pt = pt2;
+        for i in 2..10u64 {
+            let (pt, _) = vc.apply_delta(
+                Some((100, 200)),
+                0.3,
+                0.0,
+                bounds,
+                t0 + Duration::from_millis(8 * i),
+            );
+            last_pt = pt;
+        }
+        assert_eq!(last_pt, (103, 200));
+
+        // After SYNTHETIC_CURSOR_GRACE expires, genuine external physical mouse movement wins.
+        let (pt_ext, send_ext) = vc.apply_delta(
+            Some((800, 500)),
+            2.0,
+            -3.0,
+            bounds,
+            t0 + Duration::from_millis(200),
+        );
+        assert_eq!(pt_ext, (802, 497));
+        assert!(send_ext);
+    }
+
+    #[test]
+    fn virtual_cursor_resyncs_on_absolute_move_bounds_change_and_reset() {
+        let primary = (0, 0, 1920, 1080);
+        let secondary = (1920, 0, 2560, 1440);
+        let t0 = Instant::now();
+        let mut vc = VirtualCursorState::new();
+
+        // Absolute move primes cache cleanly inside primary monitor.
+        let abs_px = vc.sync_absolute(400.0, 300.0, primary, t0);
+        assert_eq!(abs_px, (400, 300));
+        let (moved, send) = vc.apply_delta(
+            Some((100, 100)),
+            10.4,
+            -5.4,
+            primary,
+            t0 + Duration::from_millis(5),
+        );
+        assert_eq!(moved, (410, 295));
+        assert!(send);
+
+        // Switching monitor bounds immediately invalidates stale primary cache and adopts new monitor live pos.
+        let (switched, _) = vc.apply_delta(
+            Some((2100, 700)),
+            5.0,
+            5.0,
+            secondary,
+            t0 + Duration::from_millis(10),
+        );
+        assert_eq!(switched, (2105, 705));
+
+        // Explicit reset drops cached coordinates so next delta reads live_pos even inside 60ms.
+        vc.reset();
+        assert!(vc.cached_pos().is_none());
+        let (after_reset, _) = vc.apply_delta(
+            Some((2300, 800)),
+            1.0,
+            2.0,
+            secondary,
+            t0 + Duration::from_millis(12),
+        );
+        assert_eq!(after_reset, (2301, 802));
+    }
+
+    #[test]
+    fn win32_input_worker_fires_pointer_move_callback_with_fast_input_seq() {
+        let (tx, rx) = mpsc::channel();
+        let worker = Win32InputWorker::spawn();
+        worker.set_pointer_move_callback(Some(Arc::new(move |pt, seq| {
+            let _ = tx.send((pt, seq));
+        })));
+        let pkt = FastInputPacket {
+            op: FastInputOp::PointerMove as u8,
+            flags: 0,
+            aux: 42,
+            f0: 0.5,
+            f1: 0.25,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        worker.send_fast_input(pkt, (0, 0, 1920, 1080));
+        let (pt, seq) = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("pointer move callback");
+        assert_eq!(seq, 42);
+        #[cfg(not(windows))]
+        assert!(pt.is_some());
+        let _ = pt;
+        worker.reset_virtual_cursor();
         drop(worker);
     }
 
