@@ -6,6 +6,8 @@ on:
     paths:
       - 'site/**'
       - 'docs/brand/**'
+      - 'docs/assets/**'
+      - 'SKILL.md'
       - 'scripts/check-site-and-ui.py'
       - '.github/workflows/pages.yml'
   release:
@@ -41,9 +43,11 @@ jobs:
       - name: Stage site artifact
         run: |
           rm -rf _site
-          mkdir -p _site/assets/brand
+          mkdir -p _site/assets/brand _site/docs/assets
           cp -R site/. _site/
           cp -R docs/brand/. _site/assets/brand/
+          cp -R docs/assets/. _site/docs/assets/
+          cp SKILL.md _site/SKILL.md
           touch _site/.nojekyll
 
       - name: Upload Pages artifact

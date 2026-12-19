@@ -158,56 +158,44 @@ def _parse_swift_color_expr(expr: str) -> str | None:
     return None
 
 
-def _check_site_styles(root: Path, themes: dict, failures: list[str]) -> int:
+def _check_site_styles(root: Path, site_themes: dict, failures: list[str]) -> int:
     path = root / "site/styles.css"
     if not path.is_file():
         failures.append(f"Missing platform CSS file: {path}")
         return 0
     text = _strip_c_comments(path.read_text(encoding="utf-8"))
 
-    light = themes["lightEditorial"]
-    dark = themes["darkEditorial"]
+    light = site_themes["webLight"]
+    dark = site_themes["webDark"]
 
-    light_expected = {
-        "--bg": light["surfaces"]["canvas"],
-        "--bg-alt": light["surfaces"]["canvasAlt"],
-        "--surface": light["surfaces"]["card"],
-        "--well": light["surfaces"]["well"],
-        "--ink": light["inks"]["primary"],
-        "--ink-2": light["inks"]["secondary"],
-        "--ink-3": light["inks"]["muted"],
-        "--accent": light["accent"]["primary"],
-        "--accent-bright": light["accent"]["bright"],
-        "--cta-bg": light["cta"]["bg"],
-        "--cta-hover": light["cta"]["hover"],
-        "--cta-ink": light["cta"]["ink"],
-        "--green": light["semantic"]["success"],
-        "--amber": light["semantic"]["warning"],
-        "--red": light["semantic"]["danger"],
-    }
-    dark_expected = {
-        "--bg": dark["surfaces"]["canvas"],
-        "--bg-alt": dark["surfaces"]["canvasAlt"],
-        "--surface": dark["surfaces"]["card"],
-        "--well": dark["surfaces"]["well"],
-        "--ink": dark["inks"]["primary"],
-        "--ink-2": dark["inks"]["secondary"],
-        "--ink-3": dark["inks"]["muted"],
-        "--accent": dark["accent"]["primary"],
-        "--accent-bright": dark["accent"]["deep"],
-        "--cta-bg": dark["cta"]["bg"],
-        "--cta-hover": dark["cta"]["hover"],
-        "--cta-ink": dark["cta"]["ink"],
-        "--green": dark["semantic"]["success"],
-        "--amber": dark["semantic"]["warning"],
-        "--red": dark["semantic"]["danger"],
-    }
+    def expected_map(theme: dict) -> dict[str, str]:
+        return {
+            "--bg": theme["surfaces"]["canvas"],
+            "--bg-alt": theme["surfaces"]["canvasAlt"],
+            "--surface": theme["surfaces"]["card"],
+            "--well": theme["surfaces"]["well"],
+            "--ink": theme["inks"]["primary"],
+            "--ink-2": theme["inks"]["secondary"],
+            "--ink-3": theme["inks"]["muted"],
+            "--accent": theme["accent"]["primary"],
+            "--cta-bg": theme["cta"]["bg"],
+            "--cta-hover": theme["cta"]["hover"],
+            "--cta-ink": theme["cta"]["ink"],
+            "--win": theme["semantic"]["win"],
+            "--win-text": theme["semantic"]["winText"],
+            "--warn": theme["semantic"]["warn"],
+            "--border": theme["borders"]["subtle"],
+            "--border-strong": theme["borders"]["strong"],
+        }
+
+    light_expected = expected_map(light)
+    dark_expected = expected_map(dark)
 
     checked = 0
     try:
         root_block = _extract_named_block(text, r"(?:^|\n)\s*:root\s*\{")
         checked += _check_expected(
-            failures, "site/styles.css (:root lightEditorial)", _parse_css_vars(root_block), light_expected
+            failures, "site/styles.css (:root webLight)", _parse_css_vars(root_block), light_expected
         )
     except ValueError as exc:
         failures.append(f"site/styles.css: {exc}")
@@ -217,7 +205,7 @@ def _check_site_styles(root: Path, themes: dict, failures: list[str]) -> int:
         media_inner = _extract_named_block(media_block, r'html:not\(\[data-theme="light"\]\)\s*\{')
         checked += _check_expected(
             failures,
-            "site/styles.css (@media dark darkEditorial)",
+            "site/styles.css (@media dark webDark)",
             _parse_css_vars(media_inner),
             dark_expected,
         )
@@ -228,7 +216,7 @@ def _check_site_styles(root: Path, themes: dict, failures: list[str]) -> int:
         explicit_dark = _extract_named_block(text, r'(?:^|\n)\s*html\[data-theme="dark"\]\s*\{')
         checked += _check_expected(
             failures,
-            "site/styles.css (html[data-theme=dark] darkEditorial)",
+            "site/styles.css (html[data-theme=dark] webDark)",
             _parse_css_vars(explicit_dark),
             dark_expected,
         )
@@ -616,21 +604,66 @@ def validate_design_tokens(root: Path) -> tuple[list[str], str]:
                 blended = composite_rgba_over_hex(semantic[soft_key], surfaces["card"])
                 check_pair(f"{theme_name}: semantic.{sem_name} on semantic.{soft_key}/card", fg, blended)
 
-    # 5. Standard integer font weights
+    # 5. Surfire Shared Spec v1 siteThemes contrast validation (webLight & webDark)
+    site_themes = data.get("siteThemes")
+    if not isinstance(site_themes, dict) or not {"webLight", "webDark"}.issubset(site_themes.keys()):
+        failures.append("Missing required siteThemes keys: ['webLight', 'webDark']")
+    else:
+        wl = site_themes["webLight"]
+        wl_surfs = wl["surfaces"]
+        for ink_name in ("primary", "secondary"):
+            for surf_name in ("canvas", "canvasAlt", "card", "well"):
+                check_pair(
+                    f"siteThemes.webLight: ink.{ink_name} on surfaces.{surf_name}",
+                    wl["inks"][ink_name],
+                    wl_surfs[surf_name],
+                )
+        for fg_label, fg_val in (
+            ("ink.muted", wl["inks"]["muted"]),
+            ("semantic.winText", wl["semantic"]["winText"]),
+            ("semantic.warn", wl["semantic"]["warn"]),
+        ):
+            for surf_name in ("canvas", "canvasAlt", "card"):
+                check_pair(f"siteThemes.webLight: {fg_label} on surfaces.{surf_name}", fg_val, wl_surfs[surf_name])
+        for surf_name in ("canvas", "canvasAlt", "card", "well"):
+            check_pair(
+                f"siteThemes.webLight: accent.text on surfaces.{surf_name}",
+                wl["accent"]["text"],
+                wl_surfs[surf_name],
+            )
+
+        wd = site_themes["webDark"]
+        wd_surfs = wd["surfaces"]
+        for fg_label, fg_val in (
+            ("ink.primary", wd["inks"]["primary"]),
+            ("ink.secondary", wd["inks"]["secondary"]),
+            ("ink.muted", wd["inks"]["muted"]),
+            ("accent.primary", wd["accent"]["primary"]),
+            ("semantic.win", wd["semantic"]["win"]),
+            ("semantic.winText", wd["semantic"]["winText"]),
+            ("semantic.warn", wd["semantic"]["warn"]),
+        ):
+            for surf_name in ("canvas", "canvasAlt", "card", "well"):
+                check_pair(f"siteThemes.webDark: {fg_label} on surfaces.{surf_name}", fg_val, wd_surfs[surf_name])
+        check_pair("siteThemes.webDark: cta.ink on cta.bg", wd["cta"]["ink"], wd["cta"]["bg"])
+        check_pair("siteThemes.webDark: cta.ink on cta.hover", wd["cta"]["ink"], wd["cta"]["hover"])
+
+    # 6. Standard integer font weights
     weights = data.get("typography", {}).get("weights", {})
     for w_name, w_val in weights.items():
         if not isinstance(w_val, int) or w_val % 100 != 0:
             failures.append(f"typography.weights.{w_name} ({w_val}) must be a standard multiple of 100")
 
-    # 6. Cross-platform exact hex color & UI contrast guard parity checks
+    # 7. Cross-platform exact hex color & UI contrast guard parity checks
     parity_checked = 0
-    parity_checked += _check_site_styles(root, themes, failures)
+    if isinstance(site_themes, dict) and {"webLight", "webDark"}.issubset(site_themes.keys()):
+        parity_checked += _check_site_styles(root, site_themes, failures)
     parity_checked += _check_windows_styles(root, themes, failures)
     parity_checked += _check_macos_swift(root, themes, failures)
     parity_checked += _check_android_kotlin(root, themes, failures)
 
     summary = (
-        f"[vela] Design tokens valid (v{data['version']}, {len(required_themes)} themes, "
+        f"[vela] Design tokens valid (v{data['version']}, {len(required_themes)} native themes + 2 siteThemes, "
         f"{contrast_checked} WCAG AA >= {MIN_CONTRAST_AA:.1f}:1 pairs + "
         f"{parity_checked} cross-platform parity checks passed)."
     )
@@ -642,62 +675,67 @@ def _write_synthetic_token_repo(root: Path, spec_json_text: str) -> None:
     light = data["themes"]["lightEditorial"]
     dark = data["themes"]["darkEditorial"]
     oled = data["themes"]["sessionOled"]
+    web_light = data["siteThemes"]["webLight"]
+    web_dark = data["siteThemes"]["webDark"]
 
     files = {
         "docs/brand/design-tokens.json": spec_json_text,
         "site/styles.css": f"""
 :root {{
-  --bg: {light["surfaces"]["canvas"]};
-  --bg-alt: {light["surfaces"]["canvasAlt"]};
-  --surface: {light["surfaces"]["card"]};
-  --well: {light["surfaces"]["well"]};
-  --ink: {light["inks"]["primary"]};
-  --ink-2: {light["inks"]["secondary"]};
-  --ink-3: {light["inks"]["muted"]};
-  --accent: {light["accent"]["primary"]};
-  --accent-bright: {light["accent"]["bright"]};
-  --cta-bg: {light["cta"]["bg"]};
-  --cta-hover: {light["cta"]["hover"]};
-  --cta-ink: {light["cta"]["ink"]};
-  --green: {light["semantic"]["success"]};
-  --amber: {light["semantic"]["warning"]};
-  --red: {light["semantic"]["danger"]};
+  --bg: {web_light["surfaces"]["canvas"]};
+  --bg-alt: {web_light["surfaces"]["canvasAlt"]};
+  --surface: {web_light["surfaces"]["card"]};
+  --well: {web_light["surfaces"]["well"]};
+  --ink: {web_light["inks"]["primary"]};
+  --ink-2: {web_light["inks"]["secondary"]};
+  --ink-3: {web_light["inks"]["muted"]};
+  --accent: {web_light["accent"]["primary"]};
+  --cta-bg: {web_light["cta"]["bg"]};
+  --cta-hover: {web_light["cta"]["hover"]};
+  --cta-ink: {web_light["cta"]["ink"]};
+  --win: {web_light["semantic"]["win"]};
+  --win-text: {web_light["semantic"]["winText"]};
+  --warn: {web_light["semantic"]["warn"]};
+  --border: {web_light["borders"]["subtle"]};
+  --border-strong: {web_light["borders"]["strong"]};
 }}
 @media (prefers-color-scheme: dark) {{
   html:not([data-theme="light"]) {{
-    --bg: {dark["surfaces"]["canvas"]};
-    --bg-alt: {dark["surfaces"]["canvasAlt"]};
-    --surface: {dark["surfaces"]["card"]};
-    --well: {dark["surfaces"]["well"]};
-    --ink: {dark["inks"]["primary"]};
-    --ink-2: {dark["inks"]["secondary"]};
-    --ink-3: {dark["inks"]["muted"]};
-    --accent: {dark["accent"]["primary"]};
-    --accent-bright: {dark["accent"]["deep"]};
-    --cta-bg: {dark["cta"]["bg"]};
-    --cta-hover: {dark["cta"]["hover"]};
-    --cta-ink: {dark["cta"]["ink"]};
-    --green: {dark["semantic"]["success"]};
-    --amber: {dark["semantic"]["warning"]};
-    --red: {dark["semantic"]["danger"]};
+    --bg: {web_dark["surfaces"]["canvas"]};
+    --bg-alt: {web_dark["surfaces"]["canvasAlt"]};
+    --surface: {web_dark["surfaces"]["card"]};
+    --well: {web_dark["surfaces"]["well"]};
+    --ink: {web_dark["inks"]["primary"]};
+    --ink-2: {web_dark["inks"]["secondary"]};
+    --ink-3: {web_dark["inks"]["muted"]};
+    --accent: {web_dark["accent"]["primary"]};
+    --cta-bg: {web_dark["cta"]["bg"]};
+    --cta-hover: {web_dark["cta"]["hover"]};
+    --cta-ink: {web_dark["cta"]["ink"]};
+    --win: {web_dark["semantic"]["win"]};
+    --win-text: {web_dark["semantic"]["winText"]};
+    --warn: {web_dark["semantic"]["warn"]};
+    --border: {web_dark["borders"]["subtle"]};
+    --border-strong: {web_dark["borders"]["strong"]};
   }}
 }}
 html[data-theme="dark"] {{
-  --bg: {dark["surfaces"]["canvas"]};
-  --bg-alt: {dark["surfaces"]["canvasAlt"]};
-  --surface: {dark["surfaces"]["card"]};
-  --well: {dark["surfaces"]["well"]};
-  --ink: {dark["inks"]["primary"]};
-  --ink-2: {dark["inks"]["secondary"]};
-  --ink-3: {dark["inks"]["muted"]};
-  --accent: {dark["accent"]["primary"]};
-  --accent-bright: {dark["accent"]["deep"]};
-  --cta-bg: {dark["cta"]["bg"]};
-  --cta-hover: {dark["cta"]["hover"]};
-  --cta-ink: {dark["cta"]["ink"]};
-  --green: {dark["semantic"]["success"]};
-  --amber: {dark["semantic"]["warning"]};
-  --red: {dark["semantic"]["danger"]};
+  --bg: {web_dark["surfaces"]["canvas"]};
+  --bg-alt: {web_dark["surfaces"]["canvasAlt"]};
+  --surface: {web_dark["surfaces"]["card"]};
+  --well: {web_dark["surfaces"]["well"]};
+  --ink: {web_dark["inks"]["primary"]};
+  --ink-2: {web_dark["inks"]["secondary"]};
+  --ink-3: {web_dark["inks"]["muted"]};
+  --accent: {web_dark["accent"]["primary"]};
+  --cta-bg: {web_dark["cta"]["bg"]};
+  --cta-hover: {web_dark["cta"]["hover"]};
+  --cta-ink: {web_dark["cta"]["ink"]};
+  --win: {web_dark["semantic"]["win"]};
+  --win-text: {web_dark["semantic"]["winText"]};
+  --warn: {web_dark["semantic"]["warn"]};
+  --border: {web_dark["borders"]["subtle"]};
+  --border-strong: {web_dark["borders"]["strong"]};
 }}
 """,
         "windows/ui/styles.css": f"""
@@ -819,6 +857,7 @@ def run_self_test() -> None:
     canonical_spec = (repo_root / "docs/brand/design-tokens.json").read_text(encoding="utf-8")
     spec_data = json.loads(canonical_spec)
     light_warning = spec_data["themes"]["lightEditorial"]["semantic"]["warning"]
+    web_light_warn = spec_data["siteThemes"]["webLight"]["semantic"]["warn"]
     dark_well = spec_data["themes"]["darkEditorial"]["surfaces"]["well"]
 
     with tempfile.TemporaryDirectory(prefix="vela-tokens-selftest-") as tmp:
@@ -830,7 +869,7 @@ def run_self_test() -> None:
         mutations = [
             ("docs/brand/design-tokens.json", f'"warning": "{light_warning}"', '"warning": "#C47B29"'),
             ("docs/brand/design-tokens.json", '"ink": "#04161B"', '"ink": "#FFFFFF"'),
-            ("site/styles.css", f"--amber: {light_warning};", "--amber: #C47B29;"),
+            ("site/styles.css", f"--warn: {web_light_warn};", "--warn: #C47B29;"),
             ("windows/ui/styles.css", f"--well-bg: {dark_well.lower()};", "--well-bg: #111111;"),
             ("windows/ui/styles.css", "color: var(--cta-ink);", "color: #ffffff;"),
             ("macos/Sources/VelaHostApp/VelaDesignSystem.swift", "0xF2B645", "0xE09843"),
