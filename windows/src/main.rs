@@ -470,6 +470,12 @@ impl LiveWindowsPlatform {
         vdd: Arc<VirtualDisplayManager>,
         host_clip_tx: broadcast::Sender<String>,
     ) -> Self {
+        let cursor = CursorTrackerController::new();
+        let input_worker = input::Win32InputWorker::spawn();
+        let cursor_notifier = cursor.notifier();
+        input_worker.set_pointer_move_callback(Some(Arc::new(move |pt, seq| {
+            cursor_notifier.notify_pointer_moved(pt, seq);
+        })));
         Self {
             host_name,
             p2p_endpoint_id,
@@ -477,14 +483,14 @@ impl LiveWindowsPlatform {
             prefer_virtual_flag,
             session_target: Arc::new(RwLock::new(SessionDisplayBinding::default())),
             vdd,
-            input_worker: input::Win32InputWorker::spawn(),
+            input_worker,
             windows_mgr: WindowManager::new(),
             active_app_watcher: ActiveAppWatcher::new(),
             focus_prober: Mutex::new(None),
             focus_arbitrator: FocusArbitrator::new(),
             lock_monitor: Mutex::new(None),
             audio: WasapiLoopbackController::new(),
-            cursor: CursorTrackerController::new(),
+            cursor,
             host_clip_tx,
             workspace_profiles: Arc::new(session::WorkspaceProfileStore::load_default()),
             telemetry: {
@@ -580,12 +586,14 @@ impl HostPlatform for LiveWindowsPlatform {
             guard.device_name = device_name;
             guard.is_virtual_override = Some(is_virtual);
         }
+        self.input_worker.reset_virtual_cursor();
     }
 
     fn clear_session_display_target(&self) {
         if let Ok(mut guard) = self.session_target.write() {
             *guard = SessionDisplayBinding::default();
         }
+        self.input_worker.reset_virtual_cursor();
     }
 
     fn clipboard_sync_enabled(&self) -> bool {
@@ -1107,6 +1115,7 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn stop_cursor_tracker(&self) {
         self.cursor.stop();
+        self.input_worker.reset_virtual_cursor();
     }
 
     fn workspace_profile_store(&self) -> Option<Arc<session::WorkspaceProfileStore>> {
