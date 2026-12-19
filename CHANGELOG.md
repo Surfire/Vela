@@ -5,6 +5,35 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0-rc.2] - 2026-12-20
+
+> **Windows 弱网首帧与交互优先改造（4/6 Mbps 保守起步、漫游真正重置 BWE、有界零丢失输入队列与实时弱网遥测）· Windows 鼠标回声/40ms 宽限/停手锚点与亚像素累加 · 安全桌面/混合 DPI/`DisplayLease` 自愈 · 统一服务/USB/VDD 健康状态与 MTT 一键引导 · macOS 通用 Electron/Orca 文本与语音输入防丢字修复（预发布候选版，build 40）**
+
+### 核心更新（简体中文）
+
+- **Windows 弱网首帧稳定性、漫游重置与实时弱网遥测（#50）**
+  - **保守起步与预算预留**：新增纯函数 `initial_video_policy(path, observed_rtt, capabilities)`，基于实时传输来源与 RTT 分类起步码率（已确认 USB `45 Mbps`、已确认本地 LAN `35 Mbps`、WAN 直连默认 `6 Mbps` / 优质 WAN `<=60ms` 最高 `8 Mbps`、Relay/高 RTT/未知 `4 Mbps`），并在 `4–8 Mbps` 区间保留 `96 kbps` 音频与 FEC 预算。
+  - **漫游真正重置 BWE 与纪元围栏**：新增结构化 `PathIdentity` 与递增 `path_epoch`，无需强制重绑 UDP socket 即可完整清空 Stream RTT 窗口/EWMA/cwnd/ceiling 记忆、`rtc_media_action`、GCC 状态与 NACK ring，屏蔽旧 epoch 反馈并在切路径后建立新 GOP IDR；单次 RTT 抖动不误判为漫游。
+  - **有界零丢失输入队列与编码分辨率迟滞**：`Win32InputWorker` 升级为有界可观测队列（上限 `512`），绝对移动保留最新、相对 `PointerDelta` 与 `Scroll(Changed)` 在 `f64` 下等价累加零丢失，按键/鼠标/触控笔/手柄边沿与 `ReleaseAllKeys` 严格保序不跨边沿合并；持续拥塞 `>=2s` 且码率已降时编码长边按当前→`1920`→`1600`→`1280` 逐档下降、连续健康 `>=8s` 逐档恢复（不修改物理屏或 VDD 模式）。
+  - **实时遥测贯通**：`SessionStatusSnapshot` 与 `ServiceRuntimeState` 新增 `#[serde(default)]` 字段（`path_kind` / `transport_mode` / `loss_permille` / `actual_send_kbps` / `adaptation_reason` / `encode_width` / `encode_height`），250ms 采样、约 1s 聚合通过 `send_modify` 发布，UI 无数据时展示 `—`（修复 `rtt_ms || 1` 伪造显示）。
+- **Windows 鼠标跟手度、安全桌面、混合 DPI 与健康状态全面加固（#45, #47, #48, #49）**
+  - **鼠标回声与亚像素累加（#49）**：对齐 macOS 实现因果光标回声、`40ms` 宽限、`0x06` 停手落定锚点与 `f64` 浮点亚像素增量缓存，消除滑动末尾跳动。
+  - **安全桌面与混合 DPI 自愈（#48）**：引入 `DesktopCoordinator`（安全桌面/UAC 确定性控制与捕获隔离）、`DisplayGeometrySnapshot` 混合 DPI 映射及 `DisplayLease` 断连/崩溃 VDD 自愈。
+  - **统一服务与 USB 健康（#47）**：移除硬编码服务就绪假象，基于实时心跳与 `UsbBridgePeerTracker` 同源校验服务/USB 状态并统一呈现在托盘与 UI。
+  - **虚拟屏健康探针与安装器修正（#45）**：新增结构化 `VddHealthSnapshot` 5 态探针与 MTT 虚拟副屏一键引导，并修正安装器驱动引用错配。
+- **macOS 与 Android 文本/语音输入修复（#46）**
+  - 针对 Orca/Electron 等桌面应用将 `TextCommit` 路由至安全瞬态剪贴板以防丢字，并加固 Android 语音胶囊状态保护。
+- **待实机验证说明**：本 RC 已通过全部自动化单元测试、混沌模拟基准与跨平台 CI 门禁；Win11 + Android `5 Mbps / 100ms / 3%` 丢包实机弱网端到端复测与正式版宣发素材将在合入后补齐。
+
+### Highlights (English)
+
+- **Windows Weak-Network First-Frame, Roam BWE Reset & Live Telemetry (#50)**: Added pure `initial_video_policy(path, observed_rtt, capabilities)` using live transport provenance (`45 Mbps` confirmed USB, `35 Mbps` confirmed LAN, `6 Mbps` default WAN / `8 Mbps` good WAN `<=60ms`, `4 Mbps` Relay/high-RTT/unknown) with `96 kbps` audio + FEC headroom in `4–8 Mbps`; added `PathIdentity` + monotonic `path_epoch` full BWE reset without forced socket rebind (stale-epoch feedback ignored, new GOP IDR on path switch); upgraded `Win32InputWorker` to a bounded observable queue (`512` cap) with lossless `f64` `PointerDelta`/`Scroll` coalescing and strict edge barriers; added encoder-only `EncodeResolutionLadder` (`base -> 1920 -> 1600 -> 1280`, `2s` downscale / `8s` upscale hysteresis without touching physical/VDD modes); and wired privacy-safe weak-network telemetry through `ServiceRuntimeState` / `SessionStatusSnapshot` / UI using `send_modify` and honest `—` placeholders (fixing `rtt_ms || 1`).
+- **Windows Cursor Feel, Secure Desktop, Mixed-DPI & Health Reliability (#45, #47, #48, #49)**: Added causal cursor echo, `40ms` grace, `0x06` settle anchor, and `f64` subpixel delta caching (#49); added `DesktopCoordinator`, `DisplayGeometrySnapshot` mixed-DPI mapping, and `DisplayLease` VDD self-healing (#48); replaced hardcoded service-ready status with unified live service/USB health across tray and UI (#47); and added structured 5-state `VddHealthSnapshot` probing with MTT installer guidance (#45).
+- **macOS & Android Input Reliability (#46)**: Routed Orca/Electron `TextCommit` via safe transient clipboard to prevent dropped characters and hardened Android voice capsule guards.
+- **Pending Live Hardware Validation**: All automated unit tests, chaos profiles, and cross-platform CI gates pass; live Win11 + Android `5 Mbps / 100ms / 3%` loss field verification remains pending prior to GA.
+
+---
+
 ## [0.8.0-rc.1] - 2026-12-19
 
 > **`vela-rtc` 弱网自适应实时媒体引擎与跨洲公网实测验证 · 软键盘鼠标防跳动、非输入框防误弹、切后台瞬时恢复与丝滑旋屏过渡 · 开源 Remote Computer Use 底座（`vela` CLI + stdio `vela mcp` + `SKILL.md`）· v0.8 分层开源协议升级（GNU AGPL-3.0-or-later 核心 + MIT 协议/插件层 + 商业双许可）**
