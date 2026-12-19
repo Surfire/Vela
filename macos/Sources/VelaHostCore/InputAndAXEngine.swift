@@ -130,6 +130,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         case blockedByLocalHid
         case abortedFocusChanged
         case ignoredEmpty
+        case failed(reason: String)
 
         /// Returns `true` strictly when text was injected into the target window.
         public var didInject: Bool {
@@ -143,7 +144,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             switch self {
             case .blockedByLocalHid, .abortedFocusChanged:
                 return true
-            case .injected, .ignoredEmpty:
+            case .injected, .ignoredEmpty, .failed:
                 return false
             }
         }
@@ -171,15 +172,98 @@ public final class InputAndAXEngine: @unchecked Sendable {
     internal struct TextInjectionDependencies: Sendable {
         let frontmostApp: @Sendable () -> (pid: pid_t, bundleId: String)
         let queryFocusedAX: @Sendable () -> AXTextFocusSnapshot
-        let dispatchCGEventUnicode: @Sendable (String, pid_t) -> Void
-        let dispatchTransientClipboardPaste: @Sendable (String, pid_t, Bool, pid_t) -> Void
+        let dispatchCGEventUnicode: @Sendable (String, pid_t) -> Bool
+        let dispatchTransientClipboardPaste: @Sendable (String, pid_t, Bool, pid_t) -> TextInjectionResult
+        let isElectronBundle: (@Sendable (pid_t, String) -> Bool)?
+        let diagnosticLogger: (@Sendable (_ level: String, _ message: String) -> Void)?
+
+        init(
+            frontmostApp: @escaping @Sendable () -> (pid: pid_t, bundleId: String),
+            queryFocusedAX: @escaping @Sendable () -> AXTextFocusSnapshot,
+            dispatchCGEventUnicode: @escaping @Sendable (String, pid_t) -> Bool,
+            dispatchTransientClipboardPaste: @escaping @Sendable (String, pid_t, Bool, pid_t) -> TextInjectionResult,
+            isElectronBundle: (@Sendable (pid_t, String) -> Bool)? = nil,
+            diagnosticLogger: (@Sendable (_ level: String, _ message: String) -> Void)? = nil
+        ) {
+            self.frontmostApp = frontmostApp
+            self.queryFocusedAX = queryFocusedAX
+            self.dispatchCGEventUnicode = dispatchCGEventUnicode
+            self.dispatchTransientClipboardPaste = dispatchTransientClipboardPaste
+            self.isElectronBundle = isElectronBundle
+            self.diagnosticLogger = diagnosticLogger
+        }
+    }
+
+    /// Snapshot-preserving coordinator for Tier-3 transient clipboard paste so rapid consecutive
+    /// IME/voice commits never overwrite the user's original clipboard with our own prior paste text,
+    /// external copies always win, and Cmd+V synthesis failures restore immediately.
+    internal final class TransientClipboardCoordinator<Item: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var savedItems: [Item]?
+        private var lastTransientChangeCount: Int?
+        private var restoreGeneration: UInt64 = 0
+        private var pendingRestoreWorkItem: DispatchWorkItem?
+
+        func beginPaste(
+            currentChangeCount: Int,
+            readItems: () -> [Item],
+            writeTransient: () -> Int
+        ) -> (generation: UInt64, expectedChangeCount: Int) {
+            lock.withLock {
+                pendingRestoreWorkItem?.cancel()
+                pendingRestoreWorkItem = nil
+                let isChainedTransient = (lastTransientChangeCount != nil && currentChangeCount == lastTransientChangeCount)
+                if !isChainedTransient {
+                    savedItems = readItems()
+                }
+                restoreGeneration &+= 1
+                let gen = restoreGeneration
+                let nextCount = writeTransient()
+                lastTransientChangeCount = nextCount
+                return (gen, nextCount)
+            }
+        }
+
+        func registerRestoreWorkItem(_ item: DispatchWorkItem, for generation: UInt64) {
+            lock.withLock {
+                guard restoreGeneration == generation else {
+                    item.cancel()
+                    return
+                }
+                pendingRestoreWorkItem = item
+            }
+        }
+
+        /// Returns saved items to restore if and only if no newer transient paste superseded
+        /// this token and no external copy changed the pasteboard changeCount.
+        func takeItemsForRestore(
+            generation: UInt64,
+            expectedChangeCount: Int,
+            currentChangeCount: Int
+        ) -> (shouldRestore: Bool, items: [Item]) {
+            lock.withLock {
+                guard restoreGeneration == generation else {
+                    return (false, [])
+                }
+                pendingRestoreWorkItem = nil
+                guard currentChangeCount == expectedChangeCount else {
+                    savedItems = nil
+                    lastTransientChangeCount = nil
+                    return (false, [])
+                }
+                let items = savedItems ?? []
+                savedItems = nil
+                lastTransientChangeCount = nil
+                return (true, items)
+            }
+        }
     }
 
     private enum AXPhaseOutcome: Sendable {
-        case insertedViaAX(route: TextInjectionRoute, effectiveBundleId: String)
-        case needsFallback(focusedPid: pid_t, effectiveBundleId: String, route: TextInjectionRoute)
-        case blockedByLocalHid
-        case abortedFocusChanged
+        case insertedViaAX(route: TextInjectionRoute, effectiveBundleId: String, isElectron: Bool)
+        case needsFallback(focusedPid: pid_t, effectiveBundleId: String, isElectron: Bool, route: TextInjectionRoute)
+        case blockedByLocalHid(bundleId: String, isElectron: Bool)
+        case abortedFocusChanged(bundleId: String, isElectron: Bool)
     }
 
     /// Pure state transition describing tablet proximity enter/exit events around a stylus packet.
@@ -334,9 +418,19 @@ public final class InputAndAXEngine: @unchecked Sendable {
         "com.github.wez.wezterm",
     ]
 
+    /// Cached Electron/Chromium framework probe results (never queried on keystroke hot path).
+    private var bundleElectronCache: [String: Bool] = [:]
+    private var pidElectronCache: [pid_t: Bool] = [:]
+    private static let maxElectronCacheEntries = 128
+    /// Coordinator keeping original clipboard snapshots intact across rapid Tier-3 pastes.
+    private let transientClipboard = TransientClipboardCoordinator<[NSPasteboard.PasteboardType: Data]>()
+    /// Read window given to Electron/Chromium renderers before restoring the user's original clipboard.
+    public static let transientClipboardRestoreDelaySec: TimeInterval = 0.35
+
     /// Bundle ID prefixes for Chromium/Electron/IDE apps where Level-1 AXSelectedText
-    /// is unreliable or triggers sluggish AX bridges; these route directly to CGEvent Unicode.
+    /// is unreliable or triggers sluggish AX bridges.
     private static let axExcludedBundlePrefixes: [String] = [
+        "com.stablyai.orca",
         "com.google.antigravity",
         "com.microsoft.VSCode",
         "com.todesktop",
@@ -348,9 +442,23 @@ public final class InputAndAXEngine: @unchecked Sendable {
         "com.electron.",
     ]
 
+    /// Bundle ID prefixes for Electron apps whose editors/chat boxes drop or ignore both
+    /// Tier-1 `AXSelectedText` (often returning `.success`) and Tier-2 `CGEventKeyboardSetUnicodeString`.
+    private static let electronBundlePrefixes: [String] = [
+        "com.stablyai.orca",
+        "com.google.antigravity",
+        "com.microsoft.VSCode",
+        "com.todesktop",
+        "com.exafunction.windsurf",
+        "com.codeium.windsurf",
+        "com.vscodium",
+        "com.electron.",
+    ]
+
     /// Bundle ID prefixes for IDEs / Electron apps that commonly host integrated terminals
     /// where raw multiline `\n` CGEventUnicode strokes would prematurely execute shell commands.
     private static let integratedTerminalIdeBundlePrefixes: [String] = [
+        "com.stablyai.orca",
         "com.microsoft.VSCode",
         "com.todesktop",
         "com.exafunction.windsurf",
@@ -364,8 +472,63 @@ public final class InputAndAXEngine: @unchecked Sendable {
         "com.electron.",
     ]
 
+    private static let chromiumBrowserBundlePrefixes: [String] = [
+        "com.google.Chrome",
+        "org.chromium.",
+        "com.brave.Browser",
+        "company.thebrowser.Browser",
+    ]
+
     public static func isTerminalBundleId(_ bundleId: String) -> Bool {
         terminalBundleIds.contains(bundleId)
+    }
+
+    public static func isElectronBundleId(_ bundleId: String) -> Bool {
+        guard !bundleId.isEmpty else { return false }
+        if electronBundlePrefixes.contains(where: { bundleId.hasPrefix($0) }) {
+            return true
+        }
+        let lower = bundleId.lowercased()
+        return lower.contains("electron") || lower.contains("vscode")
+    }
+
+    public static func isChromiumBrowserBundleId(_ bundleId: String) -> Bool {
+        guard !bundleId.isEmpty else { return false }
+        if chromiumBrowserBundlePrefixes.contains(where: { bundleId.hasPrefix($0) }) {
+            return true
+        }
+        let lower = bundleId.lowercased()
+        return lower.contains("chrome") || lower.contains("chromium")
+    }
+
+    /// Lightweight filesystem check for Electron / CEF frameworks inside an app bundle.
+    /// Must only be invoked from background `injectUnicodeText` paths and cached by bundle/PID.
+    public static func isElectronAppBundle(at bundleURL: URL?) -> Bool {
+        guard let bundleURL else { return false }
+        let fm = FileManager.default
+        let frameworksURL = bundleURL.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+        let electronPath = frameworksURL.appendingPathComponent("Electron Framework.framework", isDirectory: true).path
+        if fm.fileExists(atPath: electronPath) {
+            return true
+        }
+        let cefPath = frameworksURL.appendingPathComponent("Chromium Embedded Framework.framework", isDirectory: true).path
+        return fm.fileExists(atPath: cefPath)
+    }
+
+    /// Returns `true` when `TextCommit` should bypass Tier-1 AX and Tier-2 `CGEventKeyboardSetUnicodeString`
+    /// and route directly to Tier-3 transient clipboard `Cmd+V`.
+    public static func shouldPreferTransientClipboardPaste(
+        text: String,
+        bundleId: String,
+        isElectronApp: Bool
+    ) -> Bool {
+        if isElectronApp || isElectronBundleId(bundleId) {
+            return true
+        }
+        if isChromiumBrowserBundleId(bundleId) && text.unicodeScalars.contains(where: { !$0.isASCII }) {
+            return true
+        }
+        return false
     }
 
     public static func isIntegratedTerminalIdeBundleId(_ bundleId: String) -> Bool {
@@ -383,7 +546,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
             || lower.contains("electron")
     }
 
-    public static func shouldSkipAXTextInsert(bundleId: String) -> Bool {
+    public static func shouldSkipAXTextInsert(bundleId: String, isElectronApp: Bool = false) -> Bool {
+        if isElectronApp { return true }
         if terminalBundleIds.contains(bundleId) { return true }
         if axExcludedBundlePrefixes.contains(where: { bundleId.hasPrefix($0) }) { return true }
         let lower = bundleId.lowercased()
@@ -1772,7 +1936,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
         text: String,
         bundleId: String,
         bracketedPasteIfMultiline: Bool,
-        canUseAX: Bool
+        canUseAX: Bool,
+        isElectronApp: Bool = false
     ) -> TextInjectionRoute {
         let isTerminalOrIde = isTerminalBundleId(bundleId) || isIntegratedTerminalIdeBundleId(bundleId)
         // Inspect Unicode scalars so Windows CRLF (`\r\n`, a single Swift Character grapheme cluster)
@@ -1784,13 +1949,70 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 .replacingOccurrences(of: "\r", with: "\n")
             return .transientClipboardPaste(text: cleaned)
         }
-        if canUseAX && !shouldSkipAXTextInsert(bundleId: bundleId) && text.count <= 200 {
+        // Electron/Chromium apps (including Orca) silently drop or ignore Tier-1 AXSelectedText
+        // (even when returning .success) and multi-code-unit Tier-2 CGEventUnicode; route directly
+        // to Tier-3 transient clipboard Cmd+V.
+        if shouldPreferTransientClipboardPaste(text: text, bundleId: bundleId, isElectronApp: isElectronApp) {
+            return .transientClipboardPaste(text: text)
+        }
+        if canUseAX && !shouldSkipAXTextInsert(bundleId: bundleId, isElectronApp: isElectronApp) && text.count <= 200 {
             return .axSelectedText(text: text)
         }
         if text.utf16.count <= 100 {
             return .cgEventUnicode(text: text)
         }
         return .transientClipboardPaste(text: text)
+    }
+
+    private func resolveIsElectronApp(pid: pid_t, bundleId: String) -> Bool {
+        if Self.isElectronBundleId(bundleId) {
+            return true
+        }
+        if let deps = textInjectionDepsOverrideForTest ?? textInjectionDeps,
+           let hook = deps.isElectronBundle {
+            return hook(pid, bundleId)
+        }
+        if !bundleId.isEmpty {
+            if let cached = stateLock.withLock({ bundleElectronCache[bundleId] }) {
+                return cached
+            }
+        } else if pid > 0 {
+            if let cached = stateLock.withLock({ pidElectronCache[pid] }) {
+                return cached
+            }
+        }
+        guard pid > 0 else { return false }
+        let detected = Self.isElectronAppBundle(at: NSRunningApplication(processIdentifier: pid)?.bundleURL)
+        stateLock.withLock {
+            if !bundleId.isEmpty {
+                if bundleElectronCache.count >= Self.maxElectronCacheEntries {
+                    bundleElectronCache.removeAll(keepingCapacity: true)
+                }
+                bundleElectronCache[bundleId] = detected
+            } else {
+                if pidElectronCache.count >= Self.maxElectronCacheEntries {
+                    pidElectronCache.removeAll(keepingCapacity: true)
+                }
+                pidElectronCache[pid] = detected
+            }
+        }
+        return detected
+    }
+
+    private func emitInputDiagnostic(level: String = "INFO", _ message: String) {
+        if let deps = textInjectionDepsOverrideForTest ?? textInjectionDeps,
+           let logger = deps.diagnosticLogger {
+            logger(level, message)
+            return
+        }
+        VelaDiagnosticLog.log("input", level: level, message)
+    }
+
+    private func runOnMainSync<T>(_ block: () -> T) -> T {
+        if Thread.isMainThread {
+            return block()
+        }
+        return DispatchQueue.main.sync(execute: block)
     }
 
     /// Pure guard ensuring saved clipboard contents are only restored if the user did not copy
@@ -1833,6 +2055,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     ) -> TextInjectionResult {
         guard !text.isEmpty else { return .ignoredEmpty }
         guard forceBorrow || !isMacPhysicalHidActive() else {
+            emitInputDiagnostic(level: "WARN", "injectUnicodeText utf16=\(text.utf16.count) result=blockedByLocalHid phase=preflight")
             return .blockedByLocalHid
         }
 
@@ -1856,34 +2079,37 @@ public final class InputAndAXEngine: @unchecked Sendable {
                         snap = rawSnap
                     }
                 }
+                let effectivePid: pid_t = snap.focusedPid > 0 ? snap.focusedPid : frontmostPid
                 let effectiveBundleId = !snap.focusedBundleId.isEmpty ? snap.focusedBundleId : frontmostBundleId
+                let isElectron = resolveIsElectronApp(pid: effectivePid, bundleId: effectiveBundleId)
                 let planned = Self.planTextInjection(
                     text: text,
                     bundleId: effectiveBundleId,
                     bracketedPasteIfMultiline: bracketedPasteIfMultiline,
-                    canUseAX: snap.canUseAX
+                    canUseAX: snap.canUseAX,
+                    isElectronApp: isElectron
                 )
 
                 if !forceBorrow {
                     if isMacPhysicalHidActive() {
-                        return .blockedByLocalHid
+                        return .blockedByLocalHid(bundleId: effectiveBundleId, isElectron: isElectron)
                     }
                     let postAxFrontmost = currentFrontmostApp()
                     if !Self.isTargetOwnershipPreserved(
                         initialFrontmostPid: frontmostPid,
                         currentFrontmostPid: postAxFrontmost.pid
                     ) {
-                        return .abortedFocusChanged
+                        return .abortedFocusChanged(bundleId: effectiveBundleId, isElectron: isElectron)
                     }
                 }
 
                 if case let .axSelectedText(payload) = planned,
                    let tryInsert = snap.tryAXInsert,
                    tryInsert(payload) {
-                    return .insertedViaAX(route: planned, effectiveBundleId: effectiveBundleId)
+                    return .insertedViaAX(route: planned, effectiveBundleId: effectiveBundleId, isElectron: isElectron)
                 }
 
-                return .needsFallback(focusedPid: snap.focusedPid, effectiveBundleId: effectiveBundleId, route: planned)
+                return .needsFallback(focusedPid: snap.focusedPid, effectiveBundleId: effectiveBundleId, isElectron: isElectron, route: planned)
             }
 
             var focusedEl: AXUIElement?
@@ -1908,11 +2134,13 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 }
             }
 
+            let effectivePid: pid_t = focusedPid > 0 ? focusedPid : frontmostPid
             let effectiveBundleId = !focusedBundleId.isEmpty ? focusedBundleId : frontmostBundleId
+            let isElectron = resolveIsElectronApp(pid: effectivePid, bundleId: effectiveBundleId)
             var canUseAX = false
             if let el = focusedEl,
                !Self.isSelfProcessAXElement(el),
-               !Self.shouldSkipAXTextInsert(bundleId: effectiveBundleId) {
+               !Self.shouldSkipAXTextInsert(bundleId: effectiveBundleId, isElectronApp: isElectron) {
                 var settable = DarwinBoolean(false)
                 if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
                    settable.boolValue {
@@ -1924,20 +2152,21 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 text: text,
                 bundleId: effectiveBundleId,
                 bracketedPasteIfMultiline: bracketedPasteIfMultiline,
-                canUseAX: canUseAX
+                canUseAX: canUseAX,
+                isElectronApp: isElectron
             )
 
             // Re-check local Mac physical HID & target ownership after AX IPC wait before mutating focus.
             if !forceBorrow {
                 if isMacPhysicalHidActive() {
-                    return .blockedByLocalHid
+                    return .blockedByLocalHid(bundleId: effectiveBundleId, isElectron: isElectron)
                 }
                 let postAxFrontmost = currentFrontmostApp()
                 if !Self.isTargetOwnershipPreserved(
                     initialFrontmostPid: frontmostPid,
                     currentFrontmostPid: postAxFrontmost.pid
                 ) {
-                    return .abortedFocusChanged
+                    return .abortedFocusChanged(bundleId: effectiveBundleId, isElectron: isElectron)
                 }
             }
 
@@ -1945,27 +2174,33 @@ public final class InputAndAXEngine: @unchecked Sendable {
                let el = focusedEl,
                !Self.isSelfProcessAXElement(el) {
                 if AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, payload as CFTypeRef) == .success {
-                    return .insertedViaAX(route: planned, effectiveBundleId: effectiveBundleId)
+                    return .insertedViaAX(route: planned, effectiveBundleId: effectiveBundleId, isElectron: isElectron)
                 }
             }
 
-            return .needsFallback(focusedPid: focusedPid, effectiveBundleId: effectiveBundleId, route: planned)
+            return .needsFallback(focusedPid: focusedPid, effectiveBundleId: effectiveBundleId, isElectron: isElectron, route: planned)
         }
 
         switch axOutcome {
-        case .blockedByLocalHid:
+        case let .blockedByLocalHid(bundleId, isElectron):
+            let logBundleId = bundleId.isEmpty ? "unknown" : bundleId
+            emitInputDiagnostic(level: "WARN", "injectUnicodeText utf16=\(text.utf16.count) bundleId=\(logBundleId) electron=\(isElectron) result=blockedByLocalHid phase=postAX")
             return .blockedByLocalHid
-        case .abortedFocusChanged:
+        case let .abortedFocusChanged(bundleId, isElectron):
+            let logBundleId = bundleId.isEmpty ? "unknown" : bundleId
+            emitInputDiagnostic(level: "WARN", "injectUnicodeText utf16=\(text.utf16.count) bundleId=\(logBundleId) electron=\(isElectron) result=abortedFocusChanged phase=postAX")
             return .abortedFocusChanged
-        case let .insertedViaAX(route, effectiveBundleId):
+        case let .insertedViaAX(route, effectiveBundleId, isElectron):
             let logBundleId = effectiveBundleId.isEmpty ? "unknown" : effectiveBundleId
-            print("[vela-input] injectUnicodeText tier=AXSelectedText utf16=\(text.utf16.count) bundleId=\(logBundleId)")
+            emitInputDiagnostic("injectUnicodeText tier=AXSelectedText utf16=\(text.utf16.count) bundleId=\(logBundleId) electron=\(isElectron) result=injected")
             return .injected(route)
-        case let .needsFallback(focusedPid, effectiveBundleId, route):
+        case let .needsFallback(focusedPid, effectiveBundleId, isElectron, route):
+            let logBundleId = effectiveBundleId.isEmpty ? "unknown" : effectiveBundleId
             // Re-check HID & target ownership right before Tier 2 CGEvent or Tier 3 clipboard fallback
             // (covers elapsed time during AX query or a failed AXSelectedText write).
             if !forceBorrow {
                 if isMacPhysicalHidActive() {
+                    emitInputDiagnostic(level: "WARN", "injectUnicodeText utf16=\(text.utf16.count) bundleId=\(logBundleId) electron=\(isElectron) result=blockedByLocalHid phase=preFallback")
                     return .blockedByLocalHid
                 }
                 let postAxFrontmost = currentFrontmostApp()
@@ -1973,55 +2208,82 @@ public final class InputAndAXEngine: @unchecked Sendable {
                     initialFrontmostPid: frontmostPid,
                     currentFrontmostPid: postAxFrontmost.pid
                 ) {
+                    emitInputDiagnostic(level: "WARN", "injectUnicodeText utf16=\(text.utf16.count) bundleId=\(logBundleId) electron=\(isElectron) result=abortedFocusChanged phase=preFallback")
                     return .abortedFocusChanged
                 }
             }
 
-            let logBundleId = effectiveBundleId.isEmpty ? "unknown" : effectiveBundleId
             // Non-activating LSUIElement panels (Spotlight, Raycast, Alfred) have focusedPid != frontmostPid;
             // deliver CGEvents directly to that PID so keystrokes don't leak into the underlying app.
             let directTargetPid: pid_t = (focusedPid > 0 && focusedPid != frontmostPid) ? focusedPid : 0
 
             switch route {
             case let .transientClipboardPaste(payload):
-                print("[vela-input] injectUnicodeText tier=TransientClipboard utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-                dispatchTransientClipboardPaste(
+                let pasteResult = dispatchTransientClipboardPaste(
                     payload,
                     targetPid: directTargetPid,
                     forceBorrow: forceBorrow,
                     expectedFrontmostPid: frontmostPid
                 )
-                return .injected(.transientClipboardPaste(text: payload))
+                let level = pasteResult.didInject ? "INFO" : "WARN"
+                emitInputDiagnostic(
+                    level: level,
+                    "injectUnicodeText tier=TransientClipboard utf16=\(payload.utf16.count) bundleId=\(logBundleId) electron=\(isElectron) targetPid=\(directTargetPid) result=\(Self.diagnosticResultCode(pasteResult))"
+                )
+                return pasteResult
             case let .cgEventUnicode(payload):
-                print("[vela-input] injectUnicodeText tier=CGEventUnicode utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-                dispatchCGEventUnicode(payload, targetPid: directTargetPid)
-                return .injected(.cgEventUnicode(text: payload))
+                let posted = dispatchCGEventUnicode(payload, targetPid: directTargetPid)
+                let result: TextInjectionResult = posted ? .injected(.cgEventUnicode(text: payload)) : .failed(reason: "cg_event_unicode_failed")
+                let level = posted ? "INFO" : "WARN"
+                emitInputDiagnostic(
+                    level: level,
+                    "injectUnicodeText tier=CGEventUnicode utf16=\(payload.utf16.count) bundleId=\(logBundleId) electron=\(isElectron) targetPid=\(directTargetPid) result=\(Self.diagnosticResultCode(result))"
+                )
+                return result
             case let .axSelectedText(payload):
                 // AX set failed after planning; fall back to Tier 2 or Tier 3 cleanly.
                 if payload.utf16.count <= 100 {
-                    print("[vela-input] injectUnicodeText tier=CGEventUnicode(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-                    dispatchCGEventUnicode(payload, targetPid: directTargetPid)
-                    return .injected(.cgEventUnicode(text: payload))
+                    let posted = dispatchCGEventUnicode(payload, targetPid: directTargetPid)
+                    let result: TextInjectionResult = posted ? .injected(.cgEventUnicode(text: payload)) : .failed(reason: "cg_event_unicode_failed")
+                    let level = posted ? "INFO" : "WARN"
+                    emitInputDiagnostic(
+                        level: level,
+                        "injectUnicodeText tier=CGEventUnicode(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) electron=\(isElectron) targetPid=\(directTargetPid) result=\(Self.diagnosticResultCode(result))"
+                    )
+                    return result
                 } else {
-                    print("[vela-input] injectUnicodeText tier=TransientClipboard(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-                    dispatchTransientClipboardPaste(
+                    let pasteResult = dispatchTransientClipboardPaste(
                         payload,
                         targetPid: directTargetPid,
                         forceBorrow: forceBorrow,
                         expectedFrontmostPid: frontmostPid
                     )
-                    return .injected(.transientClipboardPaste(text: payload))
+                    let level = pasteResult.didInject ? "INFO" : "WARN"
+                    emitInputDiagnostic(
+                        level: level,
+                        "injectUnicodeText tier=TransientClipboard(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) electron=\(isElectron) targetPid=\(directTargetPid) result=\(Self.diagnosticResultCode(pasteResult))"
+                    )
+                    return pasteResult
                 }
             }
         }
     }
 
-    private func dispatchCGEventUnicode(_ text: String, targetPid: pid_t) {
-        if let deps = textInjectionDepsOverrideForTest ?? textInjectionDeps {
-            deps.dispatchCGEventUnicode(text, targetPid)
-            return
+    private static func diagnosticResultCode(_ result: TextInjectionResult) -> String {
+        switch result {
+        case .injected: return "injected"
+        case .blockedByLocalHid: return "blockedByLocalHid"
+        case .abortedFocusChanged: return "abortedFocusChanged"
+        case .ignoredEmpty: return "ignoredEmpty"
+        case let .failed(reason): return "failed:\(reason)"
         }
-        postUnicodeCGEvents(text, targetPid: targetPid)
+    }
+
+    private func dispatchCGEventUnicode(_ text: String, targetPid: pid_t) -> Bool {
+        if let deps = textInjectionDepsOverrideForTest ?? textInjectionDeps {
+            return deps.dispatchCGEventUnicode(text, targetPid)
+        }
+        return postUnicodeCGEvents(text, targetPid: targetPid)
     }
 
     private func dispatchTransientClipboardPaste(
@@ -2029,12 +2291,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
         targetPid: pid_t,
         forceBorrow: Bool,
         expectedFrontmostPid: pid_t
-    ) {
+    ) -> TextInjectionResult {
         if let deps = textInjectionDepsOverrideForTest ?? textInjectionDeps {
-            deps.dispatchTransientClipboardPaste(text, targetPid, forceBorrow, expectedFrontmostPid)
-            return
+            return deps.dispatchTransientClipboardPaste(text, targetPid, forceBorrow, expectedFrontmostPid)
         }
-        pasteWithTransientClipboard(
+        return pasteWithTransientClipboard(
             text,
             targetPid: targetPid,
             forceBorrow: forceBorrow,
@@ -2042,25 +2303,46 @@ public final class InputAndAXEngine: @unchecked Sendable {
         )
     }
 
-    private func postUnicodeCGEvents(_ text: String, targetPid: pid_t = 0) {
+    private func postUnicodeCGEvents(_ text: String, targetPid: pid_t = 0) -> Bool {
         let chunks = Self.chunkUTF16CodeUnits(text, maxUnits: 20)
         let source = currentSyntheticEventSource()
         for chunk in chunks {
-            var slice = chunk
-            if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
-                // Explicitly clear modifier flags so stale Command/Option from shortcuts (e.g. Cmd+Space) never stick.
-                down.flags = []
-                up.flags = []
-                down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                if targetPid > 0 {
-                    down.postToPid(targetPid)
-                    up.postToPid(targetPid)
-                } else {
-                    down.post(tap: .cgSessionEventTap)
-                    up.post(tap: .cgSessionEventTap)
-                }
+            var sliceDown = chunk
+            var sliceUp = chunk
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                return false
             }
+            // Explicitly clear modifier flags so stale Command/Option from shortcuts (e.g. Cmd+Space) never stick.
+            down.flags = []
+            up.flags = []
+            down.keyboardSetUnicodeString(stringLength: sliceDown.count, unicodeString: &sliceDown)
+            // Mirror the UTF-16 payload onto keyUp so receivers that inspect keyUp stay balanced.
+            up.keyboardSetUnicodeString(stringLength: sliceUp.count, unicodeString: &sliceUp)
+            if targetPid > 0 {
+                down.postToPid(targetPid)
+                up.postToPid(targetPid)
+            } else {
+                down.post(tap: .cgSessionEventTap)
+                up.post(tap: .cgSessionEventTap)
+            }
+        }
+        return true
+    }
+
+    private static func writePasteboardItems(
+        _ items: [[NSPasteboard.PasteboardType: Data]],
+        to pb: NSPasteboard
+    ) {
+        pb.clearContents()
+        let restoredItems: [NSPasteboardItem] = items.compactMap { dict in
+            guard !dict.isEmpty else { return nil }
+            let item = NSPasteboardItem()
+            for (t, d) in dict { item.setData(d, forType: t) }
+            return item
+        }
+        if !restoredItems.isEmpty {
+            pb.writeObjects(restoredItems)
         }
     }
 
@@ -2069,60 +2351,79 @@ public final class InputAndAXEngine: @unchecked Sendable {
         targetPid: pid_t = 0,
         forceBorrow: Bool = false,
         expectedFrontmostPid: pid_t = 0
-    ) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+    ) -> TextInjectionResult {
+        runOnMainSync {
             if !forceBorrow {
-                guard !self.isMacPhysicalHidActive() else { return }
+                if self.isMacPhysicalHidActive() {
+                    return .blockedByLocalHid
+                }
                 let liveFrontPid = self.currentFrontmostApp().pid
-                guard Self.isTargetOwnershipPreserved(
+                if !Self.isTargetOwnershipPreserved(
                     initialFrontmostPid: expectedFrontmostPid,
                     currentFrontmostPid: liveFrontPid
-                ) else {
-                    return
+                ) {
+                    return .abortedFocusChanged
                 }
             }
             let pb = NSPasteboard.general
-            let savedItems: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
-                var dict: [NSPasteboard.PasteboardType: Data] = [:]
-                for t in item.types {
-                    if let d = item.data(forType: t) { dict[t] = d }
+            let token = self.transientClipboard.beginPaste(
+                currentChangeCount: pb.changeCount,
+                readItems: {
+                    (pb.pasteboardItems ?? []).map { item in
+                        var dict: [NSPasteboard.PasteboardType: Data] = [:]
+                        for t in item.types {
+                            if let d = item.data(forType: t) { dict[t] = d }
+                        }
+                        return dict
+                    }
+                },
+                writeTransient: {
+                    pb.clearContents()
+                    pb.setString(text, forType: .string)
+                    // Mark transient so clipboard history managers & ClipboardSyncManager ignore this transfer.
+                    pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+                    return pb.changeCount
                 }
-                return dict
-            }
-            pb.clearContents()
-            pb.setString(text, forType: .string)
-            // Mark transient so clipboard history managers ignore this temporary transfer
-            pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-            let expectedChangeCount = pb.changeCount
+            )
 
             // Synthesize Cmd+V (keycode 9 = 'v') and immediately sync modifier flags back to held state.
             let source = self.currentSyntheticEventSource()
-            if let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
-               let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) {
-                down.flags = .maskCommand
-                up.flags = .maskCommand
-                self.postSyntheticKeyEvent(down, targetPid: targetPid)
-                self.postSyntheticKeyEvent(up, targetPid: targetPid)
-                self.postModifierFlagsSync(keycode: 0, flags: self.activeSyntheticModifierFlags(), targetPid: targetPid)
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else {
+                let immediate = self.transientClipboard.takeItemsForRestore(
+                    generation: token.generation,
+                    expectedChangeCount: token.expectedChangeCount,
+                    currentChangeCount: pb.changeCount
+                )
+                if immediate.shouldRestore {
+                    Self.writePasteboardItems(immediate.items, to: pb)
+                }
+                return .failed(reason: "cmd_v_event_failed")
             }
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            self.postSyntheticKeyEvent(down, targetPid: targetPid)
+            self.postSyntheticKeyEvent(up, targetPid: targetPid)
+            self.postModifierFlagsSync(keycode: 0, flags: self.activeSyntheticModifierFlags(), targetPid: targetPid)
 
-            // Restore original clipboard after target app consumes paste ONLY if clipboard was not modified externally.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                guard Self.shouldRestoreClipboard(currentChangeCount: pb.changeCount, expectedChangeCount: expectedChangeCount) else {
+            // Restore original clipboard after Electron/Chromium finishes reading the pasteboard,
+            // strictly when no newer transient paste superseded this token and no external copy happened.
+            let restoreWork = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let decision = self.transientClipboard.takeItemsForRestore(
+                    generation: token.generation,
+                    expectedChangeCount: token.expectedChangeCount,
+                    currentChangeCount: pb.changeCount
+                )
+                guard decision.shouldRestore else {
+                    self.emitInputDiagnostic("transientClipboard restore=skipped")
                     return
                 }
-                pb.clearContents()
-                let restoredItems: [NSPasteboardItem] = savedItems.compactMap { dict in
-                    guard !dict.isEmpty else { return nil }
-                    let item = NSPasteboardItem()
-                    for (t, d) in dict { item.setData(d, forType: t) }
-                    return item
-                }
-                if !restoredItems.isEmpty {
-                    pb.writeObjects(restoredItems)
-                }
+                Self.writePasteboardItems(decision.items, to: pb)
             }
+            self.transientClipboard.registerRestoreWorkItem(restoreWork, for: token.generation)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.transientClipboardRestoreDelaySec, execute: restoreWork)
+            return .injected(.transientClipboardPaste(text: text))
         }
     }
 

@@ -194,4 +194,32 @@ class SentinelImeStateTest {
         assertEquals(listOf("今天天气真好", "👨‍👩‍👧‍👦"), committed)
         assertEquals(listOf(6, 0, 0, "👨‍👩‍👧‍👦".length), commitAdvances)
     }
+
+    @Test
+    fun voiceCapsuleCommitGuardHandlesEmptyDisconnectedAndSendModes() {
+        assertEquals(
+            VoiceCapsuleCommitAction.NO_OP_EMPTY,
+            decideVoiceCapsuleCommit("", inputAllowed = true, withEnter = false)
+        )
+        assertEquals(
+            VoiceCapsuleCommitAction.NO_OP_EMPTY,
+            decideVoiceCapsuleCommit("", inputAllowed = false, withEnter = true)
+        )
+        assertEquals(
+            VoiceCapsuleCommitAction.BLOCKED_DISCONNECTED,
+            decideVoiceCapsuleCommit("你好", inputAllowed = false, withEnter = false)
+        )
+        assertEquals(
+            VoiceCapsuleCommitAction.BLOCKED_DISCONNECTED,
+            decideVoiceCapsuleCommit("你好", inputAllowed = false, withEnter = true)
+        )
+        assertEquals(
+            VoiceCapsuleCommitAction.SEND_TEXT,
+            decideVoiceCapsuleCommit("你好世界", inputAllowed = true, withEnter = false)
+        )
+        assertEquals(
+            VoiceCapsuleCommitAction.SEND_TEXT_AND_ENTER,
+            decideVoiceCapsuleCommit("你好世界", inputAllowed = true, withEnter = true)
+        )
+    }
 }

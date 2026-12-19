@@ -19,6 +19,28 @@ internal enum class SentinelDeleteDecision {
     NO_OP
 }
 
+internal enum class VoiceCapsuleCommitAction {
+    NO_OP_EMPTY,
+    BLOCKED_DISCONNECTED,
+    SEND_TEXT,
+    SEND_TEXT_AND_ENTER
+}
+
+/**
+ * Pure policy gating voice preview capsule submission so empty text never sends a bogus
+ * commit and disconnected/frame-recovering states keep the user's draft intact.
+ */
+internal fun decideVoiceCapsuleCommit(
+    text: String,
+    inputAllowed: Boolean,
+    withEnter: Boolean
+): VoiceCapsuleCommitAction = when {
+    text.isEmpty() -> VoiceCapsuleCommitAction.NO_OP_EMPTY
+    !inputAllowed -> VoiceCapsuleCommitAction.BLOCKED_DISCONNECTED
+    withEnter -> VoiceCapsuleCommitAction.SEND_TEXT_AND_ENTER
+    else -> VoiceCapsuleCommitAction.SEND_TEXT
+}
+
 /**
  * Pure Kotlin state machine for SentinelInputConnection so composing, commit,
  * accidental focus-loss cancellation (never leaking raw uncommitted Pinyin!),

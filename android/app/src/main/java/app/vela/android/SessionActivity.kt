@@ -126,6 +126,8 @@ import app.vela.android.input.StylusTiltConverter
 import app.vela.android.input.TouchpadGestureEngine
 import app.vela.android.input.TouchpadTuningConfig
 import app.vela.android.input.VelaImeProxyView
+import app.vela.android.input.VoiceCapsuleCommitAction
+import app.vela.android.input.decideVoiceCapsuleCommit
 import app.vela.android.input.VelaShortcut
 import app.vela.android.input.VelaShortcutCodec
 import app.vela.android.input.VelaShortcutPrefs
@@ -6376,15 +6378,41 @@ class SessionActivity : FragmentActivity() {
             imeVisible = uiState.imeVisible,
             onVoiceTextChange = { sessionStore.setVoiceCapsuleText(it) },
             onCommitVoiceOnly = { text ->
-                markRemoteInputActivity()
-                client.sendTextCommit(text, bracketedPasteIfMultiline = true)
-                sessionStore.setVoiceCapsuleText(null)
+                when (decideVoiceCapsuleCommit(text, isRemoteCanvasInputAllowed(), withEnter = false)) {
+                    VoiceCapsuleCommitAction.NO_OP_EMPTY -> {
+                        sessionStore.setVoiceCapsuleText(null)
+                    }
+                    VoiceCapsuleCommitAction.BLOCKED_DISCONNECTED -> {
+                        showToast("当前未连接，无法发送语音文字", 1600L)
+                    }
+                    VoiceCapsuleCommitAction.SEND_TEXT,
+                    VoiceCapsuleCommitAction.SEND_TEXT_AND_ENTER -> {
+                        markRemoteInputActivity()
+                        client.sendTextCommit(text, bracketedPasteIfMultiline = true)
+                        sessionStore.setVoiceCapsuleText(null)
+                    }
+                }
             },
             onCommitVoiceAndEnter = { text ->
-                markRemoteInputActivity()
-                client.sendTextCommit(text, bracketedPasteIfMultiline = true)
-                client.sendKeyTap(36 /* Return */)
-                sessionStore.setVoiceCapsuleText(null)
+                when (decideVoiceCapsuleCommit(text, isRemoteCanvasInputAllowed(), withEnter = true)) {
+                    VoiceCapsuleCommitAction.NO_OP_EMPTY -> {
+                        sessionStore.setVoiceCapsuleText(null)
+                    }
+                    VoiceCapsuleCommitAction.BLOCKED_DISCONNECTED -> {
+                        showToast("当前未连接，无法发送语音文字", 1600L)
+                    }
+                    VoiceCapsuleCommitAction.SEND_TEXT -> {
+                        markRemoteInputActivity()
+                        client.sendTextCommit(text, bracketedPasteIfMultiline = true)
+                        sessionStore.setVoiceCapsuleText(null)
+                    }
+                    VoiceCapsuleCommitAction.SEND_TEXT_AND_ENTER -> {
+                        markRemoteInputActivity()
+                        client.sendTextCommit(text, bracketedPasteIfMultiline = true)
+                        client.sendKeyTap(36 /* Return */)
+                        sessionStore.setVoiceCapsuleText(null)
+                    }
+                }
             },
             onCancelVoice = { sessionStore.setVoiceCapsuleText(null) }
         )
@@ -8503,6 +8531,7 @@ class SessionActivity : FragmentActivity() {
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             sessionStore.setVoiceCapsuleText("")
+            showToast("当前设备无可用语音识别服务，可手动输入预览", 2200L)
             return
         }
         val hasAudioPermission = ContextCompat.checkSelfPermission(
