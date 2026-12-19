@@ -923,6 +923,84 @@ check("System health card renders service/USB states, clears stale QR, and wires
   assert.equal(btnAdbGuide.hidden, true);
 });
 
+// 6c. Weak-network real-time telemetry never fabricates `1 ms` RTT and clears cleanly on disconnect.
+check("Weak-network telemetry renders honest em-dash placeholders and live metrics", () => {
+  const ui = createUiHarness();
+  const rttBadge = ui.byId.get("live-rtt-badge");
+  const telRow = ui.byId.get("live-telemetry-row");
+  const telPath = ui.byId.get("tel-path-kind");
+  const telMode = ui.byId.get("tel-transport-mode");
+  const telLoss = ui.byId.get("tel-loss");
+  const telBitrate = ui.byId.get("tel-bitrate");
+  const telRes = ui.byId.get("tel-encode-res");
+  const telAdapt = ui.byId.get("tel-adaptation");
+
+  // Connected with unmeasured RTT (0) and missing telemetry must show em-dash, never "1 ms".
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "zh-Hans" },
+    session: {
+      connected: true,
+      client_name: "Pixel Tablet",
+      rtt_ms: 0,
+      bitrate_kbps: 0,
+      audio_streaming: false,
+      active_gamepads: [],
+      via_usb_bridge: false,
+      hello_completed: true,
+      protocol_data_seen: false,
+      transport_kind: "p2p",
+    },
+  }));
+  assert.equal(rttBadge.textContent, "—", "unmeasured RTT must render '—', never '1 ms'");
+  assert.equal(telRow.hidden, false);
+  assert.equal(telPath.textContent, "—");
+  assert.equal(telMode.textContent, "—");
+  assert.equal(telLoss.textContent, "—");
+  assert.equal(telBitrate.textContent, "—");
+  assert.equal(telRes.textContent, "—");
+  assert.equal(telAdapt.textContent, "—");
+
+  // Full live weak-network metrics render honestly in English.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "en" },
+    session: {
+      connected: true,
+      client_name: "Pixel Tablet",
+      rtt_ms: 102,
+      bitrate_kbps: 4800,
+      audio_streaming: false,
+      active_gamepads: [],
+      via_usb_bridge: false,
+      hello_completed: true,
+      protocol_data_seen: true,
+      transport_kind: "p2p",
+      path_kind: "wan_direct",
+      transport_mode: "vela_rtc",
+      loss_permille: 28,
+      actual_send_kbps: 4100,
+      adaptation_reason: "congestion_resolution",
+      encode_width: 1920,
+      encode_height: 1080,
+    },
+  }));
+  assert.equal(rttBadge.textContent, "102 ms");
+  assert.equal(telPath.textContent, "WAN Direct");
+  assert.equal(telMode.textContent, "Vela RTC");
+  assert.equal(telLoss.textContent, "Loss 2.8%");
+  assert.equal(telBitrate.textContent, "4.1 Mbps / 4.8 Mbps");
+  assert.equal(telRes.textContent, "1920×1080");
+  assert.equal(telAdapt.textContent, "Congestion Scale");
+
+  // Disconnect hides telemetry row and resets RTT to em-dash.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "en" },
+    session: { connected: false, rtt_ms: 0, bitrate_kbps: 0 },
+  }));
+  assert.equal(rttBadge.textContent, "—");
+  assert.equal(telRow.hidden, true);
+  assert.equal(telPath.textContent, "—");
+});
+
 // 7. Windows Inno Setup installer copy, URL, default-unchecked task, and skipifsilent stay aligned.
 check("windows/installer/vela.iss aligns MTT Virtual Display Driver copy with releases URL", () => {
   const issPath = path.join(repoRoot, "windows", "installer", "vela.iss");

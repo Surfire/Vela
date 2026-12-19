@@ -7,8 +7,8 @@ use crate::keymap::{
     translate_key_chord, translate_key_chord_with_mode, vk,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use vela_protocol::{FastInputOp, FastInputPacket, InputEvent, MouseButton, ScrollPhase};
@@ -379,6 +379,20 @@ pub fn set_key_translation_mode(mode: KeyTranslationMode) {
 /// causal `FastInputPacket.aux` sequence number (`0` for non-fast control events).
 pub type PointerMoveCallback = Arc<dyn Fn(Option<(i32, i32)>, u16) + Send + Sync + 'static>;
 
+/// Maximum queued non-coalescible items before bounded backpressure activates on `Win32InputWorker`.
+pub const INPUT_WORKER_MAX_QUEUE_ITEMS: usize = 512;
+
+/// Observable queue health & coalescing counters for [`Win32InputWorker`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputWorkerQueueStats {
+    pub depth: usize,
+    pub max_depth: usize,
+    pub coalesced_pointer_moves: u64,
+    pub coalesced_pointer_deltas: u64,
+    pub coalesced_scrolls: u64,
+    pub dropped_overflow: u64,
+}
+
 enum InputWorkerCmd {
     Input {
         event: InputEvent,
@@ -388,6 +402,26 @@ enum InputWorkerCmd {
     },
     FastInput {
         pkt: FastInputPacket,
+        monitor_bounds: (i32, i32, i32, i32),
+        geometry: Option<Arc<crate::display::DisplayGeometrySnapshot>>,
+        desktop_epoch: Option<u64>,
+    },
+    CoalescedDelta {
+        dx: f64,
+        dy: f64,
+        aux: u16,
+        is_fast: bool,
+        monitor_bounds: (i32, i32, i32, i32),
+        geometry: Option<Arc<crate::display::DisplayGeometrySnapshot>>,
+        desktop_epoch: Option<u64>,
+    },
+    CoalescedScroll {
+        x_norm: f32,
+        y_norm: f32,
+        dx: f64,
+        dy: f64,
+        aux: u16,
+        is_fast: bool,
         monitor_bounds: (i32, i32, i32, i32),
         geometry: Option<Arc<crate::display::DisplayGeometrySnapshot>>,
         desktop_epoch: Option<u64>,
@@ -412,14 +446,320 @@ enum InputWorkerCmd {
     Shutdown,
 }
 
+fn same_input_geometry(
+    a: &Option<Arc<crate::display::DisplayGeometrySnapshot>>,
+    b: &Option<Arc<crate::display::DisplayGeometrySnapshot>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+fn is_low_priority_clipboard_cmd(cmd: &InputWorkerCmd) -> bool {
+    matches!(
+        cmd,
+        InputWorkerCmd::ClipboardText(_) | InputWorkerCmd::ClipboardImage { .. }
+    )
+}
+
+fn is_critical_input_cmd(cmd: &InputWorkerCmd) -> bool {
+    matches!(
+        cmd,
+        InputWorkerCmd::ReleaseAllKeys
+            | InputWorkerCmd::Shutdown
+            | InputWorkerCmd::ResetVirtualCursor
+            | InputWorkerCmd::SetPointerMoveCallback(_)
+            | InputWorkerCmd::SetKeyTranslationMode(_)
+            | InputWorkerCmd::Input {
+                event: InputEvent::PointerButton { down: false, .. }
+                    | InputEvent::Key { down: false, .. },
+                ..
+            }
+    )
+}
+
+struct BoundedInputQueue {
+    items: std::collections::VecDeque<InputWorkerCmd>,
+    max_items: usize,
+    stats: InputWorkerQueueStats,
+    closed: bool,
+}
+
+impl BoundedInputQueue {
+    fn new(max_items: usize) -> Self {
+        Self {
+            items: std::collections::VecDeque::with_capacity(max_items.min(64)),
+            max_items: max_items.max(16),
+            stats: InputWorkerQueueStats::default(),
+            closed: false,
+        }
+    }
+
+    fn normalize_cmd(cmd: InputWorkerCmd) -> InputWorkerCmd {
+        match cmd {
+            InputWorkerCmd::Input {
+                event: InputEvent::PointerDelta { dx, dy },
+                monitor_bounds,
+                geometry,
+                desktop_epoch,
+            } => InputWorkerCmd::CoalescedDelta {
+                dx: f64::from(dx),
+                dy: f64::from(dy),
+                aux: 0,
+                is_fast: false,
+                monitor_bounds,
+                geometry,
+                desktop_epoch,
+            },
+            InputWorkerCmd::FastInput {
+                pkt,
+                monitor_bounds,
+                geometry,
+                desktop_epoch,
+            } if matches!(pkt.op_kind(), Ok(FastInputOp::PointerDelta)) => {
+                InputWorkerCmd::CoalescedDelta {
+                    dx: f64::from(pkt.f0),
+                    dy: f64::from(pkt.f1),
+                    aux: pkt.aux,
+                    is_fast: true,
+                    monitor_bounds,
+                    geometry,
+                    desktop_epoch,
+                }
+            }
+            InputWorkerCmd::Input {
+                event:
+                    InputEvent::Scroll {
+                        x_norm,
+                        y_norm,
+                        dx,
+                        dy,
+                        phase: ScrollPhase::Changed,
+                    },
+                monitor_bounds,
+                geometry,
+                desktop_epoch,
+            } => InputWorkerCmd::CoalescedScroll {
+                x_norm,
+                y_norm,
+                dx: f64::from(dx),
+                dy: f64::from(dy),
+                aux: 0,
+                is_fast: false,
+                monitor_bounds,
+                geometry,
+                desktop_epoch,
+            },
+            InputWorkerCmd::FastInput {
+                pkt,
+                monitor_bounds,
+                geometry,
+                desktop_epoch,
+            } if matches!(pkt.op_kind(), Ok(FastInputOp::Scroll)) => {
+                InputWorkerCmd::CoalescedScroll {
+                    x_norm: pkt.f0,
+                    y_norm: pkt.f1,
+                    dx: f64::from(pkt.f2),
+                    dy: f64::from(pkt.f3),
+                    aux: pkt.aux,
+                    is_fast: true,
+                    monitor_bounds,
+                    geometry,
+                    desktop_epoch,
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn try_coalesce_tail(&mut self, incoming: &InputWorkerCmd) -> bool {
+        let Some(tail) = self.items.back_mut() else {
+            return false;
+        };
+        match (tail, incoming) {
+            (
+                InputWorkerCmd::Input {
+                    event:
+                        InputEvent::PointerMove {
+                            x_norm: tx,
+                            y_norm: ty,
+                        },
+                    monitor_bounds: tb,
+                    geometry: tg,
+                    desktop_epoch: te,
+                },
+                InputWorkerCmd::Input {
+                    event:
+                        InputEvent::PointerMove {
+                            x_norm: nx,
+                            y_norm: ny,
+                        },
+                    monitor_bounds: nb,
+                    geometry: ng,
+                    desktop_epoch: ne,
+                },
+            ) if tb == nb && te == ne && same_input_geometry(tg, ng) => {
+                *tx = *nx;
+                *ty = *ny;
+                self.stats.coalesced_pointer_moves =
+                    self.stats.coalesced_pointer_moves.saturating_add(1);
+                true
+            }
+            (
+                InputWorkerCmd::FastInput {
+                    pkt: tp,
+                    monitor_bounds: tb,
+                    geometry: tg,
+                    desktop_epoch: te,
+                },
+                InputWorkerCmd::FastInput {
+                    pkt: np,
+                    monitor_bounds: nb,
+                    geometry: ng,
+                    desktop_epoch: ne,
+                },
+            ) if matches!(tp.op_kind(), Ok(FastInputOp::PointerMove))
+                && matches!(np.op_kind(), Ok(FastInputOp::PointerMove))
+                && tb == nb
+                && te == ne
+                && same_input_geometry(tg, ng) =>
+            {
+                *tp = *np;
+                self.stats.coalesced_pointer_moves =
+                    self.stats.coalesced_pointer_moves.saturating_add(1);
+                true
+            }
+            (
+                InputWorkerCmd::CoalescedDelta {
+                    dx: tdx,
+                    dy: tdy,
+                    aux: taux,
+                    is_fast: tfast,
+                    monitor_bounds: tb,
+                    geometry: tg,
+                    desktop_epoch: te,
+                },
+                InputWorkerCmd::CoalescedDelta {
+                    dx: ndx,
+                    dy: ndy,
+                    aux: naux,
+                    is_fast: nfast,
+                    monitor_bounds: nb,
+                    geometry: ng,
+                    desktop_epoch: ne,
+                },
+            ) if tb == nb && te == ne && same_input_geometry(tg, ng) => {
+                if ndx.is_finite() {
+                    *tdx += *ndx;
+                }
+                if ndy.is_finite() {
+                    *tdy += *ndy;
+                }
+                if *nfast {
+                    *tfast = true;
+                    *taux = *naux;
+                }
+                self.stats.coalesced_pointer_deltas =
+                    self.stats.coalesced_pointer_deltas.saturating_add(1);
+                true
+            }
+            (
+                InputWorkerCmd::CoalescedScroll {
+                    x_norm: tx,
+                    y_norm: ty,
+                    dx: tdx,
+                    dy: tdy,
+                    aux: taux,
+                    is_fast: tfast,
+                    monitor_bounds: tb,
+                    geometry: tg,
+                    desktop_epoch: te,
+                },
+                InputWorkerCmd::CoalescedScroll {
+                    x_norm: nx,
+                    y_norm: ny,
+                    dx: ndx,
+                    dy: ndy,
+                    aux: naux,
+                    is_fast: nfast,
+                    monitor_bounds: nb,
+                    geometry: ng,
+                    desktop_epoch: ne,
+                },
+            ) if tb == nb && te == ne && same_input_geometry(tg, ng) => {
+                *tx = *nx;
+                *ty = *ny;
+                if ndx.is_finite() {
+                    *tdx += *ndx;
+                }
+                if ndy.is_finite() {
+                    *tdy += *ndy;
+                }
+                if *nfast {
+                    *tfast = true;
+                    *taux = *naux;
+                }
+                self.stats.coalesced_scrolls = self.stats.coalesced_scrolls.saturating_add(1);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn push(&mut self, raw_cmd: InputWorkerCmd) -> bool {
+        if self.closed {
+            return false;
+        }
+        let cmd = Self::normalize_cmd(raw_cmd);
+        if self.try_coalesce_tail(&cmd) {
+            return true;
+        }
+        if self.items.len() >= self.max_items {
+            if is_critical_input_cmd(&cmd) {
+                if let Some(pos) = self.items.iter().position(is_low_priority_clipboard_cmd) {
+                    self.items.remove(pos);
+                    self.stats.dropped_overflow = self.stats.dropped_overflow.saturating_add(1);
+                }
+                // Always preserve ReleaseAllKeys, Shutdown, key-up, and button-up edges.
+            } else if is_low_priority_clipboard_cmd(&cmd) {
+                self.stats.dropped_overflow = self.stats.dropped_overflow.saturating_add(1);
+                self.stats.depth = self.items.len();
+                return false;
+            } else if let Some(pos) = self.items.iter().position(is_low_priority_clipboard_cmd) {
+                self.items.remove(pos);
+                self.stats.dropped_overflow = self.stats.dropped_overflow.saturating_add(1);
+            } else {
+                self.stats.dropped_overflow = self.stats.dropped_overflow.saturating_add(1);
+                self.stats.depth = self.items.len();
+                return false;
+            }
+        }
+        self.items.push_back(cmd);
+        self.stats.depth = self.items.len();
+        self.stats.max_depth = self.stats.max_depth.max(self.stats.depth);
+        true
+    }
+
+    fn pop(&mut self) -> Option<InputWorkerCmd> {
+        let cmd = self.items.pop_front();
+        self.stats.depth = self.items.len();
+        cmd
+    }
+}
+
 /// Dedicated OS worker thread isolating all blocking Win32 `SendInput`, `SetThreadDesktop`, and
 /// clipboard calls off Tokio runtime worker threads. Joins cleanly on drop.
 ///
-/// Shares an atomic `active_desktop_epoch` handle so any queued old-desktop input is dropped
-/// immediately before `SendInput` whenever the active Windows desktop transitions.
+/// Uses a bounded, observable queue with equivalence coalescing:
+/// - Absolute `PointerMove` keeps only the latest value within the tail run.
+/// - Relative `PointerDelta` and `Scroll` (`Changed`) accumulate losslessly in `f64` within the
+///   tail run (preserving PR #49's subpixel `VirtualCursorState` and PR #48's `DisplayGeometrySnapshot`).
+/// - Keyboard, mouse-button, stylus, gamepad edges, and `ReleaseAllKeys` are strict barriers and
+///   never coalesce or reorder across each other.
 pub struct Win32InputWorker {
-    tx: mpsc::Sender<InputWorkerCmd>,
-    pending_fast_moves: Arc<AtomicUsize>,
+    queue: Arc<(Mutex<BoundedInputQueue>, std::sync::Condvar)>,
     active_desktop_epoch: Arc<std::sync::atomic::AtomicU64>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -432,9 +772,11 @@ impl Win32InputWorker {
 
     /// Spawns the dedicated `"vela-win-input"` OS worker thread fenced by `active_desktop_epoch`.
     pub fn spawn_with_epoch(active_desktop_epoch: Arc<std::sync::atomic::AtomicU64>) -> Self {
-        let (tx, rx) = mpsc::channel::<InputWorkerCmd>();
-        let pending_fast_moves = Arc::new(AtomicUsize::new(0));
-        let pending_bg = Arc::clone(&pending_fast_moves);
+        let queue = Arc::new((
+            Mutex::new(BoundedInputQueue::new(INPUT_WORKER_MAX_QUEUE_ITEMS)),
+            std::sync::Condvar::new(),
+        ));
+        let queue_bg = Arc::clone(&queue);
         let epoch_bg = Arc::clone(&active_desktop_epoch);
 
         let handle = std::thread::Builder::new()
@@ -451,7 +793,20 @@ impl Win32InputWorker {
                         }
                     }
                 };
-                while let Ok(cmd) = rx.recv() {
+                loop {
+                    let cmd = {
+                        let (lock, cv) = &*queue_bg;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = guard.pop() {
+                                break item;
+                            }
+                            if guard.closed {
+                                break InputWorkerCmd::Shutdown;
+                            }
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
                     match cmd {
                         InputWorkerCmd::Input {
                             event,
@@ -480,9 +835,6 @@ impl Win32InputWorker {
                             geometry,
                             desktop_epoch,
                         } => {
-                            if is_coalescible_fast_packet(&pkt) {
-                                pending_bg.fetch_sub(1, Ordering::Relaxed);
-                            }
                             if !epoch_matches(desktop_epoch) {
                                 continue;
                             }
@@ -502,6 +854,60 @@ impl Win32InputWorker {
                             {
                                 cb(target_px, pkt.aux);
                             }
+                        }
+                        InputWorkerCmd::CoalescedDelta {
+                            dx,
+                            dy,
+                            aux,
+                            is_fast,
+                            monitor_bounds,
+                            geometry,
+                            desktop_epoch,
+                        } => {
+                            if !epoch_matches(desktop_epoch) {
+                                continue;
+                            }
+                            let event = InputEvent::PointerDelta {
+                                dx: dx as f32,
+                                dy: dy as f32,
+                            };
+                            let target_px = dispatch_input_event_with_cursor_and_geometry(
+                                &event,
+                                monitor_bounds,
+                                &mut virtual_cursor,
+                                geometry.as_deref(),
+                            );
+                            if let Some(ref cb) = pointer_cb {
+                                cb(target_px, if is_fast { aux } else { 0 });
+                            }
+                        }
+                        InputWorkerCmd::CoalescedScroll {
+                            x_norm,
+                            y_norm,
+                            dx,
+                            dy,
+                            aux: _,
+                            is_fast: _,
+                            monitor_bounds,
+                            geometry,
+                            desktop_epoch,
+                        } => {
+                            if !epoch_matches(desktop_epoch) {
+                                continue;
+                            }
+                            let event = InputEvent::Scroll {
+                                x_norm,
+                                y_norm,
+                                dx: dx as f32,
+                                dy: dy as f32,
+                                phase: ScrollPhase::Changed,
+                            };
+                            let _ = dispatch_input_event_with_cursor_and_geometry(
+                                &event,
+                                monitor_bounds,
+                                &mut virtual_cursor,
+                                geometry.as_deref(),
+                            );
                         }
                         InputWorkerCmd::SetPointerMoveCallback(cb) => {
                             pointer_cb = cb;
@@ -558,21 +964,39 @@ impl Win32InputWorker {
             .ok();
 
         Self {
-            tx,
-            pending_fast_moves,
+            queue,
             active_desktop_epoch,
             join_handle: Mutex::new(handle),
         }
     }
 
+    fn enqueue(&self, cmd: InputWorkerCmd) {
+        let (lock, cv) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pushed = guard.push(cmd);
+        let dropped = guard.stats.dropped_overflow;
+        drop(guard);
+        if pushed {
+            cv.notify_one();
+        } else if dropped == 1 || dropped.is_multiple_of(128) {
+            tracing::warn!("Win32InputWorker queue overflow (total_dropped={dropped})");
+        }
+    }
+
+    /// Returns a snapshot of bounded queue depth and coalescing/overflow counters.
+    pub fn queue_stats(&self) -> InputWorkerQueueStats {
+        let (lock, _) = &*self.queue;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stats
+    }
+
     /// Registers a callback fired immediately after synthetic pointer motion is resolved/sent.
     pub fn set_pointer_move_callback(&self, cb: Option<PointerMoveCallback>) {
-        let _ = self.tx.send(InputWorkerCmd::SetPointerMoveCallback(cb));
+        self.enqueue(InputWorkerCmd::SetPointerMoveCallback(cb));
     }
 
     /// Clears the cached floating-point virtual cursor position (e.g. on display switch or session stop).
     pub fn reset_virtual_cursor(&self) {
-        let _ = self.tx.send(InputWorkerCmd::ResetVirtualCursor);
+        self.enqueue(InputWorkerCmd::ResetVirtualCursor);
     }
 
     pub fn set_active_desktop_epoch(&self, epoch: u64) {
@@ -590,7 +1014,7 @@ impl Win32InputWorker {
         geometry: Option<Arc<crate::display::DisplayGeometrySnapshot>>,
         desktop_epoch: Option<u64>,
     ) {
-        let _ = self.tx.send(InputWorkerCmd::Input {
+        self.enqueue(InputWorkerCmd::Input {
             event,
             monitor_bounds,
             geometry,
@@ -609,26 +1033,12 @@ impl Win32InputWorker {
         geometry: Option<Arc<crate::display::DisplayGeometrySnapshot>>,
         desktop_epoch: Option<u64>,
     ) {
-        if is_coalescible_fast_packet(&pkt) {
-            let depth = self.pending_fast_moves.load(Ordering::Relaxed);
-            if depth >= 128 {
-                return;
-            }
-            self.pending_fast_moves.fetch_add(1, Ordering::Relaxed);
-        }
-        if self
-            .tx
-            .send(InputWorkerCmd::FastInput {
-                pkt,
-                monitor_bounds,
-                geometry,
-                desktop_epoch,
-            })
-            .is_err()
-            && is_coalescible_fast_packet(&pkt)
-        {
-            self.pending_fast_moves.fetch_sub(1, Ordering::Relaxed);
-        }
+        self.enqueue(InputWorkerCmd::FastInput {
+            pkt,
+            monitor_bounds,
+            geometry,
+            desktop_epoch,
+        });
     }
 
     pub fn send_switch_space(&self, direction: i8) {
@@ -636,7 +1046,7 @@ impl Win32InputWorker {
     }
 
     pub fn send_switch_space_epoch(&self, direction: i8, desktop_epoch: Option<u64>) {
-        let _ = self.tx.send(InputWorkerCmd::SwitchSpace {
+        self.enqueue(InputWorkerCmd::SwitchSpace {
             direction,
             desktop_epoch,
         });
@@ -647,45 +1057,45 @@ impl Win32InputWorker {
     }
 
     pub fn send_pinch_zoom_epoch(&self, scale_delta: f32, desktop_epoch: Option<u64>) {
-        let _ = self.tx.send(InputWorkerCmd::PinchZoom {
+        self.enqueue(InputWorkerCmd::PinchZoom {
             scale_delta,
             desktop_epoch,
         });
     }
 
     pub fn send_clipboard_text(&self, text: String) {
-        let _ = self.tx.send(InputWorkerCmd::ClipboardText(text));
+        self.enqueue(InputWorkerCmd::ClipboardText(text));
     }
 
     pub fn send_clipboard_image(&self, mime: String, bytes: Vec<u8>) {
-        let _ = self.tx.send(InputWorkerCmd::ClipboardImage { mime, bytes });
+        self.enqueue(InputWorkerCmd::ClipboardImage { mime, bytes });
     }
 
     pub fn set_key_translation_mode(&self, mode: KeyTranslationMode) {
-        let _ = self.tx.send(InputWorkerCmd::SetKeyTranslationMode(mode));
+        self.enqueue(InputWorkerCmd::SetKeyTranslationMode(mode));
     }
 
     pub fn release_all_keys(&self) {
-        let _ = self.tx.send(InputWorkerCmd::ReleaseAllKeys);
+        self.enqueue(InputWorkerCmd::ReleaseAllKeys);
     }
 }
 
 impl Drop for Win32InputWorker {
     fn drop(&mut self) {
-        let _ = self.tx.send(InputWorkerCmd::Shutdown);
+        {
+            let (lock, cv) = &*self.queue;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.items.push_back(InputWorkerCmd::Shutdown);
+            guard.stats.depth = guard.items.len();
+            cv.notify_all();
+        }
         if let Ok(mut guard) = self.join_handle.lock()
             && let Some(handle) = guard.take()
         {
             let _ = handle.join();
         }
     }
-}
-
-fn is_coalescible_fast_packet(pkt: &FastInputPacket) -> bool {
-    matches!(
-        pkt.op_kind(),
-        Ok(FastInputOp::PointerMove | FastInputOp::PointerDelta | FastInputOp::Scroll)
-    )
 }
 
 pub const STYLUS_FLAG_CONTACT: u8 = 0x01;
@@ -2852,8 +3262,17 @@ mod windows_impl {
 }
 
 #[cfg(test)]
+fn is_coalescible_fast_packet(pkt: &FastInputPacket) -> bool {
+    matches!(
+        pkt.op_kind(),
+        Ok(FastInputOp::PointerMove | FastInputOp::PointerDelta | FastInputOp::Scroll)
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     #[test]
     fn maps_normalized_coords_across_multi_monitor_virtual_desktop() {
@@ -3686,5 +4105,177 @@ mod tests {
             f4: 0.0,
         };
         assert!(is_coalescible_fast_packet(&move_pkt));
+    }
+
+    #[test]
+    fn bounded_input_queue_conserves_deltas_and_scrolls_and_preserves_edges() {
+        let mut q = BoundedInputQueue::new(32);
+        let bounds = (0, 0, 1920, 1080);
+
+        // 1. Absolute PointerMove coalesces to latest value & newest aux echo seq.
+        for i in 1..=200u16 {
+            assert!(q.push(InputWorkerCmd::FastInput {
+                pkt: FastInputPacket {
+                    op: FastInputOp::PointerMove as u8,
+                    flags: 0,
+                    aux: i,
+                    f0: f32::from(i) / 200.0,
+                    f1: 0.5,
+                    f2: 0.0,
+                    f3: 0.0,
+                    f4: 0.0,
+                },
+                monitor_bounds: bounds,
+                geometry: None,
+                desktop_epoch: Some(1),
+            }));
+        }
+        assert_eq!(q.stats.depth, 1);
+        assert_eq!(q.stats.coalesced_pointer_moves, 199);
+        match q.pop().unwrap() {
+            InputWorkerCmd::FastInput { pkt, .. } => {
+                assert_eq!(pkt.aux, 200);
+                assert!((pkt.f0 - 1.0).abs() < 1e-6);
+            }
+            _ => panic!("expected coalesced PointerMove"),
+        }
+
+        // 2. Relative PointerDelta accumulates losslessly in f64 across 1000 subpixel samples.
+        for i in 1..=1000u16 {
+            assert!(q.push(InputWorkerCmd::FastInput {
+                pkt: FastInputPacket {
+                    op: FastInputOp::PointerDelta as u8,
+                    flags: 0,
+                    aux: i,
+                    f0: 0.25,
+                    f1: -0.5,
+                    f2: 0.0,
+                    f3: 0.0,
+                    f4: 0.0,
+                },
+                monitor_bounds: bounds,
+                geometry: None,
+                desktop_epoch: Some(1),
+            }));
+        }
+        assert_eq!(q.stats.depth, 1);
+        assert_eq!(q.stats.coalesced_pointer_deltas, 999);
+        assert_eq!(q.stats.dropped_overflow, 0);
+        match q.pop().unwrap() {
+            InputWorkerCmd::CoalescedDelta {
+                dx,
+                dy,
+                aux,
+                is_fast,
+                ..
+            } => {
+                assert!(is_fast);
+                assert_eq!(aux, 1000);
+                assert!((dx - 250.0).abs() < 1e-9);
+                assert!((dy - -500.0).abs() < 1e-9);
+            }
+            _ => panic!("expected CoalescedDelta"),
+        }
+
+        // 3. Scroll accumulates losslessly in f64 and NEVER merges across a button edge barrier.
+        assert!(q.push(InputWorkerCmd::FastInput {
+            pkt: FastInputPacket {
+                op: FastInputOp::Scroll as u8,
+                flags: 0,
+                aux: 1,
+                f0: 0.2,
+                f1: 0.3,
+                f2: 1.5,
+                f3: -2.0,
+                f4: 0.0,
+            },
+            monitor_bounds: bounds,
+            geometry: None,
+            desktop_epoch: Some(1),
+        }));
+        assert!(q.push(InputWorkerCmd::FastInput {
+            pkt: FastInputPacket {
+                op: FastInputOp::Scroll as u8,
+                flags: 0,
+                aux: 2,
+                f0: 0.4,
+                f1: 0.5,
+                f2: 2.5,
+                f3: -3.0,
+                f4: 0.0,
+            },
+            monitor_bounds: bounds,
+            geometry: None,
+            desktop_epoch: Some(1),
+        }));
+        assert!(q.push(InputWorkerCmd::Input {
+            event: InputEvent::PointerButton {
+                x_norm: 0.4,
+                y_norm: 0.5,
+                button: MouseButton::Left,
+                down: true,
+                use_current_pos: true,
+            },
+            monitor_bounds: bounds,
+            geometry: None,
+            desktop_epoch: Some(1),
+        }));
+        assert!(q.push(InputWorkerCmd::FastInput {
+            pkt: FastInputPacket {
+                op: FastInputOp::Scroll as u8,
+                flags: 0,
+                aux: 3,
+                f0: 0.6,
+                f1: 0.7,
+                f2: 10.0,
+                f3: 20.0,
+                f4: 0.0,
+            },
+            monitor_bounds: bounds,
+            geometry: None,
+            desktop_epoch: Some(1),
+        }));
+        assert_eq!(q.stats.depth, 3);
+        match q.pop().unwrap() {
+            InputWorkerCmd::CoalescedScroll {
+                x_norm,
+                y_norm,
+                dx,
+                dy,
+                ..
+            } => {
+                assert!((x_norm - 0.4).abs() < 1e-6);
+                assert!((y_norm - 0.5).abs() < 1e-6);
+                assert!((dx - 4.0).abs() < 1e-9);
+                assert!((dy - -5.0).abs() < 1e-9);
+            }
+            _ => panic!("expected first CoalescedScroll before button barrier"),
+        }
+        assert!(matches!(
+            q.pop().unwrap(),
+            InputWorkerCmd::Input {
+                event: InputEvent::PointerButton { down: true, .. },
+                ..
+            }
+        ));
+        match q.pop().unwrap() {
+            InputWorkerCmd::CoalescedScroll { dx, dy, .. } => {
+                assert!((dx - 10.0).abs() < 1e-9);
+                assert!((dy - 20.0).abs() < 1e-9);
+            }
+            _ => panic!("expected second CoalescedScroll after button barrier"),
+        }
+
+        // 4. Hard bound prioritizes ReleaseAllKeys and reports overflow observably.
+        for i in 0..40 {
+            let _ = q.push(InputWorkerCmd::ClipboardText(format!("clip-{i}")));
+        }
+        assert!(q.stats.dropped_overflow > 0);
+        assert!(q.push(InputWorkerCmd::ReleaseAllKeys));
+        assert!(
+            q.items
+                .iter()
+                .any(|c| matches!(c, InputWorkerCmd::ReleaseAllKeys))
+        );
     }
 }

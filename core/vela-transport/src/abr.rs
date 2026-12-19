@@ -157,6 +157,18 @@ impl AbrController {
         self.baseline_rtt_ms
     }
 
+    pub fn ewma_rtt_ms(&self) -> f64 {
+        self.ewma_rtt_ms
+    }
+
+    pub fn measured_ceiling_kbps(&self) -> Option<u32> {
+        self.non_lan_measured_ceiling_kbps.map(|(_, c)| c)
+    }
+
+    pub fn rtt_window_len(&self) -> usize {
+        self.rtt_window.len()
+    }
+
     pub fn current_action(&self) -> AbrAction {
         AbrAction {
             target_bitrate_kbps: self.current_kbps,
@@ -189,6 +201,30 @@ impl AbrController {
         self.in_startup_ramp = false;
         self.stable_ticks = 0;
         self.consecutive_high_inflation_ticks = 0;
+    }
+
+    /// Fully clears path-specific RTT, EWMA, cwnd, backoff, and ceiling memory while keeping
+    /// current `(current_kbps, current_fps)` and re-entering startup ramp.
+    pub fn reset_stats_on_roam(&mut self) {
+        self.baseline_rtt_ms = 0.0;
+        self.ewma_rtt_ms = 0.0;
+        self.rtt_window.clear();
+        self.last_active_cwnd = None;
+        self.last_loss_backoff_at = None;
+        self.non_lan_measured_ceiling_kbps = None;
+        self.stable_ticks = 0;
+        self.consecutive_high_inflation_ticks = 0;
+        self.prev_inflation_ms = 0.0;
+        self.in_startup_ramp = true;
+        self.last_had_loss = false;
+    }
+
+    /// Fully resets the controller for a new cold-start or roamed path, installing the new
+    /// conservative seed `(initial_kbps, fps)` and clearing every prior path measurement.
+    pub fn reset_for_path(&mut self, initial_kbps: u32, fps: u8) {
+        self.reset_stats_on_roam();
+        self.current_kbps = initial_kbps.clamp(self.min_kbps, self.max_kbps);
+        self.current_fps = fps.clamp(ABR_MIN_FPS, self.max_fps);
     }
 
     /// Records an active ultra-low-RTT / USB-C bitrate ceiling floor (e.g. `45_000` kbps) so

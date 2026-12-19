@@ -345,11 +345,32 @@ impl GccController {
         self.rtt_window.clear();
         self.baseline_rtt_ms = 0.0;
         self.standing_queue_since = None;
+        self.in_startup = true;
         self.observed_loss_rate = 0.0;
         self.last_acked_receive_kbps = None;
         self.last_backoff_at = None;
         self.last_backoff_anchored_to_acked = false;
         self.last_increase_at = Some(now);
+    }
+
+    /// Fully resets GCC for a new cold-start or roamed path with explicit seed `(initial_kbps, fps)`
+    /// while re-enabling startup probing so healthy feedback ramps promptly.
+    pub fn reset_for_path(&mut self, initial_kbps: u32, fps: u8, now: Instant) {
+        self.current_kbps = initial_kbps.clamp(self.min_kbps, self.max_kbps);
+        self.current_fps = fps.clamp(ABR_MIN_FPS, self.max_fps);
+        self.reset_on_roam(now);
+    }
+
+    pub fn in_startup(&self) -> bool {
+        self.in_startup
+    }
+
+    pub fn baseline_rtt_ms(&self) -> f64 {
+        self.baseline_rtt_ms
+    }
+
+    pub fn rtt_window_len(&self) -> usize {
+        self.rtt_window.len()
     }
 
     pub fn bandwidth_usage(&self) -> BandwidthUsage {

@@ -2221,6 +2221,13 @@ fn main() -> Result<()> {
                     transport_kind: Some(snap.transport_kind.clone()),
                     hello_completed: Some(snap.hello_completed),
                     protocol_data_seen: Some(snap.protocol_data_seen),
+                    path_kind: snap.path_kind.clone(),
+                    transport_mode: snap.transport_mode.clone(),
+                    loss_permille: snap.loss_permille,
+                    actual_send_kbps: snap.actual_send_kbps,
+                    adaptation_reason: snap.adaptation_reason.clone(),
+                    encode_width: snap.encode_width,
+                    encode_height: snap.encode_height,
                     host_name: host_name.clone(),
                     lan_ip: cur_lan.to_string(),
                     tailscale_ip: cur_ts.to_string(),
@@ -2658,6 +2665,13 @@ mod windows_shell {
                         hello_completed: svc.hello_completed.unwrap_or(false),
                         protocol_data_seen: svc.protocol_data_seen.unwrap_or(false),
                         transport_kind: t_kind,
+                        path_kind: svc.path_kind,
+                        transport_mode: svc.transport_mode,
+                        loss_permille: svc.loss_permille,
+                        actual_send_kbps: svc.actual_send_kbps,
+                        adaptation_reason: svc.adaptation_reason,
+                        encode_width: svc.encode_width,
+                        encode_height: svc.encode_height,
                     }
                 } else {
                     SessionStatusSnapshot::default()

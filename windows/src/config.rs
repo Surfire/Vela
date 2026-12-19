@@ -948,6 +948,20 @@ pub struct ServiceRuntimeState {
     pub hello_completed: Option<bool>,
     #[serde(default)]
     pub protocol_data_seen: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_permille: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_send_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptation_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_height: Option<u16>,
     pub host_name: String,
     pub lan_ip: String,
     pub tailscale_ip: String,
@@ -1005,6 +1019,13 @@ impl ServiceRuntimeState {
             && self.client_name == other.client_name
             && self.rtt_ms == other.rtt_ms
             && self.bitrate_kbps == other.bitrate_kbps
+            && self.path_kind == other.path_kind
+            && self.transport_mode == other.transport_mode
+            && self.loss_permille == other.loss_permille
+            && self.actual_send_kbps == other.actual_send_kbps
+            && self.adaptation_reason == other.adaptation_reason
+            && self.encode_width == other.encode_width
+            && self.encode_height == other.encode_height
     }
 }
 
@@ -1879,6 +1900,13 @@ mod tests {
             transport_kind: Some("usb_bridge".into()),
             hello_completed: Some(true),
             protocol_data_seen: Some(true),
+            path_kind: Some("usb_bridge".into()),
+            transport_mode: Some("stream_per_frame".into()),
+            loss_permille: Some(0),
+            actual_send_kbps: Some(24_500),
+            adaptation_reason: Some("healthy".into()),
+            encode_width: Some(2560),
+            encode_height: Some(1600),
             host_name: "DESKTOP-VELA".to_string(),
             lan_ip: "192.168.1.42".to_string(),
             tailscale_ip: "100.64.0.10".to_string(),
@@ -1950,6 +1978,13 @@ mod tests {
                 assert!(s.app_version.is_empty());
                 assert!(s.service_version.is_empty());
                 assert!(s.listener_bound.is_none());
+                assert!(s.path_kind.is_none());
+                assert!(s.transport_mode.is_none());
+                assert!(s.loss_permille.is_none());
+                assert!(s.actual_send_kbps.is_none());
+                assert!(s.adaptation_reason.is_none());
+                assert!(s.encode_width.is_none());
+                assert!(s.encode_height.is_none());
             }
             other => panic!("expected legacy JSON Loaded, got {other:?}"),
         }
