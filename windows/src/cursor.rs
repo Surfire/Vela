@@ -1185,8 +1185,16 @@ mod tests {
         assert!(echo.visible);
         assert!(echo.in_bounds);
         assert_eq!(echo.input_echo_seq, 7);
-        assert_eq!(echo.x_norm, 960.0 / 1920.0);
-        assert_eq!(echo.y_norm, 540.0 / 1080.0);
+        assert!((echo.x_norm - (960.5 / 1920.0)).abs() < 1e-6);
+        assert!((echo.y_norm - (540.5 / 1080.0)).abs() < 1e-6);
+        assert_eq!(
+            crate::display::norm_to_screen_px_rect(
+                echo.x_norm,
+                echo.y_norm,
+                DisplayRectPx::from_tuple(bounds)
+            ),
+            (960, 540)
+        );
         assert!(echo_png.is_empty());
 
         // Stale input_seq (6 < 7) must not regress last_applied_input_seq.
@@ -1238,8 +1246,8 @@ mod tests {
         assert!(settle.visible);
         assert!(settle.in_bounds);
         assert_eq!(settle.input_echo_seq, 7);
-        assert_eq!(settle.x_norm, 1000.0 / 1920.0);
-        assert_eq!(settle.y_norm, 540.0 / 1080.0);
+        assert!((settle.x_norm - (1000.5 / 1920.0)).abs() < 1e-6);
+        assert!((settle.y_norm - (540.5 / 1080.0)).abs() < 1e-6);
         assert!(settle_png.is_empty());
 
         // Subsequent idle tick still inside 40ms grace emits nothing (no duplicate settle flood).
@@ -1267,8 +1275,8 @@ mod tests {
             )
             .expect("live physical cursor move expected after grace expiry");
         assert_eq!(live.input_echo_seq, 7);
-        assert_eq!(live.x_norm, 1200.0 / 1920.0);
-        assert_eq!(live.y_norm, 600.0 / 1080.0);
+        assert!((live.x_norm - (1200.5 / 1920.0)).abs() < 1e-6);
+        assert!((live.y_norm - (600.5 / 1080.0)).abs() < 1e-6);
     }
 
     #[test]
