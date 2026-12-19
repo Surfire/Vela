@@ -1256,7 +1256,8 @@ mod windows_impl {
                 active: active.clone(),
             });
         }
-        let mut last_err: Option<DesktopSwitchError> = None;
+        let last_err: std::cell::RefCell<Option<DesktopSwitchError>> =
+            std::cell::RefCell::new(None);
         let switched_ok = THREAD_SWITCHED_DESKTOP.with(|slot| {
             let mut cached = slot.borrow_mut();
             transition_thread_desktop(
@@ -1267,7 +1268,7 @@ mod windows_impl {
                 || match open_active_input_desktop_for_switch() {
                     Some(g) => Some(g),
                     None => {
-                        last_err = Some(DesktopSwitchError::OpenFailed(
+                        *last_err.borrow_mut() = Some(DesktopSwitchError::OpenFailed(
                             "OpenInputDesktop returned error".to_string(),
                         ));
                         None
@@ -1278,7 +1279,7 @@ mod windows_impl {
                     Ok(()) => true,
                     Err(err) => {
                         debug!("SetThreadDesktop({policy:?}) failed: {err}");
-                        last_err =
+                        *last_err.borrow_mut() =
                             Some(DesktopSwitchError::SetThreadDesktopFailed(err.to_string()));
                         false
                     }
@@ -1302,11 +1303,11 @@ mod windows_impl {
             }
             Ok(resolved)
         } else {
-            Err(
-                last_err.unwrap_or_else(|| DesktopSwitchError::PolicyMismatch {
+            Err(last_err
+                .into_inner()
+                .unwrap_or_else(|| DesktopSwitchError::PolicyMismatch {
                     active: active_name.unwrap_or_else(|| "Unknown".to_string()),
-                }),
-            )
+                }))
         }
     }
 
