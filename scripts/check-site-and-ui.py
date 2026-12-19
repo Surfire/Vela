@@ -340,12 +340,19 @@ def resolve_site_asset(root: Path, ref: str) -> bool:
     # Check direct site/<ref>
     if (root / "site" / norm).is_file():
         return True
-    # Account for .github/workflows/pages.yml staging docs/brand/ -> _site/assets/brand/
+    # Account for .github/workflows/pages.yml staging docs/brand/ -> _site/assets/brand/,
+    # docs/assets/ -> _site/docs/assets/, and SKILL.md -> _site/SKILL.md
     parts = norm.parts
     if len(parts) >= 3 and parts[0] == "assets" and parts[1] == "brand":
         brand_rel = Path(*parts[2:])
         if (root / "docs" / "brand" / brand_rel).is_file():
             return True
+    if len(parts) >= 3 and parts[0] == "docs" and parts[1] == "assets":
+        asset_rel = Path(*parts[2:])
+        if (root / "docs" / "assets" / asset_rel).is_file():
+            return True
+    if parts == ("SKILL.md",) and (root / "SKILL.md").is_file():
+        return True
     return False
 
 
