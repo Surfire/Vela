@@ -5,7 +5,7 @@
 
 use crate::config::{HostConfig, UpdateChannel};
 use crate::display::DisplayModeStatus;
-use crate::display::vdd::VddDriverKind;
+use crate::display::vdd::{SUDOVDA_RELEASE_URL, VDD_GUIDE_URL, VddDriverKind, VddHealthSnapshot};
 use crate::gamepad::ActiveGamepadSummary;
 use crate::session::SessionStatusSnapshot;
 use crate::updater::UpdateCheckOutcome;
@@ -60,6 +60,7 @@ pub enum HostToUi {
         serving_display_mode: String,
         virtual_display_guide_url: String,
         vdd_driver: String,
+        vdd_health: VddHealthSnapshot,
         vigem_installed: bool,
         vigem_download_url: String,
         active_gamepads: Vec<ActiveGamepadSummary>,
@@ -197,12 +198,18 @@ pub fn is_allowed_ui_url(uri: &str) -> bool {
 }
 
 /// Validates an external URL requested from the Settings UI (strictly HTTPS allow-listed).
+///
+/// Virtual display driver links are locked to the exact official release pages so arbitrary
+/// external URLs, lookalike hostnames, query strings, or unexpected subpaths are refused.
 pub fn is_allowed_external_url(url: &str) -> bool {
     let trimmed = url.trim();
-    trimmed.starts_with("https://github.com/Surfire/Vela")
-        || trimmed.starts_with("https://github.com/VirtualDrivers/Virtual-Display-Driver")
-        || trimmed.starts_with("https://github.com/SudoMaker/SudoVDA")
-        || trimmed.starts_with("https://github.com/nefarius/ViGEmBus")
+    trimmed == VDD_GUIDE_URL
+        || trimmed == SUDOVDA_RELEASE_URL
+        || trimmed == crate::gamepad::VIGEMBUS_DOWNLOAD_URL
+        || trimmed == "https://github.com/Surfire/Vela"
+        || trimmed.starts_with("https://github.com/Surfire/Vela/")
+        || trimmed == "https://github.com/nefarius/ViGEmBus"
+        || trimmed.starts_with("https://github.com/nefarius/ViGEmBus/")
 }
 
 /// Resolves an embedded UI asset by path under `UI_ORIGIN`.
@@ -371,6 +378,19 @@ impl VelaUiWindow {
         }
     }
 
+    /// Registers an optional Win32 `WM_APP + N` message posted to `owner_hwnd` whenever the UI
+    /// window becomes active again (used to re-probe VDD state after returning from the guide page).
+    pub fn set_activated_notify(&self, msg: u32) {
+        #[cfg(windows)]
+        {
+            self.inner.set_activated_notify(msg);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = msg;
+        }
+    }
+
     #[cfg(windows)]
     pub fn show(
         &self,
@@ -442,9 +462,9 @@ mod windows_impl {
         GetClientRect, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsIconic, LoadCursorW,
         MINMAXINFO, PostMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
         SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-        WM_NCCREATE, WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW,
-        WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+        WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED,
+        WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCCREATE, WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE,
+        WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{Error, HRESULT, HSTRING, Interface, PCWSTR, PWSTR, w};
 
@@ -754,6 +774,7 @@ mod windows_impl {
         hwnd: Cell<isize>,
         owner_hwnd: Cell<isize>,
         notify_msg: Cell<u32>,
+        activated_msg: Cell<u32>,
         dark_mode: Cell<bool>,
         webview: RefCell<Option<WebViewInstance>>,
     }
@@ -782,6 +803,10 @@ mod windows_impl {
             {
                 wv.set_dark_mode(dark_mode);
             }
+        }
+
+        pub fn set_activated_notify(&self, msg: u32) {
+            self.activated_msg.set(msg);
         }
 
         pub fn close(&self) {
@@ -1046,6 +1071,24 @@ mod windows_impl {
                 }
                 LRESULT(0)
             }
+            WM_ACTIVATE => {
+                let state = (wparam.0 & 0xFFFF) as u32;
+                let activated_msg = inner.activated_msg.get();
+                if state != WA_INACTIVE && activated_msg != 0 {
+                    let owner_raw = inner.owner_hwnd.get();
+                    if owner_raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(owner_raw as *mut core::ffi::c_void)),
+                                activated_msg,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_SETFOCUS => {
                 if let Ok(g) = inner.webview.try_borrow()
                     && let Some(wv) = g.as_ref()
@@ -1135,13 +1178,29 @@ mod tests {
         assert!(resolve_ui_asset("https://evil.example/index.html").is_none());
 
         assert!(is_allowed_external_url(
+            "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases"
+        ));
+        assert!(!is_allowed_external_url(
             "https://github.com/VirtualDrivers/Virtual-Display-Driver"
+        ));
+        assert!(!is_allowed_external_url(
+            "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases?evil=1"
+        ));
+        assert!(!is_allowed_external_url(
+            "https://github.com/VirtualDrivers/Virtual-Display-Driver.evil.com/releases"
         ));
         assert!(is_allowed_external_url(
             "https://github.com/SudoMaker/SudoVDA/releases"
         ));
+        assert!(!is_allowed_external_url(
+            "https://github.com/SudoMaker/SudoVDA/releases#frag"
+        ));
         assert!(is_allowed_external_url(
             crate::gamepad::VIGEMBUS_DOWNLOAD_URL
+        ));
+        assert!(is_allowed_external_url("https://github.com/Surfire/Vela"));
+        assert!(!is_allowed_external_url(
+            "https://github.com/Surfire/Vela.evil.com"
         ));
         assert!(!is_allowed_external_url("https://evil.example/"));
     }
@@ -1191,6 +1250,19 @@ mod tests {
             serving_display_mode: "primary".into(),
             virtual_display_guide_url: crate::display::VIRTUAL_DISPLAY_GUIDE_URL.into(),
             vdd_driver: format_vdd_driver_label(VddDriverKind::SudoVda).into(),
+            vdd_health: VddHealthSnapshot {
+                driver_kind: VddDriverKind::SudoVda,
+                state: crate::display::vdd::VddHealthState::Active,
+                reason_code: crate::display::vdd::VddReasonCode::VirtualMonitorReady,
+                evidence: vec![
+                    r"active_monitor:\\.\DISPLAY2:SudoVDA:1920x1080:capture_ready".into(),
+                ],
+                active_monitor: Some(r"\\.\DISPLAY2".into()),
+                is_rdp: false,
+                capture_ready: true,
+                checked_generation: 3,
+                recommended_action: crate::display::vdd::VddRecommendedAction::None,
+            },
             vigem_installed: true,
             vigem_download_url: crate::gamepad::VIGEMBUS_DOWNLOAD_URL.into(),
             active_gamepads: vec![ActiveGamepadSummary {
@@ -1210,6 +1282,10 @@ mod tests {
         };
         let json = serde_json::to_string(&snap).unwrap();
         assert!(json.contains("\"vdd_driver\":\"SudoVDA\""));
+        assert!(json.contains("\"vdd_health\":{"));
+        assert!(json.contains("\"state\":\"active\""));
+        assert!(json.contains("\"reason_code\":\"virtual_monitor_ready\""));
+        assert!(json.contains("\"checked_generation\":3"));
         assert!(json.contains("\"vigem_installed\":true"));
         assert!(json.contains(
             "\"vigem_download_url\":\"https://github.com/nefarius/ViGEmBus/releases/latest\""
@@ -1242,6 +1318,17 @@ mod tests {
             serving_display_mode: "virtual".into(),
             virtual_display_guide_url: crate::display::VIRTUAL_DISPLAY_GUIDE_URL.into(),
             vdd_driver: format_vdd_driver_label(VddDriverKind::None).into(),
+            vdd_health: VddHealthSnapshot {
+                driver_kind: VddDriverKind::None,
+                state: crate::display::vdd::VddHealthState::Missing,
+                reason_code: crate::display::vdd::VddReasonCode::NoDriverFound,
+                evidence: vec!["scan_complete:no_vdd_found".into()],
+                active_monitor: None,
+                is_rdp: false,
+                capture_ready: false,
+                checked_generation: 1,
+                recommended_action: crate::display::vdd::VddRecommendedAction::InstallDriver,
+            },
             vigem_installed: false,
             vigem_download_url: crate::gamepad::VIGEMBUS_DOWNLOAD_URL.into(),
             active_gamepads: Vec::new(),

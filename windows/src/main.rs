@@ -2168,8 +2168,9 @@ mod windows_shell {
     use vela_win::diag_log;
     use vela_win::display;
     use vela_win::display::vdd::{
-        SnapshotRestoreStatus, VirtualDisplayManager, detect_installed_vdd_driver,
-        has_pending_recovery_snapshots,
+        SUDOVDA_RELEASE_URL, SnapshotRestoreStatus, VDD_GUIDE_URL, VDD_PROBE_TIMEOUT_MS,
+        VddHealthSnapshot, VddProbeCoordinator, VddRetrySchedule, VirtualDisplayManager,
+        has_pending_recovery_snapshots, probe_vdd_health_bounded,
     };
     use vela_win::pairing::PairingPayload;
     use vela_win::service;
@@ -2193,10 +2194,10 @@ mod windows_shell {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetMessageW, GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-        SetWindowLongPtrW, TranslateMessage, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND,
-        WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
-        WNDCLASSEXW, WS_EX_TOOLWINDOW,
+        GetMessageW, GetWindowLongPtrW, KillTimer, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SetTimer, SetWindowLongPtrW, TranslateMessage, WINDOW_STYLE, WM_APP,
+        WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+        WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
     };
     use windows::core::w;
 
@@ -2207,6 +2208,10 @@ mod windows_shell {
     const WM_VELA_UPDATE_INSTALL_RESULT: u32 = WM_APP + 5;
     const WM_VELA_VIEWER_STATE_CHANGED: u32 = WM_APP + 6;
     const WM_VELA_OPEN_VIEWER_TAB: u32 = WM_APP + 7;
+    const WM_VELA_VDD_HEALTH_RESULT: u32 = WM_APP + 8;
+    const WM_VELA_UI_ACTIVATED: u32 = WM_APP + 9;
+    const TIMER_VDD_RETRY: usize = 1;
+    const VDD_GUIDE_RETURN_WINDOW_SECS: u64 = 15 * 60;
 
     struct EffectiveHostIdentity {
         host_name: String,
@@ -2246,6 +2251,11 @@ mod windows_shell {
         pending_install_result: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>,
         update_available_version: RefCell<Option<String>>,
         available_update_manifest: RefCell<Option<WindowsReleaseManifest>>,
+        vdd_probe: RefCell<VddProbeCoordinator>,
+        vdd_retry: RefCell<VddRetrySchedule>,
+        vdd_probe_thread_active: Arc<AtomicBool>,
+        pending_vdd_result: Arc<Mutex<Option<VddHealthSnapshot>>>,
+        vdd_guide_opened_at: Cell<Option<std::time::Instant>>,
         tray: RefCell<TrayController>,
         ui_window: VelaUiWindow,
         ui_rx: mpsc::Receiver<UiToHost>,
@@ -2270,7 +2280,7 @@ mod windows_shell {
         }
 
         fn effective_identity(&self) -> EffectiveHostIdentity {
-            let vdd_kind = detect_installed_vdd_driver();
+            let vdd_kind = self.vdd_probe.borrow().snapshot().driver_kind;
             let fallback_vdd = format_vdd_driver_label(vdd_kind).to_string();
             if let Some(ref shared) = self.companion_state {
                 let svc = shared.read().map(|s| s.clone()).unwrap_or_default();
@@ -2349,7 +2359,7 @@ mod windows_shell {
                 .as_ref()
                 .map(|p| p.display_status())
                 .unwrap_or_else(|| display::probe_displays(cfg.prefer_virtual_display));
-            let vdd_kind = detect_installed_vdd_driver();
+            let vdd_health = self.vdd_probe.borrow().snapshot().clone();
             let discovered = self
                 .discovered_hosts
                 .lock()
@@ -2396,8 +2406,9 @@ mod windows_shell {
                 session: id.session,
                 control_mode: "full_control".to_string(),
                 serving_display_mode,
-                virtual_display_guide_url: vdd_kind.guide_url().to_string(),
+                virtual_display_guide_url: vdd_health.recommended_guide_url().to_string(),
                 vdd_driver: id.vdd_driver,
+                vdd_health,
                 vigem_installed,
                 vigem_download_url: vela_win::gamepad::VIGEMBUS_DOWNLOAD_URL.to_string(),
                 active_gamepads,
@@ -2450,6 +2461,139 @@ mod windows_shell {
                 status_line,
                 detail_line,
                 update_available_version: self.update_available_version.borrow().clone(),
+            }
+        }
+
+        fn kill_vdd_retry_timer(&self) {
+            let hwnd_raw = self.host_hwnd.get();
+            if hwnd_raw != 0 {
+                let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = KillTimer(Some(target), TIMER_VDD_RETRY);
+                }
+            }
+        }
+
+        fn schedule_vdd_retry_timer(&self, delay_ms: u64) {
+            let hwnd_raw = self.host_hwnd.get();
+            if hwnd_raw == 0 {
+                return;
+            }
+            if delay_ms == 0 {
+                self.spawn_vdd_probe_once();
+                return;
+            }
+            let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = SetTimer(
+                    Some(target),
+                    TIMER_VDD_RETRY,
+                    delay_ms.min(u32::MAX as u64) as u32,
+                    None,
+                );
+            }
+        }
+
+        fn spawn_vdd_probe_once(&self) {
+            if self.vdd_probe_thread_active.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let is_rdp = display::is_rdp_session();
+            let Some(generation) = self.vdd_probe.borrow_mut().begin_probe(is_rdp) else {
+                self.vdd_probe_thread_active.store(false, Ordering::SeqCst);
+                return;
+            };
+            let active_flag = Arc::clone(&self.vdd_probe_thread_active);
+            let pending = Arc::clone(&self.pending_vdd_result);
+            let hwnd_raw = self.host_hwnd.get();
+            let spawn_res = std::thread::Builder::new()
+                .name(format!("vela-win-vdd-health-{generation}"))
+                .spawn(move || {
+                    let snapshot = probe_vdd_health_bounded(
+                        generation,
+                        std::time::Duration::from_millis(VDD_PROBE_TIMEOUT_MS),
+                    );
+                    if let Ok(mut guard) = pending.lock() {
+                        let should_replace = guard.as_ref().is_none_or(|prev| {
+                            snapshot.checked_generation >= prev.checked_generation
+                        });
+                        if should_replace {
+                            *guard = Some(snapshot);
+                        }
+                    }
+                    active_flag.store(false, Ordering::SeqCst);
+                    if hwnd_raw != 0 {
+                        let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_VELA_VDD_HEALTH_RESULT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+            if let Err(err) = spawn_res {
+                self.vdd_probe_thread_active.store(false, Ordering::SeqCst);
+                let fallback = VddHealthSnapshot::probe_error(
+                    generation,
+                    is_rdp,
+                    format!("spawn_failed:{err}"),
+                );
+                self.vdd_probe.borrow_mut().apply_result(fallback);
+            }
+        }
+
+        fn trigger_vdd_probe(&self, with_retry: bool) {
+            if with_retry {
+                if let Some(delay_ms) = self.vdd_retry.borrow_mut().start() {
+                    self.schedule_vdd_retry_timer(delay_ms);
+                } else {
+                    self.spawn_vdd_probe_once();
+                }
+            } else {
+                self.spawn_vdd_probe_once();
+            }
+        }
+
+        fn handle_vdd_retry_timer(&self) {
+            self.kill_vdd_retry_timer();
+            self.spawn_vdd_probe_once();
+        }
+
+        fn handle_vdd_health_result(&self) {
+            let result = self
+                .pending_vdd_result
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            let Some(snapshot) = result else {
+                return;
+            };
+            let accepted = self.vdd_probe.borrow_mut().apply_result(snapshot.clone());
+            if !accepted {
+                return;
+            }
+            let next_delay = self.vdd_retry.borrow_mut().on_probe_finished(&snapshot);
+            if let Some(delay_ms) = next_delay {
+                self.schedule_vdd_retry_timer(delay_ms);
+            } else {
+                self.kill_vdd_retry_timer();
+            }
+            self.ui_window.send_to_ui(&self.build_snapshot());
+        }
+
+        fn handle_ui_activated(&self) {
+            let Some(opened_at) = self.vdd_guide_opened_at.get() else {
+                return;
+            };
+            if opened_at.elapsed() <= std::time::Duration::from_secs(VDD_GUIDE_RETURN_WINDOW_SECS) {
+                self.vdd_guide_opened_at.set(None);
+                self.trigger_vdd_probe(true);
+                self.ui_window.send_to_ui(&self.build_snapshot());
+            } else {
+                self.vdd_guide_opened_at.set(None);
             }
         }
 
@@ -2653,8 +2797,20 @@ mod windows_shell {
 
         fn handle_ui_command(&self, cmd: UiToHost) {
             match cmd {
-                UiToHost::RequestState | UiToHost::RefreshDisplays => {
+                UiToHost::RequestState => {
                     self.refresh_companion_state_now();
+                    let needs_initial_probe = {
+                        let probe = self.vdd_probe.borrow();
+                        probe.latest_applied_generation() == 0 && !probe.is_in_flight()
+                    };
+                    if needs_initial_probe {
+                        self.trigger_vdd_probe(false);
+                    }
+                    self.ui_window.send_to_ui(&self.build_snapshot());
+                }
+                UiToHost::RefreshDisplays => {
+                    self.refresh_companion_state_now();
+                    self.trigger_vdd_probe(true);
                     self.ui_window.send_to_ui(&self.build_snapshot());
                 }
                 UiToHost::SaveConfig { mut config } => {
@@ -2898,14 +3054,21 @@ mod windows_shell {
                         }
                     }
                 }
-                UiToHost::OpenExternalUrl { url } => {
-                    if let Err(e) = open_external_url(&url) {
+                UiToHost::OpenExternalUrl { url } => match open_external_url(&url) {
+                    Ok(()) => {
+                        let trimmed = url.trim();
+                        if trimmed == VDD_GUIDE_URL || trimmed == SUDOVDA_RELEASE_URL {
+                            self.vdd_guide_opened_at
+                                .set(Some(std::time::Instant::now()));
+                        }
+                    }
+                    Err(e) => {
                         self.ui_window.send_to_ui(&HostToUi::Toast {
                             message: e.to_string(),
                             is_error: true,
                         });
                     }
-                }
+                },
                 UiToHost::ViewerConnectSaved { id } => {
                     if let Some(host) = self.saved_hosts.get(&id) {
                         self.viewer.connect_host(host);
@@ -3301,6 +3464,11 @@ mod windows_shell {
             pending_install_result: Arc::new(Mutex::new(None)),
             update_available_version: RefCell::new(None),
             available_update_manifest: RefCell::new(None),
+            vdd_probe: RefCell::new(VddProbeCoordinator::new()),
+            vdd_retry: RefCell::new(VddRetrySchedule::new()),
+            vdd_probe_thread_active: Arc::new(AtomicBool::new(false)),
+            pending_vdd_result: Arc::new(Mutex::new(None)),
+            vdd_guide_opened_at: Cell::new(None),
             tray: RefCell::new(TrayController::new()),
             ui_window: VelaUiWindow::new(),
             ui_rx,
@@ -3385,6 +3553,8 @@ mod windows_shell {
             })
         };
 
+        state.ui_window.set_activated_notify(WM_VELA_UI_ACTIVATED);
+
         if !start_hidden || open_viewer_tab {
             let _ = state.ui_window.show(
                 Some(hwnd),
@@ -3401,8 +3571,9 @@ mod windows_shell {
             }
         }
 
-        // Kick off one silent background update check off the UI thread to populate tray + sidebar.
+        // Kick off one silent background update check and one read-only VDD health probe off the UI thread.
         state.trigger_async_update_check(false);
+        state.trigger_vdd_probe(false);
 
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
@@ -3412,6 +3583,7 @@ mod windows_shell {
             }
         }
 
+        state.kill_vdd_retry_timer();
         status_pump.abort();
         state.viewer.shutdown();
         if !is_companion {
@@ -3478,6 +3650,20 @@ mod windows_shell {
                 state.handle_update_install_result();
                 LRESULT(0)
             }
+            WM_VELA_VDD_HEALTH_RESULT => {
+                state.handle_vdd_health_result();
+                LRESULT(0)
+            }
+            WM_VELA_UI_ACTIVATED => {
+                state.handle_ui_activated();
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if wparam.0 == TIMER_VDD_RETRY {
+                    state.handle_vdd_retry_timer();
+                }
+                LRESULT(0)
+            }
             WM_VELA_VIEWER_STATE_CHANGED => {
                 state.ui_window.send_to_ui(&state.build_snapshot());
                 LRESULT(0)
@@ -3526,6 +3712,7 @@ mod windows_shell {
                         None => {}
                     }
                 }
+                state.trigger_vdd_probe(true);
                 state.ui_window.send_to_ui(&state.build_snapshot());
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }

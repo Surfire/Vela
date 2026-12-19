@@ -185,10 +185,13 @@
         </details>
 
         <!-- Display Mode Clarity Card -->
-        <article class="card pair-section">
+        <article id="vdd-health-card" class="card pair-section" data-vdd-state="unknown">
           <div class="card-head">
             <span class="card-title" data-zh="当前服务显示器" data-en="SERVING DISPLAY">当前服务显示器</span>
-            <span id="vdd-badge" class="badge" data-zh="主显示器" data-en="Primary Display">主显示器</span>
+            <div class="hero-badges">
+              <span id="vdd-health-state" class="badge subtle" data-zh="待检测" data-en="Pending Check">待检测</span>
+              <span id="vdd-badge" class="badge" data-zh="主显示器" data-en="Primary Display">主显示器</span>
+            </div>
           </div>
           <div class="display-summary">
             <div id="display-name" class="display-name">Primary Display</div>
@@ -198,10 +201,25 @@
             </div>
           </div>
           <p id="vdd-hint" class="card-desc" data-zh="当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。" data-en="Available now: ready to mirror and control your primary display without any extra driver. A virtual display driver is optional for an isolated phone/tablet canvas.">当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。</p>
+          <div id="vdd-remediation" class="vdd-remediation" hidden>
+            <span id="vdd-remediation-text"></span>
+          </div>
           <div class="inline-actions">
             <button id="btn-refresh-display" class="btn secondary" type="button" data-zh="重新检测显示器" data-en="Re-scan Displays">重新检测显示器</button>
-            <button id="btn-vdd-guide" class="btn ghost" type="button" data-zh="了解虚拟副屏驱动（可选）" data-en="Virtual Display Driver Guide (Optional)">了解虚拟副屏驱动（可选）</button>
+            <button id="btn-vdd-guide" class="btn ghost" type="button" data-zh="下载 MTT 虚拟副屏驱动（可选）" data-en="Get MTT Virtual Display Driver (Optional)">下载 MTT 虚拟副屏驱动（可选）</button>
           </div>
+          <details id="vdd-evidence-disclosure" class="sub-disclosure vdd-evidence-disclosure" hidden>
+            <summary class="disclosure-summary compact">
+              <div class="disclosure-summary-left">
+                <span class="disclosure-chevron" aria-hidden="true"></span>
+                <span class="disclosure-title" data-zh="虚拟屏检测详情" data-en="Virtual Display Diagnostics">虚拟屏检测详情</span>
+              </div>
+              <code id="vdd-reason-code" class="kv-val">--</code>
+            </summary>
+            <div class="sub-disclosure-body">
+              <div id="vdd-evidence-list" class="vdd-evidence-list"></div>
+            </div>
+          </details>
         </article>
 
         <!-- Virtual Gamepad Driver (ViGEmBus) Card -->

@@ -18,7 +18,7 @@ pub mod vdd;
 
 /// Guided install URL surfaced in Settings UI when no IddCx virtual display driver is installed.
 pub const VIRTUAL_DISPLAY_GUIDE_URL: &str =
-    "https://github.com/VirtualDrivers/Virtual-Display-Driver";
+    "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
 
 /// Public status summary exposed to `SessionController` and WebView2 UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,6 +653,21 @@ pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
     }
 }
 
+/// Returns `true` when the current Windows process is running inside a Remote Desktop (RDP) session.
+///
+/// Uses Win32 `GetSystemMetrics(SM_REMOTESESSION)` (100% read-only). Always returns `false` on
+/// non-Windows platforms.
+pub fn is_rdp_session() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::is_rdp_session_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Returns `true` when `device_name` is attached to the live Windows desktop monitor table with a
 /// valid `HMONITOR` and non-zero bounds (`>= 360x360`) so WGC/DXGI capture can bind immediately.
 pub fn is_monitor_capture_ready(device_name: &str) -> bool {
@@ -953,6 +968,11 @@ mod windows_impl {
         }
         let r = info.monitorInfo.rcMonitor;
         r.right.saturating_sub(r.left) >= 360 && r.bottom.saturating_sub(r.top) >= 360
+    }
+
+    pub fn is_rdp_session_win32() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
     }
 
     pub fn target_hmonitor_win32(prefer_virtual: bool) -> Option<HMONITOR> {

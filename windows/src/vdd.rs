@@ -14,6 +14,7 @@
 use crate::config;
 use crate::display::{
     MonitorDescriptor, VIRTUAL_DISPLAY_GUIDE_URL, enumerate_monitors, find_primary_monitor,
+    is_monitor_capture_ready, is_rdp_session,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -97,6 +98,897 @@ impl VddDriverKind {
             Self::ParsecVdd => 2,
             Self::GenericIdd => 1,
             Self::None => 0,
+        }
+    }
+}
+
+/// Default timeout budget for a single read-only background VDD health probe.
+pub const VDD_PROBE_TIMEOUT_MS: u64 = 5_000;
+
+/// Bounded retry backoff schedule (ms) used after manual refresh, post-guide return, or
+/// `WM_DISPLAYCHANGE`. Stops immediately once a terminal healthy/actionable state is observed.
+pub const VDD_RETRY_DELAYS_MS: &[u64] = &[0, 2_000, 5_000, 10_000];
+
+/// Windows Session Manager registry key containing `PendingFileRenameOperations`.
+pub const SESSION_MANAGER_REGISTRY_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Session Manager";
+
+/// High-level readiness state of the Windows virtual display driver subsystem.
+///
+/// Shared contract consumed by both the Settings UI (`VELA-WIN-VDD-02`) and upcoming host health
+/// panels (`VELA-WIN-HEALTH-03`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VddHealthState {
+    /// Background read-only probe is currently in flight.
+    Checking,
+    /// Probe could not conclusively classify driver state (timeout, error, residue, RDP hide, or
+    /// non-Windows platform). Never misrepresented as `missing` or `active`.
+    #[default]
+    Unknown,
+    /// A real VDD driver is installed (adapter/devnode/RDP-class confirmed), but no virtual monitor
+    /// is currently capture-ready on the desktop.
+    Installed,
+    /// A virtual monitor is online and passed geometry/`HMONITOR` capture-readiness checks.
+    /// Does NOT claim a first video frame was captured or that an active session uses this monitor.
+    Active,
+    /// Complete read-only scan finished cleanly with no VDD driver, no pending reboot, no access
+    /// denial, and no registry residue.
+    Missing,
+    /// Concrete OS evidence shows a VDD driver requires a Windows restart (`DN_NEED_RESTART`,
+    /// `CM_PROB_NEED_RESTART`, or matching `PendingFileRenameOperations`).
+    NeedReboot,
+    /// Concrete OS evidence (`ERROR_ACCESS_DENIED` / `CR_ACCESS_DENIED`) blocked read-only driver
+    /// inspection.
+    AdminRequired,
+}
+
+/// Stable machine-readable reason code explaining a [`VddHealthState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VddReasonCode {
+    #[default]
+    ProbePending,
+    ProbeTimeout,
+    ProbeError,
+    ProbeUnsupportedPlatform,
+    VirtualMonitorReady,
+    VirtualMonitorNotReady,
+    DriverInstalledDetached,
+    DriverHiddenByRdp,
+    RdpHidesTopology,
+    DriverRegistryResidue,
+    DevnodeNeedRestart,
+    DevnodeProblem,
+    AccessDenied,
+    NoDriverFound,
+}
+
+/// Actionable next step surfaced to the user (and `VELA-WIN-HEALTH-03`) for the current VDD state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VddRecommendedAction {
+    #[default]
+    None,
+    InstallDriver,
+    RebootWindows,
+    RequestAdminCheck,
+    DisconnectRdp,
+    RetryProbe,
+    AttachOrConnect,
+}
+
+/// Structured, read-only health snapshot for the Windows virtual display driver.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VddHealthSnapshot {
+    pub driver_kind: VddDriverKind,
+    pub state: VddHealthState,
+    pub reason_code: VddReasonCode,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_monitor: Option<String>,
+    pub is_rdp: bool,
+    pub capture_ready: bool,
+    pub checked_generation: u64,
+    pub recommended_action: VddRecommendedAction,
+}
+
+impl Default for VddHealthSnapshot {
+    fn default() -> Self {
+        Self::unknown_initial()
+    }
+}
+
+impl VddHealthSnapshot {
+    /// Initial placeholder snapshot before the first background probe completes.
+    pub fn unknown_initial() -> Self {
+        Self {
+            driver_kind: VddDriverKind::None,
+            state: VddHealthState::Unknown,
+            reason_code: VddReasonCode::ProbePending,
+            evidence: Vec::new(),
+            active_monitor: None,
+            is_rdp: false,
+            capture_ready: false,
+            checked_generation: 0,
+            recommended_action: VddRecommendedAction::RetryProbe,
+        }
+    }
+
+    /// Snapshot emitted while generation `generation` is actively probing.
+    pub fn checking(generation: u64, is_rdp: bool) -> Self {
+        Self {
+            driver_kind: VddDriverKind::None,
+            state: VddHealthState::Checking,
+            reason_code: VddReasonCode::ProbePending,
+            evidence: vec![format!("probe_started:gen={generation}")],
+            active_monitor: None,
+            is_rdp,
+            capture_ready: false,
+            checked_generation: generation,
+            recommended_action: VddRecommendedAction::None,
+        }
+    }
+
+    /// Snapshot emitted when a bounded background probe exceeds its timeout budget.
+    pub fn probe_timeout(generation: u64, is_rdp: bool, timeout_ms: u64) -> Self {
+        let mut evidence = vec![format!("probe_timeout:{timeout_ms}ms")];
+        if is_rdp {
+            evidence.push("rdp_session:SM_REMOTESESSION=1".to_string());
+        }
+        Self {
+            driver_kind: VddDriverKind::None,
+            state: VddHealthState::Unknown,
+            reason_code: VddReasonCode::ProbeTimeout,
+            evidence,
+            active_monitor: None,
+            is_rdp,
+            capture_ready: false,
+            checked_generation: generation,
+            recommended_action: VddRecommendedAction::RetryProbe,
+        }
+    }
+
+    /// Snapshot emitted when a background probe fails unexpectedly.
+    pub fn probe_error(generation: u64, is_rdp: bool, detail: impl Into<String>) -> Self {
+        let mut evidence = vec![format!("probe_error:{}", detail.into())];
+        if is_rdp {
+            evidence.push("rdp_session:SM_REMOTESESSION=1".to_string());
+        }
+        Self {
+            driver_kind: VddDriverKind::None,
+            state: VddHealthState::Unknown,
+            reason_code: VddReasonCode::ProbeError,
+            evidence,
+            active_monitor: None,
+            is_rdp,
+            capture_ready: false,
+            checked_generation: generation,
+            recommended_action: VddRecommendedAction::RetryProbe,
+        }
+    }
+
+    /// Returns `true` when the driver is confirmed installed or online-ready.
+    pub fn is_healthy_or_ready(&self) -> bool {
+        matches!(
+            self.state,
+            VddHealthState::Active | VddHealthState::Installed
+        )
+    }
+
+    /// Returns `true` when automatic 0/2/5/10s bounded retries should stop immediately.
+    pub fn should_stop_retry(&self) -> bool {
+        matches!(
+            self.state,
+            VddHealthState::Active
+                | VddHealthState::Installed
+                | VddHealthState::NeedReboot
+                | VddHealthState::AdminRequired
+        )
+    }
+
+    /// Official trusted download/guide URL for the current state.
+    ///
+    /// Defaults to VirtualDrivers' **MTT Virtual Display Driver** Releases page. Preserves the
+    /// SudoVDA Releases link when SudoVDA is already installed/active so users are never forced
+    /// to migrate.
+    pub fn recommended_guide_url(&self) -> &'static str {
+        if self.driver_kind == VddDriverKind::SudoVda
+            && matches!(
+                self.state,
+                VddHealthState::Installed | VddHealthState::Active
+            )
+        {
+            SUDOVDA_RELEASE_URL
+        } else {
+            VDD_GUIDE_URL
+        }
+    }
+}
+
+/// One PnP display device node observed via read-only SetupAPI / CfgMgr32 queries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VddDevnodeEvidence {
+    pub driver_kind: VddDriverKind,
+    pub needs_restart: bool,
+    pub access_denied: bool,
+    pub problem_code: Option<u32>,
+    pub detail: String,
+}
+
+/// Raw read-only OS evidence fed into the pure [`evaluate_vdd_health`] state reducer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VddProbeEvidence {
+    pub checked_generation: u64,
+    pub is_rdp: bool,
+    pub monitors: Vec<MonitorDescriptor>,
+    /// Device names from `monitors` that passed `is_monitor_capture_ready`.
+    pub capture_ready_devices: Vec<String>,
+    /// Drivers detected via `EnumDisplayDevicesW` across all adapters (active or detached).
+    pub adapter_drivers: Vec<(VddDriverKind, String)>,
+    /// Present display-class PnP devnodes classified as known VDDs.
+    pub devnodes: Vec<VddDevnodeEvidence>,
+    /// Drivers found in `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}`.
+    pub registry_class_drivers: Vec<(VddDriverKind, String)>,
+    /// Whether `HKLM\SOFTWARE\SudoMaker\SudoVDA` exists.
+    pub sudovda_reg_key_present: bool,
+    /// Concrete OS `ERROR_ACCESS_DENIED` observed while reading registry keys.
+    pub registry_access_denied: bool,
+    /// Concrete OS `ERROR_ACCESS_DENIED` / `CR_ACCESS_DENIED` observed while reading devnodes.
+    pub devnode_access_denied: bool,
+    /// Whether each read-only scan completed without OS/API failure.
+    pub adapter_scan_ok: bool,
+    pub registry_scan_ok: bool,
+    pub devnode_scan_ok: bool,
+    /// `PendingFileRenameOperations` entries that explicitly reference a known VDD driver binary.
+    pub pending_reboot_files: Vec<String>,
+    /// Timeout duration when the bounded worker did not finish in time.
+    pub probe_timeout_ms: Option<u64>,
+    /// Unexpected OS or thread error message.
+    pub probe_error: Option<String>,
+    /// `true` when running on a non-Windows platform where Win32 probing is unsupported.
+    pub unsupported_platform: bool,
+}
+
+fn push_unique_evidence(out: &mut Vec<String>, item: String) {
+    if !item.is_empty() && !out.iter().any(|existing| existing == &item) {
+        out.push(item);
+    }
+}
+
+fn classify_online_virtual_driver(m: &MonitorDescriptor) -> VddDriverKind {
+    let kind = detect_driver_kind(&m.adapter_string, &m.device_name);
+    if kind.is_available() {
+        kind
+    } else {
+        VddDriverKind::GenericIdd
+    }
+}
+
+fn is_device_in_capture_ready_list(device_name: &str, ready_list: &[String]) -> bool {
+    ready_list
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(device_name.trim()))
+}
+
+fn append_coexisting_evidence(evidence: &mut Vec<String>, input: &VddProbeEvidence) {
+    if input.is_rdp {
+        push_unique_evidence(evidence, "rdp_session:SM_REMOTESESSION=1".to_string());
+    }
+    for (kind, detail) in &input.adapter_drivers {
+        if kind.is_available() {
+            push_unique_evidence(
+                evidence,
+                format!("adapter:{}:{detail}", kind.display_name()),
+            );
+        }
+    }
+    for dn in &input.devnodes {
+        if dn.driver_kind.is_available() {
+            if dn.needs_restart {
+                push_unique_evidence(
+                    evidence,
+                    format!(
+                        "devnode_need_restart:{}:{}",
+                        dn.driver_kind.display_name(),
+                        dn.detail
+                    ),
+                );
+            } else if let Some(code) = dn.problem_code {
+                push_unique_evidence(
+                    evidence,
+                    format!(
+                        "devnode_problem:{code}:{}:{}",
+                        dn.driver_kind.display_name(),
+                        dn.detail
+                    ),
+                );
+            } else {
+                push_unique_evidence(
+                    evidence,
+                    format!("devnode:{}:{}", dn.driver_kind.display_name(), dn.detail),
+                );
+            }
+        }
+    }
+    for (kind, detail) in &input.registry_class_drivers {
+        if kind.is_available() {
+            push_unique_evidence(
+                evidence,
+                format!("display_class:{}:{detail}", kind.display_name()),
+            );
+        }
+    }
+    if input.sudovda_reg_key_present {
+        push_unique_evidence(
+            evidence,
+            format!("reg_sudovda:HKLM\\{SUDOVDA_REGISTRY_SUBKEY}"),
+        );
+    }
+    for file in &input.pending_reboot_files {
+        push_unique_evidence(evidence, format!("pending_file_rename:{file}"));
+    }
+}
+
+/// Pure, deterministic reducer converting raw read-only OS evidence into a [`VddHealthSnapshot`].
+///
+/// Key invariants:
+/// 1. Timeout, probe error, access denial, RDP-hidden topology, and registry residue are NEVER
+///    misclassified as `missing` or `active`.
+/// 2. `need-reboot` and `admin-required` require concrete OS evidence.
+/// 3. When multiple drivers coexist, the actual online capture-ready virtual monitor wins over
+///    any offline higher-priority driver.
+/// 4. `active` strictly means the virtual monitor is online and passed geometry/`HMONITOR`
+///    capture-readiness checks — never that a frame was captured or a session is bound to it.
+pub fn evaluate_vdd_health(input: &VddProbeEvidence) -> VddHealthSnapshot {
+    if let Some(timeout_ms) = input.probe_timeout_ms {
+        return VddHealthSnapshot::probe_timeout(
+            input.checked_generation,
+            input.is_rdp,
+            timeout_ms,
+        );
+    }
+    if let Some(ref err) = input.probe_error {
+        return VddHealthSnapshot::probe_error(input.checked_generation, input.is_rdp, err.clone());
+    }
+    if input.unsupported_platform {
+        return VddHealthSnapshot {
+            driver_kind: VddDriverKind::None,
+            state: VddHealthState::Unknown,
+            reason_code: VddReasonCode::ProbeUnsupportedPlatform,
+            evidence: vec!["platform:non_windows".to_string()],
+            active_monitor: None,
+            is_rdp: input.is_rdp,
+            capture_ready: false,
+            checked_generation: input.checked_generation,
+            recommended_action: VddRecommendedAction::None,
+        };
+    }
+
+    let mut evidence = Vec::new();
+    if input.is_rdp {
+        push_unique_evidence(&mut evidence, "rdp_session:SM_REMOTESESSION=1".to_string());
+    }
+
+    // 1. Multi-driver priority: actual online virtual monitors always take precedence over offline
+    //    drivers in adapters, devnodes, or registry.
+    let virtual_monitors: Vec<(&MonitorDescriptor, VddDriverKind, bool)> = input
+        .monitors
+        .iter()
+        .filter(|m| m.is_virtual)
+        .map(|m| {
+            let kind = classify_online_virtual_driver(m);
+            let ready = m.width >= 360
+                && m.height >= 360
+                && is_device_in_capture_ready_list(&m.device_name, &input.capture_ready_devices);
+            (m, kind, ready)
+        })
+        .collect();
+
+    if let Some((mon, kind, _)) = virtual_monitors
+        .iter()
+        .filter(|(_, _, ready)| *ready)
+        .max_by_key(|(_, kind, _)| kind.priority())
+    {
+        push_unique_evidence(
+            &mut evidence,
+            format!(
+                "active_monitor:{}:{}:{}x{}:capture_ready",
+                mon.device_name, mon.adapter_string, mon.width, mon.height
+            ),
+        );
+        append_coexisting_evidence(&mut evidence, input);
+        return VddHealthSnapshot {
+            driver_kind: *kind,
+            state: VddHealthState::Active,
+            reason_code: VddReasonCode::VirtualMonitorReady,
+            evidence,
+            active_monitor: Some(mon.device_name.clone()),
+            is_rdp: input.is_rdp,
+            capture_ready: true,
+            checked_generation: input.checked_generation,
+            recommended_action: VddRecommendedAction::None,
+        };
+    }
+
+    // 2. Concrete OS evidence of pending restart for a VDD driver (no online capture-ready VDD).
+    let restart_devnode = input
+        .devnodes
+        .iter()
+        .filter(|dn| dn.driver_kind.is_available() && dn.needs_restart)
+        .max_by_key(|dn| dn.driver_kind.priority());
+    if restart_devnode.is_some() || !input.pending_reboot_files.is_empty() {
+        let driver_kind = restart_devnode
+            .map(|dn| dn.driver_kind)
+            .or_else(|| {
+                input
+                    .adapter_drivers
+                    .iter()
+                    .chain(input.registry_class_drivers.iter())
+                    .map(|(k, _)| *k)
+                    .max_by_key(|k| k.priority())
+            })
+            .or_else(|| {
+                input
+                    .sudovda_reg_key_present
+                    .then_some(VddDriverKind::SudoVda)
+            })
+            .unwrap_or(VddDriverKind::None);
+        append_coexisting_evidence(&mut evidence, input);
+        return VddHealthSnapshot {
+            driver_kind,
+            state: VddHealthState::NeedReboot,
+            reason_code: VddReasonCode::DevnodeNeedRestart,
+            evidence,
+            active_monitor: None,
+            is_rdp: input.is_rdp,
+            capture_ready: false,
+            checked_generation: input.checked_generation,
+            recommended_action: VddRecommendedAction::RebootWindows,
+        };
+    }
+
+    // 3. Online virtual monitor exists, but failed geometry/HMONITOR capture-readiness checks.
+    if let Some((mon, kind, _)) = virtual_monitors
+        .iter()
+        .max_by_key(|(_, kind, _)| kind.priority())
+    {
+        push_unique_evidence(
+            &mut evidence,
+            format!(
+                "online_monitor_not_ready:{}:{}:{}x{}",
+                mon.device_name, mon.adapter_string, mon.width, mon.height
+            ),
+        );
+        append_coexisting_evidence(&mut evidence, input);
+        return VddHealthSnapshot {
+            driver_kind: *kind,
+            state: VddHealthState::Installed,
+            reason_code: VddReasonCode::VirtualMonitorNotReady,
+            evidence,
+            active_monitor: Some(mon.device_name.clone()),
+            is_rdp: input.is_rdp,
+            capture_ready: false,
+            checked_generation: input.checked_generation,
+            recommended_action: if input.is_rdp {
+                VddRecommendedAction::DisconnectRdp
+            } else {
+                VddRecommendedAction::RetryProbe
+            },
+        };
+    }
+
+    // 4. Concrete OS permission denial (`ERROR_ACCESS_DENIED` / `CR_ACCESS_DENIED`).
+    let denied_devnode = input.devnodes.iter().any(|dn| dn.access_denied);
+    if input.registry_access_denied || input.devnode_access_denied || denied_devnode {
+        if input.registry_access_denied {
+            push_unique_evidence(
+                &mut evidence,
+                "reg_access_denied:ERROR_ACCESS_DENIED".to_string(),
+            );
+        }
+        if input.devnode_access_denied || denied_devnode {
+            push_unique_evidence(
+                &mut evidence,
+                "devnode_access_denied:CR_ACCESS_DENIED".to_string(),
+            );
+        }
+        append_coexisting_evidence(&mut evidence, input);
+        let driver_kind = input
+            .adapter_drivers
+            .iter()
+            .map(|(k, _)| *k)
+            .chain(input.devnodes.iter().map(|dn| dn.driver_kind))
+            .chain(input.registry_class_drivers.iter().map(|(k, _)| *k))
+            .filter(|k| k.is_available())
+            .max_by_key(|k| k.priority())
+            .unwrap_or(VddDriverKind::None);
+        return VddHealthSnapshot {
+            driver_kind,
+            state: VddHealthState::AdminRequired,
+            reason_code: VddReasonCode::AccessDenied,
+            evidence,
+            active_monitor: None,
+            is_rdp: input.is_rdp,
+            capture_ready: false,
+            checked_generation: input.checked_generation,
+            recommended_action: VddRecommendedAction::RequestAdminCheck,
+        };
+    }
+
+    // 5. Healthy detached/inactive display adapter or healthy PnP devnode.
+    let best_adapter_or_healthy_devnode = input
+        .adapter_drivers
+        .iter()
+        .map(|(k, _)| *k)
+        .chain(
+            input
+                .devnodes
+                .iter()
+                .filter(|dn| dn.problem_code.is_none() && !dn.needs_restart && !dn.access_denied)
+                .map(|dn| dn.driver_kind),
+        )
+        .filter(|k| k.is_available())
+        .max_by_key(|k| k.priority());
+
+    if let Some(driver_kind) = best_adapter_or_healthy_devnode {
+        append_coexisting_evidence(&mut evidence, input);
+        let (reason_code, recommended_action) = if input.is_rdp {
+            (
+                VddReasonCode::DriverHiddenByRdp,
+                VddRecommendedAction::DisconnectRdp,
+            )
+        } else {
+            (
+                VddReasonCode::DriverInstalledDetached,
+                VddRecommendedAction::AttachOrConnect,
+            )
+        };
+        return VddHealthSnapshot {
+            driver_kind,
+            state: VddHealthState::Installed,
+            reason_code,
+            evidence,
+            active_monitor: None,
+            is_rdp: input.is_rdp,
+            capture_ready: false,
+            checked_generation: input.checked_generation,
+            recommended_action,
+        };
+    }
+
+    // 6. Present PnP devnode reporting a non-restart problem (disabled, failed start, blocked, etc.).
+    if let Some(problem_dn) = input
+        .devnodes
+        .iter()
+        .filter(|dn| dn.driver_kind.is_available() && dn.problem_code.is_some())
+        .max_by_key(|dn| dn.driver_kind.priority())
+    {
+        append_coexisting_evidence(&mut evidence, input);
+        return VddHealthSnapshot {
+            driver_kind: problem_dn.driver_kind,
+            state: VddHealthState::Unknown,
+            reason_code: VddReasonCode::DevnodeProblem,
+            evidence,
+            active_monitor: None,
+            is_rdp: input.is_rdp,
+            capture_ready: false,
+            checked_generation: input.checked_generation,
+            recommended_action: VddRecommendedAction::RequestAdminCheck,
+        };
+    }
+
+    // 7. Display Class registry hit with no active monitor, adapter, or PnP devnode.
+    //    Inside RDP, console adapters are hidden by Windows so Display Class confirms installation;
+    //    outside RDP, registry-only entries represent leftover residue (never `active` or `missing`).
+    let best_reg_class = input
+        .registry_class_drivers
+        .iter()
+        .map(|(k, _)| *k)
+        .filter(|k| k.is_available())
+        .max_by_key(|k| k.priority());
+
+    if input.is_rdp
+        && let Some(driver_kind) = best_reg_class
+    {
+        append_coexisting_evidence(&mut evidence, input);
+        return VddHealthSnapshot {
+            driver_kind,
+            state: VddHealthState::Installed,
+            reason_code: VddReasonCode::DriverHiddenByRdp,
+            evidence,
+            active_monitor: None,
+            is_rdp: true,
+            capture_ready: false,
+            checked_generation: input.checked_generation,
+            recommended_action: VddRecommendedAction::DisconnectRdp,
+        };
+    }
+
+    if let Some(driver_kind) = best_reg_class.or_else(|| {
+        input
+            .sudovda_reg_key_present
+            .then_some(VddDriverKind::SudoVda)
+    }) {
+        append_coexisting_evidence(&mut evidence, input);
+        push_unique_evidence(
+            &mut evidence,
+            format!("registry_residue:{}", driver_kind.display_name()),
+        );
+        return VddHealthSnapshot {
+            driver_kind,
+            state: VddHealthState::Unknown,
+            reason_code: VddReasonCode::DriverRegistryResidue,
+            evidence,
+            active_monitor: None,
+            is_rdp: input.is_rdp,
+            capture_ready: false,
+            checked_generation: input.checked_generation,
+            recommended_action: VddRecommendedAction::InstallDriver,
+        };
+    }
+
+    // 8. Incomplete read-only scan or RDP session hiding topology must NEVER report `missing`.
+    if !input.adapter_scan_ok || !input.registry_scan_ok || !input.devnode_scan_ok {
+        if !input.adapter_scan_ok {
+            push_unique_evidence(&mut evidence, "scan_incomplete:adapters".to_string());
+        }
+        if !input.registry_scan_ok {
+            push_unique_evidence(&mut evidence, "scan_incomplete:display_class".to_string());
+        }
+        if !input.devnode_scan_ok {
+            push_unique_evidence(&mut evidence, "scan_incomplete:devnodes".to_string());
+        }
+        let (reason_code, recommended_action) = if input.is_rdp {
+            (
+                VddReasonCode::RdpHidesTopology,
+                VddRecommendedAction::DisconnectRdp,
+            )
+        } else {
+            (VddReasonCode::ProbeError, VddRecommendedAction::RetryProbe)
+        };
+        return VddHealthSnapshot {
+            driver_kind: VddDriverKind::None,
+            state: VddHealthState::Unknown,
+            reason_code,
+            evidence,
+            active_monitor: None,
+            is_rdp: input.is_rdp,
+            capture_ready: false,
+            checked_generation: input.checked_generation,
+            recommended_action,
+        };
+    }
+
+    // 9. Clean, complete scan with zero drivers, zero errors, zero residue.
+    push_unique_evidence(&mut evidence, "scan_complete:no_vdd_found".to_string());
+    VddHealthSnapshot {
+        driver_kind: VddDriverKind::None,
+        state: VddHealthState::Missing,
+        reason_code: VddReasonCode::NoDriverFound,
+        evidence,
+        active_monitor: None,
+        is_rdp: input.is_rdp,
+        capture_ready: false,
+        checked_generation: input.checked_generation,
+        recommended_action: VddRecommendedAction::InstallDriver,
+    }
+}
+
+/// Pure single-flight probe coordinator with monotonic generation fencing and stale-drop semantics.
+#[derive(Clone, Debug, Default)]
+pub struct VddProbeCoordinator {
+    next_generation: u64,
+    latest_applied_generation: u64,
+    in_flight: bool,
+    in_flight_generation: Option<u64>,
+    snapshot: VddHealthSnapshot,
+}
+
+impl VddProbeCoordinator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts a new probe generation, or returns `None` if one is already in flight (coalescing
+    /// duplicate clicks/events).
+    pub fn begin_probe(&mut self, is_rdp: bool) -> Option<u64> {
+        if self.in_flight {
+            return None;
+        }
+        self.next_generation = self.next_generation.saturating_add(1);
+        let generation = self.next_generation;
+        self.in_flight = true;
+        self.in_flight_generation = Some(generation);
+        self.snapshot = VddHealthSnapshot::checking(generation, is_rdp);
+        Some(generation)
+    }
+
+    /// Applies a finished probe snapshot iff its generation is not stale.
+    ///
+    /// Returns `true` when the snapshot was accepted and `false` when dropped as stale.
+    pub fn apply_result(&mut self, result: VddHealthSnapshot) -> bool {
+        if result.checked_generation < self.latest_applied_generation {
+            return false;
+        }
+        if self
+            .in_flight_generation
+            .is_some_and(|g| result.checked_generation < g)
+        {
+            return false;
+        }
+        if self.in_flight_generation == Some(result.checked_generation) {
+            self.in_flight = false;
+            self.in_flight_generation = None;
+        }
+        self.latest_applied_generation = result.checked_generation;
+        self.snapshot = result;
+        true
+    }
+
+    pub fn snapshot(&self) -> &VddHealthSnapshot {
+        &self.snapshot
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.next_generation
+    }
+
+    pub fn latest_applied_generation(&self) -> u64 {
+        self.latest_applied_generation
+    }
+}
+
+/// Pure bounded retry scheduler implementing the 0/2/5/10s schedule (stopping immediately on success
+/// or concrete actionable terminal state).
+#[derive(Clone, Debug, Default)]
+pub struct VddRetrySchedule {
+    active: bool,
+    next_step: usize,
+}
+
+impl VddRetrySchedule {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts a retry sequence and returns `Some(0)` for the immediate probe, or `None` if a
+    /// retry sequence is already active (coalescing duplicate triggers).
+    pub fn start(&mut self) -> Option<u64> {
+        if self.active {
+            return None;
+        }
+        self.active = true;
+        self.next_step = 1;
+        VDD_RETRY_DELAYS_MS.first().copied()
+    }
+
+    /// Cancels any pending retries.
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.next_step = 0;
+    }
+
+    /// Advances the schedule after a completed probe snapshot, returning the next delay in ms or
+    /// `None` when retries stop (success, reboot/admin required, or exhausted).
+    pub fn on_probe_finished(&mut self, snapshot: &VddHealthSnapshot) -> Option<u64> {
+        if !self.active {
+            return None;
+        }
+        if snapshot.should_stop_retry() {
+            self.cancel();
+            return None;
+        }
+        if let Some(&delay) = VDD_RETRY_DELAYS_MS.get(self.next_step) {
+            self.next_step += 1;
+            Some(delay)
+        } else {
+            self.cancel();
+            None
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+/// Filters `PendingFileRenameOperations` entries to those explicitly referencing a known VDD
+/// driver package/binary so unrelated Windows updates never trigger false `need-reboot`.
+pub fn filter_vdd_pending_rename_entries(entries: &[String]) -> Vec<String> {
+    const MARKERS: &[&str] = &[
+        "sudovda",
+        "sudomaker",
+        "mttvdd",
+        "virtualdisplaydriver",
+        "virtual-display-driver",
+        "parsecvdd",
+        "parsec virtual",
+        "iddsampledriver",
+    ];
+    let mut matched = Vec::new();
+    for entry in entries {
+        let lower = entry.to_ascii_lowercase();
+        if MARKERS.iter().any(|m| lower.contains(m)) {
+            push_unique_evidence(&mut matched, entry.clone());
+        }
+    }
+    matched
+}
+
+/// Parses a UTF-16 `REG_MULTI_SZ` buffer into non-empty strings.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_utf16_multi_sz(buf: &[u16]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, &unit) in buf.iter().enumerate() {
+        if unit == 0 {
+            if idx == start {
+                break;
+            }
+            let s = String::from_utf16_lossy(&buf[start..idx]);
+            if !s.trim().is_empty() {
+                out.push(s);
+            }
+            start = idx + 1;
+        }
+    }
+    out
+}
+
+/// Collects a 100% read-only [`VddProbeEvidence`] snapshot from the local OS.
+pub fn collect_vdd_probe_evidence(checked_generation: u64) -> VddProbeEvidence {
+    let is_rdp = is_rdp_session();
+    #[cfg(windows)]
+    {
+        windows_impl::collect_vdd_probe_evidence_win32(checked_generation, is_rdp)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = is_monitor_capture_ready;
+        VddProbeEvidence {
+            checked_generation,
+            is_rdp,
+            unsupported_platform: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// Runs a single bounded read-only VDD health probe off the caller thread with explicit timeout
+/// protection. Never modifies display topology, registry, or privilege level.
+pub fn probe_vdd_health_bounded(
+    checked_generation: u64,
+    timeout: std::time::Duration,
+) -> VddHealthSnapshot {
+    let is_rdp = is_rdp_session();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawn_res = std::thread::Builder::new()
+        .name(format!("vela-vdd-probe-{checked_generation}"))
+        .spawn(move || {
+            let evidence = collect_vdd_probe_evidence(checked_generation);
+            let snapshot = evaluate_vdd_health(&evidence);
+            let _ = tx.send(snapshot);
+        });
+    if let Err(err) = spawn_res {
+        return VddHealthSnapshot::probe_error(
+            checked_generation,
+            is_rdp,
+            format!("spawn_failed:{err}"),
+        );
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(snapshot) => snapshot,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            VddHealthSnapshot::probe_timeout(checked_generation, is_rdp, timeout.as_millis() as u64)
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            VddHealthSnapshot::probe_error(checked_generation, is_rdp, "worker_disconnected")
         }
     }
 }
@@ -2911,12 +3803,22 @@ impl Drop for VirtualDisplayManager {
 mod windows_impl {
     use super::{
         CcdVirtualPathCandidate, DISPLAY_CLASS_REGISTRY_SUBKEY, DisplayModeCandidate,
-        DisplaySnapshot, SUDOVDA_REGISTRY_SUBKEY, VddDriverKind, compute_relative_dpi_scale_step,
+        DisplaySnapshot, SESSION_MANAGER_REGISTRY_SUBKEY, SUDOVDA_REGISTRY_SUBKEY,
+        VddDevnodeEvidence, VddDriverKind, VddProbeEvidence, compute_relative_dpi_scale_step,
         detect_driver_kind, devmode_already_matches, disp_change_code_name,
-        rank_ccd_virtual_path_candidates,
+        filter_vdd_pending_rename_entries, parse_utf16_multi_sz, rank_ccd_virtual_path_candidates,
     };
-    use crate::display::is_virtual_display_adapter;
+    use crate::display::{
+        enumerate_monitors, is_monitor_capture_ready, is_virtual_display_adapter,
+    };
     use tracing::{info, warn};
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_DEVNODE_STATUS_FLAGS, CM_Get_DevNode_Status, CM_PROB, CM_PROB_NEED_RESTART,
+        CR_ACCESS_DENIED, CR_SUCCESS, DIGCF_PRESENT, DN_HAS_PROBLEM, DN_NEED_RESTART,
+        SP_DEVINFO_DATA, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID,
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+        SetupDiGetDeviceRegistryPropertyW,
+    };
     use windows::Win32::Devices::Display::{
         DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -2928,7 +3830,10 @@ mod windows_impl {
         SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
         SetDisplayConfig,
     };
-    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID, POINTL};
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, LUID,
+        POINTL,
+    };
     use windows::Win32::Graphics::Gdi::{
         CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
         DEVMODE_DISPLAY_ORIENTATION, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
@@ -2938,8 +3843,8 @@ mod windows_impl {
         ENUM_REGISTRY_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsExW,
     };
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_SZ, RegCloseKey,
-        RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ,
+        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
     };
     use windows_core::{PCWSTR, PWSTR};
 
@@ -2975,8 +3880,9 @@ mod windows_impl {
         String::from_utf16_lossy(&buf[..len])
     }
 
-    /// Checks whether `HKLM\SOFTWARE\SudoMaker\SudoVDA` exists on the machine.
-    pub fn has_sudovda_registry_key() -> bool {
+    /// Checks whether `HKLM\SOFTWARE\SudoMaker\SudoVDA` exists on the machine, distinguishing
+    /// `ERROR_ACCESS_DENIED` from absence.
+    pub fn has_sudovda_registry_key_detailed() -> (bool, bool) {
         let subkey = to_wide_null(SUDOVDA_REGISTRY_SUBKEY);
         let mut hkey = HKEY::default();
         let status = unsafe {
@@ -2992,9 +3898,17 @@ mod windows_impl {
             unsafe {
                 let _ = RegCloseKey(hkey);
             }
-            return true;
+            (true, false)
+        } else if status == ERROR_ACCESS_DENIED {
+            (false, true)
+        } else {
+            (false, false)
         }
-        false
+    }
+
+    /// Checks whether `HKLM\SOFTWARE\SudoMaker\SudoVDA` exists on the machine.
+    pub fn has_sudovda_registry_key() -> bool {
+        has_sudovda_registry_key_detailed().0
     }
 
     fn read_reg_sz(hkey: HKEY, value_name: &str) -> String {
@@ -3019,10 +3933,72 @@ mod windows_impl {
         }
     }
 
-    /// Scans `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}` subkeys so installed
-    /// IddCx virtual display drivers (MTT VDD, SudoVDA, Parsec VDD, IddSampleDriver) are detected
-    /// reliably even inside RDP sessions or while the virtual monitor output is detached.
-    pub fn detect_driver_from_display_class_registry_win32() -> VddDriverKind {
+    /// Scans `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\PendingFileRenameOperations`
+    /// for entries that explicitly reference known VDD binaries/packages (100% read-only).
+    fn scan_pending_vdd_reboot_files_win32() -> (Vec<String>, bool) {
+        let subkey = to_wide_null(SESSION_MANAGER_REGISTRY_SUBKEY);
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR::from_raw(subkey.as_ptr()),
+                Some(0),
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut hkey,
+            )
+        };
+        if status == ERROR_ACCESS_DENIED {
+            return (Vec::new(), true);
+        }
+        if status != ERROR_SUCCESS {
+            return (Vec::new(), false);
+        }
+        let val_w = to_wide_null("PendingFileRenameOperations");
+        let mut required_bytes: u32 = 0;
+        let size_rc = unsafe {
+            RegGetValueW(
+                hkey,
+                PCWSTR::null(),
+                PCWSTR::from_raw(val_w.as_ptr()),
+                RRF_RT_REG_MULTI_SZ,
+                None,
+                None,
+                Some(&mut required_bytes),
+            )
+        };
+        if size_rc != ERROR_SUCCESS || required_bytes == 0 {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return (Vec::new(), size_rc == ERROR_ACCESS_DENIED);
+        }
+        let capped_bytes = required_bytes.min(64 * 1024) as usize;
+        let mut buf = vec![0u16; capped_bytes.div_ceil(2) + 2];
+        let mut actual_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let read_rc = unsafe {
+            RegGetValueW(
+                hkey,
+                PCWSTR::null(),
+                PCWSTR::from_raw(val_w.as_ptr()),
+                RRF_RT_REG_MULTI_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut actual_bytes),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if read_rc != ERROR_SUCCESS {
+            return (Vec::new(), read_rc == ERROR_ACCESS_DENIED);
+        }
+        let all_entries = parse_utf16_multi_sz(&buf);
+        (filter_vdd_pending_rename_entries(&all_entries), false)
+    }
+
+    /// Scans `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}` subkeys and reports
+    /// `(drivers, scan_ok, access_denied)`.
+    fn scan_display_class_registry_evidence_win32() -> (Vec<(VddDriverKind, String)>, bool, bool) {
         let subkey = to_wide_null(DISPLAY_CLASS_REGISTRY_SUBKEY);
         let mut class_key = HKEY::default();
         let status = unsafe {
@@ -3034,11 +4010,15 @@ mod windows_impl {
                 &mut class_key,
             )
         };
+        if status == ERROR_ACCESS_DENIED {
+            return (Vec::new(), false, true);
+        }
         if status != ERROR_SUCCESS {
-            return VddDriverKind::None;
+            return (Vec::new(), false, false);
         }
 
-        let mut best = VddDriverKind::None;
+        let mut drivers = Vec::new();
+        let mut access_denied = false;
         let mut idx = 0u32;
         while idx < 128 {
             let mut name_buf = [0u16; 64];
@@ -3055,11 +4035,16 @@ mod windows_impl {
                     None,
                 )
             };
+            if enum_rc == ERROR_ACCESS_DENIED {
+                access_denied = true;
+                break;
+            }
             if enum_rc != ERROR_SUCCESS {
                 break;
             }
             idx += 1;
 
+            let subkey_name = utf16_z_to_string(&name_buf[..name_len as usize]);
             let mut dev_key = HKEY::default();
             let open_rc = unsafe {
                 RegOpenKeyExW(
@@ -3070,6 +4055,10 @@ mod windows_impl {
                     &mut dev_key,
                 )
             };
+            if open_rc == ERROR_ACCESS_DENIED {
+                access_denied = true;
+                continue;
+            }
             if open_rc != ERROR_SUCCESS {
                 continue;
             }
@@ -3084,20 +4073,163 @@ mod windows_impl {
             }
             let adapter_text = format!("{desc} {provider}");
             let kind = detect_driver_kind(&adapter_text, &matching_id);
-            if kind.priority() > best.priority() {
-                best = kind;
+            if kind.is_available() {
+                let detail = if !desc.trim().is_empty() {
+                    format!("{subkey_name}:{}", desc.trim())
+                } else {
+                    format!("{subkey_name}:{}", matching_id.trim())
+                };
+                drivers.push((kind, detail));
             }
         }
 
         unsafe {
             let _ = RegCloseKey(class_key);
         }
-        best
+        (drivers, true, access_denied)
     }
 
-    /// Scans all Win32 display adapters (including inactive/detached ones) to classify installed VDDs.
-    pub fn detect_driver_from_all_adapters_win32() -> VddDriverKind {
-        let mut best = VddDriverKind::None;
+    /// Scans `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}` subkeys so installed
+    /// IddCx virtual display drivers (MTT VDD, SudoVDA, Parsec VDD, IddSampleDriver) are detected
+    /// reliably even inside RDP sessions or while the virtual monitor output is detached.
+    pub fn detect_driver_from_display_class_registry_win32() -> VddDriverKind {
+        scan_display_class_registry_evidence_win32()
+            .0
+            .into_iter()
+            .map(|(k, _)| k)
+            .max_by_key(|k| k.priority())
+            .unwrap_or(VddDriverKind::None)
+    }
+
+    fn read_devnode_property_string(
+        hdevinfo: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+        dev_data: &SP_DEVINFO_DATA,
+        prop: windows::Win32::Devices::DeviceAndDriverInstallation::SETUP_DI_REGISTRY_PROPERTY,
+    ) -> String {
+        let mut buf = [0u8; 512];
+        let mut required: u32 = 0;
+        let ok = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                hdevinfo,
+                dev_data,
+                prop,
+                None,
+                Some(&mut buf),
+                Some(&mut required),
+            )
+            .is_ok()
+        };
+        if !ok {
+            return String::new();
+        }
+        let u16_slice: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        if prop == SPDRP_HARDWAREID {
+            parse_utf16_multi_sz(&u16_slice).join(" ")
+        } else {
+            utf16_z_to_string(&u16_slice)
+        }
+    }
+
+    /// Read-only SetupAPI / CfgMgr32 scan over present Display-class devnodes (`{4d36e968-...}`).
+    /// Returns `(vdd_devnodes, scan_ok, access_denied)`.
+    fn scan_display_devnodes_win32() -> (Vec<VddDevnodeEvidence>, bool, bool) {
+        let display_class_guid =
+            windows_core::GUID::from_u128(0x4d36e968_e325_11ce_bfc1_08002be10318);
+        let hdevinfo = match unsafe {
+            SetupDiGetClassDevsW(
+                Some(&display_class_guid),
+                PCWSTR::null(),
+                None,
+                DIGCF_PRESENT,
+            )
+        } {
+            Ok(h) if !h.is_invalid() => h,
+            Err(err) => {
+                let denied = err.code() == windows_core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0);
+                return (Vec::new(), false, denied);
+            }
+            Ok(_) => return (Vec::new(), false, false),
+        };
+
+        let mut devnodes = Vec::new();
+        let mut access_denied = false;
+        let mut idx = 0u32;
+        while idx < 128 {
+            let mut dev_data = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if let Err(err) = unsafe { SetupDiEnumDeviceInfo(hdevinfo, idx, &mut dev_data) } {
+                if err.code() == windows_core::HRESULT::from_win32(ERROR_NO_MORE_ITEMS.0) {
+                    break;
+                }
+                if err.code() == windows_core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
+                    access_denied = true;
+                }
+                break;
+            }
+            idx += 1;
+
+            let desc = read_devnode_property_string(hdevinfo, &dev_data, SPDRP_DEVICEDESC);
+            let friendly = read_devnode_property_string(hdevinfo, &dev_data, SPDRP_FRIENDLYNAME);
+            let hwid = read_devnode_property_string(hdevinfo, &dev_data, SPDRP_HARDWAREID);
+            let label = if !friendly.trim().is_empty() {
+                friendly
+            } else {
+                desc.clone()
+            };
+            let driver_kind = detect_driver_kind(&format!("{desc} {label}"), &hwid);
+            if !driver_kind.is_available() {
+                continue;
+            }
+
+            let mut status = CM_DEVNODE_STATUS_FLAGS(0);
+            let mut problem = CM_PROB(0);
+            let cr =
+                unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, dev_data.DevInst, 0) };
+            let (needs_restart, dev_denied, problem_code) = if cr == CR_SUCCESS {
+                let has_problem = (status.0 & DN_HAS_PROBLEM.0) != 0;
+                let restart = (status.0 & DN_NEED_RESTART.0) != 0
+                    || (has_problem && problem == CM_PROB_NEED_RESTART);
+                let prob_opt = if has_problem && problem != CM_PROB_NEED_RESTART {
+                    Some(problem.0)
+                } else {
+                    None
+                };
+                (restart, false, prob_opt)
+            } else if cr == CR_ACCESS_DENIED {
+                access_denied = true;
+                (false, true, None)
+            } else {
+                (false, false, None)
+            };
+
+            devnodes.push(VddDevnodeEvidence {
+                driver_kind,
+                needs_restart,
+                access_denied: dev_denied,
+                problem_code,
+                detail: if !label.trim().is_empty() {
+                    label.trim().to_string()
+                } else {
+                    hwid.trim().to_string()
+                },
+            });
+        }
+
+        unsafe {
+            let _ = SetupDiDestroyDeviceInfoList(hdevinfo);
+        }
+        (devnodes, true, access_denied)
+    }
+
+    /// Scans all Win32 display adapters (including inactive/detached ones) and collects all
+    /// detected VDD entries.
+    fn scan_all_adapter_drivers_win32() -> (Vec<(VddDriverKind, String)>, bool) {
+        let mut drivers = Vec::new();
         let mut idx = 0u32;
         while idx < 128 {
             let mut dd = DISPLAY_DEVICEW {
@@ -3110,11 +4242,12 @@ mod windows_impl {
             }
             idx += 1;
 
+            let dev_name = utf16_z_to_string(&dd.DeviceName);
             let adapter_str = utf16_z_to_string(&dd.DeviceString);
             let device_id = utf16_z_to_string(&dd.DeviceID);
             let k1 = detect_driver_kind(&adapter_str, &device_id);
-            if k1.priority() > best.priority() {
-                best = k1;
+            if k1.is_available() {
+                drivers.push((k1, format!("{dev_name}:{adapter_str}")));
             }
 
             let mut mon_dd = DISPLAY_DEVICEW {
@@ -3128,12 +4261,61 @@ mod windows_impl {
                 let mon_str = utf16_z_to_string(&mon_dd.DeviceString);
                 let mon_id = utf16_z_to_string(&mon_dd.DeviceID);
                 let k2 = detect_driver_kind(&mon_str, &mon_id);
-                if k2.priority() > best.priority() {
-                    best = k2;
+                if k2.is_available() {
+                    drivers.push((k2, format!("{dev_name}:{mon_str}")));
                 }
             }
         }
-        best
+        (drivers, idx > 0)
+    }
+
+    /// Scans all Win32 display adapters (including inactive/detached ones) to classify installed VDDs.
+    pub fn detect_driver_from_all_adapters_win32() -> VddDriverKind {
+        scan_all_adapter_drivers_win32()
+            .0
+            .into_iter()
+            .map(|(k, _)| k)
+            .max_by_key(|k| k.priority())
+            .unwrap_or(VddDriverKind::None)
+    }
+
+    /// Collects all read-only OS evidence required by [`super::evaluate_vdd_health`].
+    pub fn collect_vdd_probe_evidence_win32(
+        checked_generation: u64,
+        is_rdp: bool,
+    ) -> VddProbeEvidence {
+        let monitors = enumerate_monitors();
+        let capture_ready_devices: Vec<String> = monitors
+            .iter()
+            .filter(|m| m.is_virtual && is_monitor_capture_ready(&m.device_name))
+            .map(|m| m.device_name.clone())
+            .collect();
+        let (adapter_drivers, adapter_scan_ok) = scan_all_adapter_drivers_win32();
+        let (devnodes, devnode_scan_ok, devnode_access_denied) = scan_display_devnodes_win32();
+        let (registry_class_drivers, registry_scan_ok, class_reg_denied) =
+            scan_display_class_registry_evidence_win32();
+        let (sudovda_reg_key_present, sudovda_reg_denied) = has_sudovda_registry_key_detailed();
+        let (pending_reboot_files, pending_reg_denied) = scan_pending_vdd_reboot_files_win32();
+
+        VddProbeEvidence {
+            checked_generation,
+            is_rdp,
+            monitors,
+            capture_ready_devices,
+            adapter_drivers,
+            devnodes,
+            registry_class_drivers,
+            sudovda_reg_key_present,
+            registry_access_denied: class_reg_denied || sudovda_reg_denied || pending_reg_denied,
+            devnode_access_denied,
+            adapter_scan_ok,
+            registry_scan_ok,
+            devnode_scan_ok,
+            pending_reboot_files,
+            probe_timeout_ms: None,
+            probe_error: None,
+            unsupported_platform: false,
+        }
     }
 
     /// Snapshots the live `DEVMODEW` of `device_name` before mutating it.
@@ -5860,5 +7042,445 @@ mod tests {
             0,
             DMDO_90_RAW
         ));
+    }
+
+    fn base_clean_evidence(generation: u64) -> VddProbeEvidence {
+        VddProbeEvidence {
+            checked_generation: generation,
+            adapter_scan_ok: true,
+            registry_scan_ok: true,
+            devnode_scan_ok: true,
+            ..Default::default()
+        }
+    }
+
+    fn mtt_virtual_monitor() -> MonitorDescriptor {
+        MonitorDescriptor {
+            device_name: r"\\.\DISPLAY3".to_string(),
+            adapter_string: "Virtual Display Driver (MttVDD)".to_string(),
+            is_primary: false,
+            is_virtual: true,
+            left: 1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            refresh_hz: 60,
+        }
+    }
+
+    #[test]
+    fn vdd_health_table_covers_all_states_and_guards_false_classifications() {
+        struct Case {
+            name: &'static str,
+            ev: VddProbeEvidence,
+            expected_state: VddHealthState,
+            expected_reason: VddReasonCode,
+            expected_driver: VddDriverKind,
+            expected_capture_ready: bool,
+            expected_action: VddRecommendedAction,
+        }
+
+        let cases = vec![
+            Case {
+                name: "clean complete scan reports missing",
+                ev: base_clean_evidence(1),
+                expected_state: VddHealthState::Missing,
+                expected_reason: VddReasonCode::NoDriverFound,
+                expected_driver: VddDriverKind::None,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::InstallDriver,
+            },
+            Case {
+                name: "online capture-ready monitor reports active",
+                ev: VddProbeEvidence {
+                    monitors: vec![physical_monitor(), mtt_virtual_monitor()],
+                    capture_ready_devices: vec![r"\\.\DISPLAY3".to_string()],
+                    adapter_drivers: vec![(VddDriverKind::MttVdd, "MttVDD".to_string())],
+                    ..base_clean_evidence(2)
+                },
+                expected_state: VddHealthState::Active,
+                expected_reason: VddReasonCode::VirtualMonitorReady,
+                expected_driver: VddDriverKind::MttVdd,
+                expected_capture_ready: true,
+                expected_action: VddRecommendedAction::None,
+            },
+            Case {
+                name: "online monitor failing capture readiness stays installed not active",
+                ev: VddProbeEvidence {
+                    monitors: vec![physical_monitor(), mtt_virtual_monitor()],
+                    capture_ready_devices: Vec::new(),
+                    ..base_clean_evidence(3)
+                },
+                expected_state: VddHealthState::Installed,
+                expected_reason: VddReasonCode::VirtualMonitorNotReady,
+                expected_driver: VddDriverKind::MttVdd,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::RetryProbe,
+            },
+            Case {
+                name: "healthy detached adapter reports installed",
+                ev: VddProbeEvidence {
+                    monitors: vec![physical_monitor()],
+                    adapter_drivers: vec![(VddDriverKind::MttVdd, "MttVDD".to_string())],
+                    ..base_clean_evidence(4)
+                },
+                expected_state: VddHealthState::Installed,
+                expected_reason: VddReasonCode::DriverInstalledDetached,
+                expected_driver: VddDriverKind::MttVdd,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::AttachOrConnect,
+            },
+            Case {
+                name: "devnode DN_NEED_RESTART reports need-reboot",
+                ev: VddProbeEvidence {
+                    devnodes: vec![VddDevnodeEvidence {
+                        driver_kind: VddDriverKind::MttVdd,
+                        needs_restart: true,
+                        access_denied: false,
+                        problem_code: None,
+                        detail: "MttVDD".to_string(),
+                    }],
+                    ..base_clean_evidence(5)
+                },
+                expected_state: VddHealthState::NeedReboot,
+                expected_reason: VddReasonCode::DevnodeNeedRestart,
+                expected_driver: VddDriverKind::MttVdd,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::RebootWindows,
+            },
+            Case {
+                name: "matching PendingFileRenameOperations reports need-reboot",
+                ev: VddProbeEvidence {
+                    adapter_drivers: vec![(VddDriverKind::MttVdd, "MttVDD".to_string())],
+                    pending_reboot_files: vec![
+                        r"\??\C:\Windows\System32\drivers\MttVDD.dll".into(),
+                    ],
+                    ..base_clean_evidence(6)
+                },
+                expected_state: VddHealthState::NeedReboot,
+                expected_reason: VddReasonCode::DevnodeNeedRestart,
+                expected_driver: VddDriverKind::MttVdd,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::RebootWindows,
+            },
+            Case {
+                name: "registry ERROR_ACCESS_DENIED reports admin-required",
+                ev: VddProbeEvidence {
+                    registry_access_denied: true,
+                    registry_scan_ok: false,
+                    ..base_clean_evidence(7)
+                },
+                expected_state: VddHealthState::AdminRequired,
+                expected_reason: VddReasonCode::AccessDenied,
+                expected_driver: VddDriverKind::None,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::RequestAdminCheck,
+            },
+            Case {
+                name: "devnode CR_ACCESS_DENIED reports admin-required",
+                ev: VddProbeEvidence {
+                    devnodes: vec![VddDevnodeEvidence {
+                        driver_kind: VddDriverKind::SudoVda,
+                        needs_restart: false,
+                        access_denied: true,
+                        problem_code: None,
+                        detail: "SudoVDA".to_string(),
+                    }],
+                    ..base_clean_evidence(8)
+                },
+                expected_state: VddHealthState::AdminRequired,
+                expected_reason: VddReasonCode::AccessDenied,
+                expected_driver: VddDriverKind::SudoVda,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::RequestAdminCheck,
+            },
+            Case {
+                name: "probe timeout stays unknown never missing or active",
+                ev: VddProbeEvidence {
+                    probe_timeout_ms: Some(5000),
+                    ..base_clean_evidence(9)
+                },
+                expected_state: VddHealthState::Unknown,
+                expected_reason: VddReasonCode::ProbeTimeout,
+                expected_driver: VddDriverKind::None,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::RetryProbe,
+            },
+            Case {
+                name: "probe error stays unknown never missing or active",
+                ev: VddProbeEvidence {
+                    probe_error: Some("enum_failed".to_string()),
+                    ..base_clean_evidence(10)
+                },
+                expected_state: VddHealthState::Unknown,
+                expected_reason: VddReasonCode::ProbeError,
+                expected_driver: VddDriverKind::None,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::RetryProbe,
+            },
+            Case {
+                name: "non-Windows unsupported platform stays unknown never missing",
+                ev: VddProbeEvidence {
+                    unsupported_platform: true,
+                    ..Default::default()
+                },
+                expected_state: VddHealthState::Unknown,
+                expected_reason: VddReasonCode::ProbeUnsupportedPlatform,
+                expected_driver: VddDriverKind::None,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::None,
+            },
+            Case {
+                name: "sudovda registry residue alone stays unknown never missing or active",
+                ev: VddProbeEvidence {
+                    sudovda_reg_key_present: true,
+                    ..base_clean_evidence(11)
+                },
+                expected_state: VddHealthState::Unknown,
+                expected_reason: VddReasonCode::DriverRegistryResidue,
+                expected_driver: VddDriverKind::SudoVda,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::InstallDriver,
+            },
+            Case {
+                name: "display class registry residue outside RDP stays unknown",
+                ev: VddProbeEvidence {
+                    registry_class_drivers: vec![(VddDriverKind::MttVdd, "0003:MttVDD".into())],
+                    ..base_clean_evidence(12)
+                },
+                expected_state: VddHealthState::Unknown,
+                expected_reason: VddReasonCode::DriverRegistryResidue,
+                expected_driver: VddDriverKind::MttVdd,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::InstallDriver,
+            },
+            Case {
+                name: "RDP hiding driver found in display class reports installed",
+                ev: VddProbeEvidence {
+                    is_rdp: true,
+                    registry_class_drivers: vec![(VddDriverKind::MttVdd, "0003:MttVDD".into())],
+                    ..base_clean_evidence(13)
+                },
+                expected_state: VddHealthState::Installed,
+                expected_reason: VddReasonCode::DriverHiddenByRdp,
+                expected_driver: VddDriverKind::MttVdd,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::DisconnectRdp,
+            },
+            Case {
+                name: "RDP with incomplete scan reports unknown rdp_hides_topology",
+                ev: VddProbeEvidence {
+                    is_rdp: true,
+                    adapter_scan_ok: false,
+                    ..base_clean_evidence(14)
+                },
+                expected_state: VddHealthState::Unknown,
+                expected_reason: VddReasonCode::RdpHidesTopology,
+                expected_driver: VddDriverKind::None,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::DisconnectRdp,
+            },
+            Case {
+                name: "devnode disabled problem stays unknown not missing",
+                ev: VddProbeEvidence {
+                    devnodes: vec![VddDevnodeEvidence {
+                        driver_kind: VddDriverKind::MttVdd,
+                        needs_restart: false,
+                        access_denied: false,
+                        problem_code: Some(22), // CM_PROB_DISABLED
+                        detail: "MttVDD".to_string(),
+                    }],
+                    ..base_clean_evidence(15)
+                },
+                expected_state: VddHealthState::Unknown,
+                expected_reason: VddReasonCode::DevnodeProblem,
+                expected_driver: VddDriverKind::MttVdd,
+                expected_capture_ready: false,
+                expected_action: VddRecommendedAction::RequestAdminCheck,
+            },
+            Case {
+                name: "multi-driver prefers actual online MTT over offline higher-priority SudoVDA",
+                ev: VddProbeEvidence {
+                    monitors: vec![physical_monitor(), mtt_virtual_monitor()],
+                    capture_ready_devices: vec![r"\\.\DISPLAY3".to_string()],
+                    adapter_drivers: vec![
+                        (VddDriverKind::SudoVda, "SudoVDA".to_string()),
+                        (VddDriverKind::MttVdd, "MttVDD".to_string()),
+                    ],
+                    sudovda_reg_key_present: true,
+                    ..base_clean_evidence(16)
+                },
+                expected_state: VddHealthState::Active,
+                expected_reason: VddReasonCode::VirtualMonitorReady,
+                expected_driver: VddDriverKind::MttVdd,
+                expected_capture_ready: true,
+                expected_action: VddRecommendedAction::None,
+            },
+        ];
+
+        for case in cases {
+            let snap = evaluate_vdd_health(&case.ev);
+            assert_eq!(snap.state, case.expected_state, "case: {}", case.name);
+            assert_eq!(
+                snap.reason_code, case.expected_reason,
+                "case: {}",
+                case.name
+            );
+            assert_eq!(
+                snap.driver_kind, case.expected_driver,
+                "case: {}",
+                case.name
+            );
+            assert_eq!(
+                snap.capture_ready, case.expected_capture_ready,
+                "case: {}",
+                case.name
+            );
+            assert_eq!(
+                snap.recommended_action, case.expected_action,
+                "case: {}",
+                case.name
+            );
+            assert_eq!(
+                snap.checked_generation, case.ev.checked_generation,
+                "case: {}",
+                case.name
+            );
+            assert!(
+                !snap.evidence.is_empty(),
+                "case needs evidence: {}",
+                case.name
+            );
+        }
+
+        // Verify multi-driver coexisting offline evidence is retained.
+        let coex = evaluate_vdd_health(&VddProbeEvidence {
+            monitors: vec![physical_monitor(), mtt_virtual_monitor()],
+            capture_ready_devices: vec![r"\\.\DISPLAY3".to_string()],
+            adapter_drivers: vec![
+                (VddDriverKind::SudoVda, "SudoVDA".to_string()),
+                (VddDriverKind::MttVdd, "MttVDD".to_string()),
+            ],
+            ..base_clean_evidence(20)
+        });
+        assert_eq!(coex.active_monitor.as_deref(), Some(r"\\.\DISPLAY3"));
+        assert!(coex.evidence.iter().any(|e| e.contains("SudoVDA")));
+
+        // Verify detach -> re-attach recovery transitions cleanly.
+        let detached = evaluate_vdd_health(&VddProbeEvidence {
+            monitors: vec![physical_monitor()],
+            adapter_drivers: vec![(VddDriverKind::MttVdd, "MttVDD".to_string())],
+            ..base_clean_evidence(21)
+        });
+        assert_eq!(detached.state, VddHealthState::Installed);
+        assert_eq!(detached.active_monitor, None);
+        let reattached = evaluate_vdd_health(&VddProbeEvidence {
+            monitors: vec![physical_monitor(), mtt_virtual_monitor()],
+            capture_ready_devices: vec![r"\\.\DISPLAY3".to_string()],
+            adapter_drivers: vec![(VddDriverKind::MttVdd, "MttVDD".to_string())],
+            ..base_clean_evidence(22)
+        });
+        assert_eq!(reattached.state, VddHealthState::Active);
+        assert!(reattached.capture_ready);
+    }
+
+    #[test]
+    fn vdd_probe_coordinator_retry_schedule_and_guide_url_contract() {
+        let mut coord = VddProbeCoordinator::new();
+        assert_eq!(coord.begin_probe(false), Some(1));
+        assert!(coord.is_in_flight());
+        // Duplicate click coalesced while probe is running.
+        assert_eq!(coord.begin_probe(false), None);
+        assert_eq!(coord.snapshot().state, VddHealthState::Checking);
+
+        // Accepting generation 1 clears in-flight state.
+        let s1 = evaluate_vdd_health(&base_clean_evidence(1));
+        assert!(coord.apply_result(s1));
+        assert!(!coord.is_in_flight());
+        assert_eq!(coord.snapshot().state, VddHealthState::Missing);
+        assert_eq!(
+            coord.snapshot().recommended_guide_url(),
+            "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases"
+        );
+
+        // Start generation 2; stale generation 1 result must be dropped.
+        assert_eq!(coord.begin_probe(false), Some(2));
+        let stale = evaluate_vdd_health(&VddProbeEvidence {
+            monitors: vec![mtt_virtual_monitor()],
+            capture_ready_devices: vec![r"\\.\DISPLAY3".to_string()],
+            ..base_clean_evidence(1)
+        });
+        assert!(!coord.apply_result(stale));
+        assert!(coord.is_in_flight());
+        assert_eq!(coord.snapshot().state, VddHealthState::Checking);
+
+        // Applying generation 2 succeeds.
+        let s2 = evaluate_vdd_health(&VddProbeEvidence {
+            adapter_drivers: vec![(VddDriverKind::SudoVda, "SudoVDA".to_string())],
+            ..base_clean_evidence(2)
+        });
+        assert!(coord.apply_result(s2));
+        assert_eq!(coord.snapshot().state, VddHealthState::Installed);
+        // Existing SudoVDA installation keeps SudoVDA Releases link (no forced migration).
+        assert_eq!(
+            coord.snapshot().recommended_guide_url(),
+            SUDOVDA_RELEASE_URL
+        );
+
+        // Retry schedule runs 0 -> 2000 -> 5000 -> 10000 -> stop.
+        let mut sched = VddRetrySchedule::new();
+        assert_eq!(sched.start(), Some(0));
+        assert_eq!(sched.start(), None); // coalesced
+        let missing = evaluate_vdd_health(&base_clean_evidence(3));
+        assert_eq!(sched.on_probe_finished(&missing), Some(2_000));
+        assert_eq!(sched.on_probe_finished(&missing), Some(5_000));
+        assert_eq!(sched.on_probe_finished(&missing), Some(10_000));
+        assert_eq!(sched.on_probe_finished(&missing), None);
+        assert!(!sched.is_active());
+
+        // Stops immediately upon success (installed/active) or reboot/admin required.
+        let mut sched2 = VddRetrySchedule::new();
+        assert_eq!(sched2.start(), Some(0));
+        let installed = evaluate_vdd_health(&VddProbeEvidence {
+            adapter_drivers: vec![(VddDriverKind::MttVdd, "MttVDD".to_string())],
+            ..base_clean_evidence(4)
+        });
+        assert_eq!(sched2.on_probe_finished(&installed), None);
+        assert!(!sched2.is_active());
+
+        let mut sched3 = VddRetrySchedule::new();
+        assert_eq!(sched3.start(), Some(0));
+        let reboot = evaluate_vdd_health(&VddProbeEvidence {
+            devnodes: vec![VddDevnodeEvidence {
+                driver_kind: VddDriverKind::MttVdd,
+                needs_restart: true,
+                ..Default::default()
+            }],
+            ..base_clean_evidence(5)
+        });
+        assert_eq!(sched3.on_probe_finished(&reboot), None);
+
+        // PendingFileRenameOperations filter ignores unrelated OS updates.
+        let filtered = filter_vdd_pending_rename_entries(&[
+            r"\??\C:\Windows\System32\drivers\unrelated.sys".to_string(),
+            r"\??\C:\Windows\System32\drivers\MttVDD.dll".to_string(),
+            r"\??\C:\Program Files\SudoVDA\sudovda.sys".to_string(),
+        ]);
+        assert_eq!(filtered.len(), 2);
+
+        // Multi-SZ UTF-16 parser handles empty & multi-entry buffers.
+        let multi: Vec<u16> = "ALPHA\0BETA\0\0".encode_utf16().collect();
+        assert_eq!(parse_utf16_multi_sz(&multi), vec!["ALPHA", "BETA"]);
+
+        // Serde kebab-case check for public contract consumed by VELA-WIN-HEALTH-03.
+        assert_eq!(
+            serde_json::to_string(&VddHealthState::NeedReboot).unwrap(),
+            "\"need-reboot\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VddHealthState::AdminRequired).unwrap(),
+            "\"admin-required\""
+        );
     }
 }
