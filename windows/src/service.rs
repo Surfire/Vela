@@ -703,6 +703,7 @@ mod windows_impl {
     use crate::{auto_update, config, updater};
     use anyhow::{Context, Result, ensure};
     use std::ffi::c_void;
+    use std::io::Write as _;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
