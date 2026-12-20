@@ -688,6 +688,18 @@ impl FocusArbitrator {
         }
     }
 
+    /// Stamps `now_tick_ms` immediately AFTER a synthetic `SendInput` executes on the worker
+    /// thread, advancing `last_remote_tick_ms` without re-sampling `GetLastInputInfo()` against
+    /// our own just-injected event (eliminating the `>80ms` async queue-delay false positive).
+    pub fn record_remote_send_complete(&self, now_tick_ms: u64) {
+        self.record_remote_input(now_tick_ms);
+    }
+
+    /// Convenience wrapper stamping `current_tick_ms()` immediately after `SendInput` completes.
+    pub fn record_remote_send_complete_now(&self) {
+        self.record_remote_input(current_tick_ms());
+    }
+
     /// Grants a 10-second active focus-borrow lease starting at `now_tick_ms`.
     pub fn confirm_borrow(&self, now_tick_ms: u64) {
         if let Ok(mut st) = self.state.lock() {
@@ -1331,6 +1343,43 @@ mod tests {
         assert_eq!(
             arb.check_click_at(10_506, 12_050, false),
             FocusDecision::Allow
+        );
+    }
+
+    #[test]
+    fn post_send_worker_stamping_prevents_false_local_hid_drop_under_queue_delay() {
+        let arb = FocusArbitrator::new();
+        // 1. Ingress enqueues remote input at t=10_000 (initial LII=0).
+        arb.record_remote_input_with_lii(0, 10_000);
+        // 2. Worker queue stalls 120ms (> REMOTE_INPUT_GRACE_MS = 80ms) before executing SendInput.
+        //    Right BEFORE SendInput at t=10_120, GetLastInputInfo is still 10_000 (no human HID).
+        arb.record_remote_input_with_lii(10_000, 10_120);
+        // 3. SendInput executes at t=10_120..10_125 and bumps GetLastInputInfo to 10_125.
+        //    Worker immediately stamps post-SendInput completion at t=10_125.
+        arb.record_remote_send_complete(10_125);
+        // 4. Subsequent remote click at t=10_135 sees LII=10_125 <= 10_125+80 -> MUST Allow!
+        assert_eq!(
+            arb.check_click_at(10_125, 10_135, false),
+            FocusDecision::Allow,
+            "worker post-SendInput stamp must prevent >80ms queue delay from triggering 1500ms drop"
+        );
+
+        // 5. Even if SendInput itself blocks 110ms (10_200 -> 10_310), post-send stamp still allows.
+        arb.record_remote_input_with_lii(10_125, 10_200);
+        arb.record_remote_send_complete(10_310);
+        assert_eq!(
+            arb.check_click_at(10_310, 10_320, false),
+            FocusDecision::Allow
+        );
+
+        // 6. Real physical human mouse movement during a >100ms queue delay (at t=10_450 while
+        //    last_remote_tick_ms=10_310) is STILL latched before SendInput at t=10_480!
+        arb.record_remote_input_with_lii(10_450, 10_480);
+        arb.record_remote_send_complete(10_485);
+        assert_eq!(
+            arb.check_click_at(10_485, 10_500, false),
+            FocusDecision::RequireBorrow,
+            "genuine physical HID during queue delay must still trigger RequireBorrow"
         );
     }
 }
