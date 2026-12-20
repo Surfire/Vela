@@ -564,4 +564,215 @@ class VirtualGamepadStateTest {
         assertTrue(editTimeout.expanded)
         assertFalse(editTimeout.dimmed)
     }
+
+    @Test
+    fun `single pointer tracker releases stick reliably when pointer disappears or is consumed mid drag`() {
+        val engine = VirtualGamepadStateEngine(deadzone = 0.08f)
+        val tracker = VirtualSinglePointerTracker()
+        val emitted = mutableListOf<VirtualGamepadFrame>()
+        val radius = 100f
+
+        fun step(changes: List<PointerSample>, nowMs: Long) {
+            tracker.processChanges(
+                changes = changes,
+                onDown = { id, x, y ->
+                    engine.onLeftStickDown(id, x, y, 100f, 100f, radius, nowMs)?.let(emitted::add)
+                },
+                onMove = { id, x, y ->
+                    engine.onLeftStickMove(id, x, y, radius, nowMs)?.let(emitted::add)
+                },
+                onUp = { id ->
+                    engine.onLeftStickUp(id, nowMs)?.let(emitted::add)
+                }
+            )
+        }
+
+        // 1. Touch down and drag full right -> lx = +1.0
+        step(listOf(PointerSample(id = 1L, x = 100f, y = 100f, pressed = true)), 100L)
+        step(listOf(PointerSample(id = 1L, x = 200f, y = 100f, pressed = true)), 116L)
+        assertEquals(1L, tracker.activePointerId)
+        assertEquals(1.0f, engine.currentFrame.lx, 0.001f)
+
+        // 2. Active pointer disappears from event.changes (system gesture / ACTION_CANCEL drop) ->
+        //    MUST immediately reset stick to (0, 0) with reliableEdge = true and clear activePointerId.
+        step(emptyList(), 132L)
+        assertNull(tracker.activePointerId)
+        assertFalse(engine.visualState().leftStickActive)
+        assertEquals(0f, engine.currentFrame.lx, 0.0001f)
+        assertEquals(0f, engine.currentFrame.ly, 0.0001f)
+        assertTrue(emitted.last().reliableEdge)
+
+        // 3. Subsequent touch with a brand-new pointer ID works cleanly (not stuck ignoring new touches)
+        step(listOf(PointerSample(id = 2L, x = 100f, y = 100f, pressed = true)), 160L)
+        step(listOf(PointerSample(id = 2L, x = 0f, y = 100f, pressed = true)), 176L)
+        assertEquals(2L, tracker.activePointerId)
+        assertEquals(-1.0f, engine.currentFrame.lx, 0.001f)
+
+        // 4. Parent/system interceptor consumes active pointer mid-drag -> immediately releases to neutral
+        step(listOf(PointerSample(id = 2L, x = 0f, y = 100f, pressed = true, consumed = true)), 192L)
+        assertNull(tracker.activePointerId)
+        assertEquals(0f, engine.currentFrame.lx, 0.0001f)
+        assertTrue(emitted.last().reliableEdge)
+    }
+
+    @Test
+    fun `single pointer tracker cancelActive resets right stick to reliable neutral on coroutine cancellation`() {
+        val engine = VirtualGamepadStateEngine(deadzone = 0.08f)
+        val tracker = VirtualSinglePointerTracker()
+        val emitted = mutableListOf<VirtualGamepadFrame>()
+        val radius = 100f
+
+        tracker.processChanges(
+            changes = listOf(PointerSample(id = 7L, x = 100f, y = 100f, pressed = true)),
+            onDown = { id, x, y ->
+                engine.onRightStickDown(id, x, y, 100f, 100f, radius, 100L)?.let(emitted::add)
+            },
+            onMove = { _, _, _ -> },
+            onUp = {}
+        )
+        tracker.processChanges(
+            changes = listOf(PointerSample(id = 7L, x = 200f, y = 100f, pressed = true)),
+            onDown = { _, _, _ -> },
+            onMove = { id, x, y ->
+                engine.onRightStickMove(id, x, y, radius, 116L)?.let(emitted::add)
+            },
+            onUp = {}
+        )
+        assertTrue(engine.visualState().rightStickActive)
+        assertTrue(engine.currentFrame.rx > 0.5f)
+
+        // Simulate pointerInput finally block on recomposition key change / editMode / dispose
+        tracker.cancelActive { id ->
+            engine.onRightStickUp(id, 132L)?.let(emitted::add)
+        }
+        assertNull(tracker.activePointerId)
+        assertFalse(engine.visualState().rightStickActive)
+        assertEquals(0f, engine.currentFrame.rx, 0.0001f)
+        assertEquals(0f, engine.currentFrame.ry, 0.0001f)
+        assertTrue(emitted.last().reliableEdge)
+    }
+
+    @Test
+    fun `single pointer tracker multi touch ignores extra finger and ignores pre-consumed press`() {
+        val tracker = VirtualSinglePointerTracker()
+        val events = mutableListOf<String>()
+
+        // Pre-consumed press must not be hijacked
+        tracker.processChanges(
+            changes = listOf(PointerSample(id = 10L, x = 50f, y = 50f, pressed = true, consumed = true)),
+            onDown = { id, _, _ -> events.add("down:$id") },
+            onMove = { id, _, _ -> events.add("move:$id") },
+            onUp = { id -> events.add("up:$id") }
+        )
+        assertNull(tracker.activePointerId)
+        assertTrue(events.isEmpty())
+
+        // Finger 1 acquires stick; finger 2 pressing simultaneously does not steal
+        tracker.processChanges(
+            changes = listOf(PointerSample(id = 1L, x = 50f, y = 50f, pressed = true)),
+            onDown = { id, _, _ -> events.add("down:$id") },
+            onMove = { id, _, _ -> events.add("move:$id") },
+            onUp = { id -> events.add("up:$id") }
+        )
+        tracker.processChanges(
+            changes = listOf(
+                PointerSample(id = 1L, x = 80f, y = 50f, pressed = true),
+                PointerSample(id = 2L, x = 20f, y = 20f, pressed = true)
+            ),
+            onDown = { id, _, _ -> events.add("down:$id") },
+            onMove = { id, _, _ -> events.add("move:$id") },
+            onUp = { id -> events.add("up:$id") }
+        )
+        assertEquals(1L, tracker.activePointerId)
+
+        // Finger 1 lifts while finger 2 stays pressed -> cleanly emits up:1 before acquiring down:2
+        tracker.processChanges(
+            changes = listOf(
+                PointerSample(id = 1L, x = 80f, y = 50f, pressed = false),
+                PointerSample(id = 2L, x = 25f, y = 25f, pressed = true)
+            ),
+            onDown = { id, _, _ -> events.add("down:$id") },
+            onMove = { id, _, _ -> events.add("move:$id") },
+            onUp = { id -> events.add("up:$id") }
+        )
+        assertEquals(2L, tracker.activePointerId)
+        assertEquals(listOf("down:1", "move:1", "up:1", "down:2"), events)
+
+        // Finger 2 lifts -> cleanly releases
+        tracker.processChanges(
+            changes = listOf(PointerSample(id = 2L, x = 25f, y = 25f, pressed = false)),
+            onDown = { id, _, _ -> events.add("down:$id") },
+            onMove = { id, _, _ -> events.add("move:$id") },
+            onUp = { id -> events.add("up:$id") }
+        )
+        assertNull(tracker.activePointerId)
+        assertEquals(listOf("down:1", "move:1", "up:1", "down:2", "up:2"), events)
+    }
+
+    @Test
+    fun `multi pointer tracker releases disappearing pointers and cancelAll clears held buttons`() {
+        val engine = VirtualGamepadStateEngine()
+        val tracker = VirtualMultiPointerTracker()
+        val emitted = mutableListOf<VirtualGamepadFrame>()
+
+        fun process(changes: List<PointerSample>) {
+            tracker.processChanges(
+                changes = changes,
+                onDown = { id, x, _ ->
+                    val mask = if (x < 50f) VirtualGamepadButtons.SOUTH else VirtualGamepadButtons.EAST
+                    engine.onButtonDown(id, mask)?.let(emitted::add)
+                    true
+                },
+                onMove = { _, _, _ -> },
+                onUp = { id -> engine.onButtonUp(id)?.let(emitted::add) }
+            )
+        }
+
+        process(
+            listOf(
+                PointerSample(id = 1L, x = 20f, y = 50f, pressed = true),
+                PointerSample(id = 2L, x = 80f, y = 50f, pressed = true)
+            )
+        )
+        assertEquals(2, tracker.activeCount)
+        assertEquals(VirtualGamepadButtons.SOUTH or VirtualGamepadButtons.EAST, engine.currentFrame.buttons)
+
+        // Pointer 1 disappears without an explicit pressed=false change -> SOUTH released immediately
+        process(listOf(PointerSample(id = 2L, x = 80f, y = 50f, pressed = true)))
+        assertEquals(1, tracker.activeCount)
+        assertEquals(VirtualGamepadButtons.EAST, engine.currentFrame.buttons)
+        assertTrue(emitted.last().reliableEdge)
+
+        // Coroutine cancellation releases remaining pointer 2 -> neutral reliable frame
+        tracker.cancelAll { id -> engine.onButtonUp(id)?.let(emitted::add) }
+        assertEquals(0, tracker.activeCount)
+        assertEquals(0, engine.currentFrame.buttons)
+        assertTrue(emitted.last().reliableEdge)
+    }
+
+    @Test
+    fun `resetToken and dispose reset deflected twin sticks to reliable neutral`() {
+        val engine = VirtualGamepadStateEngine()
+        engine.onLeftStickDown(1L, 100f, 100f, 100f, 100f, 100f, 100L)
+        engine.onLeftStickMove(1L, 200f, 100f, 100f, 116L)
+        engine.onRightStickDown(2L, 500f, 300f, 500f, 300f, 100f, 100L)
+        engine.onRightStickMove(2L, 600f, 300f, 100f, 116L)
+        assertTrue(engine.visualState().leftStickActive)
+        assertTrue(engine.visualState().rightStickActive)
+
+        var lastVisual: VirtualGamepadVisualState? = null
+        var lastFrame: VirtualGamepadFrame? = null
+        applyVirtualGamepadResetToken(
+            resetToken = 1,
+            engine = engine,
+            onVisualStateUpdated = { lastVisual = it },
+            onFrame = { lastFrame = it }
+        )
+        assertNotNull(lastVisual)
+        assertFalse(lastVisual!!.leftStickActive)
+        assertFalse(lastVisual!!.rightStickActive)
+        assertNotNull(lastFrame)
+        assertTrue(lastFrame!!.isNeutral())
+        assertTrue(lastFrame!!.reliableEdge)
+    }
 }

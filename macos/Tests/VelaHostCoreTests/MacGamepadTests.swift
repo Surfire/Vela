@@ -374,6 +374,84 @@ final class MacGamepadTests: XCTestCase {
         XCTAssertEqual(router.registerDevice(fifth)?.slot, 1)
     }
 
+    func testSlotRouterSingleStickOrTriggerReleaseWhileOtherInputHeldBypassesThrottleAsReliableEdge() {
+        let router = MacGamepadSlotRouter()
+        let dev = VelaGamepadDeviceInfo(
+            id: "gc:release-test",
+            transport: .gameController,
+            name: "Xbox Controller",
+            vendorId: 0x045E,
+            productId: 0x0B12,
+            supportsRumble: true
+        )
+        XCTAssertEqual(router.registerDevice(dev)?.slot, 0)
+
+        let t0: UInt64 = 100_000_000
+        // Hold RT=1.0 and deflect right stick full right
+        let drag = router.updateFullInput(
+            deviceId: dev.id,
+            buttons: 0,
+            rawLx: 0,
+            rawLy: 0,
+            rawRx: 1.0,
+            rawRy: 0,
+            rawLt: 0,
+            rawRt: 1.0,
+            nowNs: t0
+        )
+        XCTAssertNotNil(drag)
+        XCTAssertEqual(drag?.snapshot.rx ?? 0, 1.0, accuracy: 0.001)
+        XCTAssertEqual(drag?.snapshot.rt, 255)
+
+        // Release right stick to (0, 0) just 2ms later (< 8ms analog throttle) while RT remains held:
+        // MUST bypass analog throttle and emit immediately with reliableEdge == true.
+        let releaseRight = router.updateFullInput(
+            deviceId: dev.id,
+            buttons: 0,
+            rawLx: 0,
+            rawLy: 0,
+            rawRx: 0,
+            rawRy: 0,
+            rawLt: 0,
+            rawRt: 1.0,
+            nowNs: t0 + 2_000_000
+        )
+        XCTAssertNotNil(releaseRight)
+        XCTAssertEqual(releaseRight?.snapshot.rx ?? 1, 0, accuracy: 0.0001)
+        XCTAssertEqual(releaseRight?.snapshot.ry ?? 1, 0, accuracy: 0.0001)
+        XCTAssertEqual(releaseRight?.snapshot.rt, 255)
+        XCTAssertEqual(releaseRight?.reliableEdge, true)
+
+        // Deflect left stick at +20ms, then release RT 2ms later while left stick remains held:
+        let leftDrag = router.updateFullInput(
+            deviceId: dev.id,
+            buttons: 0,
+            rawLx: 1.0,
+            rawLy: 0,
+            rawRx: 0,
+            rawRy: 0,
+            rawLt: 0,
+            rawRt: 1.0,
+            nowNs: t0 + 20_000_000
+        )
+        XCTAssertNotNil(leftDrag)
+        let releaseTrigger = router.updateFullInput(
+            deviceId: dev.id,
+            buttons: 0,
+            rawLx: 1.0,
+            rawLy: 0,
+            rawRx: 0,
+            rawRy: 0,
+            rawLt: 0,
+            rawRt: 0,
+            nowNs: t0 + 22_000_000
+        )
+        XCTAssertNotNil(releaseTrigger)
+        XCTAssertEqual(releaseTrigger?.snapshot.lx ?? 0, 1.0, accuracy: 0.001)
+        XCTAssertEqual(releaseTrigger?.snapshot.rt, 0)
+        XCTAssertEqual(releaseTrigger?.reliableEdge, true)
+    }
+
     // MARK: - Live mTLS QUIC Loopback End-to-End Gamepad Wire Verification
 
     func testClientBridgeGamepadStateAndRumbleRoundTripOverRealQuicLoopback() throws {

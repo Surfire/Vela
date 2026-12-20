@@ -1185,7 +1185,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
             f3,
             f4,
         };
-        if h.fast_input_tx.try_send(pkt).is_ok() {
+        if crate::enqueue_fast_input(&h.fast_input_tx, pkt) {
             JNI_TRUE
         } else {
             JNI_FALSE

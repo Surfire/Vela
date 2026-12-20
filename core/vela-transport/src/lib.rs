@@ -18,7 +18,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -30,11 +30,12 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 use vela_protocol::{
     AssetFrameHeader, AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage,
     CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp,
-    FastInputPacket, FileStreamHeader, GAMEPAD_FLAG_RELIABLE_EDGE, GAMEPAD_FLAG_SLOT_MASK,
-    GAMEPAD_MAX_SLOTS, MAX_CONTROL_MSG_BYTES, QUIC_RFC9000_MIN_UDP_PAYLOAD, RTC_FEC_RS_GF256,
-    RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES, RTC_PROTOCOL_VERSION, RtcCapabilitiesHeader,
-    StillFrameHeader, UniStreamKind, VideoFeedbackDatagram, VideoFrameHeader, decode_control,
-    encode_control,
+    FastInputPacket, FileStreamHeader, GAMEPAD_FLAG_GEN_MASK, GAMEPAD_FLAG_RELIABLE_EDGE,
+    GAMEPAD_FLAG_SLOT_MASK, GAMEPAD_MAX_SLOTS, MAX_CONTROL_MSG_BYTES, QUIC_RFC9000_MIN_UDP_PAYLOAD,
+    RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES, RTC_PROTOCOL_VERSION,
+    RtcCapabilitiesHeader, StillFrameHeader, UniStreamKind, VideoFeedbackDatagram,
+    VideoFrameHeader, decode_control, decode_gamepad_gen, encode_control, encode_gamepad_gen,
+    is_gamepad_gen_stale, unpack_gamepad_triggers,
 };
 
 pub use abr::{
@@ -3580,6 +3581,36 @@ pub struct ConnectionStatsSnapshot {
     pub sent_bytes: u64,
 }
 
+const GAMEPAD_GEN_UNSET: u8 = 0xFF;
+
+#[derive(Debug, Clone, Copy)]
+struct LastGamepadWireState {
+    buttons: u16,
+    lx: f32,
+    ly: f32,
+    rx: f32,
+    ry: f32,
+    lt: u8,
+    rt: u8,
+    gen_val: u8,
+}
+
+impl LastGamepadWireState {
+    fn analog_returned_to_zero(&self, lx: f32, ly: f32, rx: f32, ry: f32, lt: u8, rt: u8) -> bool {
+        (self.lx != 0.0 && lx == 0.0)
+            || (self.ly != 0.0 && ly == 0.0)
+            || (self.rx != 0.0 && rx == 0.0)
+            || (self.ry != 0.0 && ry == 0.0)
+            || (self.lt != 0 && lt == 0)
+            || (self.rt != 0 && rt == 0)
+    }
+}
+
+struct FastInputRxState {
+    rx: mpsc::Receiver<(FastInputPacket, bool)>,
+    gamepad_reliable_gen: [Option<u8>; GAMEPAD_MAX_SLOTS as usize],
+}
+
 /// Active bidirectional QUIC session (shared symmetric API for Mac Host and Android Client,
 /// unified transparently across USB-C wired bridge, direct `quinn` QUIC, and `iroh` P2P).
 pub struct VelaSession {
@@ -3593,7 +3624,8 @@ pub struct VelaSession {
     fast_input_dgram_seq: std::sync::Mutex<u32>,
     cursor_dgram_seq: std::sync::Mutex<u32>,
     last_stylus_flags: std::sync::Mutex<Option<u8>>,
-    last_gamepad_buttons: std::sync::Mutex<[Option<u16>; GAMEPAD_MAX_SLOTS as usize]>,
+    last_gamepad_state:
+        std::sync::Mutex<[Option<LastGamepadWireState>; GAMEPAD_MAX_SLOTS as usize]>,
     #[allow(clippy::type_complexity)]
     last_cursor_state: std::sync::Mutex<Option<(bool, bool, u64, u32, u32)>>,
     congestion_tracker: std::sync::Mutex<p2p::MonotonicCongestionAccumulator>,
@@ -3602,7 +3634,7 @@ pub struct VelaSession {
     skipped_disposable_ids: std::sync::Mutex<Vec<(u32, u32)>>,
     latest_video_gop: Arc<AtomicU32>,
     media_rx: Mutex<MediaReceivers>,
-    fast_input_rx: Mutex<mpsc::Receiver<FastInputPacket>>,
+    fast_input_rx: Mutex<FastInputRxState>,
     cursor_rx: Mutex<mpsc::Receiver<(CursorUpdateHeader, Bytes)>>,
     asset_rx: Mutex<mpsc::Receiver<(AssetFrameHeader, Bytes)>>,
     client_audio_rx: Mutex<mpsc::Receiver<(AudioFrameHeader, Bytes)>>,
@@ -3658,7 +3690,13 @@ impl VelaSession {
         let (video_tx, video_rx) = mpsc::channel(64);
         let (still_tx, still_rx) = mpsc::channel(8);
         let (disposable_skip_tx, disposable_skip_rx) = mpsc::channel(64);
-        let (fast_input_tx, fast_input_rx) = mpsc::channel(256);
+        let (fast_input_tx, fast_input_rx) = mpsc::channel::<(FastInputPacket, bool)>(256);
+        let rx_gamepad_reliable_gen: Arc<[AtomicU8; GAMEPAD_MAX_SLOTS as usize]> = Arc::new([
+            AtomicU8::new(GAMEPAD_GEN_UNSET),
+            AtomicU8::new(GAMEPAD_GEN_UNSET),
+            AtomicU8::new(GAMEPAD_GEN_UNSET),
+            AtomicU8::new(GAMEPAD_GEN_UNSET),
+        ]);
         let (cursor_tx, cursor_rx) = mpsc::channel(64);
         let (asset_tx, asset_rx) = mpsc::channel(16);
         let (client_audio_tx, client_audio_rx) = mpsc::channel(64);
@@ -3694,6 +3732,7 @@ impl VelaSession {
         let demux_rtc_sender = rtc_sender.clone();
         let demux_rtc_peer_capable = rtc_peer_capable.clone();
         let uni_fast_input_tx = fast_input_tx.clone();
+        let uni_gamepad_reliable_gen = rx_gamepad_reliable_gen.clone();
         let uni_cursor_tx = cursor_tx.clone();
         let uni_dgram_cursor_pos = last_dgram_cursor_pos.clone();
         let binary_asset_sem = Arc::new(tokio::sync::Semaphore::new(
@@ -3719,6 +3758,7 @@ impl VelaSession {
                 let still_tx = still_tx.clone();
                 let disposable_skip_tx = disposable_skip_tx.clone();
                 let fast_input_tx = uni_fast_input_tx.clone();
+                let gamepad_reliable_gen = uni_gamepad_reliable_gen.clone();
                 let cursor_tx = uni_cursor_tx.clone();
                 let dgram_cursor_pos = uni_dgram_cursor_pos.clone();
                 let asset_tx = asset_tx.clone();
@@ -3811,10 +3851,17 @@ impl VelaSession {
                             let mut buf = [0u8; FastInputPacket::WIRE_LEN];
                             while uni.read_exact(&mut buf).await.is_ok() {
                                 if let Ok(pkt) = FastInputPacket::decode(&buf) {
-                                    // Reliable `0x05` carries cumulative `PointerDelta`, scroll, and
-                                    // button/contact transitions; apply natural backpressure rather
-                                    // than silently dropping packets via `try_send`.
-                                    if fast_input_tx.send(pkt).await.is_err() {
+                                    if matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState))
+                                        && let Some(gen_val) = decode_gamepad_gen(pkt.flags)
+                                    {
+                                        let slot = (pkt.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
+                                        gamepad_reliable_gen[slot]
+                                            .store(gen_val, Ordering::Release);
+                                    }
+                                    // Reliable `0x05` carries cumulative `PointerDelta`, scroll,
+                                    // button/contact transitions, and stick/trigger zero releases;
+                                    // apply natural backpressure rather than silently dropping.
+                                    if fast_input_tx.send((pkt, true)).await.is_err() {
                                         uni.stop(0);
                                         break;
                                     }
@@ -4009,6 +4056,7 @@ impl VelaSession {
         let dgram_last_shard = rtc_last_shard_at.clone();
         let dgram_cursor_pos = last_dgram_cursor_pos.clone();
         let dgram_path_epoch = path_epoch.clone();
+        let dgram_gamepad_reliable_gen = rx_gamepad_reliable_gen.clone();
         let dgram_handle = tokio::spawn(async move {
             let mut last_fast_seq: Option<u32> = None;
             let mut last_cursor_seq: Option<u32> = None;
@@ -4022,7 +4070,19 @@ impl VelaSession {
                             && is_newer_dgram_seq(dg.seq, last_fast_seq)
                         {
                             last_fast_seq = Some(dg.seq);
-                            let _ = fast_input_tx.try_send(dg.packet);
+                            if matches!(dg.packet.op_kind(), Ok(FastInputOp::GamepadState))
+                                && let Some(pkt_gen) = decode_gamepad_gen(dg.packet.flags)
+                            {
+                                let slot = (dg.packet.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
+                                let latest =
+                                    dgram_gamepad_reliable_gen[slot].load(Ordering::Acquire);
+                                if latest != GAMEPAD_GEN_UNSET
+                                    && is_gamepad_gen_stale(pkt_gen, latest)
+                                {
+                                    continue;
+                                }
+                            }
+                            let _ = fast_input_tx.try_send((dg.packet, false));
                         }
                     }
                     Ok(DatagramKind::CursorPosition) => {
@@ -4228,7 +4288,7 @@ impl VelaSession {
             fast_input_dgram_seq: std::sync::Mutex::new(1),
             cursor_dgram_seq: std::sync::Mutex::new(1),
             last_stylus_flags: std::sync::Mutex::new(None),
-            last_gamepad_buttons: std::sync::Mutex::new([None; GAMEPAD_MAX_SLOTS as usize]),
+            last_gamepad_state: std::sync::Mutex::new([None; GAMEPAD_MAX_SLOTS as usize]),
             last_cursor_state: std::sync::Mutex::new(None),
             congestion_tracker: std::sync::Mutex::new(p2p::MonotonicCongestionAccumulator::new()),
             send_video_state: Mutex::new(SendVideoState::default()),
@@ -4245,7 +4305,10 @@ impl VelaSession {
                 still_open: true,
                 disposable_skip_open: true,
             }),
-            fast_input_rx: Mutex::new(fast_input_rx),
+            fast_input_rx: Mutex::new(FastInputRxState {
+                rx: fast_input_rx,
+                gamepad_reliable_gen: [None; GAMEPAD_MAX_SLOTS as usize],
+            }),
             cursor_rx: Mutex::new(cursor_rx),
             asset_rx: Mutex::new(asset_rx),
             client_audio_rx: Mutex::new(client_audio_rx),
@@ -5381,7 +5444,7 @@ impl VelaSession {
     ///   `GAMEPAD_FLAG_RELIABLE_EDGE` packets stay on the reliable `0x05` uni-stream so relative
     ///   motion is never silently dropped under packet loss or reordering (which would permanently
     ///   desync local cursor prediction from the host OS cursor) and button/contact edges are intact.
-    pub async fn send_fast_input(&self, pkt: FastInputPacket) -> Result<(), TransportError> {
+    pub async fn send_fast_input(&self, mut pkt: FastInputPacket) -> Result<(), TransportError> {
         let use_datagram = match pkt.op_kind() {
             Ok(FastInputOp::PointerMove) => true,
             Ok(FastInputOp::Stylus) => {
@@ -5396,13 +5459,47 @@ impl VelaSession {
             Ok(FastInputOp::GamepadState) => {
                 let slot = (pkt.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
                 let force_reliable = (pkt.flags & GAMEPAD_FLAG_RELIABLE_EDGE) != 0;
+                let sanitize = |v: f32| {
+                    if v.is_finite() {
+                        let c = v.clamp(-1.0, 1.0);
+                        if c == 0.0 { 0.0 } else { c }
+                    } else {
+                        0.0
+                    }
+                };
+                let lx = sanitize(pkt.f0);
+                let ly = sanitize(pkt.f1);
+                let rx = sanitize(pkt.f2);
+                let ry = sanitize(pkt.f3);
+                let (lt, rt) = unpack_gamepad_triggers(pkt.f4);
                 let mut guard = self
-                    .last_gamepad_buttons
+                    .last_gamepad_state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let steady_buttons = guard[slot] == Some(pkt.aux);
-                guard[slot] = Some(pkt.aux);
-                !force_reliable && steady_buttons
+                let (steady_analog, next_gen) = match guard[slot] {
+                    None => (false, 1u8),
+                    Some(prev) => {
+                        let buttons_same = prev.buttons == pkt.aux;
+                        let returned_to_zero = prev.analog_returned_to_zero(lx, ly, rx, ry, lt, rt);
+                        if !force_reliable && buttons_same && !returned_to_zero {
+                            (true, prev.gen_val)
+                        } else {
+                            (false, prev.gen_val.wrapping_add(1) & 0x0F)
+                        }
+                    }
+                };
+                guard[slot] = Some(LastGamepadWireState {
+                    buttons: pkt.aux,
+                    lx,
+                    ly,
+                    rx,
+                    ry,
+                    lt,
+                    rt,
+                    gen_val: next_gen,
+                });
+                pkt.flags = (pkt.flags & !GAMEPAD_FLAG_GEN_MASK) | encode_gamepad_gen(next_gen);
+                steady_analog
             }
             _ => false,
         };
@@ -5460,13 +5557,30 @@ impl VelaSession {
     }
 
     /// Receives the next 24-byte `FastInputPacket` from the concurrent uni-stream/datagram demuxer.
+    ///
+    /// Enforces cross-channel gamepad generation fencing so a delayed unreliable `0x15` non-zero
+    /// stick datagram arriving after a newer reliable `0x05` release-to-zero edge is strictly
+    /// dropped, and strips the transport generation header bits before returning to callers.
     pub async fn recv_fast_input(&self) -> Result<FastInputPacket, TransportError> {
-        self.fast_input_rx
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(TransportError::Closed)
+        let mut guard = self.fast_input_rx.lock().await;
+        loop {
+            let (mut pkt, via_reliable_stream) =
+                guard.rx.recv().await.ok_or(TransportError::Closed)?;
+            if matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState))
+                && let Some(pkt_gen) = decode_gamepad_gen(pkt.flags)
+            {
+                let slot = (pkt.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
+                if via_reliable_stream {
+                    guard.gamepad_reliable_gen[slot] = Some(pkt_gen);
+                } else if guard.gamepad_reliable_gen[slot]
+                    .is_some_and(|latest| is_gamepad_gen_stale(pkt_gen, latest))
+                {
+                    continue;
+                }
+                pkt.flags &= !GAMEPAD_FLAG_GEN_MASK;
+            }
+            return Ok(pkt);
+        }
     }
 
     /// Sends a `CursorUpdateHeader` + optional PNG bitmap:
@@ -9692,6 +9806,195 @@ mod tests {
             .unwrap();
         assert_eq!(dgram_seq(), base_seq + 2);
         assert_eq!(ack_rx.recv().await.unwrap(), s7);
+
+        client.close();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gamepad_analog_return_to_zero_auto_promotes_to_reliable_and_drops_stale_late_datagram()
+    {
+        use vela_protocol::GamepadState;
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let (ack_tx, mut ack_rx) = mpsc::channel::<GamepadState>(16);
+        let server_task = tokio::spawn(async move {
+            let session = server.accept().await.expect("accept session");
+            let _ = session.recv_control().await.expect("recv ping");
+            // Expect exactly 5 valid states (s1, s2, s3, s4, s5); the delayed stale s2 datagram
+            // arriving between s4 and s5 MUST be dropped by generation fencing.
+            for _ in 0..5 {
+                let pkt = tokio::time::timeout(Duration::from_secs(3), session.recv_fast_input())
+                    .await
+                    .expect("gamepad fast input timeout")
+                    .expect("recv gamepad fast input");
+                assert_eq!(
+                    pkt.flags & GAMEPAD_FLAG_GEN_MASK,
+                    0,
+                    "transport generation bits must be stripped before returning to callers"
+                );
+                let state = GamepadState::from_fast_packet(&pkt).expect("decode gamepad state");
+                ack_tx.send(state).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("client connect");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 103 })
+            .await
+            .unwrap();
+        assert!(
+            client
+                .conn
+                .max_datagram_size()
+                .is_some_and(|m| m >= FastInputDatagram::WIRE_LEN),
+            "test session must negotiate QUIC datagrams"
+        );
+
+        let dgram_seq = || {
+            *client
+                .fast_input_dgram_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        let base_seq = dgram_seq();
+
+        // 1. Initial non-zero deflection on slot 0 -> reliable stream (gen=1)
+        let s1 = GamepadState {
+            slot: 0,
+            buttons: 0,
+            lx: 0.8,
+            ly: 0.6,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 200,
+        };
+        client
+            .send_fast_input(s1.to_fast_packet(false))
+            .await
+            .unwrap();
+        assert_eq!(dgram_seq(), base_seq);
+        assert_eq!(ack_rx.recv().await.unwrap(), s1);
+
+        // 2. Steady non-zero drag -> unreliable datagram (gen=1, dgram_seq + 1)
+        let s2 = GamepadState {
+            slot: 0,
+            buttons: 0,
+            lx: 0.9,
+            ly: 0.5,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 200,
+        };
+        client
+            .send_fast_input(s2.to_fast_packet(false))
+            .await
+            .unwrap();
+        assert_eq!(dgram_seq(), base_seq + 1);
+        assert_eq!(ack_rx.recv().await.unwrap(), s2);
+
+        // 3. Left stick releases to (0, 0) while RT is still held AND reliable_edge=false ->
+        //    transport MUST auto-promote to reliable 0x05 uni-stream and bump gen (1 -> 2).
+        let s3 = GamepadState {
+            slot: 0,
+            buttons: 0,
+            lx: 0.0,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 200,
+        };
+        client
+            .send_fast_input(s3.to_fast_packet(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq + 1,
+            "stick return-to-zero must auto-promote to reliable 0x05 uni-stream"
+        );
+        assert_eq!(ack_rx.recv().await.unwrap(), s3);
+
+        // 4. RT trigger releases to 0 with reliable_edge=false -> MUST also auto-promote (gen 2 -> 3).
+        let s4 = GamepadState {
+            slot: 0,
+            buttons: 0,
+            lx: 0.0,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 0,
+        };
+        client
+            .send_fast_input(s4.to_fast_packet(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq + 1,
+            "trigger return-to-zero must auto-promote to reliable 0x05 uni-stream"
+        );
+        assert_eq!(ack_rx.recv().await.unwrap(), s4);
+
+        // 5. Inject a delayed cellular unreliable 0x15 datagram from stale gen=1 (`lx=0.9, ly=0.5`)
+        //    with a fresh datagram sequence number AFTER the reliable neutral release (`gen=3`).
+        let mut stale_pkt = s2.to_fast_packet(false);
+        stale_pkt.flags |= encode_gamepad_gen(1);
+        let stale_seq = {
+            let mut seq_guard = client
+                .fast_input_dgram_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let seq = *seq_guard;
+            *seq_guard = seq.wrapping_add(1);
+            seq
+        };
+        let stale_dg = FastInputDatagram {
+            seq: stale_seq,
+            packet: stale_pkt,
+        };
+        let mut wire = [0u8; FastInputDatagram::WIRE_LEN];
+        stale_dg.encode(&mut wire);
+        client
+            .conn
+            .send_datagram(Bytes::copy_from_slice(&wire))
+            .expect("send simulated delayed cellular datagram");
+
+        // Give the delayed datagram a brief window to arrive before sending the next real drag.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // 6. Send a new valid post-release drag (`gen=3`) -> MUST be delivered immediately and
+        //    must be the very next state received (proving the delayed stale datagram was dropped).
+        let s5 = GamepadState {
+            slot: 0,
+            buttons: 0,
+            lx: -0.4,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 0,
+        };
+        client
+            .send_fast_input(s5.to_fast_packet(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            ack_rx.recv().await.unwrap(),
+            s5,
+            "delayed out-of-order non-zero datagram from prior generation must be dropped and never overwrite neutral release"
+        );
 
         client.close();
         server_task.await.unwrap();

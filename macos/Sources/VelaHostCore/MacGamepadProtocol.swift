@@ -864,7 +864,17 @@ public final class MacGamepadSlotRouter: @unchecked Sendable {
 
         let buttonsChanged = candidate.buttons != prev.buttons
         let becameNeutral = candidate.isNeutral && !prev.isNeutral
-        if buttonsChanged || becameNeutral {
+        let leftStickReturnedToZero =
+            (prev.lx != 0 || prev.ly != 0) && candidate.lx == 0 && candidate.ly == 0
+        let rightStickReturnedToZero =
+            (prev.rx != 0 || prev.ry != 0) && candidate.rx == 0 && candidate.ry == 0
+        let leftTriggerReturnedToZero = prev.lt > 0 && candidate.lt == 0
+        let rightTriggerReturnedToZero = prev.rt > 0 && candidate.rt == 0
+        let analogReturnedToZero = leftStickReturnedToZero
+            || rightStickReturnedToZero
+            || leftTriggerReturnedToZero
+            || rightTriggerReturnedToZero
+        if buttonsChanged || becameNeutral || analogReturnedToZero {
             rec.lastEmitted = candidate
             rec.lastEmitNs = nowNs
             rec.hasEmitted = true
