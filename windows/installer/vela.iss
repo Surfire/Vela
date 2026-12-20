@@ -103,7 +103,10 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 ; restricted ACLs and registers `VelaHostService` exclusively against that protected path.
 ; Runs whenever the user selected `installservice` OR `VelaHostService` is already installed
 ; (so upgrades never leave `%ProgramFiles%\Vela\vela-win.exe` on a stale binary).
-Filename: "{app}\vela-win.exe"; Parameters: "--install-service"; StatusMsg: "{cm:InstallingService}"; Flags: runhidden waituntilterminated shellexec; Verb: runas; Check: ShouldInstallOrUpgradeService
+; When Setup is already elevated (`IsAdmin()`), execute directly without `Verb: runas` so silent
+; or pre-elevated runs never trigger a redundant ShellExecute UAC prompt.
+Filename: "{app}\vela-win.exe"; Parameters: "--install-service"; StatusMsg: "{cm:InstallingService}"; Flags: runhidden waituntilterminated; Check: ShouldInstallOrUpgradeServiceDirect
+Filename: "{app}\vela-win.exe"; Parameters: "--install-service"; StatusMsg: "{cm:InstallingService}"; Flags: runhidden waituntilterminated shellexec; Verb: runas; Check: ShouldInstallOrUpgradeServiceRunAs
 Filename: "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases"; Flags: shellexec nowait skipifsilent; Tasks: vddguide
 Filename: "{app}\vela-win.exe"; Description: "{cm:LaunchProgram,Vela Host}"; Flags: nowait postinstall skipifsilent
 
@@ -169,6 +172,16 @@ end;
 function ShouldInstallOrUpgradeService(): Boolean;
 begin
   Result := WizardIsTaskSelected('installservice') or IsVelaServiceInstalled();
+end;
+
+function ShouldInstallOrUpgradeServiceDirect(): Boolean;
+begin
+  Result := ShouldInstallOrUpgradeService() and IsAdmin();
+end;
+
+function ShouldInstallOrUpgradeServiceRunAs(): Boolean;
+begin
+  Result := ShouldInstallOrUpgradeService() and (not IsAdmin());
 end;
 
 function IsLegacyServiceLockingAppDir(): Boolean;

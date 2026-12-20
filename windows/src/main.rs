@@ -87,6 +87,8 @@ struct CliOptions {
     service: bool,
     install_service: bool,
     uninstall_service: bool,
+    complete_service_update: bool,
+    cleanup_old_exe: bool,
     session_agent: bool,
     port_override: Option<u16>,
 }
@@ -151,6 +153,10 @@ where
             opts.install_service = true;
         } else if arg == "--uninstall-service" {
             opts.uninstall_service = true;
+        } else if arg == "--complete-service-update" {
+            opts.complete_service_update = true;
+        } else if arg == "--cleanup-old-exe" {
+            opts.cleanup_old_exe = true;
         } else if arg == "--session-agent" {
             opts.session_agent = true;
         } else if arg == "--port" {
@@ -189,15 +195,19 @@ impl Drop for SingleInstanceGuard {
 /// Acquires a Windows named mutex for single-instance coordination, retrying briefly during
 /// rapid session switches while a departing instance exits. Returns `Ok(None)` if another
 /// instance remains active after the grace window.
-fn acquire_single_instance_guard(mutex_name: &str) -> Result<Option<SingleInstanceGuard>> {
+fn acquire_single_instance_guard(
+    mutex_name: &str,
+    max_attempts: usize,
+) -> Result<Option<SingleInstanceGuard>> {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
         use windows::Win32::System::Threading::CreateMutexW;
         use windows::core::HSTRING;
 
+        let attempts = max_attempts.max(1);
         let wide = HSTRING::from(mutex_name);
-        for attempt in 0..10 {
+        for attempt in 0..attempts {
             let handle = unsafe { CreateMutexW(None, false, &wide) }
                 .with_context(|| format!("CreateMutexW({mutex_name}) failed"))?;
             let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
@@ -207,7 +217,7 @@ fn acquire_single_instance_guard(mutex_name: &str) -> Result<Option<SingleInstan
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            if attempt < 9 {
+            if attempt + 1 < attempts {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
         }
@@ -215,7 +225,7 @@ fn acquire_single_instance_guard(mutex_name: &str) -> Result<Option<SingleInstan
     }
     #[cfg(not(windows))]
     {
-        let _ = mutex_name;
+        let _ = (mutex_name, max_attempts);
         Ok(Some(SingleInstanceGuard {}))
     }
 }
@@ -278,6 +288,148 @@ impl Drop for ServiceStateCleanupGuard {
             config::remove_service_state();
         }
     }
+}
+
+/// Queries seconds since the last local interactive keyboard/mouse event in the current desktop
+/// session via `GetLastInputInfo` (`None` on non-Windows or pre-login desktops without input state).
+fn probe_local_hid_idle_secs() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::GetTickCount64;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+
+        let mut lii = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if unsafe { GetLastInputInfo(&mut lii).as_bool() } {
+            let now32 = (unsafe { GetTickCount64() }) as u32;
+            let elapsed_ms = now32.wrapping_sub(lii.dwTime) as u64;
+            Some(elapsed_ms / 1_000)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Stages a verified copy of `%ProgramFiles%\Vela\vela-win.exe` into `{localappdata}\Programs\Vela\vela-win.exe.new`
+/// (alongside `current_exe`) and performs an atomic zero-UAC `swap_running_executable` whenever
+/// `VelaHostService` is running a strictly newer `(service_version, service_build)` than this
+/// interactive companion process.
+fn try_self_sync_companion_to_service_binary() -> Result<Option<PathBuf>> {
+    if service::query_service_scm_status() != health::ScmServiceStatus::Running {
+        return Ok(None);
+    }
+    let Some(marker) = config::read_service_instance_marker() else {
+        return Ok(None);
+    };
+    if marker.service_pid == 0 || !service::is_process_alive(marker.service_pid) {
+        return Ok(None);
+    }
+    let svc_build =
+        (!marker.service_build.trim().is_empty()).then_some(marker.service_build.as_str());
+    if !vela_win::updater::is_newer_release(
+        &marker.service_version,
+        svc_build,
+        APP_VERSION,
+        Some(APP_BUILD),
+    ) {
+        return Ok(None);
+    }
+
+    let service_exe = service::staged_service_exe_path();
+    if !service::is_safe_service_binary_path(&service_exe) || !service_exe.is_file() {
+        return Ok(None);
+    }
+    config::reject_if_reparse_point(&service_exe)?;
+    if let Some(parent) = service_exe.parent() {
+        config::reject_dir_and_parent_reparse_points(parent)?;
+    }
+    if matches!(
+        vela_win::updater::verify_authenticode_signature(&service_exe)?,
+        vela_win::updater::AuthenticodeStatus::Invalid { .. }
+    ) {
+        anyhow::bail!(
+            "refusing companion self-sync from invalid Authenticode service binary {}",
+            service_exe.display()
+        );
+    }
+
+    let current_exe = std::env::current_exe().context("failed to resolve current companion exe")?;
+    if service::is_safe_service_binary_path(&current_exe)
+        || !vela_win::auto_update::is_exe_dir_user_writable(&current_exe)
+    {
+        return Ok(None);
+    }
+
+    let mut new_os = current_exe.as_os_str().to_os_string();
+    new_os.push(".new");
+    let staged_new_exe = PathBuf::from(new_os);
+    config::reject_if_reparse_point(&staged_new_exe)?;
+    if staged_new_exe.exists() {
+        let _ = std::fs::remove_file(&staged_new_exe);
+    }
+
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        let mut dst = opts.open(&staged_new_exe).with_context(|| {
+            format!(
+                "failed to create companion staging file {}",
+                staged_new_exe.display()
+            )
+        })?;
+        let mut src = std::fs::File::open(&service_exe)?;
+        if let Err(err) = (|| -> Result<()> {
+            std::io::copy(&mut src, &mut dst)?;
+            dst.flush()?;
+            dst.sync_all()?;
+            Ok(())
+        })() {
+            drop(dst);
+            let _ = std::fs::remove_file(&staged_new_exe);
+            return Err(err);
+        }
+    }
+
+    let backup_old = vela_win::auto_update::backup_old_exe_path(&current_exe);
+    if let Err(err) =
+        vela_win::auto_update::swap_running_executable(&current_exe, &staged_new_exe, &backup_old)
+    {
+        let _ = std::fs::remove_file(&staged_new_exe);
+        return Err(err);
+    }
+    let _ = vela_win::auto_update::update_hkcu_uninstall_display_version(&marker.service_version);
+    Ok(Some(current_exe))
+}
+
+fn spawn_relaunched_self(exe_path: &std::path::Path, background: bool) -> Result<()> {
+    config::reject_if_reparse_point(exe_path)?;
+    let mut cmd = std::process::Command::new(exe_path);
+    if background {
+        cmd.arg("--background");
+    }
+    cmd.arg(service::CLEANUP_OLD_EXE_FLAG);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP.0);
+    }
+    cmd.spawn()
+        .with_context(|| format!("failed to relaunch upgraded {}", exe_path.display()))?;
+    Ok(())
 }
 
 /// Waits briefly for a freshly spawned `--session-agent` to write `service-state.json`, falling
@@ -1878,6 +2030,24 @@ fn main() -> Result<()> {
     if opts.uninstall_service {
         return service::uninstall_service();
     }
+    if opts.complete_service_update {
+        let outcome = service::complete_service_update()?;
+        info!("--complete-service-update completed: {outcome:?}");
+        return Ok(());
+    }
+    if opts.cleanup_old_exe
+        && let Ok(cur_exe) = std::env::current_exe()
+    {
+        let old_exe = vela_win::auto_update::backup_old_exe_path(&cur_exe);
+        let _ = std::thread::Builder::new()
+            .name("vela-cleanup-old-exe".to_string())
+            .spawn(move || {
+                let _ = vela_win::auto_update::cleanup_old_executable_with_retries(
+                    &old_exe,
+                    std::time::Duration::from_secs(8),
+                );
+            });
+    }
 
     // Never trust `--session-agent` CLI flag alone as privilege proof: verify real OS process
     // token (`LocalSystem`) and interactive WTS session ID.
@@ -1970,12 +2140,32 @@ fn main() -> Result<()> {
 
     let is_normal_gui = !is_service_agent && !opts.headless && !opts.service;
 
+    // Zero-UAC Companion cold-start sync: if `VelaHostService` already silently upgraded in the
+    // background to a strictly newer `(service_version, service_build)`, self-swap this user-mode
+    // companion binary from `%ProgramFiles%\Vela\vela-win.exe` before opening the UI/tray.
+    if is_normal_gui && is_session_agent_running() {
+        match try_self_sync_companion_to_service_binary() {
+            Ok(Some(upgraded_exe)) => {
+                info!(
+                    "Companion binary synced to newer VelaHostService release; relaunching --background --cleanup-old-exe"
+                );
+                spawn_relaunched_self(&upgraded_exe, true)?;
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!("Companion startup self-sync skipped: {err:#}");
+            }
+        }
+    }
+
     // Single-instance coordination:
     // - `--session-agent` holds `Global\VelaWinSessionAgent` across console/RDP transitions.
     // - Normal GUI / Service Companion holds `Local\VelaWinHost` (matching Inno Setup `AppMutex`)
     //   so upgrades detect running GUI instances and users never spawn duplicate tray icons.
+    let gui_mutex_attempts = if opts.cleanup_old_exe { 25 } else { 10 };
     let _instance_guard = if is_service_agent {
-        match acquire_single_instance_guard(SESSION_AGENT_MUTEX_NAME)? {
+        match acquire_single_instance_guard(SESSION_AGENT_MUTEX_NAME, 10)? {
             Some(guard) => Some(guard),
             None => {
                 info!("Another Vela --session-agent instance is already active; exiting cleanly.");
@@ -1983,7 +2173,7 @@ fn main() -> Result<()> {
             }
         }
     } else if is_normal_gui {
-        match acquire_single_instance_guard(DESKTOP_HOST_MUTEX_NAME)? {
+        match acquire_single_instance_guard(DESKTOP_HOST_MUTEX_NAME, gui_mutex_attempts)? {
             Some(guard) => Some(guard),
             None => {
                 info!("Another Vela desktop host instance is already running; exiting cleanly.");
@@ -2193,7 +2383,23 @@ fn main() -> Result<()> {
             let p2p_endpoint_id = p2p_endpoint_id.clone();
             let server_for_state = Arc::clone(&server);
             let agent_instance_id = agent_instance_id.clone();
+            let last_remote_active = Mutex::new(std::time::Instant::now());
             move |snap: &SessionStatusSnapshot, cur_lan: &str, cur_ts: &str, cur_vdd: &str| {
+                let host_idle_secs = if snap.connected {
+                    if let Ok(mut g) = last_remote_active.lock() {
+                        *g = std::time::Instant::now();
+                    }
+                    Some(0)
+                } else {
+                    let since_remote = last_remote_active
+                        .lock()
+                        .map(|g| g.elapsed().as_secs())
+                        .unwrap_or(0);
+                    Some(match probe_local_hid_idle_secs() {
+                        Some(hid_idle) => since_remote.min(hid_idle),
+                        None => since_remote,
+                    })
+                };
                 let marker = config::read_service_instance_marker();
                 let (svc_inst_id, svc_ver, svc_build) = match marker {
                     Some(m) if m.agent_pid == Some(self_pid) => {
@@ -2241,6 +2447,7 @@ fn main() -> Result<()> {
                     client_name: snap.client_name.clone(),
                     rtt_ms: snap.rtt_ms,
                     bitrate_kbps: snap.bitrate_kbps,
+                    host_idle_secs,
                     updated_unix_ms: config::current_unix_ms(),
                 }
             }
@@ -2471,7 +2678,10 @@ fn main() -> Result<()> {
 
 #[cfg(windows)]
 mod windows_shell {
-    use super::{APP_BUILD, APP_VERSION, SERVICE_STATE_MAX_AGE_MS};
+    use super::{
+        APP_BUILD, APP_VERSION, SERVICE_STATE_MAX_AGE_MS, spawn_relaunched_self,
+        try_self_sync_companion_to_service_binary,
+    };
     use anyhow::{Context, Result};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
@@ -2533,6 +2743,12 @@ mod windows_shell {
     const WM_VELA_OPEN_VIEWER_TAB: u32 = WM_APP + 7;
     const WM_VELA_VDD_HEALTH_RESULT: u32 = WM_APP + 8;
     const WM_VELA_UI_ACTIVATED: u32 = WM_APP + 9;
+    const WM_VELA_COMPANION_SELF_SYNC: u32 = WM_APP + 10;
+
+    enum PendingInstallOutcome {
+        LaunchInstaller(std::path::PathBuf),
+        SelfSwappedRelaunch(std::path::PathBuf),
+    }
     const WM_DEVICECHANGE: u32 = 0x0219;
     const DBT_DEVNODES_CHANGED: usize = 0x0007;
     const DBT_DEVICEARRIVAL: usize = 0x8000;
@@ -2601,9 +2817,12 @@ mod windows_shell {
         update_check_notify_ui: Arc<AtomicBool>,
         update_install_in_flight: Arc<AtomicBool>,
         pending_update_result: Arc<Mutex<Option<(UpdateCheckOutcome, bool)>>>,
-        pending_install_result: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>,
+        pending_install_result: Arc<Mutex<Option<Result<PendingInstallOutcome, String>>>>,
         update_available_version: RefCell<Option<String>>,
         available_update_manifest: RefCell<Option<WindowsReleaseManifest>>,
+        silent_update_supported: Arc<AtomicBool>,
+        live_update_status: Arc<RwLock<Option<vela_win::auto_update::UpdateStatusRecord>>>,
+        start_hidden: bool,
         vdd_probe: RefCell<VddProbeCoordinator>,
         vdd_retry: RefCell<VddRetrySchedule>,
         vdd_probe_thread_active: Arc<AtomicBool>,
@@ -2873,7 +3092,9 @@ mod windows_shell {
                 vigem_download_url: vela_win::gamepad::VIGEMBUS_DOWNLOAD_URL.to_string(),
                 active_gamepads,
                 service_mode_active: id.service_mode_active,
+                silent_update_supported: self.silent_update_supported.load(Ordering::Relaxed),
                 update_available_version: self.update_available_version.borrow().clone(),
+                update_status: self.live_update_status.read().ok().and_then(|g| g.clone()),
                 session_controls_available: self.session_control.is_some()
                     || self.companion_state.is_some(),
                 can_return_windows: self.platform.is_some(),
@@ -3203,6 +3424,176 @@ mod windows_shell {
             if self.update_install_in_flight.swap(true, Ordering::SeqCst) {
                 return;
             }
+            let in_flight = Arc::clone(&self.update_install_in_flight);
+            let pending = Arc::clone(&self.pending_install_result);
+            let live_status = Arc::clone(&self.live_update_status);
+            let hwnd_raw = self.host_hwnd.get();
+            let is_zh = self
+                .config
+                .read()
+                .map(|c| c.language != "en")
+                .unwrap_or(true);
+            let scm_status = service::query_service_scm_status();
+            let service_installed = !matches!(
+                scm_status,
+                health::ScmServiceStatus::NotInstalled | health::ScmServiceStatus::Unsupported
+            );
+            let service_supports_silent = config::read_service_instance_marker().is_some_and(|m| {
+                m.supports_silent_update
+                    && m.service_pid != 0
+                    && service::is_process_alive(m.service_pid)
+            });
+            let current_exe_opt = std::env::current_exe().ok();
+            let exe_dir_writable = current_exe_opt
+                .as_deref()
+                .is_some_and(vela_win::auto_update::is_exe_dir_user_writable);
+            let has_portable = manifest.has_verified_portable_payload();
+
+            let mut route = vela_win::auto_update::decide_user_install_update_route(
+                service_installed,
+                service_supports_silent,
+                has_portable,
+                exe_dir_writable,
+            );
+            if route == vela_win::auto_update::UserInstallUpdateRoute::SignalSilentService {
+                if service::signal_service_trigger_update() {
+                    in_flight.store(false, Ordering::SeqCst);
+                    self.request_companion_refresh_async();
+                    self.ui_window.send_to_ui(&HostToUi::Toast {
+                        message: if is_zh {
+                            "正在后台无感升级服务，约 2–3 秒自动重连…".to_string()
+                        } else {
+                            "Upgrading service silently in background; reconnecting in ~2–3s…"
+                                .to_string()
+                        },
+                        is_error: false,
+                    });
+                    return;
+                }
+                // Legacy or stopped service did not accept trigger event: fall back cleanly.
+                route = vela_win::auto_update::UserInstallUpdateRoute::LegacyInstaller;
+            }
+
+            if route == vela_win::auto_update::UserInstallUpdateRoute::StandaloneSelfSwap
+                && let Some(current_exe) = current_exe_opt
+            {
+                self.ui_window.send_to_ui(&HostToUi::Toast {
+                    message: if is_zh {
+                        format!("正在下载并无感升级 Vela v{}（免 UAC）…", manifest.version)
+                    } else {
+                        format!(
+                            "Downloading & silently upgrading to Vela v{} (no UAC)…",
+                            manifest.version
+                        )
+                    },
+                    is_error: false,
+                });
+                let updates_dir = config::app_data_dir().join("updates");
+                let spawn_res = std::thread::Builder::new()
+                    .name("vela-win-portable-self-swap".to_string())
+                    .spawn(move || {
+                        let write_usr_phase =
+                            |phase: vela_win::auto_update::UpdateStatusPhase, msg: String| {
+                                let rec = vela_win::auto_update::UpdateStatusRecord {
+                                    phase,
+                                    current_version: APP_VERSION.to_string(),
+                                    current_build: APP_BUILD.to_string(),
+                                    target_version: Some(manifest.version.clone()),
+                                    target_build: (!manifest.build.trim().is_empty())
+                                        .then(|| manifest.build.clone()),
+                                    message: msg,
+                                    updated_unix_ms: config::current_unix_ms(),
+                                };
+                                let _ = vela_win::auto_update::write_user_update_status(&rec);
+                                if let Ok(mut g) = live_status.write() {
+                                    *g = Some(rec);
+                                }
+                            };
+                        let res = (|| -> std::result::Result<PendingInstallOutcome, String> {
+                            write_usr_phase(
+                                vela_win::auto_update::UpdateStatusPhase::Downloading,
+                                format!("正在下载并校验 Vela v{}…", manifest.version),
+                            );
+                            let zip_path =
+                                updater::download_and_verify_portable_zip(&manifest, &updates_dir)
+                                    .map_err(|e| e.to_string())?;
+                            let mut new_os = current_exe.as_os_str().to_os_string();
+                            new_os.push(".new");
+                            let staged_new_exe = std::path::PathBuf::from(new_os);
+                            let expected_exe_sha = manifest
+                                .exe_sha256
+                                .as_deref()
+                                .ok_or_else(|| "manifest missing exe_sha256".to_string())?;
+                            let extract_res = vela_win::auto_update::extract_vela_win_exe_from_zip(
+                                &zip_path,
+                                &staged_new_exe,
+                                Some(expected_exe_sha),
+                                manifest.signer_thumbprint.as_deref(),
+                            );
+                            let _ = std::fs::remove_file(&zip_path);
+                            extract_res.map_err(|e| e.to_string())?;
+
+                            write_usr_phase(
+                                vela_win::auto_update::UpdateStatusPhase::Applying,
+                                format!("正在无感替换可执行文件至 v{}…", manifest.version),
+                            );
+                            let backup_old =
+                                vela_win::auto_update::backup_old_exe_path(&current_exe);
+                            if let Err(err) = vela_win::auto_update::swap_running_executable(
+                                &current_exe,
+                                &staged_new_exe,
+                                &backup_old,
+                            ) {
+                                let _ = std::fs::remove_file(&staged_new_exe);
+                                return Err(err.to_string());
+                            }
+                            let _ = vela_win::auto_update::update_hkcu_uninstall_display_version(
+                                &manifest.version,
+                            );
+                            let ok_rec = vela_win::auto_update::UpdateStatusRecord {
+                                phase: vela_win::auto_update::UpdateStatusPhase::Succeeded,
+                                current_version: manifest.version.clone(),
+                                current_build: manifest.build.clone(),
+                                target_version: Some(manifest.version.clone()),
+                                target_build: (!manifest.build.trim().is_empty())
+                                    .then(|| manifest.build.clone()),
+                                message: format!("已无感升级至 Vela v{}", manifest.version),
+                                updated_unix_ms: config::current_unix_ms(),
+                            };
+                            let _ = vela_win::auto_update::write_user_update_status(&ok_rec);
+                            if let Ok(mut g) = live_status.write() {
+                                *g = Some(ok_rec);
+                            }
+                            Ok(PendingInstallOutcome::SelfSwappedRelaunch(current_exe))
+                        })();
+                        if let Err(ref err_msg) = res {
+                            write_usr_phase(
+                                vela_win::auto_update::UpdateStatusPhase::Error,
+                                format!("无感升级失败: {err_msg}"),
+                            );
+                        }
+                        if let Ok(mut guard) = pending.lock() {
+                            *guard = Some(res);
+                        }
+                        in_flight.store(false, Ordering::SeqCst);
+                        if hwnd_raw != 0 {
+                            let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(target),
+                                    WM_VELA_UPDATE_INSTALL_RESULT,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    });
+                if spawn_res.is_err() {
+                    self.update_install_in_flight.store(false, Ordering::SeqCst);
+                }
+                return;
+            }
+
             self.ui_window.send_to_ui(&HostToUi::Toast {
                 message: format!(
                     "正在下载并校验 Vela v{}（支持国内镜像加速）…",
@@ -3210,15 +3601,12 @@ mod windows_shell {
                 ),
                 is_error: false,
             });
-            let in_flight = Arc::clone(&self.update_install_in_flight);
-            let pending = Arc::clone(&self.pending_install_result);
-            let hwnd_raw = self.host_hwnd.get();
             let updates_dir = config::app_data_dir().join("updates");
             let spawn_res = std::thread::Builder::new()
                 .name("vela-win-update-dl".to_string())
                 .spawn(move || {
                     let res = updater::download_and_verify_installer(&manifest, &updates_dir)
-                        .map(|(path, _)| path)
+                        .map(|(path, _)| PendingInstallOutcome::LaunchInstaller(path))
                         .map_err(|e| e.to_string());
                     if let Ok(mut guard) = pending.lock() {
                         *guard = Some(res);
@@ -3248,8 +3636,9 @@ mod windows_shell {
                 .ok()
                 .and_then(|mut guard| guard.take());
             let Some(outcome) = res else { return };
+            self.ui_window.send_to_ui(&self.build_snapshot());
             match outcome {
-                Ok(installer_path) => {
+                Ok(PendingInstallOutcome::LaunchInstaller(installer_path)) => {
                     if let Err(err) = launch_local_installer(&installer_path) {
                         self.ui_window.send_to_ui(&HostToUi::Toast {
                             message: format!("启动安装程序失败: {err}"),
@@ -3260,6 +3649,18 @@ mod windows_shell {
                             message: "SHA-256 校验通过，已启动安装程序".to_string(),
                             is_error: false,
                         });
+                    }
+                }
+                Ok(PendingInstallOutcome::SelfSwappedRelaunch(exe_path)) => {
+                    if let Err(err) = spawn_relaunched_self(&exe_path, self.start_hidden) {
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: format!("重启新版本失败，下次启动自动生效: {err}"),
+                            is_error: true,
+                        });
+                    } else {
+                        unsafe {
+                            PostQuitMessage(0);
+                        }
                     }
                 }
                 Err(err) => {
@@ -3981,6 +4382,22 @@ mod windows_shell {
         let companion_refresh_notify = Arc::new(tokio::sync::Notify::new());
         shell_hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
 
+        let initial_silent_supported = if is_companion {
+            config::read_service_instance_marker().is_some_and(|m| {
+                m.supports_silent_update
+                    && m.service_pid != 0
+                    && service::is_process_alive(m.service_pid)
+            })
+        } else {
+            std::env::current_exe()
+                .ok()
+                .as_deref()
+                .is_some_and(vela_win::auto_update::is_exe_dir_user_writable)
+        };
+        let initial_update_status = vela_win::auto_update::read_active_update_status(is_companion);
+        let silent_update_supported_arc = Arc::new(AtomicBool::new(initial_silent_supported));
+        let live_update_status_arc = Arc::new(RwLock::new(initial_update_status));
+
         let state = Rc::new(ShellState {
             host_hwnd: Cell::new(hwnd.0 as isize),
             host_name,
@@ -4011,6 +4428,9 @@ mod windows_shell {
             pending_install_result: Arc::new(Mutex::new(None)),
             update_available_version: RefCell::new(None),
             available_update_manifest: RefCell::new(None),
+            silent_update_supported: Arc::clone(&silent_update_supported_arc),
+            live_update_status: Arc::clone(&live_update_status_arc),
+            start_hidden,
             vdd_probe: RefCell::new(VddProbeCoordinator::new()),
             vdd_retry: RefCell::new(VddRetrySchedule::new()),
             vdd_probe_thread_active: Arc::new(AtomicBool::new(false)),
@@ -4045,9 +4465,12 @@ mod windows_shell {
         let status_pump = if let Some(ref comp) = state.companion_state {
             let comp_bg = Arc::clone(comp);
             let svc_health_bg = Arc::clone(&state.service_health);
+            let silent_sup_bg = Arc::clone(&state.silent_update_supported);
+            let upd_status_bg = Arc::clone(&state.live_update_status);
             let refresh_bg = Arc::clone(&state.companion_refresh_notify);
             let pending_bg = Arc::clone(&state.status_changed_pending);
             let hwnd_slot_bg = Arc::clone(&state.shell_hwnd_slot);
+            let self_sync_posted = Arc::new(AtomicBool::new(false));
             rt_handle.spawn(async move {
                 let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
                     COMPANION_POLL_INTERVAL_MS,
@@ -4059,6 +4482,51 @@ mod windows_shell {
                     let raw = config::read_service_state_raw();
                     let marker = config::read_service_instance_marker();
                     let cur_sid = service::current_windows_session_id();
+
+                    // Live Companion self-sync: when VelaHostService silently upgrades to a strictly
+                    // newer release, trigger zero-UAC companion binary swap + relaunch automatically!
+                    if scm_status == health::ScmServiceStatus::Running
+                        && let Some(ref m) = marker
+                        && m.service_pid != 0
+                        && service::is_process_alive(m.service_pid)
+                        && updater::is_newer_release(
+                            &m.service_version,
+                            (!m.service_build.trim().is_empty()).then_some(m.service_build.as_str()),
+                            APP_VERSION,
+                            Some(APP_BUILD),
+                        )
+                        && !self_sync_posted.swap(true, Ordering::AcqRel)
+                    {
+                        let hwnd_raw = hwnd_slot_bg.load(Ordering::Acquire);
+                        if hwnd_raw != 0 {
+                            let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(target),
+                                    WM_VELA_COMPANION_SELF_SYNC,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+
+                    let next_silent_sup = marker.as_ref().is_some_and(|m| {
+                        m.supports_silent_update
+                            && m.service_pid != 0
+                            && service::is_process_alive(m.service_pid)
+                    });
+                    let mut changed =
+                        silent_sup_bg.swap(next_silent_sup, Ordering::Relaxed) != next_silent_sup;
+
+                    let next_upd_status = vela_win::auto_update::read_active_update_status(true);
+                    if let Ok(mut ug) = upd_status_bg.write()
+                        && *ug != next_upd_status
+                    {
+                        *ug = next_upd_status;
+                        changed = true;
+                    }
+
                     let (state_opt, parse_err) = match raw {
                         config::ServiceStateReadResult::Loaded(s) => (Some(*s), false),
                         config::ServiceStateReadResult::ParseError => (None, true),
@@ -4081,7 +4549,6 @@ mod windows_shell {
                         ..Default::default()
                     };
                     let next_health = evaluate_service_health(&ev);
-                    let mut changed = false;
                     if let Ok(mut hg) = svc_health_bg.write()
                         && *hg != next_health
                     {
@@ -4140,6 +4607,7 @@ mod windows_shell {
             let mut status_watch = state.status_rx.clone();
             let server_bg = state.server.clone();
             let svc_health_bg = Arc::clone(&state.service_health);
+            let upd_status_bg = Arc::clone(&state.live_update_status);
             let pending_bg = Arc::clone(&state.status_changed_pending);
             let hwnd_slot_bg = Arc::clone(&state.shell_hwnd_slot);
             rt_handle.spawn(async move {
@@ -4176,6 +4644,13 @@ mod windows_shell {
                                 && *hg != next_health
                             {
                                 *hg = next_health;
+                                changed = true;
+                            }
+                            let next_upd = vela_win::auto_update::read_active_update_status(false);
+                            if let Ok(mut ug) = upd_status_bg.write()
+                                && *ug != next_upd
+                            {
+                                *ug = next_upd;
                                 changed = true;
                             }
                             if changed {
@@ -4311,6 +4786,27 @@ mod windows_shell {
             }
             WM_VELA_UI_ACTIVATED => {
                 state.handle_ui_activated();
+                LRESULT(0)
+            }
+            WM_VELA_COMPANION_SELF_SYNC => {
+                match try_self_sync_companion_to_service_binary() {
+                    Ok(Some(upgraded_exe)) => {
+                        tracing::info!(
+                            "Live Companion synced to upgraded VelaHostService binary; relaunching --background --cleanup-old-exe"
+                        );
+                        if let Err(err) = spawn_relaunched_self(&upgraded_exe, true) {
+                            tracing::warn!("Live Companion relaunch failed: {err:#}");
+                        } else {
+                            unsafe {
+                                PostQuitMessage(0);
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!("Live Companion self-sync skipped: {err:#}");
+                    }
+                }
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -4557,6 +5053,21 @@ mod tests {
             parse_cli_args(args(&["--uninstall-service"])).unwrap(),
             CliOptions {
                 uninstall_service: true,
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--complete-service-update"])).unwrap(),
+            CliOptions {
+                complete_service_update: true,
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--background", "--cleanup-old-exe"])).unwrap(),
+            CliOptions {
+                start_hidden: true,
+                cleanup_old_exe: true,
                 ..default_opts.clone()
             }
         );

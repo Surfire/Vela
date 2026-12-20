@@ -364,7 +364,7 @@ pub enum FetchOriginPolicy {
 }
 
 /// Windows release manifest (`vela-update-windows.json`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowsReleaseManifest {
     pub version: String,
     #[serde(default)]
@@ -373,6 +373,14 @@ pub struct WindowsReleaseManifest {
     pub sha256: String,
     #[serde(default)]
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_sha256: Option<String>,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -383,6 +391,34 @@ pub struct WindowsReleaseManifest {
     /// Optional expected Authenticode signer certificate SHA-256 thumbprint.
     #[serde(default)]
     pub signer_thumbprint: Option<String>,
+}
+
+impl WindowsReleaseManifest {
+    /// Returns `true` when this manifest carries a complete portable ZIP + extracted `vela-win.exe`
+    /// digest tuple suitable for zero-UAC silent binary replacement.
+    pub fn has_verified_portable_payload(&self) -> bool {
+        self.portable_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+            && self
+                .portable_sha256
+                .as_deref()
+                .is_some_and(|h| normalize_sha256_hex(h).is_ok())
+            && self
+                .exe_sha256
+                .as_deref()
+                .is_some_and(|h| normalize_sha256_hex(h).is_ok())
+    }
+
+    /// Returns `true` when `url` (and `portable_url`, if present) strictly point to Vela's
+    /// official GitHub Releases origin.
+    pub fn has_official_github_release_urls(&self) -> bool {
+        is_official_github_release_url(&self.url)
+            && self
+                .portable_url
+                .as_deref()
+                .is_none_or(is_official_github_release_url)
+    }
 }
 
 /// Outcome of verifying a Windows installer PE binary with Win32 `WinVerifyTrust`.
@@ -401,6 +437,7 @@ pub enum AuthenticodeStatus {
 /// Outcome of comparing the running version against the fetched release feed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum UpdateCheckOutcome {
     Available { manifest: WindowsReleaseManifest },
     UpToDate { current: String, latest: String },
@@ -1111,6 +1148,32 @@ pub fn parse_release_manifest(
     }
     validate_download_url(&manifest.url, allow_loopback_http)
         .context("manifest download URL failed security validation")?;
+    if let Some(raw_portable_url) = manifest.portable_url.as_deref() {
+        let trimmed = raw_portable_url.trim().to_string();
+        validate_download_url(&trimmed, allow_loopback_http)
+            .context("manifest portable_url failed security validation")?;
+        if !allow_loopback_http && !is_official_github_release_url(&trimmed) {
+            return Err(security_policy_err(
+                "manifest portable_url is not official GitHub release origin",
+            ));
+        }
+        manifest.portable_url = Some(trimmed);
+    }
+    if let Some(raw_portable_sha) = manifest.portable_sha256.as_deref() {
+        manifest.portable_sha256 = Some(
+            normalize_sha256_hex(raw_portable_sha).context("invalid manifest portable_sha256")?,
+        );
+    }
+    if let Some(portable_size) = manifest.portable_size {
+        ensure!(
+            portable_size > 0 && portable_size <= MAX_INSTALLER_BYTES,
+            "manifest portable_size ({portable_size}) must be within 1..={MAX_INSTALLER_BYTES}"
+        );
+    }
+    if let Some(raw_exe_sha) = manifest.exe_sha256.as_deref() {
+        manifest.exe_sha256 =
+            Some(normalize_sha256_hex(raw_exe_sha).context("invalid manifest exe_sha256")?);
+    }
     Ok(manifest)
 }
 
@@ -1645,7 +1708,7 @@ where
         false,
     )
     .map_err(DirectCheckFailure::Security)?;
-    if !is_official_github_release_url(&manifest.url) {
+    if !manifest.has_official_github_release_urls() {
         return Err(DirectCheckFailure::Security(security_policy_err(
             "direct GitHub manifest download URL is not official GitHub release origin",
         )));
@@ -1685,7 +1748,7 @@ fn check_signed_cdn_feed_from_base(
         true,
         false,
     )?;
-    if !is_official_github_release_url(&manifest.url) {
+    if !manifest.has_official_github_release_urls() {
         return Err(security_policy_err(
             "CDN manifest download URL is not official GitHub",
         ));
@@ -1732,7 +1795,7 @@ where
             true,
             false,
         ) {
-            Ok(manifest) if is_official_github_release_url(&manifest.url) => {
+            Ok(manifest) if manifest.has_official_github_release_urls() => {
                 best = Some(merge_update_outcome(
                     best,
                     evaluate_manifest_with_build(current_version, current_build, manifest),
@@ -1918,7 +1981,7 @@ where
             true,
             false,
         ) {
-            Ok(manifest) if is_official_github_release_url(&manifest.url) => {
+            Ok(manifest) if manifest.has_official_github_release_urls() => {
                 return Ok(evaluate_manifest_with_build(
                     current_version,
                     current_build,
@@ -2087,6 +2150,127 @@ where
     )
 }
 
+fn sanitize_release_filename_version(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Downloads the Windows portable ZIP (`Vela-windows-x64-portable.zip`) with the same route-aware
+/// mirror probing, throughput/stall watchdog failover, hardened exclusive temp staging, strict
+/// SHA-256 (+ optional size) verification, and atomic finalization as [`download_and_verify_installer`].
+pub fn download_and_verify_portable_zip(
+    manifest: &WindowsReleaseManifest,
+    dest_dir: &Path,
+) -> Result<PathBuf> {
+    let (prefer_mirrors, last_fastest) = route_state()
+        .lock()
+        .map(|g| {
+            (
+                g.last_direct_succeeded == Some(false),
+                g.last_fastest_mirror.clone(),
+            )
+        })
+        .unwrap_or((false, None));
+    download_and_verify_portable_zip_inner(
+        manifest,
+        dest_dir,
+        prefer_mirrors,
+        last_fastest.as_deref(),
+        true,
+        http_download_into_file_with_policy,
+        resolve_github_mirrors,
+        rank_candidates_by_live_probe,
+    )
+}
+
+/// Injectable variant of [`download_and_verify_portable_zip`] for deterministic unit testing.
+pub fn download_and_verify_portable_zip_with_ops<D, M>(
+    manifest: &WindowsReleaseManifest,
+    dest_dir: &Path,
+    mut downloader: D,
+    mirror_resolver: M,
+) -> Result<PathBuf>
+where
+    D: FnMut(&str, &mut File, u64, &FetchOriginPolicy) -> Result<()>,
+    M: FnMut() -> Vec<String>,
+{
+    download_and_verify_portable_zip_inner(
+        manifest,
+        dest_dir,
+        false,
+        None,
+        false,
+        |url, file, max_bytes, policy, _enforce_min_throughput| {
+            downloader(url, file, max_bytes, policy)
+        },
+        mirror_resolver,
+        |candidates| candidates,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_and_verify_portable_zip_inner<D, M, P>(
+    manifest: &WindowsReleaseManifest,
+    dest_dir: &Path,
+    prefer_mirrors: bool,
+    last_fastest_mirror: Option<&str>,
+    update_route_cache: bool,
+    downloader: D,
+    mirror_resolver: M,
+    probe_ranker: P,
+) -> Result<PathBuf>
+where
+    D: FnMut(&str, &mut File, u64, &FetchOriginPolicy, bool) -> Result<()>,
+    M: FnMut() -> Vec<String>,
+    P: FnMut(Vec<DownloadCandidate>) -> Vec<DownloadCandidate>,
+{
+    let portable_url = manifest
+        .portable_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("manifest does not provide portable_url"))?;
+    ensure!(
+        validate_download_url(portable_url, false).is_ok()
+            && is_official_github_release_url(portable_url),
+        "refusing untrusted portable_url"
+    );
+    let expected_sha = manifest
+        .portable_sha256
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("manifest missing portable_sha256"))?;
+    let normalized_sha = normalize_sha256_hex(expected_sha)?;
+    let expected_size = manifest.portable_size.filter(|&s| s > 0);
+    if let Some(sz) = expected_size {
+        ensure!(
+            sz <= MAX_INSTALLER_BYTES,
+            "manifest portable_size ({sz}) exceeds limit ({MAX_INSTALLER_BYTES})"
+        );
+    }
+    let safe_ver = sanitize_release_filename_version(&manifest.version);
+    let file_name = format!("Vela-{safe_ver}-windows-x64-portable.zip");
+    let (final_path, ()) = download_and_verify_asset_inner(
+        portable_url,
+        &file_name,
+        dest_dir,
+        prefer_mirrors,
+        last_fastest_mirror,
+        update_route_cache,
+        downloader,
+        mirror_resolver,
+        probe_ranker,
+        |part_path| verify_file_sha256(part_path, &normalized_sha, expected_size),
+    )?;
+    Ok(final_path)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn download_and_verify_installer_inner<D, M, P, V>(
     manifest: &WindowsReleaseManifest,
@@ -2094,9 +2278,9 @@ fn download_and_verify_installer_inner<D, M, P, V>(
     prefer_mirrors: bool,
     last_fastest_mirror: Option<&str>,
     update_route_cache: bool,
-    mut downloader: D,
-    mut mirror_resolver: M,
-    mut probe_ranker: P,
+    downloader: D,
+    mirror_resolver: M,
+    probe_ranker: P,
     mut verifier: V,
 ) -> Result<(PathBuf, AuthenticodeStatus)>
 where
@@ -2109,30 +2293,54 @@ where
         validate_download_url(&manifest.url, false).is_ok(),
         "refusing untrusted installer URL"
     );
+    let safe_ver = sanitize_release_filename_version(&manifest.version);
+    let file_name = format!("Vela-{safe_ver}-win64-setup.exe");
+    download_and_verify_asset_inner(
+        &manifest.url,
+        &file_name,
+        dest_dir,
+        prefer_mirrors,
+        last_fastest_mirror,
+        update_route_cache,
+        downloader,
+        mirror_resolver,
+        probe_ranker,
+        |part_path| verifier(part_path, manifest),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_and_verify_asset_inner<T, D, M, P, V>(
+    asset_url: &str,
+    final_file_name: &str,
+    dest_dir: &Path,
+    prefer_mirrors: bool,
+    last_fastest_mirror: Option<&str>,
+    update_route_cache: bool,
+    mut downloader: D,
+    mut mirror_resolver: M,
+    mut probe_ranker: P,
+    mut verifier: V,
+) -> Result<(PathBuf, T)>
+where
+    D: FnMut(&str, &mut File, u64, &FetchOriginPolicy, bool) -> Result<()>,
+    M: FnMut() -> Vec<String>,
+    P: FnMut(Vec<DownloadCandidate>) -> Vec<DownloadCandidate>,
+    V: FnMut(&Path) -> Result<T>,
+{
     crate::config::ensure_safe_directory_no_reparse(dest_dir)
         .with_context(|| format!("unsafe updates directory {}", dest_dir.display()))?;
 
-    let safe_ver: String = manifest
-        .version
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let final_path = dest_dir.join(format!("Vela-{safe_ver}-win64-setup.exe"));
+    let final_path = dest_dir.join(final_file_name);
     crate::config::reject_if_reparse_point(&final_path)?;
 
-    let mirrors = if is_official_github_release_url(&manifest.url) {
+    let mirrors = if is_official_github_release_url(asset_url) {
         mirror_resolver()
     } else {
         Vec::new()
     };
     let initial_candidates =
-        build_download_candidates(&manifest.url, &mirrors, prefer_mirrors, last_fastest_mirror);
+        build_download_candidates(asset_url, &mirrors, prefer_mirrors, last_fastest_mirror);
     let candidates = if prefer_mirrors && initial_candidates.len() > 1 {
         probe_ranker(initial_candidates)
     } else {
@@ -2161,10 +2369,10 @@ where
             last_err = Some(err);
             continue;
         }
-        match verifier(&part_path, manifest) {
-            Ok(status) => {
+        match verifier(&part_path) {
+            Ok(verified_out) => {
                 if let Err(err) = crate::config::replace_file_atomic(&part_path, &final_path)
-                    .context("failed to atomically finalize verified installer")
+                    .context("failed to atomically finalize verified update asset")
                 {
                     let _ = fs::remove_file(&part_path);
                     return Err(err);
@@ -2175,7 +2383,7 @@ where
                         guard.last_fastest_mirror = Some(prefix.clone());
                     }
                 }
-                return Ok((final_path, status));
+                return Ok((final_path, verified_out));
             }
             Err(err) => {
                 let _ = fs::remove_file(&part_path);
@@ -2186,7 +2394,7 @@ where
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all installer download sources failed")))
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all update download sources failed")))
 }
 
 #[cfg(windows)]
@@ -2784,10 +2992,8 @@ mod tests {
                 .to_string(),
             sha256: sha,
             size: body.len() as u64,
-            notes: String::new(),
-            min_windows: None,
-            signature: None,
             signer_thumbprint: Some(expected_tp.to_ascii_uppercase()),
+            ..WindowsReleaseManifest::default()
         };
 
         // Trusted-CA valid Authenticode signature with MISMATCHED leaf thumbprint MUST fail!
@@ -2906,10 +3112,7 @@ mod tests {
                 .to_string(),
             sha256: sha,
             size: payload.len() as u64,
-            notes: String::new(),
-            min_windows: None,
-            signature: None,
-            signer_thumbprint: None,
+            ..WindowsReleaseManifest::default()
         };
 
         // Pre-populate old final_path to verify failed verification preserves it & leaves no temp files.
@@ -3242,9 +3445,7 @@ mod tests {
             sha256: "e".repeat(64),
             size: 1024,
             notes: format!("Release {ver}"),
-            min_windows: None,
-            signature: None,
-            signer_thumbprint: None,
+            ..WindowsReleaseManifest::default()
         };
 
         // 1. Fast stale CDN (UpToDate rc.2 <= installed rc.4) MUST NOT cancel slower Direct GitHub (Available rc.5).
@@ -3672,5 +3873,105 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(addr);
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn portable_manifest_fields_validate_origin_hashes_and_download_atomically() {
+        let (signer, _) = vela_domain::Ed25519SigningKey::generate().unwrap();
+        let pub_hex = signer.public_key_hex();
+
+        let zip_payload = b"PK-fake-verified-portable-archive-bytes";
+        let zip_sha = sha256_hex_bytes(zip_payload);
+        let exe_sha = sha256_hex_bytes(b"MZ-fake-vela-win-exe");
+        let setup_sha = "1".repeat(64);
+
+        // 1. Valid Ed25519-signed manifest with uppercase portable_sha256 / exe_sha256 normalizes to lowercase.
+        let raw_json = format!(
+            r#"{{"version":"0.8.3","build":"44","url":"https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-0.8.3-win64-setup.exe","sha256":"{setup_sha}","size":8192,"portable_url":"https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-windows-x64-portable.zip","portable_sha256":"{}","portable_size":{},"exe_sha256":"{}","notes":"Zero-UAC silent update"}}"#,
+            zip_sha.to_ascii_uppercase(),
+            zip_payload.len(),
+            exe_sha.to_ascii_uppercase()
+        );
+        let sig = format!("{}\n", signer.sign_base64(raw_json.as_bytes()));
+        let parsed = parse_and_verify_manifest(
+            raw_json.as_bytes(),
+            Some(sig.as_bytes()),
+            &pub_hex,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(parsed.has_verified_portable_payload());
+        assert!(parsed.has_official_github_release_urls());
+        assert_eq!(parsed.portable_sha256.as_deref(), Some(zip_sha.as_str()));
+        assert_eq!(parsed.exe_sha256.as_deref(), Some(exe_sha.as_str()));
+        assert_eq!(parsed.portable_size, Some(zip_payload.len() as u64));
+
+        // 2. Backwards compatibility: legacy manifest without portable fields still parses cleanly.
+        let legacy_json = format!(
+            r#"{{"version":"0.8.2","build":"43","url":"https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2-win64-setup.exe","sha256":"{setup_sha}","size":8192}}"#
+        );
+        let legacy = parse_release_manifest(legacy_json.as_bytes(), false).unwrap();
+        assert!(!legacy.has_verified_portable_payload());
+        assert!(legacy.portable_url.is_none());
+
+        // 3. Untrusted portable_url origin, malformed portable_sha256, malformed exe_sha256, or oversized portable_size MUST fail closed.
+        for bad in [
+            format!(
+                r#"{{"version":"0.8.3","url":"https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-0.8.3-win64-setup.exe","sha256":"{setup_sha}","portable_url":"https://evil.example.com/Vela-windows-x64-portable.zip","portable_sha256":"{zip_sha}","exe_sha256":"{exe_sha}"}}"#
+            ),
+            format!(
+                r#"{{"version":"0.8.3","url":"https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-0.8.3-win64-setup.exe","sha256":"{setup_sha}","portable_url":"https://objects.githubusercontent.com/github-production-release-asset/123","portable_sha256":"{zip_sha}","exe_sha256":"{exe_sha}"}}"#
+            ),
+            format!(
+                r#"{{"version":"0.8.3","url":"https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-0.8.3-win64-setup.exe","sha256":"{setup_sha}","portable_url":"https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-windows-x64-portable.zip","portable_sha256":"bad-hex","exe_sha256":"{exe_sha}"}}"#
+            ),
+            format!(
+                r#"{{"version":"0.8.3","url":"https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-0.8.3-win64-setup.exe","sha256":"{setup_sha}","portable_url":"https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-windows-x64-portable.zip","portable_sha256":"{zip_sha}","exe_sha256":"1234"}}"#
+            ),
+            format!(
+                r#"{{"version":"0.8.3","url":"https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-0.8.3-win64-setup.exe","sha256":"{setup_sha}","portable_url":"https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-windows-x64-portable.zip","portable_sha256":"{zip_sha}","portable_size":0,"exe_sha256":"{exe_sha}"}}"#
+            ),
+        ] {
+            assert!(
+                parse_release_manifest(bad.as_bytes(), false).is_err(),
+                "expected invalid portable manifest to fail: {bad}"
+            );
+        }
+
+        // 4. download_and_verify_portable_zip_with_ops rejects tampered mirror & succeeds on valid SHA-256.
+        let dir = std::env::temp_dir().join(format!("vela-upd-portable-dl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let bad_dl = download_and_verify_portable_zip_with_ops(
+            &parsed,
+            &dir,
+            |_, file, _, _| {
+                file.write_all(b"corrupted-zip")?;
+                Ok(())
+            },
+            Vec::new,
+        );
+        assert!(bad_dl.is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let zip_path = download_and_verify_portable_zip_with_ops(
+            &parsed,
+            &dir,
+            |_, file, _, _| {
+                file.write_all(zip_payload)?;
+                Ok(())
+            },
+            Vec::new,
+        )
+        .unwrap();
+        assert_eq!(
+            zip_path.file_name().unwrap().to_string_lossy(),
+            "Vela-0.8.3-windows-x64-portable.zip"
+        );
+        assert_eq!(fs::read(&zip_path).unwrap(), zip_payload);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

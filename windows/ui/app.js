@@ -14,6 +14,8 @@
   let lastVddGeneration = 0;
   let vddCheckInFlight = false;
   let vddGuidePendingRecheck = false;
+  let updateCheckInFlight = false;
+  let lastUpdateOutcome = null;
 
   const MTT_VDD_RELEASES_URL =
     "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
@@ -1049,6 +1051,7 @@
       syncChecked("opt-clipboard", !!s.config.clipboard_sync);
       syncChecked("opt-vdd", !!s.config.prefer_virtual_display);
       syncChecked("opt-auto-detach-vdd", s.config.auto_detach_virtual_display !== false);
+      syncChecked("opt-auto-update", s.config.auto_update !== false);
       syncChecked("opt-audio", !!s.config.audio_enabled);
       syncChecked("opt-p2p", !!s.config.p2p_enabled);
       syncValue("opt-relay", s.config.custom_relay_url || "");
@@ -1056,6 +1059,8 @@
       syncValue("opt-lang", s.config.language || "zh-Hans");
       syncValue("opt-channel", s.config.update_channel || "stable");
     }
+
+    renderLiveUpdateState(s, zh);
   }
 
   function renderViewerHub(s, zh) {
@@ -1300,7 +1305,39 @@
     }
   }
 
+  function canUseSilentUpdateForCurrentOutcome() {
+    if (!currentState || !currentState.silent_update_supported) {
+      return false;
+    }
+    const us = currentState.update_status;
+    if (
+      us
+      && (us.phase === "ready_pending_idle"
+        || us.phase === "downloading"
+        || us.phase === "applying")
+    ) {
+      return true;
+    }
+    if (lastUpdateOutcome && lastUpdateOutcome.kind === "available" && lastUpdateOutcome.manifest) {
+      return Boolean(
+        lastUpdateOutcome.manifest.portable_url
+        && String(lastUpdateOutcome.manifest.portable_url).trim()
+      );
+    }
+    return false;
+  }
+
+  function syncInstallUpdateButtonCopy(zh) {
+    const btnInstall = document.getElementById("btn-install-update");
+    if (!btnInstall) return;
+    const silent = canUseSilentUpdateForCurrentOutcome();
+    btnInstall.textContent = silent
+      ? (zh ? "立即无感升级 (免 UAC)" : "Silent Upgrade Now (No UAC)")
+      : (zh ? "下载并安装" : "Download & Install");
+  }
+
   function setUpdateCheckingUi(checking) {
+    updateCheckInFlight = !!checking;
     const btnCheck = document.getElementById("btn-check-updates");
     const el = document.getElementById("update-status");
     const zh = isZh();
@@ -1324,18 +1361,25 @@
     postToHost({ type: "check_updates", channel });
   }
 
-  function renderUpdateOutcome(outcome) {
-    setUpdateCheckingUi(false);
+  function applyUpdateOutcomeToDom(outcome, zh) {
     const el = document.getElementById("update-status");
     const btnInstall = document.getElementById("btn-install-update");
     if (!el || !outcome) return;
-    const zh = isZh();
     if (outcome.kind === "available" && outcome.manifest) {
       const mBuild = outcome.manifest.build ? ` (build ${outcome.manifest.build})` : "";
-      el.textContent = zh
-        ? `发现新版本 Vela v${outcome.manifest.version}${mBuild}（Ed25519 + SHA-256 校验就绪）`
-        : `Vela v${outcome.manifest.version}${mBuild} is available (Ed25519 + SHA-256 ready)`;
-      if (btnInstall) btnInstall.hidden = false;
+      const silent = canUseSilentUpdateForCurrentOutcome();
+      el.textContent = silent
+        ? (zh
+          ? `发现新版本 Vela v${outcome.manifest.version}${mBuild}（支持后台免 UAC 无感升级 · Ed25519 + SHA-256）`
+          : `Vela v${outcome.manifest.version}${mBuild} is available (Zero-UAC silent upgrade ready · Ed25519 + SHA-256)`)
+        : (zh
+          ? `发现新版本 Vela v${outcome.manifest.version}${mBuild}（Ed25519 + SHA-256 校验就绪）`
+          : `Vela v${outcome.manifest.version}${mBuild} is available (Ed25519 + SHA-256 ready)`);
+      if (btnInstall) {
+        btnInstall.hidden = false;
+        btnInstall.disabled = false;
+      }
+      syncInstallUpdateButtonCopy(zh);
     } else if (outcome.kind === "up_to_date") {
       const curBuild = currentState && currentState.build ? ` · build ${currentState.build}` : "";
       el.textContent = zh
@@ -1347,6 +1391,104 @@
         ? `检查更新失败：${outcome.message || "网络错误"}`
         : `Update check failed: ${outcome.message || "Network error"}`;
       if (btnInstall) btnInstall.hidden = true;
+    }
+  }
+
+  function renderUpdateOutcome(outcome) {
+    lastUpdateOutcome = outcome || null;
+    setUpdateCheckingUi(false);
+    applyUpdateOutcomeToDom(outcome, isZh());
+  }
+
+  function renderLiveUpdateState(s, zh) {
+    const phaseBadge = document.getElementById("update-phase-badge");
+    const statusEl = document.getElementById("update-status");
+    const btnInstall = document.getElementById("btn-install-update");
+    const us = (s && typeof s.update_status === "object" && s.update_status) ? s.update_status : null;
+    const phase = us && us.phase ? String(us.phase) : "idle";
+
+    if (phaseBadge) {
+      const badgeMap = {
+        checking: { cls: "badge", zh: "检查中", en: "Checking" },
+        downloading: { cls: "badge", zh: "后台下载中", en: "Downloading" },
+        ready_pending_idle: { cls: "badge green", zh: "待空闲升级", en: "Pending Idle" },
+        applying: { cls: "badge green", zh: "正在无感升级", en: "Upgrading" },
+        succeeded: { cls: "badge green", zh: "已无感升级", en: "Upgraded" },
+        rolled_back: { cls: "badge amber", zh: "已自动回滚", en: "Rolled Back" },
+        error: { cls: "badge amber", zh: "升级异常", en: "Update Error" },
+      };
+      const row = badgeMap[phase] || null;
+      if (row) {
+        phaseBadge.hidden = false;
+        phaseBadge.className = row.cls;
+        phaseBadge.textContent = zh ? row.zh : row.en;
+      } else {
+        phaseBadge.hidden = true;
+        phaseBadge.textContent = "";
+      }
+    }
+
+    if (updateCheckInFlight) {
+      setUpdateCheckingUi(true);
+      return;
+    }
+
+    if (us && phase !== "idle" && statusEl) {
+      const targetVer = us.target_version || us.current_version || s.version || "";
+      const targetBuild = us.target_build ? ` (build ${us.target_build})` : "";
+      statusEl.classList.toggle("is-warn", phase === "rolled_back" || phase === "error");
+      if (phase === "checking") {
+        statusEl.textContent = zh
+          ? "后台服务正在检查官方签名更新…"
+          : "Background service is checking for signed updates…";
+      } else if (phase === "downloading") {
+        statusEl.textContent = zh
+          ? `正在后台下载并校验 Vela v${targetVer}${targetBuild}…`
+          : `Downloading and verifying Vela v${targetVer}${targetBuild} in background…`;
+      } else if (phase === "ready_pending_idle") {
+        statusEl.textContent = zh
+          ? `新版本 Vela v${targetVer}${targetBuild} 已校验就绪，将在无远程连接且主机空闲满 60 秒后自动免 UAC 升级。`
+          : `Vela v${targetVer}${targetBuild} is verified and ready; will upgrade silently without UAC after 60s idle with zero active sessions.`;
+        if (btnInstall && s.silent_update_supported) {
+          btnInstall.hidden = false;
+          btnInstall.disabled = false;
+          syncInstallUpdateButtonCopy(zh);
+        }
+      } else if (phase === "applying") {
+        statusEl.textContent = zh
+          ? `正在后台无感升级至 Vela v${targetVer}${targetBuild} 并校验服务健康状态，约 2–3 秒自动重连…`
+          : `Silently upgrading to Vela v${targetVer}${targetBuild} and verifying service health (~2–3s)…`;
+        if (btnInstall) btnInstall.disabled = true;
+      } else if (phase === "succeeded") {
+        statusEl.textContent = zh
+          ? `已无感升级至 Vela v${us.current_version || targetVer}（免 UAC，健康核验通过）。`
+          : `Silently upgraded to Vela v${us.current_version || targetVer} (no UAC, health verified).`;
+        if (btnInstall && (!lastUpdateOutcome || lastUpdateOutcome.kind !== "available")) {
+          btnInstall.hidden = true;
+        }
+      } else if (phase === "rolled_back") {
+        statusEl.textContent = zh
+          ? (us.message || `v${targetVer} 启动健康核验未通过，已自动回滚至 v${us.current_version || s.version}。`)
+          : `v${targetVer} failed startup health check; automatically rolled back to v${us.current_version || s.version}.`;
+      } else if (phase === "error") {
+        statusEl.textContent = zh
+          ? (us.message || "后台更新失败，请稍后重试。")
+          : `Background update failed: ${us.message || "Please try again later."}`;
+      }
+      if (phase !== "applying" && btnInstall) {
+        btnInstall.disabled = false;
+      }
+      syncInstallUpdateButtonCopy(zh);
+      return;
+    }
+
+    if (statusEl) {
+      statusEl.classList.remove("is-warn");
+    }
+    if (lastUpdateOutcome) {
+      applyUpdateOutcomeToDom(lastUpdateOutcome, zh);
+    } else {
+      syncInstallUpdateButtonCopy(zh);
     }
   }
 
@@ -1363,6 +1505,9 @@
         document.getElementById("opt-auto-detach-vdd")
         && document.getElementById("opt-auto-detach-vdd").checked
       ),
+      auto_update: document.getElementById("opt-auto-update")
+        ? document.getElementById("opt-auto-update").checked
+        : true,
       update_channel: document.getElementById("opt-channel").value || "stable",
       audio_enabled: document.getElementById("opt-audio").checked,
       language: document.getElementById("opt-lang").value || "zh-Hans",
@@ -1543,6 +1688,7 @@
     "opt-clipboard",
     "opt-vdd",
     "opt-auto-detach-vdd",
+    "opt-auto-update",
     "opt-audio",
     "opt-p2p",
     "opt-lang",

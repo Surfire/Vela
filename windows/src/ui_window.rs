@@ -3,6 +3,7 @@
 //! Serves embedded `windows/ui/{index.html,styles.css,app.js}` via `WebResourceRequested` with
 //! strict CSP and zero external network access inside the WebView2 surface.
 
+use crate::auto_update::UpdateStatusRecord;
 use crate::config::{HostConfig, UpdateChannel};
 use crate::display::DisplayModeStatus;
 use crate::display::vdd::{SUDOVDA_RELEASE_URL, VDD_GUIDE_URL, VddDriverKind, VddHealthSnapshot};
@@ -68,7 +69,10 @@ pub enum HostToUi {
         vigem_download_url: String,
         active_gamepads: Vec<ActiveGamepadSummary>,
         service_mode_active: bool,
+        silent_update_supported: bool,
         update_available_version: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        update_status: Option<UpdateStatusRecord>,
         session_controls_available: bool,
         can_return_windows: bool,
         can_rotate_pairing_token: bool,
@@ -1278,7 +1282,9 @@ mod tests {
                 name: "Xbox 360 Controller".into(),
             }],
             service_mode_active: true,
+            silent_update_supported: true,
             update_available_version: Some("0.5.0".into()),
+            update_status: None,
             session_controls_available: true,
             can_return_windows: true,
             can_rotate_pairing_token: true,
@@ -1342,7 +1348,9 @@ mod tests {
             vigem_download_url: crate::gamepad::VIGEMBUS_DOWNLOAD_URL.into(),
             active_gamepads: Vec::new(),
             service_mode_active: false,
+            silent_update_supported: false,
             update_available_version: None,
+            update_status: None,
             session_controls_available: false,
             can_return_windows: false,
             can_rotate_pairing_token: false,

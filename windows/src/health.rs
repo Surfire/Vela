@@ -994,6 +994,7 @@ mod tests {
             client_name: String::new(),
             rtt_ms: 0,
             bitrate_kbps: 0,
+            host_idle_secs: Some(120),
             updated_unix_ms: now.saturating_sub(2_000),
         }
     }

@@ -448,21 +448,31 @@ jobs:
           $defaultBuild = if ($gradleText -match '\bversionCode\s*=\s*(\d+)') { [int]$Matches[1] } else { 8 }
           $runNum = if ($env:GITHUB_RUN_NUMBER) { [int]$env:GITHUB_RUN_NUMBER } else { 0 }
           $buildNum = [string]([Math]::Max($defaultBuild, $runNum))
-          python -B scripts/verify-artifact-metadata.py windows --exe "$exe" --installer "$installerPath" --portable-zip "$zipPath" --expected-version "$version" --expected-build "$buildNum"
           $sha256 = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $sizeBytes = (Get-Item $installerPath).Length
+          $portableName = "Vela-windows-x64-portable.zip"
+          $portableSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $portableSizeBytes = (Get-Item $zipPath).Length
+          $exeSha256 = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           $repo = $env:GITHUB_REPOSITORY
           $downloadUrl = "https://github.com/$repo/releases/download/$tag/$installerName"
+          $portableUrl = "https://github.com/$repo/releases/download/$tag/$portableName"
+          $manifestPath = "windows-dist/vela-update-windows.json"
           $manifest = [ordered]@{
             version = $version
             build = $buildNum
             url = $downloadUrl
             sha256 = $sha256
             size = $sizeBytes
+            portable_url = $portableUrl
+            portable_sha256 = $portableSha256
+            portable_size = $portableSizeBytes
+            exe_sha256 = $exeSha256
             notes = $notes
             min_windows = "10.0.19041"
           }
-          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "windows-dist/vela-update-windows.json" -Encoding UTF8
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8
+          python -B scripts/verify-artifact-metadata.py windows --exe "$exe" --installer "$installerPath" --portable-zip "$zipPath" --manifest "$manifestPath" --expected-version "$version" --expected-build "$buildNum"
 
           # 4. Per-platform SHA256SUMS.txt
           $lines = Get-ChildItem -Path "windows-dist" -File | Sort-Object Name | ForEach-Object {
