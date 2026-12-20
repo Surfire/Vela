@@ -1145,10 +1145,7 @@ pub fn verify_upgraded_service_health(
         return false;
     }
     let expected_build = target_build.trim();
-    if !expected_build.is_empty() && m.service_build.trim() != expected_build {
-        return false;
-    }
-    true
+    expected_build.is_empty() || m.service_build.trim() == expected_build
 }
 
 /// Outcome of the `--complete-service-update` verification & automatic-rollback state machine.
