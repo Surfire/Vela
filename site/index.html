@@ -103,32 +103,31 @@
         <div class="hero-copy">
           <div class="hero-badges">
             <span class="meta-pill" data-i18n="heroBadge">v0.8.0 · macOS 15+ · Windows 10/11 · Android 10+ · AGPL-3.0 + MIT Protocol</span>
-            <a class="rc-pill" href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1" target="_blank" rel="noopener noreferrer" data-i18n="heroRcPill">v0.8.0-rc.1 Prerelease Live ↗</a>
+            <a class="rc-pill" href="https://github.com/Surfire/Vela/releases/tag/v0.8.0" target="_blank" rel="noopener noreferrer" data-i18n="heroRcPill">v0.8.0 GA Live ↗</a>
             <a class="bench-rank-badge" id="bench-rank-slot" href="#benchmarks" data-i18n="heroBenchPill">56.3 fps @ 240ms/2% loss · 47.8 fps China↔LA IPv6 · 120Hz LAN/USB →</a>
           </div>
 
           <h1 class="hero-title" data-i18n="heroTitle">The 120Hz zero-VPN second display &amp; remote desktop that stays smooth even on bad networks.</h1>
           <p class="hero-subtitle" data-i18n="heroSubtitle">No accounts, no subscriptions, no black screens. Turn any phone, tablet, or laptop into a crisp native display over USB-C, Wi-Fi, or the open internet — with built-in open-source AI remote control that runs in a virtual screen without stealing your mouse.</p>
 
-          <!-- GA_CUTOVER_SLOT: Promote direct v0.8.0 GA asset links once v0.8.0 tag & all 12 release assets are live. -->
           <div class="hero-ctas">
-            <a class="btn btn-primary" id="cta-mac-download" href="https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-macos-arm64.dmg">
+            <a class="btn btn-primary" id="cta-mac-download" href="https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-macos-arm64.dmg">
               <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
               </svg>
-              <span data-i18n="ctaMac">macOS RC (.dmg)</span>
+              <span data-i18n="ctaMac">macOS (.dmg)</span>
             </a>
-            <a class="btn btn-secondary" id="cta-win-download" href="https://github.com/Surfire/Vela/releases/latest">
+            <a class="btn btn-secondary" id="cta-win-download" href="https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-0.8.0-win64-setup.exe">
               <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
               </svg>
-              <span data-i18n="ctaWin">Windows Releases</span>
+              <span data-i18n="ctaWin">Windows (.exe)</span>
             </a>
-            <a class="btn btn-secondary" id="cta-android-download" href="https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-android-arm64.apk">
+            <a class="btn btn-secondary" id="cta-android-download" href="https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-android-arm64.apk">
               <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
               </svg>
-              <span data-i18n="ctaAndroid">Android RC (.apk)</span>
+              <span data-i18n="ctaAndroid">Android (.apk)</span>
             </a>
             <a class="btn btn-ghost" href="#benchmarks" data-i18n="ctaBenchmarks">See Benchmarks</a>
           </div>
@@ -412,7 +411,7 @@
 
         <div class="bench-footnote" data-i18n="benchFootnote">
           <p><strong>*</strong> Vela <code>56.27 fps</code> (240ms / 2% loss) and <code>119.77 fps</code> (LAN 120Hz) are measured with real encrypted QUIC + H.264 through our open-source Chaos Proxy (<code>scripts/run-vela-rtc-rdbench.py</code>); <code>47.81 fps</code> is measured over a real ~300ms China↔Los Angeles Telecom IPv6 link (3.5 Mbps 720p60, with carrier QUIC throttling).</p>
-          <p><strong>†</strong> Competitor figures are cited from TailRemote's published <code>rd-bench</code> live screen-capture results for transparent reference. An uncut same-machine, same-network <code>rd-bench</code> screen-capture shootout video (Vela v0.8 vs all competitors) is being recorded with <code>v0.8.0-rc.2+</code> — anyone can already reproduce our transport benchmarks today with <code>v0.8.0-rc.1</code>.</p>
+          <p><strong>†</strong> Competitor figures are cited from TailRemote's published <code>rd-bench</code> live screen-capture results for transparent reference. The open-source same-machine shootout harness lives in <code>benchmarks/vela-bench/</code>, and anyone can reproduce our transport benchmarks today with <code>v0.8.0</code>.</p>
         </div>
 
         <div class="table-head-block">
@@ -501,10 +500,9 @@
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="dlTitle">Download &amp; first-open guide</h2>
-          <p data-i18n="dlLead">Pre-GA anti-404 routing: Stable links always resolve to the live GA release page, while v0.8.0-rc.1 prerelease links point directly to verified builds with our latest networking and AI control tools.</p>
+          <p data-i18n="dlLead">Direct downloads for Vela v0.8.0 GA alongside rolling latest links. Every release ships with SHA256SUMS.txt, full license notices, exact corresponding source archive, and Ed25519-signed update manifests.</p>
         </div>
 
-        <!-- GA_CUTOVER_SLOT: Switch Stable cards and Homebrew notes to v0.8.0 once GA tag is published. -->
         <div class="download-grid">
           <article class="download-card" data-platform-card="macos">
             <div class="card-head">
@@ -517,11 +515,11 @@
             <p class="card-desc" data-i18n="platMacBody">Apple Silicon host with sharp Retina virtual second displays that keep your main monitor lit, crisp text on scroll stop, bundled AI control CLI/MCP, and built-in Desktop Viewer (up to 4 hot-standby hosts).</p>
 
             <div class="channel-group channel-group-rc">
-              <span class="channel-label" data-i18n="chanRcLabel">v0.8.0-rc.1 Prerelease · Live</span>
+              <span class="channel-label" data-i18n="chanRcLabel">v0.8.0 GA · Direct Download</span>
               <p class="channel-files">Vela-macos-arm64.dmg · Vela-macos-arm64.zip</p>
               <div class="download-links">
-                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-macos-arm64.dmg">.dmg</a>
-                <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-macos-arm64.zip">.zip</a>
+                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-macos-arm64.dmg">.dmg</a>
+                <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-macos-arm64.zip">.zip</a>
               </div>
             </div>
 
@@ -551,17 +549,17 @@
             <p class="card-desc" data-i18n="platWinBody">Low-latency DXGI capture with 10-bit HDR support, stabilized virtual displays, optional Lock Screen &amp; UAC remote unlock service, and built-in Desktop Viewer (Win ↔ Win / Mac).</p>
 
             <div class="channel-group channel-group-rc">
-              <span class="channel-label" data-i18n="chanRcLabel">v0.8.0-rc.1 Prerelease · Live</span>
-              <p class="channel-files" data-i18n="winRcFiles">Vela-0.8.0-rc.1-win64-setup.exe · Vela-windows-x64-portable.zip</p>
+              <span class="channel-label" data-i18n="chanRcLabel">v0.8.0 GA · Direct Download</span>
+              <p class="channel-files" data-i18n="winRcFiles">Vela-0.8.0-win64-setup.exe · Vela-windows-x64-portable.zip</p>
               <div class="download-links">
-                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-0.8.0-rc.1-win64-setup.exe" data-i18n="dlRcSetup">RC Setup (.exe)</a>
-                <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-windows-x64-portable.zip" data-i18n="dlRcZip">Portable (.zip)</a>
+                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-0.8.0-win64-setup.exe" data-i18n="dlRcSetup">Setup (.exe)</a>
+                <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-windows-x64-portable.zip" data-i18n="dlRcZip">Portable (.zip)</a>
               </div>
             </div>
 
             <div class="channel-group">
-              <span class="channel-label channel-label-stable" data-i18n="chanStableWinLabel">Stable GA · Pre-GA Safe</span>
-              <p class="channel-files" data-i18n="winCardFiles">GA target: Vela-0.8.0-win64-setup.exe · Portable: Vela-windows-x64-portable.zip</p>
+              <span class="channel-label channel-label-stable" data-i18n="chanStableWinLabel">Stable GA · Release Page</span>
+              <p class="channel-files" data-i18n="winCardFiles">Vela-0.8.0-win64-setup.exe · Portable: Vela-windows-x64-portable.zip</p>
               <div class="download-links">
                 <a class="btn btn-ghost btn-sm" href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="dlStablePage">Latest Stable Page ↗</a>
                 <a class="btn btn-ghost btn-sm" href="https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip" data-i18n="dlStableZip">Stable Portable (.zip)</a>
@@ -580,10 +578,10 @@
             <p class="card-desc" data-i18n="platAndroidBody">Native 120Hz hardware video decoding with smooth weak-network pacing, low-latency sound, Mac-grade touchpad gestures, direct CJK/voice typing, dual-rumble gamepads, and fingerprint unlock.</p>
 
             <div class="channel-group channel-group-rc">
-              <span class="channel-label" data-i18n="chanRcLabel">v0.8.0-rc.1 Prerelease · Live</span>
+              <span class="channel-label" data-i18n="chanRcLabel">v0.8.0 GA · Direct Download</span>
               <p class="channel-files">Vela-android-arm64.apk</p>
               <div class="download-links">
-                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-android-arm64.apk" data-i18n="dlRcApk">RC APK (.apk)</a>
+                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-android-arm64.apk" data-i18n="dlRcApk">Android APK (.apk)</a>
               </div>
             </div>
 
@@ -632,7 +630,7 @@
         <details class="verify-drawer">
           <summary data-i18n="verifySummary">Verify SHA256SUMS.txt &amp; Ed25519-signed update manifests</summary>
           <div class="verify-drawer-body">
-            <p class="verify-intro" data-i18n="verifyIntro">Every release publishes <code>SHA256SUMS.txt</code> alongside Ed25519-signed <code>vela-update-*.json.sig</code> manifests. Download checksums from the <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1" target="_blank" rel="noopener noreferrer">v0.8.0-rc.1 release page ↗</a> (or <a href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer">Latest Stable ↗</a>) before running the commands below.</p>
+            <p class="verify-intro" data-i18n="verifyIntro">Every release publishes <code>SHA256SUMS.txt</code> alongside Ed25519-signed <code>vela-update-*.json.sig</code> manifests. Download checksums from the <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.0" target="_blank" rel="noopener noreferrer">v0.8.0 release page ↗</a> (or <a href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer">Latest Stable ↗</a>) before running the commands below.</p>
             <div class="verify-cols">
               <div>
                 <div class="install-label">macOS / Linux</div>
@@ -648,7 +646,7 @@
                 <div class="install-label">Windows PowerShell</div>
                 <div class="cmd-row cmd-row-compact">
                   <span class="cmd-prompt" aria-hidden="true">&gt;</span>
-                  <code id="cmd-sha-win">Get-FileHash .\Vela-0.8.0-rc.1-win64-setup.exe -Algorithm SHA256</code>
+                  <code id="cmd-sha-win">Get-FileHash .\Vela-0.8.0-win64-setup.exe -Algorithm SHA256</code>
                   <button type="button" class="copy-btn" data-copy-target="cmd-sha-win">
                     <span data-copy-label data-i18n="copyBtnShort">Copy</span>
                   </button>
@@ -735,7 +733,7 @@
 
           <details class="faq-item">
             <summary data-i18n="faq4Q">How were the benchmark numbers measured, and how can I reproduce them?</summary>
-            <p data-i18n="faq4A">Vela's <code>56.27 fps</code> (240ms + 2% loss) and <code>119.77 fps</code> (LAN 120Hz) runs use real encrypted QUIC + H.264 through our open-source Chaos Proxy (<code>scripts/run-vela-rtc-rdbench.py</code>), and <code>47.81 fps</code> is measured over a real ~300ms China↔Los Angeles Telecom IPv6 link. Cloud L4 soak metrics are publicly logged in GitHub Actions Run <code>50453302776</code>. Competitor numbers are clearly marked with <code>†</code> from TailRemote's published <code>rd-bench</code> results while our uncut same-machine shootout video is recorded with <code>v0.8.0-rc.2+</code>.</p>
+            <p data-i18n="faq4A">Vela's <code>56.27 fps</code> (240ms + 2% loss) and <code>119.77 fps</code> (LAN 120Hz) runs use real encrypted QUIC + H.264 through our open-source Chaos Proxy (<code>scripts/run-vela-rtc-rdbench.py</code>), and <code>47.81 fps</code> is measured over a real ~300ms China↔Los Angeles Telecom IPv6 link. Cloud L4 soak metrics are publicly logged in GitHub Actions Run <code>50453302776</code>. Competitor numbers are clearly marked with <code>†</code> from TailRemote's published <code>rd-bench</code> results; the open-source same-machine shootout harness lives in <code>benchmarks/vela-bench/</code>.</p>
           </details>
 
           <details class="faq-item">

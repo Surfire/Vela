@@ -589,42 +589,42 @@ check("settings changes post save_config and snapshots never clobber document.ac
   assert.equal(optChannel.value, "stable");
 });
 
-// 5. v0.8 RC & GA version + build render completely with AGPL-3.0-or-later in sidebar & About badge.
-check("v0.8 RC and GA versions render completely with AGPL-3.0-or-later in sidebar and About badge", () => {
+// 5. v0.8 GA & prerelease version + build render completely with AGPL-3.0-or-later in sidebar & About badge.
+check("v0.8 GA and prerelease versions render completely with AGPL-3.0-or-later in sidebar and About badge", () => {
   const ui = createUiHarness();
   ui.emitFromHost(
     makeSnapshot({
-      version: "0.8.0-rc.2",
-      build: "40",
+      version: "0.8.0",
+      build: "41",
       config: { language: "zh-Hans" },
     })
   );
 
-  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.0-rc.2 (build 40) · AGPL-3.0-or-later");
-  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.0-rc.2 (build 40)");
+  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.0 (build 41) · AGPL-3.0-or-later");
+  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.0 (build 41)");
 
   // Verify English locale & GA version preserve license label and EN button copy.
   ui.emitFromHost(
     makeSnapshot({
       version: "0.8.0",
-      build: "40",
+      build: "41",
       config: { language: "en" },
     })
   );
-  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.0 (build 40) · AGPL-3.0-or-later");
-  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.0 (build 40)");
+  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.0 (build 41) · AGPL-3.0-or-later");
+  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.0 (build 41)");
   assert.equal(ui.byId.get("btn-check-updates").textContent, "Check for Updates");
 
-  // Verify empty build omits parenthesized build suffix without dropping `-rc.2` or AGPL suffix.
+  // Verify empty build omits parenthesized build suffix without dropping prerelease or AGPL suffix.
   ui.emitFromHost(
     makeSnapshot({
-      version: "0.8.0-rc.2",
+      version: "0.9.0-rc.1",
       build: "",
       config: { language: "en" },
     })
   );
-  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.0-rc.2 · AGPL-3.0-or-later");
-  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.0-rc.2");
+  assert.equal(ui.byId.get("version-meta").textContent, "v0.9.0-rc.1 · AGPL-3.0-or-later");
+  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.9.0-rc.1");
 });
 
 // 6. VDD health states render accurately in zh-Hans & en, coalesce duplicate clicks, drop stale

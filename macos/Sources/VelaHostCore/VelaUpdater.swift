@@ -452,7 +452,7 @@ private final class VelaUpdateTransport: NSObject, URLSessionTaskDelegate, @unch
 
 public final class VelaUpdater: Sendable {
     public static let defaultVersion = "0.8.0"
-    public static let defaultBuild = "40"
+    public static let defaultBuild = "41"
     public static let bundleIdentifier = "app.vela.host"
     public static let localSignerCommonName = "Vela Local Code Signing"
     public static let localSignerCommonNames: Set<String> = [

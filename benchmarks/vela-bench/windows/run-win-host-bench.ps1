@@ -26,7 +26,7 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 
 $candidateSpecs = @{
     vela = @{
-        display_name = 'Vela v0.8.0-rc.2'
+        display_name = 'Vela v0.8.0'
         process_names = @('vela-win')
         install_dirs = @(
             'C:\Program Files\Vela',

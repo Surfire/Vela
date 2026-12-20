@@ -5,6 +5,41 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-20
+
+> **Vela v0.8.0 正式版（build 41）：`vela-rtc` 弱网自适应媒体引擎与跨洋公网验证 · Windows 5 态虚拟屏引导、真实健康托盘、安全桌面/混合 DPI/`DisplayLease` 自愈、鼠标回声锚点与 4–6 Mbps 弱网保守起步 · macOS Orca/Electron 输入/语音与自动弹键盘修复 · 四端 AGPL-3.0-or-later / MIT 包内合规、Direct QUIC P-256/Ed25519 如实披露与 120s 配对码 TTL 加固 · 同机横评套件**
+
+### 核心更新（简体中文）
+
+- **`vela-rtc` 弱网自适应媒体引擎、漫游重置与跨端基准（#40, #42, #50, #53）**
+  - **传输与码控底座（#40, #42）**：落地 `DelayBoundedBbr`（Direct QUIC `quinn`）与 `P2pDelayBoundedCubic`（`iroh` P2P）、`UnifiedRateController`、O(1) min-RTT 桶队列、闭环 GCC、0-RTT 自适应 Reed-Solomon FEC（含参考 P 帧低开销底线）、`2.0 ms / 2–6` 数据报微突发平滑 Pacer 与按 `gop_id` 围栏的 wire-delivery GOP 保护，严格锁定 RFC 9000 `1200 B` UDP 载荷地板并保持局域网/USB-C 零开销 `StreamPerFrame`。Android 端同步内置零分配 `AdaptivePlayoutPacer` 平滑播放调度。
+  - **弱网首帧保守起步与漫游 BWE 重置（#50）**：新增纯函数 `initial_video_policy`（已确认 USB `45 Mbps`、已确认本地 LAN `35 Mbps`、WAN 直连默认 `6 Mbps` / 优质 `<=60ms` 最高 `8 Mbps`、Relay/高 RTT/未知 `4 Mbps`，在 `4–8 Mbps` 区间预留 `96 kbps` 音频与 FEC 预算）；新增 `PathIdentity` 与单调 `path_epoch`，切路径不强制重绑 UDP socket 即可完整重置 BWE/RTT/cwnd/GCC/NACK 并建立新 GOP IDR（屏蔽旧 epoch 反馈）；新增仅作用编码器的 `EncodeResolutionLadder`（`2s` 降档 / `8s` 恢复迟滞，不改物理屏或 VDD 模式）。
+  - **实时弱网遥测与同机横评工具链（#50, #53）**：`SessionStatusSnapshot` 与 `ServiceRuntimeState` 通过 `send_modify` 发布真实弱网遥测字段（无数据时显示 `—`，修复 `rtt_ms || 1` 假显示）；新增零闭源依赖 `benchmarks/vela-bench/` 同网同机横评套件（诚实口径 schema、SHA256 存证、双主题 SVG 渲染器与 Windows 零垃圾清场脚本）。
+  - **已验证基准数据**：Chaos Proxy 下 `lan_60` `59.95 fps`、`lan_120` `119.77 fps`、`wan_150ms_1pct` `57.18 fps`、`eu240_2pct` `56.27 fps`、`eu240_3pct` `54.45 fps`（均 0 未恢复帧）；真实中美电信 IPv6（~298–310ms RTT、3.5 Mbps 720p60）**47.81 fps**（较旧版 `6.33 fps` 提升 **7.6×**，p50 延迟 `157.8 ms`）；GitHub Actions `soak.yml` Run `50453302776` 通过 60s 5.11% 丢包 + 40–80ms 抖动压测。
+- **Windows 虚拟屏引导、健康托盘、安全桌面与鼠标跟手度全面升级（#45, #47, #48, #49, #50）**
+  - **5 态虚拟屏健康探针与 MTT 一键引导（#45）**：新增结构化 `VddHealthSnapshot` 5 态探针与 MTT 虚拟副屏一键引导，修正安装器驱动引用错配。
+  - **服务 + USB 真实健康托盘（#47）**：移除硬编码服务就绪状态，基于实时心跳与 `UsbBridgePeerTracker` 同源校验并在托盘与设置 UI 统一展示。
+  - **安全桌面/UAC、混合 DPI 1px 映射与 `DisplayLease` 自愈（#48）**：引入 `DesktopCoordinator`（安全桌面/UAC 确定性控制与捕获隔离）、`DisplayGeometrySnapshot`（混合 DPI 精确 1px 坐标映射）及 `DisplayLease` 断连/崩溃 VDD 自愈。
+  - **鼠标回声锚点与有界无损输入队列（#49, #50）**：实现因果光标回声、`40ms` 宽限、`0x06` 停手落定锚点与 `f64` 浮点亚像素增量缓存，消除滑动末尾回跳；`Win32InputWorker` 升级为有界可观测队列（上限 `512`），相对移动与滚轮 `f64` 等价累加零丢失、按键/点击边沿严格保序不跨边沿合并。
+- **macOS 与 Android 交互、输入与开源控机底座（#40, #46, #54）**
+  - **Orca / Electron 输入、语音与自动弹键盘修复（#46, #54）**：将 Orca/Electron `TextCommit` 路由至安全瞬态剪贴板以防丢字，加固 Android 语音胶囊状态保护（#46）；修复 macOS Orca/Electron 自动弹出软键盘焦点检测，补齐 `AXEditableAncestor` 向上回溯、应用级回退与有界重试（#54）。
+  - **触控板/后台恢复/旋屏与 `vela` CLI/MCP（#40）**：修复弹键盘鼠标跳动、非输入框误弹 IME、后台回前台黑屏恢复及旋屏平滑过渡；内置 `vela` CLI 与 stdio `vela mcp`（`ControlMessage` `47..=53`、1-RTT 混合观测、80ms 熔断稀疏 AX/UIA 树、密码框硬件零读取、只读青色 `GuideOverlay`、默认 `dry-run` + 一次性 `--confirm` 与全局双击 `Esc` 急停）。
+- **AGPL-3.0-or-later / MIT 四端包内合规、TLS 如实披露与配对安全加固（#40, #43, #44, #52）**
+  - **分层开源协议与四端包内合规交付（#40, #52）**：自 `v0.8` 起核心引擎与应用采用 **GNU AGPL-3.0-or-later**（另提供商业双许可），`core/vela-protocol`、`SKILL.md` 与文档保持 **MIT**，历史 `v0.1–v0.7.x` 永久保持 MIT 不追溯；四端发布包与 Release 资产内置 `LICENSE`、`LICENSE-MIT`、`THIRD_PARTY.md`、`SOURCE.md` 及精确对应源码归档 `Vela-<TAG>-src.tar.gz`，并由 `check-version-sync.py` 与 `verify-artifact-metadata.py` 强制门禁校验。
+  - **Direct QUIC 加密身份如实披露与 120s 配对码 TTL（#52）**：统一文档与代码披露口径——Direct QUIC TLS 1.3 默认采用 ECDSA P-256 自签宿主证书 + SHA-256 TOFU/Pinning 及 Ed25519 客户端身份认证，`iroh` P2P 采用 Ed25519 `EndpointId` 认证（并在启用宿主鉴权时执行 Stream 0 会话准入）；配对令牌收紧为 **120 秒 TTL** 加固防重放与过期窗口。
+  - **官网与 8 国语言文档升级（#43, #44）**：统一面向用户的大白话产品定位、8 语言 README 与双语官网，全站及文档平滑切换至 `v0.8.0`。
+- **说明**：`benchmarks/vela-bench/` 已就绪，同网同机竞品一镜到底录屏横评将在后续发布实测记录；本版 GA 所有已发布数字均严格标注来源与实测条件。
+
+### Highlights (English)
+
+- **`vela-rtc` Adaptive Media Engine, Roam Reset & Benchmarks (#40, #42, #50, #53)**: Added `DelayBoundedBbr` (Direct QUIC `quinn`), `P2pDelayBoundedCubic` (`iroh` P2P), `UnifiedRateController`, O(1) min-RTT bucket queue, closed-loop GCC, 0-RTT Reed-Solomon FEC (with reference P-frame floor), `2.0 ms / 2–6` datagram micro-burst pacer, wire-delivery GOP fencing, RFC 9000 `1200 B` UDP payload pinning alongside zero-tax LAN/USB `StreamPerFrame`, and Android `AdaptivePlayoutPacer`. Added pure `initial_video_policy` (`45 Mbps` confirmed USB, `35 Mbps` confirmed LAN, `6 Mbps` default WAN / `8 Mbps` good `<=60ms`, `4 Mbps` Relay/high-RTT/unknown with `96 kbps` audio+FEC headroom), `PathIdentity` + `path_epoch` full BWE reset without forced socket rebind, encoder-only `EncodeResolutionLadder` (`2s`/`8s` hysteresis), live weak-network telemetry (`send_modify`, honest `—` placeholders), and the `benchmarks/vela-bench/` shootout harness with dual-theme SVG rendering and zero-garbage Windows cleanup.
+- **Verified Metrics**: Chaos Proxy: `lan_60` `59.95 fps`, `lan_120` `119.77 fps`, `wan_150ms_1pct` `57.18 fps`, `eu240_2pct` `56.27 fps`, `eu240_3pct` `54.45 fps` (`0` unrecovered frames); real China↔LA Telecom IPv6 (~298–310ms RTT, 3.5 Mbps 720p60): **47.81 fps** (**7.6×** vs legacy `6.33 fps`, `157.8 ms` p50 latency); GitHub Actions `soak.yml` Run `50453302776`: 60s 5.11% loss + 40–80ms jitter PASS.
+- **Windows Virtual Display, Live Health Tray, Secure Desktop & Input Feel (#45, #47, #48, #49, #50)**: Shipped 5-state `VddHealthSnapshot` probe + MTT guided setup (#45); unified live service & USB health in tray and UI (#47); `DesktopCoordinator` (secure desktop/UAC), `DisplayGeometrySnapshot` (mixed-DPI 1px mapping), and `DisplayLease` VDD self-healing (#48); causal cursor echo, `40ms` grace, `0x06` settle anchor, and `f64` subpixel delta caching (#49); plus bounded lossless `Win32InputWorker` queue (`512` cap) with strict edge barriers (#50).
+- **macOS & Android Input, Ergonomics & Open-Source Remote Computer Use (#40, #46, #54)**: Routed Orca/Electron `TextCommit` via safe transient clipboard and hardened Android voice capsule guards (#46); fixed macOS Orca/Electron auto-keyboard focus detection with `AXEditableAncestor`, app fallback, and bounded retries (#54); shipped keyboard/cursor/background-resume/rotation polish and bundled `vela` CLI + stdio `vela mcp` (`ControlMessage` `47..=53`, `80ms` AX/UIA circuit breaker, zero password reads, `GuideOverlay`, default `dry-run` + `--confirm`, and global Double-`Esc` stop) (#40).
+- **Tiered AGPL-3.0-or-later / MIT Compliance, TLS Disclosure & 120s Pairing TTL (#40, #43, #44, #52)**: Enforced `AGPL-3.0-or-later` core/apps + `MIT` protocol/docs (`v0.1–v0.7.x` permanently MIT), bundled `LICENSE`/`LICENSE-MIT`/`THIRD_PARTY.md`/`SOURCE.md` across all 4 platforms plus `Vela-<TAG>-src.tar.gz` enforced by CI gates, accurately disclosed Direct QUIC TLS 1.3 (ECDSA P-256 self-signed host cert with SHA-256 TOFU/pinning + Ed25519 client identity, `iroh` Ed25519 `EndpointId`), tightened pairing token TTL to **120 seconds**, and refreshed the website & 8-language READMEs for `v0.8.0`.
+
+---
+
 ## [0.8.0-rc.2] - 2026-12-20
 
 > **Windows 弱网首帧与交互优先改造（4/6 Mbps 保守起步、漫游真正重置 BWE、有界零丢失输入队列与实时弱网遥测）· Windows 鼠标回声/40ms 宽限/停手锚点与亚像素累加 · 安全桌面/混合 DPI/`DisplayLease` 自愈 · 统一服务/USB/VDD 健康状态与 MTT 一键引导 · macOS 通用 Electron/Orca 文本与语音输入防丢字修复（预发布候选版，build 40）**
