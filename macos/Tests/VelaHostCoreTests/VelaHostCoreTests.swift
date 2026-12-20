@@ -648,14 +648,91 @@ final class VelaHostCoreTests: XCTestCase {
             alreadyAttempted: false
         ))
 
-        // Ancestor editability guard: accept real input roles and editable groups, reject full-page containers.
+        // Ancestor editability guard: accept real input roles and editable groups, reject full-page containers & read-only controls.
         XCTAssertTrue(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXTextArea", isAXEditable: false))
         XCTAssertTrue(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXTextField", isAXEditable: false))
         XCTAssertTrue(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXGroup", isAXEditable: true))
-        XCTAssertFalse(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXGroup", isAXEditable: false))
-        XCTAssertFalse(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXStaticText", isAXEditable: false))
+        XCTAssertTrue(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXGroup", isAXEditable: false, isSelectedTextSettable: true))
+        XCTAssertFalse(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXGroup", isAXEditable: false, isSelectedTextSettable: false))
+        XCTAssertFalse(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXStaticText", isAXEditable: false, isSelectedTextSettable: true))
+        XCTAssertFalse(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXButton", isAXEditable: true, isSelectedTextSettable: true))
         XCTAssertFalse(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXWebArea", isAXEditable: true))
         XCTAssertFalse(InputAndAXEngine.shouldAcceptEditableAncestor(role: "AXWindow", isAXEditable: true))
+
+        // Electron contenteditable AXGroup with settable AXSelectedText (AXEditable missing) is editable;
+        // read-only AXGroup with only AXInsertionPointLineNumber (observed live on Orca hops 1..5) is NOT.
+        XCTAssertTrue(InputAndAXEngine.isEditableAXElement(role: "AXGroup", isAXEditable: false, isSelectedTextSettable: true, hasInsertionLine: false))
+        XCTAssertFalse(InputAndAXEngine.isEditableAXElement(role: "AXGroup", isAXEditable: false, isSelectedTextSettable: false, hasInsertionLine: true))
+
+        // App-scoped focused AX fallback activates when system-wide AX fails (0) or returns stale/other PID.
+        XCTAssertTrue(InputAndAXEngine.shouldFallbackToAppFocusedAX(sysFocusedPid: 0, hitPid: 68020))
+        XCTAssertTrue(InputAndAXEngine.shouldFallbackToAppFocusedAX(sysFocusedPid: 123, hitPid: 68020))
+        XCTAssertFalse(InputAndAXEngine.shouldFallbackToAppFocusedAX(sysFocusedPid: 68020, hitPid: 68020))
+        XCTAssertFalse(InputAndAXEngine.shouldFallbackToAppFocusedAX(sysFocusedPid: 0, hitPid: 0))
+
+        // Bounded retry gate: retries laggy Electron focus & populating opaque trees, never concrete non-editable hits.
+        XCTAssertTrue(InputAndAXEngine.shouldRetryEditableFocusProbe(
+            focusedPid: 0, hitPid: 68020, focusedRole: "", focusedIsEditable: false,
+            directHitRole: "AXScrollArea", directHitIsEditable: false, directHitHasChildren: false,
+            attempt: 0, maxRetries: 1
+        ))
+        XCTAssertTrue(InputAndAXEngine.shouldRetryEditableFocusProbe(
+            focusedPid: 68020, hitPid: 68020, focusedRole: "AXWebArea", focusedIsEditable: false,
+            directHitRole: "AXGroup", directHitIsEditable: false, directHitHasChildren: false,
+            attempt: 0, maxRetries: 1
+        ))
+        XCTAssertFalse(InputAndAXEngine.shouldRetryEditableFocusProbe(
+            focusedPid: 0, hitPid: 68020, focusedRole: "", focusedIsEditable: false,
+            directHitRole: "AXButton", directHitIsEditable: false, directHitHasChildren: false,
+            attempt: 0, maxRetries: 1
+        ))
+        XCTAssertFalse(InputAndAXEngine.shouldRetryEditableFocusProbe(
+            focusedPid: 0, hitPid: 68020, focusedRole: "", focusedIsEditable: false,
+            directHitRole: "AXStaticText", directHitIsEditable: false, directHitHasChildren: false,
+            attempt: 0, maxRetries: 1
+        ))
+        XCTAssertFalse(InputAndAXEngine.shouldRetryEditableFocusProbe(
+            focusedPid: 68020, hitPid: 68020, focusedRole: "AXTextArea", focusedIsEditable: true,
+            directHitRole: "", directHitIsEditable: false, directHitHasChildren: false,
+            attempt: 0, maxRetries: 1
+        ))
+        XCTAssertFalse(InputAndAXEngine.shouldRetryEditableFocusProbe(
+            focusedPid: 0, hitPid: 68020, focusedRole: "", focusedIsEditable: false,
+            directHitRole: "AXScrollArea", directHitIsEditable: false, directHitHasChildren: false,
+            attempt: 1, maxRetries: 1
+        ))
+
+        // Orca auto-keyboard focus detection stays decoupled from PR #46 AX text-insert exclusion.
+        XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.stablyai.orca"))
+        XCTAssertTrue(InputAndAXEngine.shouldAutoShowKeyboardForFocus(
+            clickPoint: CGPoint(x: 3482, y: 2088),
+            windowBounds: CGRect(x: 3008, y: 1692, width: 1120, height: 528),
+            hitBundleId: "com.stablyai.orca",
+            focusedPid: 68020,
+            hitPid: 68020,
+            focusedRect: CGRect(x: 3292, y: 2064, width: 380, height: 48),
+            focusedIsEditable: true,
+            directHitIsEditable: true
+        ))
+        XCTAssertFalse(InputAndAXEngine.shouldAutoShowKeyboardForFocus(
+            clickPoint: CGPoint(x: 3482, y: 1800),
+            windowBounds: CGRect(x: 3008, y: 1692, width: 1120, height: 528),
+            hitBundleId: "com.stablyai.orca",
+            focusedPid: 68020,
+            hitPid: 68020,
+            focusedRect: CGRect(x: 3292, y: 2064, width: 380, height: 48),
+            focusedIsEditable: true,
+            directHitIsEditable: false
+        ))
+        XCTAssertEqual(
+            InputAndAXEngine.planTextInjection(
+                text: "测试自动弹键盘",
+                bundleId: "com.stablyai.orca",
+                bracketedPasteIfMultiline: true,
+                canUseAX: true
+            ),
+            .transientClipboardPaste(text: "测试自动弹键盘")
+        )
     }
 
     func testCapturePipelineStaticKeyframeFallbackAndPixelBufferEncode() throws {
