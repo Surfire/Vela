@@ -28,7 +28,7 @@ fn resolve_release_version() -> String {
             return trimmed.to_string();
         }
     }
-    std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.8.1".to_string())
+    std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.8.2".to_string())
 }
 
 fn main() {

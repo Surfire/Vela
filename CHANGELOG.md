@@ -5,6 +5,23 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-20
+
+> **Vela v0.8.2 正式版（build 43）：根治蜂窝公网下虚拟/实体手柄摇杆与扳机松手卡死问题（自动升级 `0x05` 可靠回中交付、向后兼容 4-bit 槽位代际围栏、Android `VirtualGamepadOverlay` 指针生命周期兜底清理、FFI `fast_input_tx` 可靠边沿预留槽位与双端回中免限流）**
+
+### 核心更新（简体中文）
+
+- **手柄摇杆/扳机松手可靠回中修复（#60）**
+  - **可靠 `0x05` 回中交付与 4-bit 代际围栏**：将摇杆与扳机从非零回到零的释放边沿自动提升为可靠 `0x05` 通道交付，并在每槽位引入向后兼容的 4-bit 代际围栏，防止蜂窝网络下延迟到达的不可靠 `0x15` 数据报覆盖已松手回中的状态。
+  - **Android Compose 指针与重置清理加固**：在 `VirtualGamepadOverlay` 中补齐 `try/finally`、指针消失/已被消费时的清理逻辑以及 `resetToken` 键绑定，避免多指并发或切模式时残留按住状态。
+  - **FFI `fast_input_tx` 预留槽位与双端回中免限流**：在 FFI `fast_input_tx` 发送泵中为可靠边沿预留 32 个专属槽位，避免高频轴数据挤占释放帧；在 Android `HardwareGamepadBridge` 与 macOS `MacGamepadSlotRouter` 中对回中释放帧绕过节流限制，确保松手瞬间即刻归零。
+
+### Highlights (English)
+
+- **Reliable Gamepad Stick/Trigger Neutral Release (#60)**: Auto-promoted stick/trigger non-zero-to-zero release transitions to reliable `0x05` delivery with backward-compatible 4-bit per-slot generation fencing so delayed unreliable `0x15` datagrams can never overwrite a released stick; added `try/finally` + disappearing/consumed pointer cleanup and `resetToken` keys in Android Compose `VirtualGamepadOverlay`; reserved 32 slots for reliable edges in the FFI `fast_input_tx` pump; and bypassed neutral-release throttling in Android `HardwareGamepadBridge` and macOS `MacGamepadSlotRouter`.
+
+---
+
 ## [0.8.1] - 2026-12-20
 
 > **Vela v0.8.1 正式版（build 42）：公网游戏流畅度与 Windows 捕获防卡顿修复（根治蜂窝乱序 ACK 欠计、2 Mbps / 30 fps 锁定、0% 丢包假 NACK 风暴与 MFT 多秒重启黑屏）· Android 虚拟手柄 UX 全面重塑（默认双摇杆、1:1 浮动锚点、死区与灵敏度曲线接线、10%–100% 实时透明度预览与 21dp 自动折叠顶栏）**
