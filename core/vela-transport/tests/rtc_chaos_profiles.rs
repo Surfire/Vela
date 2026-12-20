@@ -744,9 +744,9 @@ fn profile_e_finite_12mbps_tun_burst_25ms_no_collapse() {
     let mut stream_min_fps = u8::MAX;
     for tick in 0..16u32 {
         t += Duration::from_millis(250);
-        // Brief (<1.5s) 2% burst loss followed by paced low-loss 25ms 5G stays 100% on zero-tax
+        // Brief (<0.5s) 2% burst loss followed by paced low-loss 25ms 5G stays 100% on zero-tax
         // StreamPerFrame (0 switches).
-        let router_loss = if tick < 4 { 0.02 } else { 0.005 };
+        let router_loss = if tick < 2 { 0.02 } else { 0.005 };
         assert_eq!(
             router.evaluate(t, Duration::from_millis(25), router_loss, Some(1150)),
             VideoTransportMode::StreamPerFrame

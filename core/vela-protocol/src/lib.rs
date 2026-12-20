@@ -470,6 +470,96 @@ impl TryFrom<u8> for FastInputOp {
     }
 }
 
+/// Flag bit in `FastInputPacket::flags` (when `op == FastInputOp::PointerDelta`) indicating
+/// explicit raw relative mouse motion (e.g. 3D game camera / Pointer Capture) that bypasses
+/// desktop virtual cursor clamping.
+pub const POINTER_DELTA_FLAG_RAW_RELATIVE: u8 = 0x01;
+/// Flag bit in `FastInputPacket::flags` (when `op == FastInputOp::PointerDelta`) indicating
+/// `aux` carries a wrapping non-zero `u16` sequence number (`1..=65535`) and `(f2, f3)` carry
+/// monotonic cumulative `(cum_dx, cum_dy)` totals for lossless QUIC datagram gap recovery
+/// (`delta = pkt.cum - last_cum`).
+pub const POINTER_DELTA_FLAG_CUMULATIVE: u8 = 0x02;
+
+/// Wrap-safe sequence filter and lossless cumulative delta tracker for `FastInputOp::PointerDelta`
+/// packets carried over zero-HOL QUIC unreliable datagrams (`0x15`).
+///
+/// - When `POINTER_DELTA_FLAG_CUMULATIVE` is set with a non-zero wrapping `u16` sequence in `aux`
+///   and finite cumulative totals in `(f2, f3)`:
+///   - Drops stale or duplicate out-of-order packets (`(seq.wrapping_sub(last) as i16) <= 0`).
+///   - On the first packet (or right after [`Self::reset`]), records `(seq, f2, f3)` as the
+///     baseline and returns incremental `(f0, f1)` (preventing jumps on mid-session reset).
+///   - On every strictly newer packet, computes exact gap-recovered `(f2 - last_cum_x, f3 - last_cum_y)`
+///     so any dropped intermediate datagrams are 100% recovered on the very next arrival.
+/// - When `POINTER_DELTA_FLAG_CUMULATIVE` is unset (legacy peers) or `aux == 0` / non-finite `f2, f3`,
+///   falls back cleanly to incremental `(f0, f1)`.
+#[derive(Debug, Clone, Default)]
+pub struct PointerDeltaCumTracker {
+    last_seq: Option<u16>,
+    last_cum_x: f64,
+    last_cum_y: f64,
+}
+
+impl PointerDeltaCumTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears tracked sequence and cumulative baselines (call on reconnect or session reset).
+    pub fn reset(&mut self) {
+        self.last_seq = None;
+        self.last_cum_x = 0.0;
+        self.last_cum_y = 0.0;
+    }
+
+    pub fn last_seq(&self) -> Option<u16> {
+        self.last_seq
+    }
+
+    /// Resolves effective `(dx, dy)` for a `FastInputOp::PointerDelta` packet.
+    ///
+    /// Returns `None` if `pkt` is not `FastInputOp::PointerDelta` or is a stale/duplicate
+    /// out-of-order cumulative datagram.
+    pub fn resolve(&mut self, pkt: &FastInputPacket) -> Option<(f32, f32)> {
+        if pkt.op != FastInputOp::PointerDelta as u8 {
+            return None;
+        }
+        let inc_dx = if pkt.f0.is_finite() { pkt.f0 } else { 0.0 };
+        let inc_dy = if pkt.f1.is_finite() { pkt.f1 } else { 0.0 };
+
+        if (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) == 0 {
+            self.reset();
+            return Some((inc_dx, inc_dy));
+        }
+
+        if pkt.aux == 0 || !pkt.f2.is_finite() || !pkt.f3.is_finite() {
+            return Some((inc_dx, inc_dy));
+        }
+
+        let cum_x = f64::from(pkt.f2);
+        let cum_y = f64::from(pkt.f3);
+
+        match self.last_seq {
+            None => {
+                self.last_seq = Some(pkt.aux);
+                self.last_cum_x = cum_x;
+                self.last_cum_y = cum_y;
+                Some((inc_dx, inc_dy))
+            }
+            Some(prev_seq) => {
+                if (pkt.aux.wrapping_sub(prev_seq) as i16) <= 0 {
+                    return None;
+                }
+                let dx = (cum_x - self.last_cum_x) as f32;
+                let dy = (cum_y - self.last_cum_y) as f32;
+                self.last_seq = Some(pkt.aux);
+                self.last_cum_x = cum_x;
+                self.last_cum_y = cum_y;
+                Some((dx, dy))
+            }
+        }
+    }
+}
+
 /// Maximum number of concurrent virtual gamepad slots (`0..4`).
 pub const GAMEPAD_MAX_SLOTS: u8 = 4;
 /// Mask extracting the 2-bit gamepad slot (`0..=3`) from `FastInputPacket::flags`.
@@ -3512,5 +3602,75 @@ mod tests {
             trailing.push(0x00);
             assert!(decode_control(&trailing).is_err());
         }
+    }
+
+    #[test]
+    fn pointer_delta_cum_tracker_recovers_drops_rejects_stale_and_handles_u16_wrap() {
+        let mut tracker = PointerDeltaCumTracker::new();
+        let make = |seq: u16, dx: f32, dy: f32, cx: f32, cy: f32, raw: bool| FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: POINTER_DELTA_FLAG_CUMULATIVE
+                | if raw {
+                    POINTER_DELTA_FLAG_RAW_RELATIVE
+                } else {
+                    0
+                },
+            aux: seq,
+            f0: dx,
+            f1: dy,
+            f2: cx,
+            f3: cy,
+            f4: 0.0,
+        };
+
+        // Non-PointerDelta packets return None.
+        let non_delta = FastInputPacket {
+            op: FastInputOp::PointerMove as u8,
+            flags: 0,
+            aux: 1,
+            f0: 0.5,
+            f1: 0.5,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        assert_eq!(tracker.resolve(&non_delta), None);
+
+        // First cumulative packet establishes baseline and uses incremental (f0, f1).
+        let p1 = make(65534, 10.0, -4.0, 100.0, -40.0, true);
+        assert_eq!(tracker.resolve(&p1), Some((10.0, -4.0)));
+        assert_eq!(tracker.last_seq(), Some(65534));
+
+        // Packet 65535 (dx=7.5, dy=2.5 -> cum=(107.5, -37.5)) is dropped;
+        // Packet 1 (wrapped past 0! dx=2.5, dy=1.5 -> cum=(110.0, -36.0)) recovers BOTH drops!
+        let p_wrap = make(1, 2.5, 1.5, 110.0, -36.0, true);
+        assert_eq!(tracker.resolve(&p_wrap), Some((10.0, 4.0)));
+        assert_eq!(tracker.last_seq(), Some(1));
+
+        // Out-of-order delayed packet 65535 and duplicate packet 1 are strictly rejected.
+        let p_stale = make(65535, 7.5, 2.5, 107.5, -37.5, true);
+        assert_eq!(tracker.resolve(&p_stale), None);
+        assert_eq!(tracker.resolve(&p_wrap), None);
+        assert_eq!(tracker.last_seq(), Some(1));
+
+        // Reset/reconnect does NOT teleport from prior cumulative totals.
+        tracker.reset();
+        assert_eq!(tracker.last_seq(), None);
+        let p_after_reset = make(2, 3.0, -2.0, 5000.0, -3000.0, false);
+        assert_eq!(tracker.resolve(&p_after_reset), Some((3.0, -2.0)));
+
+        // Legacy non-cumulative packet falls back cleanly to (f0, f1) and clears cumulative baseline.
+        let legacy = FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: 0,
+            aux: 0,
+            f0: -6.5,
+            f1: 9.25,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        assert_eq!(tracker.resolve(&legacy), Some((-6.5, 9.25)));
+        assert_eq!(tracker.last_seq(), None);
     }
 }

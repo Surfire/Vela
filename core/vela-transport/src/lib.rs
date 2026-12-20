@@ -31,7 +31,8 @@ use vela_protocol::{
     AssetFrameHeader, AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage,
     CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp,
     FastInputPacket, FileStreamHeader, GAMEPAD_FLAG_GEN_MASK, GAMEPAD_FLAG_RELIABLE_EDGE,
-    GAMEPAD_FLAG_SLOT_MASK, GAMEPAD_MAX_SLOTS, MAX_CONTROL_MSG_BYTES, QUIC_RFC9000_MIN_UDP_PAYLOAD,
+    GAMEPAD_FLAG_SLOT_MASK, GAMEPAD_MAX_SLOTS, MAX_CONTROL_MSG_BYTES,
+    POINTER_DELTA_FLAG_CUMULATIVE, PointerDeltaCumTracker, QUIC_RFC9000_MIN_UDP_PAYLOAD,
     RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES, RTC_PROTOCOL_VERSION,
     RtcCapabilitiesHeader, StillFrameHeader, UniStreamKind, VideoFeedbackDatagram,
     VideoFrameHeader, decode_control, decode_gamepad_gen, encode_control, encode_gamepad_gen,
@@ -545,45 +546,20 @@ impl QuicConn {
 
     fn path_identity(&self, is_usb_bridge: bool, observed_rtt: Option<Duration>) -> PathIdentity {
         if is_usb_bridge {
-            let addr = self.remote_address();
+            let addr = normalize_mapped_v4(self.remote_address());
             return PathIdentity {
                 kind: TransportPathKind::UsbBridge,
                 is_usb_bridge: true,
                 is_p2p: false,
                 is_direct_ip: true,
-                opaque_key: hash_path_key(1, &addr.to_string()),
+                opaque_key: hash_path_key(1, &addr.ip().to_string()),
             };
         }
         let lan_rtt_confirmed =
             observed_rtt.is_some_and(|d| !d.is_zero() && d < Duration::from_millis(15));
         match self {
             Self::Direct { conn, .. } => {
-                let addr = normalize_mapped_v4(conn.remote_address());
-                let ip = addr.ip();
-                let kind = if ip.is_loopback() {
-                    if lan_rtt_confirmed {
-                        TransportPathKind::LanDirect
-                    } else {
-                        TransportPathKind::Unknown
-                    }
-                } else if is_private_lan_ip(ip) {
-                    if lan_rtt_confirmed {
-                        TransportPathKind::LanDirect
-                    } else if observed_rtt.is_some() {
-                        TransportPathKind::WanDirect
-                    } else {
-                        TransportPathKind::Unknown
-                    }
-                } else {
-                    TransportPathKind::WanDirect
-                };
-                PathIdentity {
-                    kind,
-                    is_usb_bridge: false,
-                    is_p2p: false,
-                    is_direct_ip: true,
-                    opaque_key: hash_path_key(2, &addr.to_string()),
-                }
+                path_identity_for_direct_socket(conn.remote_address(), observed_rtt)
             }
             Self::P2p { conn, .. } => {
                 let paths = conn.paths();
@@ -593,20 +569,7 @@ impl QuicConn {
                     .or_else(|| paths.iter().next());
                 match chosen.map(|p| p.remote_addr().clone()) {
                     Some(iroh::TransportAddr::Ip(raw_addr)) => {
-                        let addr = normalize_mapped_v4(raw_addr);
-                        let ip = addr.ip();
-                        let kind = if is_private_lan_ip(ip) && lan_rtt_confirmed {
-                            TransportPathKind::LanDirect
-                        } else {
-                            TransportPathKind::WanDirect
-                        };
-                        PathIdentity {
-                            kind,
-                            is_usb_bridge: false,
-                            is_p2p: true,
-                            is_direct_ip: true,
-                            opaque_key: hash_path_key(3, &addr.to_string()),
-                        }
+                        path_identity_for_p2p_ip(raw_addr, lan_rtt_confirmed)
                     }
                     Some(iroh::TransportAddr::Relay(url)) => PathIdentity {
                         kind: TransportPathKind::Relay,
@@ -852,6 +815,61 @@ fn normalize_mapped_v4(addr: SocketAddr) -> SocketAddr {
             }
         }
         other => other,
+    }
+}
+
+/// Builds a [`PathIdentity`] for a Direct QUIC UDP peer, hashing ONLY the normalized IP address
+/// (ignoring ephemeral UDP port-only rebinds from cellular CGNAT churn so GCC/pacer/IDR do not reset).
+fn path_identity_for_direct_socket(
+    raw_addr: SocketAddr,
+    observed_rtt: Option<Duration>,
+) -> PathIdentity {
+    let lan_rtt_confirmed =
+        observed_rtt.is_some_and(|d| !d.is_zero() && d < Duration::from_millis(15));
+    let addr = normalize_mapped_v4(raw_addr);
+    let ip = addr.ip();
+    let kind = if ip.is_loopback() {
+        if lan_rtt_confirmed {
+            TransportPathKind::LanDirect
+        } else {
+            TransportPathKind::Unknown
+        }
+    } else if is_private_lan_ip(ip) {
+        if lan_rtt_confirmed {
+            TransportPathKind::LanDirect
+        } else if observed_rtt.is_some() {
+            TransportPathKind::WanDirect
+        } else {
+            TransportPathKind::Unknown
+        }
+    } else {
+        TransportPathKind::WanDirect
+    };
+    PathIdentity {
+        kind,
+        is_usb_bridge: false,
+        is_p2p: false,
+        is_direct_ip: true,
+        opaque_key: hash_path_key(2, &ip.to_string()),
+    }
+}
+
+/// Builds a [`PathIdentity`] for an `iroh` P2P direct IP path, hashing ONLY the normalized IP
+/// address so high-speed rail CGNAT UDP port rebinds never trigger false full BWE/pacer resets.
+fn path_identity_for_p2p_ip(raw_addr: SocketAddr, lan_rtt_confirmed: bool) -> PathIdentity {
+    let addr = normalize_mapped_v4(raw_addr);
+    let ip = addr.ip();
+    let kind = if is_private_lan_ip(ip) && lan_rtt_confirmed {
+        TransportPathKind::LanDirect
+    } else {
+        TransportPathKind::WanDirect
+    };
+    PathIdentity {
+        kind,
+        is_usb_bridge: false,
+        is_p2p: true,
+        is_direct_ip: true,
+        opaque_key: hash_path_key(3, &ip.to_string()),
     }
 }
 
@@ -3609,6 +3627,7 @@ impl LastGamepadWireState {
 struct FastInputRxState {
     rx: mpsc::Receiver<(FastInputPacket, bool)>,
     gamepad_reliable_gen: [Option<u8>; GAMEPAD_MAX_SLOTS as usize],
+    pointer_delta_tracker: PointerDeltaCumTracker,
 }
 
 /// Active bidirectional QUIC session (shared symmetric API for Mac Host and Android Client,
@@ -4308,6 +4327,7 @@ impl VelaSession {
             fast_input_rx: Mutex::new(FastInputRxState {
                 rx: fast_input_rx,
                 gamepad_reliable_gen: [None; GAMEPAD_MAX_SLOTS as usize],
+                pointer_delta_tracker: PointerDeltaCumTracker::new(),
             }),
             cursor_rx: Mutex::new(cursor_rx),
             asset_rx: Mutex::new(asset_rx),
@@ -4622,6 +4642,24 @@ impl VelaSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .target_caps()
+    }
+
+    /// Reports the active host audio wire bitrate in kbps (e.g. `96` for Opus, `1650` for PCM16,
+    /// `0` when muted) so the unified rate controller deducts it accurately across the full video
+    /// target bitrate range.
+    pub fn set_audio_bitrate_kbps(&self, kbps: u32) {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_audio_bitrate_kbps(kbps);
+    }
+
+    /// Returns the currently accounted audio wire bitrate in kbps.
+    pub fn audio_bitrate_kbps(&self) -> u32 {
+        self.rtc_sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audio_bitrate_kbps()
     }
 
     /// Feeds a periodic QUIC stats sample into the unified rate controller.
@@ -5435,18 +5473,18 @@ impl VelaSession {
     }
 
     /// Sends a fixed 24-byte `FastInputPacket`:
-    /// - Idempotent high-rate `PointerMove` (absolute), steady-state `Stylus` motion, and
-    ///   steady-button analog `GamepadState` motion use sequence-numbered QUIC unreliable datagrams
-    ///   when supported by the peer (zero head-of-line blocking at 120Hz+), falling back gracefully
-    ///   to the reliable `0x05` uni-stream.
-    /// - Cumulative `PointerDelta` (relative trackpad/mouse motion), stylus contact/button flag
-    ///   transitions, `Scroll` events, and `GamepadState` button-mask transitions or
-    ///   `GAMEPAD_FLAG_RELIABLE_EDGE` packets stay on the reliable `0x05` uni-stream so relative
-    ///   motion is never silently dropped under packet loss or reordering (which would permanently
-    ///   desync local cursor prediction from the host OS cursor) and button/contact edges are intact.
+    /// - Idempotent high-rate `PointerMove` (absolute), cumulative `PointerDelta` carrying
+    ///   `POINTER_DELTA_FLAG_CUMULATIVE` (zero-HOL loss-recovering relative mouse/trackpad motion),
+    ///   steady-state `Stylus` motion, and steady-button analog `GamepadState` motion use
+    ///   sequence-numbered QUIC unreliable datagrams (`0x15`) when supported by the peer, falling
+    ///   back gracefully to the reliable `0x05` uni-stream when datagrams are disabled.
+    /// - Legacy non-cumulative `PointerDelta`, stylus contact/button flag transitions, `Scroll`
+    ///   events, and `GamepadState` button-mask transitions or `GAMEPAD_FLAG_RELIABLE_EDGE`
+    ///   packets stay on the reliable `0x05` uni-stream.
     pub async fn send_fast_input(&self, mut pkt: FastInputPacket) -> Result<(), TransportError> {
         let use_datagram = match pkt.op_kind() {
             Ok(FastInputOp::PointerMove) => true,
+            Ok(FastInputOp::PointerDelta) => (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) != 0,
             Ok(FastInputOp::Stylus) => {
                 let mut guard = self
                     .last_stylus_flags
@@ -5560,7 +5598,8 @@ impl VelaSession {
     ///
     /// Enforces cross-channel gamepad generation fencing so a delayed unreliable `0x15` non-zero
     /// stick datagram arriving after a newer reliable `0x05` release-to-zero edge is strictly
-    /// dropped, and strips the transport generation header bits before returning to callers.
+    /// dropped, and resolves lossless gap-recovered `(dx, dy)` for cumulative `PointerDelta`
+    /// datagrams (updating `f0, f1` while preserving `flags, aux, f2, f3` idempotently).
     pub async fn recv_fast_input(&self) -> Result<FastInputPacket, TransportError> {
         let mut guard = self.fast_input_rx.lock().await;
         loop {
@@ -5578,6 +5617,12 @@ impl VelaSession {
                     continue;
                 }
                 pkt.flags &= !GAMEPAD_FLAG_GEN_MASK;
+            } else if matches!(pkt.op_kind(), Ok(FastInputOp::PointerDelta)) {
+                let Some((dx, dy)) = guard.pointer_delta_tracker.resolve(&pkt) else {
+                    continue;
+                };
+                pkt.f0 = dx;
+                pkt.f1 = dy;
             }
             return Ok(pkt);
         }
@@ -10112,6 +10157,142 @@ mod tests {
 
         client.close();
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cumulative_pointer_delta_uses_datagram_and_recovers_10pct_loss_and_reorder() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let (ack_tx, mut ack_rx) = mpsc::channel::<FastInputPacket>(64);
+        let server_task = tokio::spawn(async move {
+            let session = server.accept().await.expect("accept session");
+            let _ = session.recv_control().await.expect("initial ping");
+            while let Ok(pkt) = session.recv_fast_input().await {
+                let _ = ack_tx.send(pkt).await;
+            }
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("client connect");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 103 })
+            .await
+            .unwrap();
+        let dgram_seq = || {
+            *client
+                .fast_input_dgram_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        let base_seq = dgram_seq();
+
+        // 1. Cumulative PointerDelta routes over zero-HOL QUIC datagram 0x15!
+        let mut cum_x = 0.0f64;
+        let mut cum_y = 0.0f64;
+        let mut expected_total_x = 0.0f64;
+        let mut expected_total_y = 0.0f64;
+        let mut wire_packets = Vec::new();
+        for i in 1..=20u16 {
+            let dx = (i as f32) * 1.5 - 5.0;
+            let dy = -(i as f32) * 0.75 + 2.0;
+            cum_x += f64::from(dx);
+            cum_y += f64::from(dy);
+            expected_total_x += f64::from(dx);
+            expected_total_y += f64::from(dy);
+            wire_packets.push(FastInputPacket {
+                op: FastInputOp::PointerDelta as u8,
+                flags: POINTER_DELTA_FLAG_CUMULATIVE
+                    | vela_protocol::POINTER_DELTA_FLAG_RAW_RELATIVE,
+                aux: i,
+                f0: dx,
+                f1: dy,
+                f2: cum_x as f32,
+                f3: cum_y as f32,
+                f4: 0.0,
+            });
+        }
+
+        client.send_fast_input(wire_packets[0]).await.unwrap();
+        assert_eq!(
+            dgram_seq(),
+            base_seq + 1,
+            "cumulative PointerDelta must route over unreliable FastInputDatagram 0x15"
+        );
+        // Simulate >10% packet loss + out-of-order delivery across remaining packets.
+        let mut delivered_indices = vec![2usize, 3, 5, 4, 7, 8, 10, 12, 11, 14, 16, 17, 19];
+        for &idx in &delivered_indices {
+            client.send_fast_input(wire_packets[idx]).await.unwrap();
+        }
+        assert_eq!(dgram_seq(), base_seq + 1 + delivered_indices.len() as u32);
+
+        // Server receives monotonic packets whose resolved (f0, f1) AND PointerDeltaCumTracker
+        // sums both equal exact 100% net displacement despite dropped + reordered packets!
+        let mut rx_sum_x = 0.0f64;
+        let mut rx_sum_y = 0.0f64;
+        let mut peer_tracker = PointerDeltaCumTracker::new();
+        let mut peer_sum_x = 0.0f64;
+        let mut peer_sum_y = 0.0f64;
+        delivered_indices.retain(|&idx| idx != 4 && idx != 11);
+        let expected_rx_count = 1 + delivered_indices.len();
+        for _ in 0..expected_rx_count {
+            let pkt = tokio::time::timeout(Duration::from_secs(2), ack_rx.recv())
+                .await
+                .expect("receive cumulative PointerDelta")
+                .expect("channel open");
+            assert_eq!(
+                pkt.flags,
+                POINTER_DELTA_FLAG_CUMULATIVE | vela_protocol::POINTER_DELTA_FLAG_RAW_RELATIVE
+            );
+            rx_sum_x += f64::from(pkt.f0);
+            rx_sum_y += f64::from(pkt.f1);
+            let (pdx, pdy) = peer_tracker
+                .resolve(&pkt)
+                .expect("downstream tracker must stay idempotent");
+            assert!((pdx - pkt.f0).abs() < 1e-4);
+            assert!((pdy - pkt.f1).abs() < 1e-4);
+            peer_sum_x += f64::from(pdx);
+            peer_sum_y += f64::from(pdy);
+        }
+        assert!(
+            (rx_sum_x - expected_total_x).abs() < 1e-3
+                && (rx_sum_y - expected_total_y).abs() < 1e-3,
+            "net displacement must recover 100% across drops+reorder: got ({rx_sum_x}, {rx_sum_y}), expected ({expected_total_x}, {expected_total_y})"
+        );
+        assert!(
+            (peer_sum_x - expected_total_x).abs() < 1e-3
+                && (peer_sum_y - expected_total_y).abs() < 1e-3
+        );
+
+        client.close();
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn path_identity_ignores_same_ip_udp_port_rebind_and_detects_ip_switch() {
+        let rtt = Some(Duration::from_millis(36));
+
+        // Direct UDP CGNAT port churn (`:58577` -> `:58578` on same IPv4 or IPv4-mapped IPv6)
+        let d1 = path_identity_for_direct_socket("203.0.113.42:58577".parse().unwrap(), rtt);
+        let d2 = path_identity_for_direct_socket("203.0.113.42:58578".parse().unwrap(), rtt);
+        let d3 =
+            path_identity_for_direct_socket("[::ffff:203.0.113.42]:61234".parse().unwrap(), rtt);
+        assert!(!d2.is_path_switch_from(d1));
+        assert!(!d3.is_path_switch_from(d1));
+
+        // Genuine IP change (e.g. Wi-Fi <-> 5G cell handoff) MUST still be detected as path switch.
+        let d_other_ip =
+            path_identity_for_direct_socket("198.51.100.7:58577".parse().unwrap(), rtt);
+        assert!(d_other_ip.is_path_switch_from(d1));
+
+        // P2P direct IP CGNAT port churn (`:40111` -> `:40999`) MUST NOT reset GCC/pacer/IDR.
+        let p1 = path_identity_for_p2p_ip("203.0.113.42:40111".parse().unwrap(), false);
+        let p2 = path_identity_for_p2p_ip("203.0.113.42:40999".parse().unwrap(), false);
+        let p_other = path_identity_for_p2p_ip("198.51.100.7:40111".parse().unwrap(), false);
+        assert!(!p2.is_path_switch_from(p1));
+        assert!(p_other.is_path_switch_from(p1));
     }
 
     #[tokio::test]

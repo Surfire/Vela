@@ -13,7 +13,7 @@ mod android_aaudio;
 mod android_jni;
 mod android_ndk_codec;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -28,8 +28,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
 use vela_protocol::{
     AssetFrameHeader, AssetKind, AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader,
-    FastInputOp, FastInputPacket, GAMEPAD_FLAG_RELIABLE_EDGE, StillFormat, StillFrameHeader,
-    VideoCodec, VideoFrameHeader, unpack_gamepad_triggers,
+    FastInputOp, FastInputPacket, GAMEPAD_FLAG_RELIABLE_EDGE, POINTER_DELTA_FLAG_CUMULATIVE,
+    POINTER_DELTA_FLAG_RAW_RELATIVE, StillFormat, StillFrameHeader, VideoCodec, VideoFrameHeader,
+    unpack_gamepad_triggers,
 };
 use vela_transport::rtc::VideoTransportMode;
 use vela_transport::{
@@ -41,8 +42,8 @@ use vela_transport::{
 
 /// Reserved capacity at the tail of the 256-slot client `fast_input_tx` channel kept exclusively
 /// for non-coalescable / reliable-edge packets (stick releases to zero, neutral resets, button
-/// transitions, stylus lift, scroll, relative pointer deltas) so high-rate 120Hz motion under
-/// cellular congestion can never starve a release packet.
+/// transitions, stylus lift, scroll) so high-rate 120Hz motion under cellular congestion can never
+/// starve a release packet.
 pub(crate) const FAST_INPUT_RELIABLE_RESERVE: usize = 32;
 
 /// Returns `true` when `pkt` is continuous coalescable motion that may safely shed under severe
@@ -70,11 +71,210 @@ pub(crate) fn is_coalescable_fast_input(pkt: &FastInputPacket) -> bool {
     }
 }
 
-pub(crate) fn enqueue_fast_input(tx: &mpsc::Sender<FastInputPacket>, pkt: FastInputPacket) -> bool {
-    if is_coalescable_fast_input(&pkt) && tx.capacity() <= FAST_INPUT_RELIABLE_RESERVE {
-        return false;
+struct FastInputQueueInner {
+    queue: VecDeque<FastInputPacket>,
+    overflow_pointer_delta: Option<FastInputPacket>,
+    capacity: usize,
+    sender_closed: bool,
+    receiver_closed: bool,
+    pointer_delta_cum_x: f64,
+    pointer_delta_cum_y: f64,
+    pointer_delta_seq: u16,
+    last_pointer_delta_seq: Option<u16>,
+}
+
+struct FastInputQueueShared {
+    inner: Mutex<FastInputQueueInner>,
+    notify: Notify,
+}
+
+/// Client-side fast-input sender with:
+/// - Automatic monotonic cumulative `(cum_dx, cum_dy)` + `POINTER_DELTA_FLAG_CUMULATIVE` stamping
+///   on every `FastInputOp::PointerDelta` (preserving caller's `POINTER_DELTA_FLAG_RAW_RELATIVE`
+///   and strictly advancing `aux` / `input_echo_seq`).
+/// - Lossless `PointerDelta` coalescing when the queue reaches the reliable-edge reserve boundary,
+///   returning `true` so callers never drop displacement or fall back to Stream 0 JSON!
+/// - Reserved [`FAST_INPUT_RELIABLE_RESERVE`] slots protected for reliable button/stick-release edges.
+pub(crate) struct FastInputSender {
+    shared: Arc<FastInputQueueShared>,
+}
+
+pub(crate) struct FastInputReceiver {
+    shared: Arc<FastInputQueueShared>,
+}
+
+pub(crate) fn fast_input_channel(capacity: usize) -> (FastInputSender, FastInputReceiver) {
+    let cap = capacity.max(FAST_INPUT_RELIABLE_RESERVE + 1);
+    let shared = Arc::new(FastInputQueueShared {
+        inner: Mutex::new(FastInputQueueInner {
+            queue: VecDeque::with_capacity(cap.min(256)),
+            overflow_pointer_delta: None,
+            capacity: cap,
+            sender_closed: false,
+            receiver_closed: false,
+            pointer_delta_cum_x: 0.0,
+            pointer_delta_cum_y: 0.0,
+            pointer_delta_seq: 0,
+            last_pointer_delta_seq: None,
+        }),
+        notify: Notify::new(),
+    });
+    (
+        FastInputSender {
+            shared: shared.clone(),
+        },
+        FastInputReceiver { shared },
+    )
+}
+
+impl FastInputSender {
+    fn next_pointer_delta_seq(inner: &mut FastInputQueueInner, caller_aux: u16) -> u16 {
+        let seq = if caller_aux != 0 && inner.last_pointer_delta_seq != Some(caller_aux) {
+            inner.pointer_delta_seq = caller_aux;
+            caller_aux
+        } else {
+            let mut next = inner.pointer_delta_seq.wrapping_add(1);
+            if next == 0 {
+                next = 1;
+            }
+            inner.pointer_delta_seq = next;
+            next
+        };
+        inner.last_pointer_delta_seq = Some(seq);
+        seq
     }
-    tx.try_send(pkt).is_ok()
+
+    fn coalesce_pointer_delta(dst: &mut FastInputPacket, incoming: &FastInputPacket) {
+        dst.f0 += incoming.f0;
+        dst.f1 += incoming.f1;
+        dst.f2 = incoming.f2;
+        dst.f3 = incoming.f3;
+        dst.aux = incoming.aux;
+        dst.flags = incoming.flags;
+    }
+
+    pub(crate) fn enqueue(&self, mut pkt: FastInputPacket) -> bool {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.receiver_closed {
+            return false;
+        }
+        let coalescable_limit = inner.capacity.saturating_sub(FAST_INPUT_RELIABLE_RESERVE);
+
+        // Flush any previously overflow-coalesced PointerDelta into FIFO order as soon as space opens.
+        if inner.queue.len() < coalescable_limit
+            && let Some(pending) = inner.overflow_pointer_delta.take()
+        {
+            inner.queue.push_back(pending);
+        }
+
+        if pkt.op == FastInputOp::PointerDelta as u8 {
+            let dx = if pkt.f0.is_finite() { pkt.f0 } else { 0.0 };
+            let dy = if pkt.f1.is_finite() { pkt.f1 } else { 0.0 };
+            inner.pointer_delta_cum_x += f64::from(dx);
+            inner.pointer_delta_cum_y += f64::from(dy);
+            let seq = Self::next_pointer_delta_seq(&mut inner, pkt.aux);
+            pkt.flags = (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
+                | POINTER_DELTA_FLAG_CUMULATIVE
+                | (pkt.flags & !(POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE));
+            pkt.aux = seq;
+            pkt.f0 = dx;
+            pkt.f1 = dy;
+            pkt.f2 = inner.pointer_delta_cum_x as f32;
+            pkt.f3 = inner.pointer_delta_cum_y as f32;
+
+            // If an overflow PointerDelta is still pending, coalesce directly into it so
+            // PointerDelta sequence numbers stay strictly monotonic.
+            if let Some(ref mut pending) = inner.overflow_pointer_delta {
+                Self::coalesce_pointer_delta(pending, &pkt);
+                drop(inner);
+                self.shared.notify.notify_one();
+                return true;
+            }
+
+            if inner.queue.len() < coalescable_limit {
+                inner.queue.push_back(pkt);
+            } else if let Some(last_pd) = inner.queue.iter_mut().rev().find(|q| {
+                q.op == FastInputOp::PointerDelta as u8
+                    && (q.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
+                        == (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
+            }) {
+                Self::coalesce_pointer_delta(last_pd, &pkt);
+            } else {
+                inner.overflow_pointer_delta = Some(pkt);
+            }
+            drop(inner);
+            self.shared.notify.notify_one();
+            return true;
+        }
+
+        if is_coalescable_fast_input(&pkt) && inner.queue.len() >= coalescable_limit {
+            return false;
+        }
+        if inner.queue.len() >= inner.capacity {
+            return false;
+        }
+        inner.queue.push_back(pkt);
+        drop(inner);
+        self.shared.notify.notify_one();
+        true
+    }
+}
+
+impl Drop for FastInputSender {
+    fn drop(&mut self) {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sender_closed = true;
+        drop(inner);
+        self.shared.notify.notify_waiters();
+    }
+}
+
+impl FastInputReceiver {
+    fn pop_locked(inner: &mut FastInputQueueInner) -> Option<FastInputPacket> {
+        if let Some(pkt) = inner.queue.pop_front() {
+            let coalescable_limit = inner.capacity.saturating_sub(FAST_INPUT_RELIABLE_RESERVE);
+            if inner.queue.len() < coalescable_limit
+                && let Some(pending) = inner.overflow_pointer_delta.take()
+            {
+                inner.queue.push_back(pending);
+            }
+            return Some(pkt);
+        }
+        inner.overflow_pointer_delta.take()
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<FastInputPacket> {
+        loop {
+            let notified = self.shared.notify.notified();
+            {
+                let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pkt) = Self::pop_locked(&mut inner) {
+                    return Some(pkt);
+                }
+                if inner.sender_closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_recv(&mut self) -> Option<FastInputPacket> {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::pop_locked(&mut inner)
+    }
+}
+
+impl Drop for FastInputReceiver {
+    fn drop(&mut self) {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.receiver_closed = true;
+    }
+}
+
+pub(crate) fn enqueue_fast_input(tx: &FastInputSender, pkt: FastInputPacket) -> bool {
+    tx.enqueue(pkt)
 }
 
 /// Maps an FFI/JNI integer USB transport mode code to [`UsbTransportPriority`]:
@@ -2363,7 +2563,7 @@ struct VelaClientInner {
     rt: SafeRuntime,
     session: Arc<VelaSession>,
     control_tx: mpsc::Sender<ControlMessage>,
-    fast_input_tx: mpsc::Sender<FastInputPacket>,
+    fast_input_tx: FastInputSender,
     client_audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
     asset_tx: mpsc::Sender<(AssetFrameHeader, Bytes)>,
     barrier: Arc<CallbackBarrier>,
@@ -2520,7 +2720,7 @@ pub unsafe extern "C" fn vela_client_connect(
 
         // Strictly ordered bounded FIFO sender pumps (zero per-message `rt.spawn`).
         let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(256);
-        let (fast_input_tx, mut fast_input_rx) = mpsc::channel::<FastInputPacket>(256);
+        let (fast_input_tx, mut fast_input_rx) = fast_input_channel(256);
         let (client_audio_tx, mut client_audio_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(64);
         let (asset_tx, mut asset_rx) = mpsc::channel::<(AssetFrameHeader, Bytes)>(16);
 
@@ -6074,7 +6274,7 @@ mod tests {
 
     #[test]
     fn enqueue_fast_input_reserves_capacity_for_reliable_stick_release_under_drag_flood() {
-        let (tx, mut rx) = mpsc::channel::<FastInputPacket>(256);
+        let (tx, mut rx) = fast_input_channel(256);
         let drag = vela_protocol::GamepadState {
             slot: 0,
             buttons: 0,
@@ -6122,12 +6322,84 @@ mod tests {
         );
 
         let mut drained = Vec::new();
-        while let Ok(p) = rx.try_recv() {
+        while let Some(p) = rx.try_recv() {
             drained.push(p);
         }
         assert_eq!(drained.len(), accepted_drags + 2);
         assert_eq!(drained[drained.len() - 2], reliable_release);
         assert_eq!(drained[drained.len() - 1], neutral_without_flag);
+    }
+
+    #[test]
+    fn fast_input_pointer_delta_stamps_cumulative_and_coalesces_when_full() {
+        let (tx, mut rx) = fast_input_channel(256);
+        let mut expected_dx = 0.0f64;
+        let mut expected_dy = 0.0f64;
+
+        // Enqueue 400 PointerDelta packets (> 256 queue capacity!) without draining:
+        // every single call MUST succeed (never failing / falling back to Stream 0),
+        // stamp POINTER_DELTA_FLAG_CUMULATIVE while preserving RAW_RELATIVE, and coalesce
+        // pending displacement without losing a single pixel or touching reliable reserve!
+        for i in 1..=400u32 {
+            let dx = 1.25f32;
+            let dy = -0.5f32;
+            expected_dx += f64::from(dx);
+            expected_dy += f64::from(dy);
+            let pkt = FastInputPacket {
+                op: FastInputOp::PointerDelta as u8,
+                flags: POINTER_DELTA_FLAG_RAW_RELATIVE,
+                aux: 0,
+                f0: dx,
+                f1: dy,
+                f2: 0.0,
+                f3: 0.0,
+                f4: 0.0,
+            };
+            assert!(
+                enqueue_fast_input(&tx, pkt),
+                "PointerDelta #{i} must coalesce and return true when queue is full"
+            );
+        }
+
+        // Reliable gamepad release edge MUST still fit in the reserved tail slots!
+        let reliable_release = vela_protocol::GamepadState::default().to_fast_packet(true);
+        assert!(enqueue_fast_input(&tx, reliable_release));
+
+        let mut drained = Vec::new();
+        while let Some(p) = rx.try_recv() {
+            drained.push(p);
+        }
+        assert_eq!(drained.last().copied(), Some(reliable_release));
+
+        let mut tracker = vela_protocol::PointerDeltaCumTracker::new();
+        let mut sum_inc_x = 0.0f64;
+        let mut sum_inc_y = 0.0f64;
+        let mut sum_tracked_x = 0.0f64;
+        let mut sum_tracked_y = 0.0f64;
+        let mut prev_seq = 0u16;
+        for p in drained
+            .iter()
+            .filter(|p| p.op == FastInputOp::PointerDelta as u8)
+        {
+            assert_eq!(
+                p.flags,
+                POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE
+            );
+            assert_ne!(p.aux, 0);
+            assert!(p.aux > prev_seq);
+            prev_seq = p.aux;
+            sum_inc_x += f64::from(p.f0);
+            sum_inc_y += f64::from(p.f1);
+            let (tdx, tdy) = tracker
+                .resolve(p)
+                .expect("strictly monotonic cumulative seq");
+            sum_tracked_x += f64::from(tdx);
+            sum_tracked_y += f64::from(tdy);
+        }
+        assert!((sum_inc_x - expected_dx).abs() < 1e-3);
+        assert!((sum_inc_y - expected_dy).abs() < 1e-3);
+        assert!((sum_tracked_x - expected_dx).abs() < 1e-3);
+        assert!((sum_tracked_y - expected_dy).abs() < 1e-3);
     }
 
     #[test]
@@ -6849,8 +7121,8 @@ mod tests {
             .latest_rtc_abr_action()
             .expect("GCC ABR 3.0 must produce a live action after 0x18 feedback");
         assert!(
-            gcc_action.target_bitrate_kbps >= 12_000,
-            "GCC ABR 3.0 on clean loopback must stay high, got {gcc_action:?}"
+            gcc_action.target_bitrate_kbps >= 12_000 - vela_transport::STARTUP_AUDIO_RESERVE_KBPS,
+            "GCC ABR 3.0 on clean loopback must stay high (accounting for default 96 kbps audio reserve), got {gcc_action:?}"
         );
 
         // 2. Deliberately inject poisonous StreamPerFrame samples into `on_stream_abr_sample`
@@ -6915,9 +7187,9 @@ mod tests {
             "expected VELA_EVENT_ABR_UPDATE emitted from GCC ABR 3.0 in VelaRtc mode"
         );
         assert!(
-            updates
-                .iter()
-                .all(|&(kbps, fps)| kbps >= 12_000 && fps >= 60),
+            updates.iter().all(|&(kbps, fps)| {
+                kbps >= 12_000 - vela_transport::STARTUP_AUDIO_RESERVE_KBPS && fps >= 60
+            }),
             "legacy ABR 2.5 (poisoned to 2_000 kbps / 30 fps) must NEVER clobber GCC in VelaRtc mode: updates={updates:?}"
         );
         assert_eq!(

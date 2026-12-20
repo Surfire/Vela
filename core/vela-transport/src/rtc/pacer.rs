@@ -27,8 +27,14 @@ pub const PACER_CONSTRAINED_RATE_MULTIPLIER: f64 = 1.08;
 pub const PACER_CONSTRAINED_LOW_KBPS: u32 = 10_000;
 pub const PACER_CONSTRAINED_THRESHOLD_KBPS: u32 = 12_000;
 pub const PACER_UNCONSTRAINED_HIGH_KBPS: u32 = 18_000;
-/// Minimum target bitrate fed into the pacer (`1_600 kbps`).
-pub const PACER_MIN_BITRATE_KBPS: u32 = 1_600;
+/// Minimum target bitrate fed into the pacer (`800 kbps`) so `pacer_drain_cap` actually drains
+/// when `acked_receive_kbps < 2 Mbps`.
+pub const PACER_MIN_BITRATE_KBPS: u32 = 800;
+/// Hard floor for pacing rate in bps (`800_000 bps`).
+pub const PACER_MIN_PACING_RATE_BPS: u64 = 800_000;
+/// Maximum share of wire pacing budget allocated to urgent NACK retransmits (`35%`), preventing
+/// congestion retransmit storms from multiplying total wire send rate.
+pub const PACER_RETRANSMIT_MAX_SHARE: f64 = 0.35;
 
 /// Smooth, monotonic pacing headroom multiplier:
 /// - `<= 10 Mbps`: `1.08x` (constrained WAN/5G/policer safety)
@@ -89,6 +95,7 @@ pub struct FramePacer {
     latest_gop_id: Option<u32>,
     min_retransmit_gop_id: Option<u32>,
     dropped_overflow_shards: u64,
+    overflow_needs_idr: bool,
 }
 
 impl FramePacer {
@@ -105,6 +112,7 @@ impl FramePacer {
             latest_gop_id: None,
             min_retransmit_gop_id: None,
             dropped_overflow_shards: 0,
+            overflow_needs_idr: false,
         };
         pacer.set_target_bitrate_kbps(initial_target_bitrate_kbps);
         pacer.tokens_bytes = pacer.max_burst_bytes();
@@ -115,7 +123,7 @@ impl FramePacer {
         let clamped = bitrate_kbps.max(PACER_MIN_BITRATE_KBPS);
         let mult = effective_rate_multiplier(clamped);
         self.pacing_rate_bps =
-            (((f64::from(clamped) * 1000.0) * mult).round() as u64).max(2_000_000);
+            (((f64::from(clamped) * 1000.0) * mult).round() as u64).max(PACER_MIN_PACING_RATE_BPS);
         self.tokens_bytes = self.tokens_bytes.min(self.max_burst_bytes());
     }
 
@@ -156,6 +164,30 @@ impl FramePacer {
         self.dropped_overflow_shards
     }
 
+    /// Returns `true` if a `normal_queue` overflow fenced an obsolete GOP and requires a fresh IDR.
+    pub fn needs_idr(&self) -> bool {
+        self.overflow_needs_idr
+    }
+
+    /// Consumes and returns whether a `normal_queue` GOP-fenced overflow requires an immediate IDR.
+    pub fn take_needs_idr(&mut self) -> bool {
+        std::mem::take(&mut self.overflow_needs_idr)
+    }
+
+    /// Returns `true` iff any shard of a keyframe belonging to `gop_id` is still queued in `normal_queue`.
+    pub fn has_pending_keyframe_for_gop(&self, gop_id: u32) -> bool {
+        self.normal_queue
+            .iter()
+            .any(|q| q.shard.header.gop_id == gop_id && q.shard.header.is_keyframe())
+    }
+
+    /// Returns `true` iff the front of `normal_queue` is currently draining a keyframe for `gop_id`.
+    pub fn is_draining_keyframe_for_gop(&self, gop_id: u32) -> bool {
+        self.normal_queue
+            .front()
+            .is_some_and(|q| q.shard.header.gop_id == gop_id && q.shard.header.is_keyframe())
+    }
+
     pub fn enqueue_frame(&mut self, shards: Vec<PreparedShard>, now: Instant) {
         self.enqueue_frame_with_policy(shards, now, true);
     }
@@ -173,8 +205,9 @@ impl FramePacer {
         let gop_id = first.header.gop_id;
         let is_keyframe = first.header.is_keyframe();
         let is_disposable = first.header.is_disposable();
-        if is_keyframe && self.latest_gop_id.is_none_or(|latest| gop_id > latest) {
+        if is_keyframe && self.latest_gop_id.is_none_or(|latest| gop_id >= latest) {
             self.latest_gop_id = Some(gop_id);
+            self.overflow_needs_idr = false;
             if drop_obsolete_gop {
                 self.drop_obsolete_gop(gop_id);
             } else {
@@ -207,6 +240,13 @@ impl FramePacer {
             .min(now + Duration::from_millis(8));
 
         for (idx, shard) in shards.into_iter().enumerate() {
+            if self
+                .latest_gop_id
+                .is_some_and(|latest| shard.header.gop_id < latest)
+            {
+                self.dropped_overflow_shards = self.dropped_overflow_shards.saturating_add(1);
+                continue;
+            }
             let wire_bytes = Self::shard_wire_bytes(&shard);
             let release_at = if space_tiny_fec && idx > 0 {
                 base_time + PACER_FEC_MIN_SHARD_SPACING.saturating_mul(idx as u32)
@@ -259,6 +299,7 @@ impl FramePacer {
         self.in_progress_normal_frame = None;
         self.latest_gop_id = None;
         self.min_retransmit_gop_id = None;
+        self.overflow_needs_idr = false;
         self.last_refill = now;
         self.tokens_bytes = self.max_burst_bytes();
         self.retransmit_tokens_bytes = PACER_RETRANSMIT_MAX_BURST_BYTES;
@@ -269,18 +310,19 @@ impl FramePacer {
 
         if let Some(front) = self.urgent_queue.front() {
             let needed = front.wire_bytes as f64;
-            if self.retransmit_tokens_bytes + TOKEN_EPSILON >= needed {
+            // Gate urgent NACK retransmits strictly on BOTH their <=35% retransmit share bucket
+            // AND the shared wire token bucket so retransmits can never multiply total wire rate.
+            if self.retransmit_tokens_bytes + TOKEN_EPSILON >= needed
+                && self.tokens_bytes + TOKEN_EPSILON >= needed
+            {
                 let item = self.urgent_queue.pop_front()?;
                 self.retransmit_tokens_bytes = (self.retransmit_tokens_bytes - needed).max(0.0);
-                // Share the wire budget so urgent NACK retransmits never double wire send rate
-                // on top of normal frames into a finite policer/TUN queue.
                 self.tokens_bytes = (self.tokens_bytes - needed).max(0.0);
                 return Some(PacedItem {
                     shard: item.shard,
                     is_retransmit: true,
                 });
             }
-            return None;
         }
 
         let front = self.normal_queue.front()?;
@@ -306,24 +348,41 @@ impl FramePacer {
     }
 
     pub fn next_send_deadline(&self) -> Option<Instant> {
-        if let Some(front) = self.urgent_queue.front() {
+        let urgent_dl = self.urgent_queue.front().map(|front| {
             let needed = front.wire_bytes as f64;
-            if self.retransmit_tokens_bytes + TOKEN_EPSILON >= needed {
-                return Some(self.last_refill);
-            }
-            let deficit = needed - self.retransmit_tokens_bytes;
-            let wait = Self::ceil_wait_duration(deficit, self.retransmit_bytes_per_sec());
-            return Some(self.last_refill + wait);
-        }
+            let wait_rtx = if self.retransmit_tokens_bytes + TOKEN_EPSILON >= needed {
+                Duration::ZERO
+            } else {
+                Self::ceil_wait_duration(
+                    needed - self.retransmit_tokens_bytes,
+                    self.retransmit_bytes_per_sec(),
+                )
+            };
+            let wait_wire = if self.tokens_bytes + TOKEN_EPSILON >= needed {
+                Duration::ZERO
+            } else {
+                Self::ceil_wait_duration(needed - self.tokens_bytes, self.bytes_per_sec())
+            };
+            self.last_refill + wait_rtx.max(wait_wire)
+        });
 
-        let front = self.normal_queue.front()?;
-        let needed = front.wire_bytes as f64;
-        if self.tokens_bytes + TOKEN_EPSILON >= needed {
-            return Some(front.release_at.max(self.last_refill));
+        let normal_dl = self.normal_queue.front().map(|front| {
+            let needed = front.wire_bytes as f64;
+            if self.tokens_bytes + TOKEN_EPSILON >= needed {
+                front.release_at.max(self.last_refill)
+            } else {
+                let deficit = needed - self.tokens_bytes;
+                let wait = Self::ceil_wait_duration(deficit, self.bytes_per_sec());
+                front.release_at.max(self.last_refill + wait)
+            }
+        });
+
+        match (urgent_dl, normal_dl) {
+            (Some(u), Some(n)) => Some(u.min(n)),
+            (Some(u), None) => Some(u),
+            (None, Some(n)) => Some(n),
+            (None, None) => None,
         }
-        let deficit = needed - self.tokens_bytes;
-        let wait = Self::ceil_wait_duration(deficit, self.bytes_per_sec());
-        Some(front.release_at.max(self.last_refill + wait))
     }
 
     pub fn pending_len(&self) -> usize {
@@ -379,14 +438,21 @@ impl FramePacer {
                     .saturating_add((before - self.normal_queue.len()) as u64);
                 self.recompute_normal_bookkeeping();
             } else if let Some(oldest) = self.normal_queue.front() {
-                let oldest_key = (oldest.shard.header.gop_id, oldest.shard.header.frame_id);
-                let before = self.normal_queue.len();
-                self.normal_queue
-                    .retain(|q| (q.shard.header.gop_id, q.shard.header.frame_id) != oldest_key);
-                self.dropped_overflow_shards = self
-                    .dropped_overflow_shards
-                    .saturating_add((before - self.normal_queue.len()) as u64);
-                self.recompute_normal_bookkeeping();
+                // Hard engineering red line: NEVER silently drop a single mid-GOP reference
+                // P-frame while leaving subsequent dependent P-frames in the same GOP queued.
+                // Fence on `gop_id`, evict the entire obsolete GOP cleanly, and request an IDR.
+                let obsolete_gop = oldest.shard.header.gop_id;
+                let next_gop = obsolete_gop.saturating_add(1);
+                let dropped = self.drop_obsolete_gop(next_gop);
+                self.latest_gop_id =
+                    Some(self.latest_gop_id.map_or(next_gop, |cur| cur.max(next_gop)));
+                self.dropped_overflow_shards =
+                    self.dropped_overflow_shards.saturating_add(dropped as u64);
+                self.overflow_needs_idr = true;
+                if item.shard.header.gop_id < next_gop {
+                    self.dropped_overflow_shards = self.dropped_overflow_shards.saturating_add(1);
+                    return;
+                }
             }
         }
         self.queued_normal_bytes = self.queued_normal_bytes.saturating_add(item.wire_bytes);
@@ -416,7 +482,7 @@ impl FramePacer {
     }
 
     fn retransmit_bytes_per_sec(&self) -> f64 {
-        (self.bytes_per_sec() * 1.25).max(self.bytes_per_sec())
+        (self.bytes_per_sec() * PACER_RETRANSMIT_MAX_SHARE).max(1.0)
     }
 
     fn shard_wire_bytes(shard: &PreparedShard) -> usize {
@@ -634,9 +700,9 @@ mod tests {
     #[test]
     fn tiny_frames_back_to_back_respect_token_bucket_rate() {
         let t0 = Instant::now();
-        // Minimum bitrate: 1_600 kbps -> pacing 2.0 Mbps -> 250,000 B/s; max_burst = 2160 B (2 shards)
+        // Minimum bitrate: 800 kbps -> 800 * 1.08 = 864 kbps pacing -> 108,000 B/s; max_burst = 2160 B (2 shards)
         let mut pacer = FramePacer::new(500, t0);
-        assert_eq!(pacer.pacing_rate_bps(), 2_000_000);
+        assert_eq!(pacer.pacing_rate_bps(), 864_000);
 
         // Enqueue two 2-shard frames (4 shards * 1080 B = 4320 B total)
         pacer.enqueue_frame(make_frame(1, 1, 2, RTC_MAX_SHARD_PAYLOAD_BYTES, false), t0);
@@ -644,13 +710,13 @@ mod tests {
 
         assert!(pacer.poll_ready(t0).is_some());
         assert!(pacer.poll_ready(t0).is_some());
-        // 3rd shard must wait for token refill (~4.32 ms at 250,000 B/s)
+        // 3rd shard must wait for token refill (~10.0 ms at 108,000 B/s)
         assert!(pacer.poll_ready(t0).is_none());
         let dl3 = pacer.next_send_deadline().expect("3rd shard deadline");
         let wait3 = dl3.saturating_duration_since(t0);
         assert!(
-            wait3 >= Duration::from_millis(4) && wait3 <= Duration::from_millis(5),
-            "expected ~4.32ms token wait, got {wait3:?}"
+            wait3 >= Duration::from_millis(9) && wait3 <= Duration::from_millis(11),
+            "expected ~10ms token wait at 864 kbps floor, got {wait3:?}"
         );
         assert!(pacer.poll_ready(dl3).is_some());
         let dl4 = pacer.next_send_deadline().expect("4th shard deadline");
@@ -679,12 +745,105 @@ mod tests {
         pacer.enqueue_retransmit(r1, t0);
         pacer.enqueue_retransmit(r2, t0);
 
-        let p1 = pacer.poll_ready(t0).expect("urgent NACK 1 leaves at once");
-        let p2 = pacer.poll_ready(t0).expect("urgent NACK 2 leaves at once");
+        // Urgent NACKs respect the shared wire token bucket (no 2x burst at t0) yet still jump
+        // ahead of all remaining 94 queued IDR shards on the very next token refills!
+        let dl1 = pacer.next_send_deadline().expect("urgent NACK 1 deadline");
+        let p1 = pacer.poll_ready(dl1).expect("urgent NACK 1 leaves first");
+        let dl2 = pacer.next_send_deadline().expect("urgent NACK 2 deadline");
+        let p2 = pacer.poll_ready(dl2).expect("urgent NACK 2 leaves second");
         assert!(p1.is_retransmit && p1.shard.header.shard_idx == 3);
         assert!(p2.is_retransmit && p2.shard.header.shard_idx == 4);
         assert_eq!(pacer.urgent_len(), 0);
         assert_eq!(pacer.normal_len(), 100 - drained);
+    }
+
+    #[test]
+    fn urgent_retransmits_capped_at_35pct_share_and_total_wire_budget() {
+        let t0 = Instant::now();
+        // 2_000 kbps target -> 2.16 Mbps pacing (270,000 B/s).
+        let mut pacer = FramePacer::new(2_000, t0);
+        // Enqueue 250 normal shards + 200 urgent retransmit shards.
+        pacer.enqueue_frame(
+            make_frame(1, 1, 250, RTC_MAX_SHARD_PAYLOAD_BYTES, false),
+            t0,
+        );
+        for i in 0..200u8 {
+            pacer.enqueue_retransmit(
+                make_shard(1, 0, i % 48, 48, RTC_MAX_SHARD_PAYLOAD_BYTES, false),
+                t0,
+            );
+        }
+
+        let mut now = t0;
+        let window_end = t0 + Duration::from_secs(1);
+        let mut total_bytes = 0usize;
+        let mut rtx_bytes = 0usize;
+        let mut normal_bytes = 0usize;
+        while let Some(dl) = pacer.next_send_deadline() {
+            if dl > window_end {
+                break;
+            }
+            now = dl.max(now);
+            let item = pacer
+                .poll_ready(now)
+                .expect("next_send_deadline must yield an immediately ready shard");
+            let wire = VideoShardHeader::WIRE_LEN + item.shard.payload.len();
+            total_bytes += wire;
+            if item.is_retransmit {
+                rtx_bytes += wire;
+            } else {
+                normal_bytes += wire;
+            }
+        }
+        // Total wire bytes over 1s must stay strictly bounded by ~1.0x pacing rate + initial burst
+        // (270,000 B + 2,160 B burst -> never 3.6x / 7.25 Mbps!).
+        assert!(
+            total_bytes <= 278_000,
+            "total wire bytes over 1s must stay within 2.16 Mbps pacing budget, got {total_bytes}"
+        );
+        // Retransmit bytes must stay <= ~35% of wire budget + 2-datagram initial rtx burst.
+        assert!(
+            rtx_bytes <= 102_000,
+            "urgent NACK retransmits must stay capped <= 35% wire share (~94.5 KB + 2 KB burst), got {rtx_bytes}"
+        );
+        assert!(
+            normal_bytes >= 160_000,
+            "normal frames must never starve while urgent retransmits hit their 35% cap, got {normal_bytes}"
+        );
+    }
+
+    #[test]
+    fn normal_queue_overflow_fences_obsolete_gop_and_flags_needs_idr() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(2_000, t0);
+        assert!(!pacer.needs_idr());
+
+        // Fill normal_queue past PACER_MAX_QUEUE_SHARDS (2048) with GOP 1 reference P-frames.
+        for frame_id in 1..=120u32 {
+            pacer.enqueue_frame(make_frame(1, frame_id, 20, 1000, false), t0);
+        }
+        assert!(
+            pacer.needs_idr(),
+            "overflowing reference P-frames must fence GOP 1 and request an immediate IDR"
+        );
+        assert_eq!(
+            pacer.normal_len(),
+            0,
+            "all orphaned GOP 1 reference P-frames must be evicted cleanly (zero mid-GOP shredding)"
+        );
+        assert!(pacer.take_needs_idr());
+        assert!(!pacer.needs_idr());
+
+        // Further orphaned GOP 1 P-frames are rejected until GOP 2 IDR arrives.
+        pacer.enqueue_frame(make_frame(1, 121, 10, 1000, false), t0);
+        assert_eq!(pacer.normal_len(), 0);
+
+        // Fresh GOP 2 IDR is accepted cleanly!
+        pacer.enqueue_frame(make_frame(2, 122, 16, 1000, true), t0);
+        assert_eq!(pacer.normal_len(), 16);
+        let first = pacer.poll_ready(t0).expect("GOP 2 IDR ready");
+        assert_eq!(first.shard.header.gop_id, 2);
+        assert!(first.shard.header.is_keyframe());
     }
 
     #[test]

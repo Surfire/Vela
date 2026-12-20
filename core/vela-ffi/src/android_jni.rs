@@ -208,7 +208,7 @@ struct AndroidClientHandle {
     rt: SafeRuntime,
     session: Arc<VelaSession>,
     control_tx: mpsc::Sender<ControlMessage>,
-    fast_input_tx: mpsc::Sender<FastInputPacket>,
+    fast_input_tx: crate::FastInputSender,
     client_audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
     ndk_slot: Arc<NdkDecoderSlot<NdkVideoDecoder>>,
     ndk_config: Arc<Mutex<NdkVideoConfig>>,
@@ -397,7 +397,7 @@ fn connect_impl(
     });
 
     let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(256);
-    let (fast_input_tx, mut fast_input_rx) = mpsc::channel::<FastInputPacket>(256);
+    let (fast_input_tx, mut fast_input_rx) = crate::fast_input_channel(256);
     let (client_audio_tx, mut client_audio_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(64);
     let ndk_slot = Arc::new(NdkDecoderSlot::<NdkVideoDecoder>::new());
     let ndk_config: Arc<Mutex<NdkVideoConfig>> = Arc::new(Mutex::new(NdkVideoConfig::default()));

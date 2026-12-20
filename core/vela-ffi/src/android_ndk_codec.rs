@@ -188,12 +188,123 @@ impl NdkFormatSpec {
             height: cfg.height as i32,
             max_input_size: compute_max_input_size(cfg.width, cfg.height),
             frame_rate: fps,
-            operating_rate: fps,
+            operating_rate: (cfg.target_fps as i32).max(120),
             hevc_profile,
             color_range,
             color_standard: cfg.color_standard,
             color_transfer: cfg.color_transfer,
         }
+    }
+}
+
+/// Zero-allocation adaptive playout jitter smoother for `AMediaCodec_releaseOutputBufferAtTime`.
+///
+/// - Clean LAN / USB (`peak_jitter < 4ms`): returns `None` so frames render immediately with
+///   `0.0ms` added latency.
+/// - Jittery cellular / high-speed rail WAN (`peak_jitter >= 4ms`): schedules bunched burst
+///   arrivals smoothly across VSync slots (`<= 65ms` playout delay, `<= 80ms` schedule lookahead,
+///   `>= 0.85 * frame_interval` spacing) so 4 frames arriving within 2ms after a 50ms air-interface
+///   stall do not collapse into 1 rendered frame.
+pub(crate) const PLAYOUT_JITTER_ACTIVATION_NS: i64 = 4_000_000;
+pub(crate) const PLAYOUT_MAX_DELAY_NS: i64 = 65_000_000;
+pub(crate) const PLAYOUT_MAX_SCHEDULE_AHEAD_NS: i64 = 80_000_000;
+pub(crate) const PLAYOUT_IDLE_RESET_GAP_NS: i64 = 250_000_000;
+pub(crate) const PLAYOUT_JITTER_DECAY: f64 = 0.96;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AdaptivePlayoutPacer {
+    has_last: bool,
+    last_arrival_ns: i64,
+    last_pts_us: i64,
+    peak_jitter_ns: f64,
+    anchor_arrival_ns: i64,
+    anchor_pts_us: i64,
+    last_scheduled_render_ns: i64,
+}
+
+impl AdaptivePlayoutPacer {
+    #[allow(dead_code)]
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn peak_jitter_ms(&self) -> f64 {
+        self.peak_jitter_ns / 1_000_000.0
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn compute_render_timestamp_ns(
+        &mut self,
+        now_ns: i64,
+        pts_us: i64,
+        target_frame_interval_ns: i64,
+    ) -> Option<i64> {
+        let dt_pts_ns = if self.has_last {
+            pts_us
+                .saturating_sub(self.last_pts_us)
+                .saturating_mul(1_000)
+        } else {
+            0
+        };
+        let dt_arrival_ns = if self.has_last {
+            now_ns.saturating_sub(self.last_arrival_ns)
+        } else {
+            0
+        };
+        if !self.has_last
+            || !(0..=PLAYOUT_IDLE_RESET_GAP_NS).contains(&dt_arrival_ns)
+            || dt_pts_ns <= 0
+            || dt_pts_ns > PLAYOUT_IDLE_RESET_GAP_NS
+        {
+            self.has_last = true;
+            self.anchor_arrival_ns = now_ns;
+            self.anchor_pts_us = pts_us;
+            self.last_scheduled_render_ns = 0;
+            self.peak_jitter_ns *= 0.5;
+            self.last_arrival_ns = now_ns;
+            self.last_pts_us = pts_us;
+            return None;
+        }
+
+        let excess_ns = (dt_arrival_ns - dt_pts_ns).max(0);
+        self.peak_jitter_ns = (excess_ns as f64)
+            .max(self.peak_jitter_ns * PLAYOUT_JITTER_DECAY)
+            .min(PLAYOUT_MAX_DELAY_NS as f64);
+        self.last_arrival_ns = now_ns;
+        self.last_pts_us = pts_us;
+
+        // Zero-tax LAN/USB invariant: clean low-jitter paths render immediately with 0.0ms tax.
+        if self.peak_jitter_ns < PLAYOUT_JITTER_ACTIVATION_NS as f64 {
+            self.last_scheduled_render_ns = now_ns;
+            return None;
+        }
+
+        let playout_delay_ns = ((self.peak_jitter_ns * 1.15) as i64).clamp(0, PLAYOUT_MAX_DELAY_NS);
+        let pts_offset_ns = pts_us
+            .saturating_sub(self.anchor_pts_us)
+            .saturating_mul(1_000);
+        let mut pts_target_ns = self
+            .anchor_arrival_ns
+            .saturating_add(pts_offset_ns)
+            .saturating_add(playout_delay_ns);
+        if pts_target_ns < now_ns {
+            // Re-anchor cleanly when a late burst arrives past its prior target so drift never accumulates.
+            self.anchor_arrival_ns = now_ns.saturating_sub(pts_offset_ns);
+            pts_target_ns = now_ns;
+        }
+        let min_interval_ns = (target_frame_interval_ns.max(0).saturating_mul(85)) / 100;
+        let min_spaced_ns = if self.last_scheduled_render_ns > 0 {
+            self.last_scheduled_render_ns
+                .saturating_add(min_interval_ns)
+        } else {
+            now_ns
+        };
+        let scheduled_ns = now_ns
+            .max(pts_target_ns.max(min_spaced_ns))
+            .min(now_ns.saturating_add(PLAYOUT_MAX_SCHEDULE_AHEAD_NS));
+        self.last_scheduled_render_ns = scheduled_ns;
+        Some(scheduled_ns)
     }
 }
 
@@ -1053,22 +1164,35 @@ mod imp {
             let on_first_frame = self.callbacks.on_first_frame.clone();
             let syms = self.syms;
             let codec_addr = codec as usize;
+            let target_frame_interval_ns =
+                1_000_000_000i64 / i64::from(cfg.target_fps.clamp(30, 120));
 
             let drain_thread = std::thread::Builder::new()
                 .name("vela-ndk-drain".into())
                 .spawn(move || {
                     let codec_ptr = codec_addr as *mut AMediaCodec;
                     let mut info = AMediaCodecBufferInfo::default();
+                    let mut playout_pacer = super::AdaptivePlayoutPacer::default();
                     while !stop_flag.load(Ordering::Acquire) {
                         let idx = unsafe {
                             (syms.codec_dequeue_output_buffer)(codec_ptr, &mut info, 4_000)
                         };
                         if idx >= 0 {
+                            let now_ns = now_monotonic_ns();
+                            let scheduled_ns = playout_pacer.compute_render_timestamp_ns(
+                                now_ns,
+                                info.presentation_time_us,
+                                target_frame_interval_ns,
+                            );
                             let release_status = unsafe {
                                 if let Some(release_at) = syms.codec_release_output_buffer_at_time {
-                                    // Present immediately on Android's CLOCK_MONOTONIC domain so
-                                    // SurfaceFlinger never stalls waiting for a cross-host macOS PTS.
-                                    release_at(codec_ptr, idx as usize, now_monotonic_ns())
+                                    // Clean LAN/USB (`None`): present immediately at `now_ns` (0.0ms tax).
+                                    // Cellular bursts (`Some(ts)`): smooth across VSync slots (<= 65ms).
+                                    release_at(
+                                        codec_ptr,
+                                        idx as usize,
+                                        scheduled_ns.unwrap_or(now_ns),
+                                    )
                                 } else {
                                     (syms.codec_release_output_buffer)(
                                         codec_ptr,
@@ -1332,13 +1456,18 @@ mod imp {
             } else {
                 0
             };
+            let input_pts_us = if header.pts_us > 0 {
+                header.pts_us
+            } else {
+                now_monotonic_us()
+            };
             let status = unsafe {
                 (self.syms.codec_queue_input_buffer)(
                     codec_ptr,
                     in_idx as usize,
                     0,
                     payload.len(),
-                    now_monotonic_us(),
+                    input_pts_us,
                     flags,
                 )
             };
@@ -1625,7 +1754,7 @@ mod tests {
             cfg_60_limited,
         ));
         assert_eq!(spec_10.frame_rate, 60);
-        assert_eq!(spec_10.operating_rate, 60);
+        assert_eq!(spec_10.operating_rate, 120);
         assert_eq!(spec_10.hevc_profile, Some(HEVC_PROFILE_MAIN10));
         assert_eq!(spec_10.color_range, Some(COLOR_RANGE_LIMITED));
         assert_eq!(spec_10.color_standard, COLOR_STANDARD_BT2020);
@@ -1650,6 +1779,63 @@ mod tests {
         assert_eq!(spec_8.operating_rate, 120);
         assert_eq!(spec_8.hevc_profile, None);
         assert_eq!(spec_8.color_range, None);
+    }
+
+    #[test]
+    fn adaptive_playout_pacer_zero_tax_on_lan_and_smooths_cellular_bursts() {
+        let mut pacer = AdaptivePlayoutPacer::default();
+        let frame_interval_ns: i64 = 16_666_667; // 60Hz
+        let mut now_ns: i64 = 1_000_000_000;
+        let mut pts_us: i64 = 100_000;
+
+        // 1. Clean LAN / USB (jitter < 2ms): EVERY frame returns None -> 0.0ms added latency!
+        for i in 0..30i64 {
+            let jitter_ns = if i % 2 == 0 { 1_000_000 } else { 0 };
+            let ts =
+                pacer.compute_render_timestamp_ns(now_ns + jitter_ns, pts_us, frame_interval_ns);
+            assert_eq!(
+                ts,
+                None,
+                "clean LAN/USB frame #{i} (peak_jitter={:.2}ms) must bypass playout delay with 0.0ms tax",
+                pacer.peak_jitter_ms()
+            );
+            now_ns += frame_interval_ns;
+            pts_us += 16_667;
+        }
+
+        // 2. Cellular 50ms air-interface stall followed by 4 bunched burst frames within 2ms:
+        //    must smooth across VSync slots (>= 0.85 * frame_interval spacing) bounded <= 80ms lookahead.
+        now_ns += 50_000_000; // 50ms radio stall
+        let mut scheduled = Vec::new();
+        for burst_idx in 0..4i64 {
+            let arrival = now_ns + burst_idx * 500_000; // 0.5ms apart
+            let ts = pacer
+                .compute_render_timestamp_ns(arrival, pts_us, frame_interval_ns)
+                .expect("cellular burst after 50ms stall must activate smoothing");
+            assert!(ts >= arrival);
+            assert!(
+                ts <= arrival + PLAYOUT_MAX_SCHEDULE_AHEAD_NS,
+                "scheduled render must stay bounded <= 80ms lookahead"
+            );
+            scheduled.push(ts);
+            pts_us += 16_667;
+        }
+        let min_spacing = (frame_interval_ns * 85) / 100;
+        for w in scheduled.windows(2) {
+            assert!(
+                w[1] - w[0] >= min_spacing,
+                "bunched burst frames must space >= 0.85 * frameInterval ({min_spacing}ns), got {}ns",
+                w[1] - w[0]
+            );
+        }
+
+        // 3. Idle gap (> 250ms) resets anchor cleanly without stale drift and returns None.
+        let after_idle_ns = now_ns + 400_000_000;
+        let after_idle_pts = pts_us + 400_000;
+        assert_eq!(
+            pacer.compute_render_timestamp_ns(after_idle_ns, after_idle_pts, frame_interval_ns),
+            None
+        );
     }
 
     #[test]

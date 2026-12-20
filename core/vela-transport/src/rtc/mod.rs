@@ -187,9 +187,14 @@ pub struct RtcSenderEngine {
     recent_feedback_loss_rate: f64,
     last_feedback_at: Option<Instant>,
     latest_gop_id: u32,
+    active_idr_gop_id: Option<u32>,
+    active_idr_enqueued_at: Option<Instant>,
+    active_idr_payload_bytes: usize,
+    last_rtt: Duration,
     pli_pending_gop: Option<u32>,
     last_pli_handled_gop: Option<u32>,
     pending_roam_idr: bool,
+    pacer_overflow_needs_idr: bool,
     frames_enqueued: u64,
     shards_enqueued: u64,
     parity_shards_enqueued: u64,
@@ -234,9 +239,14 @@ impl RtcSenderEngine {
             recent_feedback_loss_rate: 0.0,
             last_feedback_at: None,
             latest_gop_id: 0,
+            active_idr_gop_id: None,
+            active_idr_enqueued_at: None,
+            active_idr_payload_bytes: 0,
+            last_rtt: crate::QUIC_INITIAL_RTT,
             pli_pending_gop: None,
             last_pli_handled_gop: None,
             pending_roam_idr: false,
+            pacer_overflow_needs_idr: false,
             frames_enqueued: 0,
             shards_enqueued: 0,
             parity_shards_enqueued: 0,
@@ -565,6 +575,16 @@ impl RtcSenderEngine {
         (self.rate_ctrl.max_kbps(), self.rate_ctrl.max_fps())
     }
 
+    pub fn set_audio_bitrate_kbps(&mut self, kbps: u32) {
+        self.rate_ctrl.set_audio_bitrate_kbps(kbps);
+        let action = self.current_abr_action();
+        self.sync_pacer_rate(action.target_bitrate_kbps);
+    }
+
+    pub fn audio_bitrate_kbps(&self) -> u32 {
+        self.rate_ctrl.audio_bitrate_kbps()
+    }
+
     pub fn on_stream_sample(
         &mut self,
         now: Instant,
@@ -637,6 +657,10 @@ impl RtcSenderEngine {
         self.pli_pending_gop = None;
         self.last_pli_handled_gop = None;
         self.pending_roam_idr = true;
+        self.pacer_overflow_needs_idr = false;
+        self.active_idr_gop_id = None;
+        self.active_idr_enqueued_at = None;
+        self.active_idr_payload_bytes = 0;
         self.send_samples.clear();
         self.send_window_bytes = 0;
         self.sent_packet_sizes.clear();
@@ -753,6 +777,9 @@ impl RtcSenderEngine {
         stream_rate_hint: Option<AbrAction>,
     ) -> VideoTransportMode {
         let prev_mode = self.router.current_mode();
+        if !rtt.is_zero() {
+            self.last_rtt = rtt;
+        }
         // Decouple Rule 2 degrade detection from sticky FEC EWMA (`observed_loss_rate`):
         // pass fresh receiver wire loss (`recent_feedback_loss_rate`) when feedback arrived
         // within the last 1s so a single drained burst never lingers >2s to falsely trip Rule 2.
@@ -854,7 +881,12 @@ impl RtcSenderEngine {
                     Duration::from_millis(120)
                 };
                 let severe_backlog = self.pacer.queued_normal_delay() > backlog_limit;
-                drop_prior_gop = prev_gop == 0 || pli_recovery || severe_backlog;
+                let prior_idr_still_draining =
+                    prev_gop > 0 && self.is_idr_draining_within_budget(prev_gop, now);
+                // NEVER abort a still-draining IDR within `compute_idr_stall_budget_ms` (prevents
+                // endless IDR abort spirals on 2–3 Mbps WAN links while preserving the new GOP).
+                drop_prior_gop =
+                    !prior_idr_still_draining && (prev_gop == 0 || pli_recovery || severe_backlog);
                 self.latest_gop_id = header.gop_id;
                 if drop_prior_gop {
                     self.pacer.drop_obsolete_gop(header.gop_id);
@@ -866,6 +898,10 @@ impl RtcSenderEngine {
                     self.nack_ring.on_ack_decoded(header.gop_id - 2, u32::MAX);
                 }
             }
+            self.pacer_overflow_needs_idr = false;
+            self.active_idr_gop_id = Some(header.gop_id);
+            self.active_idr_enqueued_at = Some(now);
+            self.active_idr_payload_bytes = payload.len();
             if self
                 .pli_pending_gop
                 .is_some_and(|pli_gop| header.gop_id > pli_gop)
@@ -873,7 +909,7 @@ impl RtcSenderEngine {
                 self.pli_pending_gop = None;
             }
         } else if !header.is_keyframe() && header.gop_id < self.latest_gop_id {
-            return Ok(self.take_needs_idr());
+            return Ok(self.take_needs_idr(now));
         }
 
         let mut fec_loss = self.effective_fec_loss_rate();
@@ -891,7 +927,10 @@ impl RtcSenderEngine {
         self.record_enqueued_bytes(payload.len(), now);
         self.pacer
             .enqueue_frame_with_policy(shards, now, drop_prior_gop);
-        Ok(self.take_needs_idr())
+        if self.pacer.take_needs_idr() {
+            self.pacer_overflow_needs_idr = true;
+        }
+        Ok(self.take_needs_idr(now))
     }
 
     /// Polls the next paced datagram ready at `now`, stamping monotonic `transport_seq` and live
@@ -945,6 +984,9 @@ impl RtcSenderEngine {
         rtt: Duration,
     ) -> AbrAction {
         self.feedback_received = self.feedback_received.saturating_add(1);
+        if !rtt.is_zero() {
+            self.last_rtt = rtt;
+        }
         let sample_loss = feedback.loss_rate().clamp(0.0, 1.0);
         self.recent_feedback_loss_rate = sample_loss;
         self.last_feedback_at = Some(now);
@@ -1076,6 +1118,10 @@ impl RtcSenderEngine {
         self.pli_pending_gop = None;
         self.last_pli_handled_gop = None;
         self.pending_roam_idr = true;
+        self.pacer_overflow_needs_idr = false;
+        self.active_idr_gop_id = None;
+        self.active_idr_enqueued_at = None;
+        self.active_idr_payload_bytes = 0;
         self.send_samples.clear();
         self.send_window_bytes = 0;
         self.sent_packet_sizes.clear();
@@ -1117,10 +1163,29 @@ impl RtcSenderEngine {
         }
     }
 
-    fn take_needs_idr(&mut self) -> bool {
+    fn is_idr_draining_within_budget(&self, gop_id: u32, now: Instant) -> bool {
+        self.active_idr_gop_id == Some(gop_id)
+            && self.pacer.is_draining_keyframe_for_gop(gop_id)
+            && self.active_idr_enqueued_at.is_some_and(|enq_at| {
+                let budget_ms = crate::compute_idr_stall_budget_ms(
+                    self.last_rtt,
+                    self.active_idr_payload_bytes,
+                );
+                now.saturating_duration_since(enq_at) < Duration::from_millis(budget_ms)
+            })
+    }
+
+    fn take_needs_idr(&mut self, now: Instant) -> bool {
+        if self.pacer_overflow_needs_idr {
+            self.pacer_overflow_needs_idr = false;
+            return true;
+        }
         if let Some(pli_gop) = self.pli_pending_gop
             && self.last_pli_handled_gop != Some(pli_gop)
         {
+            if self.is_idr_draining_within_budget(pli_gop, now) {
+                return false;
+            }
             self.last_pli_handled_gop = Some(pli_gop);
             self.pli_pending_gop = None;
             return true;
@@ -1960,6 +2025,110 @@ mod tests {
         assert!(
             (700..=1_100).contains(&acked),
             "out-of-order cellular shards must be counted accurately once (~840 kbps), got {acked} kbps"
+        );
+    }
+
+    #[test]
+    fn still_draining_idr_is_never_aborted_within_stall_budget_and_pacer_overflow_requests_idr() {
+        let t0 = Instant::now();
+        let mut sender = RtcSenderEngine::new(
+            2_000,
+            20_000,
+            60,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
+        sender.set_peer_capabilities(
+            vela_protocol::RTC_PROTOCOL_VERSION,
+            vela_protocol::RTC_MAX_DATAGRAM_BYTES as u16,
+            vela_protocol::RTC_FEC_XOR | vela_protocol::RTC_FEC_RS_GF256,
+            true,
+        );
+        let rtt = Duration::from_millis(40);
+        sender.evaluate_mode(t0, rtt, 0.0, Some(1150));
+
+        // 150 KB IDR at 2 Mbps -> compute_idr_stall_budget_ms(40ms, 150_000) = 1_160ms.
+        let idr_payload = vec![0x5Au8; 150_000];
+        let idr1 = VideoFrameHeader {
+            codec: vela_protocol::VideoCodec::Hevc,
+            flags: vela_protocol::VIDEO_FLAG_KEYFRAME,
+            gop_id: 1,
+            frame_id: 1,
+            width: 1920,
+            height: 1080,
+            pts_us: 1_000,
+        };
+        let needs_idr = sender.enqueue_video_frame(&idr1, &idr_payload, t0).unwrap();
+        assert!(!needs_idr);
+        let idr1_shards = sender.pacer.normal_len();
+        assert!(idr1_shards > 100);
+
+        // 250ms later (< 1_160ms stall budget), even if a PLI-driven keyframe (GOP 2) arrives,
+        // the still-draining GOP 1 IDR MUST NOT be aborted mid-drain!
+        let t_early = t0 + Duration::from_millis(250);
+        let idr2 = VideoFrameHeader {
+            gop_id: 2,
+            frame_id: 2,
+            pts_us: 251_000,
+            ..idr1
+        };
+        let _ = sender
+            .enqueue_video_frame(&idr2, &idr_payload[..40_000], t_early)
+            .unwrap();
+        assert!(
+            sender.pacer.has_pending_keyframe_for_gop(1),
+            "still-draining GOP 1 IDR must NOT be aborted within compute_idr_stall_budget_ms"
+        );
+        assert!(
+            sender.pacer.has_pending_keyframe_for_gop(2),
+            "new GOP 2 IDR must also remain queued cleanly behind draining GOP 1 IDR"
+        );
+
+        // Once stall budget expires (> 1_160ms), a genuinely stalled IDR CAN be aborted by GOP 3.
+        let t_late = t0 + Duration::from_millis(1_300);
+        let idr3 = VideoFrameHeader {
+            gop_id: 3,
+            frame_id: 3,
+            pts_us: 1_301_000,
+            ..idr1
+        };
+        let _ = sender
+            .enqueue_video_frame(&idr3, &idr_payload[..30_000], t_late)
+            .unwrap();
+        assert!(
+            !sender.pacer.has_pending_keyframe_for_gop(1),
+            "genuinely stalled GOP 1 IDR past stall budget should be evicted"
+        );
+
+        // Pacer normal_queue overflow on reference P-frames MUST fence GOP 3 and return Ok(true)
+        // (`needs_idr = true`) to the caller instead of silently shredding a mid-GOP P-frame.
+        let p_payload = vec![0x3Cu8; 25_000];
+        let mut saw_overflow_idr_req = false;
+        for fid in 4..=160u32 {
+            let phdr = VideoFrameHeader {
+                codec: vela_protocol::VideoCodec::Hevc,
+                flags: 0,
+                gop_id: 3,
+                frame_id: fid,
+                width: 1920,
+                height: 1080,
+                pts_us: 1_301_000 + u64::from(fid) * 16_666,
+            };
+            if sender
+                .enqueue_video_frame(
+                    &phdr,
+                    &p_payload,
+                    t_late + Duration::from_millis(u64::from(fid)),
+                )
+                .unwrap()
+            {
+                saw_overflow_idr_req = true;
+                break;
+            }
+        }
+        assert!(
+            saw_overflow_idr_req,
+            "normal_queue reference P-frame overflow must signal needs_idr=true to RtcSenderEngine"
         );
     }
 }
