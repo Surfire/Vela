@@ -51,7 +51,7 @@ fn main() {
         res.set("ProductName", "Vela Host");
         res.set("ProductVersion", &app_version);
         res.set("FileDescription", "Vela Remote Desktop Host");
-        res.set("LegalCopyright", "MIT License");
+        res.set("LegalCopyright", "Copyright (c) 2026 Surfire");
         if let Err(err) = res.compile() {
             panic!("failed to compile Windows icon/version/manifest resource: {err}");
         }

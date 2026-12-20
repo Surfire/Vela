@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rcgen::{CertificateParams, KeyPair, PKCS_ED25519, generate_simple_self_signed};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -40,14 +42,53 @@ pub(crate) fn restrict_owner_only(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Writes sensitive key or auth-store material with owner-only permissions (`0o600` on Unix).
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Default validity window for a single-use host pairing token (120 seconds).
+pub const DEFAULT_PAIRING_TOKEN_TTL: Duration = Duration::from_secs(120);
+
+/// Injectable monotonic clock source for deterministic TTL expiration testing.
+pub type MonotonicClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// Injectable CSPRNG token generator for deterministic failure testing.
+pub type TokenGenerator = Arc<dyn Fn() -> Result<String, TransportError> + Send + Sync>;
+
+/// Temp-file write callback used by [`AuthPersistOps`].
+pub type WriteTmpFn = Arc<dyn Fn(&Path, &[u8]) -> std::io::Result<()> + Send + Sync>;
+
+/// Atomic rename callback used by [`AuthPersistOps`].
+pub type RenameFileFn = Arc<dyn Fn(&Path, &Path) -> std::io::Result<()> + Send + Sync>;
+
+/// Injectable disk-first atomic persistence operations for `AuthorizedClientsStore`.
+#[derive(Clone)]
+pub struct AuthPersistOps {
+    pub write_tmp: WriteTmpFn,
+    pub rename: RenameFileFn,
+}
+
+impl std::fmt::Debug for AuthPersistOps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthPersistOps(..)")
+    }
+}
+
+impl AuthPersistOps {
+    pub fn real() -> Self {
+        Self {
+            write_tmp: Arc::new(write_private_temp_file),
+            rename: Arc::new(|from, to| fs::rename(from, to)),
+        }
+    }
+}
+
+/// Writes sensitive key or auth-store material with owner-only permissions (`0o600` on Unix)
+/// and flushes data to disk via `sync_all()`.
 pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -61,16 +102,78 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<(
     }
     #[cfg(not(unix))]
     {
-        fs::write(path, bytes)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
         restrict_owner_only(path)?;
     }
     Ok(())
 }
 
-fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    write_private_file(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+fn write_private_temp_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        restrict_owner_only(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        restrict_owner_only(path)?;
+    }
+    Ok(())
+}
+
+fn unique_atomic_temp_path(path: &Path) -> PathBuf {
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("authorized_clients.json");
+    let tmp_name = format!(".{base_name}.{pid}.{seq}.tmp");
+    match path.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    }
+}
+
+fn write_private_file_atomic_with_ops(
+    path: &Path,
+    bytes: &[u8],
+    ops: &AuthPersistOps,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = unique_atomic_temp_path(path);
+    if let Err(err) = (ops.write_tmp)(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = (ops.rename)(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     restrict_owner_only(path)?;
     Ok(())
 }
@@ -519,11 +622,13 @@ struct AuthorizedClientsFile {
 }
 
 /// Host-side persistent authorized peer store backed by `<cert_dir>/authorized_clients.json`
-/// (`0o600` on Unix + owner-only ACL hook).
+/// (`0o600` on Unix + owner-only ACL hook). All mutations commit atomically to disk BEFORE
+/// swapping in-memory state so failed writes never create ghost authorizations.
 #[derive(Debug)]
 pub struct AuthorizedClientsStore {
     path: Option<PathBuf>,
     records: BTreeMap<String, AuthorizedClientRecord>,
+    persist_ops: AuthPersistOps,
 }
 
 impl AuthorizedClientsStore {
@@ -533,10 +638,18 @@ impl AuthorizedClientsStore {
         Self {
             path: None,
             records: BTreeMap::new(),
+            persist_ops: AuthPersistOps::real(),
         }
     }
 
     pub fn load_or_create(cert_dir: &Path) -> Result<Self, TransportError> {
+        Self::load_or_create_with_ops(cert_dir, AuthPersistOps::real())
+    }
+
+    pub fn load_or_create_with_ops(
+        cert_dir: &Path,
+        persist_ops: AuthPersistOps,
+    ) -> Result<Self, TransportError> {
         fs::create_dir_all(cert_dir)?;
         let path = cert_dir.join(Self::FILENAME);
         let mut records = BTreeMap::new();
@@ -559,12 +672,17 @@ impl AuthorizedClientsStore {
             };
             let json = serde_json::to_vec_pretty(&empty)
                 .map_err(|e| TransportError::Tls(format!("serialize auth store failed: {e}")))?;
-            write_private_file_atomic(&path, &json)?;
+            write_private_file_atomic_with_ops(&path, &json, &persist_ops)?;
         }
         Ok(Self {
             path: Some(path),
             records,
+            persist_ops,
         })
+    }
+
+    pub fn set_persist_ops(&mut self, persist_ops: AuthPersistOps) {
+        self.persist_ops = persist_ops;
     }
 
     pub fn is_authorized(&self, peer_id: &str) -> bool {
@@ -594,14 +712,18 @@ impl AuthorizedClientsStore {
         let Some(pk) = normalize_ed25519_pubkey_hex(Some(ed25519_pubkey)) else {
             return Ok(false);
         };
-        let Some(rec) = self.records.get_mut(peer_id) else {
+        let Some(existing) = self.records.get(peer_id) else {
             return Ok(false);
         };
-        if rec.ed25519_pubkey.is_some() {
+        if existing.ed25519_pubkey.is_some() {
             return Ok(false);
         }
-        rec.ed25519_pubkey = Some(pk);
-        self.persist()?;
+        let mut candidate = self.records.clone();
+        if let Some(rec) = candidate.get_mut(peer_id) {
+            rec.ed25519_pubkey = Some(pk);
+        }
+        self.persist_records(&candidate)?;
+        self.records = candidate;
         Ok(true)
     }
 
@@ -625,10 +747,11 @@ impl AuthorizedClientsStore {
         let preserved_tier = self
             .find_permission_tier(&peer_id, pk.as_deref())
             .unwrap_or_default();
+        let mut candidate = self.records.clone();
         if let Some(ref pk_hex) = pk {
             // Keep one canonical record per cryptographic device keypair so peer counts and
             // revocation stay atomic across LAN mTLS and iroh P2P.
-            self.records.retain(|k, existing| {
+            candidate.retain(|k, existing| {
                 k == &peer_id || existing.ed25519_pubkey.as_deref() != Some(pk_hex.as_str())
             });
         }
@@ -640,8 +763,10 @@ impl AuthorizedClientsStore {
             enrolled_at_unix: now_unix_secs(),
             permission_tier: preserved_tier,
         };
-        self.records.insert(peer_id, rec);
-        self.persist()
+        candidate.insert(peer_id, rec);
+        self.persist_records(&candidate)?;
+        self.records = candidate;
+        Ok(())
     }
 
     fn find_permission_tier(
@@ -683,13 +808,14 @@ impl AuthorizedClientsStore {
         peer_id: &str,
         tier: ClientPermissionTier,
     ) -> Result<bool, TransportError> {
+        let mut candidate = self.records.clone();
         let mut updated = false;
-        if let Some(rec) = self.records.get_mut(peer_id) {
+        if let Some(rec) = candidate.get_mut(peer_id) {
             rec.permission_tier = tier;
             updated = true;
         } else if let Some(pk) = infer_ed25519_pubkey(peer_id, None) {
             let p2p_key = format!("p2p:{pk}");
-            for rec in self.records.values_mut() {
+            for rec in candidate.values_mut() {
                 if rec.ed25519_pubkey.as_deref() == Some(pk.as_str()) || rec.peer_id == p2p_key {
                     rec.permission_tier = tier;
                     updated = true;
@@ -697,31 +823,34 @@ impl AuthorizedClientsStore {
             }
         }
         if updated {
-            self.persist()?;
+            self.persist_records(&candidate)?;
+            self.records = candidate;
         }
         Ok(updated)
     }
 
     pub fn revoke(&mut self, peer_id: &str) -> Result<bool, TransportError> {
-        let removed_rec = self.records.remove(peer_id);
+        let mut candidate = self.records.clone();
+        let removed_rec = candidate.remove(peer_id);
         let target_pk = removed_rec
             .as_ref()
             .and_then(|r| r.ed25519_pubkey.clone())
             .or_else(|| infer_ed25519_pubkey(peer_id, None));
         let mut removed = removed_rec.is_some();
         if let Some(ref pk_hex) = target_pk {
-            let before = self.records.len();
+            let before = candidate.len();
             let p2p_key = format!("p2p:{pk_hex}");
-            self.records.retain(|_, existing| {
+            candidate.retain(|_, existing| {
                 existing.ed25519_pubkey.as_deref() != Some(pk_hex.as_str())
                     && existing.peer_id != p2p_key
             });
-            if self.records.len() != before {
+            if candidate.len() != before {
                 removed = true;
             }
         }
         if removed {
-            self.persist()?;
+            self.persist_records(&candidate)?;
+            self.records = candidate;
         }
         Ok(removed)
     }
@@ -729,8 +858,9 @@ impl AuthorizedClientsStore {
     pub fn revoke_all(&mut self) -> Result<usize, TransportError> {
         let count = self.records.len();
         if count > 0 {
-            self.records.clear();
-            self.persist()?;
+            let empty = BTreeMap::new();
+            self.persist_records(&empty)?;
+            self.records = empty;
         }
         Ok(count)
     }
@@ -747,25 +877,82 @@ impl AuthorizedClientsStore {
         self.records.values().cloned().collect()
     }
 
-    fn persist(&self) -> Result<(), TransportError> {
+    fn persist_records(
+        &self,
+        records: &BTreeMap<String, AuthorizedClientRecord>,
+    ) -> Result<(), TransportError> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         let payload = AuthorizedClientsFile {
             version: 1,
-            clients: self.records.values().cloned().collect(),
+            clients: records.values().cloned().collect(),
         };
         let json = serde_json::to_vec_pretty(&payload)
             .map_err(|e| TransportError::Tls(format!("serialize auth store failed: {e}")))?;
-        write_private_file_atomic(path, &json)?;
+        write_private_file_atomic_with_ops(path, &json, &self.persist_ops)?;
         Ok(())
     }
 }
 
+/// Finite state machine for single-use, TTL-bounded host pairing tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PairingTokenState {
+    Active { token: String, deadline: Instant },
+    Expired,
+    Disabled,
+}
+
+/// Non-secret status view of the host pairing token state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingTokenStatus {
+    Active { remaining: Duration },
+    Expired,
+    Disabled,
+}
+
 struct HostAuthInner {
     enforced: bool,
-    pairing_token: String,
+    pairing_state: PairingTokenState,
+    ttl: Duration,
+    clock: MonotonicClock,
+    token_generator: TokenGenerator,
     store: AuthorizedClientsStore,
+}
+
+impl HostAuthInner {
+    fn active_token_checked(&mut self) -> Option<String> {
+        let now = (self.clock)();
+        match &self.pairing_state {
+            PairingTokenState::Active { token, deadline } => {
+                if now >= *deadline {
+                    self.pairing_state = PairingTokenState::Expired;
+                    None
+                } else {
+                    Some(token.clone())
+                }
+            }
+            PairingTokenState::Expired | PairingTokenState::Disabled => None,
+        }
+    }
+
+    fn status_checked(&mut self) -> PairingTokenStatus {
+        let now = (self.clock)();
+        match &self.pairing_state {
+            PairingTokenState::Active { deadline, .. } => {
+                if now >= *deadline {
+                    self.pairing_state = PairingTokenState::Expired;
+                    PairingTokenStatus::Expired
+                } else {
+                    PairingTokenStatus::Active {
+                        remaining: deadline.saturating_duration_since(now),
+                    }
+                }
+            }
+            PairingTokenState::Expired => PairingTokenStatus::Expired,
+            PairingTokenState::Disabled => PairingTokenStatus::Disabled,
+        }
+    }
 }
 
 /// Thread-safe host authentication & enrollment coordinator shared by `VelaServer` and incoming
@@ -776,18 +963,67 @@ pub struct HostAuthManager {
 
 impl HostAuthManager {
     pub fn new(cert_dir: Option<&Path>, enforced_by_default: bool) -> Result<Self, TransportError> {
+        Self::new_with_hooks(
+            cert_dir,
+            enforced_by_default,
+            DEFAULT_PAIRING_TOKEN_TTL,
+            Arc::new(Instant::now),
+            Arc::new(generate_pairing_token),
+            AuthPersistOps::real(),
+        )
+    }
+
+    pub fn new_with_hooks(
+        cert_dir: Option<&Path>,
+        enforced_by_default: bool,
+        ttl: Duration,
+        clock: MonotonicClock,
+        token_generator: TokenGenerator,
+        persist_ops: AuthPersistOps,
+    ) -> Result<Self, TransportError> {
         let store = match cert_dir {
-            Some(dir) => AuthorizedClientsStore::load_or_create(dir)?,
-            None => AuthorizedClientsStore::in_memory(),
+            Some(dir) => AuthorizedClientsStore::load_or_create_with_ops(dir, persist_ops)?,
+            None => {
+                let mut s = AuthorizedClientsStore::in_memory();
+                s.set_persist_ops(persist_ops);
+                s
+            }
         };
-        let pairing_token = generate_pairing_token()?;
+        let now = (clock)();
+        let pairing_token = (token_generator)()?;
+        let pairing_state = if ttl.is_zero() {
+            PairingTokenState::Expired
+        } else {
+            PairingTokenState::Active {
+                token: pairing_token,
+                deadline: now + ttl,
+            }
+        };
         Ok(Self {
             inner: Mutex::new(HostAuthInner {
                 enforced: enforced_by_default,
-                pairing_token,
+                pairing_state,
+                ttl,
+                clock,
+                token_generator,
                 store,
             }),
         })
+    }
+
+    pub fn set_token_generator(&self, token_generator: TokenGenerator) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .token_generator = token_generator;
+    }
+
+    pub fn set_persist_ops(&self, persist_ops: AuthPersistOps) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .set_persist_ops(persist_ops);
     }
 
     pub fn is_enforced(&self) -> bool {
@@ -804,19 +1040,50 @@ impl HostAuthManager {
             .enforced = enforced;
     }
 
-    pub fn pairing_token(&self) -> String {
+    /// Returns the currently active, unexpired pairing token, or `None` when expired or disabled.
+    /// Reading NEVER extends the TTL and NEVER auto-rotates an expired/disabled token.
+    pub fn active_pairing_token(&self) -> Option<String> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .pairing_token
-            .clone()
+            .active_token_checked()
     }
 
+    /// Returns the active pairing token string, or an empty string when expired or disabled.
+    pub fn pairing_token(&self) -> String {
+        self.active_pairing_token().unwrap_or_default()
+    }
+
+    /// Returns the non-secret status of the pairing token state machine (`Active` / `Expired` / `Disabled`).
+    pub fn pairing_token_status(&self) -> PairingTokenStatus {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status_checked()
+    }
+
+    /// Manually generates a fresh pairing token with a new TTL window (`now + ttl`).
+    /// Re-enables pairing from `Expired` or `Disabled`. On RNG failure, transitions to `Disabled`.
     pub fn rotate_pairing_token(&self) -> Result<String, TransportError> {
-        let next = generate_pairing_token()?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pairing_token = next.clone();
-        Ok(next)
+        let now = (guard.clock)();
+        match (guard.token_generator)() {
+            Ok(next) => {
+                guard.pairing_state = if guard.ttl.is_zero() {
+                    PairingTokenState::Expired
+                } else {
+                    PairingTokenState::Active {
+                        token: next.clone(),
+                        deadline: now + guard.ttl,
+                    }
+                };
+                Ok(next)
+            }
+            Err(err) => {
+                guard.pairing_state = PairingTokenState::Disabled;
+                Err(err)
+            }
+        }
     }
 
     pub fn is_authorized(&self, peer_id: &str) -> bool {
@@ -872,6 +1139,13 @@ impl HostAuthManager {
         )
     }
 
+    /// Atomically verifies TTL + constant-time token match, consumes the matched token,
+    /// pre-generates a replacement token, persists the candidate authorized peer table to disk
+    /// FIRST, and only commits memory state after durable disk commit succeeds.
+    ///
+    /// On RNG or disk failure: rejects enrollment, does NOT restore the consumed token, leaves
+    /// pairing `Disabled` (already-authorized peers continue reconnecting cleanly), and never
+    /// leaks the token in error messages.
     pub fn verify_token_and_enroll_with_pubkey(
         &self,
         peer_id: &str,
@@ -881,21 +1155,45 @@ impl HostAuthManager {
         client_name: Option<String>,
     ) -> Result<bool, TransportError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !constant_time_eq_str(&guard.pairing_token, candidate_token.trim()) {
+        let now = (guard.clock)();
+
+        let matched = match &guard.pairing_state {
+            PairingTokenState::Active { token, deadline } => {
+                if now >= *deadline {
+                    guard.pairing_state = PairingTokenState::Expired;
+                    return Ok(false);
+                }
+                constant_time_eq_str(token, candidate_token.trim())
+            }
+            PairingTokenState::Expired | PairingTokenState::Disabled => return Ok(false),
+        };
+        if !matched {
             return Ok(false);
         }
+
+        // Single-use consumption: invalidate matched token immediately so it can never be replayed
+        // or restored if replacement RNG or atomic disk persistence fails.
+        guard.pairing_state = PairingTokenState::Disabled;
+
+        let next_token = (guard.token_generator)()?;
+
+        // Disk-first atomic persistence: `enroll_with_pubkey` only mutates `guard.store.records`
+        // AFTER temp-file write + sync_all + 0o600 + rename succeeds.
         guard.store.enroll_with_pubkey(
             peer_id.to_string(),
             ed25519_pubkey,
             client_id,
             client_name,
         )?;
-        // Single-use pairing token defense: immediately rotate the pairing token after enrolling
-        // a new peer so an accidentally shared QR screenshot can never enroll additional devices.
-        // Already-enrolled peers authenticate via their unified Ed25519 mTLS/P2P identity.
-        if let Ok(next_token) = generate_pairing_token() {
-            guard.pairing_token = next_token;
-        }
+
+        guard.pairing_state = if guard.ttl.is_zero() {
+            PairingTokenState::Expired
+        } else {
+            PairingTokenState::Active {
+                token: next_token,
+                deadline: now + guard.ttl,
+            }
+        };
         Ok(true)
     }
 
@@ -943,13 +1241,23 @@ impl HostAuthManager {
             .revoke(peer_id)
     }
 
-    /// Emergency credential reset: removes every enrolled client certificate AND rotates the
-    /// active pairing token atomically so leaked QR codes and previously paired peers are locked out.
+    /// Emergency credential reset: removes every enrolled client certificate (disk-first) AND
+    /// rotates the active pairing token atomically so leaked QR codes and previously paired peers
+    /// are locked out.
     pub fn revoke_all_peers_and_rotate(&self) -> Result<(usize, String), TransportError> {
-        let next = generate_pairing_token()?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = (guard.clock)();
         let removed = guard.store.revoke_all()?;
-        guard.pairing_token = next.clone();
+        guard.pairing_state = PairingTokenState::Disabled;
+        let next = (guard.token_generator)()?;
+        guard.pairing_state = if guard.ttl.is_zero() {
+            PairingTokenState::Expired
+        } else {
+            PairingTokenState::Active {
+                token: next.clone(),
+                deadline: now + guard.ttl,
+            }
+        };
         Ok((removed, next))
     }
 }
@@ -1300,6 +1608,272 @@ mod tests {
             store.permission_tier(&legacy_peer),
             ClientPermissionTier::VirtualOnly
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_token_ttl_before_boundary_after_and_read_never_extends() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela_tls_ttl_test_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let base = Instant::now();
+        let elapsed_secs = Arc::new(AtomicU64::new(0));
+        let clock_secs = elapsed_secs.clone();
+        let clock: MonotonicClock =
+            Arc::new(move || base + Duration::from_secs(clock_secs.load(Ordering::SeqCst)));
+
+        let auth = HostAuthManager::new_with_hooks(
+            Some(&dir),
+            true,
+            DEFAULT_PAIRING_TOKEN_TTL,
+            clock,
+            Arc::new(generate_pairing_token),
+            AuthPersistOps::real(),
+        )
+        .unwrap();
+
+        let tok1 = auth.active_pairing_token().expect("initial token active");
+        assert_eq!(tok1.len(), 32);
+
+        // Advance to 119s (< 120s): still active, and reading does NOT extend deadline.
+        elapsed_secs.store(119, Ordering::SeqCst);
+        assert_eq!(auth.active_pairing_token().as_deref(), Some(tok1.as_str()));
+        assert_eq!(
+            auth.pairing_token_status(),
+            PairingTokenStatus::Active {
+                remaining: Duration::from_secs(1)
+            }
+        );
+
+        // Exact boundary (120s == deadline): MUST expire (`now >= deadline`), returning None/empty.
+        elapsed_secs.store(120, Ordering::SeqCst);
+        assert_eq!(auth.active_pairing_token(), None);
+        assert_eq!(auth.pairing_token(), "");
+        assert_eq!(auth.pairing_token_status(), PairingTokenStatus::Expired);
+        assert!(
+            !auth
+                .verify_token_and_enroll("tls:boundary-peer", &tok1, None, None)
+                .unwrap()
+        );
+        assert!(!auth.is_authorized("tls:boundary-peer"));
+
+        // After deadline (125s > deadline): stays expired, NEVER auto-rotates in background.
+        elapsed_secs.store(125, Ordering::SeqCst);
+        assert_eq!(auth.active_pairing_token(), None);
+        assert_eq!(auth.pairing_token_status(), PairingTokenStatus::Expired);
+        assert!(
+            !auth
+                .verify_token_and_enroll("tls:after-peer", &tok1, None, None)
+                .unwrap()
+        );
+
+        // Manual refresh re-activates pairing with a fresh 120s window (125s -> 245s).
+        let tok2 = auth.rotate_pairing_token().unwrap();
+        assert_ne!(tok2, tok1);
+        assert_eq!(auth.active_pairing_token().as_deref(), Some(tok2.as_str()));
+        elapsed_secs.store(244, Ordering::SeqCst);
+        assert!(
+            auth.verify_token_and_enroll("tls:valid-before-ttl", &tok2, None, None)
+                .unwrap()
+        );
+        assert!(auth.is_authorized("tls:valid-before-ttl"));
+
+        // Old consumed token cannot be replayed even though a fresh token was rotated.
+        assert!(
+            !auth
+                .verify_token_and_enroll("tls:replay-peer", &tok2, None, None)
+                .unwrap()
+        );
+        assert!(!auth.is_authorized("tls:replay-peer"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_token_concurrent_dual_identity_single_winner_and_disk_consistency() {
+        use std::sync::Barrier;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vela_tls_race_test_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let auth = Arc::new(HostAuthManager::new(Some(&dir), true).unwrap());
+        let token = auth.active_pairing_token().unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let auth_c = auth.clone();
+            let tok_c = token.clone();
+            let bar_c = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let peer_id = format!("tls:{:064x}", idx + 1);
+                bar_c.wait();
+                let won = auth_c
+                    .verify_token_and_enroll(&peer_id, &tok_c, Some(format!("c-{idx}")), None)
+                    .unwrap();
+                (peer_id, won)
+            }));
+        }
+
+        let results: Vec<(String, bool)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners: Vec<&String> = results
+            .iter()
+            .filter_map(|(pid, won)| won.then_some(pid))
+            .collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "exactly one racer must win single-use token"
+        );
+
+        let winner_id = winners[0];
+        let loser_id = &results.iter().find(|(_, won)| !won).unwrap().0;
+        assert!(auth.is_authorized(winner_id));
+        assert!(!auth.is_authorized(loser_id));
+        assert_eq!(auth.authorized_peer_count(), 1);
+        assert_ne!(auth.active_pairing_token().as_deref(), Some(token.as_str()));
+
+        // Reload from disk matches in-memory state exactly.
+        let reloaded = AuthorizedClientsStore::load_or_create(&dir).unwrap();
+        assert!(reloaded.is_authorized(winner_id));
+        assert!(!reloaded.is_authorized(loser_id));
+        assert_eq!(reloaded.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_token_rng_write_rename_faults_zero_ghost_auth_and_preserve_existing_lan_p2p_peers() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela_tls_fault_test_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let auth = HostAuthManager::new(Some(&dir), true).unwrap();
+
+        // Pre-enroll existing authorized device A with unified Ed25519 pubkey (LAN + P2P).
+        let peer_a_pk = "a".repeat(64);
+        let peer_a_tls = format!("tls:{}", "1".repeat(64));
+        let peer_a_p2p = format!("p2p:{peer_a_pk}");
+        let tok0 = auth.active_pairing_token().unwrap();
+        assert!(
+            auth.verify_token_and_enroll_with_pubkey(
+                &peer_a_tls,
+                Some(&peer_a_pk),
+                &tok0,
+                Some("phone-a".into()),
+                Some("Owner".into()),
+            )
+            .unwrap()
+        );
+        assert!(auth.is_authorized_identity(&peer_a_tls, Some(&peer_a_pk)));
+        assert!(auth.is_authorized_identity(&peer_a_p2p, None));
+
+        // 1. Inject RNG failure during enrollment of Peer B.
+        let tok_before_rng_fail = auth.active_pairing_token().unwrap();
+        auth.set_token_generator(Arc::new(|| {
+            Err(TransportError::Tls("injected CSPRNG failure".into()))
+        }));
+        let err = auth
+            .verify_token_and_enroll("tls:peer-b-rng", &tok_before_rng_fail, None, None)
+            .expect_err("RNG failure must reject enrollment");
+        assert!(
+            !err.to_string().contains(&tok_before_rng_fail),
+            "error must never leak pairing token"
+        );
+        assert!(!auth.is_authorized("tls:peer-b-rng"));
+        assert_eq!(auth.active_pairing_token(), None);
+        assert_eq!(auth.pairing_token_status(), PairingTokenStatus::Disabled);
+        // Old token MUST NOT be restored even if RNG recovers before manual rotate.
+        auth.set_token_generator(Arc::new(generate_pairing_token));
+        assert!(
+            !auth
+                .verify_token_and_enroll("tls:peer-b-replay", &tok_before_rng_fail, None, None)
+                .unwrap()
+        );
+        // Existing Peer A remains authorized over both LAN and P2P and on disk.
+        assert!(auth.is_authorized_identity(&peer_a_tls, Some(&peer_a_pk)));
+        assert!(auth.is_authorized_identity(&peer_a_p2p, None));
+        let reloaded1 = AuthorizedClientsStore::load_or_create(&dir).unwrap();
+        assert_eq!(reloaded1.len(), 1);
+        assert!(reloaded1.is_authorized(&peer_a_tls));
+        assert!(!reloaded1.is_authorized("tls:peer-b-rng"));
+
+        // 2. Manual rotation recovers pairing; now inject temp-file WRITE failure.
+        let tok_before_write_fail = auth.rotate_pairing_token().unwrap();
+        auth.set_persist_ops(AuthPersistOps {
+            write_tmp: Arc::new(|_tmp, _bytes| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected write_tmp failure",
+                ))
+            }),
+            rename: Arc::new(|from, to| fs::rename(from, to)),
+        });
+        let err = auth
+            .verify_token_and_enroll("tls:peer-c-write", &tok_before_write_fail, None, None)
+            .expect_err("write failure must reject enrollment");
+        assert!(!err.to_string().contains(&tok_before_write_fail));
+        assert!(!auth.is_authorized("tls:peer-c-write"));
+        assert_eq!(auth.authorized_peer_count(), 1);
+        assert_eq!(auth.active_pairing_token(), None);
+        assert_eq!(auth.pairing_token_status(), PairingTokenStatus::Disabled);
+        assert!(auth.is_authorized_identity(&peer_a_tls, Some(&peer_a_pk)));
+        assert!(auth.is_authorized_identity(&peer_a_p2p, None));
+
+        // 3. Recover persist ops & rotate; now inject RENAME failure after real temp file write.
+        let tok_before_rename_fail = auth.rotate_pairing_token().unwrap();
+        auth.set_persist_ops(AuthPersistOps {
+            write_tmp: Arc::new(write_private_temp_file),
+            rename: Arc::new(|_tmp, _dst| Err(std::io::Error::other("injected rename failure"))),
+        });
+        let err = auth
+            .verify_token_and_enroll("tls:peer-d-rename", &tok_before_rename_fail, None, None)
+            .expect_err("rename failure must reject enrollment");
+        assert!(!err.to_string().contains(&tok_before_rename_fail));
+        assert!(!auth.is_authorized("tls:peer-d-rename"));
+        assert_eq!(auth.authorized_peer_count(), 1);
+        assert_eq!(auth.active_pairing_token(), None);
+        assert_eq!(auth.pairing_token_status(), PairingTokenStatus::Disabled);
+
+        // Verify zero leftover `.tmp` files and exact disk consistency after rename failure.
+        let tmp_leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            tmp_leftovers.is_empty(),
+            "failed atomic rename must clean up temp file, found: {tmp_leftovers:?}"
+        );
+        let reloaded2 = AuthorizedClientsStore::load_or_create(&dir).unwrap();
+        assert_eq!(reloaded2.len(), 1);
+        assert!(reloaded2.is_authorized_identity(&peer_a_tls, Some(&peer_a_pk)));
+        assert!(reloaded2.is_authorized_identity(&peer_a_p2p, None));
+        assert!(!reloaded2.is_authorized("tls:peer-d-rename"));
+
+        // 4. Restore real persist ops -> revoke_all_peers_and_rotate clears disk & refreshes token.
+        auth.set_persist_ops(AuthPersistOps::real());
+        let (removed, post_revoke_tok) = auth.revoke_all_peers_and_rotate().unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(auth.authorized_peer_count(), 0);
+        assert_eq!(
+            auth.active_pairing_token().as_deref(),
+            Some(post_revoke_tok.as_str())
+        );
+        let reloaded3 = AuthorizedClientsStore::load_or_create(&dir).unwrap();
+        assert!(reloaded3.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

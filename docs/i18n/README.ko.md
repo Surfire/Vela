@@ -160,6 +160,6 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 ## 라이선스 및 상표권
 
-- **코어 엔진 및 앱 (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (**상용 듀얼 라이선스** 제공).
-- **프로토콜·스킬·문서**: `vela-protocol`, `SKILL.md`, 문서 및 `v0.1–v0.7.x` 이전 버전은 영구적으로 **MIT License**입니다.
+- **코어 엔진 및 앱 (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (대응 소스 및 빌드 안내는 [SOURCE.md](../../SOURCE.md), **상용 듀얼 라이선스** 제공).
+- **프로토콜·스킬·플러그인 템플릿·문서**: `vela-protocol` ([`core/vela-protocol/LICENSE`](../../core/vela-protocol/LICENSE)), [`SKILL.md`](../../SKILL.md), 플러그인 템플릿, 문서 및 `v0.1–v0.7.x` 이전 버전은 영구적으로 **[MIT License](../../LICENSE-MIT)**입니다.
 - **상표권 고지**: 라이선스는 소스 코드에만 적용되며 "Vela" 명칭과 공식 로고 자산은 공식 릴리스 전용입니다.

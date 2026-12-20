@@ -160,6 +160,6 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 ## 授權與商標聲明
 
-- **核心引擎與應用程式（`v0.8+`）**：採用 **[GNU AGPL-3.0-or-later](../../LICENSE)**，另提供 **商業雙授權（Commercial Dual-License）**。
-- **協定、Skill 與文件**：`vela-protocol`、`SKILL.md` 與文件維持 **MIT License**；`v0.1–v0.7.x` 歷史版本永久維持 **MIT License**。
+- **核心引擎與應用程式（`v0.8+`）**：採用 **[GNU AGPL-3.0-or-later](../../LICENSE)**（對應原始碼與建置說明見 [SOURCE.md](../../SOURCE.md)），另提供 **商業雙授權（Commercial Dual-License）**。
+- **協定、Skill、外掛範本與文件**：`vela-protocol`（[`core/vela-protocol/LICENSE`](../../core/vela-protocol/LICENSE)）、[`SKILL.md`](../../SKILL.md)、外掛範本與文件維持 **[MIT License](../../LICENSE-MIT)**；`v0.1–v0.7.x` 歷史版本永久維持 **[MIT License](../../LICENSE-MIT)**。
 - **商標聲明**：開源授權僅適用於原始碼，「Vela」名稱與官方圖示資產保留供官方發行版使用。

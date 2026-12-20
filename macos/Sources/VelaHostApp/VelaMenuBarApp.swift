@@ -115,7 +115,9 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.p2pEnabled = defaults.object(forKey: Self.p2pEnabledKey) as? Bool ?? true
         self.customRelayURL = defaults.string(forKey: Self.customRelayURLKey) ?? ""
         self.p2pEndpointId = controller.p2pEndpointId
-        self.pairingToken = controller.pairingToken
+        let liveInitialToken = controller.pairingToken
+        self.pairingToken = liveInitialToken
+        self.isQRExpanded = !hasPairedBefore && !liveInitialToken.isEmpty
 
         if self.isRunningFromAppBundle {
             self.launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -340,9 +342,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         if let controller {
             p2pEndpointId = controller.p2pEndpointId
             let liveToken = controller.pairingToken
-            if !liveToken.isEmpty {
-                pairingToken = liveToken
-            }
+            pairingToken = liveToken
             let liveCount = controller.authorizedPeerCount
             if liveCount > authorizedPeerCount {
                 // Auto-shield QR immediately once a new device finishes enrolling.
@@ -363,10 +363,17 @@ final class VelaMenuBarViewModel: ObservableObject {
             launchAtLogin = SMAppService.mainApp.status == .enabled
         }
 
-        let payload = pairingInfo.toQRJSONString()
-        if payload != lastQRPayload || qrImage == nil {
-            lastQRPayload = payload
-            qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)
+        if pairingToken.isEmpty {
+            lastQRPayload = ""
+            qrImage = nil
+            isQRExpanded = false
+            isSettingsQRRevealed = false
+        } else {
+            let payload = pairingInfo.toQRJSONString()
+            if payload != lastQRPayload || qrImage == nil {
+                lastQRPayload = payload
+                qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)
+            }
         }
     }
 
@@ -446,6 +453,10 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func copyPairingJSON() {
+        guard !pairingToken.isEmpty else {
+            showFeedback("配对码已过期或不可用，请点击「刷新配对码」重新生成")
+            return
+        }
         copyToPasteboard(pairingInfo.toQRJSONString(), feedback: "已复制配对码")
     }
 
@@ -455,6 +466,11 @@ final class VelaMenuBarViewModel: ObservableObject {
 
     func rotatePairingToken() {
         guard let newToken = controller?.rotatePairingToken(), !newToken.isEmpty else {
+            pairingToken = ""
+            lastQRPayload = ""
+            qrImage = nil
+            isQRExpanded = false
+            isSettingsQRRevealed = false
             showFeedback("刷新配对码失败")
             return
         }
@@ -467,6 +483,11 @@ final class VelaMenuBarViewModel: ObservableObject {
 
     func revokeAllAuthorizedPeers() {
         guard let newToken = controller?.revokeAllAuthorizedPeers(), !newToken.isEmpty else {
+            pairingToken = ""
+            lastQRPayload = ""
+            qrImage = nil
+            isQRExpanded = false
+            isSettingsQRRevealed = false
             showFeedback("撤销全部授权失败")
             return
         }

@@ -160,6 +160,6 @@ O `Surfire/Vela` entrega toda a base open source. O copiloto de voz e visão em 
 
 ## Licença e marca
 
-- **Motor principal e aplicativos (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (com opção de **dupla licença comercial**).
-- **Protocolo, Skills e documentação**: `vela-protocol`, `SKILL.md`, documentação e versões `v0.1–v0.7.x` permanecem permanentemente **MIT License**.
+- **Motor principal e aplicativos (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (código-fonte correspondente e compilação em [SOURCE.md](../../SOURCE.md), com opção de **dupla licença comercial**).
+- **Protocolo, Skills, modelos de plugins e documentação**: `vela-protocol` ([`core/vela-protocol/LICENSE`](../../core/vela-protocol/LICENSE)), [`SKILL.md`](../../SKILL.md), modelos de plugins, documentação e versões `v0.1–v0.7.x` permanecem permanentemente **[MIT License](../../LICENSE-MIT)**.
 - **Aviso de marca**: as licenças cobrem apenas o código-fonte; o nome “Vela” e os logotipos oficiais são reservados aos lançamentos oficiais.

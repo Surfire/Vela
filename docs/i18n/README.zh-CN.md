@@ -174,6 +174,6 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 ## 开源协议与商标声明
 
-- **核心引擎与应用（`v0.8+`）**：采用 **[GNU AGPL-3.0-or-later](../../LICENSE)** 协议开源，并提供 **Commercial Dual-License（商业双许可）**。
-- **协议层、Skill 与文档**：`vela-protocol`、`SKILL.md` 与文档继续保持 **MIT License**；`v0.1–v0.7.x` 历史版本永久维持 **MIT License**。
+- **核心引擎与应用（`v0.8+`）**：采用 **[GNU AGPL-3.0-or-later](../../LICENSE)** 协议开源（对应源码与构建说明见 [SOURCE.md](../../SOURCE.md)），并提供 **Commercial Dual-License（商业双许可）**。
+- **协议层、Skill、插件模板与文档**：`vela-protocol`（[`core/vela-protocol/LICENSE`](../../core/vela-protocol/LICENSE)）、[`SKILL.md`](../../SKILL.md)、插件模板与文档继续保持 **[MIT License](../../LICENSE-MIT)**；`v0.1–v0.7.x` 历史版本永久维持 **[MIT License](../../LICENSE-MIT)**。
 - **商标保留**：开源协议仅授权源代码，**"Vela"** 名称与官方图标资产（`docs/brand/`、`windows/assets/vela.ico`、`site/assets/brand/`）仅限官方发行版使用。

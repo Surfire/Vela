@@ -160,6 +160,6 @@ Vertiefende Dokumentation unter [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE
 
 ## Lizenz & Markenhinweis
 
-- **Kern-Engine & Apps (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (inkl. **Commercial Dual-License**-Option).
-- **Protokoll, Skills & Doku**: `vela-protocol`, `SKILL.md`, Dokumentation und `v0.1–v0.7.x` bleiben dauerhaft **MIT License**.
+- **Kern-Engine & Apps (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (zugehöriger Quellcode & Build-Hinweise in [SOURCE.md](../../SOURCE.md), inkl. **Commercial Dual-License**-Option).
+- **Protokoll, Skills, Plugin-Vorlagen & Doku**: `vela-protocol` ([`core/vela-protocol/LICENSE`](../../core/vela-protocol/LICENSE)), [`SKILL.md`](../../SKILL.md), Plugin-Vorlagen, Dokumentation und `v0.1–v0.7.x` bleiben dauerhaft **[MIT License](../../LICENSE-MIT)**.
 - **Markenhinweis**: Open-Source-Lizenzen gelten nur für den Quellcode; der Name „Vela“ und offizielle Logos sind offiziellen Releases vorbehalten.

@@ -169,6 +169,10 @@ jobs:
             --zip dist/Vela-macos-arm64.zip \
             --expected-version "$VELA_VERSION" \
             --expected-build "$VELA_BUILD_NUMBER"
+          python3 -B scripts/verify-artifact-metadata.py macos \
+            --dmg dist/Vela-macos-arm64.dmg \
+            --expected-version "$VELA_VERSION" \
+            --expected-build "$VELA_BUILD_NUMBER"
           ls -lh dist
 
       - name: Cleanup temporary signing material
@@ -391,9 +395,20 @@ jobs:
           New-Item -ItemType Directory -Force -Path windows-dist | Out-Null
           $exe = Resolve-Path "windows/target/release/vela-win.exe"
 
-          # 1. Portable ZIP
+          # 1. Portable ZIP (stage EXE + Licenses\ so portable distribution includes full license notices)
           $zipPath = Join-Path (Resolve-Path "windows-dist") "Vela-windows-x64-portable.zip"
-          Compress-Archive -Path $exe -DestinationPath $zipPath -Force
+          $portableStage = Join-Path $env:RUNNER_TEMP "vela-win-portable-stage"
+          if (Test-Path $portableStage) { Remove-Item -Recurse -Force $portableStage }
+          New-Item -ItemType Directory -Force -Path (Join-Path $portableStage "Licenses") | Out-Null
+          Copy-Item -Path $exe -Destination (Join-Path $portableStage "vela-win.exe") -Force
+          foreach ($lic in @("LICENSE", "LICENSE-MIT", "THIRD_PARTY.md", "SOURCE.md")) {
+            if (-not (Test-Path -LiteralPath $lic -PathType Leaf)) {
+              throw "Required license/source file missing: $lic"
+            }
+            Copy-Item -Path $lic -Destination (Join-Path (Join-Path $portableStage "Licenses") $lic) -Force
+          }
+          Compress-Archive -Path (Join-Path $portableStage "*") -DestinationPath $zipPath -Force
+          Remove-Item -Recurse -Force $portableStage
 
           # 2. Inno Setup 6 installer (check real install dirs before Chocolatey shims)
           function Find-Iscc {
@@ -432,7 +447,7 @@ jobs:
           $defaultBuild = if ($gradleText -match '\bversionCode\s*=\s*(\d+)') { [int]$Matches[1] } else { 8 }
           $runNum = if ($env:GITHUB_RUN_NUMBER) { [int]$env:GITHUB_RUN_NUMBER } else { 0 }
           $buildNum = [string]([Math]::Max($defaultBuild, $runNum))
-          python -B scripts/verify-artifact-metadata.py windows --exe "$exe" --installer "$installerPath" --expected-version "$version" --expected-build "$buildNum"
+          python -B scripts/verify-artifact-metadata.py windows --exe "$exe" --installer "$installerPath" --portable-zip "$zipPath" --expected-version "$version" --expected-build "$buildNum"
           $sha256 = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $sizeBytes = (Get-Item $installerPath).Length
           $repo = $env:GITHUB_REPOSITORY
@@ -511,6 +526,7 @@ jobs:
         env:
           VELA_UPDATE_SIGNING_KEY_PEM: ${{ secrets.VELA_UPDATE_SIGNING_KEY_PEM }}
           WINDOWS_INCLUDED: ${{ needs.build-windows.result == 'success' }}
+          TAG: ${{ needs.build-macos.outputs.tag }}
         run: |
           if [ -z "${VELA_UPDATE_SIGNING_KEY_PEM:-}" ]; then
             echo "::error::VELA_UPDATE_SIGNING_KEY_PEM is required to sign detached .sig update manifests." >&2
@@ -532,6 +548,18 @@ jobs:
             done
           done
 
+          # Include license texts and exact corresponding source archive (AGPL-3.0-or-later §6/§13)
+          # BEFORE computing SHA256SUMS.txt and before publishing the GitHub Release.
+          for lic in LICENSE LICENSE-MIT THIRD_PARTY.md SOURCE.md; do
+            if [ ! -s "repo/$lic" ]; then
+              echo "::error::Missing or empty license/source file repo/$lic" >&2
+              exit 1
+            fi
+            cp "repo/$lic" "release-assets/$lic"
+          done
+          cmp -s repo/LICENSE-MIT repo/core/vela-protocol/LICENSE
+          git -C repo archive --format=tar.gz --prefix="Vela-${TAG}/" HEAD -o "release-assets/Vela-${TAG}-src.tar.gz"
+
           if [ "$WINDOWS_INCLUDED" = "true" ]; then
             ACTIVE_PLATFORMS="macos,windows,android"
           else
@@ -550,6 +578,11 @@ jobs:
             --expected-pubkey-hex "08c28947ff13c66ff4e6b6569df6786edb7ce1e1d435783c995aaf81607a8002"
           rm -rf "$SIGN_DIR"
           trap - EXIT
+
+          # Gate publishing on verified license attachments, corresponding source archive, and bundled artifact contents.
+          python3 -B repo/scripts/verify-artifact-metadata.py release-dir \
+            --dir release-assets \
+            --tag "$TAG"
 
           (
             cd release-assets

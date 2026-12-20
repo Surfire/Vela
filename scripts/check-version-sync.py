@@ -367,6 +367,179 @@ def read_windows_updater_user_agent(rs_path: Path, windows_cargo_version: str) -
     raise RuntimeError(f"Could not find VelaHost-Windows/<version> User-Agent in {rs_path}")
 
 
+def read_rust_workspace_license(cargo_toml: Path) -> str:
+    text = cargo_toml.read_text(encoding="utf-8")
+    try:
+        import tomllib  # type: ignore[import-not-found]
+
+        data = tomllib.loads(text)
+        lic = data.get("workspace", {}).get("package", {}).get("license")
+        if isinstance(lic, str) and lic.strip():
+            return lic.strip()
+    except ModuleNotFoundError:
+        pass
+
+    in_ws_pkg = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_ws_pkg = stripped == "[workspace.package]"
+            continue
+        if in_ws_pkg:
+            m = re.match(r'^license\s*=\s*"([^"]+)"', stripped)
+            if m:
+                return m.group(1).strip()
+    raise RuntimeError(f"Could not find [workspace.package] license in {cargo_toml}")
+
+
+def read_rust_package_license(cargo_toml: Path) -> str:
+    text = cargo_toml.read_text(encoding="utf-8")
+    try:
+        import tomllib  # type: ignore[import-not-found]
+
+        data = tomllib.loads(text)
+        lic = data.get("package", {}).get("license")
+        if isinstance(lic, str) and lic.strip():
+            return lic.strip()
+    except ModuleNotFoundError:
+        pass
+
+    in_pkg = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_pkg = stripped == "[package]"
+            continue
+        if in_pkg:
+            m = re.match(r'^license\s*=\s*"([^"]+)"', stripped)
+            if m:
+                return m.group(1).strip()
+    raise RuntimeError(f"Could not find [package] license in {cargo_toml}")
+
+
+def check_license_consistency(root: Path, manifest_semver: SemVer | None) -> list[str]:
+    """Enforce v0.8+ AGPL-3.0-or-later + MIT protocol/doc license consistency across manifests & UI."""
+    if manifest_semver is None or (manifest_semver.major, manifest_semver.minor) < (0, 8):
+        return []
+
+    errors: list[str] = []
+
+    try:
+        core_lic = read_rust_workspace_license(root / "core/Cargo.toml")
+        if core_lic != "AGPL-3.0-or-later":
+            errors.append(f"core/Cargo.toml [workspace.package] license={core_lic!r}, expected 'AGPL-3.0-or-later'")
+    except RuntimeError as exc:
+        errors.append(str(exc))
+
+    try:
+        win_lic = read_rust_package_license(root / "windows/Cargo.toml")
+        if win_lic != "AGPL-3.0-or-later":
+            errors.append(f"windows/Cargo.toml [package] license={win_lic!r}, expected 'AGPL-3.0-or-later'")
+    except RuntimeError as exc:
+        errors.append(str(exc))
+
+    proto_cargo = root / "core/vela-protocol/Cargo.toml"
+    if not proto_cargo.is_file():
+        errors.append("Missing core/vela-protocol/Cargo.toml")
+    else:
+        try:
+            proto_lic = read_rust_package_license(proto_cargo)
+            if proto_lic != "MIT":
+                errors.append(f"core/vela-protocol/Cargo.toml [package] license={proto_lic!r}, expected 'MIT'")
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    root_agpl = root / "LICENSE"
+    if not root_agpl.is_file() or "GNU AFFERO GENERAL PUBLIC LICENSE" not in root_agpl.read_text(encoding="utf-8", errors="replace"):
+        errors.append("LICENSE must exist and contain GNU AFFERO GENERAL PUBLIC LICENSE text")
+
+    root_mit = root / "LICENSE-MIT"
+    proto_mit = root / "core/vela-protocol/LICENSE"
+    if not root_mit.is_file():
+        errors.append("Missing root LICENSE-MIT")
+    else:
+        mit_text = root_mit.read_text(encoding="utf-8", errors="replace")
+        if "MIT License" not in mit_text or "Copyright (c) 2026 Surfire" not in mit_text:
+            errors.append("LICENSE-MIT must contain standard MIT License text with 'Copyright (c) 2026 Surfire'")
+        if not proto_mit.is_file():
+            errors.append("Missing core/vela-protocol/LICENSE")
+        elif root_mit.read_bytes() != proto_mit.read_bytes():
+            errors.append("core/vela-protocol/LICENSE must match root LICENSE-MIT byte-for-byte")
+
+    source_md = root / "SOURCE.md"
+    if not source_md.is_file() or "AGPL-3.0-or-later" not in source_md.read_text(encoding="utf-8", errors="replace"):
+        errors.append("SOURCE.md must exist and document AGPL-3.0-or-later corresponding source instructions")
+
+    third_party = root / "THIRD_PARTY.md"
+    if not third_party.is_file():
+        errors.append("Missing THIRD_PARTY.md")
+    else:
+        tp_text = third_party.read_text(encoding="utf-8", errors="replace")
+        if "released under the [MIT License](LICENSE)" in tp_text:
+            errors.append("THIRD_PARTY.md still states Vela is released under [MIT License](LICENSE)")
+        if "AGPL-3.0-or-later" not in tp_text or "LICENSE-MIT" not in tp_text:
+            errors.append("THIRD_PARTY.md must document both AGPL-3.0-or-later and LICENSE-MIT exceptions")
+
+    win_build_rs = root / "windows/build.rs"
+    if not win_build_rs.is_file():
+        errors.append("Missing windows/build.rs")
+    else:
+        br_text = win_build_rs.read_text(encoding="utf-8", errors="replace")
+        if 'res.set("LegalCopyright", "MIT License")' in br_text:
+            errors.append('windows/build.rs still sets LegalCopyright to "MIT License"')
+        if 'res.set("LegalCopyright", "Copyright (c) 2026 Surfire")' not in br_text:
+            errors.append('windows/build.rs must set LegalCopyright to "Copyright (c) 2026 Surfire"')
+
+    win_html = root / "windows/ui/index.html"
+    if win_html.is_file():
+        html_text = win_html.read_text(encoding="utf-8", errors="replace")
+        meta_m = re.search(r'id="version-meta"[^>]*>([^<]+)<', html_text)
+        if not meta_m or "· AGPL-3.0-or-later" not in meta_m.group(1):
+            errors.append("windows/ui/index.html #version-meta must display '· AGPL-3.0-or-later'")
+
+    win_app_js = root / "windows/ui/app.js"
+    if not win_app_js.is_file():
+        errors.append("Missing windows/ui/app.js")
+    else:
+        js_text = win_app_js.read_text(encoding="utf-8", errors="replace")
+        if "${verLabel} · MIT" in js_text:
+            errors.append("windows/ui/app.js still renders '${verLabel} · MIT' in #version-meta")
+        if "${verLabel} · AGPL-3.0-or-later" not in js_text:
+            errors.append("windows/ui/app.js must render '${verLabel} · AGPL-3.0-or-later' in #version-meta")
+
+    macos_main = root / "macos/Sources/VelaHostApp/VelaHostMain.swift"
+    if not macos_main.is_file():
+        errors.append("Missing macos/Sources/VelaHostApp/VelaHostMain.swift")
+    else:
+        mm_text = macos_main.read_text(encoding="utf-8", errors="replace")
+        if "Vela Host (MIT)" in mm_text:
+            errors.append("macos/Sources/VelaHostApp/VelaHostMain.swift still prints 'Vela Host (MIT)'")
+        if "Vela Host (AGPL-3.0-or-later)" not in mm_text:
+            errors.append("macos/Sources/VelaHostApp/VelaHostMain.swift must print 'Vela Host (AGPL-3.0-or-later)'")
+
+    macos_settings = root / "macos/Sources/VelaHostApp/VelaSettingsWindow.swift"
+    if not macos_settings.is_file():
+        errors.append("Missing macos/Sources/VelaHostApp/VelaSettingsWindow.swift")
+    else:
+        ms_text = macos_settings.read_text(encoding="utf-8", errors="replace")
+        if 'title: "MIT License"' in ms_text:
+            errors.append('macos/Sources/VelaHostApp/VelaSettingsWindow.swift still displays title: "MIT License"')
+        if 'title: "AGPL-3.0-or-later"' not in ms_text:
+            errors.append('macos/Sources/VelaHostApp/VelaSettingsWindow.swift must display title: "AGPL-3.0-or-later"')
+
+    pr_tpl = root / ".github/PULL_REQUEST_TEMPLATE.md"
+    if not pr_tpl.is_file():
+        errors.append("Missing .github/PULL_REQUEST_TEMPLATE.md")
+    else:
+        pr_text = pr_tpl.read_text(encoding="utf-8", errors="replace")
+        if "licensed under the [MIT License](../LICENSE)" in pr_text:
+            errors.append(".github/PULL_REQUEST_TEMPLATE.md still links [MIT License](../LICENSE)")
+        if "AGPL-3.0-or-later" not in pr_text or "LICENSE-MIT" not in pr_text:
+            errors.append(".github/PULL_REQUEST_TEMPLATE.md must reference AGPL-3.0-or-later and LICENSE-MIT")
+
+    return errors
+
+
 def check_repo_version_sync(root: Path, *, tag: str = "", strict: bool = False) -> list[str]:
     errors: list[str] = []
 
@@ -475,6 +648,8 @@ def check_repo_version_sync(root: Path, *, tag: str = "", strict: bool = False) 
                     f"does not match manifest version '{manifest_version}'"
                 )
 
+    errors.extend(check_license_consistency(root, manifest_semver))
+
     return errors
 
 
@@ -490,9 +665,24 @@ def _write_synthetic_repo(
         if direct_win_cta
         else "https://github.com/Surfire/Vela/releases/latest"
     )
+    sv = parse_semver(version, allow_v_prefix=False)
+    is_agpl_era = (sv.major, sv.minor) >= (0, 8)
+    mit_text = (
+        "MIT License\n\n"
+        "Copyright (c) 2026 Surfire\n\n"
+        "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
+    )
+    win_meta_license = "AGPL-3.0-or-later" if is_agpl_era else "MIT"
     files = {
-        "core/Cargo.toml": f'[workspace.package]\nversion = "{version}"\n',
-        "windows/Cargo.toml": f'[package]\nname = "vela-win"\nversion = "{version}"\n',
+        "core/Cargo.toml": (
+            f'[workspace.package]\nversion = "{version}"\n'
+            + ('license = "AGPL-3.0-or-later"\n' if is_agpl_era else 'license = "MIT"\n')
+        ),
+        "core/vela-protocol/Cargo.toml": '[package]\nname = "vela-protocol"\nlicense = "MIT"\n',
+        "windows/Cargo.toml": (
+            f'[package]\nname = "vela-win"\nversion = "{version}"\n'
+            + ('license = "AGPL-3.0-or-later"\n' if is_agpl_era else 'license = "MIT"\n')
+        ),
         "windows/installer/vela.iss": f'#define MyAppVersion "{version}"\n',
         "scripts/build-macos-app.sh": (
             f'VELA_VERSION="${{VELA_VERSION:-{version}}}"\n'
@@ -512,10 +702,10 @@ def _write_synthetic_repo(
             f'cask "vela" do\n  version "{version}"\n  sha256 "{"0" * 64}"\nend\n'
         ),
         "site/index.html": (
-            f'<span data-i18n="heroBadge">v{version} · MIT</span>\n'
+            f'<span data-i18n="heroBadge">v{version} · {win_meta_license}</span>\n'
             f'<a id="cta-win-download" href="{cta_href}">Win</a>\n'
             f'<span data-i18n="winCardFiles">Vela-{version}-win64-setup.exe</span>\n'
-            f'<span data-i18n="footerBrand">Vela v{version} · MIT</span>\n'
+            f'<span data-i18n="footerBrand">Vela v{version} · {win_meta_license}</span>\n'
         ),
         "site/app.js": (
             f'var COPY = {{ zh: {{ heroBadge: "v{version} · zh", winCardFiles: "Vela-{version}-win64-setup.exe", '
@@ -524,9 +714,23 @@ def _write_synthetic_repo(
             f'noteWin: "Installer Vela-{version}-win64-setup.exe", footerBrand: "Vela v{version} · en" }} }};\n'
         ),
         "windows/ui/index.html": (
-            f'<div id="version-meta">v{version} · MIT</div>\n'
+            f'<div id="version-meta">v{version} · {win_meta_license}</div>\n'
             f'<span id="about-version-pill">v{version}</span>\n'
         ),
+        "windows/ui/app.js": f'if (verMeta) verMeta.textContent = `${{verLabel}} · {win_meta_license}`;\n',
+        "windows/build.rs": 'res.set("LegalCopyright", "Copyright (c) 2026 Surfire");\n',
+        "macos/Sources/VelaHostApp/VelaHostMain.swift": (
+            'print("  Vela Host (AGPL-3.0-or-later) listening on UDP :\\(info.port)")\n'
+        ),
+        "macos/Sources/VelaHostApp/VelaSettingsWindow.swift": (
+            'secondaryLinkButton(title: "AGPL-3.0-or-later", icon: "doc.text", url: VelaUpdater.licenseURL)\n'
+        ),
+        "LICENSE": "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007\n",
+        "LICENSE-MIT": mit_text,
+        "core/vela-protocol/LICENSE": mit_text,
+        "SOURCE.md": "# Corresponding Source\nAGPL-3.0-or-later\n",
+        "THIRD_PARTY.md": "AGPL-3.0-or-later + [MIT License](LICENSE-MIT)\n",
+        ".github/PULL_REQUEST_TEMPLATE.md": "- [ ] Licensed under AGPL-3.0-or-later / [LICENSE-MIT](../LICENSE-MIT)\n",
     }
     for rel, content in files.items():
         path = root / rel
@@ -586,7 +790,38 @@ def run_self_test() -> None:
             errs = check_repo_version_sync(root, strict=True)
             assert errs, f"Expected drift detection for mutation in {rel}"
 
-    print("[vela] check-version-sync.py self-test passed (SemVer 2.0 + passing & 7 failing fixtures).")
+        # v0.8+ license consistency passing baselines (GA + RC)
+        _write_synthetic_repo(root, version="0.8.0", build=40, direct_win_cta=False)
+        assert check_repo_version_sync(root, strict=True, tag="v0.8.0") == []
+        assert check_repo_version_sync(root, strict=True, tag="v0.8.0-rc.2") == []
+
+        # Negative license consistency mutations must all be caught
+        license_mutations = [
+            ("core/vela-protocol/LICENSE", "Copyright (c) 2026 Surfire", "Copyright (c) 2025 Other"),
+            ("windows/build.rs", 'res.set("LegalCopyright", "Copyright (c) 2026 Surfire")', 'res.set("LegalCopyright", "MIT License")'),
+            ("windows/ui/index.html", "· AGPL-3.0-or-later", "· AGPL-3.0"),
+            ("windows/ui/app.js", "${verLabel} · AGPL-3.0-or-later", "${verLabel} · MIT"),
+            ("macos/Sources/VelaHostApp/VelaHostMain.swift", "Vela Host (AGPL-3.0-or-later)", "Vela Host (MIT)"),
+            ("macos/Sources/VelaHostApp/VelaSettingsWindow.swift", 'title: "AGPL-3.0-or-later"', 'title: "MIT License"'),
+            ("THIRD_PARTY.md", "AGPL-3.0-or-later + [MIT License](LICENSE-MIT)", "released under the [MIT License](LICENSE)"),
+            (".github/PULL_REQUEST_TEMPLATE.md", "AGPL-3.0-or-later / [LICENSE-MIT](../LICENSE-MIT)", "licensed under the [MIT License](../LICENSE)"),
+            ("core/Cargo.toml", 'license = "AGPL-3.0-or-later"', 'license = "MIT"'),
+        ]
+        for rel, old, new in license_mutations:
+            _write_synthetic_repo(root, version="0.8.0", build=40, direct_win_cta=False)
+            p = root / rel
+            text = p.read_text(encoding="utf-8")
+            assert old in text
+            p.write_text(text.replace(old, new, 1), encoding="utf-8")
+            errs = check_repo_version_sync(root, strict=True)
+            assert errs, f"Expected license drift detection for mutation in {rel}"
+
+        # Missing SOURCE.md must also fail
+        _write_synthetic_repo(root, version="0.8.0", build=40, direct_win_cta=False)
+        (root / "SOURCE.md").unlink()
+        assert check_repo_version_sync(root, strict=True), "Expected error when SOURCE.md is missing"
+
+    print("[vela] check-version-sync.py self-test passed (SemVer 2.0 + version & v0.8+ license gates).")
 
 
 def main(argv: list[str]) -> int:

@@ -13,7 +13,7 @@
 | **FR3** | 国产/中英文 Android 输入法 100% 兼容、语音安全直输 | Android 哨兵缓冲原生 `InputConnection` + 120Hz 本地组字预览 → 主机三级 Unicode 直注（`AXSelectedText` → `CGEventKeyboardSetUnicodeString` / `SendInput` UTF-16 → `TransientType` 原子剪贴板）+ 终端防自动回车语音预览胶囊 |
 | **FR4** | 120Hz 超低延迟流畅 + 高清低闪烁画质 | 双层呈现器 `FrameSurfacePresenter`：常规解锁桌面走高码率硬件 `VideoToolbox` / `NVENC` (8/10-bit HEVC) → Android `dlopen` 零 GC NDK `AMediaCodec` 直出 `SurfaceView`（零切层闪烁）；Windows Winlogon 锁屏安全桌面、Apple RFB 与非 NDK 兼容路径自动叠加无损 4:4:4 `BitmapOverlay` |
 | **FR5** | 弱网/跨网零花屏 + 多路低延迟直连 | 共享 Rust `quinn` 内核：`QUIC Stream-per-Frame`（`gop_id` 纪元围栏、RFC 9000 `1200B` 最小载荷地板 + 禁用 PMTUD）+ `QUIC Unreliable Datagrams (0x05 FastInput / 0x06 CursorPosition)` + 独立音频单向流 `UniStreamKind::Audio (0x03)` + **ABR 2.0**（滑动窗口 `min-RTT` + **BBR3** 覆盖直连与 `iroh` P2P）+ Happy Eyeballs 并发竞速 |
-| **FR6** | 零信任端到端安全、加固级远程解锁与可观测性 | 双向 Ed25519 TLS 1.3 认证（握手校验客户端证书 + Stream 0 `AuthorizedClientsStore` / `Hello.pairing_token` 准入控制，未授权以 QUIC `401` 拒绝）、纯 Rust `vela-rfb` 加固 Apple DH（`128–4096-bit` 模数上界）、Windows 加固 `VelaHostService`（`LocalSystem` 派生 `--session-agent` + `SendSAS`）、`AndroidKeyStore` 生物识别保险库与 `SessionTelemetry` |
+| **FR6** | 零信任端到端安全、加固级远程解锁与可观测性 | Direct QUIC 默认 ECDSA P-256 自签主机证书（客户端 SHA-256 指纹 TOFU / pinning）+ Ed25519 客户端证书、`iroh` P2P Ed25519 `EndpointId` 鉴权；启用主机认证（持久化宿主默认开启）时在 Stream 0 会话准入前校验 `AuthorizedClientsStore` 或一次性限时 `Hello.pairing_token`（未授权以 QUIC `401` 拒绝）；纯 Rust `vela-rfb` 加固 Apple DH（`128–4096-bit` 模数上界）、Windows 加固 `VelaHostService`（`LocalSystem` 派生 `--session-agent` + `SendSAS`）、`AndroidKeyStore` 生物识别保险库与 `SessionTelemetry` |
 
 ---
 
@@ -64,9 +64,10 @@ flowchart LR
 
 ## 3. 核心架构子系统
 
-### 3.1 零信任双向认证（mTLS 1.3 + `AuthorizedClientsStore`）
-- **双向 Ed25519 证书认证**：主机与客户端均生成持久化 Ed25519 自签证书；配对阶段通过二维码或一次性配对令牌（Pairing Token）完成首次信任绑定。
-- **`AuthorizedClientsStore`**：主机端在 TLS 1.3 握手阶段校验客户端 Ed25519 证书，并在 Stream 0 会话准入前校验 `AuthorizedClientsStore` 持久化指纹白名单或一次性 `Hello.pairing_token`；未授权连接在会话建立前直接以 QUIC 错误码 `401` 拒绝，杜绝未授权局域网扫描或越权接入。
+### 3.1 零信任传输认证与准入控制（TLS 1.3 + `iroh` P2P + `AuthorizedClientsStore`）
+- **Direct QUIC 传输身份与指纹固定（TOFU / Pinning）**：主机端默认通过 `rcgen` 生成持久化 **ECDSA P-256** 自签 X.509 证书（`host_cert.der` / `host_key.der`），客户端通过 SHA-256 证书指纹执行 **pinning**（已配对/扫码提供指纹时严格强校验）或首次连接 **TOFU** 观测；客户端侧生成持久化 **Ed25519** 自签客户端证书（`client_cert.der` / `client_key.der`）并在 TLS 1.3 握手中提交以供主机端密码学验签。
+- **`iroh` P2P 端点鉴权**：跨网 P2P 通道使用 **Ed25519 `EndpointId`** 进行端到端双向身份鉴权（客户端复用其 Ed25519 身份种子，主机使用持久化 `p2p_secret.key`），客户端严格校验远端主机 `EndpointId` 匹配。
+- **启用认证时的 Stream 0 会话准入（`AuthorizedClientsStore` + 限时一次性配对码）**：持久化主机默认启用认证强制模式（临时回环测试服务器按需显式开启）。TLS 握手阶段向客户端发出证书请求但不以不透明 TLS alert 中断未带证书的旧版客户端，随后在 **Stream 0 会话准入前**统一校验已授权设备白名单（`AuthorizedClientsStore`，按客户端证书指纹或统一 Ed25519 公钥/`EndpointId` 匹配）或有效期内的一次性 `Hello.pairing_token`（默认 120 秒 TTL、单次消费后立即失效并原子持久化）；未通过准入校验的连接在建立会话前直接以 QUIC 错误码 `401` 关闭，不回放 `Hello`，杜绝未授权局域网扫描或越权接入。
 - **硬件级锁屏解锁保险库**：Android 端可选保存的主机解锁密码绑定 `AndroidKeyStore` AES-256-GCM 与 `BiometricPrompt CryptoObject`，仅在实时生物识别通过后解密并在发送完毕立即清零内存。
 
 ### 3.2 传输内核：QUIC Stream-per-Frame + Datagrams (`0x05`/`0x06`) + ABR 2.0

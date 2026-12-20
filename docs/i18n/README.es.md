@@ -160,6 +160,6 @@ Detalles técnicos completos en [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE
 
 ## Licencia y marca
 
-- **Motor principal y aplicaciones (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (opción de **doble licencia comercial**).
-- **Protocolo, Skills y documentación**: `vela-protocol`, `SKILL.md`, documentación y versiones `v0.1–v0.7.x` permanecen permanentemente bajo **MIT License**.
+- **Motor principal y aplicaciones (`v0.8+`)**: **[GNU AGPL-3.0-or-later](../../LICENSE)** (código fuente correspondiente e instrucciones de compilación en [SOURCE.md](../../SOURCE.md), opción de **doble licencia comercial**).
+- **Protocolo, Skills, plantillas de plugins y documentación**: `vela-protocol` ([`core/vela-protocol/LICENSE`](../../core/vela-protocol/LICENSE)), [`SKILL.md`](../../SKILL.md), plantillas de plugins, documentación y versiones `v0.1–v0.7.x` permanecen permanentemente bajo **[MIT License](../../LICENSE-MIT)**.
 - **Aviso de marca**: las licencias cubren solo el código; el nombre «Vela» y los logotipos oficiales quedan reservados para lanzamientos oficiales.
