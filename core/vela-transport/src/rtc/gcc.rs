@@ -51,13 +51,19 @@ pub const GCC_MIN_RAMP_INTERVAL: Duration = Duration::from_millis(200);
 /// WebRTC standard acknowledged-bitrate upper bound multiplier (`1.5x`).
 pub const GCC_ACKED_BITRATE_UPPER_MULTIPLIER: f64 = 1.5;
 
-/// Sustained standing-queue RTT inflation (`>= 20ms` for `>= 100ms`) triggering backoff to drain
-/// deep-buffer relays (e.g. TCP DERP / 5G RLC) where pure slope (`d(delay)/dt`) flattens at high queue.
+/// Sustained standing-queue RTT inflation (`>= 20ms` for `>= 100ms`) on LAN links triggering
+/// backoff to drain deep-buffer queues where pure slope (`d(delay)/dt`) flattens at high queue.
 pub const GCC_STANDING_QUEUE_BACKOFF_MS: f64 = 20.0;
-/// Standing-queue RTT inflation ceiling (`>= 10ms`) above which upward probing holds steady until drained.
+/// Standing-queue RTT inflation ceiling (`>= 10ms`) on LAN links above which upward probing holds.
 pub const GCC_STANDING_QUEUE_HOLD_MS: f64 = 10.0;
-/// Sustained duration (`>= 100ms`) before standing-queue inflation triggers backoff (immune to single-tick 5G spikes).
+/// Sustained duration (`>= 100ms`) on LAN links before standing-queue inflation triggers backoff.
 pub const GCC_STANDING_QUEUE_HOLD_DURATION: Duration = Duration::from_millis(100);
+/// Relaxed WAN/cellular (`baseline_rtt_ms >= 15ms`) standing-queue backoff floor (`>= 25ms`) so
+/// routine 5G radio jitter (e.g. `19ms -> 39ms` = `+20ms`) never triggers `0.85x` slashes while
+/// deep-buffer DERP (`p95 < 35ms`) and 16-pkt shallow policers (`46ms` cap) still drain cleanly.
+pub const GCC_WAN_STANDING_QUEUE_BACKOFF_MS: f64 = 25.0;
+/// Sustained WAN/cellular standing-queue duration (`>= 180ms`) required before backing off.
+pub const GCC_WAN_STANDING_QUEUE_HOLD_DURATION: Duration = Duration::from_millis(180);
 
 const MAX_OVERUSE_DELTA_MS: f64 = 60.0;
 const MAX_THRESHOLD_UPDATE_DELTA_MS: f64 = 100.0;
@@ -268,22 +274,29 @@ impl GccController {
         }
 
         let standing_queue_ms = self.update_standing_queue_ms(now, rtt);
-        let standing_queue_backoff_ms = if self.baseline_rtt_ms <= 45.0 {
-            GCC_STANDING_QUEUE_BACKOFF_MS
+        let is_wan_path = self.baseline_rtt_ms >= crate::abr::ABR_APP_LIMITED_MIN_RTT_MS;
+        let standing_queue_backoff_ms = if is_wan_path {
+            (self.baseline_rtt_ms * 0.55).max(GCC_WAN_STANDING_QUEUE_BACKOFF_MS)
         } else {
-            (self.baseline_rtt_ms * 0.55).max(GCC_STANDING_QUEUE_BACKOFF_MS)
+            GCC_STANDING_QUEUE_BACKOFF_MS
         };
         let standing_queue_hold_ms = if self.baseline_rtt_ms <= 45.0 {
             GCC_STANDING_QUEUE_HOLD_MS
         } else {
             (self.baseline_rtt_ms * 0.35).max(GCC_STANDING_QUEUE_HOLD_MS)
         };
-        let standing_queue_hold_dur = Duration::from_millis(
-            ((self.baseline_rtt_ms - 40.0).max(0.0) * 8.0
-                + GCC_STANDING_QUEUE_HOLD_DURATION.as_millis() as f64)
-                .clamp(GCC_STANDING_QUEUE_HOLD_DURATION.as_millis() as f64, 400.0)
-                as u64,
-        );
+        let standing_queue_hold_dur = if is_wan_path {
+            Duration::from_millis(
+                ((self.baseline_rtt_ms - 50.0).max(0.0) * 6.0
+                    + GCC_WAN_STANDING_QUEUE_HOLD_DURATION.as_millis() as f64)
+                    .clamp(
+                        GCC_WAN_STANDING_QUEUE_HOLD_DURATION.as_millis() as f64,
+                        400.0,
+                    ) as u64,
+            )
+        } else {
+            GCC_STANDING_QUEUE_HOLD_DURATION
+        };
         let sustained_standing_queue = if standing_queue_ms >= standing_queue_backoff_ms {
             let since = *self.standing_queue_since.get_or_insert(now);
             now.saturating_duration_since(since) >= standing_queue_hold_dur
@@ -618,6 +631,13 @@ impl GccController {
                         .is_some_and(|acked| u64::from(acked) * 100 >= u64::from(send_kbps) * 85)
             });
 
+        let wire_bottlenecked = acked_receive_kbps.is_none()
+            || actual_send_kbps.is_some_and(|send_kbps| {
+                send_kbps > 0
+                    && acked_receive_kbps
+                        .is_some_and(|acked| u64::from(acked) * 100 < u64::from(send_kbps) * 75)
+            });
+
         let standing_queue_congested =
             sustained_standing_queue && self.usage != BandwidthUsage::Underusing;
 
@@ -676,13 +696,13 @@ impl GccController {
                 self.last_backoff_anchored_to_acked =
                     !send_app_limited && acked_receive_kbps.is_some();
                 self.last_increase_at = Some(now);
-                self.update_fps_for_bitrate(loss_rate);
+                self.update_fps_for_bitrate(loss_rate, now, true);
             } else if let Some(upper) = acked_upper_kbps
                 && !send_app_limited
                 && self.current_kbps > upper
             {
                 self.current_kbps = upper.clamp(self.min_kbps, self.max_kbps);
-                self.update_fps_for_bitrate(loss_rate);
+                self.update_fps_for_bitrate(loss_rate, now, true);
             }
             return;
         }
@@ -691,17 +711,32 @@ impl GccController {
             self.last_backoff_anchored_to_acked = false;
         }
 
-        // Enforce WebRTC `<= 1.5 * acked_receive_kbps` upper bound whenever the sender is active
-        // (not app-limited) or when the caller explicitly passes `acked_receive_kbps` without a
-        // low-utilization app-limited send rate.
+        // Healthy zero-loss encoder-limited stream: when loss is 0%, delay gradient is normal,
+        // there is no sustained standing queue, and the network delivered >= 75% of what the
+        // encoder actually sent (`send <= target`), do NOT let `1.5 * acked` downward-clamp the
+        // target into a 2 Mbps death spiral (still cap upward blind ramp below).
+        let healthy_encoder_limited = self.usage == BandwidthUsage::Normal
+            && !sustained_standing_queue
+            && loss_rate == 0.0
+            && actual_send_kbps.is_some_and(|send_kbps| {
+                send_kbps <= self.current_kbps
+                    && acked_receive_kbps.is_some_and(|acked| {
+                        send_kbps == 0 || u64::from(acked) * 100 >= u64::from(send_kbps) * 75
+                    })
+            });
+
+        // Enforce WebRTC `<= 1.5 * acked_receive_kbps` upper bound whenever the sender is pushing
+        // above delivered wire capacity (bottleneck deficit) or under congestion/loss, never
+        // slashing a healthy zero-loss encoder-limited stream.
         if let Some(upper) = acked_upper_kbps
             && !is_app_limited
             && !send_app_limited
             && !delivery_uncongested
+            && !healthy_encoder_limited
             && self.current_kbps > upper
         {
             self.current_kbps = upper.clamp(self.min_kbps, self.max_kbps);
-            self.update_fps_for_bitrate(loss_rate);
+            self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked);
         }
 
         if self.usage == BandwidthUsage::Underusing || standing_queue_ms >= standing_queue_hold_ms {
@@ -776,7 +811,7 @@ impl GccController {
 
         if self.current_kbps >= ramp_cap {
             // Never ramp upward past `ramp_cap` (`1.5 * acked`, idle ceiling, or `max_kbps`).
-            self.update_fps_for_bitrate(loss_rate);
+            self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked);
             return;
         }
 
@@ -806,19 +841,31 @@ impl GccController {
         } else {
             self.current_kbps = self.current_kbps.saturating_add(250).min(ramp_cap);
         }
-        self.update_fps_for_bitrate(loss_rate);
+        self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked);
     }
 
-    fn update_fps_for_bitrate(&mut self, loss_rate: f64) {
+    fn update_fps_for_bitrate(&mut self, loss_rate: f64, now: Instant, wire_bottlenecked: bool) {
         let cap_60 = ABR_DEFAULT_MAX_FPS.min(self.max_fps);
-        self.current_fps = if self.current_kbps <= 3_200 {
+        // If this link recently hit real congestion backoff (within 10s), active loss (> 0.5%),
+        // or wire bottleneck deficit (`acked < 75% * send`), keep conservative 3.2/4.8 Mbps
+        // hysteresis so a 3 Mbps shallow policer with active FEC stays smoothly at 30fps without
+        // oscillating 30 <-> 60fps into tail-drop.
+        // On a clean WAN link (<= 0.5% loss, no recent congestion backoff, wire keeping up), hold
+        // 60fps down to 2.2 Mbps and promote 30 -> 60fps cleanly at >= 3.2 Mbps.
+        let constrained_bottleneck = wire_bottlenecked
+            || loss_rate > 0.005
+            || self.usage == BandwidthUsage::Overusing
+            || self
+                .last_backoff_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(10));
+        let drop_to_30_kbps = if constrained_bottleneck { 3_200 } else { 2_200 };
+        let promote_to_60_kbps = if constrained_bottleneck { 4_800 } else { 3_200 };
+        self.current_fps = if self.current_kbps <= drop_to_30_kbps {
             ABR_MIN_FPS
         } else if self.current_kbps >= 12_000 && loss_rate <= 0.005 {
             self.max_fps
         } else if self.current_fps <= ABR_MIN_FPS {
-            // Require >= 4.8 Mbps clean headroom to promote 30fps -> 60fps (hysteresis band
-            // 3.2..4.8 Mbps prevents 30 <-> 60fps thrashing on 3.5–4.0 Mbps 5G links).
-            if self.current_kbps >= 4_800 && loss_rate <= 0.005 {
+            if self.current_kbps >= promote_to_60_kbps && loss_rate <= 0.005 {
                 cap_60
             } else {
                 ABR_MIN_FPS
@@ -1696,5 +1743,101 @@ mod tests {
             Some(3_000),
         );
         assert_eq!(g5_next.target_bitrate_kbps, 3_200);
+    }
+
+    #[test]
+    fn gcc_healthy_wan_cellular_jitter_19_to_39ms_never_collapses_and_promotes_60fps() {
+        // Reproduce live 2026-12-20 04:49:11..04:50:48Z WAN gaming death spiral:
+        // 1) Baseline 19ms RTT with routine cellular jitter up to 39ms (+20ms for 150ms) and 0%
+        //    loss must NOT trip standing-queue 0.85x triple-slashes back to 2 Mbps.
+        // 2) Healthy encoder-limited 0%-loss stream (`send <= target`, `acked >= 75% * send`)
+        //    must NOT be downward-slashed by `1.5 * acked`, and must promote `30fps -> 60fps`
+        //    once bitrate reaches `>= 3_200 kbps`.
+        let mut gcc = GccController::new(2_000, 50_000, 60);
+        let t0 = Instant::now();
+        gcc.seed_rate(2_000, 30, t0);
+
+        // Anchor baseline RTT at 19ms.
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(1, 0.0, Vec::new()),
+            t0,
+            Duration::from_millis(19),
+            Some(2_000),
+            Some(1_900),
+        );
+
+        // Ramp cleanly across cellular jitter ripples (19..39ms, 0% loss, encoder tracking target).
+        let mut promoted_60_at_kbps: Option<u32> = None;
+        let mut last = gcc.current_action();
+        for step in 1..=25u64 {
+            let now = t0 + Duration::from_millis(step * 220);
+            // Periodic 39ms cellular ripple (+20ms < 25ms WAN standing-queue backoff floor).
+            let rtt_ms = if step % 4 == 0 { 39 } else { 22 };
+            let encoder_send = last.target_bitrate_kbps.min(last.target_bitrate_kbps - 100);
+            let acked = ((f64::from(encoder_send)) * 0.82).round() as u32;
+            last = gcc.on_feedback_with_rates(
+                &make_feedback(step as u32 + 1, 0.0, Vec::new()),
+                now,
+                Duration::from_millis(rtt_ms),
+                Some(encoder_send),
+                Some(acked),
+            );
+            if last.target_fps == 60 && promoted_60_at_kbps.is_none() {
+                promoted_60_at_kbps = Some(last.target_bitrate_kbps);
+            }
+        }
+        assert!(
+            promoted_60_at_kbps.is_some_and(|kbps| (3_200..4_800).contains(&kbps)),
+            "healthy WAN stream must promote 30fps -> 60fps at >= 3_200 kbps (before 4_800): got {promoted_60_at_kbps:?}"
+        );
+        assert!(
+            last.target_bitrate_kbps >= 4_500 && last.target_fps == 60,
+            "healthy 19..39ms cellular WAN must climb cleanly past 4.5 Mbps / 60fps instead of trapping at 2 Mbps / 30fps: got {last:?}"
+        );
+
+        // Now verify encoder-limited healthy stream (target=5_000, send=2_500, acked=2_000 ->
+        // 1.5*acked = 3_000 < 5_000, loss=0%) is NOT downward-slashed by `1.5 * acked`.
+        let pre_target = last.target_bitrate_kbps;
+        let held = gcc.on_feedback_with_rates(
+            &make_feedback(100, 0.0, Vec::new()),
+            t0 + Duration::from_secs(7),
+            Duration::from_millis(24),
+            Some(2_500),
+            Some(2_000),
+        );
+        assert!(
+            held.target_bitrate_kbps >= pre_target,
+            "healthy 0%-loss encoder-limited stream must not be downward-clamped by 1.5*acked: before={pre_target}, after={}",
+            held.target_bitrate_kbps
+        );
+
+        // Verify clean 60fps hold floor (`2_200 kbps`): a clean 2.6 Mbps stream holds 60fps,
+        // while dropping <= 2.2 Mbps steps down to 30fps cleanly.
+        let mut hold_gcc = GccController::new(2_600, 50_000, 60);
+        hold_gcc.seed_rate(2_600, 60, t0);
+        let kept_60 = hold_gcc.on_feedback_with_rates(
+            &make_feedback(1, 0.0, Vec::new()),
+            t0 + Duration::from_millis(220),
+            Duration::from_millis(24),
+            Some(2_400),
+            Some(2_300),
+        );
+        assert_eq!(
+            kept_60.target_fps, 60,
+            "clean 0%-loss WAN at 2.6 Mbps must hold 60fps above the 2.2 Mbps drop floor"
+        );
+        let mut drop_gcc = GccController::new(2_100, 50_000, 60);
+        drop_gcc.seed_rate(2_100, 60, t0);
+        let dropped_30 = drop_gcc.on_feedback_with_rates(
+            &make_feedback(1, 0.0, Vec::new()),
+            t0 + Duration::from_millis(220),
+            Duration::from_millis(24),
+            Some(2_100),
+            Some(1_400),
+        );
+        assert_eq!(
+            dropped_30.target_fps, 30,
+            "bitrate <= 2.2 Mbps must still step down cleanly to 30fps"
+        );
     }
 }

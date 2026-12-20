@@ -642,29 +642,30 @@ pub(crate) mod win32 {
         CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
         CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
         CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxNumRefFrame, ICodecAPI,
-        IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
-        IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType,
-        IMFSample, IMFShutdown, IMFTransform, METransformHaveOutput, METransformNeedInput,
-        MF_E_BUFFERTOOSMALL, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-        MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
-        MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-        MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-        MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateAttributes, MFCreateDXGIDeviceManager,
-        MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-        MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_NOSOCKET,
-        MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
-        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute,
-        MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-        MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
-        MFVideoPrimaries_BT2020, MFVideoTransFunc_709, MFVideoTransFunc_2084,
-        MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
-        eAVEncCommonRateControlMode_CBR, eAVEncH265VProfile_Main_420_10,
+        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxNumRefFrame,
+        CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl,
+        IMFAsyncResult, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEvent,
+        IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
+        METransformHaveOutput, METransformNeedInput, MF_E_BUFFERTOOSMALL,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
+        MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateAttributes,
+        MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
+        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255,
+        MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+        MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+        MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnum2, MFTEnumEx,
+        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
+        MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020,
+        MFVideoTransFunc_709, MFVideoTransFunc_2084, MFVideoTransferMatrix_BT709,
+        MFVideoTransferMatrix_BT2020_10, eAVEncCommonRateControlMode_CBR,
+        eAVEncH265VProfile_Main_420_10,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -1045,7 +1046,7 @@ pub(crate) mod win32 {
 
     #[derive(Clone, Copy, Debug, Default)]
     struct CodecApiApplyMask {
-        low_latency: bool,
+        low_latency: super::LowLatencyApiKind,
         quality_vs_speed: bool,
         rate_control: bool,
         mean_bitrate: bool,
@@ -1058,7 +1059,7 @@ pub(crate) mod win32 {
 
     impl CodecApiApplyMask {
         fn accepted_count(self) -> u8 {
-            u8::from(self.low_latency)
+            u8::from(self.low_latency.is_enabled())
                 + u8::from(self.quality_vs_speed)
                 + u8::from(self.rate_control)
                 + u8::from(self.mean_bitrate)
@@ -1080,9 +1081,21 @@ pub(crate) mod win32 {
         };
         unsafe {
             let v_low_lat = VARIANT::from(true);
-            let low_latency = codec_api
-                .SetValue(&CODECAPI_AVEncCommonLowLatency, &v_low_lat)
-                .is_ok();
+            let low_latency = super::apply_low_latency_with_fallback(
+                || {
+                    codec_api
+                        .SetValue(&CODECAPI_AVEncCommonLowLatency, &v_low_lat)
+                        .is_ok()
+                },
+                || {
+                    codec_api
+                        .SetValue(&CODECAPI_AVLowLatencyMode, &v_low_lat)
+                        .is_ok()
+                        || codec_api
+                            .SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(1u32))
+                            .is_ok()
+                },
+            );
 
             // Balanced-fast low-latency preset (33/100 -> NVENC P2/P3 class) to sustain 4K@60-120fps
             // under 99% GPU game loads without heavy lookahead/multi-pass stalls.
@@ -1280,12 +1293,12 @@ pub(crate) mod win32 {
             pre_api.accepted_count(),
             pre_api.rate_control,
             pre_api.buffer_size,
-            pre_api.low_latency,
+            pre_api.low_latency.label(),
             pre_api.quality_vs_speed,
             post_api.accepted_count(),
             post_api.rate_control,
             post_api.buffer_size,
-            post_api.low_latency,
+            post_api.low_latency.label(),
             post_api.quality_vs_speed,
         );
 
@@ -2103,6 +2116,50 @@ pub(crate) mod win32 {
     }
 }
 
+/// Which `ICodecAPI` low-latency property an MFT hardware encoder accepted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LowLatencyApiKind {
+    #[default]
+    None,
+    /// `CODECAPI_AVEncCommonLowLatency`
+    CommonLowLatency,
+    /// `CODECAPI_AVLowLatencyMode` fallback (accepted by NVIDIA `nvEncMFTH265.dll`)
+    AvLowLatencyMode,
+}
+
+impl LowLatencyApiKind {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "false",
+            Self::CommonLowLatency => "common",
+            Self::AvLowLatencyMode => "av_low_lat",
+        }
+    }
+}
+
+/// Applies `CODECAPI_AVEncCommonLowLatency` first, falling back to `CODECAPI_AVLowLatencyMode`
+/// when the MFT rejects the common encoder property (e.g. NVIDIA HEVC MFT `nvEncMFTH265.dll`).
+pub fn apply_low_latency_with_fallback<F1, F2>(
+    mut try_common: F1,
+    mut try_av_low_latency: F2,
+) -> LowLatencyApiKind
+where
+    F1: FnMut() -> bool,
+    F2: FnMut() -> bool,
+{
+    if try_common() {
+        LowLatencyApiKind::CommonLowLatency
+    } else if try_av_low_latency() {
+        LowLatencyApiKind::AvLowLatencyMode
+    } else {
+        LowLatencyApiKind::None
+    }
+}
+
 /// Computes bounded Media Foundation bitrate + VBV caps `(mean_bps, max_bps, vbv_buffer_bytes)`
 /// to prevent unguarded IDR/scene-change bursts from flooding LAN Wi-Fi AP rings or WAN links.
 pub fn compute_mf_vbv_caps(bitrate_bps: u32) -> (u32, u32, u32) {
@@ -2144,6 +2201,33 @@ mod tests {
         assert_eq!(mean_high, 60_000_000);
         assert_eq!(max_high, 60_000_000);
         assert_eq!(vbv_high, 1_875_000);
+    }
+
+    #[test]
+    fn low_latency_codec_api_falls_back_to_av_low_latency_mode_for_nvenc_hevc() {
+        let mut fallback_called = false;
+        let kind_common = apply_low_latency_with_fallback(
+            || true,
+            || {
+                fallback_called = true;
+                true
+            },
+        );
+        assert_eq!(kind_common, LowLatencyApiKind::CommonLowLatency);
+        assert!(kind_common.is_enabled());
+        assert_eq!(kind_common.label(), "common");
+        assert!(!fallback_called);
+
+        // NVIDIA nvEncMFTH265.dll rejects CODECAPI_AVEncCommonLowLatency -> falls back cleanly.
+        let kind_fallback = apply_low_latency_with_fallback(|| false, || true);
+        assert_eq!(kind_fallback, LowLatencyApiKind::AvLowLatencyMode);
+        assert!(kind_fallback.is_enabled());
+        assert_eq!(kind_fallback.label(), "av_low_lat");
+
+        let kind_none = apply_low_latency_with_fallback(|| false, || false);
+        assert_eq!(kind_none, LowLatencyApiKind::None);
+        assert!(!kind_none.is_enabled());
+        assert_eq!(kind_none.label(), "false");
     }
 
     #[test]
