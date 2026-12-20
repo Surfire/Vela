@@ -109,33 +109,25 @@ function Get-PrivateWorkingSetMiB {
         [int[]]$ProcessIds
     )
     $totalBytes = [double]0
-    $method = 'WorkingSet64_fallback'
-    $counterOk = $false
-    try {
-        $samples = Get-Counter '\Process(*)\ID Process', '\Process(*)\Working Set - Private' -ErrorAction Stop
-        $idMap = @{}
-        $wsMap = @{}
-        foreach ($s in $samples.CounterSamples) {
-            if ($s.Path -like '*\id process') {
-                $idMap[$s.InstanceName] = [int]$s.CookedValue
-            } elseif ($s.Path -like '*\working set - private') {
-                $wsMap[$s.InstanceName] = [double]$s.CookedValue
+    $method = 'PrivateMemorySize64_fallback'
+    $cimOk = $false
+    foreach ($procId in ($ProcessIds | Sort-Object -Unique)) {
+        try {
+            $perf = Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=$procId" -ErrorAction Stop
+            if ($null -ne $perf -and $null -ne $perf.WorkingSetPrivate) {
+                $totalBytes += [double]$perf.WorkingSetPrivate
+                $cimOk = $true
             }
+        } catch {
+            $cimOk = $false
+            break
         }
-        foreach ($inst in $idMap.Keys) {
-            if ($ProcessIds -contains $idMap[$inst] -and $wsMap.ContainsKey($inst)) {
-                $totalBytes += $wsMap[$inst]
-                $counterOk = $true
-            }
-        }
-        if ($counterOk) {
-            $method = 'perf_counter_working_set_private'
-        }
-    } catch {
-        $counterOk = $false
     }
-    if (-not $counterOk) {
-        foreach ($procId in $ProcessIds) {
+    if ($cimOk) {
+        $method = 'cim_working_set_private'
+    } else {
+        $totalBytes = [double]0
+        foreach ($procId in ($ProcessIds | Sort-Object -Unique)) {
             $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
             if ($null -ne $p) {
                 $totalBytes += [double]$p.PrivateMemorySize64
@@ -149,6 +141,21 @@ function Get-PrivateWorkingSetMiB {
     }
 }
 
+function Get-ProcessCpuSeconds {
+    param(
+        [Parameter(Mandatory = $true)]
+        [int[]]$ProcessIds
+    )
+    $totalSec = [double]0
+    foreach ($procId in ($ProcessIds | Sort-Object -Unique)) {
+        $wp = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue
+        if ($null -ne $wp) {
+            $totalSec += ([double]$wp.KernelModeTime + [double]$wp.UserModeTime) / 10000000.0
+        }
+    }
+    return $totalSec
+}
+
 function Measure-ProcessIdleWindow {
     param(
         [Parameter(Mandatory = $true)]
@@ -156,43 +163,40 @@ function Measure-ProcessIdleWindow {
         [int]$DurationSec = 60
     )
     $cores = [math]::Max(1, [Environment]::ProcessorCount)
-    $startProcs = @()
+    $startPids = @()
     foreach ($name in $ProcessNames) {
-        $found = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+        $found = @(Get-Process -Name $name -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id })
         if ($found.Count -gt 0) {
-            $startProcs += $found
+            $startPids += $found
         }
     }
-    if ($startProcs.Count -eq 0) {
+    $startPids = @($startPids | Sort-Object -Unique)
+    if ($startPids.Count -eq 0) {
         return $null
     }
-    $startCpu = [double]0
-    $pids = @()
-    foreach ($p in $startProcs) {
-        $pids += $p.Id
-        try { $startCpu += [double]$p.TotalProcessorTime.TotalSeconds } catch {}
-    }
+    $startCpu = Get-ProcessCpuSeconds -ProcessIds $startPids
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     Start-Sleep -Seconds ([math]::Max(1, $DurationSec))
     $sw.Stop()
     $elapsed = [math]::Max(0.1, $sw.Elapsed.TotalSeconds)
 
-    $endCpu = [double]0
     $endPids = @()
     foreach ($name in $ProcessNames) {
-        foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
-            $endPids += $p.Id
-            try { $endCpu += [double]$p.TotalProcessorTime.TotalSeconds } catch {}
+        $found = @(Get-Process -Name $name -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id })
+        if ($found.Count -gt 0) {
+            $endPids += $found
         }
     }
+    $endPids = @($endPids | Sort-Object -Unique)
+    $endCpu = Get-ProcessCpuSeconds -ProcessIds $endPids
     $cpuDelta = [math]::Max(0.0, ($endCpu - $startCpu))
-    $cpuPct = [math]::Round((($cpuDelta / ($elapsed * $cores)) * 100.0), 3)
-    $mem = Get-PrivateWorkingSetMiB -ProcessIds ($endPids | Sort-Object -Unique)
+    $cpuPct = [math]::Round((($cpuDelta / ($elapsed * $cores)) * 100.0), 4)
+    $mem = Get-PrivateWorkingSetMiB -ProcessIds $endPids
 
     return [ordered]@{
         duration_sec        = [math]::Round($elapsed, 2)
         logical_cores       = $cores
-        process_count       = @($endPids | Sort-Object -Unique).Count
+        process_count       = $endPids.Count
         idle_cpu_pct        = $cpuPct
         idle_private_ws_mib = $mem.mib
         memory_method       = $mem.method
