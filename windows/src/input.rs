@@ -1287,7 +1287,7 @@ impl Win32InputWorker {
                                 windows_impl::set_relative_mode_active_win32(false);
                             }
                             if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_input_now();
+                                arb.record_remote_send_complete_now();
                             }
                             let target_px = dispatch_input_event_with_cursor_and_geometry(
                                 &event,
@@ -1329,7 +1329,7 @@ impl Win32InputWorker {
                                 windows_impl::set_relative_mode_active_win32(false);
                             }
                             if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_input_now();
+                                arb.record_remote_send_complete_now();
                             }
                             let target_px = dispatch_fast_input_with_cursor_and_geometry(
                                 &pkt,
@@ -1372,7 +1372,7 @@ impl Win32InputWorker {
                                 .map(|f| f.load(Ordering::Relaxed))
                                 .unwrap_or_else(crate::cursor::last_observed_os_cursor_hidden);
                             if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_input_now();
+                                arb.record_remote_send_complete_now();
                             }
                             let (target_px, mode) = dispatch_pointer_delta_dual_mode(
                                 dx,
@@ -1432,7 +1432,7 @@ impl Win32InputWorker {
                                 phase: ScrollPhase::Changed,
                             };
                             if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_input_now();
+                                arb.record_remote_send_complete_now();
                             }
                             let _ = dispatch_input_event_with_cursor_and_geometry(
                                 &event,
@@ -1479,7 +1479,7 @@ impl Win32InputWorker {
                                 continue;
                             }
                             if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_input_now();
+                                arb.record_remote_send_complete_now();
                             }
                             dispatch_switch_space(direction);
                             if let Some(ref arb) = focus_arbitrator {
@@ -1497,7 +1497,7 @@ impl Win32InputWorker {
                                 continue;
                             }
                             if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_input_now();
+                                arb.record_remote_send_complete_now();
                             }
                             dispatch_pinch_zoom(scale_delta);
                             if let Some(ref arb) = focus_arbitrator {
@@ -1583,9 +1583,10 @@ impl Win32InputWorker {
         self.enqueue(InputWorkerCmd::SetRelativeModeFlag(flag));
     }
 
-    /// Wires a shared [`FocusArbitrator`] into the input worker so `record_remote_input_now()`
-    /// (pre-send) and `record_remote_send_complete_now()` (post-send) execute on the worker thread,
-    /// eliminating the `>80ms` async queue-delay false positive.
+    /// Wires a shared [`FocusArbitrator`] into the input worker so `record_remote_send_complete_now()`
+    /// stamps `last_remote_tick_ms` immediately before and after every `SendInput` dispatch on the
+    /// worker thread without re-sampling `GetLastInputInfo()` against queued/concurrent synthetic
+    /// events (ingress already latches true local physical HID before enqueueing).
     pub fn set_focus_arbitrator(&self, arbitrator: Option<Arc<FocusArbitrator>>) {
         self.enqueue(InputWorkerCmd::SetFocusArbitrator(arbitrator));
     }
