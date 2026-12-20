@@ -69,6 +69,7 @@ class CheckCiScopeTests(unittest.TestCase):
             ["README.md", "docs/ARCHITECTURE.md"],
             ["site/index.html", "site/app.js", "site/styles.css"],
             ["packaging/homebrew/Casks/vela.rb"],
+            ["benchmarks/vela-bench/schema.py"],
             ["scripts/privacy-scan.sh", "scripts/check-site-and-ui.py"],
             [".github/workflows/pages.yml"],
         ):
