@@ -594,25 +594,25 @@ check("v0.8 GA and prerelease versions render completely with AGPL-3.0-or-later 
   const ui = createUiHarness();
   ui.emitFromHost(
     makeSnapshot({
-      version: "0.8.1",
-      build: "42",
+      version: "0.8.2",
+      build: "43",
       config: { language: "zh-Hans" },
     })
   );
 
-  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.1 (build 42) · AGPL-3.0-or-later");
-  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.1 (build 42)");
+  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.2 (build 43) · AGPL-3.0-or-later");
+  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.2 (build 43)");
 
   // Verify English locale & GA version preserve license label and EN button copy.
   ui.emitFromHost(
     makeSnapshot({
-      version: "0.8.1",
-      build: "42",
+      version: "0.8.2",
+      build: "43",
       config: { language: "en" },
     })
   );
-  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.1 (build 42) · AGPL-3.0-or-later");
-  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.1 (build 42)");
+  assert.equal(ui.byId.get("version-meta").textContent, "v0.8.2 (build 43) · AGPL-3.0-or-later");
+  assert.equal(ui.byId.get("about-version-pill").textContent, "v0.8.2 (build 43)");
   assert.equal(ui.byId.get("btn-check-updates").textContent, "Check for Updates");
 
   // Verify empty build omits parenthesized build suffix without dropping prerelease or AGPL suffix.

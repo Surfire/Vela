@@ -8,7 +8,7 @@ The primary English README now lives at **[`README.md`](README.md)** (and the AI
 brew install --cask --no-quarantine surfire/tap/vela
 ```
 
-For `v0.8.1` GA builds, Windows installers, Android APK downloads, and checksum verification, see **[`README.md`](README.md)** or **[https://surfire.github.io/Vela/](https://surfire.github.io/Vela/)**.
+For `v0.8.2` GA builds, Windows installers, Android APK downloads, and checksum verification, see **[`README.md`](README.md)** or **[https://surfire.github.io/Vela/](https://surfire.github.io/Vela/)**.
 
 ## Other Languages
 

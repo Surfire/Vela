@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fair, reproducible schema and validators for the Vela same-machine shootout harness.
 
-Supports objective comparison across Vela v0.8.1, RustDesk, Moonlight+Sunshine,
+Supports objective comparison across Vela v0.8.2, RustDesk, Moonlight+Sunshine,
 Parsec, and LianLianKong (连连控) on a shared Mac client <-> Windows 11 host setup:
   1. Installer size & installed directory size (MB)
   2. Idle background Private Working Set (MiB) & 60s idle CPU (%)
@@ -35,7 +35,7 @@ CANDIDATE_IDS: tuple[str, ...] = (
 )
 
 CANDIDATE_LABELS: dict[str, str] = {
-    "vela": "Vela v0.8.1",
+    "vela": "Vela v0.8.2",
     "rustdesk": "RustDesk",
     "moonlight_sunshine": "Moonlight + Sunshine",
     "parsec": "Parsec",
@@ -487,7 +487,7 @@ class ShootoutRun:
         return cls(
             schema_version=str(data.get("schema_version") or SCHEMA_VERSION),
             run_id=str(data.get("run_id") or "unnamed-run"),
-            vela_version=str(data.get("vela_version") or "v0.8.1"),
+            vela_version=str(data.get("vela_version") or "v0.8.2"),
             created_at=str(data.get("created_at") or ""),
             synthetic=bool(data.get("synthetic", False)),
             environment=EnvironmentSpec.from_dict(data.get("environment") or {}),
@@ -512,16 +512,16 @@ def build_synthetic_demo_run() -> ShootoutRun:
     )
     return ShootoutRun(
         schema_version=SCHEMA_VERSION,
-        run_id="synthetic-demo-v0.8.1",
-        vela_version="v0.8.1",
+        run_id="synthetic-demo-v0.8.2",
+        vela_version="v0.8.2",
         created_at="2026-12-20T00:00:00Z",
         synthetic=True,
         environment=env,
         candidates=(
             CandidateResult(
                 id="vela",
-                display_name="Vela v0.8.1",
-                version="0.8.1",
+                display_name="Vela v0.8.2",
+                version="0.8.2",
                 collected_at="2026-12-20T00:00:00Z",
                 footprint=FootprintMetrics(
                     installer_mb=MetricValue.measured(18.5, "MB", source="synthetic"),
