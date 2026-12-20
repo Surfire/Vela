@@ -121,8 +121,8 @@ impl OpusFrameEncoder {
     pub fn encode_pcm16_le_20ms(&mut self, pcm16_le: &[u8], sample_rate: u32) -> Result<Bytes> {
         const INV_I16: f32 = 1.0 / 32_768.0;
         if sample_rate == TARGET_SAMPLE_RATE && pcm16_le.len() == PACKET_BYTES {
-            for (dst, chunk) in self.f32_scratch.iter_mut().zip(pcm16_le.chunks_exact(2)) {
-                let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+            for (dst, &chunk) in self.f32_scratch.iter_mut().zip(pcm16_le.as_chunks::<2>().0) {
+                let s = i16::from_le_bytes(chunk);
                 *dst = f32::from(s) * INV_I16;
             }
         } else {

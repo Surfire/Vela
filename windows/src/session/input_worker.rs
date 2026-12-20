@@ -4,9 +4,8 @@
 
 use super::HostPlatform;
 use crate::input::{
-    POINTER_DELTA_FLAG_CUMULATIVE, STYLUS_FLAG_CONTACT, STYLUS_FLAG_HOVER,
-    apply_clamped_delta_in_monitor, is_point_in_monitor, record_input_cum_recovered,
-    record_input_focus_drop,
+    STYLUS_FLAG_CONTACT, STYLUS_FLAG_HOVER, apply_clamped_delta_in_monitor, is_point_in_monitor,
+    record_input_cum_recovered, record_input_focus_drop,
 };
 use crate::lock_screen::{DesktopCoordinator, is_sas_key_chord};
 use crate::windows_mgr::interaction::FocusDecision;
@@ -15,7 +14,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use vela_protocol::{ControlMessage, FastInputOp, FastInputPacket, InputEvent, MouseButton};
+use vela_protocol::{
+    ControlMessage, FastInputOp, FastInputPacket, InputEvent, MouseButton,
+    POINTER_DELTA_FLAG_CUMULATIVE,
+};
 use vela_transport::{ClientPermissionTier, HostAuthManager, VelaSession};
 
 pub use crate::input::Win32InputWorker;
@@ -605,7 +607,7 @@ impl PointerDeltaCumState {
             self.last = None;
             return;
         }
-        if !pkt.f2.is_finite() || !pkt.f3.is_finite() {
+        if pkt.aux == 0 || !pkt.f2.is_finite() || !pkt.f3.is_finite() {
             return;
         }
         let seq = pkt.aux;
@@ -633,7 +635,7 @@ impl PointerDeltaCumState {
         let inc_y = if pkt.f1.is_finite() { pkt.f1 } else { 0.0 };
         let cum_x = pkt.f2;
         let cum_y = pkt.f3;
-        if !cum_x.is_finite() || !cum_y.is_finite() {
+        if pkt.aux == 0 || !cum_x.is_finite() || !cum_y.is_finite() {
             let mut out = *pkt;
             out.f0 = inc_x;
             out.f1 = inc_y;
@@ -712,6 +714,9 @@ pub(crate) fn spawn_fast_input_task(
                 && let Some(peer_id) = session.peer_auth_id()
                 && auth.permission_tier(peer_id) == ClientPermissionTier::ObserveOnly
             {
+                if matches!(pkt.op_kind(), Ok(FastInputOp::PointerDelta)) {
+                    cum_delta.discard_packet(&pkt);
+                }
                 continue;
             }
             let is_gamepad = matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState));
@@ -1251,7 +1256,7 @@ mod tests {
         let mut state = PointerDeltaCumState::new();
         let make_pkt = |seq: u16, dx: f32, dy: f32, cum_x: f32, cum_y: f32| FastInputPacket {
             op: FastInputOp::PointerDelta as u8,
-            flags: POINTER_DELTA_FLAG_CUMULATIVE | crate::input::POINTER_DELTA_FLAG_RAW_RELATIVE,
+            flags: POINTER_DELTA_FLAG_CUMULATIVE | vela_protocol::POINTER_DELTA_FLAG_RAW_RELATIVE,
             aux: seq,
             f0: dx,
             f1: dy,
@@ -1312,5 +1317,180 @@ mod tests {
         assert_eq!(rec4, 0);
         assert!((p4.f0 - 3.0).abs() < 1e-6);
         assert!((p4.f1 - 2.0).abs() < 1e-6);
+
+        // 6. aux == 0 with CUMULATIVE flag passes through as incremental without poisoning baseline.
+        let mut aux_zero_state = PointerDeltaCumState::new();
+        let (z1, zr1) = aux_zero_state
+            .resolve(&make_pkt(0, 2.5, -1.5, 2.5, -1.5))
+            .expect("first aux==0 packet must pass");
+        let (z2, zr2) = aux_zero_state
+            .resolve(&make_pkt(0, 3.0, 4.0, 5.5, 2.5))
+            .expect("second aux==0 packet must not be dropped as duplicate");
+        assert_eq!((zr1, zr2), (0, 0));
+        assert!((z1.f0 - 2.5).abs() < 1e-6 && (z1.f1 - -1.5).abs() < 1e-6);
+        assert!((z2.f0 - 3.0).abs() < 1e-6 && (z2.f1 - 4.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn recv_fast_input_and_pointer_delta_cum_state_are_idempotent_across_drops_borrow_and_reconnect()
+     {
+        let make_pkt = |seq: u16, dx: f32, dy: f32, cum_x: f32, cum_y: f32| FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: POINTER_DELTA_FLAG_CUMULATIVE | vela_protocol::POINTER_DELTA_FLAG_RAW_RELATIVE,
+            aux: seq,
+            f0: dx,
+            f1: dy,
+            f2: cum_x,
+            f3: cum_y,
+            f4: 0.0,
+        };
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        async fn connect_pair(
+            server: Arc<VelaServer>,
+            addr: std::net::SocketAddr,
+            fp: &str,
+        ) -> (VelaSession, Arc<VelaSession>) {
+            let accept_task = tokio::spawn(async move { Arc::new(server.accept().await.unwrap()) });
+            let (client, _, _) = connect_race(&[addr], Some(fp), Duration::from_secs(3))
+                .await
+                .expect("connect");
+            client
+                .send_control(&ControlMessage::Ping { ts_us: 1 })
+                .await
+                .expect("open control stream");
+            let server_session = accept_task.await.unwrap();
+            (client, server_session)
+        }
+
+        async fn wait_count(plat: &StylusGateMockPlatform, expected: usize) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if plat.fast_inputs.lock().unwrap().len() >= expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!(
+                "timed out waiting for {} fast inputs (got {})",
+                expected,
+                plat.fast_inputs.lock().unwrap().len()
+            );
+        }
+
+        let (client1, server_session1) = connect_pair(Arc::clone(&server), addr, &fp).await;
+        let platform1 = Arc::new(StylusGateMockPlatform {
+            require_borrow: AtomicBool::new(false),
+            fast_inputs: Mutex::new(Vec::new()),
+        });
+        let desktop_coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &crate::lock_screen::LockStateSnapshot::default(),
+            crate::lock_screen::DesktopCapabilities::default(),
+        ));
+        let last_remote = Arc::new(AtomicU64::new(0));
+        let task1 = spawn_fast_input_task(
+            Arc::clone(&server_session1),
+            Arc::clone(&platform1) as Arc<dyn HostPlatform>,
+            Instant::now(),
+            Arc::clone(&desktop_coord),
+            Arc::clone(&last_remote),
+            None,
+        );
+
+        // 1. First packet must not be dropped and must emit exact incremental delta.
+        client1
+            .send_fast_input(make_pkt(1, 4.0, -2.0, 4.0, -2.0))
+            .await
+            .unwrap();
+        wait_count(&platform1, 1).await;
+
+        // 2. Simulate dropped seq=2 (+10, +3 -> cum 14, +1); seq=3 (+2, +4 -> cum 16, +5) arrives.
+        //    recv_fast_input resolves (12, 7) and PointerDeltaCumState must remain idempotent:
+        //    ZERO double-delta (must emit (12, 7), not (24, 14)!).
+        client1
+            .send_fast_input(make_pkt(3, 2.0, 4.0, 16.0, 5.0))
+            .await
+            .unwrap();
+        wait_count(&platform1, 2).await;
+
+        // 3. Stale/duplicate seq=2 and seq=3 must be dropped with zero injection.
+        client1
+            .send_fast_input(make_pkt(2, 10.0, 3.0, 14.0, 1.0))
+            .await
+            .unwrap();
+        client1
+            .send_fast_input(make_pkt(3, 2.0, 4.0, 16.0, 5.0))
+            .await
+            .unwrap();
+
+        // 4. RequireBorrow discards seq=4 (+50, +50 -> cum 66, 55), advancing baseline without jump.
+        platform1.require_borrow.store(true, Ordering::SeqCst);
+        client1
+            .send_fast_input(make_pkt(4, 50.0, 50.0, 66.0, 55.0))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(platform1.fast_inputs.lock().unwrap().len(), 2);
+
+        // 5. After RequireBorrow clears, seq=5 (+3, +2 -> cum 69, 57) must emit ONLY (3, 2),
+        //    and dropping seq=6 (+7, -1 -> cum 76, 56) before seq=7 (+1, +4 -> cum 77, 60)
+        //    must recover exact (8, 3) with zero drift.
+        platform1.require_borrow.store(false, Ordering::SeqCst);
+        client1
+            .send_fast_input(make_pkt(5, 3.0, 2.0, 69.0, 57.0))
+            .await
+            .unwrap();
+        wait_count(&platform1, 3).await;
+        client1
+            .send_fast_input(make_pkt(7, 1.0, 4.0, 77.0, 60.0))
+            .await
+            .unwrap();
+        wait_count(&platform1, 4).await;
+
+        {
+            let got = platform1.fast_inputs.lock().unwrap();
+            assert_eq!(got.len(), 4);
+            assert!((got[0].f0 - 4.0).abs() < 1e-5 && (got[0].f1 - -2.0).abs() < 1e-5);
+            assert!((got[1].f0 - 12.0).abs() < 1e-5 && (got[1].f1 - 7.0).abs() < 1e-5);
+            assert!((got[2].f0 - 3.0).abs() < 1e-5 && (got[2].f1 - 2.0).abs() < 1e-5);
+            assert!((got[3].f0 - 8.0).abs() < 1e-5 && (got[3].f1 - 3.0).abs() < 1e-5);
+        }
+
+        drop(client1);
+        task1.abort();
+        let _ = task1.await;
+
+        // 6. Fresh reconnect with reset client seq=1 must NOT drop the first packet or drift from
+        //    the prior session's cumulative baseline.
+        let (client2, server_session2) = connect_pair(Arc::clone(&server), addr, &fp).await;
+        let platform2 = Arc::new(StylusGateMockPlatform {
+            require_borrow: AtomicBool::new(false),
+            fast_inputs: Mutex::new(Vec::new()),
+        });
+        let task2 = spawn_fast_input_task(
+            Arc::clone(&server_session2),
+            Arc::clone(&platform2) as Arc<dyn HostPlatform>,
+            Instant::now(),
+            desktop_coord,
+            last_remote,
+            None,
+        );
+        client2
+            .send_fast_input(make_pkt(1, 6.0, -3.0, 6.0, -3.0))
+            .await
+            .unwrap();
+        wait_count(&platform2, 1).await;
+        {
+            let got2 = platform2.fast_inputs.lock().unwrap();
+            assert_eq!(got2.len(), 1);
+            assert!((got2[0].f0 - 6.0).abs() < 1e-5 && (got2[0].f1 - -3.0).abs() < 1e-5);
+        }
+        drop(client2);
+        task2.abort();
+        let _ = task2.await;
     }
 }

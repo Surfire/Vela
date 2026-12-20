@@ -12,15 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use vela_protocol::{FastInputOp, FastInputPacket, InputEvent, MouseButton, ScrollPhase};
-
-/// `FastInputPacket::flags` bit 0 (`0x01`): client explicitly forces 3D relative mouse mode
-/// (emits pure relative `MOUSEEVENTF_MOVE` without `MOUSEEVENTF_ABSOLUTE` or desktop DPI scaling).
-pub const POINTER_DELTA_FLAG_RAW_RELATIVE: u8 = 0x01;
-/// `FastInputPacket::flags` bit 1 (`0x02`): packet carries monotonic wrapping `u16` sequence in
-/// `aux` and monotonic cumulative `(cum_dx, cum_dy)` totals in `(f2, f3)` for lossless gap recovery
-/// over unreliable `0x15` datagrams.
-pub const POINTER_DELTA_FLAG_CUMULATIVE: u8 = 0x02;
+use vela_protocol::{
+    FastInputOp, FastInputPacket, InputEvent, MouseButton, POINTER_DELTA_FLAG_RAW_RELATIVE,
+    ScrollPhase,
+};
 
 /// One low-level Win32 keyboard transition emitted by `KeyboardStateTracker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
