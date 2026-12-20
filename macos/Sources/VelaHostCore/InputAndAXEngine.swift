@@ -2519,6 +2519,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
     ]
 
     /// Pure testable check determining whether an AX element is genuinely an editable input control.
+    /// Accepts `AXGroup` only when explicitly marked `AXEditable == true` or exposing settable
+    /// `kAXSelectedTextAttribute` (never `AXInsertionPointLineNumber`, which Chromium sets on
+    /// read-only wrapper groups). `AXStaticText` / `AXWebArea` stay non-editable unless `AXEditable == true`.
     public static func isEditableAXElement(
         role: String,
         isAXEditable: Bool,
@@ -2530,6 +2533,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
         if isAXEditable {
             return true
+        }
+        if role == "AXGroup" {
+            return isSelectedTextSettable
         }
         if nonEditableAXRoles.contains(role) {
             return false
@@ -2607,16 +2613,63 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return true
     }
 
-    /// Pure testable guard preventing full-page `AXWebArea` / `AXWindow` containers from falsely
-    /// classifying read-only descendants as editable when walking up from a hit-tested leaf element.
+    /// Pure testable guard preventing full-page `AXWebArea` / `AXWindow` containers or read-only
+    /// leaves from falsely classifying descendants as editable when resolving `AXEditableAncestor`
+    /// or walking up from a hit-tested leaf element.
     public static func shouldAcceptEditableAncestor(
         role: String,
-        isAXEditable: Bool
+        isAXEditable: Bool,
+        isSelectedTextSettable: Bool = false
     ) -> Bool {
         if editableAXRoles.contains(role) {
             return true
         }
-        return isAXEditable && role != "AXWebArea" && role != "AXWindow" && role != "AXApplication"
+        if role == "AXWebArea" || role == "AXWindow" || role == "AXApplication"
+            || role == "AXStaticText" || role == "AXButton" || role == "AXLink" {
+            return false
+        }
+        return isAXEditable || (role == "AXGroup" && isSelectedTextSettable)
+    }
+
+    /// Pure testable decision for falling back from `AXUIElementCreateSystemWide()` to
+    /// `AXUIElementCreateApplication(hitPid)` when system-wide focus IPC fails or lags behind a click.
+    public static func shouldFallbackToAppFocusedAX(
+        sysFocusedPid: pid_t,
+        hitPid: pid_t
+    ) -> Bool {
+        hitPid > 0 && sysFocusedPid != hitPid
+    }
+
+    /// Pure testable bounded-retry gate for Electron/Chromium click-to-focus and async
+    /// `AXManualAccessibility` tree activation lag. Strictly refuses to retry concrete
+    /// non-editable controls (`AXButton`, `AXLink`, `AXStaticText`, etc.).
+    public static func shouldRetryEditableFocusProbe(
+        focusedPid: pid_t,
+        hitPid: pid_t,
+        focusedRole: String,
+        focusedIsEditable: Bool,
+        directHitRole: String,
+        directHitIsEditable: Bool,
+        directHitHasChildren: Bool,
+        attempt: Int,
+        maxRetries: Int
+    ) -> Bool {
+        guard attempt < maxRetries, !directHitIsEditable else { return false }
+        if focusedPid == hitPid && focusedIsEditable { return false }
+        // Concrete non-editable leaf/control hit -> already live, never retry.
+        if !directHitRole.isEmpty && !opaqueContainerAXRoles.contains(directHitRole) {
+            return false
+        }
+        // App focus has not settled onto the clicked window yet.
+        if focusedPid != hitPid {
+            return true
+        }
+        // Chromium/Electron tree is still populating after enabling AXManualAccessibility.
+        if opaqueContainerAXRoles.contains(directHitRole) && !directHitHasChildren {
+            return true
+        }
+        // Focused element is still an opaque wrapper while hit landed on nothing/opaque stub.
+        return opaqueContainerAXRoles.contains(focusedRole)
     }
 
     /// Resets `AXManualAccessibility = false` for every PID enabled during the active remote session.
@@ -2754,8 +2807,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func queryElementEditability(_ el: AXUIElement) -> (role: String, isEditable: Bool, isAXEditable: Bool, rect: CGRect?) {
-        guard !Self.isSelfProcessAXElement(el) else { return ("", false, false, nil) }
+    private func queryElementEditability(_ el: AXUIElement) -> (role: String, isEditable: Bool, isAXEditable: Bool, isSelectedTextSettable: Bool, rect: CGRect?) {
+        guard !Self.isSelfProcessAXElement(el) else { return ("", false, false, false, nil) }
         AXUIElementSetMessagingTimeout(el, 0.08)
 
         var roleRef: CFTypeRef?
@@ -2768,8 +2821,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
             editableFlag = flag
         }
 
+        // Probe `kAXSelectedTextAttribute` settability for `AXGroup` too so Chromium/Electron
+        // contenteditable editors (where `AXEditable` may return kAXErrorNoValue) are detected
+        // without relying on `AXInsertionPointLineNumber` (which read-only groups also expose).
         var selectedSettable = DarwinBoolean(false)
-        if !Self.editableAXRoles.contains(role) && !editableFlag && !Self.nonEditableAXRoles.contains(role) {
+        if !Self.editableAXRoles.contains(role) && !editableFlag && (role == "AXGroup" || !Self.nonEditableAXRoles.contains(role)) {
             _ = AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &selectedSettable)
         }
 
@@ -2795,18 +2851,33 @@ public final class InputAndAXEngine: @unchecked Sendable {
             isSelectedTextSettable: selectedSettable.boolValue,
             hasInsertionLine: hasInsertionLine
         )
-        return (role, isEditable, editableFlag, elRect)
+        return (role, isEditable, editableFlag, selectedSettable.boolValue, elRect)
     }
 
-    /// Queries a hit-tested element and walks up at most 3 `kAXParentAttribute` hops so clicks on
-    /// inner text leaves inside Chromium/Electron `contenteditable` editors are recognized as editable,
-    /// without ever misclassifying read-only paragraphs inside `AXWebArea` / `AXScrollArea`.
+    /// Queries a hit-tested element, checks Chromium/Electron's native `AXEditableAncestor`,
+    /// and walks up at most 6 `kAXParentAttribute` hops so clicks inside nested ProseMirror/Lexical/
+    /// contenteditable editors are recognized as editable without ever misclassifying read-only
+    /// paragraphs or full-page containers.
     private func queryHitElementAndEditableAncestor(
         _ el: AXUIElement
     ) -> (role: String, isEditable: Bool, rect: CGRect?, hasChildren: Bool) {
         let direct = queryElementEditability(el)
         if direct.isEditable {
             return (direct.role, true, direct.rect, true)
+        }
+        // Prefer Chromium/Electron's native `AXEditableAncestor` pointer when present.
+        var edAncRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, "AXEditableAncestor" as CFString, &edAncRef) == .success,
+           let edAnc = Self.safeAXUIElement(from: edAncRef),
+           !Self.isSelfProcessAXElement(edAnc) {
+            let ancInfo = queryElementEditability(edAnc)
+            if Self.shouldAcceptEditableAncestor(
+                role: ancInfo.role,
+                isAXEditable: ancInfo.isAXEditable,
+                isSelectedTextSettable: ancInfo.isSelectedTextSettable
+            ) {
+                return (ancInfo.role, true, ancInfo.rect, true)
+            }
         }
         var directHasChildren = false
         if Self.opaqueContainerAXRoles.contains(direct.role) {
@@ -2820,7 +2891,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         // Only walk ancestors when the direct hit is a live DOM leaf/node (never on empty opaque stubs).
         if !Self.opaqueContainerAXRoles.contains(direct.role) || directHasChildren {
             var current = el
-            for _ in 0..<3 {
+            for _ in 0..<6 {
                 var parentRef: CFTypeRef?
                 guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
                       let parent = Self.safeAXUIElement(from: parentRef),
@@ -2828,7 +2899,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
                     break
                 }
                 let pInfo = queryElementEditability(parent)
-                if Self.shouldAcceptEditableAncestor(role: pInfo.role, isAXEditable: pInfo.isAXEditable) {
+                if Self.shouldAcceptEditableAncestor(
+                    role: pInfo.role,
+                    isAXEditable: pInfo.isAXEditable,
+                    isSelectedTextSettable: pInfo.isSelectedTextSettable
+                ) {
                     return (pInfo.role, true, pInfo.rect, true)
                 }
                 if pInfo.role == "AXWindow" || pInfo.role == "AXApplication" || pInfo.role == "AXScrollArea" || pInfo.role == "AXWebArea" {
@@ -2840,9 +2915,18 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return (direct.role, false, direct.rect, directHasChildren)
     }
 
+    private struct EditableFocusProbeSnapshot {
+        let focusedPid: pid_t
+        let focusedRole: String
+        let focusedIsEditable: Bool
+        let directHitRole: String
+        let directHitIsEditable: Bool
+        let directHitHasChildren: Bool
+    }
+
     private enum EditableFocusProbeOutcome {
-        case resolved(editable: Bool, yNorm: Double)
-        case needsManualAXEnable(pid: pid_t)
+        case resolved(editable: Bool, yNorm: Double, snapshot: EditableFocusProbeSnapshot)
+        case needsManualAXEnable(pid: pid_t, snapshot: EditableFocusProbeSnapshot)
     }
 
     private func evaluateEditableFocusSyncOnAxQueue(
@@ -2879,7 +2963,29 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
         }
 
-        // Direct O(1) AX hit-test at clickPoint (+ bounded <=3-hop editable ancestor check).
+        // Fall back to querying the clicked app's own `kAXFocusedUIElementAttribute` when
+        // system-wide AX fails (e.g. kAXErrorCannotComplete) or lags behind frontmost transition.
+        if Self.shouldFallbackToAppFocusedAX(sysFocusedPid: focusedPid, hitPid: hitPid) && !Self.shouldSkipSelfProcessAX(targetPid: hitPid) {
+            let appEl = AXUIElementCreateApplication(hitPid)
+            AXUIElementSetMessagingTimeout(appEl, 0.08)
+            var appFocRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &appFocRef) == .success,
+               let el = Self.safeAXUIElement(from: appFocRef),
+               !Self.isSelfProcessAXElement(el) {
+                var appFocPid: pid_t = 0
+                AXUIElementGetPid(el, &appFocPid)
+                if appFocPid == hitPid {
+                    focusedPid = appFocPid
+                    AXUIElementSetMessagingTimeout(el, 0.08)
+                    let info = self.queryElementEditability(el)
+                    focusedRole = info.role
+                    focusedIsEditable = info.isEditable
+                    focusedRect = info.rect
+                }
+            }
+        }
+
+        // Direct O(1) AX hit-test at clickPoint (+ native `AXEditableAncestor` & bounded <=6-hop check).
         var directHitRole = ""
         var directHitIsEditable = false
         var directHitRect: CGRect?
@@ -2903,6 +3009,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
         }
 
+        let snap = EditableFocusProbeSnapshot(
+            focusedPid: focusedPid,
+            focusedRole: focusedRole,
+            focusedIsEditable: focusedIsEditable,
+            directHitRole: directHitRole,
+            directHitIsEditable: directHitIsEditable,
+            directHitHasChildren: directHitHasChildren
+        )
+
         let shouldPop = Self.shouldAutoShowKeyboardForFocus(
             clickPoint: clickPoint,
             windowBounds: windowBounds,
@@ -2925,9 +3040,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 directHitHasChildren: directHitHasChildren,
                 alreadyAttempted: self.isManualAXAlreadyAttempted(pid: hitPid)
             ) {
-                return .needsManualAXEnable(pid: hitPid)
+                return .needsManualAXEnable(pid: hitPid, snapshot: snap)
             }
-            return .resolved(editable: false, yNorm: clampedFallback)
+            return .resolved(editable: false, yNorm: clampedFallback, snapshot: snap)
         }
 
         // Compute normalized Y from the compact text field frame when available; for large
@@ -2942,14 +3057,116 @@ public final class InputAndAXEngine: @unchecked Sendable {
             let bottomY = min(displayBounds.maxY, rect.maxY)
             resolvedY = max(0.0, min(1.0, (bottomY - displayBounds.minY) / displayBounds.height))
         }
-        return .resolved(editable: true, yNorm: resolvedY)
+        return .resolved(editable: true, yNorm: resolvedY, snapshot: snap)
+    }
+
+    private func logFocusProbeOutcome(
+        bundleId: String,
+        hitPid: pid_t,
+        editable: Bool,
+        yNorm: Double,
+        snapshot: EditableFocusProbeSnapshot,
+        manualAXEnabled: Bool,
+        attempt: Int
+    ) {
+        let safeBundle = bundleId.isEmpty ? "unknown" : bundleId
+        let fRole = snapshot.focusedRole.isEmpty ? "none" : snapshot.focusedRole
+        let hRole = snapshot.directHitRole.isEmpty ? "none" : snapshot.directHitRole
+        VelaDiagnosticLog.log(
+            "ax",
+            "focusProbe bundle=\(safeBundle) pid=\(hitPid) focusedPid=\(snapshot.focusedPid) focusedRole=\(fRole) hitRole=\(hRole) focusedEd=\(snapshot.focusedIsEditable) hitEd=\(snapshot.directHitIsEditable) manualAX=\(manualAXEnabled) attempt=\(attempt) editable=\(editable) y=\(String(format: "%.3f", yNorm))"
+        )
+    }
+
+    private func runBoundedFocusRetriesOnAxQueue(
+        delaysMs: [Int],
+        attemptIndex: Int,
+        clickPoint: CGPoint,
+        clampedFallback: Double,
+        displayBounds: CGRect,
+        hitPid: pid_t,
+        hitBundleId: String,
+        windowBounds: CGRect,
+        initialFrontmostPid: pid_t,
+        manualAXEnabled: Bool,
+        completion: @escaping @Sendable (_ editable: Bool, _ yNorm: Double) -> Void
+    ) {
+        guard attemptIndex < delaysMs.count else { return }
+        let delay = delaysMs[attemptIndex]
+        axQueue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+            guard let self else {
+                completion(false, clampedFallback)
+                return
+            }
+            let latestFrontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? initialFrontmostPid
+            let outcome = self.evaluateEditableFocusSyncOnAxQueue(
+                clickPoint: clickPoint,
+                clampedFallback: clampedFallback,
+                displayBounds: displayBounds,
+                hitPid: hitPid,
+                hitBundleId: hitBundleId,
+                windowBounds: windowBounds,
+                frontmostPid: latestFrontmostPid
+            )
+            let attemptNumber = attemptIndex + 1
+            switch outcome {
+            case let .resolved(editable, yNorm, snap):
+                if !editable && Self.shouldRetryEditableFocusProbe(
+                    focusedPid: snap.focusedPid,
+                    hitPid: hitPid,
+                    focusedRole: snap.focusedRole,
+                    focusedIsEditable: snap.focusedIsEditable,
+                    directHitRole: snap.directHitRole,
+                    directHitIsEditable: snap.directHitIsEditable,
+                    directHitHasChildren: snap.directHitHasChildren,
+                    attempt: attemptIndex,
+                    maxRetries: delaysMs.count - 1
+                ) {
+                    self.runBoundedFocusRetriesOnAxQueue(
+                        delaysMs: delaysMs,
+                        attemptIndex: attemptIndex + 1,
+                        clickPoint: clickPoint,
+                        clampedFallback: clampedFallback,
+                        displayBounds: displayBounds,
+                        hitPid: hitPid,
+                        hitBundleId: hitBundleId,
+                        windowBounds: windowBounds,
+                        initialFrontmostPid: latestFrontmostPid,
+                        manualAXEnabled: manualAXEnabled,
+                        completion: completion
+                    )
+                    return
+                }
+                self.logFocusProbeOutcome(
+                    bundleId: hitBundleId,
+                    hitPid: hitPid,
+                    editable: editable,
+                    yNorm: yNorm,
+                    snapshot: snap,
+                    manualAXEnabled: manualAXEnabled,
+                    attempt: attemptNumber
+                )
+                completion(editable, yNorm)
+            case let .needsManualAXEnable(_, snap):
+                self.logFocusProbeOutcome(
+                    bundleId: hitBundleId,
+                    hitPid: hitPid,
+                    editable: false,
+                    yNorm: clampedFallback,
+                    snapshot: snap,
+                    manualAXEnabled: manualAXEnabled,
+                    attempt: attemptNumber
+                )
+                completion(false, clampedFallback)
+            }
+        }
     }
 
     /// On-demand 80ms-fused AX check run after a left tap (never after a drag) to determine whether
     /// the user specifically tapped an editable text box or terminal body on `displayBounds`.
     /// When an opaque Electron/Chromium app has DOM AX turned off, enables session-scoped
     /// `AXManualAccessibility = true` for that PID (reset to `false` on disconnect/stop) and performs
-    /// a single bounded re-probe against the real AX tree — zero blind I-Beam cursor guessing.
+    /// bounded re-probes against the real AX tree — zero blind I-Beam cursor guessing.
     public func detectEditableFocusAfterClick(
         clickPoint: CGPoint,
         fallbackYNorm: Double,
@@ -2994,9 +3211,44 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 frontmostPid: frontmostPid
             )
             switch outcome {
-            case let .resolved(editable, yNorm):
+            case let .resolved(editable, yNorm, snap):
+                if !editable && Self.shouldRetryEditableFocusProbe(
+                    focusedPid: snap.focusedPid,
+                    hitPid: hitPid,
+                    focusedRole: snap.focusedRole,
+                    focusedIsEditable: snap.focusedIsEditable,
+                    directHitRole: snap.directHitRole,
+                    directHitIsEditable: snap.directHitIsEditable,
+                    directHitHasChildren: snap.directHitHasChildren,
+                    attempt: 0,
+                    maxRetries: 1
+                ) {
+                    self.runBoundedFocusRetriesOnAxQueue(
+                        delaysMs: [160],
+                        attemptIndex: 0,
+                        clickPoint: clickPoint,
+                        clampedFallback: clampedFallback,
+                        displayBounds: displayBounds,
+                        hitPid: hitPid,
+                        hitBundleId: hitBundleId,
+                        windowBounds: windowBounds,
+                        initialFrontmostPid: frontmostPid,
+                        manualAXEnabled: false,
+                        completion: completion
+                    )
+                    return
+                }
+                self.logFocusProbeOutcome(
+                    bundleId: hitBundleId,
+                    hitPid: hitPid,
+                    editable: editable,
+                    yNorm: yNorm,
+                    snapshot: snap,
+                    manualAXEnabled: false,
+                    attempt: 0
+                )
                 completion(editable, yNorm)
-            case let .needsManualAXEnable(pid):
+            case let .needsManualAXEnable(pid, _):
                 self.markSessionManualAXEnabled(pid: pid)
                 let appEl = AXUIElementCreateApplication(pid)
                 AXUIElementSetMessagingTimeout(appEl, 0.08)
@@ -3006,28 +3258,19 @@ public final class InputAndAXEngine: @unchecked Sendable {
                     completion(false, clampedFallback)
                     return
                 }
-                self.axQueue.asyncAfter(deadline: .now() + .milliseconds(180)) { [weak self] in
-                    guard let self else {
-                        completion(false, clampedFallback)
-                        return
-                    }
-                    let latestFrontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? frontmostPid
-                    let reOutcome = self.evaluateEditableFocusSyncOnAxQueue(
-                        clickPoint: clickPoint,
-                        clampedFallback: clampedFallback,
-                        displayBounds: displayBounds,
-                        hitPid: hitPid,
-                        hitBundleId: hitBundleId,
-                        windowBounds: windowBounds,
-                        frontmostPid: latestFrontmostPid
-                    )
-                    switch reOutcome {
-                    case let .resolved(editable, yNorm):
-                        completion(editable, yNorm)
-                    case .needsManualAXEnable:
-                        completion(false, clampedFallback)
-                    }
-                }
+                self.runBoundedFocusRetriesOnAxQueue(
+                    delaysMs: [180, 320],
+                    attemptIndex: 0,
+                    clickPoint: clickPoint,
+                    clampedFallback: clampedFallback,
+                    displayBounds: displayBounds,
+                    hitPid: hitPid,
+                    hitBundleId: hitBundleId,
+                    windowBounds: windowBounds,
+                    initialFrontmostPid: frontmostPid,
+                    manualAXEnabled: true,
+                    completion: completion
+                )
             }
         }
     }
