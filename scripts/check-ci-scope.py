@@ -149,7 +149,7 @@ def classify_scope(
                     macos = True
                     windows = True
                     android = True
-        elif path.startswith(("docs/", "site/", "packaging/")):
+        elif path.startswith(("docs/", "site/", "packaging/", "benchmarks/")):
             scripts_site = True
             if path == "docs/brand/Vela.icns":
                 macos = True
