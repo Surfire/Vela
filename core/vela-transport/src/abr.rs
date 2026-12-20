@@ -68,6 +68,12 @@ pub const ABR_BBR_PROBE_RTT_CWND_MAX_BYTES: u64 = 8 * 1024;
 /// Maximum elapsed time (`750ms`) after a healthy active CWND sample during which a single
 /// `<= 8 KiB` dip is filtered as a 200ms BBR `ProbeRTT` phase.
 pub const ABR_BBR_PROBE_RTT_FILTER_WINDOW: Duration = Duration::from_millis(750);
+/// Upper byte bound (`24 KiB`) for zero-loss cold-start CWND grace so initial QUIC `16 KiB`
+/// cwnd ticks on an `89–110ms` WAN handshake never immediately slam `12.5 Mbps -> 2 Mbps / 30fps`.
+pub const ABR_COLD_START_CWND_GRACE_MAX_BYTES: u64 = 24 * 1024;
+/// Maximum number of consecutive zero-loss cold-start `<= 24 KiB` cwnd ticks granted grace before
+/// enforcing a genuine finite tiny-CWND cap.
+pub const ABR_COLD_START_CWND_GRACE_TICKS: u8 = 2;
 /// Refractory cooldown (`750ms`) between loss/congestion multiplicative step-downs so a single
 /// 0.5s VideoToolbox VBV scroll burst never cascades `0.70^4` in one second while draining.
 pub const ABR_LOSS_BACKOFF_COOLDOWN: Duration = Duration::from_millis(750);
@@ -100,6 +106,7 @@ pub struct AbrController {
     consecutive_high_inflation_ticks: u32,
     prev_inflation_ms: f64,
     in_startup_ramp: bool,
+    cold_start_cwnd_grace_remaining: u8,
     last_had_loss: bool,
 }
 
@@ -129,6 +136,7 @@ impl AbrController {
             consecutive_high_inflation_ticks: 0,
             prev_inflation_ms: 0.0,
             in_startup_ramp: true,
+            cold_start_cwnd_grace_remaining: ABR_COLD_START_CWND_GRACE_TICKS,
             last_had_loss: false,
         }
     }
@@ -216,6 +224,7 @@ impl AbrController {
         self.consecutive_high_inflation_ticks = 0;
         self.prev_inflation_ms = 0.0;
         self.in_startup_ramp = true;
+        self.cold_start_cwnd_grace_remaining = ABR_COLD_START_CWND_GRACE_TICKS;
         self.last_had_loss = false;
     }
 
@@ -566,7 +575,15 @@ impl AbrController {
             let skip_idle_cwnd_cap = (app_limited_non_lan && zero_loss && inflation < 15.0)
                 || is_keepalive_idle_non_lan
                 || is_idle_audio_or_keepalive_non_lan;
-            if !skip_idle_cwnd_cap {
+            let skip_cold_start_cwnd_cliff = self.in_startup_ramp
+                && zero_loss
+                && non_lan_path
+                && sample.cwnd_bytes <= ABR_COLD_START_CWND_GRACE_MAX_BYTES
+                && self.cold_start_cwnd_grace_remaining > 0;
+            if skip_cold_start_cwnd_cliff {
+                self.cold_start_cwnd_grace_remaining =
+                    self.cold_start_cwnd_grace_remaining.saturating_sub(1);
+            } else if !skip_idle_cwnd_cap {
                 let is_transient_probe_rtt = sample.cwnd_bytes <= ABR_BBR_PROBE_RTT_CWND_MAX_BYTES
                     && zero_loss
                     && self.last_active_cwnd.is_some_and(|(prev_at, prev_cwnd)| {
@@ -1841,6 +1858,72 @@ mod tests {
             latest.target_bitrate_kbps <= 43_750,
             "post-loss idle Wi-Fi must not blindly re-inflate to 50 Mbps: got {}",
             latest.target_bitrate_kbps
+        );
+    }
+
+    #[test]
+    fn abr_cold_start_zero_loss_16kib_cwnd_on_wan_never_slams_to_2mbps_30fps() {
+        // Reproduce live 2026-12-20 04:12:39Z & 04:48:20Z WAN cold-start collapse:
+        // Initial keyframe burst on a 37ms WAN link encounters a single zero-loss `cwnd=16KiB`
+        // tick at `rtt=110ms` (`lost=0/24, cong=0`). Must NOT slam 12.5 Mbps / 60fps -> 2 Mbps / 30fps!
+        let mut abr = AbrController::with_caps(8_000, 50_000, 120);
+        let mut t = Instant::now();
+        for (rtt_ms, cwnd_kib, send_kbps) in [(37, 33, 16), (37, 76, 2_510)] {
+            let _ = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(rtt_ms),
+                    sent_packets_delta: 48,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: cwnd_kib * 1024,
+                    actual_send_kbps: Some(send_kbps),
+                },
+                false,
+            );
+            t += Duration::from_millis(250);
+        }
+        let pre = abr.current_action();
+        assert!(pre.target_bitrate_kbps >= 8_000 && pre.target_fps >= 60);
+
+        // Transient zero-loss cold-start `cwnd=16KiB` tick at `rtt=110ms` -> granted grace!
+        let during_grace = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(110),
+                sent_packets_delta: 69,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 16 * 1024,
+                actual_send_kbps: Some(2_349),
+            },
+            false,
+        );
+        assert!(
+            during_grace.target_bitrate_kbps >= 8_000 && during_grace.target_fps >= 60,
+            "zero-loss cold-start 16 KiB cwnd tick must not slam WAN bitrate to 2 Mbps / 30fps: got {during_grace:?}"
+        );
+
+        // If tiny 16 KiB cwnd truly persists beyond cold-start grace ticks, enforce cwnd cap cleanly.
+        let mut persisted = during_grace;
+        for _ in 0..3 {
+            t += Duration::from_millis(250);
+            persisted = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(110),
+                    sent_packets_delta: 69,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 16 * 1024,
+                    actual_send_kbps: Some(2_349),
+                },
+                false,
+            );
+        }
+        assert_eq!(
+            persisted.target_bitrate_kbps, ABR_MIN_KBPS,
+            "genuine persistent tiny cwnd past cold-start grace must still enforce cwnd ceiling"
         );
     }
 }

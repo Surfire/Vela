@@ -469,10 +469,34 @@ pub fn compute_encode_dimensions(
     )
 }
 
-/// Sustained congestion duration (`2s`) required before stepping encode resolution down one rung.
-pub const RESOLUTION_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+/// Sustained congestion duration (`7s`) required before stepping encode resolution down one rung
+/// so transient cellular/WAN spikes never trigger back-to-back multi-second MFT restarts.
+pub const RESOLUTION_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(7);
 /// Sustained healthy duration (`8s`) required before stepping encode resolution up one rung.
 pub const RESOLUTION_UPSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
+/// Minimum cooldown (`15s`) between consecutive MFT full-pipeline resolution restarts so 3D games
+/// never suffer back-to-back 5–7s encoder re-initialization blackouts on entry.
+pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Minimum relative bitrate delta (`8%`) that triggers an in-place dynamic encoder bitrate update.
+pub const DYNAMIC_BITRATE_UPDATE_MIN_PCT: u32 = 8;
+/// Minimum absolute bitrate delta (`250 kbps`) that triggers an in-place dynamic encoder bitrate
+/// update even at lower bitrates so NVENC tracks GCC recovery promptly from 2 Mbps upward.
+pub const DYNAMIC_BITRATE_UPDATE_MIN_KBPS: u32 = 250;
+
+/// Returns `true` when `desired_kbps` differs enough from `last_kbps` (`>= 8%` or `>= 250 kbps`)
+/// to justify an in-place encoder bitrate update.
+pub fn should_apply_dynamic_bitrate_update(last_kbps: u32, desired_kbps: u32) -> bool {
+    let delta_kbps = desired_kbps.abs_diff(last_kbps);
+    if delta_kbps == 0 {
+        return false;
+    }
+    if delta_kbps >= DYNAMIC_BITRATE_UPDATE_MIN_KBPS {
+        return true;
+    }
+    let delta_pct = (delta_kbps * 100) / last_kbps.max(1);
+    delta_pct >= DYNAMIC_BITRATE_UPDATE_MIN_PCT
+}
 
 /// Pure encoder-only resolution hysteresis ladder (`base -> 1920 -> 1600 -> 1280`).
 /// Never alters physical display settings or virtual display driver modes.
@@ -484,6 +508,7 @@ pub struct EncodeResolutionLadder {
     rung_index: usize,
     congested_since: Option<std::time::Instant>,
     healthy_since: Option<std::time::Instant>,
+    last_step_at: Option<std::time::Instant>,
 }
 
 impl EncodeResolutionLadder {
@@ -504,6 +529,7 @@ impl EncodeResolutionLadder {
             rung_index: 0,
             congested_since: None,
             healthy_since: None,
+            last_step_at: None,
         }
     }
 
@@ -537,7 +563,8 @@ impl EncodeResolutionLadder {
 
     /// Evaluates one telemetry tick.
     ///
-    /// - Returns `Some((new_w, new_h, true))` after sustained congestion (`>= 2s`) while bitrate
+    /// - Enforces [`RESOLUTION_RESTART_COOLDOWN`] (`15s`) between consecutive MFT restarts.
+    /// - Returns `Some((new_w, new_h, true))` after sustained congestion (`>= 7s`) while bitrate
     ///   has already been reduced, stepping down one rung at a time.
     /// - Returns `Some((new_w, new_h, false))` after sustained healthy ticks (`>= 8s`), stepping
     ///   back up one rung at a time toward the negotiated base dimensions.
@@ -548,14 +575,19 @@ impl EncodeResolutionLadder {
         bitrate_reduced: bool,
         healthy: bool,
     ) -> Option<(u16, u16, bool)> {
+        let in_restart_cooldown = self
+            .last_step_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < RESOLUTION_RESTART_COOLDOWN);
         if congested && bitrate_reduced {
             self.healthy_since = None;
             let since = *self.congested_since.get_or_insert(now);
-            if self.rung_index + 1 < self.rungs.len()
+            if !in_restart_cooldown
+                && self.rung_index + 1 < self.rungs.len()
                 && now.saturating_duration_since(since) >= RESOLUTION_DOWNSCALE_HOLD
             {
                 self.rung_index += 1;
                 self.congested_since = None;
+                self.last_step_at = Some(now);
                 let (w, h) = self.current_dimensions();
                 return Some((w, h, true));
             }
@@ -565,9 +597,12 @@ impl EncodeResolutionLadder {
 
         if healthy && self.rung_index > 0 {
             let since = *self.healthy_since.get_or_insert(now);
-            if now.saturating_duration_since(since) >= RESOLUTION_UPSCALE_HOLD {
+            if !in_restart_cooldown
+                && now.saturating_duration_since(since) >= RESOLUTION_UPSCALE_HOLD
+            {
                 self.rung_index -= 1;
                 self.healthy_since = None;
+                self.last_step_at = Some(now);
                 let (w, h) = self.current_dimensions();
                 return Some((w, h, false));
             }
@@ -1555,9 +1590,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             }
 
             let desired_kbps = control.target_bitrate_kbps();
-            let delta_pct =
-                (desired_kbps.abs_diff(last_bitrate_kbps) * 100) / last_bitrate_kbps.max(1);
-            if delta_pct >= 15 {
+            if should_apply_dynamic_bitrate_update(last_bitrate_kbps, desired_kbps) {
                 pipeline.set_bitrate_kbps(desired_kbps);
                 last_bitrate_kbps = desired_kbps;
             }
@@ -4139,7 +4172,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_resolution_ladder_steps_down_2s_and_recovers_8s_with_hysteresis() {
+    fn encode_resolution_ladder_steps_down_7s_with_15s_cooldown_and_recovers_8s() {
         let mut ladder = EncodeResolutionLadder::new(2560, 1600);
         assert_eq!(ladder.rungs(), &[2560, 1920, 1600, 1280]);
         assert_eq!(ladder.current_dimensions(), (2560, 1600));
@@ -4149,50 +4182,57 @@ mod tests {
         assert!(ladder.on_sample(t0, true, false, false).is_none());
         assert!(
             ladder
-                .on_sample(t0 + std::time::Duration::from_secs(3), true, false, false)
+                .on_sample(t0 + std::time::Duration::from_secs(10), true, false, false)
                 .is_none()
         );
         assert_eq!(ladder.current_dimensions(), (2560, 1600));
 
-        // Sustained congestion >= 2s with reduced bitrate steps 2560 -> 1920 (one rung only).
+        // Transient < 7s congestion (e.g. 2s..6.9s cellular burst) must NOT downscale.
         assert!(ladder.on_sample(t0, true, true, false).is_none());
         assert!(
             ladder
                 .on_sample(
-                    t0 + std::time::Duration::from_millis(1900),
+                    t0 + std::time::Duration::from_millis(6900),
                     true,
                     true,
                     false
                 )
                 .is_none()
         );
-        let step1 = ladder.on_sample(t0 + std::time::Duration::from_secs(2), true, true, false);
+        let step1 = ladder.on_sample(t0 + std::time::Duration::from_secs(7), true, true, false);
         assert_eq!(step1, Some((1920, 1200, true)));
         assert_eq!(ladder.current_long_edge(), 1920);
 
-        // Next rung waits another full 2s -> 1600 -> 1280.
-        let t1 = t0 + std::time::Duration::from_secs(2);
+        // Cooldown (15s) blocks back-to-back MFT restarts even if congestion persists >= 7s.
+        let t1 = t0 + std::time::Duration::from_secs(7);
         assert!(ladder.on_sample(t1, true, true, false).is_none());
+        assert!(
+            ladder
+                .on_sample(t1 + std::time::Duration::from_secs(14), true, true, false)
+                .is_none(),
+            "15s MFT restart cooldown must suppress back-to-back downscales"
+        );
         assert_eq!(
-            ladder.on_sample(t1 + std::time::Duration::from_secs(2), true, true, false),
+            ladder.on_sample(t1 + std::time::Duration::from_secs(15), true, true, false),
             Some((1600, 1000, true))
         );
-        let t2 = t1 + std::time::Duration::from_secs(2);
+
+        let t2 = t1 + std::time::Duration::from_secs(15);
         assert!(ladder.on_sample(t2, true, true, false).is_none());
         assert_eq!(
-            ladder.on_sample(t2 + std::time::Duration::from_secs(2), true, true, false),
+            ladder.on_sample(t2 + std::time::Duration::from_secs(15), true, true, false),
             Some((1280, 800, true))
         );
         // Floor holds at 1280.
-        let t3 = t2 + std::time::Duration::from_secs(2);
+        let t3 = t2 + std::time::Duration::from_secs(15);
         assert!(
             ladder
-                .on_sample(t3 + std::time::Duration::from_secs(5), true, true, false)
+                .on_sample(t3 + std::time::Duration::from_secs(20), true, true, false)
                 .is_none()
         );
 
-        // Healthy recovery waits >= 8s per rung upward.
-        let th = t3 + std::time::Duration::from_secs(6);
+        // Healthy recovery respects both >= 8s hold AND 15s restart cooldown.
+        let th = t3 + std::time::Duration::from_secs(8);
         assert!(ladder.on_sample(th, false, false, true).is_none());
         assert!(
             ladder
@@ -4210,9 +4250,28 @@ mod tests {
         );
         let th2 = th + std::time::Duration::from_secs(8);
         assert!(ladder.on_sample(th2, false, false, true).is_none());
+        assert!(
+            ladder
+                .on_sample(th2 + std::time::Duration::from_secs(14), false, false, true)
+                .is_none()
+        );
         assert_eq!(
-            ladder.on_sample(th2 + std::time::Duration::from_secs(8), false, false, true),
+            ladder.on_sample(th2 + std::time::Duration::from_secs(15), false, false, true),
             Some((1920, 1200, false))
         );
+    }
+
+    #[test]
+    fn dynamic_bitrate_update_triggers_at_8pct_or_250kbps() {
+        assert!(!should_apply_dynamic_bitrate_update(2_000, 2_000));
+        // Small noise (<8% and <250 kbps) is ignored.
+        assert!(!should_apply_dynamic_bitrate_update(2_000, 2_100));
+        // 2000 -> 2200 (+10% >= 8%): previously ignored by 15% deadband, now applied immediately.
+        assert!(should_apply_dynamic_bitrate_update(2_000, 2_200));
+        // 2100 -> 2400 (+300 kbps >= 250 kbps, +14.3%): previously ignored, now applied.
+        assert!(should_apply_dynamic_bitrate_update(2_100, 2_400));
+        // Higher bitrates: 10_000 -> 10_250 (+250 kbps) triggers immediately.
+        assert!(should_apply_dynamic_bitrate_update(10_000, 10_250));
+        assert!(!should_apply_dynamic_bitrate_update(10_000, 10_200));
     }
 }

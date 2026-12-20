@@ -210,6 +210,50 @@ fn transport_mode_wire(mode: VideoTransportMode) -> &'static str {
     }
 }
 
+/// Evaluates whether the encoder resolution ladder should count the current tick as genuinely
+/// congested (requiring real loss `>= 3%` or GCC `Overusing` — never mere elevated WAN RTT).
+pub(crate) fn is_resolution_ladder_congested(
+    is_paused: bool,
+    loss_permille: Option<u32>,
+    congestion_events_delta: u64,
+    bandwidth_usage: vela_transport::rtc::BandwidthUsage,
+) -> bool {
+    if is_paused {
+        return false;
+    }
+    loss_permille.is_some_and(|l| l >= 30)
+        || bandwidth_usage == vela_transport::rtc::BandwidthUsage::Overusing
+        || (congestion_events_delta >= 3 && loss_permille.is_some_and(|l| l >= 20))
+}
+
+/// Returns a non-intrusive diagnostic notice when capturing a physical display whose current
+/// Windows mode refresh rate is `<= 30Hz` (e.g. `4K@30Hz`), which physically caps DXGI capture
+/// at 30fps regardless of ABR/network headroom.
+pub(crate) fn physical_low_refresh_warning(
+    monitors: &[MonitorDescriptor],
+    target_device: Option<&str>,
+    is_virtual: bool,
+) -> Option<String> {
+    if is_virtual {
+        return None;
+    }
+    let mon = target_device
+        .and_then(|dev| {
+            monitors
+                .iter()
+                .find(|m| !m.is_virtual && m.device_name.eq_ignore_ascii_case(dev))
+        })
+        .or_else(|| monitors.iter().find(|m| !m.is_virtual && m.is_primary))
+        .or_else(|| monitors.iter().find(|m| !m.is_virtual))?;
+    if mon.refresh_hz == 0 || mon.refresh_hz > 30 {
+        return None;
+    }
+    Some(format!(
+        "Physical display '{}' is running at {}x{}@{}Hz (hardware capture capped at {}fps); switch to the 120Hz Virtual Display (VDD) or raise monitor refresh rate to 60Hz+ for smoother gaming",
+        mon.device_name, mon.width, mon.height, mon.refresh_hz, mon.refresh_hz
+    ))
+}
+
 fn coarse_transport_kind_for_identity(id: vela_transport::PathIdentity) -> &'static str {
     if id.is_usb_bridge {
         "usb_bridge"
@@ -2019,12 +2063,12 @@ async fn handle_session_with_options(
                     (rtt.as_micros().min(u32::MAX as u128) as u32 / 1000).max(1)
                 };
                 let is_paused = paused_abr.load(Ordering::Relaxed);
-                let is_congested = !is_paused
-                    && (loss_permille.is_some_and(|l| l >= 20)
-                        || sample.congestion_events_delta >= 2
-                        || rtc_tel.bandwidth_usage
-                            == vela_transport::rtc::BandwidthUsage::Overusing
-                        || (rtt_ms >= 140 && action.target_bitrate_kbps <= 4_500));
+                let is_congested = is_resolution_ladder_congested(
+                    is_paused,
+                    loss_permille,
+                    sample.congestion_events_delta,
+                    rtc_tel.bandwidth_usage,
+                );
                 let bitrate_reduced = action.target_bitrate_kbps
                     <= (path_baseline_kbps.saturating_mul(85) / 100)
                     || action.target_bitrate_kbps <= 5_000;
@@ -2670,6 +2714,11 @@ async fn handle_session_with_options(
                             let disp = platform.display_status();
                             let (ew, eh, escale, eorient, edev, eid) =
                                 resolve_physical_target_geometry(initial_target, &monitors, &disp);
+                            if let Some(msg) =
+                                physical_low_refresh_warning(&monitors, edev.as_deref(), false)
+                            {
+                                warn!("[vela-win-display] {msg}");
+                            }
                             active_target_is_virtual = false;
                             active_display_id = eid;
                             has_vdd_flag.store(false, Ordering::Relaxed);
@@ -2717,6 +2766,11 @@ async fn handle_session_with_options(
                                 "virtual".to_string()
                             } else {
                                 let monitors = platform.enumerate_displays();
+                                if let Some(msg) =
+                                    physical_low_refresh_warning(&monitors, edev.as_deref(), false)
+                                {
+                                    warn!("[vela-win-display] {msg}");
+                                }
                                 display_id_for_device(&monitors, edev.as_deref())
                             };
                             (ew, eh, escale, eorient, edev)
@@ -4412,6 +4466,13 @@ async fn handle_session_with_options(
                                     &monitors,
                                     &disp,
                                 );
+                            if let Some(msg) = physical_low_refresh_warning(
+                                &monitors,
+                                resolved_dev.as_deref(),
+                                false,
+                            ) {
+                                warn!("[vela-win-display] {msg}");
+                            }
                             current_enc_width = enc_w;
                             current_enc_height = enc_h;
                             current_enc_scale = resolved_scale;
@@ -11578,5 +11639,97 @@ mod tests {
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[test]
+    fn resolution_ladder_congestion_requires_real_loss_or_overusing_not_mere_high_rtt() {
+        use vela_transport::rtc::BandwidthUsage;
+        // Elevated WAN RTT / low bitrate with <3% loss and Normal delay gradient must NOT trigger
+        // MFT resolution downscale restarts.
+        assert!(!is_resolution_ladder_congested(
+            false,
+            Some(0),
+            0,
+            BandwidthUsage::Normal
+        ));
+        assert!(!is_resolution_ladder_congested(
+            false,
+            Some(25), // 2.5% < 3%
+            2,
+            BandwidthUsage::Normal
+        ));
+        // Real >= 3% packet loss or GCC Overusing triggers resolution congestion cleanly.
+        assert!(is_resolution_ladder_congested(
+            false,
+            Some(30),
+            0,
+            BandwidthUsage::Normal
+        ));
+        assert!(is_resolution_ladder_congested(
+            false,
+            Some(0),
+            0,
+            BandwidthUsage::Overusing
+        ));
+        // Paused session never counts as congested.
+        assert!(!is_resolution_ladder_congested(
+            true,
+            Some(100),
+            5,
+            BandwidthUsage::Overusing
+        ));
+    }
+
+    #[test]
+    fn physical_low_refresh_warning_flags_30hz_physical_and_ignores_60hz_or_virtual() {
+        let monitors = vec![
+            MonitorDescriptor {
+                device_name: r"\\.\DISPLAY1".to_string(),
+                adapter_string: "4K Monitor".to_string(),
+                is_primary: true,
+                is_virtual: false,
+                left: 0,
+                top: 0,
+                width: 3840,
+                height: 2160,
+                scale: 2,
+                refresh_hz: 30,
+            },
+            MonitorDescriptor {
+                device_name: r"\\.\DISPLAY2".to_string(),
+                adapter_string: "Gaming Monitor".to_string(),
+                is_primary: false,
+                is_virtual: false,
+                left: 3840,
+                top: 0,
+                width: 2560,
+                height: 1440,
+                scale: 1,
+                refresh_hz: 144,
+            },
+            MonitorDescriptor {
+                device_name: r"\\.\DISPLAY5".to_string(),
+                adapter_string: "Virtual Display".to_string(),
+                is_primary: false,
+                is_virtual: true,
+                left: 3840,
+                top: 2160,
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                refresh_hz: 30,
+            },
+        ];
+
+        let warn_msg = physical_low_refresh_warning(&monitors, Some(r"\\.\DISPLAY1"), false)
+            .expect("30Hz physical display must emit diagnostic warning");
+        assert!(warn_msg.contains("3840x2160@30Hz"));
+        assert!(warn_msg.contains("Virtual Display (VDD)"));
+
+        // 144Hz physical display emits no warning.
+        assert!(physical_low_refresh_warning(&monitors, Some(r"\\.\DISPLAY2"), false).is_none());
+
+        // Virtual display never emits physical low-refresh warning.
+        assert!(physical_low_refresh_warning(&monitors, Some(r"\\.\DISPLAY5"), true).is_none());
     }
 }

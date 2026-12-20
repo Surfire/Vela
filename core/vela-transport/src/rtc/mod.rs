@@ -83,6 +83,97 @@ fn wrapping_ts_diff_us(later: u32, earlier: u32) -> i64 {
     i64::from(later.wrapping_sub(earlier) as i32)
 }
 
+/// Bounded 1024-packet sliding bitmap tracking recently acknowledged `transport_seq` values so
+/// out-of-order cellular/WAN shards arriving in subsequent `0x18` feedback datagrams are counted
+/// accurately once (never discarded by `seq > prev_highest` and never double-counted).
+const ACKED_SEQ_WINDOW_WORDS: usize = 16;
+const ACKED_SEQ_WINDOW_BITS: usize = ACKED_SEQ_WINDOW_WORDS * 64;
+
+#[derive(Debug, Clone, Default)]
+struct AckedSeqTracker {
+    highest_seq: Option<u32>,
+    bitmap: [u64; ACKED_SEQ_WINDOW_WORDS],
+}
+
+impl AckedSeqTracker {
+    fn clear(&mut self) {
+        self.highest_seq = None;
+        self.bitmap = [0; ACKED_SEQ_WINDOW_WORDS];
+    }
+
+    fn highest(&self) -> Option<u32> {
+        self.highest_seq
+    }
+
+    fn is_acked(&self, seq: u32) -> bool {
+        let Some(highest) = self.highest_seq else {
+            return false;
+        };
+        let delta = seq.wrapping_sub(highest) as i32;
+        if delta > 0 {
+            return false;
+        }
+        let back = (-delta) as usize;
+        if back >= ACKED_SEQ_WINDOW_BITS {
+            return false;
+        }
+        (self.bitmap[back / 64] & (1u64 << (back % 64))) != 0
+    }
+
+    /// Marks `seq` as acknowledged. Returns `true` iff `seq` was not previously acknowledged
+    /// within the 1024-packet sliding window.
+    fn mark_acked(&mut self, seq: u32) -> bool {
+        let Some(highest) = self.highest_seq else {
+            self.highest_seq = Some(seq);
+            self.bitmap = [0; ACKED_SEQ_WINDOW_WORDS];
+            self.bitmap[0] = 1;
+            return true;
+        };
+        let delta = seq.wrapping_sub(highest) as i32;
+        if delta > 0 {
+            self.shift_left(delta as usize);
+            self.highest_seq = Some(seq);
+            self.bitmap[0] |= 1;
+            return true;
+        }
+        let back = (-delta) as usize;
+        if back >= ACKED_SEQ_WINDOW_BITS {
+            return false;
+        }
+        let word = back / 64;
+        let bit = 1u64 << (back % 64);
+        if (self.bitmap[word] & bit) != 0 {
+            return false;
+        }
+        self.bitmap[word] |= bit;
+        true
+    }
+
+    fn shift_left(&mut self, bits: usize) {
+        if bits >= ACKED_SEQ_WINDOW_BITS {
+            self.bitmap = [0; ACKED_SEQ_WINDOW_WORDS];
+            return;
+        }
+        let word_shift = bits / 64;
+        let bit_shift = bits % 64;
+        if word_shift > 0 {
+            for i in (word_shift..ACKED_SEQ_WINDOW_WORDS).rev() {
+                self.bitmap[i] = self.bitmap[i - word_shift];
+            }
+            for w in &mut self.bitmap[..word_shift] {
+                *w = 0;
+            }
+        }
+        if bit_shift > 0 {
+            for i in (1..ACKED_SEQ_WINDOW_WORDS).rev() {
+                self.bitmap[i] =
+                    (self.bitmap[i] << bit_shift) | (self.bitmap[i - 1] >> (64 - bit_shift));
+            }
+            self.bitmap[0] <<= bit_shift;
+        }
+    }
+}
+
 /// Cohesive, clock-injectable sender-side `vela-rtc` engine combining adaptive routing,
 /// FEC sharding, Micro-Burst pacing, 1.5-RTT selective NACK ring, GCC ABR 3.0, and single-PLI gating.
 pub struct RtcSenderEngine {
@@ -109,7 +200,7 @@ pub struct RtcSenderEngine {
     send_samples: VecDeque<(Instant, u64)>,
     send_window_bytes: u64,
     sent_packet_sizes: VecDeque<(u32, u16, Instant)>,
-    highest_acked_seq: Option<u32>,
+    acked_seq_tracker: AckedSeqTracker,
     acked_samples: VecDeque<(Instant, u64)>,
     acked_window_bytes: u64,
     acked_first_at: Option<Instant>,
@@ -156,7 +247,7 @@ impl RtcSenderEngine {
             send_samples: VecDeque::with_capacity(64),
             send_window_bytes: 0,
             sent_packet_sizes: VecDeque::with_capacity(256),
-            highest_acked_seq: None,
+            acked_seq_tracker: AckedSeqTracker::default(),
             acked_samples: VecDeque::with_capacity(64),
             acked_window_bytes: 0,
             acked_first_at: None,
@@ -288,9 +379,9 @@ impl RtcSenderEngine {
             return self.recent_acked_kbps;
         }
 
-        let prev_highest = self.highest_acked_seq;
+        let prev_highest = self.acked_seq_tracker.highest();
         let mut acked_bytes = 0u64;
-        let mut min_seq: Option<u32> = None;
+        let mut min_new_seq: Option<u32> = None;
         let mut max_seq: Option<u32> = None;
         let mut max_seq_sent_at: Option<Instant> = None;
         let mut matched_count = 0usize;
@@ -302,7 +393,7 @@ impl RtcSenderEngine {
             let Some((wire_len, sent_at)) = self.lookup_sent_packet(sample.transport_seq) else {
                 continue;
             };
-            if prev_highest.is_none_or(|prev| wrapping_seq_gt(sample.transport_seq, prev)) {
+            if self.acked_seq_tracker.mark_acked(sample.transport_seq) {
                 acked_bytes = acked_bytes.saturating_add(wire_len);
                 matched_count += 1;
                 if first_recv_us.is_none() {
@@ -310,10 +401,12 @@ impl RtcSenderEngine {
                     first_sample_bytes = wire_len;
                 }
                 last_recv_us = Some(sample.recv_ts_us);
-                min_seq = Some(match min_seq {
-                    Some(cur) if !wrapping_seq_gt(cur, sample.transport_seq) => cur,
-                    _ => sample.transport_seq,
-                });
+                if prev_highest.is_none_or(|prev| wrapping_seq_gt(sample.transport_seq, prev)) {
+                    min_new_seq = Some(match min_new_seq {
+                        Some(cur) if !wrapping_seq_gt(cur, sample.transport_seq) => cur,
+                        _ => sample.transport_seq,
+                    });
+                }
                 if max_seq.is_none_or(|cur| wrapping_seq_gt(sample.transport_seq, cur)) {
                     max_seq = Some(sample.transport_seq);
                     max_seq_sent_at = Some(sent_at);
@@ -324,7 +417,7 @@ impl RtcSenderEngine {
             self.last_acked_packet_sent_at = Some(sent_at);
         }
 
-        // Estimate delivered bytes for any sequence gap between `prev_highest` and `min_seq`
+        // Estimate delivered bytes for any sequence gap between `prev_highest` and `min_new_seq`
         // ONLY when the 48-sample TWCC feedback cap overflowed OR a monotonic `feedback_seq`
         // gap proves a reverse `0x18` feedback datagram was dropped (never hallucinating
         // forward-dropped policer packets as delivered).
@@ -339,25 +432,26 @@ impl RtcSenderEngine {
         }
         let mut gap_acked_bytes = 0u64;
         if (feedback.twcc_samples.len() >= RTC_MAX_FEEDBACK_TWCC_SAMPLES || reverse_feedback_lost)
-            && let (Some(prev), Some(first_new)) = (prev_highest, min_seq)
+            && let (Some(prev), Some(first_new)) = (prev_highest, min_new_seq)
             && wrapping_seq_gt(first_new, prev.wrapping_add(1))
         {
             let mut gap_sent_bytes = 0u64;
+            let mut gap_seqs = Vec::new();
             for &(seq, len, _) in &self.sent_packet_sizes {
-                if wrapping_seq_gt(seq, prev) && wrapping_seq_gt(first_new, seq) {
+                if wrapping_seq_gt(seq, prev)
+                    && wrapping_seq_gt(first_new, seq)
+                    && !self.acked_seq_tracker.is_acked(seq)
+                {
                     gap_sent_bytes = gap_sent_bytes.saturating_add(u64::from(len));
+                    gap_seqs.push(seq);
                 }
+            }
+            for seq in gap_seqs {
+                let _ = self.acked_seq_tracker.mark_acked(seq);
             }
             let survival = (1.0 - feedback.loss_rate().clamp(0.0, 1.0)).clamp(0.0, 1.0);
             gap_acked_bytes = ((gap_sent_bytes as f64) * survival).round() as u64;
             acked_bytes = acked_bytes.saturating_add(gap_acked_bytes);
-        }
-
-        if let Some(new_max) = max_seq {
-            self.highest_acked_seq = Some(match self.highest_acked_seq {
-                Some(cur) if !wrapping_seq_gt(new_max, cur) => cur,
-                _ => new_max,
-            });
         }
 
         if acked_bytes > 0 {
@@ -546,7 +640,7 @@ impl RtcSenderEngine {
         self.send_samples.clear();
         self.send_window_bytes = 0;
         self.sent_packet_sizes.clear();
-        self.highest_acked_seq = None;
+        self.acked_seq_tracker.clear();
         self.acked_samples.clear();
         self.acked_window_bytes = 0;
         self.acked_first_at = None;
@@ -985,7 +1079,7 @@ impl RtcSenderEngine {
         self.send_samples.clear();
         self.send_window_bytes = 0;
         self.sent_packet_sizes.clear();
-        self.highest_acked_seq = None;
+        self.acked_seq_tracker.clear();
         self.acked_samples.clear();
         self.acked_window_bytes = 0;
         self.acked_first_at = None;
@@ -1746,5 +1840,126 @@ mod tests {
         let (k_hdr, k_pay) = make_frame(2, 1, true, 1024);
         let _ = sender.enqueue_video_frame(&k_hdr, &k_pay, t1).unwrap();
         assert!(!sender.has_pending_roam_idr());
+    }
+
+    #[test]
+    fn acked_seq_tracker_counts_out_of_order_shards_once_without_double_counting() {
+        // Reproduce live cellular WAN bug where out-of-order shards arriving in subsequent 0x18
+        // feedback datagrams were discarded by `seq > prev_highest`, underreporting `acked` by 50%.
+        let mut tracker = AckedSeqTracker::default();
+        assert!(tracker.mark_acked(105));
+        assert!(!tracker.mark_acked(105));
+        // Earlier seqs arriving out-of-order MUST be counted once, never discarded or double-counted.
+        assert!(tracker.mark_acked(101));
+        assert!(tracker.mark_acked(102));
+        assert!(tracker.mark_acked(103));
+        assert!(tracker.mark_acked(104));
+        assert!(!tracker.mark_acked(101));
+        assert!(!tracker.mark_acked(104));
+        assert!(tracker.is_acked(101));
+        assert!(tracker.is_acked(105));
+        assert!(!tracker.is_acked(100));
+
+        // End-to-end RtcSenderEngine check: send 40 shards (~43 KB) over 400ms (~860 kbps),
+        // acknowledging even seqs in odd feedbacks and odd seqs in even feedbacks (out of order).
+        let t0 = Instant::now();
+        let mut sender = RtcSenderEngine::new(
+            6_000,
+            25_000,
+            60,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
+        sender.set_peer_capabilities(1, 1080, 0x03, true);
+        let _ = sender.evaluate_mode(t0, Duration::from_millis(25), 0.0, Some(1080));
+
+        let mut sent_seqs = Vec::new();
+        for f in 1..=20u32 {
+            let now = t0 + Duration::from_millis(u64::from(f) * 20);
+            let (hdr, pay) = make_frame(1, f, f == 1, 2_000);
+            let _ = sender.enqueue_video_frame(&hdr, &pay, now).unwrap();
+            while let Some(dg) = sender.poll_next_datagram(now).unwrap() {
+                let (shdr, _) = VideoShardHeader::decode_datagram(&dg).unwrap();
+                sent_seqs.push((shdr.transport_seq, shdr.send_ts_us, now));
+            }
+        }
+        assert!(sent_seqs.len() >= 40);
+
+        let mut fb_seq = 1u32;
+        for chunk in sent_seqs.chunks(4) {
+            if chunk.len() < 4 {
+                break;
+            }
+            // Deliver seqs [2, 3] first, then out-of-order [0, 1] in the next feedback datagram.
+            let t_fb1 = chunk[3].2 + Duration::from_millis(12);
+            let fb1 = VideoFeedbackDatagram {
+                flags: 0,
+                feedback_seq: fb_seq,
+                echo_send_ts_us: chunk[3].1,
+                hold_time_us: 0,
+                highest_decoded_gop_id: 1,
+                highest_decoded_frame_id: 1,
+                pli_gop_id: 0,
+                loss_rate_q16: 0,
+                twcc_samples: vec![
+                    vela_protocol::TwccArrivalSample {
+                        transport_seq: chunk[2].0,
+                        send_ts_us: chunk[2].1,
+                        recv_ts_us: chunk[2].1 + 12_000,
+                    },
+                    vela_protocol::TwccArrivalSample {
+                        transport_seq: chunk[3].0,
+                        send_ts_us: chunk[3].1,
+                        recv_ts_us: chunk[3].1 + 12_000,
+                    },
+                ],
+                nack_entries: Vec::new(),
+            };
+            fb_seq += 1;
+            let _ = sender.on_feedback(&fb1, t_fb1, Duration::from_millis(25));
+
+            let t_fb2 = t_fb1 + Duration::from_millis(4);
+            let fb2 = VideoFeedbackDatagram {
+                flags: 0,
+                feedback_seq: fb_seq,
+                echo_send_ts_us: chunk[1].1,
+                hold_time_us: 0,
+                highest_decoded_gop_id: 1,
+                highest_decoded_frame_id: 1,
+                pli_gop_id: 0,
+                loss_rate_q16: 0,
+                twcc_samples: vec![
+                    vela_protocol::TwccArrivalSample {
+                        transport_seq: chunk[0].0,
+                        send_ts_us: chunk[0].1,
+                        recv_ts_us: chunk[0].1 + 16_000,
+                    },
+                    vela_protocol::TwccArrivalSample {
+                        transport_seq: chunk[1].0,
+                        send_ts_us: chunk[1].1,
+                        recv_ts_us: chunk[1].1 + 16_000,
+                    },
+                    // Duplicate of chunk[3] must NOT be double-counted.
+                    vela_protocol::TwccArrivalSample {
+                        transport_seq: chunk[3].0,
+                        send_ts_us: chunk[3].1,
+                        recv_ts_us: chunk[3].1 + 12_000,
+                    },
+                ],
+                nack_entries: Vec::new(),
+            };
+            fb_seq += 1;
+            let _ = sender.on_feedback(&fb2, t_fb2, Duration::from_millis(25));
+        }
+        let acked = sender
+            .telemetry()
+            .acked_receive_kbps
+            .expect("acked_receive_kbps must be populated");
+        // Previously out-of-order [0, 1] were discarded, dropping acked to ~420 kbps.
+        // With the sliding bitmap, all 40 shards (~840 kbps) are accurately counted once.
+        assert!(
+            (700..=1_100).contains(&acked),
+            "out-of-order cellular shards must be counted accurately once (~840 kbps), got {acked} kbps"
+        );
     }
 }

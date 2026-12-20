@@ -20,6 +20,9 @@ pub const REASSEMBLER_FEEDBACK_CADENCE: Duration = Duration::from_millis(16);
 pub const REASSEMBLER_MIN_FEEDBACK_SPACING: Duration = Duration::from_millis(5);
 pub const REASSEMBLER_NACK_FEC_GRACE_MIN: Duration = Duration::from_millis(25);
 pub const REASSEMBLER_NACK_FEC_GRACE_MAX: Duration = Duration::from_millis(90);
+/// Upper bound (`120ms`) for pacing-aware dynamic NACK grace so low-bitrate paced 3D frames do not
+/// trigger false NACK storms while genuine loss recovery stays fast.
+pub const REASSEMBLER_NACK_PACING_GRACE_MAX: Duration = Duration::from_millis(120);
 pub const REASSEMBLER_NACK_FEC_GRACE: Duration = REASSEMBLER_NACK_FEC_GRACE_MIN;
 pub const REASSEMBLER_NACK_MIN_REPEAT: Duration = Duration::from_millis(40);
 pub const REASSEMBLER_NACK_MAX_ATTEMPTS: u8 = 2;
@@ -204,10 +207,36 @@ struct FrameAssembly {
     is_disposable: bool,
     first_shard_at: Instant,
     last_shard_at: Instant,
+    first_send_ts_us: u32,
+    last_send_ts_us: u32,
+    received_shards: u32,
     blocks: Vec<Option<BlockAssembly>>,
     saw_retransmit: bool,
     last_nack_at: Option<Instant>,
     nack_attempts: u8,
+}
+
+impl FrameAssembly {
+    /// Estimates the active pacing span of this frame from received shard send timestamps so
+    /// low-bitrate multi-shard frames (e.g. 2 Mbps 3D frames draining over 40–120ms) do not trip
+    /// premature tail-NACKs while shards are still leaving the sender pacer.
+    fn estimated_pacing_span(&self) -> Duration {
+        if self.received_shards < 2 {
+            return Duration::ZERO;
+        }
+        let span_us = self.last_send_ts_us.wrapping_sub(self.first_send_ts_us) as i32;
+        if span_us <= 0 {
+            return Duration::ZERO;
+        }
+        let span_u64 = span_us as u64;
+        if span_u64 > 1_000_000 {
+            return Duration::ZERO;
+        }
+        let per_shard_us = span_u64 / u64::from(self.received_shards.saturating_sub(1).max(1));
+        // Cover either the observed send span or a 4-shard pacing micro-gap (bounded by 120ms).
+        let grace_us = span_u64.max(per_shard_us.saturating_mul(4));
+        Duration::from_micros(grace_us).min(REASSEMBLER_NACK_PACING_GRACE_MAX)
+    }
 }
 
 pub struct FrameReassembler {
@@ -282,11 +311,25 @@ impl FrameReassembler {
     pub fn nack_grace_for_jitter(jitter: Duration) -> Duration {
         jitter
             .saturating_mul(2)
-            .saturating_add(Duration::from_millis(10))
+            .saturating_add(Duration::from_millis(15))
             .clamp(
                 REASSEMBLER_NACK_FEC_GRACE_MIN,
                 REASSEMBLER_NACK_FEC_GRACE_MAX,
             )
+    }
+
+    pub fn nack_grace_for_jitter_and_pacing(
+        jitter: Duration,
+        estimated_frame_pacing_span: Duration,
+    ) -> Duration {
+        let jitter_grace = jitter
+            .saturating_mul(2)
+            .saturating_add(Duration::from_millis(15));
+        let pacing_grace = estimated_frame_pacing_span.min(REASSEMBLER_NACK_PACING_GRACE_MAX);
+        jitter_grace.max(pacing_grace).clamp(
+            REASSEMBLER_NACK_FEC_GRACE_MIN,
+            REASSEMBLER_NACK_PACING_GRACE_MAX,
+        )
     }
 
     pub fn estimated_jitter(&self) -> Duration {
@@ -421,12 +464,19 @@ impl FrameReassembler {
             is_disposable: header.is_disposable(),
             first_shard_at: now,
             last_shard_at: now,
+            first_send_ts_us: header.send_ts_us,
+            last_send_ts_us: header.send_ts_us,
+            received_shards: 0,
             blocks: (0..header.block_count).map(|_| None).collect(),
             saw_retransmit: false,
             last_nack_at: None,
             nack_attempts: 0,
         });
         frame.last_shard_at = now;
+        frame.received_shards = frame.received_shards.saturating_add(1);
+        if (header.send_ts_us.wrapping_sub(frame.last_send_ts_us) as i32) > 0 {
+            frame.last_send_ts_us = header.send_ts_us;
+        }
 
         if frame.frame_len != header.frame_len as usize || frame.block_count != header.block_count {
             return Err(ProtocolError::InvalidDatagram(
@@ -715,7 +765,9 @@ impl FrameReassembler {
 
     fn collect_nack_entries(&mut self, now: Instant, rtt: Duration) -> Vec<ShardNackEntry> {
         let jitter = self.estimated_jitter();
-        let nack_grace = Self::nack_grace_for_jitter(jitter);
+        let base_nack_grace = Self::nack_grace_for_jitter(jitter);
+        let reorder_grace = self.loss_reorder_grace();
+        let zero_observed_loss = self.observed_loss_rate == 0.0;
         let low_jitter = jitter < JITTER_LOW_THRESHOLD;
         let repeat_interval = Duration::from_secs_f64(
             (rtt.as_secs_f64() * 1.1).max(REASSEMBLER_NACK_MIN_REPEAT.as_secs_f64()),
@@ -736,9 +788,14 @@ impl FrameReassembler {
                 continue;
             }
 
-            let elapsed_quiet = now.saturating_duration_since(frame.last_shard_at) >= nack_grace;
+            let pacing_span = frame.estimated_pacing_span();
+            let frame_nack_grace = Self::nack_grace_for_jitter_and_pacing(jitter, pacing_span);
+            let quiet_elapsed = now.saturating_duration_since(frame.last_shard_at);
+            let elapsed_quiet = quiet_elapsed >= base_nack_grace;
+            let quiet_past_reorder_and_pacing =
+                quiet_elapsed >= frame_nack_grace.max(reorder_grace);
             let frame_aged_past_grace =
-                now.saturating_duration_since(frame.first_shard_at) >= nack_grace;
+                now.saturating_duration_since(frame.first_shard_at) >= base_nack_grace;
             let newer_frame_seen = highest_seen.is_some_and(|highest| highest > (gop_id, frame_id));
             let mut emitted_for_frame = false;
 
@@ -756,7 +813,16 @@ impl FrameReassembler {
                         if needed == 0 {
                             continue;
                         }
-                        let tail_ready = elapsed_quiet
+                        // On a 0%-loss link where neither the tail shard nor a newer frame has
+                        // arrived yet, wait for both reorder grace and estimated pacing span so
+                        // cellular jitter / low-bitrate pacing never triggers false NACK storms.
+                        let quiet_tail_ready =
+                            if zero_observed_loss && !newer_frame_seen && !block.saw_tail_shard {
+                                quiet_past_reorder_and_pacing
+                            } else {
+                                elapsed_quiet
+                            };
+                        let tail_ready = quiet_tail_ready
                             || (low_jitter && (newer_frame_seen || block.saw_tail_shard))
                             || (block.saw_tail_shard && frame_aged_past_grace);
                         if tail_ready {
@@ -789,7 +855,12 @@ impl FrameReassembler {
                         }
                     }
                     None => {
-                        if !(elapsed_quiet || (low_jitter && newer_frame_seen)) {
+                        let block_quiet_ready = if zero_observed_loss && !newer_frame_seen {
+                            quiet_past_reorder_and_pacing
+                        } else {
+                            elapsed_quiet
+                        };
+                        if !(block_quiet_ready || (low_jitter && newer_frame_seen)) {
                             continue;
                         }
                         let Ok(geom) = compute_block_geometry(
@@ -1559,5 +1630,104 @@ mod tests {
         assert_eq!(frame.payload.as_ref(), payload.as_slice());
         assert_eq!(reassembler.stats().pli_requests_emitted, 0);
         assert_eq!(reassembler.stats().unrecoverable_frames, 0);
+    }
+
+    #[test]
+    fn zero_loss_low_bitrate_paced_frame_with_35ms_jitter_emits_zero_false_nacks() {
+        // Reproduce live 2026-12-20 04:49..04:50Z `rtx=127..447` at `rtc(loss=0.0%)`:
+        // A low-bitrate (~2 Mbps) multi-shard 3D frame paused 35ms mid-frame by cellular scheduling
+        // must NOT emit premature `elapsed_quiet` tail-NACKs at +26ms while observed loss is 0%.
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(30);
+        let mut reassembler = FrameReassembler::new();
+        let mut seq = 1u32;
+
+        let payload = make_payload(18_000, 0x5A);
+        let hdr = make_video_header(1, 20, false, false);
+        let mut shards = shard_frame_with_fec(&hdr, &payload, 0.0).unwrap();
+        assert!(shards.len() >= 16);
+        for (i, s) in shards.iter_mut().enumerate() {
+            s.header.transport_seq = seq;
+            seq = seq.wrapping_add(1);
+            // 2.16 Mbps pacing: ~4ms per shard -> 16 shards span ~64ms.
+            s.header.send_ts_us = (i as u32) * 4_000;
+        }
+
+        // First 10 shards arrive smoothly over 36ms.
+        let split = 10;
+        for (i, s) in shards[..split].iter().enumerate() {
+            let now = t0 + Duration::from_millis((i as u64) * 4);
+            assert!(
+                reassembler
+                    .on_shard(
+                        s.header,
+                        s.payload.clone(),
+                        now,
+                        15_000 + (i as u32) * 4_000
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let last_arrived = t0 + Duration::from_millis(((split - 1) as u64) * 4);
+
+        // Cellular scheduling pauses 32ms before delivering the remaining shards.
+        // Polling at +26ms and +30ms quiet MUST emit ZERO false NACKs!
+        for quiet_ms in [26u64, 30] {
+            if let Some(fb) =
+                reassembler.poll_feedback(last_arrived + Duration::from_millis(quiet_ms), rtt)
+            {
+                assert!(
+                    fb.nack_entries.is_empty(),
+                    "0%-loss paced frame must not emit false NACK after {quiet_ms}ms cellular gap"
+                );
+            }
+        }
+
+        // Remaining shards arrive at +32ms -> frame completes cleanly with 0 NACKs and 0% loss.
+        let mut assembled = None;
+        for (j, s) in shards[split..].iter().enumerate() {
+            let now = last_arrived + Duration::from_millis(32 + (j as u64) * 4);
+            if let Some(f) = reassembler
+                .on_shard(
+                    s.header,
+                    s.payload.clone(),
+                    now,
+                    15_000 + ((split + j) as u32) * 4_000 + 32_000,
+                )
+                .unwrap()
+            {
+                assembled = Some(f);
+            }
+        }
+        let frame = assembled.expect("paced frame must assemble cleanly after 32ms gap");
+        assert_eq!(frame.payload.as_ref(), payload.as_slice());
+        assert_eq!(reassembler.observed_loss_rate(), 0.0);
+
+        // Genuine tail drop (shards never arrive past reorder + pacing grace) MUST still trigger NACK!
+        let t_drop = t0 + Duration::from_millis(300);
+        let hdr2 = make_video_header(1, 21, false, false);
+        let mut shards2 = shard_frame_with_fec(&hdr2, &make_payload(8_000, 0x6B), 0.0).unwrap();
+        for (i, s) in shards2.iter_mut().enumerate() {
+            s.header.transport_seq = seq;
+            seq = seq.wrapping_add(1);
+            s.header.send_ts_us = 300_000 + (i as u32) * 4_000;
+        }
+        // Deliver only first half; drop the tail shards permanently.
+        for (i, s) in shards2[..shards2.len() / 2].iter().enumerate() {
+            let _ = reassembler
+                .on_shard(
+                    s.header,
+                    s.payload.clone(),
+                    t_drop + Duration::from_millis((i as u64) * 4),
+                    315_000 + (i as u32) * 4_000,
+                )
+                .unwrap();
+        }
+        let fb_real_tail_loss = reassembler
+            .poll_feedback(t_drop + Duration::from_millis(140), rtt)
+            .expect("genuine tail drop must still emit NACK once pacing+reorder grace expires");
+        assert_eq!(fb_real_tail_loss.nack_entries.len(), 1);
+        assert_eq!(fb_real_tail_loss.nack_entries[0].frame_id, 21);
     }
 }
