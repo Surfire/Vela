@@ -15,6 +15,8 @@ Flags:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -41,6 +43,8 @@ REQUIRED_LICENSE_FILES: tuple[str, ...] = (
 )
 
 SEMVER_PREFIX_RE = re.compile(r"^(\d+\.\d+\.\d+)(?:[-+].*)?$")
+SHA256_LOWER_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_WINDOWS_ASSET_BYTES = 256 * 1024 * 1024
 AAPT2_PACKAGE_RE = re.compile(
     r"package:\s+name='([^']+)'\s+versionCode='(\d+)'\s+versionName='([^']*)'"
 )
@@ -371,6 +375,136 @@ def parse_vs_version_info_strings(data: bytes) -> dict[str, str]:
     )
 
 
+def _sha256_file_hex(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(64 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _validate_github_release_asset_url(raw: object, field_name: str, expected_suffix: str | None = None) -> str:
+    if not isinstance(raw, str) or not raw.strip() or any(ch.isspace() for ch in raw):
+        raise MetadataVerificationError(f"{field_name} must be a non-empty HTTPS URL without whitespace")
+    if not raw.startswith("https://github.com/"):
+        raise MetadataVerificationError(f"{field_name} must start with https://github.com/, got {raw!r}")
+    if ".." in raw or "@" in raw or "\\" in raw:
+        raise MetadataVerificationError(f"{field_name} contains disallowed characters: {raw!r}")
+    if "/releases/download/" not in raw:
+        raise MetadataVerificationError(f"{field_name} must point to a GitHub Releases download path: {raw!r}")
+    if expected_suffix and not raw.endswith(expected_suffix):
+        raise MetadataVerificationError(
+            f"{field_name} {raw!r} must end with {expected_suffix!r}"
+        )
+    return raw
+
+
+def verify_windows_update_manifest(
+    manifest_path: Path,
+    expected_version: str,
+    expected_build: int | None = None,
+    exe_path: Path | None = None,
+    installer_path: Path | None = None,
+    portable_zip_path: Path | None = None,
+) -> None:
+    if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
+        raise MetadataVerificationError(f"Windows update manifest missing or empty: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise MetadataVerificationError(f"{manifest_path}: invalid JSON: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise MetadataVerificationError(f"{manifest_path}: manifest root must be a JSON object")
+
+    ver = manifest.get("version")
+    if ver != expected_version:
+        raise MetadataVerificationError(
+            f"{manifest_path}: version={ver!r}, expected {expected_version!r}"
+        )
+    if expected_build is not None:
+        build_val = str(manifest.get("build", "")).strip()
+        if build_val != str(expected_build):
+            raise MetadataVerificationError(
+                f"{manifest_path}: build={build_val!r}, expected {str(expected_build)!r}"
+            )
+
+    _validate_github_release_asset_url(manifest.get("url"), f"{manifest_path}: url", "-win64-setup.exe")
+    sha = manifest.get("sha256")
+    if not isinstance(sha, str) or not SHA256_LOWER_HEX_RE.fullmatch(sha):
+        raise MetadataVerificationError(f"{manifest_path}: sha256 must be 64 lowercase hex characters")
+    size = manifest.get("size")
+    if not isinstance(size, int) or isinstance(size, bool) or not (0 < size <= MAX_WINDOWS_ASSET_BYTES):
+        raise MetadataVerificationError(f"{manifest_path}: size must be an integer within 1..={MAX_WINDOWS_ASSET_BYTES}")
+    if installer_path is not None and installer_path.is_file():
+        actual_inst_size = installer_path.stat().st_size
+        actual_inst_sha = _sha256_file_hex(installer_path)
+        if size != actual_inst_size:
+            raise MetadataVerificationError(
+                f"{manifest_path}: size={size} does not match installer byte size {actual_inst_size}"
+            )
+        if sha != actual_inst_sha:
+            raise MetadataVerificationError(
+                f"{manifest_path}: sha256={sha} does not match installer sha256 {actual_inst_sha}"
+            )
+
+    portable_keys = ("portable_url", "portable_sha256", "portable_size", "exe_sha256")
+    present_portable_keys = [k for k in portable_keys if manifest.get(k) is not None]
+    if present_portable_keys:
+        missing_portable_keys = [k for k in portable_keys if manifest.get(k) is None]
+        if missing_portable_keys:
+            raise MetadataVerificationError(
+                f"{manifest_path}: partial portable fields; missing {', '.join(missing_portable_keys)}"
+            )
+        _validate_github_release_asset_url(
+            manifest.get("portable_url"),
+            f"{manifest_path}: portable_url",
+            "/Vela-windows-x64-portable.zip",
+        )
+        p_sha = manifest.get("portable_sha256")
+        if not isinstance(p_sha, str) or not SHA256_LOWER_HEX_RE.fullmatch(p_sha):
+            raise MetadataVerificationError(
+                f"{manifest_path}: portable_sha256 must be 64 lowercase hex characters"
+            )
+        p_size = manifest.get("portable_size")
+        if not isinstance(p_size, int) or isinstance(p_size, bool) or not (0 < p_size <= MAX_WINDOWS_ASSET_BYTES):
+            raise MetadataVerificationError(
+                f"{manifest_path}: portable_size must be an integer within 1..={MAX_WINDOWS_ASSET_BYTES}"
+            )
+        e_sha = manifest.get("exe_sha256")
+        if not isinstance(e_sha, str) or not SHA256_LOWER_HEX_RE.fullmatch(e_sha):
+            raise MetadataVerificationError(
+                f"{manifest_path}: exe_sha256 must be 64 lowercase hex characters"
+            )
+
+        if exe_path is not None and exe_path.is_file():
+            actual_exe_sha = _sha256_file_hex(exe_path)
+            if e_sha != actual_exe_sha:
+                raise MetadataVerificationError(
+                    f"{manifest_path}: exe_sha256={e_sha} does not match vela-win.exe sha256 {actual_exe_sha}"
+                )
+
+        if portable_zip_path is not None and portable_zip_path.is_file():
+            actual_zip_size = portable_zip_path.stat().st_size
+            actual_zip_sha = _sha256_file_hex(portable_zip_path)
+            if p_size != actual_zip_size:
+                raise MetadataVerificationError(
+                    f"{manifest_path}: portable_size={p_size} does not match portable ZIP size {actual_zip_size}"
+                )
+            if p_sha != actual_zip_sha:
+                raise MetadataVerificationError(
+                    f"{manifest_path}: portable_sha256={p_sha} does not match portable ZIP sha256 {actual_zip_sha}"
+                )
+            with zipfile.ZipFile(portable_zip_path, "r") as zf:
+                zipped_exe_sha = hashlib.sha256(zf.read("vela-win.exe")).hexdigest()
+            if e_sha != zipped_exe_sha:
+                raise MetadataVerificationError(
+                    f"{manifest_path}: exe_sha256={e_sha} does not match zipped vela-win.exe sha256 {zipped_exe_sha}"
+                )
+
+
 def verify_windows_portable_zip(zip_path: Path) -> None:
     if not zip_path.is_file() or zip_path.stat().st_size == 0:
         raise MetadataVerificationError(f"Windows portable ZIP missing or empty: {zip_path}")
@@ -399,6 +533,7 @@ def verify_windows(
     installer_path: Path | None = None,
     portable_zip_path: Path | None = None,
     license_dir: Path | None = None,
+    manifest_path: Path | None = None,
 ) -> dict[str, str]:
     if not exe_path.is_file() or exe_path.stat().st_size == 0:
         raise MetadataVerificationError(f"Windows executable missing or empty: {exe_path}")
@@ -456,6 +591,19 @@ def verify_windows(
                 license_dir,
                 REQUIRED_LICENSE_FILES,
                 source_label=str(license_dir),
+            )
+        except MetadataVerificationError as exc:
+            errors.append(str(exc))
+
+    if manifest_path is not None:
+        try:
+            verify_windows_update_manifest(
+                manifest_path,
+                expected_version=expected_version,
+                expected_build=expected_build,
+                exe_path=exe_path,
+                installer_path=installer_path,
+                portable_zip_path=portable_zip_path,
             )
         except MetadataVerificationError as exc:
             errors.append(str(exc))
@@ -765,6 +913,18 @@ def verify_release_dir(release_dir: Path, tag: str) -> dict[str, str]:
         verify_windows_portable_zip(win_zip)
         checked.append(win_zip.name)
 
+    win_manifest = release_dir / "vela-update-windows.json"
+    if win_manifest.is_file():
+        expected_ver = tag[1:] if tag.startswith("v") else tag
+        installer_cand = release_dir / f"Vela-{expected_ver}-win64-setup.exe"
+        verify_windows_update_manifest(
+            win_manifest,
+            expected_version=expected_ver,
+            installer_path=installer_cand if installer_cand.is_file() else None,
+            portable_zip_path=win_zip if win_zip.is_file() else None,
+        )
+        checked.append(win_manifest.name)
+
     android_apk = release_dir / "Vela-android-arm64.apk"
     if android_apk.is_file():
         with zipfile.ZipFile(android_apk, "r") as zf:
@@ -939,9 +1099,29 @@ def run_self_test() -> int:
 
         good_portable_zip = root / "Vela-windows-x64-portable.zip"
         with zipfile.ZipFile(good_portable_zip, "w") as zf:
-            zf.writestr("vela-win.exe", b"MZ-portable")
+            zf.writestr("vela-win.exe", good_exe.read_bytes())
             for lic in REQUIRED_LICENSE_FILES:
                 zf.writestr(f"Licenses/{lic}", f"synthetic {lic}\n")
+
+        good_win_manifest = root / "vela-update-windows.json"
+        good_win_manifest.write_text(
+            json.dumps(
+                {
+                    "version": "0.8.0-rc.2",
+                    "build": "40",
+                    "url": "https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.2/Vela-0.8.0-rc.2-win64-setup.exe",
+                    "sha256": _sha256_file_hex(good_installer),
+                    "size": good_installer.stat().st_size,
+                    "portable_url": "https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.2/Vela-windows-x64-portable.zip",
+                    "portable_sha256": _sha256_file_hex(good_portable_zip),
+                    "portable_size": good_portable_zip.stat().st_size,
+                    "exe_sha256": _sha256_file_hex(good_exe),
+                    "notes": "Windows release",
+                    "min_windows": "10.0.19041",
+                }
+            ),
+            encoding="utf-8",
+        )
 
         good_lic_dir = root / "win-licenses"
         good_lic_dir.mkdir()
@@ -955,8 +1135,62 @@ def run_self_test() -> int:
             installer_path=good_installer,
             portable_zip_path=good_portable_zip,
             license_dir=good_lic_dir,
+            manifest_path=good_win_manifest,
         )
         assert win_res["product_version"] == "0.8.0-rc.2"
+
+        # Legacy manifest without portable fields remains valid for backwards compatibility.
+        legacy_win_manifest = root / "vela-update-windows-legacy.json"
+        legacy_win_manifest.write_text(
+            json.dumps(
+                {
+                    "version": "0.8.0-rc.2",
+                    "build": "40",
+                    "url": "https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.2/Vela-0.8.0-rc.2-win64-setup.exe",
+                    "sha256": _sha256_file_hex(good_installer),
+                    "size": good_installer.stat().st_size,
+                }
+            ),
+            encoding="utf-8",
+        )
+        verify_windows_update_manifest(
+            legacy_win_manifest,
+            expected_version="0.8.0-rc.2",
+            expected_build=40,
+            installer_path=good_installer,
+        )
+
+        # Negative manifest checks: tampered exe_sha256 and untrusted portable_url must fail.
+        bad_exe_sha_manifest = root / "vela-update-windows-bad-exe-sha.json"
+        bad_exe_sha_manifest.write_text(
+            good_win_manifest.read_text(encoding="utf-8").replace(
+                _sha256_file_hex(good_exe), "0" * 64
+            ),
+            encoding="utf-8",
+        )
+        _expect_fail(
+            "windows-manifest-bad-exe-sha256",
+            lambda: verify_windows(
+                good_exe,
+                "0.8.0-rc.2",
+                expected_build=40,
+                installer_path=good_installer,
+                portable_zip_path=good_portable_zip,
+                manifest_path=bad_exe_sha_manifest,
+            ),
+        )
+
+        bad_url_manifest = root / "vela-update-windows-bad-url.json"
+        bad_url_manifest.write_text(
+            good_win_manifest.read_text(encoding="utf-8").replace(
+                "https://github.com/Surfire/Vela", "https://evil.example.com/Surfire/Vela"
+            ),
+            encoding="utf-8",
+        )
+        _expect_fail(
+            "windows-manifest-untrusted-portable-url",
+            lambda: verify_windows_update_manifest(bad_url_manifest, "0.8.0-rc.2"),
+        )
 
         bad_copyright_exe = root / "vela-win-bad-copy.exe"
         bad_copyright_exe.write_bytes(
@@ -1063,6 +1297,8 @@ def run_self_test() -> int:
             (rel_dir / lic).write_text(f"synthetic {lic}\n", encoding="utf-8")
         shutil.copy(good_zip, rel_dir / "Vela-macos-arm64.zip")
         shutil.copy(good_portable_zip, rel_dir / "Vela-windows-x64-portable.zip")
+        shutil.copy(good_installer, rel_dir / "Vela-0.8.0-rc.2-win64-setup.exe")
+        shutil.copy(good_win_manifest, rel_dir / "vela-update-windows.json")
         shutil.copy(good_apk, rel_dir / "Vela-android-arm64.apk")
 
         src_stage = root / "src-stage" / "Vela-v0.8.0-rc.2"
@@ -1116,6 +1352,7 @@ def build_parser() -> argparse.ArgumentParser:
     win.add_argument("--installer", type=Path, default=None, help="Optional path to Inno Setup installer .exe.")
     win.add_argument("--portable-zip", type=Path, default=None, help="Optional path to Windows portable ZIP archive.")
     win.add_argument("--license-dir", type=Path, default=None, help="Optional path to directory containing bundled license files.")
+    win.add_argument("--manifest", type=Path, default=None, help="Optional path to vela-update-windows.json manifest.")
 
     and_p = sub.add_parser("android", help="Verify Android release APK metadata, JNI lib, and license assets.")
     and_p.add_argument("--apk", required=True, type=Path, help="Path to Android APK.")
@@ -1167,6 +1404,7 @@ def main(argv: list[str] | None = None) -> int:
                 installer_path=args.installer,
                 portable_zip_path=args.portable_zip,
                 license_dir=args.license_dir,
+                manifest_path=args.manifest,
             )
             print(
                 f"[vela] Windows artifact metadata OK: ProductVersion={res['product_version']} "

@@ -337,6 +337,7 @@ function makeSnapshot(overrides = {}) {
     custom_relay_url: "",
     prefer_virtual_display: true,
     auto_detach_virtual_display: true,
+    auto_update: true,
     update_channel: "stable",
     audio_enabled: true,
     language: "zh-Hans",
@@ -357,6 +358,8 @@ function makeSnapshot(overrides = {}) {
     session_controls_available: true,
     can_return_windows: false,
     service_mode_active: false,
+    silent_update_supported: false,
+    update_status: null,
     serving_display_mode: "primary",
     control_mode: "full",
     vdd_driver: "None (Mirror Mode)",
@@ -402,7 +405,9 @@ check("boot requests initial state and binds required DOM IDs", () => {
     "btn-check-updates",
     "btn-install-update",
     "update-status",
+    "update-phase-badge",
     "update-pill",
+    "opt-auto-update",
     "opt-channel",
     "opt-launch",
     "opt-clipboard",
@@ -1072,6 +1077,151 @@ check("windows/installer/vela.iss aligns MTT Virtual Display Driver copy and bun
       `vela.iss must install ${lic} into {app}\\Licenses`
     );
   }
+  assert.match(
+    iss,
+    /Parameters:\s*"--install-service";[^\r\n]*Flags:\s*runhidden\s+waituntilterminated;\s*Check:\s*ShouldInstallOrUpgradeServiceDirect/
+  );
+  assert.match(
+    iss,
+    /Parameters:\s*"--install-service";[^\r\n]*Verb:\s*runas;\s*Check:\s*ShouldInstallOrUpgradeServiceRunAs/
+  );
+  assert.match(iss, /ShouldInstallOrUpgradeService\(\)\s+and\s+IsAdmin\(\)/);
+  assert.match(iss, /ShouldInstallOrUpgradeService\(\)\s+and\s+\(not\s+IsAdmin\(\)\)/);
+});
+
+// 8. Zero-UAC automatic & silent upgrade UI: `opt-auto-update` persistence, live `update_status`
+//    phases, and honest "立即无感升级 (免 UAC)" vs legacy "下载并安装" button copy.
+check("Zero-UAC auto_update toggle, live update_status phases, and silent vs legacy install CTA", () => {
+  const ui = createUiHarness();
+  const optAutoUpdate = ui.byId.get("opt-auto-update");
+  const btnInstall = ui.byId.get("btn-install-update");
+  const statusEl = ui.byId.get("update-status");
+  const phaseBadge = ui.byId.get("update-phase-badge");
+
+  ui.emitFromHost(makeSnapshot({
+    version: "0.8.2",
+    build: "43",
+    silent_update_supported: true,
+    config: { language: "zh-Hans", auto_update: true },
+  }));
+  assert.equal(optAutoUpdate.checked, true);
+  assert.equal(phaseBadge.hidden, true);
+
+  // 8a. Toggling `opt-auto-update` auto-saves via `save_config` and respects `activeElement`.
+  ui.clearPosted();
+  optAutoUpdate.checked = false;
+  optAutoUpdate.dispatchEvent("change");
+  assert.equal(ui.postedMessages.length, 1);
+  assert.equal(ui.postedMessages[0].type, "save_config");
+  assert.equal(ui.postedMessages[0].config.auto_update, false);
+
+  ui.document.activeElement = optAutoUpdate;
+  ui.emitFromHost(makeSnapshot({
+    silent_update_supported: true,
+    config: { language: "zh-Hans", auto_update: true },
+  }));
+  assert.equal(optAutoUpdate.checked, false, "focused opt-auto-update must not be clobbered");
+  ui.document.activeElement = null;
+
+  // 8b. Silent update supported + portable_url present -> "立即无感升级 (免 UAC)" / "Silent Upgrade Now (No UAC)".
+  ui.emitFromHost({
+    type: "update_result",
+    outcome: {
+      kind: "available",
+      manifest: {
+        version: "0.8.3",
+        build: "44",
+        portable_url: "https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-windows-x64-portable.zip",
+      },
+    },
+  });
+  assert.equal(btnInstall.hidden, false);
+  assert.equal(btnInstall.textContent, "立即无感升级 (免 UAC)");
+  assert.match(statusEl.textContent, /免 UAC 无感升级/);
+
+  // Periodic state_snapshot must NOT clobber the silent CTA back to static data-zh "下载并安装".
+  ui.emitFromHost(makeSnapshot({
+    silent_update_supported: true,
+    update_available_version: "0.8.3",
+    config: { language: "en" },
+  }));
+  assert.equal(btnInstall.textContent, "Silent Upgrade Now (No UAC)");
+
+  ui.clearPosted();
+  btnInstall.click();
+  assert.deepEqual(ui.postedMessages, [{ type: "install_update" }]);
+
+  // 8c. Legacy <= v0.8.2 service (`silent_update_supported: false`) or legacy manifest lacking
+  //     `portable_url` honestly falls back to "下载并安装" / "Download & Install".
+  ui.emitFromHost(makeSnapshot({
+    silent_update_supported: false,
+    config: { language: "zh-Hans" },
+  }));
+  assert.equal(btnInstall.textContent, "下载并安装");
+
+  ui.emitFromHost(makeSnapshot({
+    silent_update_supported: true,
+    config: { language: "zh-Hans" },
+  }));
+  ui.emitFromHost({
+    type: "update_result",
+    outcome: {
+      kind: "available",
+      manifest: { version: "0.8.3", build: "44" }, // no portable_url
+    },
+  });
+  assert.equal(btnInstall.textContent, "下载并安装");
+
+  // 8d. Live `update_status` phases render accurately in zh-Hans & en.
+  ui.emitFromHost(makeSnapshot({
+    silent_update_supported: true,
+    config: { language: "zh-Hans" },
+    update_status: {
+      phase: "ready_pending_idle",
+      current_version: "0.8.2",
+      target_version: "0.8.3",
+      target_build: "44",
+      message: "",
+      updated_unix_ms: 1000,
+    },
+  }));
+  assert.equal(phaseBadge.hidden, false);
+  assert.equal(phaseBadge.textContent, "待空闲升级");
+  assert.equal(btnInstall.hidden, false);
+  assert.equal(btnInstall.textContent, "立即无感升级 (免 UAC)");
+  assert.match(statusEl.textContent, /60 秒/);
+
+  ui.emitFromHost(makeSnapshot({
+    silent_update_supported: true,
+    config: { language: "zh-Hans" },
+    update_status: {
+      phase: "applying",
+      current_version: "0.8.2",
+      target_version: "0.8.3",
+      target_build: "44",
+      message: "",
+      updated_unix_ms: 2000,
+    },
+  }));
+  assert.equal(phaseBadge.textContent, "正在无感升级");
+  assert.equal(btnInstall.disabled, true);
+  assert.match(statusEl.textContent, /2–3 秒/);
+
+  ui.emitFromHost(makeSnapshot({
+    silent_update_supported: true,
+    config: { language: "en" },
+    update_status: {
+      phase: "rolled_back",
+      current_version: "0.8.2",
+      target_version: "0.8.3",
+      message: "",
+      updated_unix_ms: 3000,
+    },
+  }));
+  assert.equal(phaseBadge.textContent, "Rolled Back");
+  assert.equal(btnInstall.disabled, false);
+  assert.ok(statusEl.classList.contains("is-warn"));
+  assert.match(statusEl.textContent, /rolled back/i);
 });
 
 console.log(`[vela] Windows UI IPC contract passed (${assertionsRun} contract suites verified).`);

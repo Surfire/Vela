@@ -824,6 +824,7 @@ fn format_diagnostics_bundle(
         "auto_detach_virtual_display: {}\n",
         cfg.auto_detach_virtual_display
     ));
+    out.push_str(&format!("auto_update: {}\n", cfg.auto_update));
     out.push_str(&format!("launch_at_login: {}\n", cfg.launch_at_login));
     out.push_str(&format!("clipboard_sync: {}\n", cfg.clipboard_sync));
     out.push_str(&format!("audio_enabled: {}\n", cfg.audio_enabled));

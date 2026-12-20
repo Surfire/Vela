@@ -42,6 +42,18 @@ pub const SERVICE_MODE_FLAG: &str = "--service";
 /// CLI flag passed by the service supervisor when spawning the privileged interactive session agent.
 pub const SESSION_AGENT_FLAG: &str = "--session-agent";
 
+/// Internal `LocalSystem`-only CLI flag spawned by `VelaHostService` to wait for supervisor exit,
+/// start the newly swapped service binary, verify `service-instance.json` health, or roll back.
+pub const COMPLETE_SERVICE_UPDATE_FLAG: &str = "--complete-service-update";
+
+/// Post-swap CLI flag asking the newly launched instance to clean up `<current_exe>.old`.
+pub const CLEANUP_OLD_EXE_FLAG: &str = "--cleanup-old-exe";
+
+/// Zero-data ACL-protected Win32 event (`Global\VelaServiceTriggerUpdate`) allowing the active
+/// interactive user's Companion UI to ask `VelaHostService` to check & apply official updates now
+/// without passing any URLs, file paths, or bytes across the user -> `LocalSystem` boundary.
+pub const SERVICE_TRIGGER_UPDATE_EVENT_NAME: &str = r"Global\VelaServiceTriggerUpdate";
+
 /// Sentinel returned by `WTSGetActiveConsoleSessionId` when no console session is attached.
 pub const INVALID_SESSION_ID: u32 = 0xFFFF_FFFF;
 
@@ -259,6 +271,65 @@ pub fn signal_service_revoke_all_peers() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Signals `VelaHostService` in Session 0 via the zero-data ACL-protected event
+/// `Global\VelaServiceTriggerUpdate` to run an immediate Ed25519-verified silent update check.
+pub fn signal_service_trigger_update() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::signal_named_event_win32(SERVICE_TRIGGER_UPDATE_EVENT_NAME)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Builds the `LocalSystem` Session 0 post-swap completion helper command line
+/// (`"<exe_path>" --complete-service-update`).
+pub fn build_complete_service_update_command_line(exe_path: &Path) -> String {
+    let raw = exe_path.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"');
+    format!("\"{trimmed}\" {COMPLETE_SERVICE_UPDATE_FLAG}")
+}
+
+/// Fail-closed privilege verification for `--complete-service-update`:
+/// requires a real `NT AUTHORITY\SYSTEM` OS process token inside Session 0.
+pub fn validate_complete_service_update_privilege(
+    running_as_system: bool,
+    wts_session_id: Option<u32>,
+) -> Result<()> {
+    anyhow::ensure!(
+        running_as_system,
+        "refusing --complete-service-update: real LocalSystem process token required"
+    );
+    if let Some(sid) = wts_session_id {
+        anyhow::ensure!(
+            sid == 0,
+            "refusing --complete-service-update outside Session 0 (got WTS session {sid})"
+        );
+    }
+    Ok(())
+}
+
+/// Executes `--complete-service-update` strictly as `LocalSystem` in Session 0: waits for the old
+/// `VelaHostService` supervisor to reach `SERVICE_STOPPED`, refreshes SAS/firewall rules, starts
+/// the upgraded service, verifies `SERVICE_RUNNING` + `service-instance.json` version/build/PID
+/// within 15s, and automatically rolls back `vela-win.exe.old -> vela-win.exe` on any failure.
+pub fn complete_service_update() -> Result<crate::auto_update::ServiceUpdateCompletionOutcome> {
+    validate_complete_service_update_privilege(
+        is_running_as_system(),
+        current_windows_session_id(),
+    )?;
+    #[cfg(windows)]
+    {
+        windows_impl::complete_service_update_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("--complete-service-update is only supported on Windows")
     }
 }
 
@@ -618,23 +689,25 @@ pub fn run_windows_service() -> Result<()> {
 #[cfg(windows)]
 mod windows_impl {
     use super::{
+        COMPLETE_SERVICE_UPDATE_FLAG, SERVICE_TRIGGER_UPDATE_EVENT_NAME,
         SESSION_AGENT_GRACEFUL_SHUTDOWN_MS, SOFTWARE_SAS_GENERATION_ALL,
-        SOFTWARE_SAS_POLICY_SUBKEY, SOFTWARE_SAS_POLICY_VALUE, ServiceSessionDecision,
-        VELA_FIREWALL_RULE_NAME, VELA_SERVICE_APP_FIREWALL_RULE_NAME, VELA_SERVICE_DESCRIPTION,
-        VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME, WtsSessionCandidate, build_firewall_netsh_args,
-        build_service_command_line, build_service_program_firewall_netsh_args,
-        build_session_agent_command_line, decide_service_session_action,
-        is_safe_service_binary_path, select_target_interactive_session,
-        session_agent_stop_event_name, staged_service_dir, staged_service_exe_path,
-        system32_executable_path,
+        SOFTWARE_SAS_POLICY_SUBKEY, SOFTWARE_SAS_POLICY_VALUE, SecurityEventAclTracker,
+        ServiceSessionDecision, VELA_FIREWALL_RULE_NAME, VELA_SERVICE_APP_FIREWALL_RULE_NAME,
+        VELA_SERVICE_DESCRIPTION, VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME, WtsSessionCandidate,
+        build_firewall_netsh_args, build_service_command_line,
+        build_service_program_firewall_netsh_args, build_session_agent_command_line,
+        decide_service_session_action, is_safe_service_binary_path,
+        select_target_interactive_session, session_agent_stop_event_name, staged_service_dir,
+        staged_service_exe_path, system32_executable_path,
     };
-    use crate::config;
+    use crate::{auto_update, config, updater};
     use anyhow::{Context, Result, ensure};
     use std::ffi::c_void;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tracing::{error, info, warn};
     use vela_protocol::DEFAULT_PORT;
@@ -674,10 +747,10 @@ mod windows_impl {
         SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     };
     use windows::Win32::System::Threading::{
-        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CREATE_NO_WINDOW,
-        CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
-        GetCurrentThread, GetExitCodeProcess, HIGH_PRIORITY_CLASS, OpenProcessToken,
-        PROCESS_INFORMATION, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CREATE_NEW_PROCESS_GROUP,
+        CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, GetCurrentProcess,
+        GetCurrentProcessId, GetCurrentThread, GetExitCodeProcess, HIGH_PRIORITY_CLASS,
+        OpenProcessToken, PROCESS_INFORMATION, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
         PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, ResetEvent, STARTUPINFOW, SetEvent,
         SetPriorityClass, SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
@@ -924,13 +997,9 @@ mod windows_impl {
         create_acl_auto_reset_event(&name, &sddl)
     }
 
-    pub fn signal_session_security_event_win32(name_fn: fn(u32) -> String) -> bool {
+    pub fn signal_named_event_win32(name: &str) -> bool {
         use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
-        let Some(sid) = current_session_id_win32() else {
-            return false;
-        };
-        let name = name_fn(sid);
-        let name_w = to_wide_null(&name);
+        let name_w = to_wide_null(name);
         let Ok(h) =
             (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR::from_raw(name_w.as_ptr())) })
         else {
@@ -941,6 +1010,14 @@ mod windows_impl {
             let _ = CloseHandle(h);
         }
         ok
+    }
+
+    pub fn signal_session_security_event_win32(name_fn: fn(u32) -> String) -> bool {
+        let Some(sid) = current_session_id_win32() else {
+            return false;
+        };
+        let name = name_fn(sid);
+        signal_named_event_win32(&name)
     }
 
     pub fn elevate_host_process_priority_win32() {
@@ -1741,6 +1818,516 @@ mod windows_impl {
         }
     }
 
+    struct PreparedServiceUpdate {
+        manifest: updater::WindowsReleaseManifest,
+        staged_exe_path: PathBuf,
+    }
+
+    fn query_service_activity_for_update(service_started_at: Instant) -> (usize, u64) {
+        if let Some(st) = config::read_fresh_service_state(20_000) {
+            if st.connected {
+                return (1, 0);
+            }
+            return (0, st.host_idle_secs.unwrap_or(0));
+        }
+        if query_active_interactive_session().is_none() {
+            // Headless Session 0 with no interactive WTS session attached.
+            (0, service_started_at.elapsed().as_secs())
+        } else {
+            // Interactive session exists without a fresh agent heartbeat yet: treat as busy (0s idle).
+            (0, 0)
+        }
+    }
+
+    fn wait_on_update_trigger_or_stop(
+        trigger_raw: isize,
+        duration: Duration,
+        stop_flag: &AtomicBool,
+    ) -> Option<auto_update::AutoUpdateTrigger> {
+        let deadline = Instant::now() + duration;
+        loop {
+            if stop_flag.load(Ordering::SeqCst) || SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Some(auto_update::AutoUpdateTrigger::BackgroundPoll);
+            }
+            let slice_ms = (deadline - now).as_millis().min(1_000) as u32;
+            if trigger_raw != 0 {
+                let h = HANDLE(trigger_raw as *mut c_void);
+                if unsafe { WaitForSingleObject(h, slice_ms) } == WAIT_OBJECT_0 {
+                    return Some(auto_update::AutoUpdateTrigger::UserRequested);
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(slice_ms as u64));
+            }
+        }
+    }
+
+    fn stage_and_extract_portable_service_update(
+        manifest: &updater::WindowsReleaseManifest,
+        service_version: &str,
+        service_build: &str,
+    ) -> Result<PathBuf> {
+        let staging_dir = config::ensure_program_data_update_staging_hardened()
+            .context("failed to harden %ProgramData%\\Vela\\update-staging")?;
+        let _ = auto_update::write_system_update_status(&auto_update::UpdateStatusRecord {
+            phase: auto_update::UpdateStatusPhase::Downloading,
+            current_version: service_version.to_string(),
+            current_build: service_build.to_string(),
+            target_version: Some(manifest.version.clone()),
+            target_build: (!manifest.build.trim().is_empty()).then(|| manifest.build.clone()),
+            message: format!("正在后台下载并校验 Vela v{}…", manifest.version),
+            updated_unix_ms: config::current_unix_ms(),
+        });
+
+        let zip_path = updater::download_and_verify_portable_zip(manifest, &staging_dir)?;
+        let safe_ver: String = manifest
+            .version
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let extracted_exe = staging_dir.join(format!("vela-win-{safe_ver}.exe"));
+        let expected_exe_sha = manifest
+            .exe_sha256
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("manifest missing required exe_sha256"))?;
+        let extract_res = auto_update::extract_vela_win_exe_from_zip(
+            &zip_path,
+            &extracted_exe,
+            Some(expected_exe_sha),
+            manifest.signer_thumbprint.as_deref(),
+        );
+        let _ = std::fs::remove_file(&zip_path);
+        let (verified_exe, _) = extract_res?;
+        config::harden_path_dacl(&verified_exe, config::SDDL_PROGRAM_DATA_CERTS)
+            .context("failed to lock staged service update binary DACL")?;
+        Ok(verified_exe)
+    }
+
+    fn run_service_auto_updater_loop(
+        service_version: String,
+        service_build: String,
+        service_started_at: Instant,
+        trigger_raw: isize,
+        stop_flag: Arc<AtomicBool>,
+        prepared_slot: Arc<Mutex<Option<PreparedServiceUpdate>>>,
+        apply_ready_flag: Arc<AtomicBool>,
+    ) {
+        let mut first_wait = true;
+        let mut cached_staged: Option<PreparedServiceUpdate> = None;
+
+        loop {
+            let wait_dur = if first_wait {
+                first_wait = false;
+                auto_update::SERVICE_UPDATE_INITIAL_DELAY
+            } else if cached_staged.is_some() {
+                auto_update::SERVICE_UPDATE_PENDING_IDLE_RETRY
+            } else {
+                auto_update::SERVICE_UPDATE_POLL_INTERVAL
+            };
+
+            let Some(trigger) = wait_on_update_trigger_or_stop(trigger_raw, wait_dur, &stop_flag)
+            else {
+                break;
+            };
+
+            let cfg = config::HostConfig::load_for_service_agent();
+            if trigger == auto_update::AutoUpdateTrigger::BackgroundPoll && !cfg.auto_update {
+                if let Some(prev) = cached_staged.take() {
+                    let _ = std::fs::remove_file(&prev.staged_exe_path);
+                    let _ =
+                        auto_update::write_system_update_status(&auto_update::UpdateStatusRecord {
+                            phase: auto_update::UpdateStatusPhase::Idle,
+                            current_version: service_version.clone(),
+                            current_build: service_build.clone(),
+                            target_version: None,
+                            target_build: None,
+                            message: String::new(),
+                            updated_unix_ms: config::current_unix_ms(),
+                        });
+                }
+                continue;
+            }
+
+            if cached_staged.is_none() {
+                if trigger == auto_update::AutoUpdateTrigger::UserRequested {
+                    let _ =
+                        auto_update::write_system_update_status(&auto_update::UpdateStatusRecord {
+                            phase: auto_update::UpdateStatusPhase::Checking,
+                            current_version: service_version.clone(),
+                            current_build: service_build.clone(),
+                            target_version: None,
+                            target_build: None,
+                            message: "正在检查官方签名更新…".to_string(),
+                            updated_unix_ms: config::current_unix_ms(),
+                        });
+                }
+
+                match updater::check_for_updates_with_build(
+                    &service_version,
+                    Some(&service_build),
+                    cfg.update_channel,
+                ) {
+                    updater::UpdateCheckOutcome::UpToDate { .. } => {
+                        if trigger == auto_update::AutoUpdateTrigger::UserRequested {
+                            let _ = auto_update::write_system_update_status(
+                                &auto_update::UpdateStatusRecord {
+                                    phase: auto_update::UpdateStatusPhase::Idle,
+                                    current_version: service_version.clone(),
+                                    current_build: service_build.clone(),
+                                    target_version: None,
+                                    target_build: None,
+                                    message: format!("当前已是最新版本 v{service_version}"),
+                                    updated_unix_ms: config::current_unix_ms(),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    updater::UpdateCheckOutcome::Error { message } => {
+                        warn!("Service background update check failed: {message}");
+                        if trigger == auto_update::AutoUpdateTrigger::UserRequested {
+                            let _ = auto_update::write_system_update_status(
+                                &auto_update::UpdateStatusRecord {
+                                    phase: auto_update::UpdateStatusPhase::Error,
+                                    current_version: service_version.clone(),
+                                    current_build: service_build.clone(),
+                                    target_version: None,
+                                    target_build: None,
+                                    message: format!("检查更新失败: {message}"),
+                                    updated_unix_ms: config::current_unix_ms(),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    updater::UpdateCheckOutcome::Available { manifest } => {
+                        let cand_build =
+                            (!manifest.build.trim().is_empty()).then_some(manifest.build.as_str());
+                        if !updater::is_newer_release(
+                            &manifest.version,
+                            cand_build,
+                            &service_version,
+                            Some(&service_build),
+                        ) {
+                            continue;
+                        }
+                        if !manifest.has_verified_portable_payload() {
+                            info!(
+                                "Update v{} lacks portable silent payload; deferring to interactive installer",
+                                manifest.version
+                            );
+                            continue;
+                        }
+                        match stage_and_extract_portable_service_update(
+                            &manifest,
+                            &service_version,
+                            &service_build,
+                        ) {
+                            Ok(staged_exe_path) => {
+                                cached_staged = Some(PreparedServiceUpdate {
+                                    manifest,
+                                    staged_exe_path,
+                                });
+                            }
+                            Err(err) => {
+                                warn!("Service portable update download/extract failed: {err:#}");
+                                let _ = auto_update::write_system_update_status(
+                                    &auto_update::UpdateStatusRecord {
+                                        phase: auto_update::UpdateStatusPhase::Error,
+                                        current_version: service_version.clone(),
+                                        current_build: service_build.clone(),
+                                        target_version: Some(manifest.version),
+                                        target_build: (!manifest.build.trim().is_empty())
+                                            .then_some(manifest.build),
+                                        message: format!("下载或校验更新包失败: {err}"),
+                                        updated_unix_ms: config::current_unix_ms(),
+                                    },
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref prepared) = cached_staged {
+                let (active_clients, idle_secs) =
+                    query_service_activity_for_update(service_started_at);
+                let decision = auto_update::decide_service_auto_update_action(
+                    trigger,
+                    cfg.auto_update,
+                    active_clients,
+                    idle_secs,
+                    true,
+                    true,
+                );
+                match decision {
+                    auto_update::AutoUpdateDecision::WaitForIdle => {
+                        let _ = auto_update::write_system_update_status(
+                            &auto_update::UpdateStatusRecord {
+                                phase: auto_update::UpdateStatusPhase::ReadyPendingIdle,
+                                current_version: service_version.clone(),
+                                current_build: service_build.clone(),
+                                target_version: Some(prepared.manifest.version.clone()),
+                                target_build: (!prepared.manifest.build.trim().is_empty())
+                                    .then(|| prepared.manifest.build.clone()),
+                                message: format!(
+                                    "新版本 v{} 已就绪，将在无远程连接且空闲满 60 秒后自动无感升级",
+                                    prepared.manifest.version
+                                ),
+                                updated_unix_ms: config::current_unix_ms(),
+                            },
+                        );
+                    }
+                    auto_update::AutoUpdateDecision::ApplySilentPortable => {
+                        if let Ok(mut guard) = prepared_slot.lock() {
+                            *guard = cached_staged.take();
+                            apply_ready_flag.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn apply_prepared_service_update_and_handoff(
+        exe_path: &Path,
+        service_version: &str,
+        service_build: &str,
+        prepared: PreparedServiceUpdate,
+        running_child: &mut Option<(u32, HandleGuard, HandleGuard)>,
+    ) -> Result<()> {
+        ensure!(
+            is_safe_service_binary_path(exe_path),
+            "refusing silent service self-swap outside Program Files: {}",
+            exe_path.display()
+        );
+        ensure!(
+            prepared.staged_exe_path.is_file(),
+            "prepared staged service executable missing: {}",
+            prepared.staged_exe_path.display()
+        );
+
+        // Copy verified binary from SY+BA-only `update-staging/` into a hardened sibling temp file
+        // inside `%ProgramFiles%\Vela\` and apply `SDDL_PROGRAM_FILES_BIN` (`Users` read+execute)
+        // BEFORE `swap_running_executable` so same-volume `MoveFileExW` preserves `Users` RX access.
+        let (mut pf_file, pf_staged_path) = updater::create_hardened_staging_file(exe_path)?;
+        let copy_res = (|| -> Result<()> {
+            let mut src = std::fs::File::open(&prepared.staged_exe_path)?;
+            std::io::copy(&mut src, &mut pf_file)?;
+            pf_file.flush()?;
+            pf_file.sync_all()?;
+            Ok(())
+        })();
+        drop(pf_file);
+        let _ = std::fs::remove_file(&prepared.staged_exe_path);
+        if let Err(err) = copy_res {
+            let _ = std::fs::remove_file(&pf_staged_path);
+            return Err(err).context("failed to copy verified update into Program Files staging");
+        }
+        if let Err(err) = config::harden_path_dacl(&pf_staged_path, config::SDDL_PROGRAM_FILES_BIN)
+        {
+            let _ = std::fs::remove_file(&pf_staged_path);
+            return Err(err).context("failed to apply SDDL_PROGRAM_FILES_BIN to staged binary");
+        }
+
+        let backup_exe = auto_update::backup_old_exe_path(exe_path);
+        let pending = auto_update::UpdatePendingRecord {
+            previous_version: service_version.to_string(),
+            previous_build: service_build.to_string(),
+            target_version: prepared.manifest.version.clone(),
+            target_build: prepared.manifest.build.clone(),
+            target_exe_sha256: prepared.manifest.exe_sha256.clone().unwrap_or_default(),
+            service_exe_path: exe_path.to_string_lossy().into_owned(),
+            backup_exe_path: backup_exe.to_string_lossy().into_owned(),
+            started_unix_ms: config::current_unix_ms(),
+        };
+        if let Err(err) = auto_update::write_system_update_pending(&pending) {
+            let _ = std::fs::remove_file(&pf_staged_path);
+            return Err(err);
+        }
+        let _ = auto_update::write_system_update_status(&auto_update::UpdateStatusRecord {
+            phase: auto_update::UpdateStatusPhase::Applying,
+            current_version: service_version.to_string(),
+            current_build: service_build.to_string(),
+            target_version: Some(prepared.manifest.version.clone()),
+            target_build: (!prepared.manifest.build.trim().is_empty())
+                .then(|| prepared.manifest.build.clone()),
+            message: format!(
+                "正在后台无感升级服务至 v{}，约 2–3 秒自动重连…",
+                prepared.manifest.version
+            ),
+            updated_unix_ms: config::current_unix_ms(),
+        });
+
+        // Stop `--session-agent` cleanly before swapping `%ProgramFiles%\Vela\vela-win.exe`.
+        terminate_child(running_child);
+
+        if let Err(err) =
+            auto_update::swap_running_executable(exe_path, &pf_staged_path, &backup_exe)
+        {
+            let _ = std::fs::remove_file(&pf_staged_path);
+            auto_update::remove_system_update_pending();
+            let _ = auto_update::write_system_update_status(&auto_update::UpdateStatusRecord {
+                phase: auto_update::UpdateStatusPhase::Error,
+                current_version: service_version.to_string(),
+                current_build: service_build.to_string(),
+                target_version: Some(prepared.manifest.version),
+                target_build: None,
+                message: format!("无感替换服务可执行文件失败: {err}"),
+                updated_unix_ms: config::current_unix_ms(),
+            });
+            return Err(err);
+        }
+        let _ = config::harden_path_dacl(exe_path, config::SDDL_PROGRAM_FILES_BIN);
+
+        match Command::new(exe_path)
+            .arg(COMPLETE_SERVICE_UPDATE_FLAG)
+            .creation_flags(CREATE_NO_WINDOW.0 | CREATE_NEW_PROCESS_GROUP.0)
+            .spawn()
+        {
+            Ok(child) => {
+                info!(
+                    "Spawned LocalSystem --complete-service-update helper (pid={}) for target v{}",
+                    child.id(),
+                    prepared.manifest.version
+                );
+                Ok(())
+            }
+            Err(spawn_err) => {
+                error!(
+                    "Failed to spawn --complete-service-update ({spawn_err}); rolling back binary in-place"
+                );
+                let _ = auto_update::rollback_swapped_executable(exe_path, &backup_exe);
+                let _ = config::harden_path_dacl(exe_path, config::SDDL_PROGRAM_FILES_BIN);
+                auto_update::remove_system_update_pending();
+                let _ = auto_update::write_system_update_status(&auto_update::UpdateStatusRecord {
+                    phase: auto_update::UpdateStatusPhase::RolledBack,
+                    current_version: service_version.to_string(),
+                    current_build: service_build.to_string(),
+                    target_version: Some(prepared.manifest.version),
+                    target_build: None,
+                    message: format!("启动升级完成助手失败，已原地恢复旧版本: {spawn_err}"),
+                    updated_unix_ms: config::current_unix_ms(),
+                });
+                Err(spawn_err).context("failed to spawn --complete-service-update helper")
+            }
+        }
+    }
+
+    pub fn complete_service_update_win32() -> Result<auto_update::ServiceUpdateCompletionOutcome> {
+        let pending = auto_update::read_system_update_pending()
+            .ok_or_else(|| anyhow::anyhow!("missing or unreadable update-pending.json"))?;
+        let service_exe = PathBuf::from(&pending.service_exe_path);
+        let expected_backup = auto_update::backup_old_exe_path(&service_exe);
+        ensure!(
+            is_safe_service_binary_path(&service_exe)
+                && Path::new(&pending.backup_exe_path) == expected_backup,
+            "refusing --complete-service-update with untrusted pending binary paths"
+        );
+
+        let scm_raw =
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+                .context("OpenSCManagerW failed in --complete-service-update")?;
+        let scm = ScHandleGuard(scm_raw);
+        let name_wide = to_wide_null(VELA_SERVICE_NAME);
+        let svc_raw = unsafe {
+            OpenServiceW(
+                scm.0,
+                PCWSTR::from_raw(name_wide.as_ptr()),
+                SERVICE_ALL_ACCESS,
+            )
+        }
+        .context("OpenServiceW failed in --complete-service-update")?;
+        let svc = ScHandleGuard(svc_raw);
+
+        let target_ver = pending.target_version.clone();
+        let target_build = pending.target_build.clone();
+
+        auto_update::complete_service_update_with_ops(
+            &pending,
+            || {
+                let start = Instant::now();
+                let deadline = start + Duration::from_secs(10);
+                let mut nudged_stop = false;
+                let mut status = SERVICE_STATUS::default();
+                while Instant::now() < deadline {
+                    if unsafe { QueryServiceStatus(svc.0, &mut status) }.is_ok()
+                        && status.dwCurrentState == SERVICE_STOPPED
+                    {
+                        return true;
+                    }
+                    if !nudged_stop && start.elapsed() >= Duration::from_secs(5) {
+                        nudged_stop = true;
+                        let _ = unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) };
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                false
+            },
+            || {
+                if let Err(err) = set_software_sas_policy() {
+                    warn!("SoftwareSASGeneration refresh warning during service update: {err:#}");
+                }
+                configure_windows_firewall(true);
+            },
+            || match unsafe { StartServiceW(svc.0, None) } {
+                Ok(()) => Ok(()),
+                Err(err) if err.code() == HRESULT::from_win32(ERROR_SERVICE_ALREADY_RUNNING.0) => {
+                    Ok(())
+                }
+                Err(err) => Err(err).context("StartServiceW failed"),
+            },
+            || {
+                let marker_floor_ms = config::current_unix_ms().saturating_sub(1_000);
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let mut status = SERVICE_STATUS::default();
+                while Instant::now() < deadline {
+                    let scm_running = unsafe { QueryServiceStatus(svc.0, &mut status) }.is_ok()
+                        && status.dwCurrentState == SERVICE_RUNNING;
+                    let marker = config::read_service_instance_marker();
+                    if auto_update::verify_upgraded_service_health(
+                        scm_running,
+                        marker.as_ref(),
+                        &target_ver,
+                        &target_build,
+                        marker_floor_ms,
+                        is_process_alive_win32,
+                    ) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                false
+            },
+            || {
+                stop_service_if_running(scm.0);
+            },
+            |cur, bak| {
+                auto_update::rollback_swapped_executable(cur, bak)?;
+                config::harden_path_dacl(cur, config::SDDL_PROGRAM_FILES_BIN)
+            },
+            auto_update::write_system_update_status,
+            auto_update::remove_system_update_pending,
+            |old| {
+                let _ =
+                    auto_update::cleanup_old_executable_with_retries(old, Duration::from_secs(3));
+            },
+            config::current_unix_ms,
+        )
+    }
+
     fn sleep_interruptible(duration: Duration) {
         let step = Duration::from_millis(100);
         let mut waited = Duration::ZERO;
@@ -1788,10 +2375,42 @@ mod windows_impl {
         report_service_status(status_handle, SERVICE_RUNNING, NO_ERROR.0, 0);
         info!("{VELA_SERVICE_NAME} running (exe={})", exe_path.display());
 
+        let _ = config::ensure_program_data_hardened();
+        let _ = config::ensure_program_data_certs_hardened();
+        let _ = config::ensure_program_data_update_staging_hardened();
+
+        // Clean up any leftover `vela-win.exe.old` from a prior completed self-upgrade.
+        let stale_old_exe = auto_update::backup_old_exe_path(&exe_path);
+        if stale_old_exe.exists() {
+            let _ = auto_update::cleanup_old_executable_with_retries(
+                &stale_old_exe,
+                Duration::from_secs(2),
+            );
+        }
+
         let service_pid = std::process::id();
+        let service_started_at = Instant::now();
         let service_instance_id = format!("svc-{service_pid}-{}", config::current_unix_ms());
         let service_version = env!("VELA_APP_VERSION").to_string();
         let service_build = env!("VELA_APP_BUILD").to_string();
+
+        // Reconcile orphaned `update-pending.json` (>60s old) if power was lost right after StartServiceW.
+        if let Some(pending) = auto_update::read_system_update_pending()
+            && config::current_unix_ms().saturating_sub(pending.started_unix_ms) > 60_000
+            && pending.target_version == service_version
+        {
+            auto_update::remove_system_update_pending();
+            let _ = auto_update::write_system_update_status(&auto_update::UpdateStatusRecord {
+                phase: auto_update::UpdateStatusPhase::Succeeded,
+                current_version: service_version.clone(),
+                current_build: service_build.clone(),
+                target_version: Some(service_version.clone()),
+                target_build: Some(service_build.clone()),
+                message: format!("已无感升级至 Vela v{service_version}"),
+                updated_unix_ms: config::current_unix_ms(),
+            });
+        }
+
         let write_marker = |active_session_id: Option<u32>, agent_pid: Option<u32>| {
             let marker = config::ServiceInstanceMarker {
                 service_instance_id: service_instance_id.clone(),
@@ -1800,6 +2419,7 @@ mod windows_impl {
                 service_pid,
                 active_session_id,
                 agent_pid,
+                supports_silent_update: true,
                 updated_unix_ms: config::current_unix_ms(),
             };
             if let Err(err) = config::write_service_instance_marker(&marker) {
@@ -1808,10 +2428,81 @@ mod windows_impl {
         };
         write_marker(None, None);
 
+        let initial_user_sid = config::active_interactive_user_sid();
+        let initial_trigger_sddl = config::service_command_event_sddl(initial_user_sid.as_deref());
+        let trigger_event_guard =
+            create_acl_auto_reset_event(SERVICE_TRIGGER_UPDATE_EVENT_NAME, &initial_trigger_sddl)
+                .map(HandleGuard);
+        let mut trigger_acl_tracker = SecurityEventAclTracker::new(initial_user_sid.as_deref());
+        let trigger_raw = trigger_event_guard
+            .as_ref()
+            .map(|g| g.0.0 as isize)
+            .unwrap_or(0);
+
+        let updater_stop = Arc::new(AtomicBool::new(false));
+        let prepared_update_slot: Arc<Mutex<Option<PreparedServiceUpdate>>> =
+            Arc::new(Mutex::new(None));
+        let apply_update_ready = Arc::new(AtomicBool::new(false));
+        let updater_thread = {
+            let ver_bg = service_version.clone();
+            let build_bg = service_build.clone();
+            let stop_bg = Arc::clone(&updater_stop);
+            let slot_bg = Arc::clone(&prepared_update_slot);
+            let ready_bg = Arc::clone(&apply_update_ready);
+            std::thread::Builder::new()
+                .name("vela-service-updater".to_string())
+                .spawn(move || {
+                    run_service_auto_updater_loop(
+                        ver_bg,
+                        build_bg,
+                        service_started_at,
+                        trigger_raw,
+                        stop_bg,
+                        slot_bg,
+                        ready_bg,
+                    );
+                })
+                .ok()
+        };
+
         let mut running_child: Option<(u32, HandleGuard, HandleGuard)> = None;
         let mut last_spawn_at: Option<Instant> = None;
 
         loop {
+            if let Some(ref trig) = trigger_event_guard {
+                let cur_user_sid = config::active_interactive_user_sid();
+                let mut next_tracker = trigger_acl_tracker.clone();
+                if let Some(new_sddl) = next_tracker.poll_next_sddl(cur_user_sid.as_deref())
+                    && apply_kernel_object_dacl_from_sddl_win32(trig.0, &new_sddl).is_ok()
+                {
+                    trigger_acl_tracker = next_tracker;
+                }
+            }
+
+            if apply_update_ready.swap(false, Ordering::SeqCst)
+                && let Some(prepared) = prepared_update_slot.lock().ok().and_then(|mut g| g.take())
+            {
+                match apply_prepared_service_update_and_handoff(
+                    &exe_path,
+                    &service_version,
+                    &service_build,
+                    prepared,
+                    &mut running_child,
+                ) {
+                    Ok(()) => {
+                        info!(
+                            "Service binary swapped cleanly; exiting old VelaHostService supervisor for restart"
+                        );
+                        break;
+                    }
+                    Err(err) => {
+                        error!(
+                            "Silent service update handoff aborted ({err:#}); continuing existing VelaHostService"
+                        );
+                    }
+                }
+            }
+
             let stop_requested = SERVICE_STOP_REQUESTED.load(Ordering::SeqCst);
             let active_session = query_active_interactive_session();
             let (running_sid, agent_alive) = match running_child.as_ref() {
@@ -1877,6 +2568,17 @@ mod windows_impl {
                 }
             }
         }
+
+        updater_stop.store(true, Ordering::SeqCst);
+        if let Some(ref trig) = trigger_event_guard {
+            unsafe {
+                let _ = SetEvent(trig.0);
+            }
+        }
+        if let Some(handle) = updater_thread {
+            let _ = handle.join();
+        }
+        drop(trigger_event_guard);
 
         config::remove_service_instance_marker();
         SERVICE_STATUS_HANDLE_RAW.store(0, Ordering::SeqCst);
@@ -2186,5 +2888,35 @@ mod tests {
             .expect("logoff must revoke user ACE");
         assert_eq!(logoff_sddl, "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
         assert_eq!(tracker.applied_user_sid(), None);
+    }
+
+    #[test]
+    fn complete_service_update_rejects_non_system_and_non_session0_callers_fail_closed() {
+        // Non-SYSTEM user or elevated admin in Session 1 MUST fail closed.
+        assert!(validate_complete_service_update_privilege(false, Some(1)).is_err());
+        assert!(validate_complete_service_update_privilege(false, Some(0)).is_err());
+        assert!(validate_complete_service_update_privilege(false, None).is_err());
+
+        // Even LocalSystem inside interactive Session 1 MUST fail closed for --complete-service-update.
+        assert!(validate_complete_service_update_privilege(true, Some(1)).is_err());
+
+        // Only real LocalSystem in Session 0 passes privilege validation.
+        assert!(validate_complete_service_update_privilege(true, Some(0)).is_ok());
+
+        // Live `complete_service_update()` on non-SYSTEM test runner MUST fail closed immediately.
+        if !is_running_as_system() {
+            let err = complete_service_update().unwrap_err();
+            assert!(err.to_string().contains("LocalSystem"));
+        }
+
+        let path = PathBuf::from(r"C:\Program Files\Vela\vela-win.exe");
+        assert_eq!(
+            build_complete_service_update_command_line(&path),
+            r#""C:\Program Files\Vela\vela-win.exe" --complete-service-update"#
+        );
+        assert_eq!(
+            SERVICE_TRIGGER_UPDATE_EVENT_NAME,
+            r"Global\VelaServiceTriggerUpdate"
+        );
     }
 }

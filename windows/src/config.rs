@@ -191,6 +191,8 @@ pub struct HostConfig {
     pub prefer_virtual_display: bool,
     #[serde(default = "default_true")]
     pub auto_detach_virtual_display: bool,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     pub update_channel: UpdateChannel,
     pub audio_enabled: bool,
     pub language: String,
@@ -206,6 +208,7 @@ impl Default for HostConfig {
             custom_relay_url: String::new(),
             prefer_virtual_display: true,
             auto_detach_virtual_display: true,
+            auto_update: true,
             update_channel: UpdateChannel::Stable,
             audio_enabled: true,
             language: "zh-Hans".to_string(),
@@ -257,18 +260,22 @@ impl HostConfig {
     }
 
     /// Merges ONLY non-security-sensitive UX preferences (`clipboard_sync`, `prefer_virtual_display`,
-    /// `auto_detach_virtual_display`, `audio_enabled`, `language`) from `user_cfg` onto a privileged
-    /// base config (`self`).
+    /// `auto_detach_virtual_display`, `auto_update`, `audio_enabled`, `language`) from `user_cfg`
+    /// onto a privileged base config (`self`).
     ///
     /// Security-sensitive host settings (`port`, `p2p_enabled`, `custom_relay_url`,
     /// `update_channel`, `launch_at_login`) remain strictly anchored to the privileged base so an
     /// unprivileged user writing `%APPDATA%\Vela\config.json` can never hijack `LocalSystem` relay,
-    /// listener port, P2P exposure, or update channel policy.
+    /// listener port, P2P exposure, or update channel policy. Allowing `auto_update` as a UX opt-in
+    /// toggle is safe because `LocalSystem` still independently enforces the system-anchored
+    /// `update_channel`, pinned GitHub/CDN origins, Ed25519 manifest signature, SHA-256,
+    /// Authenticode verification, and strict `is_newer_release` anti-rollback.
     pub fn merge_user_ux_preferences(&self, user_cfg: &Self) -> Self {
         let mut merged = self.clone();
         merged.clipboard_sync = user_cfg.clipboard_sync;
         merged.prefer_virtual_display = user_cfg.prefer_virtual_display;
         merged.auto_detach_virtual_display = user_cfg.auto_detach_virtual_display;
+        merged.auto_update = user_cfg.auto_update;
         merged.audio_enabled = user_cfg.audio_enabled;
         merged.language = user_cfg.language.clone();
         merged.normalize();
@@ -439,11 +446,17 @@ pub fn harden_path_dacl(path: &Path, sddl: &str) -> Result<()> {
 }
 
 /// Returns `true` for `%ProgramData%\Vela` direct children that carry a stricter protected DACL
-/// than [`SDDL_PROGRAM_DATA_ROOT`] (`certs`, `service-state.json`, and its atomic staging temp
-/// files `.service-state.json.*`) so root hardening never downgrades them to `Users`-readable.
+/// than [`SDDL_PROGRAM_DATA_ROOT`] (`certs`, `update-staging`, `update-pending.json`,
+/// `service-state.json`, and their atomic staging temp files) so root hardening never downgrades
+/// them to `Users`-readable.
 pub fn should_skip_program_data_root_child_dacl(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == "certs" || lower == "service-state.json" || lower.starts_with(".service-state.json.")
+    lower == "certs"
+        || lower == "update-staging"
+        || lower == "update-pending.json"
+        || lower.starts_with(".update-pending.json.")
+        || lower == "service-state.json"
+        || lower.starts_with(".service-state.json.")
 }
 
 /// Creates `%ProgramData%\Vela` (if absent), verifies no reparse points or untrusted pre-planted
@@ -489,6 +502,49 @@ pub fn ensure_program_data_certs_hardened() -> Result<PathBuf> {
     windows_security::verify_program_data_dir_before_trust(&certs)?;
     harden_direct_children_dacl(&certs, SDDL_PROGRAM_DATA_CERTS, |_| false)?;
     Ok(certs)
+}
+
+/// Returns `%ProgramData%\Vela\update-staging` (SYSTEM + Administrators ONLY staging directory for
+/// autonomous `VelaHostService` portable downloads & extracted binaries).
+pub fn program_data_update_staging_dir() -> PathBuf {
+    program_data_dir().join("update-staging")
+}
+
+/// Returns `%ProgramData%\Vela\update-pending.json` (SYSTEM + Administrators ONLY transaction log
+/// consumed by `--complete-service-update` for health verification & automatic rollback).
+pub fn program_data_update_pending_path() -> PathBuf {
+    program_data_dir().join("update-pending.json")
+}
+
+/// Returns `%ProgramData%\Vela\update-status.json` (`SYSTEM` + `Administrators` full control,
+/// `Users` read-only via [`SDDL_PROGRAM_DATA_ROOT`] so Companion UI can display live status).
+pub fn program_data_update_status_path() -> PathBuf {
+    program_data_dir().join("update-status.json")
+}
+
+/// Returns `%APPDATA%\Vela\updates\update-status.json` for standalone user-mode updates.
+pub fn user_update_status_path() -> PathBuf {
+    app_data_dir().join("updates").join("update-status.json")
+}
+
+/// Creates `%ProgramData%\Vela\update-staging` (if absent), rejects reparse points or untrusted
+/// owners on any pre-existing staging files (failing closed if unreadable), transfers Owner SID to
+/// `SYSTEM`/`Administrators`, and enforces [`SDDL_PROGRAM_DATA_CERTS`] (`SY` + `BA` ONLY; zero
+/// `Users` read or write access).
+pub fn ensure_program_data_update_staging_hardened() -> Result<PathBuf> {
+    let root = ensure_program_data_hardened()?;
+    let staging = root.join("update-staging");
+    reject_if_reparse_point(&staging)?;
+    #[cfg(windows)]
+    windows_security::verify_program_data_dir_before_trust(&staging)?;
+    fs::create_dir_all(&staging)
+        .with_context(|| format!("failed to create update-staging dir {}", staging.display()))?;
+    reject_if_reparse_point(&staging)?;
+    harden_path_dacl(&staging, SDDL_PROGRAM_DATA_CERTS)?;
+    #[cfg(windows)]
+    windows_security::verify_program_data_dir_before_trust(&staging)?;
+    harden_direct_children_dacl(&staging, SDDL_PROGRAM_DATA_CERTS, |_| false)?;
+    Ok(staging)
 }
 
 fn harden_direct_children_dacl<F>(dir: &Path, sddl: &str, should_skip: F) -> Result<()>
@@ -902,6 +958,8 @@ pub struct ServiceInstanceMarker {
     pub active_session_id: Option<u32>,
     #[serde(default)]
     pub agent_pid: Option<u32>,
+    #[serde(default)]
+    pub supports_silent_update: bool,
     pub updated_unix_ms: u64,
 }
 
@@ -977,6 +1035,10 @@ pub struct ServiceRuntimeState {
     pub client_name: String,
     pub rtt_ms: u32,
     pub bitrate_kbps: u32,
+    /// Seconds the interactive desktop host has had zero remote session AND zero local HID input
+    /// (`Some(0)` while connected). Omitted from `same_visible_state` to avoid 5s UI redraw churn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_idle_secs: Option<u64>,
     pub updated_unix_ms: u64,
 }
 
@@ -1826,6 +1888,7 @@ mod tests {
             custom_relay_url: "  https://relay.vela.example/  ".to_string(),
             prefer_virtual_display: false,
             auto_detach_virtual_display: true,
+            auto_update: false,
             update_channel: UpdateChannel::Prerelease,
             audio_enabled: false,
             language: "en-US".to_string(),
@@ -1839,6 +1902,7 @@ mod tests {
         assert!(loaded.p2p_enabled);
         assert_eq!(loaded.custom_relay_url, "https://relay.vela.example");
         assert!(!loaded.prefer_virtual_display);
+        assert!(!loaded.auto_update);
         assert_eq!(loaded.update_channel, UpdateChannel::Prerelease);
         assert!(!loaded.audio_enabled);
         assert_eq!(loaded.language, "en");
@@ -1920,6 +1984,7 @@ mod tests {
             client_name: "Pixel Tablet".to_string(),
             rtt_ms: 4,
             bitrate_kbps: 28_000,
+            host_idle_secs: Some(0),
             updated_unix_ms: now,
         };
         write_service_state_to(&state_path, &fresh).unwrap();
@@ -2171,6 +2236,26 @@ mod tests {
         // and atomic staging temps) while still hardening normal root files.
         assert!(should_skip_program_data_root_child_dacl("certs"));
         assert!(should_skip_program_data_root_child_dacl("CERTS"));
+        assert!(should_skip_program_data_root_child_dacl("update-staging"));
+        assert!(should_skip_program_data_root_child_dacl("UPDATE-STAGING"));
+        assert!(should_skip_program_data_root_child_dacl(
+            "update-pending.json"
+        ));
+        assert!(should_skip_program_data_root_child_dacl(
+            "UPDATE-PENDING.JSON"
+        ));
+        let staged_pending_name = generate_hardened_temp_path(Path::new("update-pending.json"))
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            should_skip_program_data_root_child_dacl(&staged_pending_name),
+            "staged pending temp '{staged_pending_name}' must be skipped by root BU-readable hardening"
+        );
+        assert!(!should_skip_program_data_root_child_dacl(
+            "update-status.json"
+        ));
         assert!(should_skip_program_data_root_child_dacl(
             "service-state.json"
         ));
@@ -2215,6 +2300,7 @@ mod tests {
             clipboard_sync: true,
             prefer_virtual_display: true,
             auto_detach_virtual_display: true,
+            auto_update: true,
             audio_enabled: true,
             language: "zh-Hans".to_string(),
             launch_at_login: false,
@@ -2230,6 +2316,7 @@ mod tests {
             clipboard_sync: false,
             prefer_virtual_display: false,
             auto_detach_virtual_display: false,
+            auto_update: false,
             audio_enabled: false,
             language: "en".to_string(),
             launch_at_login: true,
@@ -2251,6 +2338,7 @@ mod tests {
         assert!(!effective.clipboard_sync);
         assert!(!effective.prefer_virtual_display);
         assert!(!effective.auto_detach_virtual_display);
+        assert!(!effective.auto_update);
         assert!(!effective.audio_enabled);
         assert_eq!(effective.language, "en");
 
@@ -2457,6 +2545,7 @@ mod tests {
             custom_relay_url: "  https://user-relay.example.com///  ".to_string(),
             prefer_virtual_display: false,
             auto_detach_virtual_display: false,
+            auto_update: false,
             update_channel: UpdateChannel::Prerelease,
             audio_enabled: false,
             language: "en-US".to_string(),
@@ -2486,6 +2575,7 @@ mod tests {
             custom_relay_url: "https://corp-relay.internal/".to_string(),
             prefer_virtual_display: true,
             auto_detach_virtual_display: true,
+            auto_update: true,
             update_channel: UpdateChannel::Stable,
             audio_enabled: true,
             language: "zh-Hans".to_string(),

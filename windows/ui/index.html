@@ -465,11 +465,22 @@
           <p data-zh="原生 Windows 宿主机，使用硬件视频编码与低延迟加密直连，轻巧无冗余后台。" data-en="Native Windows host powered by hardware video encoding and low-latency encrypted streaming.">原生 Windows 宿主机，使用硬件视频编码与低延迟加密直连，轻巧无冗余后台。</p>
         </header>
 
-        <article class="card">
+        <article class="card settings-card">
           <div class="card-head">
             <span class="card-title" data-zh="检查更新" data-en="SOFTWARE UPDATES">检查更新</span>
-            <span id="about-version-pill" class="badge">v0.8.2</span>
+            <div class="hero-badges">
+              <span id="update-phase-badge" class="badge subtle" hidden></span>
+              <span id="about-version-pill" class="badge">v0.8.2</span>
+            </div>
           </div>
+          <label class="toggle-row">
+            <div>
+              <div class="row-title" data-zh="空闲时自动无感升级" data-en="Automatic Silent Updates When Idle">空闲时自动无感升级</div>
+              <div class="row-desc" data-zh="无远程连接且主机空闲满 60 秒时自动在后台免 UAC 升级并校验健康状态，绝不打断正在使用的会话" data-en="Automatically installs Ed25519-verified updates in the background without UAC after 60s idle with zero active sessions">无远程连接且主机空闲满 60 秒时自动在后台免 UAC 升级并校验健康状态，绝不打断正在使用的会话</div>
+            </div>
+            <input id="opt-auto-update" type="checkbox" class="switch" checked />
+          </label>
+          <div class="hairline"></div>
           <div class="field-row split">
             <div>
               <label for="opt-channel" class="row-title" data-zh="更新通道" data-en="Update Channel">更新通道</label>
@@ -478,7 +489,7 @@
                 <option value="prerelease">抢先测试版 RC</option>
               </select>
             </div>
-            <div class="align-end" style="display:flex;gap:8px;">
+            <div class="align-end update-actions">
               <button id="btn-install-update" class="btn secondary" type="button" hidden data-zh="下载并安装" data-en="Download &amp; Install">下载并安装</button>
               <button id="btn-check-updates" class="btn primary" type="button" data-zh="立即检查更新" data-en="Check for Updates">立即检查更新</button>
             </div>
