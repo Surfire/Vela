@@ -443,13 +443,18 @@ def render_svg(
         subtitle += " (合成示例预览，非实测数据)"
 
     env = run.environment
+    client_desc = (
+        env.client_os
+        if (not env.client_chip or env.client_chip.lower() in env.client_os.lower())
+        else f"{env.client_os} ({env.client_chip})"
+    )
     foot_line1 = (
         f"测试环境：{env.host_os} ({env.host_cpu} / {env.host_gpu}) ↔ "
-        f"{env.client_os} ({env.client_chip}) · {env.network_link} · {env.resolution}@{env.refresh_hz}Hz"
+        f"{client_desc} · {env.network_link} · {env.resolution}@{env.refresh_hz}Hz"
     )
     digest_note = f"SHA256SUMS {manifest_digest[:12]}" if manifest_digest else f"Run {run.run_id}"
     foot_line2 = (
-        f"口径声明：N/A / manual 表示无法自动采集或待实拍项，绝不填造假数据；* 表示公开参考基线。{digest_note}"
+        f"口径声明：N/A / manual 表示无法自动采集或待实拍项，绝不伪造数据；* 表示可复现传输层或公开参考基线。{digest_note}"
     )
 
     lines: list[str] = [
@@ -530,8 +535,8 @@ def render_svg(
             "",
             '  <g id="footer">',
             f'    <line x1="36" y1="758" x2="{CANVAS_W - 36}" y2="758" stroke="{t["divider"]}" stroke-width="1" />',
-            f'    <text x="36" y="777" class="font foot">{_esc(_truncate(foot_line1, 140))}</text>',
-            f'    <text x="36" y="794" class="font foot">{_esc(_truncate(foot_line2, 140))}</text>',
+            f'    <text x="36" y="777" class="font foot">{_esc(_truncate(foot_line1, 180))}</text>',
+            f'    <text x="36" y="794" class="font foot">{_esc(_truncate(foot_line2, 180))}</text>',
             "  </g>",
             "</svg>",
             "",
