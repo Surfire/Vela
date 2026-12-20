@@ -420,4 +420,58 @@ class HardwareGamepadBridgeTest {
         // Removing unknown deviceId returns null without emitting
         assertNull(bridge.onDeviceRemoved(999))
     }
+
+    @Test
+    fun releasingSingleStickOrTriggerWhileOtherInputsAreHeldBypassesThrottleAndEmitsReliableEdge() {
+        val emitted = mutableListOf<GamepadEmittedState>()
+        var now = 100L
+        val bridge = HardwareGamepadBridge(clockMs = { now }, onSnapshot = { emitted.add(it) })
+        assertEquals(0, bridge.onDeviceAdded(xboxDescriptor(1)))
+
+        // Hold RT=1.0 and deflect right stick full right at t=100ms
+        val drag = bridge.handleMotionEvent(
+            GamepadMotionInput(deviceId = 1, axisZ = 1.0f, axisRTrigger = 1.0f),
+            nowMs = 100L
+        )
+        assertNotNull(drag)
+        assertEquals(1.0f, drag!!.snapshot.rx, 0.001f)
+        assertEquals(255, drag.snapshot.rt)
+
+        // Release right stick back to (0, 0) just 2ms later (< minAnalogIntervalMs) while RT stays held:
+        // MUST bypass analog throttle and emit immediately with reliableEdge = true!
+        now = 102L
+        val rightStickRelease = bridge.handleMotionEvent(
+            GamepadMotionInput(deviceId = 1, axisZ = 0f, axisRz = 0f, axisRTrigger = 1.0f),
+            nowMs = 102L
+        )
+        assertNotNull(
+            "Releasing right stick while RT is held must never be dropped by analog throttle",
+            rightStickRelease
+        )
+        assertEquals(0f, rightStickRelease!!.snapshot.rx, 0.0001f)
+        assertEquals(0f, rightStickRelease.snapshot.ry, 0.0001f)
+        assertEquals(255, rightStickRelease.snapshot.rt)
+        assertTrue(rightStickRelease.reliableEdge)
+
+        // Deflect left stick at t=120ms, then release RT just 2ms later while left stick stays held:
+        now = 120L
+        assertNotNull(
+            bridge.handleMotionEvent(
+                GamepadMotionInput(deviceId = 1, axisX = 1.0f, axisRTrigger = 1.0f),
+                nowMs = 120L
+            )
+        )
+        now = 122L
+        val triggerRelease = bridge.handleMotionEvent(
+            GamepadMotionInput(deviceId = 1, axisX = 1.0f, axisRTrigger = 0f),
+            nowMs = 122L
+        )
+        assertNotNull(
+            "Releasing RT while left stick is held must bypass analog throttle",
+            triggerRelease
+        )
+        assertEquals(1.0f, triggerRelease!!.snapshot.lx, 0.001f)
+        assertEquals(0, triggerRelease.snapshot.rt)
+        assertTrue(triggerRelease.reliableEdge)
+    }
 }

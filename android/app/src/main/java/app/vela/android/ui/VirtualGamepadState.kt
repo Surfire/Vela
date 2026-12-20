@@ -151,6 +151,134 @@ internal fun applyRightStickCurve(
 }
 
 /**
+ * Platform-independent snapshot of one Compose `PointerInputChange` used by
+ * [VirtualSinglePointerTracker] and [VirtualMultiPointerTracker] for deterministic testing of
+ * pointer acquisition, multi-touch isolation, disappearing/cancelled pointers, and release cleanup.
+ */
+internal data class PointerSample(
+    val id: Long,
+    val x: Float,
+    val y: Float,
+    val pressed: Boolean,
+    val consumed: Boolean = false
+)
+
+/**
+ * Pure single-pointer tracker for floating thumbsticks and swipe-look zones.
+ *
+ * Guarantees:
+ * - Never hijacks a pointer already consumed by another control or system gesture.
+ * - Immediately releases [activePointerId] if the pointer lifts (`!pressed`), is consumed/stolen
+ *   by a parent/system interceptor, disappears from `changes` (e.g. Android `ACTION_CANCEL` /
+ *   multi-touch drop), or when [cancelActive] runs inside `pointerInput`'s `finally` block on
+ *   coroutine cancellation / recomposition restart.
+ * - Extra simultaneous fingers cannot steal or corrupt the active thumbstick pointer.
+ */
+internal class VirtualSinglePointerTracker {
+    var activePointerId: Long? = null
+        private set
+
+    fun processChanges(
+        changes: List<PointerSample>,
+        onDown: (id: Long, x: Float, y: Float) -> Unit,
+        onMove: (id: Long, x: Float, y: Float) -> Unit,
+        onUp: (id: Long) -> Unit,
+        onConsume: (id: Long) -> Unit = {}
+    ) {
+        val trackedId = activePointerId
+        if (trackedId != null) {
+            val active = changes.firstOrNull { it.id == trackedId }
+            if (active == null || !active.pressed || active.consumed) {
+                activePointerId = null
+                onUp(trackedId)
+                if (active != null && !active.consumed) {
+                    onConsume(trackedId)
+                }
+            } else {
+                onMove(trackedId, active.x, active.y)
+                onConsume(trackedId)
+            }
+        }
+        if (activePointerId == null) {
+            val next = changes.firstOrNull { it.pressed && !it.consumed }
+            if (next != null) {
+                activePointerId = next.id
+                onDown(next.id, next.x, next.y)
+                onConsume(next.id)
+            }
+        }
+    }
+
+    fun cancelActive(onUp: (id: Long) -> Unit) {
+        val trackedId = activePointerId ?: return
+        activePointerId = null
+        onUp(trackedId)
+    }
+}
+
+/**
+ * Pure multi-pointer tracker for D-pad, face button cluster, and shoulder/system pills.
+ * Reconciles missing/lifted/consumed pointers on every event and releases every active pointer
+ * when [cancelAll] runs on coroutine cancellation (`finally` block).
+ */
+internal class VirtualMultiPointerTracker {
+    private val activeIds = LinkedHashSet<Long>()
+
+    val activeCount: Int
+        get() = activeIds.size
+
+    fun processChanges(
+        changes: List<PointerSample>,
+        onDown: (id: Long, x: Float, y: Float) -> Boolean,
+        onMove: (id: Long, x: Float, y: Float) -> Unit,
+        onUp: (id: Long) -> Unit,
+        onConsume: (id: Long) -> Unit = {}
+    ) {
+        val activePressed = HashSet<Long>(changes.size)
+        for (sample in changes) {
+            if (sample.pressed && !sample.consumed) {
+                activePressed.add(sample.id)
+            }
+        }
+        if (activeIds.isNotEmpty()) {
+            val stale = ArrayList<Long>()
+            for (id in activeIds) {
+                if (id !in activePressed) {
+                    stale.add(id)
+                }
+            }
+            for (id in stale) {
+                activeIds.remove(id)
+                onUp(id)
+                val matching = changes.firstOrNull { it.id == id }
+                if (matching != null && !matching.consumed) {
+                    onConsume(id)
+                }
+            }
+        }
+        for (sample in changes) {
+            if (!sample.pressed || sample.consumed) continue
+            if (sample.id in activeIds) {
+                onMove(sample.id, sample.x, sample.y)
+                onConsume(sample.id)
+            } else if (onDown(sample.id, sample.x, sample.y)) {
+                activeIds.add(sample.id)
+                onConsume(sample.id)
+            }
+        }
+    }
+
+    fun cancelAll(onUp: (id: Long) -> Unit) {
+        if (activeIds.isEmpty()) return
+        val snapshot = activeIds.toList()
+        activeIds.clear()
+        for (id in snapshot) {
+            onUp(id)
+        }
+    }
+}
+
+/**
  * Pure Kotlin, zero-Android-View multi-touch virtual gamepad state engine supporting 4+ concurrent pointers.
  *
  * Each pointer ID owns its control role independently (floating left stick, floating right stick,
@@ -465,7 +593,15 @@ class VirtualGamepadStateEngine(
         nowMs: Long
     ): VirtualGamepadFrame? {
         if (tracker.pointerId != pointerId) return null
-        val wasNonNeutral = tracker.axisX != 0f || tracker.axisY != 0f || tracker.doubleTapThumbHeld
+        val frameStillNonZero = if (tracker === leftStick) {
+            lastFrame.lx != 0f || lastFrame.ly != 0f
+        } else {
+            lastFrame.rx != 0f || lastFrame.ry != 0f
+        }
+        val wasNonNeutral = tracker.axisX != 0f ||
+            tracker.axisY != 0f ||
+            tracker.doubleTapThumbHeld ||
+            frameStillNonZero
         val wasQuickTap = nowMs > 0L &&
             tracker.downTimeMs > 0L &&
             !tracker.movedBeyondTap &&

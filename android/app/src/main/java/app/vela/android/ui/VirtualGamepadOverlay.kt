@@ -261,6 +261,7 @@ fun VirtualGamepadOverlay(
             SwipeLookCameraZone(
                 visualState = visualState,
                 opacity = controlOpacity,
+                resetToken = resetToken,
                 onSwipeDown = { id, x, y, nowMs ->
                     dispatchFrame(engine.onSwipeLookDown(id, x, y, nowMs))
                 },
@@ -318,6 +319,7 @@ fun VirtualGamepadOverlay(
                 size = stickSizeDp,
                 opacity = controlOpacity,
                 editMode = editMode,
+                resetToken = resetToken,
                 onDown = { id, x, y, cx, cy, radius, nowMs ->
                     val frame = engine.onLeftStickDown(id, x, y, cx, cy, radius, nowMs)
                     if (latestConfig.hapticOnPress &&
@@ -365,6 +367,7 @@ fun VirtualGamepadOverlay(
                     size = dpadSizeDp,
                     opacity = controlOpacity,
                     editMode = editMode,
+                    resetToken = resetToken,
                     onDpadDown = { id, dx, dy, deadzonePx ->
                         val prevMask = engine.currentFrame.buttons and VirtualGamepadButtons.DPAD_MASK
                         val frame = engine.onDpadDown(id, dx, dy, deadzonePx)
@@ -424,6 +427,7 @@ fun VirtualGamepadOverlay(
                     size = rightStickSizeDp,
                     opacity = controlOpacity,
                     editMode = editMode,
+                    resetToken = resetToken,
                     onDown = { id, x, y, cx, cy, radius, nowMs ->
                         val frame = engine.onRightStickDown(
                             pointerId = id,
@@ -490,6 +494,7 @@ fun VirtualGamepadOverlay(
                 size = faceSizeDp,
                 opacity = controlOpacity,
                 editMode = editMode,
+                resetToken = resetToken,
                 onButtonDown = { id, mask ->
                     if (latestConfig.hapticOnPress) {
                         VelaHaptics.lightTap(composeView)
@@ -532,6 +537,7 @@ fun VirtualGamepadOverlay(
                 l3Active = (visualState.pressedButtons and VirtualGamepadButtons.LEFT_THUMB) != 0,
                 opacity = controlOpacity,
                 editMode = editMode,
+                resetToken = resetToken,
                 onTriggerDown = { id ->
                     if (latestConfig.hapticOnPress) VelaHaptics.tick(composeView)
                     dispatchFrame(engine.onTriggerDown(id, isRight = false))
@@ -581,6 +587,7 @@ fun VirtualGamepadOverlay(
                 r3Active = (visualState.pressedButtons and VirtualGamepadButtons.RIGHT_THUMB) != 0,
                 opacity = controlOpacity,
                 editMode = editMode,
+                resetToken = resetToken,
                 onTriggerDown = { id ->
                     if (latestConfig.hapticOnPress) VelaHaptics.tick(composeView)
                     dispatchFrame(engine.onTriggerDown(id, isRight = true))
@@ -633,6 +640,7 @@ fun VirtualGamepadOverlay(
                 startActive = (visualState.pressedButtons and VirtualGamepadButtons.START) != 0,
                 opacity = controlOpacity,
                 editMode = editMode,
+                resetToken = resetToken,
                 onButtonDown = { id, mask ->
                     if (latestConfig.hapticOnPress) VelaHaptics.lightTap(composeView)
                     dispatchFrame(engine.onButtonDown(id, mask))
@@ -822,6 +830,7 @@ private fun AnchoredControlContainer(
 private fun SwipeLookCameraZone(
     visualState: VirtualGamepadVisualState,
     opacity: Float,
+    resetToken: Int,
     onSwipeDown: (Long, Float, Float, Long) -> Unit,
     onSwipeMove: (Long, Float, Float, Long) -> Unit,
     onSwipeUp: (Long, Long) -> Unit,
@@ -833,28 +842,35 @@ private fun SwipeLookCameraZone(
 
     Box(
         modifier = modifier
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    var activeId: Long? = null
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Main)
-                        val nowMs = SystemClock.uptimeMillis()
-                        for (change in event.changes) {
-                            val id = change.id.value
-                            if (change.pressed && activeId == null) {
-                                activeId = id
-                                latestOnDown(id, change.position.x, change.position.y, nowMs)
-                                change.consume()
-                            } else if (change.pressed && activeId == id) {
-                                latestOnMove(id, change.position.x, change.position.y, nowMs)
-                                change.consume()
-                            } else if (!change.pressed && activeId == id) {
-                                activeId = null
-                                latestOnUp(id, nowMs)
-                                change.consume()
+            .pointerInput(resetToken) {
+                val tracker = VirtualSinglePointerTracker()
+                try {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val nowMs = SystemClock.uptimeMillis()
+                            val samples = event.changes.map { ch ->
+                                PointerSample(
+                                    id = ch.id.value,
+                                    x = ch.position.x,
+                                    y = ch.position.y,
+                                    pressed = ch.pressed,
+                                    consumed = ch.isConsumed
+                                )
                             }
+                            tracker.processChanges(
+                                changes = samples,
+                                onDown = { id, x, y -> latestOnDown(id, x, y, nowMs) },
+                                onMove = { id, x, y -> latestOnMove(id, x, y, nowMs) },
+                                onUp = { id -> latestOnUp(id, nowMs) },
+                                onConsume = { id ->
+                                    event.changes.firstOrNull { it.id.value == id }?.consume()
+                                }
+                            )
                         }
                     }
+                } finally {
+                    tracker.cancelActive { id -> latestOnUp(id, SystemClock.uptimeMillis()) }
                 }
             }
     ) {
@@ -899,6 +915,7 @@ private fun VirtualThumbstickControl(
     size: Dp,
     opacity: Float,
     editMode: Boolean,
+    resetToken: Int,
     onDown: (Long, Float, Float, Float, Float, Float, Long) -> Unit,
     onMove: (Long, Float, Float, Float, Long) -> Unit,
     onUp: (Long, Long) -> Unit
@@ -911,30 +928,43 @@ private fun VirtualThumbstickControl(
     val latestOnUp by rememberUpdatedState(onUp)
 
     val pointerModifier = if (!editMode) {
-        Modifier.pointerInput(sizePx, travelRadiusPx) {
-            awaitPointerEventScope {
-                var activeId: Long? = null
-                val cx = sizePx * 0.5f
-                val cy = sizePx * 0.5f
-                while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Main)
-                    val nowMs = SystemClock.uptimeMillis()
-                    for (change in event.changes) {
-                        val id = change.id.value
-                        if (change.pressed && activeId == null) {
-                            activeId = id
-                            latestOnDown(id, change.position.x, change.position.y, cx, cy, travelRadiusPx, nowMs)
-                            change.consume()
-                        } else if (change.pressed && activeId == id) {
-                            latestOnMove(id, change.position.x, change.position.y, travelRadiusPx, nowMs)
-                            change.consume()
-                        } else if (!change.pressed && activeId == id) {
-                            activeId = null
-                            latestOnUp(id, nowMs)
-                            change.consume()
+        Modifier.pointerInput(sizePx, travelRadiusPx, resetToken) {
+            val tracker = VirtualSinglePointerTracker()
+            val cx = sizePx * 0.5f
+            val cy = sizePx * 0.5f
+            try {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val nowMs = SystemClock.uptimeMillis()
+                        val samples = event.changes.map { ch ->
+                            PointerSample(
+                                id = ch.id.value,
+                                x = ch.position.x,
+                                y = ch.position.y,
+                                pressed = ch.pressed,
+                                consumed = ch.isConsumed
+                            )
                         }
+                        tracker.processChanges(
+                            changes = samples,
+                            onDown = { id, x, y ->
+                                latestOnDown(id, x, y, cx, cy, travelRadiusPx, nowMs)
+                            },
+                            onMove = { id, x, y ->
+                                latestOnMove(id, x, y, travelRadiusPx, nowMs)
+                            },
+                            onUp = { id ->
+                                latestOnUp(id, nowMs)
+                            },
+                            onConsume = { id ->
+                                event.changes.firstOrNull { it.id.value == id }?.consume()
+                            }
+                        )
                     }
                 }
+            } finally {
+                tracker.cancelActive { id -> latestOnUp(id, SystemClock.uptimeMillis()) }
             }
         }
     } else {
@@ -1031,6 +1061,7 @@ private fun VirtualDpadControl(
     size: Dp,
     opacity: Float,
     editMode: Boolean,
+    resetToken: Int,
     onDpadDown: (Long, Float, Float, Float) -> Unit,
     onDpadMove: (Long, Float, Float, Float) -> Unit,
     onDpadUp: (Long) -> Unit
@@ -1043,30 +1074,41 @@ private fun VirtualDpadControl(
     val latestOnUp by rememberUpdatedState(onDpadUp)
 
     val pointerModifier = if (!editMode) {
-        Modifier.pointerInput(sizePx, deadzonePx) {
-            awaitPointerEventScope {
-                val activeIds = LinkedHashSet<Long>()
-                val cx = sizePx * 0.5f
-                val cy = sizePx * 0.5f
-                while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Main)
-                    for (change in event.changes) {
-                        val id = change.id.value
-                        val dx = change.position.x - cx
-                        val dy = change.position.y - cy
-                        if (change.pressed) {
-                            if (activeIds.add(id)) {
-                                latestOnDown(id, dx, dy, deadzonePx)
-                            } else {
-                                latestOnMove(id, dx, dy, deadzonePx)
-                            }
-                            change.consume()
-                        } else if (activeIds.remove(id)) {
-                            latestOnUp(id)
-                            change.consume()
+        Modifier.pointerInput(sizePx, deadzonePx, resetToken) {
+            val tracker = VirtualMultiPointerTracker()
+            val cx = sizePx * 0.5f
+            val cy = sizePx * 0.5f
+            try {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val samples = event.changes.map { ch ->
+                            PointerSample(
+                                id = ch.id.value,
+                                x = ch.position.x,
+                                y = ch.position.y,
+                                pressed = ch.pressed,
+                                consumed = ch.isConsumed
+                            )
                         }
+                        tracker.processChanges(
+                            changes = samples,
+                            onDown = { id, x, y ->
+                                latestOnDown(id, x - cx, y - cy, deadzonePx)
+                                true
+                            },
+                            onMove = { id, x, y ->
+                                latestOnMove(id, x - cx, y - cy, deadzonePx)
+                            },
+                            onUp = { id -> latestOnUp(id) },
+                            onConsume = { id ->
+                                event.changes.firstOrNull { it.id.value == id }?.consume()
+                            }
+                        )
                     }
                 }
+            } finally {
+                tracker.cancelAll { id -> latestOnUp(id) }
             }
         }
     } else {
@@ -1160,6 +1202,7 @@ private fun VirtualFaceClusterControl(
     size: Dp,
     opacity: Float,
     editMode: Boolean,
+    resetToken: Int,
     onButtonDown: (Long, Int) -> Unit,
     onButtonUp: (Long) -> Unit
 ) {
@@ -1182,49 +1225,61 @@ private fun VirtualFaceClusterControl(
     val latestOnUp by rememberUpdatedState(onButtonUp)
 
     val pointerModifier = if (!editMode) {
-        Modifier.pointerInput(sizePx, orbitRadiusPx, buttonRadiusPx, buttons) {
-            awaitPointerEventScope {
-                val activePointers = LinkedHashMap<Long, Int>()
-                val cx = sizePx * 0.5f
-                val cy = sizePx * 0.5f
-                val maxHitRadius = buttonRadiusPx * 1.45f
+        Modifier.pointerInput(sizePx, orbitRadiusPx, buttonRadiusPx, buttons, resetToken) {
+            val tracker = VirtualMultiPointerTracker()
+            val cx = sizePx * 0.5f
+            val cy = sizePx * 0.5f
+            val maxHitRadius = buttonRadiusPx * 1.45f
 
-                fun hitTestFaceButton(x: Float, y: Float): Int {
-                    var bestMask = 0
-                    var bestDist = maxHitRadius
-                    for (spec in buttons) {
-                        val bx = cx + spec.normOffsetX * orbitRadiusPx
-                        val by = cy + spec.normOffsetY * orbitRadiusPx
-                        val d = hypot(x - bx, y - by)
-                        if (d <= bestDist) {
-                            bestDist = d
-                            bestMask = spec.mask
-                        }
+            fun hitTestFaceButton(x: Float, y: Float): Int {
+                var bestMask = 0
+                var bestDist = maxHitRadius
+                for (spec in buttons) {
+                    val bx = cx + spec.normOffsetX * orbitRadiusPx
+                    val by = cy + spec.normOffsetY * orbitRadiusPx
+                    val d = hypot(x - bx, y - by)
+                    if (d <= bestDist) {
+                        bestDist = d
+                        bestMask = spec.mask
                     }
-                    return bestMask
                 }
+                return bestMask
+            }
 
-                while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Main)
-                    for (change in event.changes) {
-                        val id = change.id.value
-                        if (change.pressed) {
-                            if (!activePointers.containsKey(id)) {
-                                val mask = hitTestFaceButton(change.position.x, change.position.y)
+            try {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val samples = event.changes.map { ch ->
+                            PointerSample(
+                                id = ch.id.value,
+                                x = ch.position.x,
+                                y = ch.position.y,
+                                pressed = ch.pressed,
+                                consumed = ch.isConsumed
+                            )
+                        }
+                        tracker.processChanges(
+                            changes = samples,
+                            onDown = { id, x, y ->
+                                val mask = hitTestFaceButton(x, y)
                                 if (mask != 0) {
-                                    activePointers[id] = mask
                                     latestOnDown(id, mask)
-                                    change.consume()
+                                    true
+                                } else {
+                                    false
                                 }
-                            } else {
-                                change.consume()
+                            },
+                            onMove = { _, _, _ -> },
+                            onUp = { id -> latestOnUp(id) },
+                            onConsume = { id ->
+                                event.changes.firstOrNull { it.id.value == id }?.consume()
                             }
-                        } else if (activePointers.remove(id) != null) {
-                            latestOnUp(id)
-                            change.consume()
-                        }
+                        )
                     }
                 }
+            } finally {
+                tracker.cancelAll { id -> latestOnUp(id) }
             }
         }
     } else {
@@ -1274,6 +1329,7 @@ private fun LeftShoulderCluster(
     l3Active: Boolean,
     opacity: Float,
     editMode: Boolean,
+    resetToken: Int,
     onTriggerDown: (Long) -> Unit,
     onTriggerUp: (Long) -> Unit,
     onButtonDown: (Long, Int) -> Unit,
@@ -1289,6 +1345,7 @@ private fun LeftShoulderCluster(
             label = glyphStyle.leftTriggerLabel,
             active = ltActive,
             editMode = editMode,
+            resetToken = resetToken,
             onDown = onTriggerDown,
             onUp = onTriggerUp,
             modifier = Modifier
@@ -1305,6 +1362,7 @@ private fun LeftShoulderCluster(
                 label = glyphStyle.leftBumperLabel,
                 active = lbActive,
                 editMode = editMode,
+                resetToken = resetToken,
                 onDown = { id -> onButtonDown(id, VirtualGamepadButtons.LEFT_SHOULDER) },
                 onUp = onButtonUp,
                 modifier = Modifier
@@ -1315,6 +1373,7 @@ private fun LeftShoulderCluster(
                 label = "L3",
                 active = l3Active,
                 editMode = editMode,
+                resetToken = resetToken,
                 onDown = { id -> onButtonDown(id, VirtualGamepadButtons.LEFT_THUMB) },
                 onUp = onButtonUp,
                 modifier = Modifier
@@ -1335,6 +1394,7 @@ private fun RightShoulderCluster(
     r3Active: Boolean,
     opacity: Float,
     editMode: Boolean,
+    resetToken: Int,
     onTriggerDown: (Long) -> Unit,
     onTriggerUp: (Long) -> Unit,
     onToggleThrottleLock: () -> Unit,
@@ -1369,6 +1429,7 @@ private fun RightShoulderCluster(
                 active = rtActive,
                 accentWarning = throttleLocked,
                 editMode = editMode,
+                resetToken = resetToken,
                 onDown = onTriggerDown,
                 onUp = onTriggerUp,
                 modifier = Modifier
@@ -1386,6 +1447,7 @@ private fun RightShoulderCluster(
                 label = "R3",
                 active = r3Active,
                 editMode = editMode,
+                resetToken = resetToken,
                 onDown = { id -> onButtonDown(id, VirtualGamepadButtons.RIGHT_THUMB) },
                 onUp = onButtonUp,
                 modifier = Modifier
@@ -1396,6 +1458,7 @@ private fun RightShoulderCluster(
                 label = glyphStyle.rightBumperLabel,
                 active = rbActive,
                 editMode = editMode,
+                resetToken = resetToken,
                 onDown = { id -> onButtonDown(id, VirtualGamepadButtons.RIGHT_SHOULDER) },
                 onUp = onButtonUp,
                 modifier = Modifier
@@ -1414,6 +1477,7 @@ private fun CenterSystemBarCluster(
     startActive: Boolean,
     opacity: Float,
     editMode: Boolean,
+    resetToken: Int,
     onButtonDown: (Long, Int) -> Unit,
     onButtonUp: (Long) -> Unit
 ) {
@@ -1428,6 +1492,7 @@ private fun CenterSystemBarCluster(
             label = glyphStyle.backLabel,
             active = backActive,
             editMode = editMode,
+            resetToken = resetToken,
             onDown = { id -> onButtonDown(id, VirtualGamepadButtons.BACK) },
             onUp = onButtonUp,
             modifier = Modifier
@@ -1439,6 +1504,7 @@ private fun CenterSystemBarCluster(
                 label = touchpadLabel,
                 active = touchpadActive,
                 editMode = editMode,
+                resetToken = resetToken,
                 onDown = { id -> onButtonDown(id, VirtualGamepadButtons.TOUCHPAD) },
                 onUp = onButtonUp,
                 modifier = Modifier
@@ -1450,6 +1516,7 @@ private fun CenterSystemBarCluster(
             label = glyphStyle.startLabel,
             active = startActive,
             editMode = editMode,
+            resetToken = resetToken,
             onDown = { id -> onButtonDown(id, VirtualGamepadButtons.START) },
             onUp = onButtonUp,
             modifier = Modifier
@@ -1464,6 +1531,7 @@ private fun GamepadRawPill(
     label: String,
     active: Boolean,
     editMode: Boolean,
+    resetToken: Int,
     onDown: (Long) -> Unit,
     onUp: (Long) -> Unit,
     modifier: Modifier = Modifier,
@@ -1473,24 +1541,37 @@ private fun GamepadRawPill(
     val latestOnUp by rememberUpdatedState(onUp)
 
     val pointerModifier = if (!editMode) {
-        Modifier.pointerInput(label) {
-            awaitPointerEventScope {
-                val activeIds = LinkedHashSet<Long>()
-                while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Main)
-                    for (change in event.changes) {
-                        val id = change.id.value
-                        if (change.pressed) {
-                            if (activeIds.add(id)) {
-                                latestOnDown(id)
-                            }
-                            change.consume()
-                        } else if (activeIds.remove(id)) {
-                            latestOnUp(id)
-                            change.consume()
+        Modifier.pointerInput(label, resetToken) {
+            val tracker = VirtualMultiPointerTracker()
+            try {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val samples = event.changes.map { ch ->
+                            PointerSample(
+                                id = ch.id.value,
+                                x = ch.position.x,
+                                y = ch.position.y,
+                                pressed = ch.pressed,
+                                consumed = ch.isConsumed
+                            )
                         }
+                        tracker.processChanges(
+                            changes = samples,
+                            onDown = { id, _, _ ->
+                                latestOnDown(id)
+                                true
+                            },
+                            onMove = { _, _, _ -> },
+                            onUp = { id -> latestOnUp(id) },
+                            onConsume = { id ->
+                                event.changes.firstOrNull { it.id.value == id }?.consume()
+                            }
+                        )
                     }
                 }
+            } finally {
+                tracker.cancelAll { id -> latestOnUp(id) }
             }
         }
     } else {

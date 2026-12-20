@@ -474,9 +474,43 @@ impl TryFrom<u8> for FastInputOp {
 pub const GAMEPAD_MAX_SLOTS: u8 = 4;
 /// Mask extracting the 2-bit gamepad slot (`0..=3`) from `FastInputPacket::flags`.
 pub const GAMEPAD_FLAG_SLOT_MASK: u8 = 0x03;
+/// Flag bit in `FastInputPacket::flags` indicating the packet carries a 4-bit transport
+/// reliable-edge generation (`bits 2` + `bits 5..=7`) for cross-channel (`0x05` vs `0x15`)
+/// stale-datagram fencing. Backward compatible with legacy peers that only read `0x03 | 0x10`.
+pub const GAMEPAD_FLAG_HAS_GEN: u8 = 0x08;
+/// Mask covering all transport generation header bits (`GAMEPAD_FLAG_HAS_GEN` + 4-bit gen).
+pub const GAMEPAD_FLAG_GEN_MASK: u8 = 0xEC;
 /// Flag bit in `FastInputPacket::flags` forcing reliable `0x05` uni-stream delivery
 /// (used for button state edges, neutral stick/trigger resets, and disconnect zeroing).
 pub const GAMEPAD_FLAG_RELIABLE_EDGE: u8 = 0x10;
+
+/// Encodes a 4-bit wrapping gamepad reliable-edge generation (`0..=15`) into the unused
+/// transport-fencing bits of `FastInputPacket::flags` (`0xEC`), leaving `GAMEPAD_FLAG_SLOT_MASK`
+/// (`0x03`) and `GAMEPAD_FLAG_RELIABLE_EDGE` (`0x10`) untouched.
+#[inline]
+pub fn encode_gamepad_gen(gen_val: u8) -> u8 {
+    let g = gen_val & 0x0F;
+    GAMEPAD_FLAG_HAS_GEN | ((g & 0x01) << 2) | ((g & 0x0E) << 4)
+}
+
+/// Decodes the 4-bit wrapping gamepad reliable-edge generation (`0..=15`) from
+/// `FastInputPacket::flags`, returning `None` for legacy peers without `GAMEPAD_FLAG_HAS_GEN`.
+#[inline]
+pub fn decode_gamepad_gen(flags: u8) -> Option<u8> {
+    if (flags & GAMEPAD_FLAG_HAS_GEN) == 0 {
+        return None;
+    }
+    Some(((flags >> 2) & 0x01) | ((flags >> 4) & 0x0E))
+}
+
+/// Returns `true` iff `pkt_gen` is strictly older than `latest_reliable_gen` in 4-bit modular
+/// arithmetic (`1..=7` steps behind), meaning an unreliable `0x15` datagram predated a newer
+/// reliable `0x05` edge (such as a stick release-to-zero) and must be dropped.
+#[inline]
+pub fn is_gamepad_gen_stale(pkt_gen: u8, latest_reliable_gen: u8) -> bool {
+    let behind = latest_reliable_gen.wrapping_sub(pkt_gen) & 0x0F;
+    (1..=7).contains(&behind)
+}
 
 /// Canonical 16-bit gamepad button bitmask carried in `FastInputPacket::aux`.
 pub const GAMEPAD_BTN_DPAD_UP: u16 = 0x0001;
@@ -3066,6 +3100,28 @@ mod tests {
         let analog_pkt = state.to_fast_packet(false);
         assert_eq!(analog_pkt.flags, 2);
         assert_eq!(GamepadState::from_fast_packet(&analog_pkt).unwrap(), state);
+
+        // 4-bit transport generation stamping never collides with slot (0x03) or reliable_edge (0x10)
+        assert_eq!(GAMEPAD_FLAG_GEN_MASK & GAMEPAD_FLAG_SLOT_MASK, 0);
+        assert_eq!(GAMEPAD_FLAG_GEN_MASK & GAMEPAD_FLAG_RELIABLE_EDGE, 0);
+        assert_eq!(decode_gamepad_gen(2 | GAMEPAD_FLAG_RELIABLE_EDGE), None);
+        for g in 0u8..16 {
+            for slot in 0u8..4 {
+                for rel in [0u8, GAMEPAD_FLAG_RELIABLE_EDGE] {
+                    let flags = slot | rel | encode_gamepad_gen(g);
+                    assert_eq!(flags & GAMEPAD_FLAG_SLOT_MASK, slot);
+                    assert_eq!(flags & GAMEPAD_FLAG_RELIABLE_EDGE, rel);
+                    assert_eq!(decode_gamepad_gen(flags), Some(g));
+                    assert_eq!(flags & !GAMEPAD_FLAG_GEN_MASK, slot | rel);
+                }
+            }
+        }
+        assert!(!is_gamepad_gen_stale(1, 1));
+        assert!(is_gamepad_gen_stale(0, 1));
+        assert!(is_gamepad_gen_stale(15, 0));
+        assert!(is_gamepad_gen_stale(14, 1));
+        assert!(!is_gamepad_gen_stale(2, 1));
+        assert!(!is_gamepad_gen_stale(0, 15));
 
         // Sanitization of non-finite / out-of-range axes & slot masking on both encode and decode
         let dirty = GamepadState {

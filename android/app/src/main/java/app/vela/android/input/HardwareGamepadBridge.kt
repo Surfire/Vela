@@ -568,10 +568,20 @@ class HardwareGamepadBridge(
 
         val buttonsChanged = candidate.buttons != previous.buttons
         val becameNeutral = candidate.isNeutral() && !previous.isNeutral()
+        val leftStickReturnedToZero =
+            (previous.lx != 0f || previous.ly != 0f) && candidate.lx == 0f && candidate.ly == 0f
+        val rightStickReturnedToZero =
+            (previous.rx != 0f || previous.ry != 0f) && candidate.rx == 0f && candidate.ry == 0f
+        val leftTriggerReturnedToZero = previous.lt > 0 && candidate.lt == 0
+        val rightTriggerReturnedToZero = previous.rt > 0 && candidate.rt == 0
+        val analogReturnedToZero = leftStickReturnedToZero ||
+            rightStickReturnedToZero ||
+            leftTriggerReturnedToZero ||
+            rightTriggerReturnedToZero
         val triggerChangedOnDigitalEdge =
             forceReliableEdge && (candidate.lt != previous.lt || candidate.rt != previous.rt)
 
-        if (buttonsChanged || becameNeutral || triggerChangedOnDigitalEdge) {
+        if (buttonsChanged || becameNeutral || analogReturnedToZero || triggerChangedOnDigitalEdge) {
             state.lastEmitted = candidate
             state.lastEmitTimeMs = nowMs
             return GamepadEmittedState(snapshot = candidate, reliableEdge = true)

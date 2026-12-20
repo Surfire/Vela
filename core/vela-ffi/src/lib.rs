@@ -28,7 +28,8 @@ use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
 use vela_protocol::{
     AssetFrameHeader, AssetKind, AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader,
-    FastInputOp, FastInputPacket, StillFormat, StillFrameHeader, VideoCodec, VideoFrameHeader,
+    FastInputOp, FastInputPacket, GAMEPAD_FLAG_RELIABLE_EDGE, StillFormat, StillFrameHeader,
+    VideoCodec, VideoFrameHeader, unpack_gamepad_triggers,
 };
 use vela_transport::rtc::VideoTransportMode;
 use vela_transport::{
@@ -37,6 +38,44 @@ use vela_transport::{
     ReceivedMedia, TransportStatsSample, UsbTransportPriority, VelaServer, VelaSession,
     connect_race_with_p2p_and_usb,
 };
+
+/// Reserved capacity at the tail of the 256-slot client `fast_input_tx` channel kept exclusively
+/// for non-coalescable / reliable-edge packets (stick releases to zero, neutral resets, button
+/// transitions, stylus lift, scroll, relative pointer deltas) so high-rate 120Hz motion under
+/// cellular congestion can never starve a release packet.
+pub(crate) const FAST_INPUT_RELIABLE_RESERVE: usize = 32;
+
+/// Returns `true` when `pkt` is continuous coalescable motion that may safely shed under severe
+/// queue saturation to preserve [`FAST_INPUT_RELIABLE_RESERVE`] slots for reliable edges.
+pub(crate) fn is_coalescable_fast_input(pkt: &FastInputPacket) -> bool {
+    match pkt.op_kind() {
+        Ok(FastInputOp::PointerMove) => true,
+        Ok(FastInputOp::GamepadState) => {
+            if (pkt.flags & GAMEPAD_FLAG_RELIABLE_EDGE) != 0 {
+                return false;
+            }
+            let (lt, rt) = unpack_gamepad_triggers(pkt.f4);
+            let is_neutral = pkt.aux == 0
+                && pkt.f0 == 0.0
+                && pkt.f1 == 0.0
+                && pkt.f2 == 0.0
+                && pkt.f3 == 0.0
+                && lt == 0
+                && rt == 0;
+            // Any non-neutral, non-reliable-edge analog motion is coalescable and sheds once
+            // only the reliable-edge reserve remains; neutral resets & reliable edges never shed.
+            !is_neutral
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn enqueue_fast_input(tx: &mpsc::Sender<FastInputPacket>, pkt: FastInputPacket) -> bool {
+    if is_coalescable_fast_input(&pkt) && tx.capacity() <= FAST_INPUT_RELIABLE_RESERVE {
+        return false;
+    }
+    tx.try_send(pkt).is_ok()
+}
 
 /// Maps an FFI/JNI integer USB transport mode code to [`UsbTransportPriority`]:
 /// - `0` => [`UsbTransportPriority::PreferUsb`] (default)
@@ -2774,7 +2813,7 @@ pub unsafe extern "C" fn vela_client_send_fast_input_ex(
             f3,
             f4,
         };
-        h.fast_input_tx.try_send(pkt).is_ok()
+        enqueue_fast_input(&h.fast_input_tx, pkt)
     })
 }
 
@@ -6031,6 +6070,64 @@ mod tests {
 
         unsafe { vela_client_disconnect(cli_handle) };
         unsafe { vela_server_stop(srv_handle) };
+    }
+
+    #[test]
+    fn enqueue_fast_input_reserves_capacity_for_reliable_stick_release_under_drag_flood() {
+        let (tx, mut rx) = mpsc::channel::<FastInputPacket>(256);
+        let drag = vela_protocol::GamepadState {
+            slot: 0,
+            buttons: 0,
+            lx: 0.85,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 0,
+        }
+        .to_fast_packet(false);
+
+        let mut accepted_drags = 0usize;
+        for _ in 0..300 {
+            if enqueue_fast_input(&tx, drag) {
+                accepted_drags += 1;
+            }
+        }
+        assert_eq!(
+            accepted_drags,
+            256 - FAST_INPUT_RELIABLE_RESERVE,
+            "continuous drag motion must stop before exhausting the reliable-edge reserve"
+        );
+
+        let reliable_release = vela_protocol::GamepadState {
+            slot: 0,
+            buttons: 0,
+            lx: 0.0,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 255,
+        }
+        .to_fast_packet(true);
+        assert!(
+            enqueue_fast_input(&tx, reliable_release),
+            "reliable stick release must succeed even when continuous drag saturated the non-reserved queue"
+        );
+
+        let neutral_without_flag = vela_protocol::GamepadState::default().to_fast_packet(false);
+        assert!(
+            enqueue_fast_input(&tx, neutral_without_flag),
+            "neutral reset snapshot must succeed using the reliable-edge reserve"
+        );
+
+        let mut drained = Vec::new();
+        while let Ok(p) = rx.try_recv() {
+            drained.push(p);
+        }
+        assert_eq!(drained.len(), accepted_drags + 2);
+        assert_eq!(drained[drained.len() - 2], reliable_release);
+        assert_eq!(drained[drained.len() - 1], neutral_without_flag);
     }
 
     #[test]
