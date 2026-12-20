@@ -163,7 +163,7 @@ class VirtualGamepadConfigTest {
 
         val parsed = VirtualGamepadConfig.fromJson(partialAndBad)
         assertEquals(VirtualGamepadGlyphStyle.XBOX, parsed.glyphStyle)
-        assertEquals(VirtualRightZoneMode.SWIPE_LOOK, parsed.rightZoneMode)
+        assertEquals(VirtualRightZoneMode.TWIN_STICK, parsed.rightZoneMode)
         assertEquals(VirtualGamepadConfig.MAX_OPACITY, parsed.opacity, 0.0001f)
         assertEquals(VirtualGamepadConfig.DEFAULT_SCALE, parsed.scale, 0.0001f)
         assertEquals(VirtualGamepadConfig.MIN_LOOK_SENSITIVITY, parsed.lookSensitivity, 0.0001f)
@@ -201,5 +201,45 @@ class VirtualGamepadConfigTest {
             VirtualGamepadLayout.defaultPortrait(),
             VirtualGamepadLayout.fromJson(null as JSONObject?, VirtualGamepadLayout.defaultPortrait())
         )
+    }
+
+    @Test
+    fun `defaults use TWIN_STICK mode and 10 to 100 percent opacity range`() {
+        assertEquals(VirtualRightZoneMode.TWIN_STICK, VirtualGamepadConfig.DEFAULT.rightZoneMode)
+        assertEquals(VirtualRightZoneMode.TWIN_STICK, VirtualRightZoneMode.fromNameOrDefault(null))
+        assertEquals(VirtualRightZoneMode.TWIN_STICK, VirtualRightZoneMode.fromNameOrDefault("UNKNOWN"))
+        assertEquals(VirtualRightZoneMode.SWIPE_LOOK, VirtualRightZoneMode.fromNameOrDefault("SWIPE_LOOK"))
+
+        assertEquals(0.10f, VirtualGamepadConfig.MIN_OPACITY, 0.0001f)
+        assertEquals(1.00f, VirtualGamepadConfig.MAX_OPACITY, 0.0001f)
+        assertEquals(0.50f, VirtualGamepadConfig.DEFAULT_OPACITY, 0.0001f)
+
+        assertEquals(0.10f, VirtualGamepadConfig.sanitizeOpacity(0.10f), 0.0001f)
+        assertEquals(1.00f, VirtualGamepadConfig.sanitizeOpacity(1.00f), 0.0001f)
+        assertEquals(0.10f, VirtualGamepadConfig.sanitizeOpacity(0.02f), 0.0001f)
+        assertEquals(1.00f, VirtualGamepadConfig.sanitizeOpacity(1.25f), 0.0001f)
+    }
+
+    @Test
+    fun `default landscape right stick and ABXY cluster have non overlapping ergonomic separation`() {
+        val landscape = VirtualGamepadLayout.defaultLandscape()
+        val rStick = landscape.anchorFor(VirtualGamepadControlId.RIGHT_STICK)
+        val face = landscape.anchorFor(VirtualGamepadControlId.FACE_CLUSTER)
+        val leftShoulders = landscape.anchorFor(VirtualGamepadControlId.LEFT_SHOULDERS)
+        val rightShoulders = landscape.anchorFor(VirtualGamepadControlId.RIGHT_SHOULDERS)
+
+        assertEquals(0.74f, rStick.x, 0.0001f)
+        assertEquals(0.72f, rStick.y, 0.0001f)
+        assertEquals(0.15f, leftShoulders.y, 0.0001f)
+        assertEquals(0.15f, rightShoulders.y, 0.0001f)
+
+        // Check rendered circle separation on standard 850x390 and 915x412 landscape phones
+        // Right stick outer circle radius = 132 * 0.44 = 58.08dp
+        // Face cluster outer button radius = 138 * (0.31 + 0.17) = 66.24dp
+        val minCenterDist = 132f * 0.44f + 138f * (0.31f + 0.17f)
+        for ((w, h) in listOf(850f to 390f, 915f to 412f)) {
+            val dist = kotlin.math.hypot((face.x - rStick.x) * w, (face.y - rStick.y) * h)
+            assertTrue("Expected separation >= $minCenterDist on ${w}x$h, got $dist", dist >= minCenterDist)
+        }
     }
 }

@@ -3011,6 +3011,16 @@ class SessionActivity : FragmentActivity() {
         updateGamepadRumbleEnabled(VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_ENABLED)
         updateGamepadRumbleIntensity(VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_INTENSITY)
         updateGamepadPhoneRumbleFallback(VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK)
+        val currentVpad = sessionStore.current.virtualGamepadConfig.sanitized()
+        updateVirtualGamepadConfig(
+            currentVpad.copy(
+                rightZoneMode = VirtualGamepadConfig.DEFAULT.rightZoneMode,
+                opacity = VirtualGamepadConfig.DEFAULT.opacity,
+                scale = VirtualGamepadConfig.DEFAULT.scale,
+                lookSensitivity = VirtualGamepadConfig.DEFAULT.lookSensitivity,
+                showDpad = VirtualGamepadConfig.DEFAULT.showDpad
+            )
+        )
         showToast("已恢复默认手柄设置", 1600L)
     }
 
@@ -6740,6 +6750,7 @@ class SessionActivity : FragmentActivity() {
                 config = uiState.virtualGamepadConfig,
                 isLandscape = !uiState.isPortrait,
                 editMode = uiState.virtualGamepadEditMode,
+                stickDeadzone = uiState.gamepadStickDeadzone,
                 onFrame = { frame -> handleVirtualGamepadFrame(frame) },
                 onConfigChange = { updated -> updateVirtualGamepadConfig(updated) },
                 onToggleEditMode = { edit -> sessionStore.setVirtualGamepadEditMode(edit) },
@@ -7313,6 +7324,7 @@ class SessionActivity : FragmentActivity() {
                 statusMessage = uiState.gamepadStatusMessage,
                 virtualGamepadVisible = uiState.virtualGamepadVisible,
                 virtualGamepadSlot = uiState.virtualGamepadSlot,
+                virtualGamepadConfig = uiState.virtualGamepadConfig,
                 emulationMode = uiState.gamepadEmulationMode,
                 stickDeadzone = uiState.gamepadStickDeadzone,
                 swapNintendoButtons = uiState.gamepadSwapNintendoButtons,
@@ -7320,6 +7332,7 @@ class SessionActivity : FragmentActivity() {
                 rumbleIntensity = uiState.gamepadRumbleIntensity,
                 phoneRumbleFallback = uiState.gamepadPhoneRumbleFallback,
                 onToggleVirtualGamepad = { enabled -> setVirtualGamepadVisible(enabled) },
+                onVirtualGamepadConfigChange = { updated -> updateVirtualGamepadConfig(updated) },
                 onCustomizeVirtualLayout = {
                     setVirtualGamepadVisible(true)
                     if (sessionStore.current.virtualGamepadVisible) {

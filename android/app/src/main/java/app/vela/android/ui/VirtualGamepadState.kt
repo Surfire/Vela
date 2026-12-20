@@ -5,6 +5,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.pow
 
 /**
  * Canonical gamepad button bitmask constants matching `core/vela-protocol` 1:1.
@@ -111,6 +112,45 @@ fun computeDpadMask(dx: Float, dy: Float, deadzonePx: Float): Int {
 }
 
 /**
+ * Computes the visual floating thumbstick center shifted 1:1 with the physics anchor offset
+ * so the rendered ring and puck stay locked directly beneath the user's thumb.
+ */
+internal fun computeThumbstickVisualBaseCenter(
+    centerX: Float,
+    centerY: Float,
+    isActive: Boolean,
+    anchorShiftX: Float,
+    anchorShiftY: Float
+): Pair<Float, Float> = if (isActive) {
+    (centerX + anchorShiftX) to (centerY + anchorShiftY)
+} else {
+    centerX to centerY
+}
+
+/**
+ * Applies a subtle precision response curve and look-sensitivity multiplier to a
+ * deadzone-rescaled right-stick magnitude in `[0f, 1f]`.
+ */
+internal fun applyRightStickCurve(
+    rescaled: Float,
+    sensitivity: Float = VirtualGamepadConfig.DEFAULT_LOOK_SENSITIVITY,
+    exponent: Float = VirtualGamepadStateEngine.DEFAULT_RIGHT_STICK_RESPONSE_EXPONENT
+): Float {
+    if (!rescaled.isFinite() || rescaled <= 0f) return 0f
+    val clamped = rescaled.coerceIn(0f, 1f)
+    val safeExp = if (exponent.isFinite()) {
+        exponent.coerceIn(
+            VirtualGamepadStateEngine.MIN_RIGHT_STICK_RESPONSE_EXPONENT,
+            VirtualGamepadStateEngine.MAX_RIGHT_STICK_RESPONSE_EXPONENT
+        )
+    } else {
+        1f
+    }
+    val safeSens = VirtualGamepadConfig.sanitizeLookSensitivity(sensitivity)
+    return (clamped.toDouble().pow(safeExp.toDouble()).toFloat() * safeSens).coerceIn(0f, 1f)
+}
+
+/**
  * Pure Kotlin, zero-Android-View multi-touch virtual gamepad state engine supporting 4+ concurrent pointers.
  *
  * Each pointer ID owns its control role independently (floating left stick, floating right stick,
@@ -123,10 +163,12 @@ class VirtualGamepadStateEngine(
     private val doubleTapWindowMs: Long = DEFAULT_DOUBLE_TAP_WINDOW_MS,
     private val tapMaxDurationMs: Long = DEFAULT_TAP_MAX_DURATION_MS,
     private val swipeIdleDecayDelayMs: Long = DEFAULT_SWIPE_IDLE_DECAY_DELAY_MS,
-    private val swipeDecayHalfLifeMs: Float = DEFAULT_SWIPE_DECAY_HALF_LIFE_MS
+    private val swipeDecayHalfLifeMs: Float = DEFAULT_SWIPE_DECAY_HALF_LIFE_MS,
+    rightStickResponseExponent: Float = DEFAULT_RIGHT_STICK_RESPONSE_EXPONENT
 ) {
-    private val stickDeadzone: Float =
-        if (deadzone.isFinite()) deadzone.coerceIn(0f, 0.45f) else DEFAULT_DEADZONE
+    private var stickDeadzone: Float = sanitizeDeadzone(deadzone)
+    private var rightStickLookSensitivity: Float = VirtualGamepadConfig.DEFAULT_LOOK_SENSITIVITY
+    private var rightStickCurveExponent: Float = sanitizeCurveExponent(rightStickResponseExponent)
     private val swipeRefSpeed: Float =
         if (swipeReferenceSpeedPxPerSec.isFinite() && swipeReferenceSpeedPxPerSec > 1f) {
             swipeReferenceSpeedPxPerSec
@@ -156,7 +198,28 @@ class VirtualGamepadStateEngine(
     private val leftStick = FloatingStickTracker()
     private val rightStick = FloatingStickTracker()
 
-    private var rightZoneMode: VirtualRightZoneMode = VirtualRightZoneMode.SWIPE_LOOK
+    private var rightZoneMode: VirtualRightZoneMode = VirtualRightZoneMode.TWIN_STICK
+
+    val currentStickDeadzone: Float
+        get() = stickDeadzone
+
+    val currentRightZoneMode: VirtualRightZoneMode
+        get() = rightZoneMode
+
+    val currentRightStickLookSensitivity: Float
+        get() = rightStickLookSensitivity
+
+    fun setStickDeadzone(deadzone: Float) {
+        stickDeadzone = sanitizeDeadzone(deadzone)
+    }
+
+    fun setRightStickLookSensitivity(sensitivity: Float) {
+        rightStickLookSensitivity = VirtualGamepadConfig.sanitizeLookSensitivity(sensitivity)
+    }
+
+    fun setRightStickResponseExponent(exponent: Float) {
+        rightStickCurveExponent = sanitizeCurveExponent(exponent)
+    }
 
     // Swipe-look camera state (used in SWIPE_LOOK mode)
     private var swipePointerId: Long? = null
@@ -260,7 +323,8 @@ class VirtualGamepadStateEngine(
         zoneCenterX: Float,
         zoneCenterY: Float,
         travelRadiusPx: Float,
-        nowMs: Long = 0L
+        nowMs: Long = 0L,
+        lookSensitivity: Float = rightStickLookSensitivity
     ): VirtualGamepadFrame? {
         if (rightZoneMode != VirtualRightZoneMode.TWIN_STICK) return null
         return onStickDown(
@@ -271,7 +335,9 @@ class VirtualGamepadStateEngine(
             zoneCenterX = zoneCenterX,
             zoneCenterY = zoneCenterY,
             travelRadiusPx = travelRadiusPx,
-            nowMs = nowMs
+            nowMs = nowMs,
+            isRightStick = true,
+            lookSensitivity = lookSensitivity
         )
     }
 
@@ -280,7 +346,8 @@ class VirtualGamepadStateEngine(
         x: Float,
         y: Float,
         travelRadiusPx: Float,
-        nowMs: Long = 0L
+        nowMs: Long = 0L,
+        lookSensitivity: Float = rightStickLookSensitivity
     ): VirtualGamepadFrame? {
         if (rightZoneMode != VirtualRightZoneMode.TWIN_STICK) return null
         return onStickMove(
@@ -289,7 +356,9 @@ class VirtualGamepadStateEngine(
             x = x,
             y = y,
             travelRadiusPx = travelRadiusPx,
-            nowMs = nowMs
+            nowMs = nowMs,
+            isRightStick = true,
+            lookSensitivity = lookSensitivity
         )
     }
 
@@ -304,7 +373,9 @@ class VirtualGamepadStateEngine(
         zoneCenterX: Float,
         zoneCenterY: Float,
         travelRadiusPx: Float,
-        nowMs: Long
+        nowMs: Long,
+        isRightStick: Boolean = false,
+        lookSensitivity: Float = VirtualGamepadConfig.DEFAULT_LOOK_SENSITIVITY
     ): VirtualGamepadFrame? {
         if (tracker.pointerId != null && tracker.pointerId != pointerId) return null
         val safeRadius = sanitizeRadius(travelRadiusPx)
@@ -339,7 +410,14 @@ class VirtualGamepadStateEngine(
         }
 
         // If touch down was outside the clamped floating center, evaluate initial displacement immediately.
-        updateStickVector(tracker, x, y, safeRadius)
+        updateStickVector(
+            tracker = tracker,
+            x = x,
+            y = y,
+            safeRadius = safeRadius,
+            isRightStick = isRightStick,
+            lookSensitivity = lookSensitivity
+        )
 
         return if (isDoubleTap || tracker.axisX != 0f || tracker.axisY != 0f) {
             emitFrame(forceReliableEdge = isDoubleTap)
@@ -354,13 +432,22 @@ class VirtualGamepadStateEngine(
         x: Float,
         y: Float,
         travelRadiusPx: Float,
-        nowMs: Long
+        nowMs: Long,
+        isRightStick: Boolean = false,
+        lookSensitivity: Float = VirtualGamepadConfig.DEFAULT_LOOK_SENSITIVITY
     ): VirtualGamepadFrame? {
         if (tracker.pointerId != pointerId) return null
         val prevX = tracker.axisX
         val prevY = tracker.axisY
         val safeRadius = sanitizeRadius(travelRadiusPx)
-        updateStickVector(tracker, x, y, safeRadius)
+        updateStickVector(
+            tracker = tracker,
+            x = x,
+            y = y,
+            safeRadius = safeRadius,
+            isRightStick = isRightStick,
+            lookSensitivity = lookSensitivity
+        )
         if (nowMs > 0L && tracker.downTimeMs > 0L && (nowMs - tracker.downTimeMs) > tapMaxDurationMs) {
             tracker.movedBeyondTap = true
         }
@@ -402,7 +489,9 @@ class VirtualGamepadStateEngine(
         tracker: FloatingStickTracker,
         x: Float,
         y: Float,
-        safeRadius: Float
+        safeRadius: Float,
+        isRightStick: Boolean = false,
+        lookSensitivity: Float = VirtualGamepadConfig.DEFAULT_LOOK_SENSITIVITY
     ) {
         val dx = x - tracker.anchorX
         val dy = y - tracker.anchorY
@@ -427,9 +516,18 @@ class VirtualGamepadStateEngine(
             tracker.axisY = 0f
         } else {
             val rescaled = ((normDist - stickDeadzone) / (1f - stickDeadzone)).coerceIn(0f, 1f)
-            tracker.axisX = sanitizeUnitAxis(unitX * rescaled)
+            val shaped = if (isRightStick) {
+                applyRightStickCurve(
+                    rescaled = rescaled,
+                    sensitivity = lookSensitivity,
+                    exponent = rightStickCurveExponent
+                )
+            } else {
+                rescaled
+            }
+            tracker.axisX = sanitizeUnitAxis(unitX * shaped)
             // Screen Y increases downward; gamepad Y increases UPWARD (+1f = UP, -1f = DOWN).
-            tracker.axisY = sanitizeUnitAxis(-unitY * rescaled)
+            tracker.axisY = sanitizeUnitAxis(-unitY * shaped)
         }
     }
 
@@ -845,6 +943,16 @@ class VirtualGamepadStateEngine(
         swipeRy = 0f
     }
 
+    private fun sanitizeDeadzone(deadzone: Float): Float =
+        if (deadzone.isFinite()) deadzone.coerceIn(0f, MAX_DEADZONE) else DEFAULT_DEADZONE
+
+    private fun sanitizeCurveExponent(exponent: Float): Float =
+        if (exponent.isFinite()) {
+            exponent.coerceIn(MIN_RIGHT_STICK_RESPONSE_EXPONENT, MAX_RIGHT_STICK_RESPONSE_EXPONENT)
+        } else {
+            DEFAULT_RIGHT_STICK_RESPONSE_EXPONENT
+        }
+
     private fun sanitizeRadius(radiusPx: Float): Float =
         if (radiusPx.isFinite() && radiusPx > 1f) radiusPx else 1f
 
@@ -853,6 +961,10 @@ class VirtualGamepadStateEngine(
 
     companion object {
         const val DEFAULT_DEADZONE = 0.08f
+        const val MAX_DEADZONE = 0.45f
+        const val MIN_RIGHT_STICK_RESPONSE_EXPONENT = 1.0f
+        const val MAX_RIGHT_STICK_RESPONSE_EXPONENT = 2.5f
+        const val DEFAULT_RIGHT_STICK_RESPONSE_EXPONENT = 1.35f
         const val DEFAULT_SWIPE_REFERENCE_SPEED_PX_PER_SEC = 900f
         const val DEFAULT_DOUBLE_TAP_WINDOW_MS = 280L
         const val DEFAULT_TAP_MAX_DURATION_MS = 220L

@@ -93,6 +93,21 @@ class GamepadWiringAndSettingsTest {
         assertEquals(0.85f, snapRumbleIntensityStep(0.84f), 0.0001f)
         assertEquals(1.0f, snapRumbleIntensityStep(1.2f), 0.0001f)
 
+        assertEquals(0.10f, snapVirtualOpacityStep(0.01f), 0.0001f)
+        assertEquals(0.50f, snapVirtualOpacityStep(0.51f), 0.0001f)
+        assertEquals(1.00f, snapVirtualOpacityStep(1.2f), 0.0001f)
+        assertEquals(0.75f, snapVirtualScaleStep(0.5f), 0.0001f)
+        assertEquals(1.35f, snapVirtualScaleStep(2.0f), 0.0001f)
+        assertEquals(0.50f, snapLookSensitivityStep(0.1f), 0.0001f)
+        assertEquals(2.00f, snapLookSensitivityStep(3.0f), 0.0001f)
+        assertTrue(virtualRightZoneModeLabel(VirtualRightZoneMode.TWIN_STICK).contains("Twin-Stick"))
+        assertTrue(virtualRightZoneModeLabel(VirtualRightZoneMode.SWIPE_LOOK).contains("Swipe Look"))
+
+        assertEquals(10, resolveSessionTopStatusInsetDp(showWindowsUnlockBar = false, virtualGamepadVisible = false))
+        assertEquals(44, resolveSessionTopStatusInsetDp(showWindowsUnlockBar = false, virtualGamepadVisible = true))
+        assertEquals(64, resolveSessionTopStatusInsetDp(showWindowsUnlockBar = true, virtualGamepadVisible = true))
+        assertEquals(64, resolveSessionTopStatusInsetDp(showWindowsUnlockBar = true, virtualGamepadVisible = false))
+
         assertTrue(
             isDefaultGamepadSettings(
                 emulationMode = VelaAppPrefs.DEFAULT_GAMEPAD_EMULATION_MODE,
@@ -101,6 +116,17 @@ class GamepadWiringAndSettingsTest {
                 rumbleEnabled = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_ENABLED,
                 rumbleIntensity = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_INTENSITY,
                 phoneRumbleFallback = VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK
+            )
+        )
+        assertFalse(
+            isDefaultGamepadSettings(
+                emulationMode = VelaAppPrefs.DEFAULT_GAMEPAD_EMULATION_MODE,
+                stickDeadzone = VelaAppPrefs.DEFAULT_GAMEPAD_STICK_DEADZONE,
+                swapNintendoButtons = VelaAppPrefs.DEFAULT_GAMEPAD_SWAP_NINTENDO_BUTTONS,
+                rumbleEnabled = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_ENABLED,
+                rumbleIntensity = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_INTENSITY,
+                phoneRumbleFallback = VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK,
+                virtualGamepadConfig = VirtualGamepadConfig.DEFAULT.copy(opacity = 0.20f)
             )
         )
         assertFalse(
