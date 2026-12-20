@@ -10,10 +10,10 @@
 
 *Keine Konten, keine Abos, kein verdunkelter Hauptmonitor. Verwandle jedes Smartphone, Tablet oder Notebook über USB-C, WLAN oder das offene Internet in ein gestochen scharfes Display — inklusive Open-Source-KI-Fernsteuerung, die in einem virtuellen Bildschirm arbeitet, ohne dir die Maus zu klauen.*
 
-**[Website](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[Benchmarks](#verifizierte-benchmarks)** &nbsp;·&nbsp; **[Schnellstart](#schnellstart)** &nbsp;·&nbsp; **[Technik im Detail](#technik-im-detail)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0-rc.1](https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1)**
+**[Website](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[Benchmarks](#verifizierte-benchmarks)** &nbsp;·&nbsp; **[Schnellstart](#schnellstart)** &nbsp;·&nbsp; **[Technik im Detail](#technik-im-detail)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.0](https://github.com/Surfire/Vela/releases/tag/v0.8.0)**
 
 <p>
-  <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.0-rc.1"><img src="https://img.shields.io/github/v/release/Surfire/Vela?include_prereleases&style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
+  <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.0"><img src="https://img.shields.io/github/v/release/Surfire/Vela?style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
   <a href="https://github.com/Surfire/Vela/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Vela/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/Host-macOS_15%2B_(Apple_Silicon)_%7C_Windows_10%2F11_x64-1e293b?style=flat-square" alt="Host Platforms" />
   <img src="https://img.shields.io/badge/Viewer-Android_10%2B_%7C_macOS_%7C_Windows-0f172a?style=flat-square" alt="Viewer Platforms" />
@@ -83,7 +83,7 @@ Reproduzierbar über [`scripts/run-vela-rtc-rdbench.py`](../../scripts/run-vela-
 
 > **Transparente Methodik:**  
 > **\*** Vela `56.27 fps` (`240ms / 2%`) und `119.77 fps` (LAN) stammen aus real verschlüsseltem QUIC + H.264 über unseren Open-Source-Chaos-Proxy ([`scripts/run-vela-rtc-rdbench.py`](../../scripts/run-vela-rtc-rdbench.py)); `47.81 fps` über eine reale ~300ms-China↔LA-Telecom-IPv6-Strecke.  
-> **†** Konkurrenzwerte stammen aus TailRemotes veröffentlichten `rd-bench`-Live-Aufnahmen als transparenter Referenzwert. Ein ungeschnittenes Vergleichsvideo auf derselben Hardware entsteht mit `v0.8.0-rc.2+`.
+> **†** Konkurrenzwerte stammen aus TailRemotes veröffentlichten `rd-bench`-Live-Aufnahmen als transparenter Referenzwert. Das Open-Source-Vergleichs-Harness liegt in `benchmarks/vela-bench/`.
 
 ---
 
@@ -115,11 +115,11 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 Alle Pakete enthalten `SHA256SUMS.txt` sowie Ed25519-signierte Update-Manifeste (`*.json.sig`).
 
-| Plattform | Voraussetzungen | **`v0.8.0-rc.1` Prerelease** *(live)* | **Stable-GA-Kanal** *(404-sicher vor GA)* |
+| Plattform | Voraussetzungen | **`v0.8.0` GA** *(Direktdownload)* | **Rolling-Latest-Kanal** |
 | :--- | :--- | :--- | :--- |
-| **macOS** (Host + Desktop Viewer + `vela` CLI) | macOS 15.0+ (Apple Silicon) | [`Vela-macos-arm64.dmg`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-macos-arm64.dmg) · [`.zip`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-macos-arm64.zip) | `brew install --cask --no-quarantine surfire/tap/vela`<br />[`Latest Stable (.dmg)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg) |
-| **Windows** (Host + Desktop Viewer) | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.0-rc.1-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-0.8.0-rc.1-win64-setup.exe) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-windows-x64-portable.zip) | [`Latest Stable Release-Seite`](https://github.com/Surfire/Vela/releases/latest) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
-| **Android** (Phone / Tablet / Fold) | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.1/Vela-android-arm64.apk) | [`Latest Stable (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
+| **macOS** (Host + Desktop Viewer + `vela` CLI) | macOS 15.0+ (Apple Silicon) | [`Vela-macos-arm64.dmg`](https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-macos-arm64.dmg) · [`.zip`](https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-macos-arm64.zip) | `brew install --cask --no-quarantine surfire/tap/vela`<br />[`Latest Stable (.dmg)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg) |
+| **Windows** (Host + Desktop Viewer) | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.0-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-0.8.0-win64-setup.exe) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-windows-x64-portable.zip) | [`Latest Stable Release-Seite`](https://github.com/Surfire/Vela/releases/latest) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
+| **Android** (Phone / Tablet / Fold) | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.0/Vela-android-arm64.apk) | [`Latest Stable (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
 
 > **macOS Gatekeeper & Berechtigungen**: Nach manuellem DMG-Kopieren einmalig `xattr -dr com.apple.quarantine /Applications/VelaHost.app` ausführen; `./scripts/setup-local-signing.sh` erhält Berechtigungen über Updates hinweg.
 
