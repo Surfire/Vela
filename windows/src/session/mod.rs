@@ -248,18 +248,23 @@ pub(crate) fn sync_session_audio_bitrate_on_path_change(
         AudioCodec::Pcm16
     };
     let next_kbps = active_audio_bitrate_kbps(true, expected_codec);
-    match active_audio_kbps.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        (cur > 0).then_some(next_kbps)
-    }) {
-        Ok(_) => {
-            session.set_audio_bitrate_kbps(next_kbps);
-            next_kbps
+    let mut cur = active_audio_kbps.load(Ordering::Acquire);
+    let applied = loop {
+        if cur == 0 {
+            break 0;
         }
-        Err(_) => {
-            session.set_audio_bitrate_kbps(0);
-            0
+        match active_audio_kbps.compare_exchange_weak(
+            cur,
+            next_kbps,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break next_kbps,
+            Err(observed) => cur = observed,
         }
-    }
+    };
+    session.set_audio_bitrate_kbps(applied);
+    applied
 }
 
 /// Computes the server-side `RequestKeyframe` deduplication cooldown: `max(400ms, 2 * rtt)`.
