@@ -367,7 +367,9 @@ private struct VelaGeneralSettingsTab: View {
                 icon: "arrow.triangle.2.circlepath",
                 padding: 12,
                 trailing: {
-                    if let release = updateStore.availableRelease {
+                    if updateStore.isPendingIdleInstall {
+                        VelaStatusPill(text: "空闲后自动更新", tone: .amber, icon: "clock.arrow.circlepath")
+                    } else if let release = updateStore.availableRelease {
                         VelaStatusPill(text: "新版本 v\(release.version)", tone: .amber, icon: "sparkles")
                     } else if updateStore.hasChecked && updateStore.errorMessage == nil {
                         VelaStatusPill(text: "已是最新", tone: .green, icon: "checkmark")
@@ -390,6 +392,22 @@ private struct VelaGeneralSettingsTab: View {
                             selection: $updateStore.channel,
                             label: \.displayName
                         )
+                    }
+
+                    VelaHairline()
+
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("空闲时自动更新")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Text("无远程连接且本机空闲 1 分钟后自动原位更新并保留权限")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        VelaSwitch(isOn: $updateStore.autoInstallEnabled)
                     }
 
                     VelaHairline()
