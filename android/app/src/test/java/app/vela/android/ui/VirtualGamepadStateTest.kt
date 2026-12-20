@@ -133,7 +133,8 @@ class VirtualGamepadStateTest {
         assertEquals(1.0f, f3.lx, 0.001f)
         assertTrue(f3.reliableEdge)
 
-        // Finger 4: swipe right camera right & up
+        // Finger 4: swipe right camera right & up (explicitly in SWIPE_LOOK mode)
+        engine.setRightZoneMode(VirtualRightZoneMode.SWIPE_LOOK)
         engine.onSwipeLookDown(pointerId = 4L, x = 500f, y = 300f, nowMs = 2020L)
         val f4 = engine.onSwipeLookMove(pointerId = 4L, x = 520f, y = 285f, nowMs = 2036L, lookSensitivity = 1.2f)
         assertNotNull(f4)
@@ -216,11 +217,15 @@ class VirtualGamepadStateTest {
 
     @Test
     fun `swipe look scales with sensitivity and decays cleanly to zero on idle tick`() {
-        val lowSensEngine = VirtualGamepadStateEngine()
+        val lowSensEngine = VirtualGamepadStateEngine().apply {
+            setRightZoneMode(VirtualRightZoneMode.SWIPE_LOOK)
+        }
         lowSensEngine.onSwipeLookDown(1L, 100f, 100f, nowMs = 1000L)
         val lowFrame = lowSensEngine.onSwipeLookMove(1L, 108f, 100f, nowMs = 1016L, lookSensitivity = 0.6f)
 
-        val highSensEngine = VirtualGamepadStateEngine()
+        val highSensEngine = VirtualGamepadStateEngine().apply {
+            setRightZoneMode(VirtualRightZoneMode.SWIPE_LOOK)
+        }
         highSensEngine.onSwipeLookDown(1L, 100f, 100f, nowMs = 1000L)
         val highFrame = highSensEngine.onSwipeLookMove(1L, 108f, 100f, nowMs = 1016L, lookSensitivity = 1.8f)
 
@@ -302,6 +307,7 @@ class VirtualGamepadStateTest {
         assertNull(engine.resetAll())
 
         // Activate multiple inputs + throttle lock
+        engine.setRightZoneMode(VirtualRightZoneMode.SWIPE_LOOK)
         engine.toggleThrottleLock()
         engine.onLeftStickDown(1L, 100f, 100f, 100f, 100f, 100f, nowMs = 100L)
         engine.onLeftStickMove(1L, 200f, 0f, 100f, nowMs = 116L)
@@ -336,7 +342,9 @@ class VirtualGamepadStateTest {
 
     @Test
     fun `applyVirtualGamepadResetToken clears RT LOCK and active touches synchronously in visualState`() {
-        val engine = VirtualGamepadStateEngine()
+        val engine = VirtualGamepadStateEngine().apply {
+            setRightZoneMode(VirtualRightZoneMode.SWIPE_LOOK)
+        }
         engine.toggleThrottleLock()
         engine.onLeftStickDown(1L, 100f, 100f, 100f, 100f, 100f, nowMs = 100L)
         engine.onLeftStickMove(1L, 200f, 0f, 100f, nowMs = 116L)
@@ -413,5 +421,147 @@ class VirtualGamepadStateTest {
         // Fresh press works again cleanly
         val fresh = engine.onDpadDown(pointerId = 5L, dx = 40f, dy = 0f, deadzonePx = 10f)
         assertEquals(VirtualGamepadButtons.DPAD_RIGHT, fresh!!.buttons)
+    }
+
+    @Test
+    fun `engine defaults to TWIN_STICK and holds continuous right stick deflection without idle decay`() {
+        val engine = VirtualGamepadStateEngine(deadzone = 0.08f)
+        assertEquals(VirtualRightZoneMode.TWIN_STICK, engine.currentRightZoneMode)
+
+        assertNull(engine.onRightStickDown(1L, 600f, 300f, 600f, 300f, 100f, nowMs = 1000L))
+        val moved = engine.onRightStickMove(1L, 700f, 300f, 100f, nowMs = 1016L)
+        assertNotNull(moved)
+        assertEquals(1.0f, moved!!.rx, 0.001f)
+        assertEquals(0f, moved.ry, 0.001f)
+
+        // Unlike SWIPE_LOOK, holding thumb still in TWIN_STICK does NOT decay after 32ms
+        assertNull(engine.onTick(1050L))
+        assertNull(engine.onTick(1500L))
+        assertEquals(1.0f, engine.currentFrame.rx, 0.001f)
+    }
+
+    @Test
+    fun `floating stick visual center tracks physics anchor 1 to 1`() {
+        val engine = VirtualGamepadStateEngine()
+        val zoneX = 200f
+        val zoneY = 200f
+        val radius = 100f
+
+        engine.onRightStickDown(1L, x = 240f, y = 170f, zoneCenterX = zoneX, zoneCenterY = zoneY, travelRadiusPx = radius, nowMs = 1000L)
+        val visual = engine.visualState()
+        assertEquals(40f, visual.rightAnchorShiftX, 0.001f)
+        assertEquals(-30f, visual.rightAnchorShiftY, 0.001f)
+
+        val (activeCx, activeCy) = computeThumbstickVisualBaseCenter(
+            centerX = zoneX,
+            centerY = zoneY,
+            isActive = visual.rightStickActive,
+            anchorShiftX = visual.rightAnchorShiftX,
+            anchorShiftY = visual.rightAnchorShiftY
+        )
+        assertEquals(240f, activeCx, 0.001f)
+        assertEquals(170f, activeCy, 0.001f)
+
+        val (idleCx, idleCy) = computeThumbstickVisualBaseCenter(
+            centerX = zoneX,
+            centerY = zoneY,
+            isActive = false,
+            anchorShiftX = visual.rightAnchorShiftX,
+            anchorShiftY = visual.rightAnchorShiftY
+        )
+        assertEquals(zoneX, idleCx, 0.001f)
+        assertEquals(zoneY, idleCy, 0.001f)
+    }
+
+    @Test
+    fun `setStickDeadzone updates left and right stick deadzone dynamically`() {
+        val engine = VirtualGamepadStateEngine(deadzone = 0.05f)
+        assertEquals(0.05f, engine.currentStickDeadzone, 0.0001f)
+
+        // With 0.05f deadzone, a 0.12f tilt emits non-zero output
+        engine.onLeftStickDown(1L, 100f, 100f, 100f, 100f, 100f, nowMs = 100L)
+        val smallTilt = engine.onLeftStickMove(1L, 112f, 100f, 100f, nowMs = 116L)
+        assertNotNull(smallTilt)
+        assertTrue(smallTilt!!.lx > 0f)
+
+        // Raising deadzone to 0.15f suppresses the same 0.12f tilt reliably to neutral
+        engine.setStickDeadzone(0.15f)
+        assertEquals(0.15f, engine.currentStickDeadzone, 0.0001f)
+        val suppressed = engine.onLeftStickMove(1L, 112f, 100f, 100f, nowMs = 132L)
+        assertNotNull(suppressed)
+        assertEquals(0f, suppressed!!.lx, 0.0001f)
+        assertTrue(suppressed.reliableEdge)
+        engine.onLeftStickUp(1L, nowMs = 148L)
+
+        // Right stick also respects updated 0.15f deadzone
+        engine.onRightStickDown(2L, 500f, 300f, 500f, 300f, 100f, nowMs = 200L)
+        assertNull(engine.onRightStickMove(2L, 512f, 300f, 100f, nowMs = 216L))
+        val beyondDeadzone = engine.onRightStickMove(2L, 540f, 300f, 100f, nowMs = 232L)
+        assertNotNull(beyondDeadzone)
+        assertTrue(beyondDeadzone!!.rx > 0f)
+    }
+
+    @Test
+    fun `right stick applies precision response curve and look sensitivity scaling`() {
+        val linear = applyRightStickCurve(rescaled = 0.5f, sensitivity = 1.0f, exponent = 1.0f)
+        val precision = applyRightStickCurve(rescaled = 0.5f, sensitivity = 1.0f, exponent = VirtualGamepadStateEngine.DEFAULT_RIGHT_STICK_RESPONSE_EXPONENT)
+        assertEquals(0.5f, linear, 0.001f)
+        assertTrue("Precision curve should soften mid-range aim ($precision < $linear)", precision < linear)
+        assertEquals(1.0f, applyRightStickCurve(rescaled = 1.0f, sensitivity = 1.0f), 0.001f)
+
+        val engine = VirtualGamepadStateEngine(deadzone = 0.08f)
+        engine.onRightStickDown(1L, 500f, 300f, 500f, 300f, 100f, nowMs = 100L)
+
+        engine.setRightStickLookSensitivity(0.5f)
+        val slow = engine.onRightStickMove(1L, 554f, 300f, 100f, nowMs = 116L)
+        engine.setRightStickLookSensitivity(1.5f)
+        val fast = engine.onRightStickMove(1L, 554f, 300f, 100f, nowMs = 132L)
+        assertNotNull(slow)
+        assertNotNull(fast)
+        assertTrue("Higher look sensitivity should produce faster right-stick aim (${fast!!.rx} > ${slow!!.rx})", fast.rx > slow.rx * 2.5f)
+        assertEquals(1.0f, applyRightStickCurve(rescaled = 1.0f, sensitivity = 2.0f), 0.001f)
+    }
+
+    @Test
+    fun `edit mode previews exact configured opacity without 0_82 floor clamp`() {
+        assertEquals(0.10f, resolveVirtualGamepadControlOpacity(0.10f, editMode = true), 0.0001f)
+        assertEquals(0.35f, resolveVirtualGamepadControlOpacity(0.35f, editMode = true), 0.0001f)
+        assertEquals(0.50f, resolveVirtualGamepadControlOpacity(0.50f, editMode = false), 0.0001f)
+        assertEquals(1.00f, resolveVirtualGamepadControlOpacity(1.00f, editMode = true), 0.0001f)
+        assertEquals(0.10f, resolveVirtualGamepadControlOpacity(0.01f, editMode = true), 0.0001f)
+        assertEquals(1.00f, resolveVirtualGamepadControlOpacity(1.50f, editMode = true), 0.0001f)
+
+        assertEquals(0.40f, stepVirtualGamepadOpacity(0.50f, -0.10f), 0.0001f)
+        assertEquals(0.10f, stepVirtualGamepadOpacity(0.10f, -0.10f), 0.0001f)
+        assertEquals(1.00f, stepVirtualGamepadOpacity(0.95f, +0.10f), 0.0001f)
+    }
+
+    @Test
+    fun `top gamepad strip collapses dims and stays expanded in edit mode`() {
+        val initial = resolveTopGamepadStripState(editMode = false, requestedExpanded = false, idleDimmed = false)
+        assertFalse(initial.expanded)
+        assertFalse(initial.dimmed)
+        assertEquals(TOP_STRIP_ACTIVE_ALPHA, topGamepadStripAlpha(initial), 0.0001f)
+
+        val afterDimTimeout = nextTopStripStateOnIdleTimeout(editMode = false, currentlyExpanded = false)
+        assertFalse(afterDimTimeout.expanded)
+        assertTrue(afterDimTimeout.dimmed)
+        assertEquals(TOP_STRIP_IDLE_ALPHA, topGamepadStripAlpha(afterDimTimeout), 0.0001f)
+
+        val expanded = resolveTopGamepadStripState(editMode = false, requestedExpanded = true, idleDimmed = true)
+        assertTrue(expanded.expanded)
+        assertFalse(expanded.dimmed)
+        assertEquals(TOP_STRIP_ACTIVE_ALPHA, topGamepadStripAlpha(expanded), 0.0001f)
+
+        val afterCollapseTimeout = nextTopStripStateOnIdleTimeout(editMode = false, currentlyExpanded = true)
+        assertFalse(afterCollapseTimeout.expanded)
+        assertFalse(afterCollapseTimeout.dimmed)
+
+        val inEdit = resolveTopGamepadStripState(editMode = true, requestedExpanded = false, idleDimmed = true)
+        assertTrue(inEdit.expanded)
+        assertFalse(inEdit.dimmed)
+        val editTimeout = nextTopStripStateOnIdleTimeout(editMode = true, currentlyExpanded = true)
+        assertTrue(editTimeout.expanded)
+        assertFalse(editTimeout.dimmed)
     }
 }

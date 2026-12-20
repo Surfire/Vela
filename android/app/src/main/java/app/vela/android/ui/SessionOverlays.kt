@@ -102,6 +102,19 @@ internal fun shouldDisplayConnectedLockOverlay(
 ): Boolean = isConnected && !authRejected && !reconnectExhausted
 
 /**
+ * Computes top padding (dp) for the ambient/transient status pill so it never collides
+ * with the Windows unlock bar or the top-center virtual gamepad handle.
+ */
+internal fun resolveSessionTopStatusInsetDp(
+    showWindowsUnlockBar: Boolean,
+    virtualGamepadVisible: Boolean
+): Int = when {
+    showWindowsUnlockBar -> 64
+    virtualGamepadVisible -> 44
+    else -> 10
+}
+
+/**
  * Spatial continuity launch overlay: cross-fades blurred cached `last_preview.jpg` into the live
  * `SurfaceView` on session startup so there is never a jarring cold black spinner.
  */
@@ -216,7 +229,10 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
         screenSharingAvailable = macScreenSharingAvailable
     )
     val effectiveRfbUnlockUi = showRfbUnlockUi && allowLockOverlay
-    val topInset = if (lockDecision.showWindowsUnlockBar) 64.dp else 10.dp
+    val topInset = resolveSessionTopStatusInsetDp(
+        showWindowsUnlockBar = lockDecision.showWindowsUnlockBar,
+        virtualGamepadVisible = uiState.virtualGamepadVisible
+    ).dp
     val bannerText = when {
         !uiState.isConnected -> uiState.statusText
         uiState.transientToast != null -> uiState.transientToast

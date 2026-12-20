@@ -2,6 +2,8 @@ package app.vela.android.ui
 
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -36,6 +38,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -66,6 +69,57 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+internal const val TOP_STRIP_IDLE_DIM_MS = 2_500L
+internal const val TOP_STRIP_AUTO_COLLAPSE_MS = 4_000L
+internal const val TOP_STRIP_IDLE_ALPHA = 0.25f
+internal const val TOP_STRIP_ACTIVE_ALPHA = 0.92f
+internal const val TOP_STRIP_COLLAPSED_HEIGHT_DP = 21
+internal const val TOP_STRIP_OPACITY_STEP = 0.10f
+
+internal data class TopGamepadStripUiState(
+    val expanded: Boolean,
+    val dimmed: Boolean
+)
+
+internal fun resolveTopGamepadStripState(
+    editMode: Boolean,
+    requestedExpanded: Boolean,
+    idleDimmed: Boolean
+): TopGamepadStripUiState = TopGamepadStripUiState(
+    expanded = editMode || requestedExpanded,
+    dimmed = !editMode && !requestedExpanded && idleDimmed
+)
+
+internal fun topGamepadStripAlpha(state: TopGamepadStripUiState): Float =
+    if (state.dimmed) TOP_STRIP_IDLE_ALPHA else TOP_STRIP_ACTIVE_ALPHA
+
+internal fun nextTopStripStateOnIdleTimeout(
+    editMode: Boolean,
+    currentlyExpanded: Boolean
+): TopGamepadStripUiState = if (editMode) {
+    TopGamepadStripUiState(expanded = true, dimmed = false)
+} else if (currentlyExpanded) {
+    TopGamepadStripUiState(expanded = false, dimmed = false)
+} else {
+    TopGamepadStripUiState(expanded = false, dimmed = true)
+}
+
+/**
+ * Resolves the opacity applied directly to virtual gamepad controls so edit-mode previews
+ * accurately reflect [configuredOpacity] all the way down to 10% (selection outlines remain
+ * rendered independently on [AnchoredControlContainer] at high alpha).
+ */
+internal fun resolveVirtualGamepadControlOpacity(
+    configuredOpacity: Float,
+    @Suppress("UNUSED_PARAMETER") editMode: Boolean
+): Float = VirtualGamepadConfig.sanitizeOpacity(configuredOpacity)
+
+internal fun stepVirtualGamepadOpacity(current: Float, delta: Float): Float {
+    val cleanCurrent = VirtualGamepadConfig.sanitizeOpacity(current)
+    val snapped = ((cleanCurrent + delta) * 20f).roundToInt() / 20f
+    return VirtualGamepadConfig.sanitizeOpacity(snapped)
+}
 
 /**
  * Applies a monotonic external [resetToken] signal to [engine], synchronously updating
@@ -106,6 +160,7 @@ fun VirtualGamepadOverlay(
     onOpenSettings: () -> Unit,
     onCloseOverlay: () -> Unit,
     modifier: Modifier = Modifier,
+    stickDeadzone: Float = VirtualGamepadStateEngine.DEFAULT_DEADZONE,
     resetToken: Int = 0
 ) {
     val density = LocalDensity.current
@@ -123,9 +178,20 @@ fun VirtualGamepadOverlay(
             .coerceIn(480f, 1500f)
     }
     val engine = remember(swipeRefSpeedPx) {
-        VirtualGamepadStateEngine(swipeReferenceSpeedPxPerSec = swipeRefSpeedPx)
+        VirtualGamepadStateEngine(
+            deadzone = stickDeadzone,
+            swipeReferenceSpeedPxPerSec = swipeRefSpeedPx
+        )
     }
     var visualState by remember(engine) { mutableStateOf(engine.visualState()) }
+
+    LaunchedEffect(stickDeadzone) {
+        engine.setStickDeadzone(stickDeadzone)
+    }
+
+    LaunchedEffect(cleanConfig.lookSensitivity) {
+        engine.setRightStickLookSensitivity(cleanConfig.lookSensitivity)
+    }
 
     val dispatchFrame: (VirtualGamepadFrame?) -> Unit = remember(engine) {
         { frame ->
@@ -181,11 +247,10 @@ fun VirtualGamepadOverlay(
 
     val layout = remember(cleanConfig, isLandscape) { cleanConfig.activeLayout(isLandscape) }
     val controlScale = cleanConfig.scale
-    val controlOpacity = if (editMode) {
-        cleanConfig.opacity.coerceAtLeast(0.82f)
-    } else {
-        cleanConfig.opacity
-    }
+    val controlOpacity = resolveVirtualGamepadControlOpacity(
+        configuredOpacity = cleanConfig.opacity,
+        editMode = editMode
+    )
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val containerW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
@@ -327,7 +392,7 @@ fun VirtualGamepadOverlay(
 
         // 4. Right Floating Thumbstick (visible in TWIN_STICK mode)
         if (cleanConfig.rightZoneMode == VirtualRightZoneMode.TWIN_STICK) {
-            val rightStickSizeDp = (126f * controlScale).dp
+            val rightStickSizeDp = stickSizeDp
             AnchoredControlContainer(
                 controlId = VirtualGamepadControlId.RIGHT_STICK,
                 anchor = layout.anchorFor(VirtualGamepadControlId.RIGHT_STICK),
@@ -360,7 +425,16 @@ fun VirtualGamepadOverlay(
                     opacity = controlOpacity,
                     editMode = editMode,
                     onDown = { id, x, y, cx, cy, radius, nowMs ->
-                        val frame = engine.onRightStickDown(id, x, y, cx, cy, radius, nowMs)
+                        val frame = engine.onRightStickDown(
+                            pointerId = id,
+                            x = x,
+                            y = y,
+                            zoneCenterX = cx,
+                            zoneCenterY = cy,
+                            travelRadiusPx = radius,
+                            nowMs = nowMs,
+                            lookSensitivity = latestConfig.lookSensitivity
+                        )
                         if (latestConfig.hapticOnPress &&
                             frame != null &&
                             (frame.buttons and VirtualGamepadButtons.RIGHT_THUMB) != 0
@@ -370,7 +444,16 @@ fun VirtualGamepadOverlay(
                         dispatchFrame(frame)
                     },
                     onMove = { id, x, y, radius, nowMs ->
-                        dispatchFrame(engine.onRightStickMove(id, x, y, radius, nowMs))
+                        dispatchFrame(
+                            engine.onRightStickMove(
+                                pointerId = id,
+                                x = x,
+                                y = y,
+                                travelRadiusPx = radius,
+                                nowMs = nowMs,
+                                lookSensitivity = latestConfig.lookSensitivity
+                            )
+                        )
                     },
                     onUp = { id, nowMs ->
                         dispatchFrame(engine.onRightStickUp(id, nowMs))
@@ -421,7 +504,7 @@ fun VirtualGamepadOverlay(
 
         // 6. Left Shoulders (LT / LB / L3)
         val leftShoulderW = (118f * controlScale).dp
-        val leftShoulderH = (76f * controlScale).dp
+        val leftShoulderH = (60f * controlScale).dp
         AnchoredControlContainer(
             controlId = VirtualGamepadControlId.LEFT_SHOULDERS,
             anchor = layout.anchorFor(VirtualGamepadControlId.LEFT_SHOULDERS),
@@ -468,7 +551,7 @@ fun VirtualGamepadOverlay(
 
         // 7. Right Shoulders (RT + optional Throttle Lock / RB / R3)
         val rightShoulderW = (if (cleanConfig.enableThrottleLockToggle) 144f else 118f).times(controlScale).dp
-        val rightShoulderH = (76f * controlScale).dp
+        val rightShoulderH = (60f * controlScale).dp
         AnchoredControlContainer(
             controlId = VirtualGamepadControlId.RIGHT_SHOULDERS,
             anchor = layout.anchorFor(VirtualGamepadControlId.RIGHT_SHOULDERS),
@@ -560,11 +643,17 @@ fun VirtualGamepadOverlay(
             )
         }
 
-        // 9. Compact Top-Center Status / Edit Strip
+        // 9. Minimalist Top-Center Collapsible Handle / Quick Strip
         TopGamepadStatusStrip(
             glyphStyle = cleanConfig.glyphStyle,
+            opacity = cleanConfig.opacity,
             editMode = editMode,
             throttleLocked = visualState.throttleLocked,
+            onStepOpacity = { delta ->
+                VelaHaptics.tick(composeView)
+                val nextOpacity = stepVirtualGamepadOpacity(latestConfig.opacity, delta)
+                onConfigChange(latestConfig.copy(opacity = nextOpacity).sanitized())
+            },
             onUnlockThrottle = {
                 if (latestConfig.hapticOnPress) VelaHaptics.confirm(composeView)
                 dispatchFrame(engine.setThrottleLocked(false))
@@ -584,7 +673,7 @@ fun VirtualGamepadOverlay(
             },
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 8.dp)
+                .padding(top = 6.dp)
         )
 
         // 10. Edit Mode Inline Compact Control Bar
@@ -595,7 +684,7 @@ fun VirtualGamepadOverlay(
             modifier = Modifier
                 .align(if (isLandscape) Alignment.BottomCenter else Alignment.TopCenter)
                 .padding(
-                    top = if (isLandscape) 0.dp else 52.dp,
+                    top = if (isLandscape) 0.dp else 48.dp,
                     bottom = if (isLandscape) 12.dp else 0.dp,
                     start = 12.dp,
                     end = 12.dp
@@ -861,10 +950,14 @@ private fun VirtualThumbstickControl(
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val baseCenter = Offset(
-                x = this.size.width * 0.5f + if (isActive) anchorShiftX * 0.35f else 0f,
-                y = this.size.height * 0.5f + if (isActive) anchorShiftY * 0.35f else 0f
+            val (baseCenterX, baseCenterY) = computeThumbstickVisualBaseCenter(
+                centerX = this.size.width * 0.5f,
+                centerY = this.size.height * 0.5f,
+                isActive = isActive,
+                anchorShiftX = anchorShiftX,
+                anchorShiftY = anchorShiftY
             )
+            val baseCenter = Offset(x = baseCenterX, y = baseCenterY)
             val outerRadius = this.size.minDimension * 0.44f
             val puckRadius = this.size.minDimension * 0.19f
             val maxPuckTravel = outerRadius - puckRadius * 0.85f
@@ -1190,7 +1283,7 @@ private fun LeftShoulderCluster(
         modifier = Modifier
             .fillMaxSize()
             .alpha(opacity),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         GamepadRawPill(
             label = glyphStyle.leftTriggerLabel,
@@ -1206,7 +1299,7 @@ private fun LeftShoulderCluster(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             GamepadRawPill(
                 label = glyphStyle.leftBumperLabel,
@@ -1252,13 +1345,13 @@ private fun RightShoulderCluster(
         modifier = Modifier
             .fillMaxSize()
             .alpha(opacity),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             if (showThrottleLockToggle) {
                 ThrottleLockPill(
@@ -1287,7 +1380,7 @@ private fun RightShoulderCluster(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             GamepadRawPill(
                 label = "R3",
@@ -1494,14 +1587,109 @@ private fun ThrottleLockPill(
 @Composable
 private fun TopGamepadStatusStrip(
     glyphStyle: VirtualGamepadGlyphStyle,
+    opacity: Float,
     editMode: Boolean,
     throttleLocked: Boolean,
+    onStepOpacity: (Float) -> Unit,
     onUnlockThrottle: () -> Unit,
     onToggleEditMode: () -> Unit,
     onOpenSettings: () -> Unit,
     onCloseOverlay: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var requestedExpanded by remember { mutableStateOf(false) }
+    var idleDimmed by remember { mutableStateOf(false) }
+    var interactionSeq by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(editMode) {
+        if (editMode) {
+            requestedExpanded = false
+            idleDimmed = false
+        }
+    }
+
+    LaunchedEffect(editMode, requestedExpanded, interactionSeq) {
+        if (editMode) {
+            idleDimmed = false
+            return@LaunchedEffect
+        }
+        idleDimmed = false
+        if (requestedExpanded) {
+            delay(TOP_STRIP_AUTO_COLLAPSE_MS)
+            val next = nextTopStripStateOnIdleTimeout(editMode = false, currentlyExpanded = true)
+            requestedExpanded = next.expanded
+            idleDimmed = next.dimmed
+        } else {
+            delay(TOP_STRIP_IDLE_DIM_MS)
+            val next = nextTopStripStateOnIdleTimeout(editMode = false, currentlyExpanded = false)
+            requestedExpanded = next.expanded
+            idleDimmed = next.dimmed
+        }
+    }
+
+    val stripState = resolveTopGamepadStripState(
+        editMode = editMode,
+        requestedExpanded = requestedExpanded,
+        idleDimmed = idleDimmed
+    )
+    val animatedAlpha by animateFloatAsState(
+        targetValue = topGamepadStripAlpha(stripState),
+        animationSpec = tween(durationMillis = 220),
+        label = "TopGamepadStripAlpha"
+    )
+
+    if (!stripState.expanded) {
+        Surface(
+            color = VelaColors.GlassPill,
+            shape = CircleShape,
+            border = BorderStroke(
+                width = 0.75.dp,
+                color = if (throttleLocked) VelaColors.WarningAmber.copy(alpha = 0.8f) else VelaColors.HairlineStrong
+            ),
+            modifier = modifier
+                .alpha(animatedAlpha)
+                .height(TOP_STRIP_COLLAPSED_HEIGHT_DP.dp)
+                .clip(CircleShape)
+                .clickable {
+                    requestedExpanded = true
+                    idleDimmed = false
+                    interactionSeq++
+                }
+                .semantics { contentDescription = "展开虚拟手柄快捷栏" }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (throttleLocked) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .background(VelaColors.WarningAmber, CircleShape)
+                    )
+                    Text(
+                        text = "${glyphStyle.rightTriggerLabel} LOCK",
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = VelaColors.WarningAmber,
+                        maxLines = 1
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .width(26.dp)
+                            .height(3.dp)
+                            .background(VelaColors.TextSecondary, CircleShape)
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    val opacityPct = (VirtualGamepadConfig.sanitizeOpacity(opacity) * 100f).roundToInt()
+
     Surface(
         color = VelaColors.GlassPill,
         shape = CircleShape,
@@ -1509,12 +1697,12 @@ private fun TopGamepadStatusStrip(
             width = 1.dp,
             color = if (editMode) VelaColors.AccentCyan.copy(alpha = 0.8f) else VelaColors.HairlineStrong
         ),
-        modifier = modifier
+        modifier = modifier.alpha(animatedAlpha)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             if (throttleLocked) {
                 Surface(
@@ -1523,15 +1711,75 @@ private fun TopGamepadStatusStrip(
                     border = BorderStroke(1.dp, VelaColors.WarningAmber),
                     modifier = Modifier
                         .clip(CircleShape)
-                        .clickable { onUnlockThrottle() }
+                        .clickable {
+                            interactionSeq++
+                            onUnlockThrottle()
+                        }
                 ) {
                     Text(
                         text = "${glyphStyle.rightTriggerLabel} LOCK",
-                        fontSize = 10.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         color = VelaColors.WarningAmber,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                     )
+                }
+            }
+
+            // Quick inline opacity stepper (- / pct% / +)
+            Surface(
+                color = VelaColors.ElevatedSurface,
+                shape = CircleShape,
+                border = BorderStroke(0.75.dp, VelaColors.Hairline)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.padding(horizontal = 2.dp, vertical = 1.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                interactionSeq++
+                                onStepOpacity(-TOP_STRIP_OPACITY_STEP)
+                            }
+                            .semantics { contentDescription = "降低透明度" },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "−",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = VelaColors.TextPrimary
+                        )
+                    }
+                    Text(
+                        text = "$opacityPct%",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = VelaColors.AccentCyan,
+                        modifier = Modifier.padding(horizontal = 2.dp)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                interactionSeq++
+                                onStepOpacity(TOP_STRIP_OPACITY_STEP)
+                            }
+                            .semantics { contentDescription = "提高透明度" },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "+",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = VelaColors.TextPrimary
+                        )
+                    }
                 }
             }
 
@@ -1544,36 +1792,42 @@ private fun TopGamepadStatusStrip(
                 ),
                 modifier = Modifier
                     .clip(CircleShape)
-                    .clickable { onToggleEditMode() }
+                    .clickable {
+                        interactionSeq++
+                        onToggleEditMode()
+                    }
             ) {
                 Text(
                     text = if (editMode) "完成布局" else "编辑布局",
-                    fontSize = 11.sp,
+                    fontSize = 10.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (editMode) VelaColors.OnAccent else VelaColors.TextPrimary,
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                 )
             }
 
             Box(
                 modifier = Modifier
-                    .size(26.dp)
+                    .size(24.dp)
                     .clip(CircleShape)
                     .background(VelaColors.ElevatedSurface)
-                    .clickable { onOpenSettings() },
+                    .clickable {
+                        requestedExpanded = false
+                        onOpenSettings()
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = VelaIcons.Settings,
                     contentDescription = "手柄设置",
                     tint = VelaColors.TextPrimary,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(13.dp)
                 )
             }
 
             Box(
                 modifier = Modifier
-                    .size(26.dp)
+                    .size(24.dp)
                     .clip(CircleShape)
                     .background(VelaColors.ElevatedSurface)
                     .clickable { onCloseOverlay() },
@@ -1583,7 +1837,7 @@ private fun TopGamepadStatusStrip(
                     imageVector = VelaIcons.CloseX,
                     contentDescription = "关闭虚拟手柄",
                     tint = VelaColors.TextPrimary,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(13.dp)
                 )
             }
         }
@@ -1632,14 +1886,14 @@ private fun GamepadEditModeBar(
                 )
 
                 EditModeOptionPill(
-                    label = "滑屏视角",
-                    selected = config.rightZoneMode == VirtualRightZoneMode.SWIPE_LOOK,
-                    onClick = { onConfigChange(config.copy(rightZoneMode = VirtualRightZoneMode.SWIPE_LOOK)) }
-                )
-                EditModeOptionPill(
                     label = "双摇杆",
                     selected = config.rightZoneMode == VirtualRightZoneMode.TWIN_STICK,
                     onClick = { onConfigChange(config.copy(rightZoneMode = VirtualRightZoneMode.TWIN_STICK)) }
+                )
+                EditModeOptionPill(
+                    label = "滑屏视角",
+                    selected = config.rightZoneMode == VirtualRightZoneMode.SWIPE_LOOK,
+                    onClick = { onConfigChange(config.copy(rightZoneMode = VirtualRightZoneMode.SWIPE_LOOK)) }
                 )
 
                 Box(modifier = Modifier.weight(1f))

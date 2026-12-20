@@ -47,6 +47,7 @@ import app.vela.android.input.HardwareGamepadConfig
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.session.ConnectedGamepadUiItem
 import app.vela.android.session.WindowsLockUnlockPolicy
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -209,20 +210,48 @@ internal fun snapRumbleIntensityStep(raw: Float): Float {
     return VelaAppPrefs.sanitizeGamepadRumbleIntensity(snapped)
 }
 
+internal fun snapVirtualOpacityStep(raw: Float): Float {
+    val snapped = (raw * 20f).roundToInt() / 20f
+    return VirtualGamepadConfig.sanitizeOpacity(snapped)
+}
+
+internal fun snapVirtualScaleStep(raw: Float): Float {
+    val snapped = (raw * 20f).roundToInt() / 20f
+    return VirtualGamepadConfig.sanitizeScale(snapped)
+}
+
+internal fun snapLookSensitivityStep(raw: Float): Float {
+    val snapped = (raw * 20f).roundToInt() / 20f
+    return VirtualGamepadConfig.sanitizeLookSensitivity(snapped)
+}
+
+fun virtualRightZoneModeLabel(mode: VirtualRightZoneMode): String = when (mode) {
+    VirtualRightZoneMode.TWIN_STICK -> "双摇杆 (Twin-Stick)"
+    VirtualRightZoneMode.SWIPE_LOOK -> "滑屏视角 (Swipe Look)"
+}
+
 internal fun isDefaultGamepadSettings(
     emulationMode: GamepadEmulationMode,
     stickDeadzone: Float,
     swapNintendoButtons: Boolean,
     rumbleEnabled: Boolean,
     rumbleIntensity: Float,
-    phoneRumbleFallback: Boolean
-): Boolean =
-    emulationMode == VelaAppPrefs.DEFAULT_GAMEPAD_EMULATION_MODE &&
+    phoneRumbleFallback: Boolean,
+    virtualGamepadConfig: VirtualGamepadConfig = VirtualGamepadConfig.DEFAULT
+): Boolean {
+    val cleanVpad = virtualGamepadConfig.sanitized()
+    return emulationMode == VelaAppPrefs.DEFAULT_GAMEPAD_EMULATION_MODE &&
         abs(stickDeadzone - VelaAppPrefs.DEFAULT_GAMEPAD_STICK_DEADZONE) < 0.001f &&
         swapNintendoButtons == VelaAppPrefs.DEFAULT_GAMEPAD_SWAP_NINTENDO_BUTTONS &&
         rumbleEnabled == VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_ENABLED &&
         abs(rumbleIntensity - VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_INTENSITY) < 0.001f &&
-        phoneRumbleFallback == VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK
+        phoneRumbleFallback == VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK &&
+        cleanVpad.rightZoneMode == VirtualGamepadConfig.DEFAULT.rightZoneMode &&
+        abs(cleanVpad.opacity - VirtualGamepadConfig.DEFAULT_OPACITY) < 0.001f &&
+        abs(cleanVpad.scale - VirtualGamepadConfig.DEFAULT_SCALE) < 0.001f &&
+        abs(cleanVpad.lookSensitivity - VirtualGamepadConfig.DEFAULT_LOOK_SENSITIVITY) < 0.001f &&
+        cleanVpad.showDpad == VirtualGamepadConfig.DEFAULT.showDpad
+}
 
 /**
  * In-session OLED Liquid Glass Gamepad & Rumble Settings sheet (hosted inside [ImmersiveOledSheet]).
@@ -250,9 +279,14 @@ fun GamepadSettingsSheetContent(
     onRumbleEnabledChange: (Boolean) -> Unit,
     onRumbleIntensityChange: (Float) -> Unit,
     onPhoneRumbleFallbackChange: (Boolean) -> Unit,
-    onResetDefaults: () -> Unit
+    onResetDefaults: () -> Unit,
+    virtualGamepadConfig: VirtualGamepadConfig = VirtualGamepadConfig.DEFAULT,
+    onVirtualGamepadConfigChange: (VirtualGamepadConfig) -> Unit = {}
 ) {
     val composeView = LocalView.current
+    val cleanVpadConfig = remember(virtualGamepadConfig) {
+        virtualGamepadConfig.sanitized()
+    }
     val cleanDeadzone = remember(stickDeadzone) {
         VelaAppPrefs.sanitizeGamepadStickDeadzone(stickDeadzone)
     }
@@ -272,7 +306,8 @@ fun GamepadSettingsSheetContent(
         swapNintendoButtons,
         rumbleEnabled,
         cleanIntensity,
-        phoneRumbleFallback
+        phoneRumbleFallback,
+        cleanVpadConfig
     ) {
         isDefaultGamepadSettings(
             emulationMode = emulationMode,
@@ -280,7 +315,8 @@ fun GamepadSettingsSheetContent(
             swapNintendoButtons = swapNintendoButtons,
             rumbleEnabled = rumbleEnabled,
             rumbleIntensity = cleanIntensity,
-            phoneRumbleFallback = phoneRumbleFallback
+            phoneRumbleFallback = phoneRumbleFallback,
+            virtualGamepadConfig = cleanVpadConfig
         )
     }
 
@@ -558,6 +594,138 @@ fun GamepadSettingsSheetContent(
                             .padding(vertical = 9.dp)
                     )
                 }
+            }
+        }
+
+        // 2b. Virtual Gamepad Appearance & Control Settings
+        Surface(
+            color = VelaColors.CardSurface,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, VelaColors.Hairline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "虚拟手柄外观与操控",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = VelaColors.TextPrimary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(
+                        VirtualRightZoneMode.TWIN_STICK,
+                        VirtualRightZoneMode.SWIPE_LOOK
+                    ).forEach { mode ->
+                        val selected = cleanVpadConfig.rightZoneMode == mode
+                        Surface(
+                            color = if (selected) VelaColors.AccentSoft else VelaColors.ElevatedSurface,
+                            shape = RoundedCornerShape(11.dp),
+                            border = BorderStroke(
+                                width = if (selected) 1.25.dp else 1.dp,
+                                color = if (selected) {
+                                    VelaColors.AccentCyan.copy(alpha = 0.72f)
+                                } else {
+                                    VelaColors.Hairline
+                                }
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(11.dp))
+                                .clickable {
+                                    if (!selected) {
+                                        VelaHaptics.tick(composeView)
+                                        onVirtualGamepadConfigChange(
+                                            cleanVpadConfig.copy(rightZoneMode = mode).sanitized()
+                                        )
+                                    }
+                                }
+                        ) {
+                            Text(
+                                text = virtualRightZoneModeLabel(mode),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) VelaColors.AccentCyan else VelaColors.TextSecondary,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 9.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "双摇杆：按住右摇杆持续旋转视角；滑屏视角：在右侧空白区域滑动控制视角。",
+                    fontSize = 11.sp,
+                    color = VelaColors.TextSecondary
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(0.75.dp)
+                        .background(VelaColors.Divider)
+                )
+                GamepadSliderRow(
+                    label = "按键透明度 / Opacity",
+                    valueText = "${(cleanVpadConfig.opacity * 100f).roundToInt()}%",
+                    value = cleanVpadConfig.opacity,
+                    valueRange = VirtualGamepadConfig.MIN_OPACITY..VirtualGamepadConfig.MAX_OPACITY,
+                    steps = 17,
+                    enabled = true,
+                    onValueChange = { next ->
+                        onVirtualGamepadConfigChange(
+                            cleanVpadConfig.copy(opacity = snapVirtualOpacityStep(next)).sanitized()
+                        )
+                    }
+                )
+                GamepadSliderRow(
+                    label = "按键缩放 / Scale",
+                    valueText = String.format(Locale.US, "%.2fx", cleanVpadConfig.scale),
+                    value = cleanVpadConfig.scale,
+                    valueRange = VirtualGamepadConfig.MIN_SCALE..VirtualGamepadConfig.MAX_SCALE,
+                    steps = 11,
+                    enabled = true,
+                    onValueChange = { next ->
+                        onVirtualGamepadConfigChange(
+                            cleanVpadConfig.copy(scale = snapVirtualScaleStep(next)).sanitized()
+                        )
+                    }
+                )
+                GamepadSliderRow(
+                    label = "右摇杆 / 视角灵敏度",
+                    valueText = String.format(Locale.US, "%.2fx", cleanVpadConfig.lookSensitivity),
+                    value = cleanVpadConfig.lookSensitivity,
+                    valueRange = VirtualGamepadConfig.MIN_LOOK_SENSITIVITY..VirtualGamepadConfig.MAX_LOOK_SENSITIVITY,
+                    steps = 29,
+                    enabled = true,
+                    onValueChange = { next ->
+                        onVirtualGamepadConfigChange(
+                            cleanVpadConfig.copy(lookSensitivity = snapLookSensitivityStep(next)).sanitized()
+                        )
+                    }
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(0.75.dp)
+                        .background(VelaColors.Divider)
+                )
+                GamepadSwitchRow(
+                    label = "显示十字键 / D-Pad",
+                    subtitle = "关闭后可为左摇杆释放更大操作空间",
+                    checked = cleanVpadConfig.showDpad,
+                    onCheckedChange = { enabled ->
+                        VelaHaptics.tick(composeView)
+                        onVirtualGamepadConfigChange(
+                            cleanVpadConfig.copy(showDpad = enabled).sanitized()
+                        )
+                    }
+                )
             }
         }
 

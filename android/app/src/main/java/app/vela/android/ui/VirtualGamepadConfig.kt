@@ -97,7 +97,7 @@ enum class VirtualRightZoneMode {
     companion object {
         fun fromNameOrDefault(
             name: String?,
-            default: VirtualRightZoneMode = SWIPE_LOOK
+            default: VirtualRightZoneMode = TWIN_STICK
         ): VirtualRightZoneMode =
             entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: default
     }
@@ -202,12 +202,12 @@ data class VirtualGamepadLayout(
     companion object {
         fun defaultLandscape(): VirtualGamepadLayout = VirtualGamepadLayout(
             mapOf(
-                VirtualGamepadControlId.LEFT_SHOULDERS to NormalizedAnchor.clamped(0.13f, 0.17f),
-                VirtualGamepadControlId.RIGHT_SHOULDERS to NormalizedAnchor.clamped(0.87f, 0.17f),
+                VirtualGamepadControlId.LEFT_SHOULDERS to NormalizedAnchor.clamped(0.13f, 0.15f),
+                VirtualGamepadControlId.RIGHT_SHOULDERS to NormalizedAnchor.clamped(0.87f, 0.15f),
                 VirtualGamepadControlId.LEFT_STICK to NormalizedAnchor.clamped(0.14f, 0.68f),
                 VirtualGamepadControlId.DPAD to NormalizedAnchor.clamped(0.29f, 0.79f),
-                VirtualGamepadControlId.FACE_CLUSTER to NormalizedAnchor.clamped(0.86f, 0.64f),
-                VirtualGamepadControlId.RIGHT_STICK to NormalizedAnchor.clamped(0.71f, 0.79f),
+                VirtualGamepadControlId.FACE_CLUSTER to NormalizedAnchor.clamped(0.88f, 0.55f),
+                VirtualGamepadControlId.RIGHT_STICK to NormalizedAnchor.clamped(0.74f, 0.72f),
                 VirtualGamepadControlId.CENTER_BAR to NormalizedAnchor.clamped(0.50f, 0.89f)
             )
         )
@@ -258,7 +258,7 @@ data class VirtualGamepadLayout(
  */
 data class VirtualGamepadConfig(
     val glyphStyle: VirtualGamepadGlyphStyle = VirtualGamepadGlyphStyle.XBOX,
-    val rightZoneMode: VirtualRightZoneMode = VirtualRightZoneMode.SWIPE_LOOK,
+    val rightZoneMode: VirtualRightZoneMode = VirtualRightZoneMode.TWIN_STICK,
     val opacity: Float = DEFAULT_OPACITY,
     val scale: Float = DEFAULT_SCALE,
     val lookSensitivity: Float = DEFAULT_LOOK_SENSITIVITY,
@@ -324,9 +324,9 @@ data class VirtualGamepadConfig(
     fun toJsonString(): String = toJson().toString()
 
     companion object {
-        const val MIN_OPACITY = 0.25f
-        const val MAX_OPACITY = 0.95f
-        const val DEFAULT_OPACITY = 0.62f
+        const val MIN_OPACITY = 0.10f
+        const val MAX_OPACITY = 1.00f
+        const val DEFAULT_OPACITY = 0.50f
 
         const val MIN_SCALE = 0.75f
         const val MAX_SCALE = 1.35f
