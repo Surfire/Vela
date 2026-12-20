@@ -579,6 +579,21 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         return next
     }
 
+    fun setRelativeMouseForced(forced: Boolean) {
+        _state.update {
+            if (it.relativeMouseForced == forced) it else it.copy(relativeMouseForced = forced)
+        }
+    }
+
+    fun toggleRelativeMouseForced(): Boolean {
+        var next = false
+        _state.update {
+            next = !it.relativeMouseForced
+            it.copy(relativeMouseForced = next)
+        }
+        return next
+    }
+
     fun setOrientationMode(mode: SessionOrientationMode): SessionOrientationMode {
         _state.update {
             it.copy(

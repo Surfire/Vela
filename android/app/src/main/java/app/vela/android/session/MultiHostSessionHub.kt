@@ -6,6 +6,7 @@ import app.vela.android.prefs.SavedVelaHost
 import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.ReconnectBackoff
 import app.vela.android.transport.VelaNativeClient
+import app.vela.android.video.RemoteDisplayGeometryState
 
 /**
  * Immutable snapshot of the client's desired virtual-display orientation and pixel dimensions.
@@ -170,8 +171,12 @@ class HostSessionSlot<S : Any>(
     @Volatile
     var supportsV06Controls: Boolean = false
     @Volatile
+    var supportsDisplayGeometryV2: Boolean = false
+    @Volatile
     var virtualDisplaySupported: Boolean = true
     var displays: List<HostDisplayOption> = emptyList()
+    var displayGeometryV2: DisplayGeometryV2Payload? = null
+    val remoteDisplayGeometry: RemoteDisplayGeometryState = RemoteDisplayGeometryState()
     @Volatile
     var activeDisplayId: String = ""
     @Volatile
@@ -474,7 +479,10 @@ class MultiHostSessionHub<S : Any>(
             slot.hasFirstFrame = false
             slot.remoteLocked = false
             slot.supportsV06Controls = false
+            slot.supportsDisplayGeometryV2 = false
             slot.displays = emptyList()
+            slot.displayGeometryV2 = null
+            slot.remoteDisplayGeometry.reset()
             slot.activeDisplayId = ""
             slot.videoPausedByStandby = false
             slot.hostAudioSupported = false
@@ -731,6 +739,7 @@ class MultiHostSessionHub<S : Any>(
             slot.displays = payload.displays
             slot.activeDisplayId = payload.activeDisplayId
             slot.virtualDisplaySupported = payload.virtualSupported
+            slot.remoteDisplayGeometry.onHostDisplaysUpdate(payload, slot.displayGeometryV2)
 
             targetToAutoSwitch = if (slot.helloAcked && !slot.preferredDisplayTargetApplied) {
                 slot.preferredDisplayTargetApplied = true
@@ -773,6 +782,26 @@ class MultiHostSessionHub<S : Any>(
             autoSwitchedTarget = autoSwitched,
             pausedForStandby = pausedForStandby
         )
+    }
+
+    /**
+     * Records an authoritative `ControlMessage::DisplayGeometryV2` snapshot on [hostId] and updates
+     * its derived physical + DPI logical pointer dimensions independently of ABR video scaling.
+     */
+    fun onDisplayGeometryV2(
+        hostId: String,
+        payload: DisplayGeometryV2Payload
+    ): Boolean {
+        synchronized(hubLock) {
+            val slot = slots[hostId] ?: return false
+            slot.supportsDisplayGeometryV2 = true
+            slot.displayGeometryV2 = payload
+            val updated = slot.remoteDisplayGeometry.onDisplayGeometryV2(payload, slot.activeDisplayId)
+            if (updated && slot.activeDisplayId.isBlank() && slot.remoteDisplayGeometry.activeDisplayId.isNotBlank()) {
+                slot.activeDisplayId = slot.remoteDisplayGeometry.activeDisplayId
+            }
+            return updated
+        }
     }
 
     /**
@@ -1226,8 +1255,11 @@ class MultiHostSessionHub<S : Any>(
             slot.hasFirstFrame = false
             slot.remoteLocked = false
             slot.supportsV06Controls = false
+            slot.supportsDisplayGeometryV2 = false
             slot.connectedAddr = ""
             slot.displays = emptyList()
+            slot.displayGeometryV2 = null
+            slot.remoteDisplayGeometry.reset()
             slot.activeDisplayId = ""
             slot.videoPausedByStandby = false
             slot.hostAudioSupported = false

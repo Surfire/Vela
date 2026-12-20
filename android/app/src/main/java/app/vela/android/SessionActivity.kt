@@ -1365,6 +1365,16 @@ class SessionActivity : FragmentActivity() {
     private var remoteVideoHeight: Int = 0
     @Volatile
     private var remoteVideoScale: Int = 1
+    @Volatile
+    private var remotePhysicalWidth: Int = 0
+    @Volatile
+    private var remotePhysicalHeight: Int = 0
+    @Volatile
+    private var remoteDpiPercent: Int = 100
+    @Volatile
+    private var remoteLogicalWidth: Float = 0f
+    @Volatile
+    private var remoteLogicalHeight: Float = 0f
     private var pendingSwitchVideoSize: Pair<Int, Int>? = null
     private var pendingSwitchVideoScale: Int? = null
     @Volatile
@@ -3114,6 +3124,7 @@ class SessionActivity : FragmentActivity() {
         remoteVideoWidth = slot.remoteVideoWidth
         remoteVideoHeight = slot.remoteVideoHeight
         remoteVideoScale = slot.remoteScale.coerceIn(1, 4)
+        syncActiveRemoteDisplayGeometry(slot)
         pendingSwitchVideoSize = null
         pendingSwitchVideoScale = null
         localPointerInputSeq = 0
@@ -5910,11 +5921,47 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
+    private fun syncActiveRemoteDisplayGeometry(slot: HostSessionSlot<Surface>?) {
+        val geom = slot?.remoteDisplayGeometry
+        if (geom != null && geom.hasGeometry) {
+            remotePhysicalWidth = geom.physicalWidth
+            remotePhysicalHeight = geom.physicalHeight
+            remoteDpiPercent = geom.dpiPercent
+            remoteLogicalWidth = geom.logicalWidth
+            remoteLogicalHeight = geom.logicalHeight
+        } else {
+            remotePhysicalWidth = 0
+            remotePhysicalHeight = 0
+            remoteDpiPercent = 100
+            remoteLogicalWidth = 0f
+            remoteLogicalHeight = 0f
+        }
+    }
+
+    private fun applyRelativeMouseForced(enabled: Boolean, showFeedback: Boolean = true) {
+        if (enabled && sessionStore.current.directTouchMode) {
+            sessionStore.toggleDirectTouchMode()
+        }
+        sessionStore.setRelativeMouseForced(enabled)
+        videoCursorOverlay?.setRelativeMouseForced(enabled)
+        if (showFeedback) {
+            showToast(
+                if (enabled) "已开启相对鼠标 (FPS)" else "已恢复自动鼠标模式",
+                1500L
+            )
+        }
+    }
+
     private fun dispatchCoalescedInput(ev: CoalescedInputEvent) {
         markRemoteInputActivity()
         when (ev) {
             is CoalescedInputEvent.PointerMove -> client.sendFastPointerMove(ev.xNorm, ev.yNorm, ev.inputSeq)
-            is CoalescedInputEvent.PointerDelta -> client.sendFastPointerDelta(ev.dx, ev.dy, ev.inputSeq)
+            is CoalescedInputEvent.PointerDelta -> client.sendFastPointerDelta(
+                dx = ev.dx,
+                dy = ev.dy,
+                inputSeq = ev.inputSeq,
+                rawRelative = ev.rawRelative
+            )
             is CoalescedInputEvent.Scroll -> client.sendFastScroll(ev.xNorm, ev.yNorm, ev.dx, ev.dy, ev.phase)
             is CoalescedInputEvent.Stylus -> client.sendFastStylus(
                 ev.xNorm,
@@ -6868,6 +6915,9 @@ class SessionActivity : FragmentActivity() {
             },
             onToggleDirectTouch = {
                 val next = sessionStore.toggleDirectTouchMode()
+                if (next && sessionStore.current.relativeMouseForced) {
+                    applyRelativeMouseForced(false, showFeedback = false)
+                }
                 showToast(if (next) "直触模式" else "触控板模式", 1400L)
             },
             onShowKeyboard = {
@@ -7054,6 +7104,9 @@ class SessionActivity : FragmentActivity() {
                         sendCurrentClientCapabilities()
                     }
                     showToast(if (enabled) "已开启本地低延迟光标" else "已关闭本地低延迟光标", 1400L)
+                },
+                onToggleRelativeMouseForced = { enabled ->
+                    applyRelativeMouseForced(enabled)
                 },
                 onToggleSwapCtrlCmd = { enabled ->
                     sessionStore.setSwapCtrlAndCmd(enabled)
@@ -7306,7 +7359,12 @@ class SessionActivity : FragmentActivity() {
                 },
                 onResetDefaults = {
                     updateTouchpadConfig(TouchpadTuningConfig.DEFAULT)
+                    applyRelativeMouseForced(false, showFeedback = false)
                     showToast("已恢复默认触控板与手势设置", 1600L)
+                },
+                relativeMouseForced = uiState.relativeMouseForced,
+                onToggleRelativeMouseForced = { enabled ->
+                    applyRelativeMouseForced(enabled)
                 }
             )
         }
@@ -7871,6 +7929,7 @@ class SessionActivity : FragmentActivity() {
             )
             applyRoundedCorners(this, cornerPx)
             setCursorEnabled(sessionStore.current.clientCursorEnabled)
+            setRelativeMouseForced(sessionStore.current.relativeMouseForced)
             onCursorPositionChanged = { x, y ->
                 trackedCursorXNorm = x
                 trackedCursorYNorm = y
@@ -8007,29 +8066,33 @@ class SessionActivity : FragmentActivity() {
         })
 
         val engine = TouchpadGestureEngine(
-            isDirectMode = { sessionStore.current.directTouchMode },
+            isDirectMode = { sessionStore.current.directTouchMode && !sessionStore.current.relativeMouseForced },
             getViewportRect = { activeVideoViewport(root) },
             onMoveDelta = { dx, dy ->
                 val seq = nextPointerInputSeq()
+                val snap = sessionStore.current
+                val rawRelative = snap.relativeMouseForced
                 val vp = activeVideoViewport(root)
                 if (vp.isValid) {
                     val (dnx, dny) = RemotePointerDeltaSpace.computeNormalizedDelta(
                         dx = dx,
                         dy = dy,
-                        hostOs = sessionStore.current.hostOs,
+                        hostOs = snap.hostOs,
                         remoteWidth = remoteVideoWidth,
                         remoteHeight = remoteVideoHeight,
                         remoteScale = remoteVideoScale,
                         viewportWidth = vp.width,
-                        viewportHeight = vp.height
+                        viewportHeight = vp.height,
+                        remoteLogicalWidth = remoteLogicalWidth,
+                        remoteLogicalHeight = remoteLogicalHeight
                     )
                     trackedCursorXNorm = (trackedCursorXNorm + dnx).coerceIn(0f, 1f)
                     trackedCursorYNorm = (trackedCursorYNorm + dny).coerceIn(0f, 1f)
                     videoCursorOverlay?.applyLocalDelta(dnx, dny, seq)
                 }
-                inputDispatcher?.enqueuePointerDelta(dx, dy, seq) ?: run {
+                inputDispatcher?.enqueuePointerDelta(dx, dy, seq, rawRelative) ?: run {
                     markRemoteInputActivity()
-                    client.sendFastPointerDelta(dx, dy, seq)
+                    client.sendFastPointerDelta(dx, dy, seq, rawRelative)
                 }
             },
             onMoveAbsolute = { x, y ->
@@ -8277,29 +8340,32 @@ class SessionActivity : FragmentActivity() {
         val viewport = activeVideoViewport(root)
         when (ev.actionMasked) {
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
-                val dx = ev.x
-                val dy = ev.y
+                val (dx, dy) = HardwareInputMapper.sumCapturedPointerRelativeDelta(ev)
                 if (dx != 0f || dy != 0f) {
                     val seq = nextPointerInputSeq()
+                    val snap = sessionStore.current
+                    val rawRelative = snap.relativeMouseForced
                     if (viewport.isValid) {
                         val (dnx, dny) = RemotePointerDeltaSpace.computeNormalizedDelta(
                             dx = dx,
                             dy = dy,
-                            hostOs = sessionStore.current.hostOs,
+                            hostOs = snap.hostOs,
                             remoteWidth = remoteVideoWidth,
                             remoteHeight = remoteVideoHeight,
                             remoteScale = remoteVideoScale,
                             viewportWidth = viewport.width,
-                            viewportHeight = viewport.height
+                            viewportHeight = viewport.height,
+                            remoteLogicalWidth = remoteLogicalWidth,
+                            remoteLogicalHeight = remoteLogicalHeight
                         )
                         trackedCursorXNorm = (trackedCursorXNorm + dnx).coerceIn(0f, 1f)
                         trackedCursorYNorm = (trackedCursorYNorm + dny).coerceIn(0f, 1f)
                         lastFocusYNorm = trackedCursorYNorm
                         videoCursorOverlay?.applyLocalDelta(dnx, dny, seq)
                     }
-                    inputDispatcher?.enqueuePointerDelta(dx, dy, seq) ?: run {
+                    inputDispatcher?.enqueuePointerDelta(dx, dy, seq, rawRelative) ?: run {
                         markRemoteInputActivity()
-                        client.sendFastPointerDelta(dx, dy, seq)
+                        client.sendFastPointerDelta(dx, dy, seq, rawRelative)
                     }
                 }
                 return true
@@ -8811,6 +8877,7 @@ class SessionActivity : FragmentActivity() {
             if (isActive) {
                 ndkFallbackLatchedForConnection = false
                 helloAckedForCurrentConn = false
+                syncActiveRemoteDisplayGeometry(null)
                 resetRemoteInputActivity()
                 cancelFirstFrameWatchdog()
                 clearSwitchTransitionPreview()
@@ -8903,6 +8970,7 @@ class SessionActivity : FragmentActivity() {
             if (isActive) {
                 ndkFallbackLatchedForConnection = false
                 helloAckedForCurrentConn = false
+                syncActiveRemoteDisplayGeometry(null)
                 resetRemoteInputActivity()
                 cancelFirstFrameWatchdog()
                 clearSwitchTransitionPreview()
@@ -9186,6 +9254,10 @@ class SessionActivity : FragmentActivity() {
                         }
                         slot.remoteScale = ackScale
                         sendCurrentClientCapabilities(slotClient)
+                        slotClient.sendProtocolExtensionCapabilities(
+                            supportsDesktopStateV2 = false,
+                            supportsDisplayGeometryV2 = true
+                        )
                         val snap = sessionStore.current
                         val colorMode = snap.videoColorMode
                         val targetRefreshHz = effectiveTargetRefreshHz()
@@ -9348,11 +9420,52 @@ class SessionActivity : FragmentActivity() {
                             }
                         }
                     }
+                    root.has("ProtocolExtensionCapabilities") -> {
+                        val o = root.getJSONObject("ProtocolExtensionCapabilities")
+                        val caps = SessionControlParser.parseProtocolExtensionCapabilities(o)
+                        slot.supportsDisplayGeometryV2 = caps.supportsDisplayGeometryV2
+                        VelaDiagnosticLog.i(
+                            "Display",
+                            "ProtocolExtensionCapabilities host=$hostId v=${caps.version} desktopV2=${caps.supportsDesktopStateV2} geometryV2=${caps.supportsDisplayGeometryV2}"
+                        )
+                    }
+                    root.has("DisplayGeometryV2") -> {
+                        val o = root.getJSONObject("DisplayGeometryV2")
+                        val payload = SessionControlParser.parseDisplayGeometryV2(o)
+                        val updated = sessionHub.onDisplayGeometryV2(hostId, payload)
+                        if (isActive) {
+                            syncActiveRemoteDisplayGeometry(slot)
+                        }
+                        if (updated) {
+                            val g = slot.remoteDisplayGeometry
+                            VelaDiagnosticLog.i(
+                                "Display",
+                                "DisplayGeometryV2 host=$hostId active=${g.activeDisplayId} phys=${g.physicalWidth}x${g.physicalHeight}@${g.dpiPercent}% logical=${g.logicalWidth}x${g.logicalHeight}"
+                            )
+                        }
+                    }
                     root.has("HostDisplaysUpdate") -> {
                         val o = root.getJSONObject("HostDisplaysUpdate")
                         val payload = SessionControlParser.parseHostDisplaysUpdate(o)
                         val prevActiveDisplayId = slot.activeDisplayId
+                        val prevPhysW = slot.remoteDisplayGeometry.physicalWidth
+                        val prevPhysH = slot.remoteDisplayGeometry.physicalHeight
                         val updateRes = sessionHub.onHostDisplaysUpdate(hostId, payload)
+                        if (isActive) {
+                            syncActiveRemoteDisplayGeometry(slot)
+                        }
+                        if (slot.supportsDisplayGeometryV2 &&
+                            (slot.activeDisplayId != prevActiveDisplayId ||
+                                slot.remoteDisplayGeometry.physicalWidth != prevPhysW ||
+                                slot.remoteDisplayGeometry.physicalHeight != prevPhysH)
+                        ) {
+                            // Request a fresh DisplayGeometryV2 snapshot whenever active display or
+                            // virtual display orientation changes so fractional DPI stays authoritative.
+                            slotClient.sendProtocolExtensionCapabilities(
+                                supportsDesktopStateV2 = false,
+                                supportsDisplayGeometryV2 = true
+                            )
+                        }
                         if (updateRes?.autoSwitchedTarget != null) {
                             android.util.Log.i(
                                 "Vela",

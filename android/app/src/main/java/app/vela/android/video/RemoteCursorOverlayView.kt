@@ -251,6 +251,22 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             val targetPx = TARGET_CURSOR_DP * safeDensity
             return (targetPx / maxDim).coerceIn(MIN_CURSOR_SCALE, MAX_CURSOR_SCALE)
         }
+
+        /**
+         * Returns `true` when a local relative pointer delta should keep or make the client cursor
+         * overlay visible. Suppresses ghost-cursor flashing whenever the host has explicitly hidden
+         * the OS cursor (`hasAuthoritativeHostState && !latestHostVisible`, e.g. 3D games / GTA) OR
+         * when manual `Relative Mouse (FPS)` override (`relativeMouseForced`) is active.
+         */
+        fun shouldShowCursorOnLocalDelta(
+            hasAuthoritativeHostState: Boolean,
+            latestHostVisible: Boolean,
+            relativeMouseForced: Boolean
+        ): Boolean {
+            if (relativeMouseForced) return false
+            if (hasAuthoritativeHostState && !latestHostVisible) return false
+            return true
+        }
     }
 
     private data class CachedCursorShape(
@@ -288,6 +304,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
     private val density = context.resources.displayMetrics.density
 
     private var overlayEnabled = true
+    private var relativeMouseForced = false
     private var cursorVisible = false
     private var cursorXNorm = 0.5f
     private var cursorYNorm = 0.5f
@@ -318,6 +335,12 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
     val currentYNorm: Float
         get() = cursorYNorm
 
+    val isCursorVisible: Boolean
+        get() = overlayEnabled && cursorVisible
+
+    val isRelativeMouseForced: Boolean
+        get() = relativeMouseForced
+
     /**
      * Updates the live measured transport RTT (milliseconds) so cursor reconciliation adapts its
      * prediction hold window cleanly across 2ms USB/LAN, 25ms 5G IPv6, and 325ms relay links.
@@ -345,13 +368,38 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
     }
 
     /**
+     * Toggles manual Relative Mouse (FPS) override: hides the local cursor overlay immediately when
+     * enabled so 3D camera panning never flashes a ghost desktop pointer, and restores the latest
+     * authoritative host visibility when disabled.
+     */
+    fun setRelativeMouseForced(forced: Boolean) {
+        if (relativeMouseForced == forced) return
+        relativeMouseForced = forced
+        if (forced) {
+            cursorVisible = false
+            cancelDeferredReconcile()
+        } else if (hasAuthoritativeHostState) {
+            cursorVisible = latestHostVisible
+        }
+        if (overlayEnabled) {
+            postInvalidateOnAnimation()
+        }
+    }
+
+    /**
      * Immediate zero-latency local prediction for trackpad relative deltas (normalized space).
      * Never warps to `(0.5, 0.5)` when the cursor was merely hidden by macOS typing while staying
-     * inside the display bounds (`hasKnownInBoundsPosition == true`).
+     * inside the display bounds (`hasKnownInBoundsPosition == true`), and never un-hides the
+     * cursor when the host explicitly hid it (`!latestHostVisible`) or `relativeMouseForced` is on.
      */
     fun applyLocalDelta(dxNorm: Float, dyNorm: Float, inputSeq: Int = 0) {
         if (!overlayEnabled) return
         if (!dxNorm.isFinite() || !dyNorm.isFinite()) return
+        val showCursor = shouldShowCursorOnLocalDelta(
+            hasAuthoritativeHostState = hasAuthoritativeHostState,
+            latestHostVisible = latestHostVisible,
+            relativeMouseForced = relativeMouseForced
+        )
         if (!cursorVisible && !hasKnownInBoundsPosition) {
             // Match macOS/Windows host behavior: only warp to display center when the cursor is
             // genuinely off-display or no in-bounds coordinate is known yet.
@@ -360,12 +408,14 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         }
         cursorXNorm = (cursorXNorm + dxNorm).coerceIn(0f, 1f)
         cursorYNorm = (cursorYNorm + dyNorm).coerceIn(0f, 1f)
-        cursorVisible = true
+        cursorVisible = if (showCursor) true else false
         hasKnownInBoundsPosition = true
         lastLocalInputSeq = inputSeq and 0xFFFF
         lastLocalPredictionMs = SystemClock.uptimeMillis()
-        onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
-        if (hasAuthoritativeHostState) {
+        if (cursorVisible) {
+            onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
+        }
+        if (hasAuthoritativeHostState && !relativeMouseForced) {
             scheduleDeferredReconcile(
                 computeEffectiveHoldMs(
                     liveRttMs = liveTransportRttMs,
@@ -389,12 +439,14 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         if (!xNorm.isFinite() || !yNorm.isFinite()) return
         cursorXNorm = xNorm.coerceIn(0f, 1f)
         cursorYNorm = yNorm.coerceIn(0f, 1f)
-        cursorVisible = true
+        cursorVisible = !relativeMouseForced
         hasKnownInBoundsPosition = true
         lastLocalInputSeq = inputSeq and 0xFFFF
         lastLocalPredictionMs = SystemClock.uptimeMillis()
-        onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
-        if (hasAuthoritativeHostState) {
+        if (cursorVisible) {
+            onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
+        }
+        if (hasAuthoritativeHostState && !relativeMouseForced) {
             scheduleDeferredReconcile(
                 computeEffectiveHoldMs(
                     liveRttMs = liveTransportRttMs,
@@ -498,11 +550,11 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         )
         cursorXNorm = step.xNorm
         cursorYNorm = step.yNorm
-        cursorVisible = step.visible
+        cursorVisible = if (relativeMouseForced) false else step.visible
         if (cursorVisible || effectiveInBounds) {
             onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
         }
-        if (step.nextDelayMs > 0L) {
+        if (!relativeMouseForced && step.nextDelayMs > 0L) {
             scheduleDeferredReconcile(step.nextDelayMs)
         } else {
             cancelDeferredReconcile()
@@ -581,11 +633,11 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         )
         cursorXNorm = step.xNorm
         cursorYNorm = step.yNorm
-        cursorVisible = step.visible
+        cursorVisible = if (relativeMouseForced) false else step.visible
         if (cursorVisible) {
             onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
         }
-        if (step.nextDelayMs > 0L) {
+        if (!relativeMouseForced && step.nextDelayMs > 0L) {
             scheduleDeferredReconcile(step.nextDelayMs)
         }
         if (overlayEnabled) {

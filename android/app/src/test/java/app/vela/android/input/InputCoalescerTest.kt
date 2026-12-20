@@ -118,4 +118,21 @@ class InputCoalescerTest {
         coalescer.enqueuePointerDelta(3f, 4f, inputSeq = 21)
         assertEquals(listOf(CoalescedInputEvent.PointerDelta(5f, 5f, 21)), coalescer.drainPending())
     }
+
+    @Test
+    fun pointerDeltaCoalescerPreservesRawRelativeFlagAndSplitsAcrossModeTransitions() {
+        val coalescer = InputCoalescer()
+        coalescer.enqueuePointerDelta(4f, -2f, inputSeq = 1, rawRelative = false)
+        coalescer.enqueuePointerDelta(6f, -3f, inputSeq = 2, rawRelative = false)
+        coalescer.enqueuePointerDelta(12f, 8f, inputSeq = 3, rawRelative = true)
+        coalescer.enqueuePointerDelta(3f, -1f, inputSeq = 4, rawRelative = true)
+
+        assertEquals(
+            listOf(
+                CoalescedInputEvent.PointerDelta(dx = 10f, dy = -5f, inputSeq = 2, rawRelative = false),
+                CoalescedInputEvent.PointerDelta(dx = 15f, dy = 7f, inputSeq = 4, rawRelative = true)
+            ),
+            coalescer.drainPending()
+        )
+    }
 }

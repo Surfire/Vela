@@ -297,4 +297,40 @@ object HardwareInputMapper {
         val button = mapMouseActionButton(actionButton) ?: return null
         return CapturedPointerButtonAction(button = button, down = down)
     }
+
+    /**
+     * Sums all batched 125Hz–1000Hz relative hardware mouse deltas carried inside a Pointer-Captured
+     * `MotionEvent` (`0 until historySize` plus the latest sample). Under Android Pointer Capture
+     * (`InputDevice.SOURCE_MOUSE_RELATIVE`), each historical sample is an independent relative delta
+     * rather than an absolute position, so reading only `(ev.x, ev.y)` would drop 50%–90% of motion.
+     */
+    inline fun sumCapturedPointerRelativeDelta(
+        historySize: Int,
+        historicalX: (Int) -> Float,
+        historicalY: (Int) -> Float,
+        currentX: Float,
+        currentY: Float
+    ): Pair<Float, Float> {
+        var sumX = 0f
+        var sumY = 0f
+        val safeHistory = historySize.coerceAtLeast(0)
+        for (h in 0 until safeHistory) {
+            val hx = historicalX(h)
+            val hy = historicalY(h)
+            if (hx.isFinite()) sumX += hx
+            if (hy.isFinite()) sumY += hy
+        }
+        if (currentX.isFinite()) sumX += currentX
+        if (currentY.isFinite()) sumY += currentY
+        return sumX to sumY
+    }
+
+    fun sumCapturedPointerRelativeDelta(ev: MotionEvent): Pair<Float, Float> =
+        sumCapturedPointerRelativeDelta(
+            historySize = ev.historySize,
+            historicalX = { h -> ev.getHistoricalX(h) },
+            historicalY = { h -> ev.getHistoricalY(h) },
+            currentX = ev.x,
+            currentY = ev.y
+        )
 }

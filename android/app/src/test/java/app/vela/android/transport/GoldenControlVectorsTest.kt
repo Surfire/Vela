@@ -1060,4 +1060,123 @@ class GoldenControlVectorsTest {
 
         client.disconnect()
     }
+
+    @Test
+    fun protocolExtensionCapabilitiesAndDisplayGeometryV2MatchRustWireSchema() {
+        val bridge = CapturingBridge()
+        val client = VelaNativeClient(bridge)
+        assertTrue(client.connect(listOf("127.0.0.1:47890"), "", noopCallback))
+
+        // 1. Outbound ProtocolExtensionCapabilities (discriminant 63) JSON contract
+        assertTrue(
+            client.sendProtocolExtensionCapabilities(
+                version = 1,
+                supportsDesktopStateV2 = false,
+                supportsDisplayGeometryV2 = true
+            )
+        )
+        val capsRoot = JSONObject(bridge.lastJson)
+        assertEquals(listOf("ProtocolExtensionCapabilities"), capsRoot.keys().asSequence().toList())
+        val capsObj = capsRoot.getJSONObject("ProtocolExtensionCapabilities")
+        assertEquals(1, capsObj.getInt("version"))
+        assertFalse(capsObj.getBoolean("supports_desktop_state_v2"))
+        assertTrue(capsObj.getBoolean("supports_display_geometry_v2"))
+
+        val parsedCaps = SessionControlParser.parseProtocolExtensionCapabilities(capsObj)
+        assertEquals(1, parsedCaps.version)
+        assertFalse(parsedCaps.supportsDesktopStateV2)
+        assertTrue(parsedCaps.supportsDisplayGeometryV2)
+
+        // 2. Inbound DisplayGeometryV2 (discriminant 62) JSON contract matching core/vela-protocol/src/lib.rs
+        val rustDisplayGeometryJson = """
+            {
+              "DisplayGeometryV2": {
+                "displays": [
+                  {
+                    "epoch": 7,
+                    "stable_device_id": "ccd:0:1234:1",
+                    "display_id": "physical:\\\\.\\DISPLAY2",
+                    "desktop_epoch": 3,
+                    "monitor_rect_px": [-1920, 0, 1920, 1080],
+                    "work_area_px": [-1920, 0, 1920, 1040],
+                    "virtual_desktop_rect_px": [-1920, 0, 5760, 2160],
+                    "dpi_x": 144,
+                    "dpi_y": 144,
+                    "dpi_percent": 150,
+                    "rotation": 90,
+                    "capture_rect_px": [-1920, 0, 1920, 1080],
+                    "encoded_width": 1920,
+                    "encoded_height": 1080,
+                    "content_viewport_px": [0, 0, 1920, 1080],
+                    "is_primary": false,
+                    "is_virtual": false
+                  },
+                  {
+                    "epoch": 8,
+                    "stable_device_id": "vdd:mtt:5",
+                    "display_id": "virtual",
+                    "desktop_epoch": 3,
+                    "monitor_rect_px": [3840, 2160, 2600, 1200],
+                    "work_area_px": [3840, 2160, 2600, 1200],
+                    "virtual_desktop_rect_px": [-1920, 0, 6440, 3360],
+                    "dpi_x": 192,
+                    "dpi_y": 192,
+                    "dpi_percent": 200,
+                    "rotation": 0,
+                    "capture_rect_px": [3840, 2160, 2600, 1200],
+                    "encoded_width": 1600,
+                    "encoded_height": 738,
+                    "content_viewport_px": [0, 0, 1600, 738],
+                    "is_primary": false,
+                    "is_virtual": true
+                  }
+                ],
+                "active_stable_device_id": "vdd:mtt:5",
+                "target_reselect_required": false
+              }
+            }
+        """.trimIndent()
+
+        val geomObj = JSONObject(rustDisplayGeometryJson).getJSONObject("DisplayGeometryV2")
+        val parsedGeom = SessionControlParser.parseDisplayGeometryV2(geomObj)
+        assertEquals(2, parsedGeom.displays.size)
+        assertEquals("vdd:mtt:5", parsedGeom.activeStableDeviceId)
+        assertFalse(parsedGeom.targetReselectRequired)
+
+        val d0 = parsedGeom.displays[0]
+        assertEquals(7L, d0.epoch)
+        assertEquals("ccd:0:1234:1", d0.stableDeviceId)
+        assertEquals("physical:\\\\.\\DISPLAY2", d0.displayId)
+        assertEquals(-1920, d0.monitorRectPx.left)
+        assertEquals(1920, d0.physicalWidth)
+        assertEquals(1080, d0.physicalHeight)
+        assertEquals(150, d0.effectiveDpiPercent)
+        assertEquals(90, d0.rotation)
+
+        val d1 = parsedGeom.displays[1]
+        assertEquals("virtual", d1.displayId)
+        assertEquals(2600, d1.physicalWidth)
+        assertEquals(1200, d1.physicalHeight)
+        assertEquals(200, d1.effectiveDpiPercent)
+        assertEquals(1600, d1.encodedWidth)
+        assertEquals(738, d1.encodedHeight)
+        assertTrue(d1.isVirtual)
+
+        // 3. sendFastPointerDelta rawRelative flag packing (bit 0 = 0x01)
+        client.sendFastPointerDelta(dx = 12.5f, dy = -4.0f, inputSeq = 42, rawRelative = false)
+        val autoDelta = bridge.lastFastInput!!
+        assertEquals(VelaNativeClient.FAST_INPUT_OP_POINTER_DELTA, autoDelta.op)
+        assertEquals(0, autoDelta.flags)
+        assertEquals(42, autoDelta.aux)
+        assertEquals(12.5f, autoDelta.f0, 1e-5f)
+        assertEquals(-4.0f, autoDelta.f1, 1e-5f)
+
+        client.sendFastPointerDelta(dx = 12.5f, dy = -4.0f, inputSeq = 43, rawRelative = true)
+        val rawDelta = bridge.lastFastInput!!
+        assertEquals(VelaNativeClient.FAST_INPUT_OP_POINTER_DELTA, rawDelta.op)
+        assertEquals(VelaNativeClient.POINTER_DELTA_FLAG_RAW_RELATIVE, rawDelta.flags)
+        assertEquals(43, rawDelta.aux)
+
+        client.disconnect()
+    }
 }

@@ -921,6 +921,7 @@ internal fun formatMoreSheetAdvancedSummary(
     return buildList {
         add(hzLabel)
         add(colorLabel)
+        if (uiState.relativeMouseForced) add("相对鼠标 (FPS)")
         if (uiState.telemetryHudEnabled) add("遥测开")
         if (!uiState.clientCursorEnabled) add("主机光标")
     }.joinToString(" · ")
@@ -957,6 +958,7 @@ fun SessionMoreSheetContent(
     onSelectDisplayPlacement: (String) -> Unit,
     onSelectVideoColorMode: (String) -> Unit,
     onToggleClientCursor: (Boolean) -> Unit,
+    onToggleRelativeMouseForced: (Boolean) -> Unit = {},
     onToggleSwapCtrlCmd: (Boolean) -> Unit,
     onToggleTelemetryHud: (Boolean) -> Unit,
     onInspectAxCenter: () -> Unit,
@@ -1026,6 +1028,7 @@ fun SessionMoreSheetContent(
     val advancedSummary = remember(
         uiState.preferredRefreshHz,
         uiState.videoColorMode,
+        uiState.relativeMouseForced,
         uiState.telemetryHudEnabled,
         uiState.clientCursorEnabled,
         maxPanelRefreshHz
@@ -1733,6 +1736,12 @@ fun SessionMoreSheetContent(
                             label = "本地低延迟光标",
                             checked = uiState.clientCursorEnabled,
                             onCheckedChange = onToggleClientCursor
+                        )
+
+                        SessionSwitchRow(
+                            label = "相对鼠标 (FPS) / Relative Mouse",
+                            checked = uiState.relativeMouseForced,
+                            onCheckedChange = onToggleRelativeMouseForced
                         )
 
                         if (!WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)) {
