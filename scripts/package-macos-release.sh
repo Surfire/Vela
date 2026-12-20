@@ -53,7 +53,22 @@ dmg_stage="$work/dmg-root"
 mkdir -p "$dmg_stage"
 /usr/bin/ditto "$app" "$dmg_stage/VelaHost.app"
 ln -s /Applications "$dmg_stage/Applications"
-/usr/bin/hdiutil create -volname "Vela" -srcfolder "$dmg_stage" -ov -format UDZO "$work/Vela-macos-arm64.dmg" >/dev/null
+sync
+dmg_attempt=1
+dmg_max_attempts=4
+dmg_delay=3
+until /usr/bin/hdiutil create -volname "Vela" -srcfolder "$dmg_stage" -ov -format UDZO "$work/Vela-macos-arm64.dmg" >/dev/null; do
+    if [ "$dmg_attempt" -ge "$dmg_max_attempts" ]; then
+        echo "hdiutil create failed after $dmg_max_attempts attempts." >&2
+        exit 1
+    fi
+    echo "hdiutil create failed (attempt $dmg_attempt/$dmg_max_attempts); retrying in ${dmg_delay}s..." >&2
+    rm -f "$work/Vela-macos-arm64.dmg"
+    sync
+    sleep "$dmg_delay"
+    dmg_attempt=$((dmg_attempt + 1))
+    dmg_delay=$((dmg_delay + 2))
+done
 
 /usr/bin/python3 - "$work" "$notes" <<'PY'
 import hashlib
