@@ -3481,7 +3481,7 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testVelaUpdaterHostAllowlistDefaultVersionAndBundleBuildVerification() throws {
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.0")
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.1")
 
         // Strict GitHub host allowlist
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.4.0/Vela.zip")!))
@@ -7164,9 +7164,9 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {
-        // 1. defaultVersion & defaultBuild synced to "0.8.0" / "41"
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.0")
-        XCTAssertEqual(VelaUpdater.defaultBuild, "41")
+        // 1. defaultVersion & defaultBuild synced to "0.8.1" / "42"
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.1")
+        XCTAssertEqual(VelaUpdater.defaultBuild, "42")
 
         // 2. github.com pinned to /surfire/vela/releases/ in isAllowedDownloadURL
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-macos-arm64.zip")!))

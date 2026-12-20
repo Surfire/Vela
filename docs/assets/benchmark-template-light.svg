@@ -31,7 +31,7 @@
   <text x="34" y="61" class="font subtitle">Real encrypted QUIC + H.264 Chaos Proxy runs &amp; China&#8596;LA IPv6 alongside published rd-bench reference baselines.</text>
 
   <rect x="730" y="24" width="196" height="26" rx="13" fill="#F0FDF4" stroke="#16A34A" stroke-width="1" />
-  <text x="828" y="41" text-anchor="middle" class="mono badge">v0.8.0 · Verified</text>
+  <text x="828" y="41" text-anchor="middle" class="mono badge">v0.8.1 · Verified</text>
 
   <line x1="34" y1="76" x2="926" y2="76" stroke="#D0D7DE" stroke-width="1" />
 
@@ -144,5 +144,5 @@
   <line x1="34" y1="544" x2="926" y2="544" stroke="#D0D7DE" stroke-width="1" />
   <text x="34" y="562" class="font foot"><tspan class="foot-b">*</tspan>&#160;&#160;Vela 56.27 fps (240ms/2%) &amp; 119.77 fps (LAN 120Hz) measured with real encrypted QUIC + H.264 via scripts/run-vela-rtc-rdbench.py;</text>
   <text x="44" y="577" class="font foot">47.81 fps over real ~300ms China&#8596;Los Angeles Telecom IPv6 (3.5 Mbps 720p60); LAN 60Hz delivers 59.95 fps (0% drop).</text>
-  <text x="34" y="594" class="font foot"><tspan class="foot-b">&#8224;</tspan>&#160;&#160;Competitor figures cited from TailRemote's published rd-bench live screen-capture results. Uncut same-machine shootout recording with v0.8.0.</text>
+  <text x="34" y="594" class="font foot"><tspan class="foot-b">&#8224;</tspan>&#160;&#160;Competitor figures cited from TailRemote's published rd-bench live screen-capture results. Uncut same-machine shootout recording with v0.8.1.</text>
 </svg>

@@ -5,6 +5,28 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-20
+
+> **Vela v0.8.1 正式版（build 42）：公网游戏流畅度与 Windows 捕获防卡顿修复（根治蜂窝乱序 ACK 欠计、2 Mbps / 30 fps 锁定、0% 丢包假 NACK 风暴与 MFT 多秒重启黑屏）· Android 虚拟手柄 UX 全面重塑（默认双摇杆、1:1 浮动锚点、死区与灵敏度曲线接线、10%–100% 实时透明度预览与 21dp 自动折叠顶栏）**
+
+### 核心更新（简体中文）
+
+- **公网游戏流畅度与 Windows 捕获防卡顿（#58）**
+  - **传输层 GCC / NACK 死螺旋修复**：修复蜂窝网络乱序 ACK 欠计与干净公网下 `VelaRtc` 锁定 2 Mbps / 30 fps 的问题；消除 0% 丢包场景下的误触发 NACK 重传风暴；新增冷启动 `cwnd` 宽限期，防止进入游戏瞬间拥塞窗口骤降。
+  - **Windows MFT 编码器防黑屏与低延迟优化**：引入 15 秒 MFT 重启冷却窗口，消除进入游戏时的多秒级黑屏卡顿；启用 NVENC `CODECAPI_AVLowLatencyMode` 回退与 8% 码率死区减少无谓重配置；对 30Hz 物理显示输出新增提醒，建议切换至 120Hz VDD 以获得更佳帧率体验。
+- **Android 虚拟手柄 UX 全面重塑（#57）**
+  - **默认双摇杆与 1:1 浮动锚点**：默认右摇杆交互模式由 `SWIPE_LOOK` 切换为对称的 `TWIN_STICK`（持续推杆旋转视角，并在设置面板与编辑条中保留一键切回 `SWIPE_LOOK`）；修正视觉与物理浮动锚点偏移不一致（`0.35f -> 1.0f`），右摇杆尺寸与左摇杆对齐为 `132dp` 并优化横屏默认避让布局。
+  - **死区、灵敏度与精度响应曲线接线**：将用户设置的 `gamepadStickDeadzone` 实时接入 `VirtualGamepadStateEngine`；新增右摇杆平滑精度响应曲线（默认指数 `1.35f`）与 `0.50x–2.00x` 灵敏度调节。
+  - **10%–100% 实时透明度预览与设置可发现性**：移除编辑模式 `0.82f` 透明度下限钳制，支持 `10%–100%`（默认 `50%`）实时拖动预览（编辑选框/标签维持高对比度）；在 `GamepadSettingsSheet` 新增独立「虚拟手柄外观与操控」分区（右摇杆模式、透明度、缩放、灵敏度、十字键开关）。
+  - **极简可折叠顶栏与视口释放**：将常驻 `44dp` 顶条替换为 `21dp` 自动暗化（闲置 `2.5s` 降至 `0.25f`）折叠手柄，点击展开快捷透明度步进/编辑/设置/关闭（`4s` 自动收起，编辑模式常开）；虚拟手柄开启时自动将顶部状态胶囊下移至 `44dp` 避让；肩键簇高度由 `76dp` 精简至 `60dp`。
+
+### Highlights (English)
+
+- **WAN Gaming Smoothness & Windows Capture (#58)**: Fixed out-of-order cellular ACK undercounting and `VelaRtc` 2 Mbps / 30 fps lock-in on clean WAN, eliminated false NACK retransmit storms at 0% loss, added cold-start `cwnd` grace and a 15s MFT restart cooldown to eliminate multi-second blackouts on game entry, enabled NVENC `CODECAPI_AVLowLatencyMode` fallback with an 8% bitrate deadband, and added a 30Hz physical display warning recommending a 120Hz VDD.
+- **Android Virtual Gamepad Overhaul (#57)**: Switched default right stick mode to symmetric `TWIN_STICK` (keeping `SWIPE_LOOK` selectable in both `GamepadSettingsSheet` and `GamepadEditModeBar`), aligned visual/physics floating anchor `1:1` (`132dp` right stick with non-overlapping default landscape placement), wired `gamepadStickDeadzone` live into `VirtualGamepadStateEngine` with a precision response curve (`1.35f` default) and `0.50x–2.00x` look sensitivity, unlocked live `10%–100%` opacity preview in edit mode (default `50%`) alongside a dedicated Virtual Gamepad section in `GamepadSettingsSheet`, and replaced the `44dp` top bar with a `21dp` auto-dimming collapsible handle, `44dp` status pill clearance, and slimmed `60dp` shoulders.
+
+---
+
 ## [0.8.0] - 2026-12-20
 
 > **Vela v0.8.0 正式版（build 41）：`vela-rtc` 弱网自适应媒体引擎与跨洋公网验证 · Windows 5 态虚拟屏引导、真实健康托盘、安全桌面/混合 DPI/`DisplayLease` 自愈、鼠标回声锚点与 4–6 Mbps 弱网保守起步 · macOS Orca/Electron 输入/语音与自动弹键盘修复 · 四端 AGPL-3.0-or-later / MIT 包内合规、Direct QUIC P-256/Ed25519 如实披露与 120s 配对码 TTL 加固 · 同机横评套件**
