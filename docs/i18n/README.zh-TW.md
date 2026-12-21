@@ -10,10 +10,10 @@
 
 *把手機、平板或另一台電腦變成 120Hz 高解析延伸螢幕。免帳號、零訂閱、不經過第三方雲端中轉；高鐵 5G 與跨國高掉包下不卡成投影片，還內建開源 AI 遠端控機底座，讓 AI 在虛擬副螢幕裡幹活、不搶你滑鼠。*
 
-**[官方網站](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[實測數據](#實測數據)** &nbsp;·&nbsp; **[快速開始](#快速開始)** &nbsp;·&nbsp; **[底層技術原理](#底層技術原理)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.2](https://github.com/Surfire/Vela/releases/tag/v0.8.2)**
+**[官方網站](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[實測數據](#實測數據)** &nbsp;·&nbsp; **[快速開始](#快速開始)** &nbsp;·&nbsp; **[底層技術原理](#底層技術原理)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.3](https://github.com/Surfire/Vela/releases/tag/v0.8.3)**
 
 <p>
-  <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.2"><img src="https://img.shields.io/github/v/release/Surfire/Vela?style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
+  <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.3"><img src="https://img.shields.io/github/v/release/Surfire/Vela?style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
   <a href="https://github.com/Surfire/Vela/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Vela/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/Host-macOS_15%2B_(Apple_Silicon)_%7C_Windows_10%2F11_x64-1e293b?style=flat-square" alt="Host Platforms" />
   <img src="https://img.shields.io/badge/Viewer-Android_10%2B_%7C_macOS_%7C_Windows-0f172a?style=flat-square" alt="Viewer Platforms" />
@@ -83,7 +83,7 @@
 
 > **測試口徑透明說明：**  
 > **\*** Vela `56.27 fps`（`240ms / 2%`）與 `119.77 fps`（LAN）使用真實加密 QUIC + H.264 透過開源 Chaos Proxy（[`scripts/run-vela-rtc-rdbench.py`](../../scripts/run-vela-rtc-rdbench.py)）實測；`47.81 fps` 為真實 ~300ms 中國↔洛杉磯電信 IPv6 鏈路實測。  
-> **†** 競品數據引用自 TailRemote 公開的 `rd-bench` 實機錄影結果，僅供透明參考。開源同機同網橫評工具鏈位於 `benchmarks/vela-bench/`，現在即可使用 `v0.8.2` 重現傳輸基準。
+> **†** 競品數據引用自 TailRemote 公開的 `rd-bench` 實機錄影結果，僅供透明參考。開源同機同網橫評工具鏈位於 `benchmarks/vela-bench/`，現在即可使用 `v0.8.3` 重現傳輸基準。
 
 ---
 
@@ -115,11 +115,11 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 所有發行檔案均隨附 `SHA256SUMS.txt` 校驗碼與 Ed25519 簽章更新清單（`*.json.sig`）。
 
-| 平台 | 系統需求 | **`v0.8.2` 正式版** *(直鏈下載)* | **滾動最新通道** |
+| 平台 | 系統需求 | **`v0.8.3` 正式版** *(直鏈下載)* | **滾動最新通道** |
 | :--- | :--- | :--- | :--- |
-| **macOS**（主機 + 桌面 Viewer + `vela` CLI） | macOS 15.0+（Apple Silicon） | [`Vela-macos-arm64.dmg`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-macos-arm64.dmg) · [`.zip`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-macos-arm64.zip) | `brew install --cask --no-quarantine surfire/tap/vela`<br />[`最新穩定版 (.dmg)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg) |
-| **Windows**（主機 + 桌面 Viewer） | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.2-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2-win64-setup.exe) · [`免安裝 .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-windows-x64-portable.zip) | [`最新穩定版發布頁`](https://github.com/Surfire/Vela/releases/latest) · [`免安裝 .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
-| **Android**（手機 / 平板 / 摺疊機） | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-android-arm64.apk) | [`最新穩定版 (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
+| **macOS**（主機 + 桌面 Viewer + `vela` CLI） | macOS 15.0+（Apple Silicon） | [`Vela-macos-arm64.dmg`](https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-macos-arm64.dmg) · [`.zip`](https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-macos-arm64.zip) | `brew install --cask --no-quarantine surfire/tap/vela`<br />[`最新穩定版 (.dmg)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg) |
+| **Windows**（主機 + 桌面 Viewer） | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.3-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-0.8.3-win64-setup.exe) · [`免安裝 .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-windows-x64-portable.zip) | [`最新穩定版發布頁`](https://github.com/Surfire/Vela/releases/latest) · [`免安裝 .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
+| **Android**（手機 / 平板 / 摺疊機） | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-android-arm64.apk) | [`最新穩定版 (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
 
 > **macOS 首次啟動與持久權限說明**：從 `.dmg` 拖曳至 `/Applications` 後，首次開啟請執行 `xattr -dr com.apple.quarantine /Applications/VelaHost.app`。執行一次 `./scripts/setup-local-signing.sh` 可在日後應用內更新自動保留螢幕錄製與輔助使用權限。
 

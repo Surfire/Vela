@@ -13,7 +13,7 @@ It turns an Android tablet or phone into a non-blackout 120Hz second display and
 - **Reply in the user's language.** Fail fast if the machine is unsupported:
   - Supported hosts: **macOS 15.0+ (Apple Silicon)** and **Windows 10 (2004+) / 11 (x64)**. (Linux host and Intel macOS are not supported.)
   - Supported viewers: **Android 10+ (`arm64-v8a`)**, **macOS**, and **Windows** (built into the desktop app). (iOS / iPadOS viewer is not available yet.)
-- **Verify integrity before installing**: Always fetch `SHA256SUMS.txt` from the target release (for `v0.8.2` GA: `https://github.com/Surfire/Vela/releases/tag/v0.8.2` or `https://github.com/Surfire/Vela/releases/latest`) and verify the downloaded checksum before executing or installing. Abort immediately on mismatch.
+- **Verify integrity before installing**: Always fetch `SHA256SUMS.txt` from the target release (for `v0.8.3` GA: `https://github.com/Surfire/Vela/releases/tag/v0.8.3` or `https://github.com/Surfire/Vela/releases/latest`) and verify the downloaded checksum before executing or installing. Abort immediately on mismatch.
 - **Be agentic, never intrusive**: Install and verify autonomously. Only pause for OS permission dialogs (macOS TCC / Windows UAC), physical USB authorization, or pairing QR confirmation. Never modify corporate firewalls or router configs without explicit user approval.
 
 ---
@@ -21,7 +21,7 @@ It turns an Android tablet or phone into a non-blackout 120Hz second display and
 ## 1. Choose Release Channel & Install the Host
 
 - **Stable GA**: `https://github.com/Surfire/Vela/releases/latest` (Homebrew stable tracks GA; resolve exact Windows installer filename from `/releases/latest` API — never hardcode an unpublished version filename).
-- **`v0.8.2` GA** (includes `DelayBoundedBbr` / `P2pDelayBoundedCubic` + `UnifiedRateController` + `vela-rtc` 0-RTT RS FEC, weak-network conservative startup, Android `AdaptivePlayoutPacer`, Windows 5-state VDD & Secure Desktop/mixed-DPI hardening, and `vela` CLI/MCP + `vela guide`): `https://github.com/Surfire/Vela/releases/tag/v0.8.2` (also mirrored on Homebrew stable once synced).
+- **`v0.8.3` GA** (includes `DelayBoundedBbr` / `P2pDelayBoundedCubic` + `UnifiedRateController` + `vela-rtc` 0-RTT RS FEC, weak-network conservative startup, Android `AdaptivePlayoutPacer`, Windows 5-state VDD & Secure Desktop/mixed-DPI hardening, and `vela` CLI/MCP + `vela guide`): `https://github.com/Surfire/Vela/releases/tag/v0.8.3` (also mirrored on Homebrew stable once synced).
 
 ### Option A: macOS 15.0+ (Apple Silicon)
 1. **Stable GA — Homebrew Cask**:
@@ -29,7 +29,7 @@ It turns an Android tablet or phone into a non-blackout 120Hz second display and
    brew install --cask --no-quarantine surfire/tap/vela
    ```
    (Upgrade later with `brew upgrade --cask --no-quarantine surfire/tap/vela`.)
-2. **Direct `.dmg` Install (`v0.8.2` or chosen release)**:
+2. **Direct `.dmg` Install (`v0.8.3` or chosen release)**:
    - Download `Vela-macos-arm64.dmg` (or `Vela-macos-arm64.zip`) and `SHA256SUMS.txt` from the chosen release.
    - Verify SHA-256 (`shasum -a 256 -c` against the matching line in `SHA256SUMS.txt`).
    - Mount the `.dmg`, copy `VelaHost.app` to `/Applications`, and unmount cleanly.
@@ -45,7 +45,7 @@ It turns an Android tablet or phone into a non-blackout 120Hz second display and
    - Ask the user to grant **Screen Recording** and **Accessibility** in System Settings (and **Screen Sharing** only if they want biometric remote unlock from the lock screen).
 
 ### Option B: Windows 10 (2004+) / 11 (x64)
-1. Download `Vela-0.8.2-win64-setup.exe` (or resolve `Vela-<version>-win64-setup.exe` / `Vela-windows-x64-portable.zip` from the chosen release) plus `SHA256SUMS.txt`.
+1. Download `Vela-0.8.3-win64-setup.exe` (or resolve `Vela-<version>-win64-setup.exe` / `Vela-windows-x64-portable.zip` from the chosen release) plus `SHA256SUMS.txt`.
 2. Verify SHA-256 (`Get-FileHash <file> -Algorithm SHA256`) against `SHA256SUMS.txt`.
 3. Launch the installer (default per-user install does not require administrator rights):
    - Inform the user of 3 optional add-ons during or after setup:

@@ -5,6 +5,32 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.3] - 2026-12-21
+
+> **Vela v0.8.3 正式版（build 44）：根治 Windows P0 鼠标跳动与失灵并全面优化公网游戏串流（双模式相对/桌面指针、零队头阻塞 `0x15` 累计 `PointerDelta`、Android 逻辑坐标几何协商 `DisplayGeometryV2`、纯 Rust 公网 Opus 音频省 94% 带宽、抖动免疫 GCC/Pacer/IDR 保护与 NDK `AdaptivePlayoutPacer`）· Windows 免 UAC 自治系统服务与便携版无感自升级 · macOS 空闲自动原位更新策略与设置开关**
+
+### 核心更新（简体中文）
+
+- **Windows P0 鼠标跳动根治与公网游戏串流优化（#63）**
+  - **Windows 双模式 `PointerDelta` 与光标/焦点修复**：通过实时 `!CURSOR_SHOWING` 或 `GetClipCursor` 窗口内限位自动识别 3D/游戏相对鼠标模式（并支持客户端显式 `POINTER_DELTA_FLAG_RAW_RELATIVE = 0x01` 覆写），发射纯相对 `SendInput(MOUSEEVENTF_MOVE)` 并做 `f64` 亚像素累计，消除 Raw Input / 回中视角失控与边缘锁死；2D 桌面继续走 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`（按 `dpi_percent / 100.0` 缩放，规避 Windows 指针精度二次加速）；解耦 `cursor.rs` 8ms `GetCursorInfo()` 轮询与 `pending_notify`，修复 `Win32InputWorker` `FocusArbitrator` 异步打标竞态与 `desktop_epoch` 输入桌面缓存，并抑制相对/隐藏状态下的幽灵光标回显。
+  - **Android 逻辑几何协商与外接鼠标零丢增量**：协商 `DisplayGeometryV2`（兼容回退 `HostDisplaysUpdate`）让 `RemotePointerDeltaSpace` 在独立于 ABR 编码尺寸的逻辑显示坐标下运行，根治 1.16×–1.63× 过冲与回跳；`handleCapturedPointerEvent` 完整累加 `getHistoricalX/Y` 历史事件；新增渐进式手动「相对鼠标 (FPS)」开关并移除连续指针移动的 Stream-0 乱序 JSON 回退。
+  - **零队头阻塞 `0x15` 累计 `PointerDelta` 数据报**：保持 24 字节线协议兼容，以 `flags` bit 1（`POINTER_DELTA_FLAG_CUMULATIVE`）在 `f2, f3` 携带单调累计 `(cum_dx, cum_dy)`，在不可靠 QUIC Datagram `0x15` 上实现丢包无损恢复且零 HOL 阻塞。
+  - **公网游戏低延迟与抗卡顿（Opus / GCC / Pacer / 捕获背压 / NDK）**：Windows 引入零 C 依赖纯 Rust `rusty-opus 1.2.1`（BSD-3-Clause），公网启用 48 kHz 立体声 `96 kbps` Opus（DTX 静音 `<=3 B`），较 PCM16 节省约 **94%**（~1.5 Mbps）音频带宽并向码控实时上报真实音频码率（LAN/USB 保持无损 PCM16）；抬升 0% 丢包下蜂窝队列退避阈值与 `30 <-> 60fps` 迟滞、下调 `PACER_MIN_BITRATE_KBPS` 至 `800 kbps`、对 NACK 配额限流（`<=35%`）并保护 draining IDR 与同 IP 端口漫游；Windows 采集接入 `rtc_pacer_queue_delay_ms() > 38ms` 入口跳帧、`v_tx` 通道缩至 `3`、公网 MFT GOP 设为 `30s` 并修复竖屏 `EncodeResolutionLadder` 基底重置；Android 主 NDK `AMediaCodec` 路径接入零 GC `AdaptivePlayoutPacer`。
+- **Windows 免 UAC 自治系统服务与便携版无感自升级（#62）**
+  - **签名便携清单与权限隔离自升级流水线**：在 `vela-update-windows.json` 中向后兼容新增 `portable_url`、`portable_sha256`、`portable_size` 与 `exe_sha256`（由独立 Ed25519 `.sig` 签名覆盖）；Session 0 `LocalSystem` 服务通过 ACL 加固的 1-bit 唤醒事件 `Global\VelaServiceTriggerUpdate` 触发，在 SYSTEM 专属 `%ProgramData%\Vela\update-staging\` 内以纯 Rust 安全 ZIP 解压（CRC-32、SHA-256、Authenticode、防炸弹与路径穿越），支持空闲门控自动升级（`active_clients == 0 && idle_secs >= 60`）与用户主动免 UAC 立即应用；采用 NTFS 运行中 exe 原子重命名替换、`--complete-service-update` 15s 健康探针与失败自动 `.old` 回滚；交互托盘与便携单机版同步支持免 UAC 自同步并更新 `HKCU` `DisplayVersion`。
+  - **UI 与安装器联动**：新增 `auto_update` 开关、实时 `update_status` 阶段展示、免 UAC 升级按钮文案以及 `vela.iss` 中的 `IsAdmin()` 守卫。
+- **macOS 空闲自动原位更新策略与设置开关（#64）**
+  - **纯函数空闲门控状态机**：新增 `VelaUpdater.decideAutoUpdateAction` 与 `VelaAutoUpdateDecision`，仅在 `autoInstallEnabled && installableInPlace && isParentDirectoryWritable && !hasActiveSession && userIdleSeconds >= 60` 时静默原位更新；对 ad-hoc 构建或不可写父目录 fail-closed（零密码/提权弹窗），绝不打断活跃远程桌面或 Agent 会话，并内置失败版本防重试死循环守卫。
+  - **周期检查与 UI 接线**：`VelaUpdateStore.scheduleBackgroundCheck` 升级为可取消周期检查循环（启动延迟 25s、6h 轮询并遵守 24h 节流、待装状态 30s 复评），复用 Ed25519 + SHA-256 + 本地签名 TCC 保留重签 + `renamex_np` 原子替换与自动回滚；在 `VelaSettingsWindow` 新增「空闲时自动更新」开关（默认开启）。
+
+### Highlights (English)
+
+- **Windows P0 Mouse Jumping Fix & WAN Game Streaming Optimization (#63)**: Added dual-mode `PointerDelta` on Windows (auto-detecting 3D/game relative mode via `!CURSOR_SHOWING` or window-confined `GetClipCursor` plus explicit `POINTER_DELTA_FLAG_RAW_RELATIVE = 0x01`, pure relative `SendInput` with `f64` remainder, DPI-scaled desktop `ABSOLUTE | VIRTUALDESK`, decoupled 8ms `cursor.rs` poll, post-`SendInput` `FocusArbitrator` stamping, and `desktop_epoch`-cached input desktop attachment); negotiated `DisplayGeometryV2` on Android with full `getHistoricalX/Y` delta summing, manual FPS relative mouse toggle, and removal of out-of-order Stream-0 pointer fallback; extended the 24-byte `0x15` `FastInputPacket` wire format with cumulative `POINTER_DELTA_FLAG_CUMULATIVE` deltas for lossless zero-HOL recovery; added pure-Rust `rusty-opus 1.2.1` (`96 kbps` WAN Opus, ~94% bandwidth savings vs PCM16 while keeping LAN/USB lossless PCM16) with live bitrate accounting; hardened cellular GCC/pacer/NACK/IDR/CGNAT governance (`PACER_MIN_BITRATE_KBPS` `2000 -> 800`, `<=35%` NACK share, port-only rebind immunity); added `38ms` Windows capture ingress backpressure, `v_tx` depth `3`, `30s` WAN MFT GOP, and portrait resolution-ladder reset; and ported zero-GC `AdaptivePlayoutPacer` into the primary Android NDK `AMediaCodec` loop.
+- **Windows Zero-UAC Autonomous Service & Portable Silent Self-Upgrade (#62)**: Added backwards-compatible Ed25519-signed `portable_url`/`portable_sha256`/`portable_size`/`exe_sha256` manifest fields; implemented ACL-hardened `Global\VelaServiceTriggerUpdate` Session 0 `LocalSystem` staging with pure-Rust safe ZIP extraction (CRC-32, SHA-256, Authenticode, traversal/zip-bomb checks), idle-gated auto-apply (`active_clients == 0 && idle_secs >= 60`) and immediate no-UAC apply, atomic NTFS exe rename swap with 15s health probe and automatic `.old` rollback, zero-UAC user-companion/standalone self-sync with `HKCU` `DisplayVersion` updates, UI `auto_update` toggle and `update_status` phases, and `IsAdmin()` guard in `vela.iss`.
+- **macOS Autonomous Idle Auto-Upgrade Policy & Toggle (#64)**: Added pure `VelaUpdater.decideAutoUpdateAction` / `VelaAutoUpdateDecision` triggering silent in-place updates only when enabled, installable in-place with writable parent dir, no active session, and `userIdleSeconds >= 60` (fail-closed on ad-hoc/read-only installs with zero prompts and anti-loop guard); upgraded `VelaUpdateStore.scheduleBackgroundCheck` to a cancellable periodic loop reusing Ed25519 + SHA-256 + TCC-preserving re-sign + `renamex_np` atomic swap with rollback; and added the default-ON **空闲时自动更新** toggle in `VelaSettingsWindow`.
+
+---
+
 ## [0.8.2] - 2026-12-20
 
 > **Vela v0.8.2 正式版（build 43）：根治蜂窝公网下虚拟/实体手柄摇杆与扳机松手卡死问题（自动升级 `0x05` 可靠回中交付、向后兼容 4-bit 槽位代际围栏、Android `VirtualGamepadOverlay` 指针生命周期兜底清理、FFI `fast_input_tx` 可靠边沿预留槽位与双端回中免限流）**
