@@ -78,6 +78,8 @@ import app.vela.android.input.GesturePreset
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.session.AxInspectSnapshot
 import app.vela.android.session.HostSlotStatus
+import app.vela.android.session.LockScreenDecision
+import app.vela.android.session.LockScreenMode
 import app.vela.android.session.PendingIncomingFileOffer
 import app.vela.android.session.SessionHostSummary
 import app.vela.android.session.SessionOrientationMode
@@ -124,22 +126,30 @@ fun BoxScope.SessionLaunchContinuityOverlay(
     launchPreviewBitmap: ImageBitmap?,
     isMacLocked: Boolean,
     macScreenSharingAvailable: Boolean,
-    showRfbUnlockUi: Boolean
+    showRfbUnlockUi: Boolean,
+    lockDecisionOverride: LockScreenDecision? = null
 ) {
     val allowLockOverlay = shouldDisplayConnectedLockOverlay(
         isConnected = uiState.isConnected,
         authRejected = uiState.authRejected,
         reconnectExhausted = uiState.reconnectExhausted
     )
-    val lockDecision = WindowsLockUnlockPolicy.resolve(
+    val lockDecision = lockDecisionOverride ?: WindowsLockUnlockPolicy.resolve(
         hostOs = uiState.hostOs,
         locked = isMacLocked && allowLockOverlay,
         screenSharingAvailable = macScreenSharingAvailable
     )
     val effectiveRfbUnlockUi = showRfbUnlockUi && allowLockOverlay
+    val hideForUnifiedLock = allowLockOverlay && (
+        lockDecision.showAccessDeniedCard ||
+            lockDecision.mode == LockScreenMode.MAC_QUIC_UNLOCK ||
+            lockDecision.showTransitioningPill
+        )
     val visible = !uiState.hasFirstFrame &&
+        !uiState.isSessionHandoffReconnecting &&
         !effectiveRfbUnlockUi &&
         !lockDecision.showWindowsUserModeCard &&
+        !hideForUnifiedLock &&
         !uiState.reconnectExhausted
 
     AnimatedVisibility(
@@ -208,6 +218,8 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
     macScreenSharingAvailable: Boolean,
     showRfbUnlockUi: Boolean,
     hasRfbCandidates: Boolean,
+    lockDecisionOverride: LockScreenDecision? = null,
+    hostSupportsDesktopStateV2: Boolean = false,
     onRetryManualReconnect: () -> Unit,
     onRequestKeyframe: () -> Unit = {},
     onReturnToHome: () -> Unit = {},
@@ -223,14 +235,18 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
         authRejected = uiState.authRejected,
         reconnectExhausted = uiState.reconnectExhausted
     )
-    val lockDecision = WindowsLockUnlockPolicy.resolve(
+    val lockDecision = lockDecisionOverride ?: WindowsLockUnlockPolicy.resolve(
         hostOs = uiState.hostOs,
         locked = isMacLocked && allowLockOverlay,
         screenSharingAvailable = macScreenSharingAvailable
     )
     val effectiveRfbUnlockUi = showRfbUnlockUi && allowLockOverlay
     val topInset = resolveSessionTopStatusInsetDp(
-        showWindowsUnlockBar = lockDecision.showWindowsUnlockBar,
+        showWindowsUnlockBar = allowLockOverlay && (
+            lockDecision.showUnlockBar ||
+                lockDecision.showSecurePromptPill ||
+                lockDecision.showTransitioningPill
+            ),
         virtualGamepadVisible = uiState.virtualGamepadVisible
     ).dp
     val bannerText = when {
@@ -317,7 +333,12 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
                             )
                         }
                     }
-                    if (WindowsLockUnlockPolicy.shouldAllowManualRfbUnlock(uiState.hostOs, hasRfbCandidates)) {
+                    if (WindowsLockUnlockPolicy.shouldAllowManualRfbUnlock(
+                            hostOs = uiState.hostOs,
+                            hasRfbCandidates = hasRfbCandidates,
+                            hostSupportsDesktopStateV2 = hostSupportsDesktopStateV2
+                        )
+                    ) {
                         Surface(
                             color = VelaColors.ElevatedSurface,
                             shape = RoundedCornerShape(12.dp),

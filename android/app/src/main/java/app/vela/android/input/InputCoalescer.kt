@@ -37,7 +37,9 @@ sealed class CoalescedInputEvent {
  *   pending state before flag transitions so pen-down/pen-up/barrel edges are never lost.
  * - Supports immediate pre-click / pre-key flush so discrete event ordering is 100% preserved.
  */
-class InputCoalescer {
+class InputCoalescer(
+    private val seqProvider: (() -> Int)? = null
+) {
     private var hasMove = false
     private var moveX = 0f
     private var moveY = 0f
@@ -116,10 +118,13 @@ class InputCoalescer {
         inputSeq: Int = 0
     ) {
         val prev = pendingStylus
-        if (prev != null && prev.flags != flags) {
-            orderedEvents.add(prev)
+        val mergedPrevSeq = if (prev != null && prev.flags != flags) {
+            commitPendingStylus()
+            0
+        } else {
+            prev?.inputSeq ?: 0
         }
-        val effectiveSeq = if (inputSeq != 0) inputSeq else (prev?.inputSeq ?: 0)
+        val effectiveSeq = if (inputSeq != 0) inputSeq else mergedPrevSeq
         pendingStylus = CoalescedInputEvent.Stylus(
             xNorm = xNorm,
             yNorm = yNorm,
@@ -180,7 +185,8 @@ class InputCoalescer {
 
     private fun commitPendingMove() {
         if (!hasMove) return
-        orderedEvents.add(CoalescedInputEvent.PointerMove(moveX, moveY, moveSeq))
+        val effectiveSeq = if (moveSeq != 0) moveSeq else (seqProvider?.invoke() ?: 0)
+        orderedEvents.add(CoalescedInputEvent.PointerMove(moveX, moveY, effectiveSeq))
         hasMove = false
         moveSeq = 0
     }
@@ -188,11 +194,12 @@ class InputCoalescer {
     private fun commitPendingDelta() {
         if (!hasDelta) return
         if (deltaX != 0f || deltaY != 0f) {
+            val effectiveSeq = if (deltaSeq != 0) deltaSeq else (seqProvider?.invoke() ?: 0)
             orderedEvents.add(
                 CoalescedInputEvent.PointerDelta(
                     dx = deltaX,
                     dy = deltaY,
-                    inputSeq = deltaSeq,
+                    inputSeq = effectiveSeq,
                     rawRelative = deltaRawRelative
                 )
             )
@@ -222,7 +229,12 @@ class InputCoalescer {
 
     private fun commitPendingStylus() {
         val st = pendingStylus ?: return
-        orderedEvents.add(st)
+        val effective = if (st.inputSeq == 0 && seqProvider != null) {
+            st.copy(inputSeq = seqProvider.invoke())
+        } else {
+            st
+        }
+        orderedEvents.add(effective)
         pendingStylus = null
     }
 }
@@ -238,9 +250,10 @@ class InputCoalescer {
 class VsyncInputDispatcher(
     private val sink: (CoalescedInputEvent) -> Unit,
     private val immediateIntervalMs: Long = DEFAULT_IMMEDIATE_INTERVAL_MS,
-    private val uptimeMsProvider: () -> Long = { android.os.SystemClock.uptimeMillis() }
+    private val uptimeMsProvider: () -> Long = { android.os.SystemClock.uptimeMillis() },
+    seqProvider: (() -> Int)? = null
 ) {
-    private val coalescer = InputCoalescer()
+    private val coalescer = InputCoalescer(seqProvider = seqProvider)
     private var frameScheduled = false
     private var released = false
     private var lastFlushMs = Long.MIN_VALUE

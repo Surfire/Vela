@@ -1,10 +1,17 @@
 package app.vela.android.video
 
+import android.graphics.Bitmap
+import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class RemoteCursorOverlayViewTest {
 
     @Test
@@ -457,5 +464,274 @@ class RemoteCursorOverlayViewTest {
                 relativeMouseForced = true
             )
         )
+    }
+
+    @Test
+    fun staleInputEchoSeqUpdatesShapeBitmapYetPreservesCursorPositionWithZeroSnapBack() {
+        val view = RemoteCursorOverlayView(ApplicationProvider.getApplicationContext())
+        val shape1 = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+        val shape2 = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+
+        // Establish authoritative position at x=0.75 with causal echo seq=55
+        view.applyLocalPosition(0.75f, 0.40f, inputSeq = 55)
+        view.updateFromHost(
+            visible = true,
+            hotX = 4,
+            hotY = 4,
+            width = 32,
+            height = 32,
+            xNorm = 0.75f,
+            yNorm = 0.40f,
+            shapeHash = 0x1001L,
+            decodedBitmap = shape1,
+            inBounds = true,
+            inputEchoSeq = 55
+        )
+        assertEquals(0.75f, view.currentXNorm, 1e-6f)
+        assertEquals(55, view.currentLastEchoedInputSeq)
+
+        // Delayed out-of-order 0x06 packet arrives with stale inputEchoSeq=50 (< 55) and old x=0.40:
+        // MUST cache the new shape bitmap & active hash, yet preserve cursorXNorm=0.75 (0px snap-back!).
+        view.updateFromHost(
+            visible = true,
+            hotX = 8,
+            hotY = 8,
+            width = 32,
+            height = 32,
+            xNorm = 0.40f,
+            yNorm = 0.15f,
+            shapeHash = 0x2002L,
+            decodedBitmap = shape2,
+            inBounds = true,
+            inputEchoSeq = 50
+        )
+        assertEquals(0.75f, view.currentXNorm, 1e-6f)
+        assertEquals(0.40f, view.currentYNorm, 1e-6f)
+        assertEquals(55, view.currentLastEchoedInputSeq)
+        assertEquals(0x2002L, view.currentActiveShapeHash)
+        assertTrue(view.hasCachedShape(0x2002L))
+    }
+
+    @Test
+    fun inputEchoSeqWraparound65535To1AcceptsNewerAndRejectsOlder() {
+        val view = RemoteCursorOverlayView(ApplicationProvider.getApplicationContext())
+
+        view.applyLocalPosition(0.60f, 0.50f, inputSeq = 65535)
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.60f,
+            yNorm = 0.50f,
+            shapeHash = 1L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 65535
+        )
+        assertEquals(65535, view.currentLastEchoedInputSeq)
+        assertEquals(0.60f, view.currentXNorm, 1e-6f)
+
+        // Wraparound 65535 -> 1 MUST advance lastEchoedInputSeq to 1 and apply coordinate cleanly.
+        val wrappedSeq = RemoteCursorOverlayView.nextInputSeq(65535)
+        assertEquals(1, wrappedSeq)
+        view.applyLocalPosition(0.80f, 0.55f, inputSeq = wrappedSeq)
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.80f,
+            yNorm = 0.55f,
+            shapeHash = 1L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 1
+        )
+        assertEquals(1, view.currentLastEchoedInputSeq)
+        assertEquals(0.80f, view.currentXNorm, 1e-6f)
+
+        // Stale pre-wrap seq=65534 arriving after seq=1 MUST be ignored for position!
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.10f,
+            yNorm = 0.10f,
+            shapeHash = 2L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 65534
+        )
+        assertEquals(1, view.currentLastEchoedInputSeq)
+        assertEquals(0.80f, view.currentXNorm, 1e-6f)
+        assertEquals(2L, view.currentActiveShapeHash)
+    }
+
+    @Test
+    fun midSwipePngShapePacketWithZeroEchoSeqUpdatesShapeWithoutSnappingPositionBackward() {
+        val view = RemoteCursorOverlayView(ApplicationProvider.getApplicationContext())
+        val ibeamBitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+
+        // Establish causal tracking: echo seq=55 at x=0.45
+        view.applyLocalPosition(0.45f, 0.50f, inputSeq = 55)
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.45f,
+            yNorm = 0.50f,
+            shapeHash = 0xAA01L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 55
+        )
+        assertEquals(55, view.currentLastEchoedInputSeq)
+
+        // User is mid-swipe: localInputSeq=60 > lastEchoedInputSeq=55 at x=0.82
+        view.applyLocalDelta(0.37f, 0.0f, inputSeq = 60)
+        assertEquals(0.82f, view.currentXNorm, 1e-5f)
+        assertEquals(60, view.currentLastLocalInputSeq)
+
+        // A 0x06 PNG shape packet arrives with inputEchoSeq=0 (stripped on wire) and stale x=0.45:
+        // MUST cache the new shape bitmap and keep cursorXNorm at 0.82 with zero snap-back!
+        view.updateFromHost(
+            visible = true,
+            hotX = 6,
+            hotY = 12,
+            width = 32,
+            height = 32,
+            xNorm = 0.45f,
+            yNorm = 0.50f,
+            shapeHash = 0xBB02L,
+            decodedBitmap = ibeamBitmap,
+            inBounds = true,
+            inputEchoSeq = 0
+        )
+        assertEquals(0.82f, view.currentXNorm, 1e-5f)
+        assertEquals(0xBB02L, view.currentActiveShapeHash)
+        assertTrue(view.hasCachedShape(0xBB02L))
+    }
+
+    @Test
+    fun offDisplayReentryResumesFromLastKnownInBoundsPositionInsteadOfTeleportingToCenter() {
+        val view = RemoteCursorOverlayView(ApplicationProvider.getApplicationContext())
+
+        // Brand-new session before any coordinate has ever been seen: starts at (0.5, 0.5)
+        view.applyLocalDelta(0.05f, -0.05f, inputSeq = 1)
+        assertEquals(0.55f, view.currentXNorm, 1e-5f)
+        assertEquals(0.45f, view.currentYNorm, 1e-5f)
+
+        // Host reports authoritative in-bounds cursor at (0.82, 0.25)
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.82f,
+            yNorm = 0.25f,
+            shapeHash = 1L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 1
+        )
+        assertEquals(0.82f, view.currentXNorm, 1e-5f)
+        assertEquals(0.25f, view.currentYNorm, 1e-5f)
+
+        // Cursor temporarily leaves virtual display (visible=false, inBounds=false)
+        view.updateFromHost(
+            visible = false,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0f,
+            yNorm = 0f,
+            shapeHash = 1L,
+            decodedBitmap = null,
+            inBounds = false,
+            inputEchoSeq = 1
+        )
+        assertFalse(view.isCursorVisible)
+
+        // Next trackpad swipe MUST resume from last known in-bounds (0.82, 0.25) -> (0.85, 0.30),
+        // matching Windows VirtualCursorState::resolve_effective_point instead of warping to (0.5, 0.5)!
+        view.applyLocalDelta(0.03f, 0.05f, inputSeq = 2)
+        assertEquals(0.85f, view.currentXNorm, 1e-5f)
+        assertEquals(0.30f, view.currentYNorm, 1e-5f)
+
+        // Resetting prediction hold (display switch) restores fresh-display center default
+        view.resetLocalPredictionHold()
+        view.clearShapes()
+        view.applyLocalDelta(0.04f, 0.02f, inputSeq = 3)
+        assertEquals(0.54f, view.currentXNorm, 1e-5f)
+        assertEquals(0.52f, view.currentYNorm, 1e-5f)
+    }
+
+    @Test
+    fun zeroSeqQueuedDeltaNeverWipesCausalSeqAndHoldsUntilFlushStampsSeq() {
+        val view = RemoteCursorOverlayView(ApplicationProvider.getApplicationContext())
+
+        view.applyLocalPosition(0.40f, 0.50f, inputSeq = 10)
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.40f,
+            yNorm = 0.50f,
+            shapeHash = 1L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 10
+        )
+        assertEquals(10, view.currentLastLocalInputSeq)
+
+        // Queued delta before VSYNC flush passes inputSeq=0 -> keeps lastLocalInputSeq=10 AND holds
+        // against a concurrent echo=10 packet so cursor never snaps back mid-VSYNC!
+        view.applyLocalDelta(0.20f, 0.0f, inputSeq = 0)
+        assertEquals(10, view.currentLastLocalInputSeq)
+        assertEquals(0.60f, view.currentXNorm, 1e-5f)
+
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.40f,
+            yNorm = 0.50f,
+            shapeHash = 1L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 10
+        )
+        assertEquals(0.60f, view.currentXNorm, 1e-5f)
+
+        // Flush allocates contiguous seq=11 and stamps view -> matching host echo=11 reconciles cleanly.
+        view.updateLastLocalInputSeq(11)
+        assertEquals(11, view.currentLastLocalInputSeq)
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.62f,
+            yNorm = 0.50f,
+            shapeHash = 1L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 11
+        )
+        assertEquals(0.62f, view.currentXNorm, 1e-5f)
     }
 }
