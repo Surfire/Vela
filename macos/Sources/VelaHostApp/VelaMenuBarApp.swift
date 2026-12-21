@@ -18,6 +18,7 @@ final class VelaMenuBarViewModel: ObservableObject {
 
     @Published var connectedClient: String?
     @Published var isAgentConnected: Bool = false
+    @Published var isLocalInteractiveSessionActive: Bool = false
     @Published var activePermissionTier: VelaClientPermissionTier = .fullControl
     @Published var activePeerId: String?
     @Published var lanIp: String = ""
@@ -131,7 +132,9 @@ final class VelaMenuBarViewModel: ObservableObject {
         }
 
         updateStore.hasActiveSessionProvider = { [weak self] in
-            (self?.isConnected ?? false) || (self?.isAgentConnected ?? false)
+            (self?.isConnected ?? false)
+                || (self?.isAgentConnected ?? false)
+                || (self?.isLocalInteractiveSessionActive ?? false)
         }
 
         controller.onStatusChange = { [weak self] client in
@@ -161,12 +164,19 @@ final class VelaMenuBarViewModel: ObservableObject {
                 self.isAgentConnected = isAgent
                 self.activePermissionTier = tier
                 self.activePeerId = peerId
-                if isAgent {
-                    self.emergencyStopMonitor.start { [weak self] in
-                        self?.emergencyStopAgent()
-                    }
-                } else {
-                    self.emergencyStopMonitor.stop()
+                self.syncEmergencyStopMonitor()
+                if !isAgent {
+                    self.updateStore.notifySessionEnded()
+                }
+            }
+        }
+
+        controller.onLocalInteractiveSessionChanged = { [weak self] active in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isLocalInteractiveSessionActive = active
+                self.syncEmergencyStopMonitor()
+                if !active && !self.isConnected && !self.isAgentConnected {
                     self.updateStore.notifySessionEnded()
                 }
             }
@@ -545,24 +555,64 @@ final class VelaMenuBarViewModel: ObservableObject {
         }
     }
 
+    func setLocalInteractiveSessionActive(_ active: Bool, onEmergencyStop: (@Sendable () -> Void)? = nil) {
+        isLocalInteractiveSessionActive = active
+        if let onEmergencyStop {
+            controller?.onLocalEmergencyStop = onEmergencyStop
+        } else if !active {
+            controller?.onLocalEmergencyStop = nil
+        }
+        controller?.setLocalInteractiveSessionActive(active)
+        syncEmergencyStopMonitor()
+    }
+
+    private func syncEmergencyStopMonitor() {
+        let onTrigger: (Set<EmergencyStopScope>) -> Void = { [weak self] scopes in
+            self?.emergencyStopAgent(triggeredScopes: scopes)
+        }
+        emergencyStopMonitor.setScopeActive(.remoteAgent, active: isAgentConnected, onTrigger: onTrigger)
+        emergencyStopMonitor.setScopeActive(.localInteractive, active: isLocalInteractiveSessionActive, onTrigger: onTrigger)
+    }
+
     func stopControlling() {
+        if isAgentConnected || isLocalInteractiveSessionActive {
+            emergencyStopAgent()
+            return
+        }
         emergencyStopMonitor.stop()
         VelaGuideOverlayController.shared.teardown()
         controller?.disconnectActiveClient()
         connectedClient = nil
         isAgentConnected = false
+        isLocalInteractiveSessionActive = false
         activePeerId = nil
         showFeedback("已停止远程控制")
     }
 
-    func emergencyStopAgent() {
+    func emergencyStopAgent(triggeredScopes: Set<EmergencyStopScope> = [.remoteAgent, .localInteractive]) {
+        // Step (a) <5ms: unmount Double-Esc hook & clear local HUD synchronously on MainActor
         emergencyStopMonitor.stop()
         VelaGuideOverlayController.shared.teardown()
-        controller?.disconnectActiveClient()
-        connectedClient = nil
-        isAgentConnected = false
-        activePeerId = nil
-        showFeedback("已通过双击 Esc 紧急断开 AI 代理")
+
+        // Step (b) <50ms: cancel queued inputs, flush AgentError("EMERGENCY_STOP") on Stream 0, then close
+        let outcome = controller?.emergencyStopSession()
+        let stoppedRemote = triggeredScopes.contains(.remoteAgent) || (outcome?.hadRemoteSession ?? false) || isAgentConnected
+        let stoppedLocal = triggeredScopes.contains(.localInteractive) || (outcome?.hadLocalInteractiveSession ?? false) || isLocalInteractiveSessionActive
+
+        if stoppedRemote {
+            connectedClient = nil
+            isAgentConnected = false
+            activePeerId = nil
+        }
+        isLocalInteractiveSessionActive = false
+
+        if stoppedRemote && stoppedLocal {
+            showFeedback("已通过双击 Esc 紧急停止本机与远端 AI 会话")
+        } else if stoppedRemote {
+            showFeedback("已通过双击 Esc 紧急断开 AI 代理")
+        } else {
+            showFeedback("已通过双击 Esc 紧急停止本机交互会话")
+        }
     }
 
     func setActivePermissionTier(_ tier: VelaClientPermissionTier) {
