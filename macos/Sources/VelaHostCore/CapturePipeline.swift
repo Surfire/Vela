@@ -826,6 +826,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return types.contains("org.webmproject.webp")
     }()
 
+    /// Optional callback invoked when ScreenCaptureKit unexpectedly stops an active `SCStream`
+    /// with an error so `HostSessionController` can run bounded self-heal recovery.
+    public var onStreamStoppedWithError: (@Sendable (_ displayID: CGDirectDisplayID, _ error: NSError) -> Void)? {
+        get { stateLock.withLock { onStreamStoppedWithErrorStorage } }
+        set { stateLock.withLock { onStreamStoppedWithErrorStorage = newValue } }
+    }
+    private var onStreamStoppedWithErrorStorage: (@Sendable (_ displayID: CGDirectDisplayID, _ error: NSError) -> Void)?
+
     public init(callbacks: EncodedVideoCallback, telemetry: SessionTelemetry? = nil) {
         self.callbacks = callbacks
         self.telemetry = telemetry
@@ -3034,17 +3042,23 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        stateLock.withLock {
+        let (wasActiveStream, stoppedDisplayID, callback): (Bool, CGDirectDisplayID, (@Sendable (CGDirectDisplayID, NSError) -> Void)?) = stateLock.withLock {
             if self.stream === stream {
+                let did = self.activeDisplayID
                 self.stream = nil
                 self.activeFilter = nil
                 self.activeDisplayID = kCGNullDirectDisplay
                 self.pendingOrActiveConfig = nil
+                return (true, did, self.onStreamStoppedWithErrorStorage)
             }
+            return (false, kCGNullDirectDisplay, nil)
         }
         print("[vela-capture] SCStream stopped with error: \(error)")
         let nsErr = error as NSError
         VelaDiagnosticLog.log("capture", level: "ERROR", "SCStream didStopWithError domain=\(nsErr.domain) code=\(nsErr.code): \(nsErr.localizedDescription)")
+        if wasActiveStream {
+            callback?(stoppedDisplayID, nsErr)
+        }
     }
 }
 

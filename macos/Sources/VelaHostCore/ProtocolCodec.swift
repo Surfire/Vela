@@ -554,6 +554,158 @@ public struct VelaLiveSessionControl: Codable, Sendable, Equatable {
     }
 }
 
+/// Six-state desktop classification matching Rust `vela_protocol::DesktopStateKind`
+/// (`#[serde(rename_all = "snake_case")]`). Unknown values parse gracefully as `.transitioning`.
+public enum VelaDesktopStateKind: String, Codable, Sendable, Equatable {
+    case interactive = "interactive"
+    case locked = "locked"
+    case securePrompt = "secure_prompt"
+    case accessDenied = "access_denied"
+    case transitioning = "transitioning"
+    case preLogon = "pre_logon"
+
+    public static func fromWire(_ raw: String?) -> VelaDesktopStateKind {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return .transitioning
+        }
+        return VelaDesktopStateKind(rawValue: trimmed) ?? .transitioning
+    }
+}
+
+/// Typed `ControlMessage::DesktopStateV2` (`61`) payload matching Rust `vela_protocol::ControlMessage::DesktopStateV2`.
+public struct VelaDesktopStateV2: Sendable, Equatable {
+    public let sessionId: UInt32
+    public let desktopEpoch: UInt64
+    public let state: VelaDesktopStateKind
+    public let desktopName: String
+    public let canCaptureSecureDesktop: Bool
+    public let canSendSas: Bool
+    public let inputFrozen: Bool
+    public let suggestedUsername: String
+
+    public init(
+        sessionId: UInt32,
+        desktopEpoch: UInt64,
+        state: VelaDesktopStateKind,
+        desktopName: String = "",
+        canCaptureSecureDesktop: Bool = false,
+        canSendSas: Bool = false,
+        inputFrozen: Bool = false,
+        suggestedUsername: String = ""
+    ) {
+        self.sessionId = sessionId
+        self.desktopEpoch = desktopEpoch
+        self.state = state
+        self.desktopName = desktopName
+        self.canCaptureSecureDesktop = canCaptureSecureDesktop
+        self.canSendSas = canSendSas
+        self.inputFrozen = inputFrozen
+        self.suggestedUsername = suggestedUsername
+    }
+}
+
+/// Mixed-DPI physical-pixel display geometry entry matching Rust `vela_protocol::DisplayGeometryEntryV2`.
+public struct VelaDisplayGeometryEntryV2: Codable, Sendable, Equatable {
+    public let epoch: UInt64
+    public let stableDeviceId: String
+    public let displayId: String
+    public let desktopEpoch: UInt64
+    public let monitorRectPx: [Int32]
+    public let workAreaPx: [Int32]
+    public let virtualDesktopRectPx: [Int32]
+    public let dpiX: UInt32
+    public let dpiY: UInt32
+    public let dpiPercent: UInt32
+    public let rotation: UInt16
+    public let captureRectPx: [Int32]
+    public let encodedWidth: UInt16
+    public let encodedHeight: UInt16
+    public let contentViewportPx: [Int32]
+    public let isPrimary: Bool
+    public let isVirtual: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case epoch
+        case stableDeviceId = "stable_device_id"
+        case displayId = "display_id"
+        case desktopEpoch = "desktop_epoch"
+        case monitorRectPx = "monitor_rect_px"
+        case workAreaPx = "work_area_px"
+        case virtualDesktopRectPx = "virtual_desktop_rect_px"
+        case dpiX = "dpi_x"
+        case dpiY = "dpi_y"
+        case dpiPercent = "dpi_percent"
+        case rotation
+        case captureRectPx = "capture_rect_px"
+        case encodedWidth = "encoded_width"
+        case encodedHeight = "encoded_height"
+        case contentViewportPx = "content_viewport_px"
+        case isPrimary = "is_primary"
+        case isVirtual = "is_virtual"
+    }
+
+    public init(
+        epoch: UInt64,
+        stableDeviceId: String,
+        displayId: String,
+        desktopEpoch: UInt64,
+        monitorRectPx: [Int32],
+        workAreaPx: [Int32],
+        virtualDesktopRectPx: [Int32],
+        dpiX: UInt32,
+        dpiY: UInt32,
+        dpiPercent: UInt32,
+        rotation: UInt16,
+        captureRectPx: [Int32],
+        encodedWidth: UInt16,
+        encodedHeight: UInt16,
+        contentViewportPx: [Int32],
+        isPrimary: Bool,
+        isVirtual: Bool
+    ) {
+        self.epoch = epoch
+        self.stableDeviceId = stableDeviceId
+        self.displayId = displayId
+        self.desktopEpoch = desktopEpoch
+        self.monitorRectPx = monitorRectPx.count == 4 ? monitorRectPx : [0, 0, 0, 0]
+        self.workAreaPx = workAreaPx.count == 4 ? workAreaPx : [0, 0, 0, 0]
+        self.virtualDesktopRectPx = virtualDesktopRectPx.count == 4 ? virtualDesktopRectPx : [0, 0, 0, 0]
+        self.dpiX = dpiX
+        self.dpiY = dpiY
+        self.dpiPercent = dpiPercent
+        self.rotation = rotation
+        self.captureRectPx = captureRectPx.count == 4 ? captureRectPx : [0, 0, 0, 0]
+        self.encodedWidth = encodedWidth
+        self.encodedHeight = encodedHeight
+        self.contentViewportPx = contentViewportPx.count == 4 ? contentViewportPx : [0, 0, 0, 0]
+        self.isPrimary = isPrimary
+        self.isVirtual = isVirtual
+    }
+
+    public func toDict() -> [String: Any] {
+        [
+            "epoch": epoch,
+            "stable_device_id": stableDeviceId,
+            "display_id": displayId,
+            "desktop_epoch": desktopEpoch,
+            "monitor_rect_px": monitorRectPx,
+            "work_area_px": workAreaPx,
+            "virtual_desktop_rect_px": virtualDesktopRectPx,
+            "dpi_x": dpiX,
+            "dpi_y": dpiY,
+            "dpi_percent": dpiPercent,
+            "rotation": rotation,
+            "capture_rect_px": captureRectPx,
+            "encoded_width": encodedWidth,
+            "encoded_height": encodedHeight,
+            "content_viewport_px": contentViewportPx,
+            "is_primary": isPrimary,
+            "is_virtual": isVirtual,
+        ]
+    }
+}
+
 public enum IncomingControl: Sendable {
     case hello(
         clientName: String,
@@ -648,6 +800,17 @@ public enum IncomingControl: Sendable {
         maxDatagramBytes: UInt16,
         fecSchemes: UInt8,
         adaptiveEnabled: Bool
+    )
+    case protocolExtensionCapabilities(
+        version: UInt16,
+        supportsDesktopStateV2: Bool,
+        supportsDisplayGeometryV2: Bool
+    )
+    case unlockSessionRequest(
+        requestId: UInt32,
+        username: String,
+        secret: String,
+        autoSubmit: Bool
     )
     case ping(tsUs: UInt64)
     case disconnect
@@ -1008,6 +1171,30 @@ public enum ProtocolCodec {
                 maxDatagramBytes: maxDatagramBytes,
                 fecSchemes: fecSchemes,
                 adaptiveEnabled: adaptiveEnabled
+            )
+
+        case "ProtocolExtensionCapabilities":
+            guard let o = val as? [String: Any] else { return nil }
+            let version = clampedUInt16(o["version"], default: 1)
+            let supportsDesktopStateV2 = (o["supports_desktop_state_v2"] as? Bool) ?? false
+            let supportsDisplayGeometryV2 = (o["supports_display_geometry_v2"] as? Bool) ?? false
+            return .protocolExtensionCapabilities(
+                version: version,
+                supportsDesktopStateV2: supportsDesktopStateV2,
+                supportsDisplayGeometryV2: supportsDisplayGeometryV2
+            )
+
+        case "UnlockSessionRequest":
+            guard let o = val as? [String: Any] else { return nil }
+            let requestId = clampedUInt32(o["request_id"])
+            let username = o["username"] as? String ?? ""
+            let secret = o["secret"] as? String ?? ""
+            let autoSubmit = (o["auto_submit"] as? Bool) ?? false
+            return .unlockSessionRequest(
+                requestId: requestId,
+                username: username,
+                secret: secret,
+                autoSubmit: autoSubmit
             )
 
         case "Ping":
@@ -1717,6 +1904,80 @@ public enum ProtocolCodec {
         ])
     }
 
+    public static func desktopStateV2JSON(_ state: VelaDesktopStateV2) -> Data? {
+        encodeJSON([
+            "DesktopStateV2": [
+                "session_id": state.sessionId,
+                "desktop_epoch": state.desktopEpoch,
+                "state": state.state.rawValue,
+                "desktop_name": state.desktopName,
+                "can_capture_secure_desktop": state.canCaptureSecureDesktop,
+                "can_send_sas": state.canSendSas,
+                "input_frozen": state.inputFrozen,
+                "suggested_username": state.suggestedUsername,
+            ]
+        ])
+    }
+
+    public static func displayGeometryV2JSON(
+        displays: [VelaDisplayGeometryEntryV2],
+        activeStableDeviceId: String? = nil,
+        targetReselectRequired: Bool = false
+    ) -> Data? {
+        var body: [String: Any] = [
+            "displays": displays.map { $0.toDict() },
+            "target_reselect_required": targetReselectRequired,
+        ]
+        body["active_stable_device_id"] = activeStableDeviceId ?? NSNull()
+        return encodeJSON(["DisplayGeometryV2": body])
+    }
+
+    public static func protocolExtensionCapabilitiesJSON(
+        version: UInt16 = 2,
+        supportsDesktopStateV2: Bool = true,
+        supportsDisplayGeometryV2: Bool = true
+    ) -> Data? {
+        encodeJSON([
+            "ProtocolExtensionCapabilities": [
+                "version": version,
+                "supports_desktop_state_v2": supportsDesktopStateV2,
+                "supports_display_geometry_v2": supportsDisplayGeometryV2,
+            ]
+        ])
+    }
+
+    /// Encodes `UnlockSessionRequest (64)`. Callers MUST NEVER log `secret` or the returned JSON bytes.
+    public static func unlockSessionRequestJSON(
+        requestId: UInt32,
+        username: String,
+        secret: String,
+        autoSubmit: Bool = true
+    ) -> Data? {
+        encodeJSON([
+            "UnlockSessionRequest": [
+                "request_id": requestId,
+                "username": username,
+                "secret": secret,
+                "auto_submit": autoSubmit,
+            ]
+        ])
+    }
+
+    public static func unlockSessionResponseJSON(
+        requestId: UInt32,
+        accepted: Bool,
+        errorCode: String? = nil,
+        message: String = ""
+    ) -> Data? {
+        var body: [String: Any] = [
+            "request_id": requestId,
+            "accepted": accepted,
+            "message": message,
+        ]
+        body["error_code"] = errorCode ?? NSNull()
+        return encodeJSON(["UnlockSessionResponse": body])
+    }
+
     public static func pong(tsUs: UInt64, rttUs: UInt32, fps: UInt8, bitrateKbps: UInt32) -> Data? {
         encodeJSON([
             "Pong": [
@@ -2116,6 +2377,74 @@ public enum ProtocolCodec {
                 adaptiveEnabled: adaptiveEnabled
             )
 
+        case "DesktopStateV2":
+            guard let o = val as? [String: Any] else { return nil }
+            let state = VelaDesktopStateV2(
+                sessionId: clampedUInt32(o["session_id"]),
+                desktopEpoch: (o["desktop_epoch"] as? NSNumber)?.uint64Value ?? 0,
+                state: VelaDesktopStateKind.fromWire(o["state"] as? String),
+                desktopName: o["desktop_name"] as? String ?? "",
+                canCaptureSecureDesktop: (o["can_capture_secure_desktop"] as? Bool) ?? false,
+                canSendSas: (o["can_send_sas"] as? Bool) ?? false,
+                inputFrozen: (o["input_frozen"] as? Bool) ?? false,
+                suggestedUsername: o["suggested_username"] as? String ?? ""
+            )
+            return .desktopStateV2(state)
+
+        case "DisplayGeometryV2":
+            guard let o = val as? [String: Any] else { return nil }
+            let rawDisplays = (o["displays"] as? [[String: Any]]) ?? []
+            func readRect4(_ raw: Any?) -> [Int32] {
+                guard let arr = raw as? [NSNumber], arr.count == 4 else { return [0, 0, 0, 0] }
+                return arr.map { $0.int32Value }
+            }
+            let displays: [VelaDisplayGeometryEntryV2] = rawDisplays.map { d in
+                VelaDisplayGeometryEntryV2(
+                    epoch: (d["epoch"] as? NSNumber)?.uint64Value ?? 0,
+                    stableDeviceId: d["stable_device_id"] as? String ?? "",
+                    displayId: d["display_id"] as? String ?? "",
+                    desktopEpoch: (d["desktop_epoch"] as? NSNumber)?.uint64Value ?? 0,
+                    monitorRectPx: readRect4(d["monitor_rect_px"]),
+                    workAreaPx: readRect4(d["work_area_px"]),
+                    virtualDesktopRectPx: readRect4(d["virtual_desktop_rect_px"]),
+                    dpiX: clampedUInt32(d["dpi_x"]),
+                    dpiY: clampedUInt32(d["dpi_y"]),
+                    dpiPercent: clampedUInt32(d["dpi_percent"]),
+                    rotation: clampedUInt16(d["rotation"]),
+                    captureRectPx: readRect4(d["capture_rect_px"]),
+                    encodedWidth: clampedUInt16(d["encoded_width"]),
+                    encodedHeight: clampedUInt16(d["encoded_height"]),
+                    contentViewportPx: readRect4(d["content_viewport_px"]),
+                    isPrimary: (d["is_primary"] as? Bool) ?? false,
+                    isVirtual: (d["is_virtual"] as? Bool) ?? false
+                )
+            }
+            let activeStableDeviceId = (o["active_stable_device_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let targetReselectRequired = (o["target_reselect_required"] as? Bool) ?? false
+            return .displayGeometryV2(
+                displays: displays,
+                activeStableDeviceId: activeStableDeviceId,
+                targetReselectRequired: targetReselectRequired
+            )
+
+        case "ProtocolExtensionCapabilities":
+            guard let o = val as? [String: Any] else { return nil }
+            return .protocolExtensionCapabilities(
+                version: clampedUInt16(o["version"], default: 1),
+                supportsDesktopStateV2: (o["supports_desktop_state_v2"] as? Bool) ?? false,
+                supportsDisplayGeometryV2: (o["supports_display_geometry_v2"] as? Bool) ?? false
+            )
+
+        case "UnlockSessionResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            let errorCode = (o["error_code"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            return .unlockSessionResponse(
+                requestId: clampedUInt32(o["request_id"]),
+                accepted: (o["accepted"] as? Bool) ?? false,
+                errorCode: errorCode,
+                message: o["message"] as? String ?? ""
+            )
+
         default:
             return nil
         }
@@ -2192,6 +2521,23 @@ public enum VelaHostControlMessage: Sendable, Equatable {
         maxDatagramBytes: UInt16,
         fecSchemes: UInt8,
         adaptiveEnabled: Bool
+    )
+    case desktopStateV2(VelaDesktopStateV2)
+    case displayGeometryV2(
+        displays: [VelaDisplayGeometryEntryV2],
+        activeStableDeviceId: String?,
+        targetReselectRequired: Bool
+    )
+    case protocolExtensionCapabilities(
+        version: UInt16,
+        supportsDesktopStateV2: Bool,
+        supportsDisplayGeometryV2: Bool
+    )
+    case unlockSessionResponse(
+        requestId: UInt32,
+        accepted: Bool,
+        errorCode: String?,
+        message: String
     )
     case disconnect
 }

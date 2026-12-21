@@ -39,6 +39,7 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("AppKit"),
+                .linkedFramework("Carbon"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("IOUSBHost"),

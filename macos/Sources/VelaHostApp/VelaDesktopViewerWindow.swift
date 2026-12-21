@@ -55,6 +55,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @Published var remoteScreenLocked: Bool = false
     @Published var remoteScreenSharingAvailable: Bool = false
     @Published var remoteLockSuggestedUsername: String = ""
+    @Published var remoteDesktopState: VelaDesktopStateKind = .interactive
+    @Published var remoteCanCaptureSecureDesktop: Bool = false
+    @Published var remoteCanSendSas: Bool = false
+    @Published var remoteDesktopName: String = ""
+    @Published var unlockUsernameInput: String = ""
+    @Published var unlockPasswordInput: String = ""
+    @Published var isSubmittingUnlock: Bool = false
+    @Published var unlockStatusMessage: String?
+    @Published var unlockStatusIsError: Bool = false
     @Published var activeColorPrimaries: String?
     @Published var activeColorTransfer: String?
 
@@ -111,7 +120,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private var lastLoggedViewerStatsAtBySlot: [String: TimeInterval] = [:]
     private var autoReconnectAttemptBySlot: [String: Int] = [:]
     private var autoReconnectTasksBySlot: [String: DispatchWorkItem] = [:]
-    private static let autoReconnectDelaysSec: [Double] = [0.35, 0.70, 1.20, 2.00]
+    private static let autoReconnectDelaysSec: [Double] = VelaViewerSessionPool.autoReconnectDelaysSec
+    private var nextUnlockRequestId: UInt32 = 1
     private var gamepadRetryAttemptBySlot: [String: Int] = [:]
     private var gamepadRetryTasksBySlot: [String: DispatchWorkItem] = [:]
     private var gamepadBridge: MacGamepadSessionBridge?
@@ -141,25 +151,30 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         connectedSlots.count < VelaViewerSessionPool.maxConcurrentHosts
     }
 
+    var unlockBarState: VelaViewerUnlockBarState {
+        VelaViewerUnlockBarState.resolve(
+            hostOs: activeHostOs,
+            desktopState: remoteDesktopState,
+            legacyScreenLocked: remoteScreenLocked,
+            screenSharingAvailable: remoteScreenSharingAvailable,
+            canCaptureSecureDesktop: remoteCanCaptureSecureDesktop,
+            canSendSas: remoteCanSendSas,
+            suggestedUsername: remoteLockSuggestedUsername,
+            desktopName: remoteDesktopName
+        )
+    }
+
     /// True ONLY when connected to a locked Windows Host whose Winlogon LockGdiPump/unlock path
-    /// is available; locked macOS Hosts stop ScreenCaptureKit and cannot unlock via unprivileged CGEvents.
+    /// is available; kept for compatibility alongside `unlockBarState`.
     var canTypePasswordToUnlockRemote: Bool {
-        remoteScreenLocked
-            && activeHostOs.lowercased() == "windows"
-            && remoteScreenSharingAvailable
+        unlockBarState.mode == .unlockForm
     }
 
     var remoteScreenLockBannerText: String {
-        if canTypePasswordToUnlockRemote {
-            return "远程 Windows 已锁屏 · 可直接键入密码解锁"
+        if let hint = unlockBarState.actionHintText, !hint.isEmpty {
+            return "\(unlockBarState.titleText) · \(hint)"
         }
-        if activeHostOs.lowercased() == "macos" {
-            if remoteScreenSharingAvailable {
-                return "远程 Mac 已锁屏 · 画面已暂停，请使用「屏幕共享」或在本机解锁"
-            }
-            return "远程 Mac 已锁屏 · 画面已暂停，请先在 Mac 本机解锁"
-        }
-        return "远程电脑已锁屏 · 当前无法远程解锁，请先在远程主机本机解锁"
+        return unlockBarState.titleText
     }
 
     private var activeBridge: VelaClientBridge? {
@@ -267,7 +282,14 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             self?.canvasView.setHdrMode(enabled)
         }
         videoPipeline.onStillImageReady = { [weak self] cgImage in
-            self?.canvasView.setStillOverlayImage(cgImage)
+            guard let self else { return }
+            if let cgImage,
+               cgImage.width > 0,
+               cgImage.height > 0,
+               (self.canvasView.remoteVideoSize == .zero || self.remoteScreenLocked) {
+                self.canvasView.remoteVideoSize = CGSize(width: cgImage.width, height: cgImage.height)
+            }
+            self.canvasView.setStillOverlayImage(cgImage)
         }
     }
 
@@ -790,6 +812,47 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         activeGamepadWarningMessage = nil
     }
 
+    /// Submits `UnlockSessionRequest (64)` over mTLS 1.3 QUIC Stream 0 for both Windows and macOS hosts.
+    /// NEVER logs `unlockPasswordInput`.
+    func submitRemoteUnlock() {
+        guard let bridge = activeBridge, !isSubmittingUnlock else { return }
+        let password = unlockPasswordInput
+        guard !password.isEmpty else {
+            unlockStatusIsError = true
+            unlockStatusMessage = "请输入解锁密码"
+            return
+        }
+        let username = unlockUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? remoteLockSuggestedUsername
+            : unlockUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reqId = nextUnlockRequestId
+        nextUnlockRequestId &+= 1
+        guard let payload = ProtocolCodec.unlockSessionRequestJSON(
+            requestId: reqId,
+            username: username,
+            secret: password,
+            autoSubmit: true
+        ) else { return }
+        isSubmittingUnlock = true
+        unlockStatusIsError = false
+        unlockStatusMessage = "正在发送解锁请求…"
+        _ = bridge.sendControlJSON(payload)
+    }
+
+    /// Sends Windows Secure Attention Sequence (`Ctrl + Alt + ForwardDelete (117)`) to trigger `SendSAS`.
+    func sendRemoteCtrlAltDel() {
+        guard let bridge = activeBridge else { return }
+        let mods: UInt32 = 0x02 | 0x04 // CONTROL | OPTION
+        if let down = ProtocolCodec.keyInput(macKeycode: 117, modifiers: mods, down: true) {
+            _ = bridge.sendControlJSON(down)
+        }
+        if let up = ProtocolCodec.keyInput(macKeycode: 117, modifiers: mods, down: false) {
+            _ = bridge.sendControlJSON(up)
+        }
+        unlockStatusIsError = false
+        unlockStatusMessage = "已发送 Ctrl+Alt+Del"
+    }
+
     private func sendReleasedInput(_ release: VelaViewerReleasedInput, toSlotId slotId: String) {
         guard let bridge = bridges[slotId] else { return }
         switch release.kind {
@@ -966,8 +1029,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         cursorCache.reset()
         lastCursorShapeLock.withLock { $0 = (0, true) }
         canvasView.isRemoteConnected = false
-        canvasView.remoteVideoSize = .zero
-        canvasView.setStillOverlayImage(nil)
+        if removingDisplayedImage {
+            canvasView.remoteVideoSize = .zero
+            canvasView.setStillOverlayImage(nil)
+        }
     }
 
     private func executeSlotCommands(_ commands: [VelaViewerSlotCommand]) {
@@ -1022,9 +1087,25 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             remoteBitrateKbps = active.remoteBitrateKbps
             focusNoticeText = active.focusNoticeText
             remoteScreenLocked = active.remoteScreenLocked
+            remoteDesktopState = active.remoteDesktopState
+            remoteCanCaptureSecureDesktop = active.remoteCanCaptureSecureDesktop
+            remoteCanSendSas = active.remoteCanSendSas
+            remoteDesktopName = active.remoteDesktopName
             let lockInfo = slotScreenLockInfo[active.id]
-            remoteScreenSharingAvailable = lockInfo?.screenSharingAvailable ?? false
-            remoteLockSuggestedUsername = lockInfo?.suggestedUsername ?? ""
+            remoteScreenSharingAvailable = lockInfo?.screenSharingAvailable ?? active.remoteCanCaptureSecureDesktop
+            let suggestedUser = !active.remoteSuggestedUsername.isEmpty
+                ? active.remoteSuggestedUsername
+                : (lockInfo?.suggestedUsername ?? "")
+            remoteLockSuggestedUsername = suggestedUser
+            if unlockUsernameInput.isEmpty && !suggestedUser.isEmpty {
+                unlockUsernameInput = suggestedUser
+            }
+            if active.remoteDesktopState == .interactive && !active.remoteScreenLocked {
+                unlockPasswordInput = ""
+                isSubmittingUnlock = false
+                unlockStatusMessage = nil
+                unlockStatusIsError = false
+            }
             let colorInfo = slotColorMetadata[active.id]
             activeColorPrimaries = colorInfo?.primaries
             activeColorTransfer = colorInfo?.transfer
@@ -1050,6 +1131,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             remoteScreenLocked = false
             remoteScreenSharingAvailable = false
             remoteLockSuggestedUsername = ""
+            remoteDesktopState = .interactive
+            remoteCanCaptureSecureDesktop = false
+            remoteCanSendSas = false
+            remoteDesktopName = ""
+            unlockUsernameInput = ""
+            unlockPasswordInput = ""
+            isSubmittingUnlock = false
+            unlockStatusMessage = nil
+            unlockStatusIsError = false
             activeColorPrimaries = nil
             activeColorTransfer = nil
             activeHostDisplays = []
@@ -1499,6 +1589,14 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             if let hzMsg = ProtocolCodec.refreshRateControl(targetHz: outcome.targetRefreshHz) {
                 _ = bridges[finalSlotId]?.sendControlJSON(hzMsg)
             }
+            // Negotiate v0.9+ DesktopStateV2 / DisplayGeometryV2 right after HelloAck.
+            if let extCaps = ProtocolCodec.protocolExtensionCapabilitiesJSON(
+                version: 2,
+                supportsDesktopStateV2: true,
+                supportsDisplayGeometryV2: true
+            ) {
+                _ = bridges[finalSlotId]?.sendControlJSON(extCaps)
+            }
             maybeAutoCorrectOversizedDpi(slotId: finalSlotId, width: displayWidth, height: displayHeight, scale: scale)
             if stillActive {
                 syncPublishedFromPool()
@@ -1670,13 +1768,80 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 screenSharingAvailable: screenSharingAvailable,
                 suggestedUsername: suggestedUsername
             )
-            sessionPool.updateSlot(slotId) { $0.remoteScreenLocked = locked }
-            if isActive {
-                remoteScreenLocked = locked
-                remoteScreenSharingAvailable = screenSharingAvailable
-                remoteLockSuggestedUsername = suggestedUsername
-                syncActiveGamepadBridgeTarget()
+            sessionPool.updateSlot(slotId) { slot in
+                slot.remoteScreenLocked = locked
+                if !suggestedUsername.isEmpty {
+                    slot.remoteSuggestedUsername = suggestedUsername
+                }
+                if !locked {
+                    if slot.remoteDesktopState == .locked || slot.remoteDesktopState == .preLogon || slot.remoteDesktopState == .accessDenied || slot.remoteDesktopState == .transitioning {
+                        slot.remoteDesktopState = .interactive
+                    }
+                    slot.remoteInputFrozen = false
+                } else if slot.remoteDesktopState == .interactive {
+                    slot.remoteDesktopState = (slot.hostOs.lowercased() == "macos" && !screenSharingAvailable)
+                        ? .accessDenied
+                        : .locked
+                }
             }
+            if isActive {
+                syncPublishedFromPool()
+            }
+
+        case let .desktopStateV2(v2):
+            let slotId = initialSlotId
+            let hostName = sessionPool.slot(for: slotId)?.hostName ?? slotId
+            let isLockedState = (v2.state == .locked || v2.state == .preLogon || v2.state == .accessDenied || v2.state == .transitioning)
+            VelaDiagnosticLog.log(
+                "viewer",
+                "DesktopStateV2 host=\(hostName) state=\(v2.state.rawValue) epoch=\(v2.desktopEpoch) captureSecure=\(v2.canCaptureSecureDesktop) sas=\(v2.canSendSas) frozen=\(v2.inputFrozen)"
+            )
+            slotScreenLockInfo[slotId] = (
+                locked: isLockedState,
+                screenSharingAvailable: v2.canCaptureSecureDesktop,
+                suggestedUsername: v2.suggestedUsername
+            )
+            sessionPool.updateSlot(slotId) { slot in
+                slot.remoteScreenLocked = isLockedState
+                slot.remoteDesktopState = v2.state
+                slot.remoteCanCaptureSecureDesktop = v2.canCaptureSecureDesktop
+                slot.remoteCanSendSas = v2.canSendSas
+                slot.remoteInputFrozen = v2.inputFrozen
+                slot.remoteDesktopName = v2.desktopName
+                if !v2.suggestedUsername.isEmpty {
+                    slot.remoteSuggestedUsername = v2.suggestedUsername
+                }
+            }
+            if isActive {
+                syncPublishedFromPool()
+                if v2.state == .interactive {
+                    restoreCanvasFocusIfNeeded()
+                }
+            }
+
+        case let .unlockSessionResponse(_, accepted, errorCode, message):
+            if isActive {
+                isSubmittingUnlock = false
+                if accepted {
+                    unlockPasswordInput = ""
+                    unlockStatusIsError = false
+                    unlockStatusMessage = message.isEmpty ? "已提交解锁请求，正在恢复桌面…" : message
+                } else {
+                    unlockStatusIsError = true
+                    if errorCode == "SCREEN_SHARING_DISABLED" {
+                        unlockStatusMessage = message.isEmpty
+                            ? "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」"
+                            : message
+                    } else if errorCode == "AUTH_FAILED" {
+                        unlockStatusMessage = "用户名或密码不正确，请重试"
+                    } else {
+                        unlockStatusMessage = message.isEmpty ? "远程解锁失败（\(errorCode ?? "UNKNOWN")）" : message
+                    }
+                }
+            }
+
+        case .displayGeometryV2, .protocolExtensionCapabilities:
+            break
 
         case let .fileOffer(transferId, filename, _, _):
             let slotId = initialSlotId
@@ -2367,19 +2532,145 @@ struct VelaDesktopViewerView: View {
                         .background(.ultraThinMaterial, in: Capsule())
                         .overlay(Capsule().strokeBorder(palette.amber.opacity(0.4), lineWidth: 1))
                         .padding(.bottom, 16)
-                    } else if model.remoteScreenLocked {
-                        HStack(spacing: 7) {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(model.canTypePasswordToUnlockRemote ? palette.accent : palette.amber)
-                            Text(model.remoteScreenLockBannerText)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.92))
+                    } else {
+                        let unlockState = model.unlockBarState
+                        switch unlockState.mode {
+                        case .hidden:
+                            EmptyView()
+
+                        case .securePromptBadge:
+                            HStack(spacing: 6) {
+                                Image(systemName: "lock.shield.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.accent)
+                                Text(unlockState.titleText)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(palette.accent.opacity(0.35), lineWidth: 1))
+                            .padding(.bottom, 14)
+
+                        case .transitioningBanner:
+                            HStack(spacing: 7) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(unlockState.titleText)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.bottom, 14)
+
+                        case .accessDeniedHint:
+                            VStack(spacing: 5) {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "lock.trianglebadge.exclamationmark.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(palette.amber)
+                                    Text(unlockState.titleText)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                    if unlockState.showCtrlAltDelButton {
+                                        Button("Ctrl+Alt+Del") {
+                                            model.sendRemoteCtrlAltDel()
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(palette.primaryCtaInk)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 3.5)
+                                        .background(palette.primaryCtaFill, in: Capsule())
+                                    }
+                                }
+                                if let hint = unlockState.actionHintText {
+                                    Text(hint)
+                                        .font(.system(size: 11, weight: .regular))
+                                        .foregroundStyle(.white.opacity(0.80))
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.amber.opacity(0.4), lineWidth: 1))
+                            .padding(.bottom, 14)
+
+                        case .unlockForm:
+                            VStack(spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "lock.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(palette.accent)
+                                    Text(unlockState.titleText)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                    if unlockState.showUsernameField {
+                                        TextField("用户名", text: $model.unlockUsernameInput)
+                                            .textFieldStyle(.plain)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .frame(width: 110)
+                                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    }
+                                    SecureField("输入密码解锁", text: $model.unlockPasswordInput)
+                                        .textFieldStyle(.plain)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .frame(width: 165)
+                                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .onSubmit {
+                                            model.submitRemoteUnlock()
+                                        }
+                                    Button {
+                                        model.submitRemoteUnlock()
+                                    } label: {
+                                        if model.isSubmittingUnlock {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .frame(width: 36, height: 16)
+                                        } else {
+                                            Text("解锁")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                                .foregroundStyle(palette.primaryCtaInk)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 4)
+                                                .background(palette.primaryCtaFill, in: Capsule())
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(model.isSubmittingUnlock)
+                                    if unlockState.showCtrlAltDelButton {
+                                        Button("Ctrl+Alt+Del") {
+                                            model.sendRemoteCtrlAltDel()
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(Color.white.opacity(0.14), in: Capsule())
+                                    }
+                                }
+                                if let status = model.unlockStatusMessage, !status.isEmpty {
+                                    Text(status)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(model.unlockStatusIsError ? palette.amber : .white.opacity(0.82))
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                            .padding(.bottom, 14)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, 14)
                     }
                 }
             }
