@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreGraphics
 import CryptoKit
 import CVelaCore
 import Darwin
@@ -448,11 +449,23 @@ private final class VelaUpdateTransport: NSObject, URLSessionTaskDelegate, @unch
     }
 }
 
+public enum VelaAutoUpdateDecision: Equatable, Sendable {
+    case skipUpToDate
+    case skipDisabled
+    case skipNotInstallable
+    case skipParentNotWritable
+    case waitForIdle
+    case installNow
+}
+
 // MARK: - Updater Core
 
 public final class VelaUpdater: Sendable {
     public static let defaultVersion = "0.8.2"
     public static let defaultBuild = "43"
+    public static let autoUpdateMinIdleSeconds: TimeInterval = 60
+    public static let backgroundPollInterval: TimeInterval = 6 * 60 * 60
+    public static let pendingIdleRecheckInterval: TimeInterval = 30
     public static let bundleIdentifier = "app.vela.host"
     public static let localSignerCommonName = "Vela Local Code Signing"
     public static let localSignerCommonNames: Set<String> = [
@@ -1138,6 +1151,53 @@ public final class VelaUpdater: Sendable {
                 ?? URL(string: "https://github.com/Surfire/Vela/releases/latest")!
         }
         return URL(string: "https://github.com/Surfire/Vela/releases/latest")!
+    }
+
+    /// Pure autonomous auto-update policy matching the cross-platform idle upgrade contract.
+    public static func decideAutoUpdateAction(
+        autoInstallEnabled: Bool,
+        hasAvailableRelease: Bool,
+        installableInPlace: Bool,
+        isParentDirectoryWritable: Bool,
+        hasActiveSession: Bool,
+        userIdleSeconds: TimeInterval,
+        alreadyAttemptedThisRelease: Bool
+    ) -> VelaAutoUpdateDecision {
+        guard hasAvailableRelease else {
+            return .skipUpToDate
+        }
+        guard autoInstallEnabled, !alreadyAttemptedThisRelease else {
+            return .skipDisabled
+        }
+        guard installableInPlace else {
+            return .skipNotInstallable
+        }
+        guard isParentDirectoryWritable else {
+            return .skipParentNotWritable
+        }
+        if hasActiveSession || userIdleSeconds < autoUpdateMinIdleSeconds {
+            return .waitForIdle
+        }
+        return .installNow
+    }
+
+    /// Fail-closed check ensuring the resolved parent directory of `bundleURL` is writable so
+    /// autonomous in-place upgrades never trigger a macOS administrator authorization prompt.
+    public static func isParentDirectoryWritable(for bundleURL: URL) -> Bool {
+        let resolvedPath: String
+        if let resolved = realpath(bundleURL.path, nil) {
+            resolvedPath = String(cString: resolved)
+            free(resolved)
+        } else {
+            resolvedPath = bundleURL.standardizedFileURL.path
+        }
+        let parent = URL(fileURLWithPath: resolvedPath, isDirectory: true).deletingLastPathComponent()
+        return FileManager.default.isWritableFile(atPath: parent.path)
+    }
+
+    /// Returns seconds since the last combined HID input event, clamped to `>= 0`.
+    public static func systemUserIdleSeconds() -> TimeInterval {
+        max(0, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .null))
     }
 
     /// Returns `true` when running from a `.app` bundle with a non-ad-hoc certificate chain
@@ -2656,7 +2716,7 @@ public final class VelaUpdater: Sendable {
     }
 }
 
-// MARK: - Observable Update Store (24h Throttled Background Check)
+// MARK: - Observable Update Store (Background Check & Autonomous Idle Auto-Install)
 
 @MainActor
 public final class VelaUpdateStore: ObservableObject {
@@ -2665,11 +2725,14 @@ public final class VelaUpdateStore: ObservableObject {
     private static let channelKey = "vela.updates.channel.v1"
     private static let lastCheckKey = "vela.updates.lastCheckAt.v1"
     private static let autoCheckKey = "vela.updates.autoCheck.v1"
+    private static let autoInstallKey = "vela.updates.autoInstall.v1"
 
     @Published public var channel: VelaUpdateChannel {
         didSet {
             guard channel != oldValue else { return }
             defaults.set(channel.rawValue, forKey: Self.channelKey)
+            cancelIdleWait()
+            lastAutoInstallAttemptKey = nil
             availableRelease = nil
             statusMessage = nil
             errorMessage = nil
@@ -2687,17 +2750,39 @@ public final class VelaUpdateStore: ObservableObject {
         }
     }
 
+    @Published public var autoInstallEnabled: Bool {
+        didSet {
+            defaults.set(autoInstallEnabled, forKey: Self.autoInstallKey)
+            if autoInstallEnabled {
+                if availableRelease != nil && !isInstalling {
+                    evaluatePendingAutoInstall()
+                }
+            } else {
+                cancelIdleWait()
+            }
+        }
+    }
+
     @Published public private(set) var availableRelease: VelaReleaseManifest?
     @Published public private(set) var installableInPlace: Bool = false
     @Published public private(set) var isChecking: Bool = false
     @Published public private(set) var isInstalling: Bool = false
+    @Published public private(set) var isPendingIdleInstall: Bool = false
     @Published public private(set) var downloadProgress: VelaDownloadProgress?
     @Published public private(set) var hasChecked: Bool = false
     @Published public private(set) var lastCheckedAt: Date?
     @Published public private(set) var statusMessage: String?
     @Published public private(set) var errorMessage: String?
 
+    public var hasActiveSessionProvider: (@MainActor () -> Bool)?
+    public var userIdleSecondsProvider: @Sendable () -> TimeInterval = VelaUpdater.systemUserIdleSeconds
+    public var parentDirectoryWritableProvider: @Sendable (URL) -> Bool = VelaUpdater.isParentDirectoryWritable(for:)
+    public var relaunchHandler: @MainActor (URL) -> Void = { VelaUpdater.relaunchBundle(at: $0) }
+    public var idleRecheckInterval: Duration = .seconds(Int(VelaUpdater.pendingIdleRecheckInterval))
+    public var autoInstallActionForTest: (@Sendable (VelaReleaseManifest) async throws -> Void)?
+
     private var skippedDownloadSources: Set<String> = []
+    private var lastAutoInstallAttemptKey: String?
 
     public let isAdHocBuild: Bool
     public let isLocalSignerBuild: Bool
@@ -2708,6 +2793,7 @@ public final class VelaUpdateStore: ObservableObject {
     private let updater: VelaUpdater
     private var activeTask: Task<Void, Never>?
     private var backgroundTask: Task<Void, Never>?
+    private var idleWaitTask: Task<Void, Never>?
 
     public init(
         defaults: UserDefaults = .standard,
@@ -2732,6 +2818,7 @@ public final class VelaUpdateStore: ObservableObject {
         }
 
         self.autoCheckEnabled = defaults.object(forKey: Self.autoCheckKey) as? Bool ?? true
+        self.autoInstallEnabled = defaults.object(forKey: Self.autoInstallKey) as? Bool ?? true
         if let ts = defaults.object(forKey: Self.lastCheckKey) as? Double {
             self.lastCheckedAt = Date(timeIntervalSince1970: ts)
         }
@@ -2740,10 +2827,21 @@ public final class VelaUpdateStore: ObservableObject {
     deinit {
         activeTask?.cancel()
         backgroundTask?.cancel()
+        idleWaitTask?.cancel()
     }
 
     public var hasAvailableUpdate: Bool {
         availableRelease != nil
+    }
+
+    private static func releaseKey(_ release: VelaReleaseManifest) -> String {
+        "\(release.version)+\(release.build)"
+    }
+
+    private func cancelIdleWait() {
+        idleWaitTask?.cancel()
+        idleWaitTask = nil
+        isPendingIdleInstall = false
     }
 
     public func shouldAutoCheck(now: Date = Date()) -> Bool {
@@ -2752,18 +2850,98 @@ public final class VelaUpdateStore: ObservableObject {
         return now.timeIntervalSince(lastCheckedAt) >= Self.checkInterval
     }
 
-    /// Schedules a non-blocking background update check throttled to once per 24 hours.
-    public func scheduleBackgroundCheck(initialDelay: Duration = .seconds(25)) {
+    /// Schedules a continuous cancellable background update check loop.
+    public func scheduleBackgroundCheck(
+        initialDelay: Duration = .seconds(25),
+        pollInterval: Duration = .seconds(Int(VelaUpdater.backgroundPollInterval))
+    ) {
         guard backgroundTask == nil, autoCheckEnabled else { return }
-        backgroundTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: initialDelay)
-            } catch {
-                return
+        backgroundTask = Task { @MainActor [weak self] in
+            var delay = initialDelay
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled, self.autoCheckEnabled else { return }
+                if self.shouldAutoCheck() && !self.isChecking && !self.isInstalling {
+                    self.checkForUpdates(userInitiated: false)
+                }
+                delay = pollInterval
             }
-            guard let self, !Task.isCancelled else { return }
-            if self.shouldAutoCheck() && !self.isChecking && !self.isInstalling {
-                self.checkForUpdates(userInitiated: false)
+        }
+    }
+
+    /// Re-evaluates a pending auto-install immediately after a remote or agent session disconnects.
+    public func notifySessionEnded() {
+        guard !isInstalling else { return }
+        guard isPendingIdleInstall || (availableRelease != nil && autoInstallEnabled) else { return }
+        evaluatePendingAutoInstall()
+    }
+
+    /// Evaluates whether a discovered update should wait for idle, skip, or install autonomously.
+    public func evaluatePendingAutoInstall() {
+        guard !isInstalling else { return }
+        guard let release = availableRelease else {
+            cancelIdleWait()
+            return
+        }
+        let releaseKey = Self.releaseKey(release)
+        let decision = VelaUpdater.decideAutoUpdateAction(
+            autoInstallEnabled: autoInstallEnabled,
+            hasAvailableRelease: true,
+            installableInPlace: installableInPlace,
+            isParentDirectoryWritable: parentDirectoryWritableProvider(updater.bundleURL),
+            hasActiveSession: hasActiveSessionProvider?() ?? false,
+            userIdleSeconds: userIdleSecondsProvider(),
+            alreadyAttemptedThisRelease: lastAutoInstallAttemptKey == releaseKey
+        )
+        switch decision {
+        case .installNow:
+            lastAutoInstallAttemptKey = releaseKey
+            cancelIdleWait()
+            VelaDiagnosticLog.log(
+                "updater",
+                "Starting autonomous idle auto-update version=\(release.version) build=\(release.build)"
+            )
+            performInstall(release: release, excludeSources: [], isAutoInstall: true)
+        case .waitForIdle:
+            isPendingIdleInstall = true
+            statusMessage = "已发现 v\(release.version)，等待空闲后自动更新"
+            startIdleWaitLoopIfNeeded()
+        case .skipParentNotWritable:
+            cancelIdleWait()
+            statusMessage = "发现新版本 v\(release.version)（应用目录无写权限，请手动更新）"
+        case .skipNotInstallable, .skipDisabled, .skipUpToDate:
+            cancelIdleWait()
+        }
+    }
+
+    private func startIdleWaitLoopIfNeeded() {
+        guard idleWaitTask == nil else { return }
+        idleWaitTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let delay = self.idleRecheckInterval
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                guard self.isPendingIdleInstall,
+                      self.autoInstallEnabled,
+                      !self.isInstalling,
+                      self.availableRelease != nil else {
+                    self.idleWaitTask = nil
+                    return
+                }
+                self.evaluatePendingAutoInstall()
+                if !self.isPendingIdleInstall {
+                    self.idleWaitTask = nil
+                    return
+                }
             }
         }
     }
@@ -2793,7 +2971,10 @@ public final class VelaUpdateStore: ObservableObject {
                 if let rel = result.release {
                     let buildSuffix = rel.build.isEmpty ? "" : " (build \(rel.build))"
                     self.statusMessage = "发现新版本 v\(rel.version)\(buildSuffix)"
+                    self.evaluatePendingAutoInstall()
                 } else {
+                    self.cancelIdleWait()
+                    self.lastAutoInstallAttemptKey = nil
                     self.statusMessage = "已是最新版本 v\(self.currentVersion) (build \(self.currentBuild))"
                 }
             } catch {
@@ -2816,11 +2997,43 @@ public final class VelaUpdateStore: ObservableObject {
             return
         }
         if isInstalling && excludeSources.isEmpty { return }
+        lastAutoInstallAttemptKey = nil
+        cancelIdleWait()
+        performInstall(release: release, excludeSources: excludeSources, isAutoInstall: false)
+    }
+
+    private func performInstall(
+        release: VelaReleaseManifest,
+        excludeSources: Set<String>,
+        isAutoInstall: Bool
+    ) {
         activeTask?.cancel()
         isInstalling = true
         skippedDownloadSources = excludeSources
         downloadProgress = nil
         errorMessage = nil
+        if let autoInstallActionForTest, isAutoInstall {
+            statusMessage = "正在静默安装更新…"
+            let bundleURL = updater.bundleURL
+            activeTask = Task { @MainActor [weak self] in
+                do {
+                    try await autoInstallActionForTest(release)
+                    guard let self else { return }
+                    self.statusMessage = "更新完成，正在重新启动…"
+                    self.isInstalling = false
+                    self.relaunchHandler(bundleURL)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard let self else { return }
+                    self.errorMessage = error.localizedDescription
+                    self.statusMessage = nil
+                    self.isInstalling = false
+                }
+            }
+            return
+        }
+
         statusMessage = excludeSources.isEmpty
             ? "正在测速优选下载节点…"
             : "正在切换更快的下载节点…"
@@ -2842,7 +3055,7 @@ public final class VelaUpdateStore: ObservableObject {
                 guard let self else { return }
                 self.statusMessage = "更新完成，正在重新启动…"
                 self.isInstalling = false
-                VelaUpdater.relaunchBundle(at: updater.bundleURL)
+                self.relaunchHandler(updater.bundleURL)
             } catch is CancellationError {
                 return
             } catch {

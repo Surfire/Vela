@@ -130,6 +130,10 @@ final class VelaMenuBarViewModel: ObservableObject {
             }
         }
 
+        updateStore.hasActiveSessionProvider = { [weak self] in
+            (self?.isConnected ?? false) || (self?.isAgentConnected ?? false)
+        }
+
         controller.onStatusChange = { [weak self] client in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -139,6 +143,8 @@ final class VelaMenuBarViewModel: ObservableObject {
                     self.isQRExpanded = false
                     self.pollPermissionsOnce()
                     self.startPermissionPolling()
+                } else {
+                    self.updateStore.notifySessionEnded()
                 }
             }
         }
@@ -161,6 +167,7 @@ final class VelaMenuBarViewModel: ObservableObject {
                     }
                 } else {
                     self.emergencyStopMonitor.stop()
+                    self.updateStore.notifySessionEnded()
                 }
             }
         }
