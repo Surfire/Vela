@@ -140,6 +140,12 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
     public var focusNoticeText: String?
     public var pendingFocusNoticePoint: VelaNormalizedPoint
     public var remoteScreenLocked: Bool
+    public var remoteDesktopState: VelaDesktopStateKind
+    public var remoteCanCaptureSecureDesktop: Bool
+    public var remoteCanSendSas: Bool
+    public var remoteInputFrozen: Bool
+    public var remoteDesktopName: String
+    public var remoteSuggestedUsername: String
 
     public init(savedHost: VelaSavedHost, connectionEpoch: UInt64 = 0) {
         self.id = savedHost.id
@@ -180,6 +186,151 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
         self.focusNoticeText = nil
         self.pendingFocusNoticePoint = VelaNormalizedPoint()
         self.remoteScreenLocked = false
+        self.remoteDesktopState = .interactive
+        self.remoteCanCaptureSecureDesktop = false
+        self.remoteCanSendSas = false
+        self.remoteInputFrozen = false
+        self.remoteDesktopName = ""
+        self.remoteSuggestedUsername = ""
+    }
+}
+
+/// Pure, unit-testable presentation state for the unified Windows + macOS Desktop Viewer lock/unlock bar.
+public struct VelaViewerUnlockBarState: Sendable, Equatable {
+    public enum Mode: Sendable, Equatable {
+        case hidden
+        case unlockForm
+        case accessDeniedHint
+        case transitioningBanner
+        case securePromptBadge
+    }
+
+    public let mode: Mode
+    public let titleText: String
+    public let actionHintText: String?
+    public let showUsernameField: Bool
+    public let showCtrlAltDelButton: Bool
+    public let suggestedUsername: String
+
+    public init(
+        mode: Mode,
+        titleText: String,
+        actionHintText: String? = nil,
+        showUsernameField: Bool = false,
+        showCtrlAltDelButton: Bool = false,
+        suggestedUsername: String = ""
+    ) {
+        self.mode = mode
+        self.titleText = titleText
+        self.actionHintText = actionHintText
+        self.showUsernameField = showUsernameField
+        self.showCtrlAltDelButton = showCtrlAltDelButton
+        self.suggestedUsername = suggestedUsername
+    }
+
+    public static func resolve(
+        hostOs: String,
+        desktopState: VelaDesktopStateKind,
+        legacyScreenLocked: Bool,
+        screenSharingAvailable: Bool,
+        canCaptureSecureDesktop: Bool,
+        canSendSas: Bool,
+        suggestedUsername: String,
+        desktopName: String = ""
+    ) -> VelaViewerUnlockBarState {
+        let lowerOs = hostOs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isWindows = (lowerOs == "windows")
+        let isMacOS = (lowerOs == "macos")
+
+        // Normalize legacy v1 ScreenLockState hosts that never emitted DesktopStateV2.
+        let effectiveState: VelaDesktopStateKind
+        if desktopState == .interactive && legacyScreenLocked {
+            if isMacOS && !screenSharingAvailable {
+                effectiveState = .accessDenied
+            } else {
+                effectiveState = .locked
+            }
+        } else {
+            effectiveState = desktopState
+        }
+
+        switch effectiveState {
+        case .interactive:
+            return VelaViewerUnlockBarState(mode: .hidden, titleText: "")
+
+        case .securePrompt:
+            let onPrimaryHint = desktopName.contains("Primary")
+                ? "安全输入 / 授权弹窗（位于 Mac 主屏）"
+                : "安全输入 / 授权弹窗"
+            return VelaViewerUnlockBarState(
+                mode: .securePromptBadge,
+                titleText: onPrimaryHint,
+                showCtrlAltDelButton: false,
+                suggestedUsername: suggestedUsername
+            )
+
+        case .transitioning:
+            return VelaViewerUnlockBarState(
+                mode: .transitioningBanner,
+                titleText: "正在恢复远程桌面会话…",
+                suggestedUsername: suggestedUsername
+            )
+
+        case .accessDenied:
+            let hint: String
+            if isMacOS {
+                hint = "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」后即可远程解锁"
+            } else if isWindows {
+                hint = "远程 Windows 当前无法捕获锁屏桌面，请确认 VelaHostService 服务运行正常"
+            } else {
+                hint = "远程主机当前拒绝访问锁屏界面，请在本机解锁"
+            }
+            return VelaViewerUnlockBarState(
+                mode: .accessDeniedHint,
+                titleText: isMacOS ? "远程 Mac 已锁屏 · 屏幕共享未开启" : "远程电脑已锁屏 · 无法远程解锁",
+                actionHintText: hint,
+                showCtrlAltDelButton: isWindows || canSendSas,
+                suggestedUsername: suggestedUsername
+            )
+
+        case .preLogon, .locked:
+            let canRemoteUnlock: Bool
+            if isMacOS {
+                canRemoteUnlock = screenSharingAvailable || canCaptureSecureDesktop
+            } else if isWindows {
+                canRemoteUnlock = true
+            } else {
+                canRemoteUnlock = screenSharingAvailable || canCaptureSecureDesktop
+            }
+            if !canRemoteUnlock {
+                return VelaViewerUnlockBarState(
+                    mode: .accessDeniedHint,
+                    titleText: isMacOS ? "远程 Mac 已锁屏 · 屏幕共享未开启" : "远程电脑已锁屏 · 当前无法远程解锁",
+                    actionHintText: isMacOS
+                        ? "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」"
+                        : "请先在远程主机本机解锁",
+                    showCtrlAltDelButton: isWindows || canSendSas,
+                    suggestedUsername: suggestedUsername
+                )
+            }
+            let title: String
+            if effectiveState == .preLogon {
+                title = isMacOS ? "远程 Mac 处于登录界面" : "远程电脑处于登录前界面"
+            } else if isWindows {
+                title = "远程 Windows 已锁屏"
+            } else if isMacOS {
+                title = "远程 Mac 已锁屏"
+            } else {
+                title = "远程电脑已锁屏"
+            }
+            return VelaViewerUnlockBarState(
+                mode: .unlockForm,
+                titleText: title,
+                showUsernameField: isMacOS || effectiveState == .preLogon,
+                showCtrlAltDelButton: isWindows || canSendSas,
+                suggestedUsername: suggestedUsername
+            )
+        }
     }
 }
 
@@ -469,13 +620,18 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
         return trimmed.isEmpty ? "已断开连接" : "已断开 · \(trimmed)"
     }
 
+    /// Expanded bounded silent auto-reconnect schedule (`9.4s` total budget, `200ms` initial retry)
+    /// for seamless Windows Winlogon <-> User session handoff and in-place host restarts.
+    public static let autoReconnectDelaysSec: [Double] = [0.20, 0.40, 0.80, 1.50, 2.50, 4.00]
+
     /// Returns `true` ONLY when an already-connected session was cleanly closed by the peer host
-    /// with `server shutdown (code 0)` (such as Windows `VelaHostService` handing off between
-    /// lock-screen WTS Session 2 and logged-in desktop Session 1, or an in-place host restart).
+    /// during a session handoff or clean server shutdown (such as Windows `VelaHostService` handing
+    /// off between lock-screen WTS Session 2 and logged-in desktop Session 1, or an in-place restart).
     public static func shouldAutoReconnectOnDisconnect(reason: String, wasConnected: Bool) -> Bool {
         guard wasConnected else { return false }
         let lower = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower.contains("server shutdown (code 0)")
+        return lower.contains("server shutdown")
+            || lower.contains("session handoff")
     }
 
     /// Bounded retry delays (seconds, ~55s total) for silently re-announcing attached gamepads
@@ -1397,6 +1553,12 @@ private extension VelaViewerHostSlotState {
         self.focusNoticeText = source.focusNoticeText
         self.pendingFocusNoticePoint = source.pendingFocusNoticePoint
         self.remoteScreenLocked = source.remoteScreenLocked
+        self.remoteDesktopState = source.remoteDesktopState
+        self.remoteCanCaptureSecureDesktop = source.remoteCanCaptureSecureDesktop
+        self.remoteCanSendSas = source.remoteCanSendSas
+        self.remoteInputFrozen = source.remoteInputFrozen
+        self.remoteDesktopName = source.remoteDesktopName
+        self.remoteSuggestedUsername = source.remoteSuggestedUsername
     }
 }
 
@@ -1940,10 +2102,16 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
             }
             return nextGen
         }
-        let hadStillOverlay: Bool = stillSyncLock.withLock { state in
-            let wasActive = state.stillOverlayActive
-            state = StillSyncState()
-            return wasActive
+        stillSyncLock.withLock { state in
+            if removingDisplayedImage {
+                state = StillSyncState()
+            } else {
+                // Preserve last rendered frame (including lock-screen still overlay) across
+                // session-handoff / server-shutdown reconnects while resetting GOP anchor so the
+                // incoming session's stills & keyframes paint cleanly.
+                state.latestGopId = 0
+                state.latestFrameId = 0
+            }
         }
         latestSdrFrame.clear()
         DispatchQueue.main.async { [weak self] in
@@ -1951,11 +2119,9 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
             MainActor.assumeIsolated {
                 if removingDisplayedImage {
                     self.onPresentSdrPixelBuffer?(nil)
-                }
-                if hadStillOverlay || removingDisplayedImage {
                     self.onStillImageReady?(nil)
+                    self.onHdrModeChanged?(false)
                 }
-                self.onHdrModeChanged?(false)
             }
         }
     }
@@ -1987,7 +2153,12 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
     }
 
     private static func isStillSuperseded(gopId: UInt32, frameId: UInt32, by state: StillSyncState) -> Bool {
-        state.latestGopId > gopId || (state.latestGopId == gopId && state.latestFrameId > frameId)
+        // Lock-screen / pre-logon RFB & Winlogon preview stills (`gopId == 0` or `lockScreenStillGopId`)
+        // are emitted while live video is stopped and must NEVER be suppressed by a prior video GOP.
+        if gopId == 0 || gopId == HostSessionController.lockScreenStillGopId {
+            return false
+        }
+        return state.latestGopId > gopId || (state.latestGopId == gopId && state.latestFrameId > frameId)
     }
 
     /// Decodes a crisp 4:4:4 idle `StillFrame` off-MainActor and delivers it only if the

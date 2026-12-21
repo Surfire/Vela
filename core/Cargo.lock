@@ -3367,6 +3367,7 @@ dependencies = [
  "vela-protocol",
  "vela-rfb",
  "vela-transport",
+ "zeroize",
 ]
 
 [[package]]

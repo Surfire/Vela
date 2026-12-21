@@ -3,21 +3,31 @@ package app.vela.android.session
 import app.vela.android.input.MacModifiers
 
 /**
- * Resolution of remote host lock-screen UX across macOS and Windows hosts.
+ * Resolution of remote host lock-screen & secure-desktop UX across macOS and Windows hosts.
  *
- * - [UNLOCKED]: Normal virtual display session.
- * - [MAC_RFB]: macOS lock screen -> Apple Screen Sharing RFB `:5900` overlay.
- * - [WINDOWS_LIVE_SERVICE]: Windows lock screen with Vela SYSTEM service active ->
- *   keep the live QUIC Winlogon video/still stream visible and show the compact
- *   floating Windows Lock Unlock Bar (Ctrl+Alt+Del SAS + Biometric/PIN unlock).
- * - [WINDOWS_USER_MODE_NOTICE]: Windows lock screen in portable/user mode (no SYSTEM service) ->
- *   show a centered informational card with a keyframe refresh action (never Apple RFB).
+ * - [UNLOCKED]: Normal interactive desktop session.
+ * - [MAC_RFB]: Legacy macOS host (`!supportsDesktopStateV2`) -> direct Apple Screen Sharing RFB `:5900`.
+ * - [MAC_QUIC_UNLOCK]: Modern macOS host (`ProtocolExtensionCapabilities.version >= 2` + `supportsDesktopStateV2`) ->
+ *   host-side loopback RFB over mTLS 1.3 QUIC (`StillFrame (0x02)` + `UnlockSessionRequest/Response`),
+ *   working over Iroh P2P WAN (5G), USB, IPv6, and LAN without direct TCP `:5900`.
+ * - [WINDOWS_LIVE_SERVICE]: Windows `locked` / `pre_logon` with Vela SYSTEM service active ->
+ *   keep the live QUIC Winlogon video/still stream visible and show the compact floating Unlock Bar
+ *   (Ctrl+Alt+Del SAS + Biometric/Password unlock via `UnlockSessionRequest` on v2 or `TextCommit` on legacy).
+ * - [WINDOWS_USER_MODE_NOTICE]: Legacy Windows lock screen without SYSTEM service -> actionable notice card.
+ * - [SECURE_PROMPT]: Windows UAC or macOS `SecurityAgent` / `IsSecureEventInputEnabled` -> non-blocking
+ *   status pill (`"UAC / 安全输入模式 — 可直接点击或键入"`), NO password auto-unlock bar.
+ * - [ACCESS_DENIED]: Actionable remediation card (macOS: enable Screen Sharing; Windows: install SYSTEM service).
+ * - [TRANSITIONING]: Desktop/session transition -> retain last rendered frame underneath `"正在切换桌面…"` pill.
  */
 enum class LockScreenMode {
     UNLOCKED,
     MAC_RFB,
+    MAC_QUIC_UNLOCK,
     WINDOWS_LIVE_SERVICE,
-    WINDOWS_USER_MODE_NOTICE
+    WINDOWS_USER_MODE_NOTICE,
+    SECURE_PROMPT,
+    ACCESS_DENIED,
+    TRANSITIONING
 }
 
 data class LockScreenDecision(
@@ -27,11 +37,20 @@ data class LockScreenDecision(
     val keepLiveStream: Boolean,
     val canSendSas: Boolean,
     val showWindowsUnlockBar: Boolean,
-    val showWindowsUserModeCard: Boolean
+    val showWindowsUserModeCard: Boolean,
+    val useQuicUnlockSession: Boolean = false,
+    val showUnlockBar: Boolean = showWindowsUnlockBar,
+    val showSecurePromptPill: Boolean = false,
+    val showAccessDeniedCard: Boolean = showWindowsUserModeCard,
+    val showTransitioningPill: Boolean = false,
+    val isPreLogon: Boolean = false,
+    val statusBannerText: String = "",
+    val accessDeniedMessage: String = ""
 )
 
 /**
- * Pure Kotlin, JVM-testable policy for cross-OS lock-screen handling and Windows SAS key synthesis.
+ * Pure Kotlin, JVM-testable policy for cross-OS lock-screen handling, unified v2 `DesktopStateV2` +
+ * `UnlockSessionRequest` routing, and Windows SAS key synthesis.
  */
 object WindowsLockUnlockPolicy {
     /** US ANSI Forward Delete keycode (`KeyEvent.KEYCODE_FORWARD_DEL` -> `117`, Windows `VK_DELETE`). */
@@ -43,8 +62,13 @@ object WindowsLockUnlockPolicy {
     /** US ANSI Return keycode (`KeyEvent.KEYCODE_ENTER` -> `36`). */
     const val RETURN_MAC_KEYCODE: Int = 36
 
-    /** Delay between committing Windows lock-screen PIN/password text and tapping Return. */
+    /** Delay between committing Windows lock-screen PIN/password text and tapping Return (legacy fallback). */
     const val PASSWORD_ENTER_DELAY_MS: Long = 80L
+
+    const val SECURE_PROMPT_PILL_TEXT: String = "UAC / 安全输入模式 — 可直接点击或键入"
+    const val TRANSITIONING_PILL_TEXT: String = "正在切换桌面…"
+    const val MAC_ACCESS_DENIED_MESSAGE: String = "请在远程 Mac 开启「屏幕共享」"
+    const val WINDOWS_ACCESS_DENIED_MESSAGE: String = "请以系统服务安装 Vela 以支持远程解锁"
 
     fun isWindowsHost(hostOs: String?): Boolean =
         hostOs?.trim().equals("windows", ignoreCase = true)
@@ -55,8 +79,28 @@ object WindowsLockUnlockPolicy {
     fun unlockedToastText(hostOs: String?): String =
         "${hostDisplayLabel(hostOs)} 已解锁"
 
-    fun shouldAllowManualRfbUnlock(hostOs: String?, hasRfbCandidates: Boolean): Boolean =
-        !isWindowsHost(hostOs) && hasRfbCandidates
+    fun unlockBarLabel(hostOs: String?, isPreLogon: Boolean): String {
+        val label = hostDisplayLabel(hostOs)
+        return if (isPreLogon) "$label 登录界面" else "$label 锁屏"
+    }
+
+    fun shouldAllowManualRfbUnlock(
+        hostOs: String?,
+        hasRfbCandidates: Boolean,
+        hostSupportsDesktopStateV2: Boolean = false
+    ): Boolean = !isWindowsHost(hostOs) && !hostSupportsDesktopStateV2 && hasRfbCandidates
+
+    fun formatUnlockErrorMessage(errorCode: String?, message: String): String {
+        val cleanMsg = message.trim()
+        if (cleanMsg.isNotEmpty()) return cleanMsg
+        return when (errorCode?.trim()?.lowercase(java.util.Locale.US)) {
+            "auth_failed", "invalid_credentials", "wrong_password" -> "用户名或密码不正确，请重试"
+            "screen_sharing_disabled", "access_denied" -> MAC_ACCESS_DENIED_MESSAGE
+            "service_required", "not_supported" -> WINDOWS_ACCESS_DENIED_MESSAGE
+            "timeout" -> "解锁验证超时，请重试"
+            else -> "远程解锁失败，请检查凭据后重试"
+        }
+    }
 
     fun resolve(
         hostOs: String?,
@@ -93,7 +137,9 @@ object WindowsLockUnlockPolicy {
                     keepLiveStream = false,
                     canSendSas = false,
                     showWindowsUnlockBar = false,
-                    showWindowsUserModeCard = true
+                    showWindowsUserModeCard = true,
+                    showAccessDeniedCard = true,
+                    accessDeniedMessage = WINDOWS_ACCESS_DENIED_MESSAGE
                 )
             }
         }
@@ -106,5 +152,180 @@ object WindowsLockUnlockPolicy {
             showWindowsUnlockBar = false,
             showWindowsUserModeCard = false
         )
+    }
+
+    /**
+     * Unified v2 desktop-state & unlock policy covering both macOS and Windows hosts:
+     * - macOS with `ProtocolExtensionCapabilities.version >= 2 && supportsDesktopStateV2`:
+     *   uses host-side loopback RFB over QUIC (`UnlockSessionRequest/Response` + `StillFrame (0x02)`),
+     *   never opening direct TCP `:5900`.
+     * - Legacy macOS (`!supportsDesktopStateV2`): falls back to direct `VelaRfbClient` (`:5900`).
+     * - Windows `locked` / `pre_logon`: shows Unlock Bar (submitting via `UnlockSessionRequest` when
+     *   `version >= 2`, falling back to legacy `TextCommit` on v1/legacy hosts).
+     * - `secure_prompt` (Windows UAC / macOS SecurityAgent): non-blocking status pill, never password bar.
+     * - `access_denied`: actionable OS-specific setup card.
+     * - `transitioning`: frame-preserving transition pill (zero black flash).
+     */
+    fun resolveDesktopState(
+        hostOs: String?,
+        desktopState: DesktopStateV2Payload?,
+        legacyLocked: Boolean,
+        screenSharingAvailable: Boolean,
+        hostProtocolExtVersion: Int,
+        hostSupportsDesktopStateV2: Boolean
+    ): LockScreenDecision {
+        val isWin = isWindowsHost(hostOs)
+        val useQuicUnlock = hostSupportsDesktopStateV2 && hostProtocolExtVersion >= 2
+
+        if (desktopState == null) {
+            if (!isWin && legacyLocked && useQuicUnlock) {
+                return if (screenSharingAvailable) {
+                    LockScreenDecision(
+                        mode = LockScreenMode.MAC_QUIC_UNLOCK,
+                        isLocked = true,
+                        useMacRfb = false,
+                        keepLiveStream = true,
+                        canSendSas = false,
+                        showWindowsUnlockBar = false,
+                        showWindowsUserModeCard = false,
+                        useQuicUnlockSession = true,
+                        showUnlockBar = true
+                    )
+                } else {
+                    LockScreenDecision(
+                        mode = LockScreenMode.ACCESS_DENIED,
+                        isLocked = true,
+                        useMacRfb = false,
+                        keepLiveStream = false,
+                        canSendSas = false,
+                        showWindowsUnlockBar = false,
+                        showWindowsUserModeCard = false,
+                        showAccessDeniedCard = true,
+                        accessDeniedMessage = MAC_ACCESS_DENIED_MESSAGE
+                    )
+                }
+            }
+            val legacy = resolve(
+                hostOs = hostOs,
+                locked = legacyLocked,
+                screenSharingAvailable = screenSharingAvailable
+            )
+            return if (isWin && useQuicUnlock && legacy.showWindowsUnlockBar) {
+                legacy.copy(useQuicUnlockSession = true)
+            } else {
+                legacy
+            }
+        }
+
+        return when (desktopState.state) {
+            DesktopStateKind.INTERACTIVE -> LockScreenDecision(
+                mode = LockScreenMode.UNLOCKED,
+                isLocked = false,
+                useMacRfb = false,
+                keepLiveStream = true,
+                canSendSas = false,
+                showWindowsUnlockBar = false,
+                showWindowsUserModeCard = false
+            )
+
+            DesktopStateKind.SECURE_PROMPT -> LockScreenDecision(
+                mode = LockScreenMode.SECURE_PROMPT,
+                isLocked = false,
+                useMacRfb = false,
+                keepLiveStream = true,
+                canSendSas = false,
+                showWindowsUnlockBar = false,
+                showWindowsUserModeCard = false,
+                showSecurePromptPill = true,
+                statusBannerText = SECURE_PROMPT_PILL_TEXT
+            )
+
+            DesktopStateKind.ACCESS_DENIED -> LockScreenDecision(
+                mode = LockScreenMode.ACCESS_DENIED,
+                isLocked = true,
+                useMacRfb = false,
+                keepLiveStream = false,
+                canSendSas = false,
+                showWindowsUnlockBar = false,
+                showWindowsUserModeCard = isWin,
+                showAccessDeniedCard = true,
+                accessDeniedMessage = if (isWin) WINDOWS_ACCESS_DENIED_MESSAGE else MAC_ACCESS_DENIED_MESSAGE
+            )
+
+            DesktopStateKind.TRANSITIONING -> LockScreenDecision(
+                mode = LockScreenMode.TRANSITIONING,
+                isLocked = false,
+                useMacRfb = false,
+                keepLiveStream = true,
+                canSendSas = false,
+                showWindowsUnlockBar = false,
+                showWindowsUserModeCard = false,
+                showTransitioningPill = true,
+                statusBannerText = TRANSITIONING_PILL_TEXT
+            )
+
+            DesktopStateKind.LOCKED,
+            DesktopStateKind.PRE_LOGON -> {
+                val isPreLogon = desktopState.state == DesktopStateKind.PRE_LOGON
+                if (isWin) {
+                    val canOperate = desktopState.canCaptureSecureDesktop ||
+                        desktopState.canSendSas ||
+                        screenSharingAvailable
+                    if (canOperate) {
+                        LockScreenDecision(
+                            mode = LockScreenMode.WINDOWS_LIVE_SERVICE,
+                            isLocked = true,
+                            useMacRfb = false,
+                            keepLiveStream = true,
+                            canSendSas = desktopState.canSendSas || screenSharingAvailable,
+                            showWindowsUnlockBar = true,
+                            showWindowsUserModeCard = false,
+                            useQuicUnlockSession = useQuicUnlock,
+                            showUnlockBar = true,
+                            isPreLogon = isPreLogon
+                        )
+                    } else {
+                        LockScreenDecision(
+                            mode = LockScreenMode.ACCESS_DENIED,
+                            isLocked = true,
+                            useMacRfb = false,
+                            keepLiveStream = false,
+                            canSendSas = false,
+                            showWindowsUnlockBar = false,
+                            showWindowsUserModeCard = true,
+                            showAccessDeniedCard = true,
+                            isPreLogon = isPreLogon,
+                            accessDeniedMessage = WINDOWS_ACCESS_DENIED_MESSAGE
+                        )
+                    }
+                } else {
+                    if (useQuicUnlock) {
+                        LockScreenDecision(
+                            mode = LockScreenMode.MAC_QUIC_UNLOCK,
+                            isLocked = true,
+                            useMacRfb = false,
+                            keepLiveStream = true,
+                            canSendSas = false,
+                            showWindowsUnlockBar = false,
+                            showWindowsUserModeCard = false,
+                            useQuicUnlockSession = true,
+                            showUnlockBar = true,
+                            isPreLogon = isPreLogon
+                        )
+                    } else {
+                        LockScreenDecision(
+                            mode = LockScreenMode.MAC_RFB,
+                            isLocked = true,
+                            useMacRfb = true,
+                            keepLiveStream = false,
+                            canSendSas = false,
+                            showWindowsUnlockBar = false,
+                            showWindowsUserModeCard = false,
+                            isPreLogon = isPreLogon
+                        )
+                    }
+                }
+            }
+        }
     }
 }

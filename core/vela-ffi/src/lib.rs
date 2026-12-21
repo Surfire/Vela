@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
@@ -32,6 +32,7 @@ use vela_protocol::{
     POINTER_DELTA_FLAG_RAW_RELATIVE, StillFormat, StillFrameHeader, VideoCodec, VideoFrameHeader,
     unpack_gamepad_triggers,
 };
+use vela_rfb::RfbConnectOptions;
 use vela_transport::rtc::VideoTransportMode;
 use vela_transport::{
     ABR_DEFAULT_MAX_FPS, ABR_DEFAULT_MAX_KBPS, AbrAction, ClientPermissionTier,
@@ -39,6 +40,7 @@ use vela_transport::{
     ReceivedMedia, TransportStatsSample, UsbTransportPriority, VelaServer, VelaSession,
     connect_race_with_p2p_and_usb,
 };
+use zeroize::Zeroizing;
 
 /// Reserved capacity at the tail of the 256-slot client `fast_input_tx` channel kept exclusively
 /// for non-coalescable / reliable-edge packets (stick releases to zero, neutral resets, button
@@ -312,6 +314,11 @@ pub const VELA_CLIENT_EVENT_AUDIO_FRAME: u32 = 6;
 pub const VELA_CLIENT_EVENT_CURSOR_UPDATE: u32 = 7;
 pub const VELA_CLIENT_EVENT_BINARY_ASSET: u32 = 8;
 
+pub const VELA_RFB_EVENT_CONNECTED: u32 = 1;
+pub const VELA_RFB_EVENT_FRAME_RGBA: u32 = 2;
+pub const VELA_RFB_EVENT_DISCONNECTED: u32 = 3;
+pub const VELA_RFB_EVENT_ERROR: u32 = 4;
+
 /// Status codes returned by `vela_server_send_video_ex` so hosts distinguish transient
 /// queue backpressure from disconnect without copying payloads into a full queue.
 pub const VELA_SEND_OK: i32 = 0;
@@ -326,6 +333,16 @@ pub type VelaHostEventCallback = Option<VelaHostEventCallbackFn>;
 pub type VelaClientEventCallbackFn =
     extern "C" fn(userdata: *mut c_void, event_kind: u32, data: *const u8, len: usize);
 pub type VelaClientEventCallback = Option<VelaClientEventCallbackFn>;
+
+pub type VelaRfbEventCallbackFn = extern "C" fn(
+    user_ctx: *mut c_void,
+    event_kind: u32,
+    width: u16,
+    height: u16,
+    data: *const u8,
+    data_len: usize,
+);
+pub type VelaRfbEventCallback = Option<VelaRfbEventCallbackFn>;
 
 /// Opaque C handle type. Actual values are sequential non-zero IDs stored in `SERVER_HANDLES`,
 /// NEVER dereferenced as raw pointers.
@@ -682,7 +699,7 @@ fn parse_direct_endpoints_json(raw: &[u8], fallback_port: u16) -> Option<Control
     })
 }
 
-fn parse_control_json(raw: &[u8]) -> Option<ControlMessage> {
+pub(crate) fn parse_control_json(raw: &[u8]) -> Option<ControlMessage> {
     if let Ok(msg) = serde_json::from_slice::<ControlMessage>(raw) {
         return Some(msg);
     }
@@ -691,6 +708,40 @@ fn parse_control_json(raw: &[u8]) -> Option<ControlMessage> {
         return parse_direct_endpoints_json(raw, 0);
     }
     None
+}
+
+/// Produces a diagnostic summary for rejected control JSON without ever logging `secret`
+/// (e.g., `UnlockSessionRequest`) or `pairing_token` values.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) fn summarize_invalid_control_json_for_log(raw: &[u8]) -> String {
+    let raw_lower = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    let sensitive = raw_lower.contains("unlocksessionrequest")
+        || raw_lower.contains("\"secret\"")
+        || raw_lower.contains("pairing_token");
+
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) {
+        if let Some(obj) = val.as_object() {
+            let keys: Vec<&str> = obj.keys().map(String::as_str).take(4).collect();
+            if sensitive || keys.contains(&"UnlockSessionRequest") {
+                return format!("keys={keys:?} len={} (payload redacted)", raw.len());
+            }
+            let err = serde_json::from_slice::<ControlMessage>(raw)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown schema error".into());
+            return format!("keys={keys:?} len={} err={err}", raw.len());
+        }
+        return format!("non-object json len={}", raw.len());
+    }
+
+    if sensitive {
+        return format!("malformed json len={} (payload redacted)", raw.len());
+    }
+    let err = serde_json::from_slice::<ControlMessage>(raw)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "invalid json".into());
+    format!("malformed json len={} err={err}", raw.len())
 }
 
 fn push_initial_direct_endpoints(
@@ -3114,6 +3165,307 @@ pub unsafe extern "C" fn vela_client_rebind_network(handle: *const VelaClientHan
         });
         true
     })
+}
+
+// ============================================================================
+// Cross-Platform `vela-rfb` Apple Screen Sharing (RFB 3.8/3.889) C-ABI
+// ============================================================================
+
+#[derive(Clone)]
+struct RfbCallbackCtx {
+    cb: VelaRfbEventCallbackFn,
+    user_ctx: usize,
+    barrier: Arc<CallbackBarrier>,
+}
+
+impl RfbCallbackCtx {
+    fn emit(&self, kind: u32, width: u16, height: u16, bytes: &[u8]) {
+        self.barrier.run(|| {
+            let ptr = if bytes.is_empty() {
+                std::ptr::null()
+            } else {
+                bytes.as_ptr()
+            };
+            (self.cb)(
+                self.user_ctx as *mut c_void,
+                kind,
+                width,
+                height,
+                ptr,
+                bytes.len(),
+            );
+        });
+    }
+}
+
+struct VelaRfbInner {
+    rt: SafeRuntime,
+    client: vela_rfb::RfbClientHandle,
+    barrier: Arc<CallbackBarrier>,
+}
+
+static NEXT_RFB_C_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+static RFB_C_HANDLES: LazyLock<RwLock<HashMap<u64, Arc<VelaRfbInner>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn allocate_rfb_c_id() -> u64 {
+    loop {
+        let id = NEXT_RFB_C_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn register_rfb_c_handle(inner: Arc<VelaRfbInner>) -> u64 {
+    let id = allocate_rfb_c_id();
+    RFB_C_HANDLES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, inner);
+    id
+}
+
+fn lookup_rfb_c_handle(handle: u64) -> Option<Arc<VelaRfbInner>> {
+    if handle == 0 {
+        return None;
+    }
+    RFB_C_HANDLES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .cloned()
+}
+
+fn remove_rfb_c_handle(handle: u64) -> Option<Arc<VelaRfbInner>> {
+    if handle == 0 {
+        return None;
+    }
+    RFB_C_HANDLES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle)
+}
+
+fn read_c_utf8_allow_empty(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return Some(String::new());
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .ok()
+        .map(str::to_string)
+}
+
+/// Connects to comma-separated `host:port` RFB endpoints (e.g. `"127.0.0.1:5900"`) via
+/// `vela-rfb` with `RfbConnectOptions::default()` (never `allow_insecure_none_auth`).
+/// Returns a non-zero handle ID on success, or `0` on invalid args or connect/auth failure.
+///
+/// # Safety
+/// Non-null string arguments must be valid NUL-terminated UTF-8 C strings.
+/// `user_ctx` must remain valid until `vela_rfb_disconnect` returns (or until `vela_rfb_connect`
+/// returns `0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_connect(
+    endpoints_csv: *const c_char,
+    username: *const c_char,
+    password: *const c_char,
+    cb: VelaRfbEventCallback,
+    user_ctx: *mut c_void,
+) -> u64 {
+    ffi_guard(0, || {
+        let Some(cb_fn) = cb else {
+            return 0;
+        };
+        let mut candidates = Vec::new();
+        if let Some(csv) = parse_optional_cstr(endpoints_csv) {
+            for part in csv.split(',') {
+                let trimmed = part.trim();
+                if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+                    candidates.push(addr);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        let Some(user_str) = read_c_utf8_allow_empty(username) else {
+            return 0;
+        };
+        let Some(pass_raw) = read_c_utf8_allow_empty(password) else {
+            return 0;
+        };
+        let mut pass_zeroizing = Zeroizing::new(pass_raw);
+
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("vela-rfb-ffi")
+            .build()
+        else {
+            return 0;
+        };
+
+        let barrier = Arc::new(CallbackBarrier::new());
+        let cb_ctx = RfbCallbackCtx {
+            cb: cb_fn,
+            user_ctx: user_ctx as usize,
+            barrier: barrier.clone(),
+        };
+        let ev_cb = cb_ctx.clone();
+        let pass_for_connect = std::mem::take(&mut *pass_zeroizing);
+
+        let res = rt.block_on(async move {
+            vela_rfb::connect_and_run_with_options(
+                candidates,
+                user_str,
+                pass_for_connect,
+                false,
+                Duration::from_secs(10),
+                RfbConnectOptions::default(),
+                move |ev| match ev {
+                    vela_rfb::RfbEvent::Connected {
+                        width,
+                        height,
+                        server_name,
+                    } => ev_cb.emit(
+                        VELA_RFB_EVENT_CONNECTED,
+                        width,
+                        height,
+                        server_name.as_bytes(),
+                    ),
+                    vela_rfb::RfbEvent::Frame {
+                        width,
+                        height,
+                        rgba,
+                    } => ev_cb.emit(VELA_RFB_EVENT_FRAME_RGBA, width, height, &rgba),
+                    vela_rfb::RfbEvent::Disconnected(reason) => {
+                        ev_cb.emit(VELA_RFB_EVENT_DISCONNECTED, 0, 0, reason.as_bytes())
+                    }
+                    vela_rfb::RfbEvent::Error(msg) => {
+                        ev_cb.emit(VELA_RFB_EVENT_ERROR, 0, 0, msg.as_bytes())
+                    }
+                },
+            )
+            .await
+        });
+
+        match res {
+            Ok(client) => register_rfb_c_handle(Arc::new(VelaRfbInner {
+                rt: SafeRuntime::new(rt),
+                client,
+                barrier,
+            })),
+            Err(e) => {
+                let err_msg = e.to_string();
+                cb_ctx.emit(VELA_RFB_EVENT_ERROR, 0, 0, err_msg.as_bytes());
+                barrier.mark_stopped();
+                barrier.drain();
+                SafeRuntime::new(rt).shutdown();
+                0
+            }
+        }
+    })
+}
+
+/// Queues lock-screen wake + password typing over an active RFB handle.
+///
+/// # Safety
+/// `password` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_type_unlock_password(
+    handle: u64,
+    password: *const c_char,
+) -> bool {
+    ffi_guard(false, || {
+        if password.is_null() {
+            return false;
+        }
+        let Some(h) = lookup_rfb_c_handle(handle) else {
+            return false;
+        };
+        let Ok(s) = unsafe { CStr::from_ptr(password) }.to_str() else {
+            return false;
+        };
+        if s.is_empty() {
+            return false;
+        }
+        let mut pass = Zeroizing::new(s.to_string());
+        h.client.type_unlock_password(std::mem::take(&mut *pass));
+        true
+    })
+}
+
+/// Sends a normalized pointer event (`x_norm`, `y_norm` in `[0.0, 1.0]`, RFB `button_mask`).
+///
+/// # Safety
+/// `handle` may be `0` or any handle ID returned by `vela_rfb_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_send_pointer(
+    handle: u64,
+    x_norm: f32,
+    y_norm: f32,
+    button_mask: u8,
+) -> bool {
+    ffi_guard(false, || {
+        if !x_norm.is_finite() || !y_norm.is_finite() {
+            return false;
+        }
+        let Some(h) = lookup_rfb_c_handle(handle) else {
+            return false;
+        };
+        h.client.send_pointer(x_norm, y_norm, button_mask);
+        true
+    })
+}
+
+/// Sends an X11 keysym press/release event over an active RFB handle.
+///
+/// # Safety
+/// `handle` may be `0` or any handle ID returned by `vela_rfb_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_send_key(handle: u64, keysym: u32, down: bool) -> bool {
+    ffi_guard(false, || {
+        let Some(h) = lookup_rfb_c_handle(handle) else {
+            return false;
+        };
+        h.client.send_key(keysym, down);
+        true
+    })
+}
+
+/// Pauses or resumes RFB framebuffer rendering while keeping the TCP session alive.
+///
+/// # Safety
+/// `handle` may be `0` or any handle ID returned by `vela_rfb_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_set_paused(handle: u64, paused: bool) -> bool {
+    ffi_guard(false, || {
+        let Some(h) = lookup_rfb_c_handle(handle) else {
+            return false;
+        };
+        h.client.set_paused(paused);
+        true
+    })
+}
+
+/// Disconnects an active RFB handle, suppresses future callbacks, drains in-flight callbacks,
+/// and shuts down the underlying runtime cleanly. Idempotent for `0` or unknown handles.
+///
+/// # Safety
+/// `handle` may be `0` or any handle ID returned by `vela_rfb_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_disconnect(handle: u64) {
+    ffi_guard((), || {
+        let Some(h) = remove_rfb_c_handle(handle) else {
+            return;
+        };
+        h.barrier.mark_stopped();
+        h.client.close();
+        h.barrier.drain();
+        h.rt.shutdown();
+        drop(h);
+    });
 }
 
 #[cfg(test)]
@@ -7922,5 +8274,190 @@ mod tests {
         assert_eq!(n_live, 32);
 
         unsafe { vela_server_stop(handle) };
+    }
+
+    #[test]
+    fn parse_control_json_roundtrips_prelogon_and_unlock_session_and_redacts_secrets() {
+        use vela_protocol::DesktopStateKind;
+
+        let samples = vec![
+            ControlMessage::DesktopStateV2 {
+                session_id: 2,
+                desktop_epoch: 9,
+                state: DesktopStateKind::PreLogon,
+                desktop_name: "LoginWindow".into(),
+                can_capture_secure_desktop: false,
+                can_send_sas: false,
+                input_frozen: true,
+                suggested_username: "alice".into(),
+            },
+            ControlMessage::UnlockSessionRequest {
+                request_id: 101,
+                username: "alice".into(),
+                secret: "top-secret-pw".into(),
+                auto_submit: true,
+            },
+            ControlMessage::UnlockSessionResponse {
+                request_id: 101,
+                accepted: false,
+                error_code: Some("bad_credentials".into()),
+                message: "invalid password".into(),
+            },
+        ];
+
+        for expected in samples {
+            let json = serde_json::to_string(&expected).expect("serialize control json");
+            let parsed = parse_control_json(json.as_bytes()).expect("parse control json");
+            assert_eq!(parsed, expected);
+        }
+
+        // Diagnostic redaction MUST never leak secret bytes from malformed UnlockSessionRequest.
+        let malformed_unlock = br#"{"UnlockSessionRequest":{"request_id":"bad","secret":"NEVER_LOG_THIS_SECRET_9876"}}"#;
+        assert!(parse_control_json(malformed_unlock).is_none());
+        let summary = summarize_invalid_control_json_for_log(malformed_unlock);
+        assert!(
+            !summary.contains("NEVER_LOG_THIS_SECRET_9876"),
+            "diagnostic summary leaked secret: {summary}"
+        );
+        assert!(
+            summary.contains("redacted"),
+            "expected redacted summary, got: {summary}"
+        );
+
+        let unknown_variant = br#"{"FutureUnknownVariant":{"foo":1}}"#;
+        assert!(parse_control_json(unknown_variant).is_none());
+        let unknown_summary = summarize_invalid_control_json_for_log(unknown_variant);
+        assert!(
+            unknown_summary.contains("FutureUnknownVariant"),
+            "expected variant name in diagnostic summary, got: {unknown_summary}"
+        );
+    }
+
+    #[test]
+    fn rfb_c_ffi_handles_invalid_handles_and_closed_loopback_cleanly() {
+        #[derive(Default)]
+        struct RfbTestState {
+            events: Mutex<Vec<(u32, u16, u16, String)>>,
+        }
+
+        extern "C" fn rfb_test_cb(
+            user_ctx: *mut c_void,
+            event_kind: u32,
+            width: u16,
+            height: u16,
+            data: *const u8,
+            data_len: usize,
+        ) {
+            if user_ctx.is_null() {
+                return;
+            }
+            let st = unsafe { &*(user_ctx as *const RfbTestState) };
+            let text = if !data.is_null() && data_len > 0 {
+                String::from_utf8_lossy(unsafe { slice::from_raw_parts(data, data_len) })
+                    .into_owned()
+            } else {
+                String::new()
+            };
+            st.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((event_kind, width, height, text));
+        }
+
+        // 1. Invalid / 0 handles must fail safely without panicking.
+        let pw = CString::new("secret").unwrap();
+        assert!(!unsafe { vela_rfb_type_unlock_password(0, pw.as_ptr()) });
+        assert!(!unsafe { vela_rfb_type_unlock_password(999_999, pw.as_ptr()) });
+        assert!(!unsafe { vela_rfb_type_unlock_password(999_999, std::ptr::null()) });
+        assert!(!unsafe { vela_rfb_send_pointer(0, 0.5, 0.5, 1) });
+        assert!(!unsafe { vela_rfb_send_pointer(999_999, f32::NAN, 0.5, 1) });
+        assert!(!unsafe { vela_rfb_send_key(0, 0xFF0D, true) });
+        assert!(!unsafe { vela_rfb_set_paused(0, true) });
+
+        // 2. Disconnect is idempotent on 0 and unknown handles.
+        unsafe {
+            vela_rfb_disconnect(0);
+            vela_rfb_disconnect(0);
+            vela_rfb_disconnect(999_999);
+            vela_rfb_disconnect(999_999);
+        }
+
+        // 3. Invalid arguments to vela_rfb_connect return 0 immediately.
+        let user = CString::new("alice").unwrap();
+        let empty = CString::new("").unwrap();
+        let bad_ep = CString::new("not-an-endpoint").unwrap();
+        let state = Box::new(RfbTestState::default());
+        let ctx = &*state as *const RfbTestState as *mut c_void;
+        assert_eq!(
+            unsafe {
+                vela_rfb_connect(
+                    std::ptr::null(),
+                    user.as_ptr(),
+                    pw.as_ptr(),
+                    Some(rfb_test_cb),
+                    ctx,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                vela_rfb_connect(
+                    empty.as_ptr(),
+                    user.as_ptr(),
+                    pw.as_ptr(),
+                    Some(rfb_test_cb),
+                    ctx,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                vela_rfb_connect(
+                    bad_ep.as_ptr(),
+                    user.as_ptr(),
+                    pw.as_ptr(),
+                    Some(rfb_test_cb),
+                    ctx,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { vela_rfb_connect(bad_ep.as_ptr(), user.as_ptr(), pw.as_ptr(), None, ctx) },
+            0
+        );
+
+        // 4. Connecting against a guaranteed-closed loopback port delivers VELA_RFB_EVENT_ERROR
+        //    cleanly without panicking or hanging, and returns 0.
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+            listener.local_addr().unwrap().port()
+        };
+        let ep_cstr = CString::new(format!("127.0.0.1:{closed_port}")).unwrap();
+        let handle = unsafe {
+            vela_rfb_connect(
+                ep_cstr.as_ptr(),
+                user.as_ptr(),
+                pw.as_ptr(),
+                Some(rfb_test_cb),
+                ctx,
+            )
+        };
+        assert_eq!(
+            handle, 0,
+            "closed loopback port must fail connect and return 0"
+        );
+        unsafe { vela_rfb_disconnect(handle) };
+
+        let events = state.events.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            events.iter().any(|(kind, _, _, msg)| {
+                (*kind == VELA_RFB_EVENT_ERROR || *kind == VELA_RFB_EVENT_DISCONNECTED)
+                    && !msg.is_empty()
+            }),
+            "expected VELA_RFB_EVENT_ERROR or DISCONNECTED with non-empty reason, got: {events:?}"
+        );
     }
 }

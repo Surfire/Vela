@@ -187,6 +187,59 @@ data class ProtocolExtensionCapabilitiesPayload(
 )
 
 /**
+ * Six-state desktop classification matching Rust `DesktopStateKind` in `ControlMessage::DesktopStateV2` (61).
+ */
+enum class DesktopStateKind(val wireValue: String) {
+    INTERACTIVE("interactive"),
+    LOCKED("locked"),
+    SECURE_PROMPT("secure_prompt"),
+    ACCESS_DENIED("access_denied"),
+    TRANSITIONING("transitioning"),
+    PRE_LOGON("pre_logon");
+
+    companion object {
+        fun fromWire(raw: String?): DesktopStateKind {
+            val normalized = raw?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+            return when (normalized) {
+                "interactive" -> INTERACTIVE
+                "locked" -> LOCKED
+                "secure_prompt", "secureprompt" -> SECURE_PROMPT
+                "access_denied", "accessdenied" -> ACCESS_DENIED
+                "transitioning" -> TRANSITIONING
+                "pre_logon", "prelogon" -> PRE_LOGON
+                else -> INTERACTIVE
+            }
+        }
+    }
+}
+
+/**
+ * Parsed payload of `ControlMessage::DesktopStateV2` (discriminant 61).
+ */
+data class DesktopStateV2Payload(
+    val sessionId: Long = 0L,
+    val desktopEpoch: Long = 0L,
+    val state: DesktopStateKind = DesktopStateKind.INTERACTIVE,
+    val desktopName: String = "",
+    val canCaptureSecureDesktop: Boolean = false,
+    val canInjectSecureDesktop: Boolean = false,
+    val canSendSas: Boolean = false,
+    val inputFrozen: Boolean = false,
+    val requiresUserAction: Boolean = false,
+    val suggestedUsername: String = ""
+)
+
+/**
+ * Parsed payload of `ControlMessage::UnlockSessionResponse` (discriminant 65).
+ */
+data class UnlockSessionResponsePayload(
+    val requestId: Int,
+    val accepted: Boolean,
+    val errorCode: String? = null,
+    val message: String = ""
+)
+
+/**
  * Parsed entry of `ControlMessage::DisplayThumbnailsResponse`.
  */
 data class DisplayThumbnailPayload(
@@ -308,6 +361,7 @@ data class SessionUiState(
     val hasFirstFrame: Boolean = false,
     val waitingForFrameRecovery: Boolean = false,
     val isReconnecting: Boolean = false,
+    val isSessionHandoffReconnecting: Boolean = false,
     val reconnectExhausted: Boolean = false,
     val authRejected: Boolean = false,
     val liveFps: Int = 0,
@@ -623,13 +677,66 @@ object SessionControlParser {
             supportsDisplayGeometryV2 = obj.optBoolean("supports_display_geometry_v2", false)
         )
     }
+
+    fun parseDesktopStateV2(obj: JSONObject): DesktopStateV2Payload {
+        val state = DesktopStateKind.fromWire(obj.optString("state", "interactive"))
+        val canCapture = obj.optBoolean("can_capture_secure_desktop", false)
+        val inputFrozen = obj.optBoolean("input_frozen", false)
+        val canInject = if (obj.has("can_inject_secure_desktop") && !obj.isNull("can_inject_secure_desktop")) {
+            obj.optBoolean("can_inject_secure_desktop", false)
+        } else {
+            canCapture && !inputFrozen
+        }
+        val requiresUserAction = if (obj.has("requires_user_action") && !obj.isNull("requires_user_action")) {
+            obj.optBoolean("requires_user_action", false)
+        } else {
+            state == DesktopStateKind.ACCESS_DENIED
+        }
+        return DesktopStateV2Payload(
+            sessionId = obj.optLong("session_id", 0L).coerceAtLeast(0L),
+            desktopEpoch = obj.optLong("desktop_epoch", 0L).coerceAtLeast(0L),
+            state = state,
+            desktopName = obj.optString("desktop_name", "").trim(),
+            canCaptureSecureDesktop = canCapture,
+            canInjectSecureDesktop = canInject,
+            canSendSas = obj.optBoolean("can_send_sas", false),
+            inputFrozen = inputFrozen,
+            requiresUserAction = requiresUserAction,
+            suggestedUsername = obj.optString("suggested_username", "").trim()
+        )
+    }
+
+    fun parseUnlockSessionResponse(obj: JSONObject): UnlockSessionResponsePayload {
+        val errorCode = if (obj.has("error_code") && !obj.isNull("error_code")) {
+            obj.optString("error_code", "").trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        return UnlockSessionResponsePayload(
+            requestId = obj.optInt("request_id", 0).coerceAtLeast(0),
+            accepted = obj.optBoolean("accepted", false),
+            errorCode = errorCode,
+            message = if (obj.has("message") && !obj.isNull("message")) {
+                obj.optString("message", "").trim()
+            } else {
+                ""
+            }
+        )
+    }
 }
 
 /**
  * Classifies disconnect reasons emitted by Rust `vela-transport` / JNI so non-retriable mTLS
- * authorization rejections stop auto-reconnect immediately with actionable user guidance.
+ * authorization rejections stop auto-reconnect immediately with actionable user guidance, and
+ * clean Windows/macOS session handoffs preserve the last rendered frame with fast reconnect.
  */
 object SessionDisconnectClassifier {
+    enum class DisconnectReasonKind {
+        AUTH_REJECTED,
+        SESSION_HANDOFF,
+        STANDARD
+    }
+
     fun isAuthRejected(reason: String): Boolean {
         val lower = reason.lowercase(java.util.Locale.US)
         return lower.contains("401") ||
@@ -638,6 +745,19 @@ object SessionDisconnectClassifier {
             lower.contains("auth_timeout") ||
             lower.contains("auth_read_failed") ||
             lower.contains("peer_id_mismatch")
+    }
+
+    fun isSessionHandoff(reason: String): Boolean {
+        val lower = reason.lowercase(java.util.Locale.US)
+        return lower.contains("session handoff") ||
+            lower.contains("server shutdown (code 0)") ||
+            lower.contains("session_handoff")
+    }
+
+    fun classify(reason: String): DisconnectReasonKind = when {
+        isAuthRejected(reason) -> DisconnectReasonKind.AUTH_REJECTED
+        isSessionHandoff(reason) -> DisconnectReasonKind.SESSION_HANDOFF
+        else -> DisconnectReasonKind.STANDARD
     }
 
     fun formatAuthRejectedMessage(reason: String, hadPairingToken: Boolean): String {

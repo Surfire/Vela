@@ -337,8 +337,8 @@ class VideoViewportRectTest {
         assertEquals(0.10f, macDnx, 1e-4f)
         assertEquals(0.10f, macDny, 1e-4f)
 
-        // Windows 2D Desktop Mode shares the exact same logical-point contract (host multiplies by
-        // dpi_percent / 100.0 into physical pixels): 2560x1440 @ 200% (scale=2) -> 1280x720 logical.
+        // Windows v0.8.3+ (DisplayGeometryV2 negotiated) shares the unified logical-point contract
+        // (host multiplies by dpi_percent / 100.0 into physical pixels): 2560x1440 @ 200% (scale=2) -> 1280x720 logical.
         val (winDnx, winDny) = RemotePointerDeltaSpace.computeNormalizedDelta(
             dx = 128.0f,
             dy = 72.0f,
@@ -347,10 +347,27 @@ class VideoViewportRectTest {
             remoteHeight = 1440,
             remoteScale = 2,
             viewportWidth = 1257,
-            viewportHeight = 707
+            viewportHeight = 707,
+            supportsDisplayGeometryV2 = true
         )
         assertEquals(0.10f, winDnx, 1e-4f)
         assertEquals(0.10f, winDny, 1e-4f)
+
+        // Legacy Windows <= v0.8.2 (NO DisplayGeometryV2) applies deltas in raw physical pixels
+        // without DPI scaling -> MUST NOT divide by remoteScale!
+        val (legacyWinDnx, legacyWinDny) = RemotePointerDeltaSpace.computeNormalizedDelta(
+            dx = 128.0f,
+            dy = 72.0f,
+            hostOs = "windows",
+            remoteWidth = 2560,
+            remoteHeight = 1440,
+            remoteScale = 2,
+            viewportWidth = 1257,
+            viewportHeight = 707,
+            supportsDisplayGeometryV2 = false
+        )
+        assertEquals(0.05f, legacyWinDnx, 1e-4f)
+        assertEquals(0.05f, legacyWinDny, 1e-4f)
 
         // Unknown remote dimensions fall back safely to viewport dimensions.
         val (fbDnx, fbDny) = RemotePointerDeltaSpace.computeNormalizedDelta(
@@ -484,5 +501,76 @@ class VideoViewportRectTest {
         assertTrue(fallbackState.onHostDisplaysUpdate(rotatedVddUpdate, cachedGeometryV2 = null))
         assertEquals(600f, fallbackState.logicalWidth, 1e-4f)
         assertEquals(1300f, fallbackState.logicalHeight, 1e-4f)
+    }
+
+    @Test
+    fun legacyWindowsHostDisplaysUpdateWithoutV2DoesNotDivideByScaleWhileV2AndMacOsDo() {
+        val displaysUpdate = HostDisplaysUpdatePayload(
+            displays = listOf(
+                HostDisplayOption(id = "primary", name = "主屏", width = 3840, height = 2160, scale = 2, isPrimary = true)
+            ),
+            activeDisplayId = "primary",
+            virtualSupported = true
+        )
+
+        // 1. Legacy Windows <= v0.8.2 (no DisplayGeometryV2): dpiScale MUST stay 1f (physical pixels)
+        val legacyWin = RemoteDisplayGeometryState()
+        assertTrue(
+            legacyWin.onHostDisplaysUpdate(
+                payload = displaysUpdate,
+                cachedGeometryV2 = null,
+                hostOs = "windows",
+                supportsDisplayGeometryV2 = false
+            )
+        )
+        assertEquals(RemoteDisplayGeometryState.Source.HOST_DISPLAYS_UPDATE, legacyWin.source)
+        assertEquals(100, legacyWin.dpiPercent)
+        assertEquals(1.0f, legacyWin.dpiScale, 1e-5f)
+        assertEquals(3840f, legacyWin.logicalWidth, 1e-4f)
+        assertEquals(2160f, legacyWin.logicalHeight, 1e-4f)
+
+        // 1b. If HostDisplaysUpdate arrived before HostCapabilities revealed hostOs="windows",
+        //     onHostOsUpdated reconciles dpiPercent back to 100 for legacy Windows hosts.
+        val lateOsWin = RemoteDisplayGeometryState()
+        assertTrue(lateOsWin.onHostDisplaysUpdate(displaysUpdate, cachedGeometryV2 = null, hostOs = "macos", supportsDisplayGeometryV2 = false))
+        assertEquals(1920f, lateOsWin.logicalWidth, 1e-4f)
+        lateOsWin.onHostOsUpdated(hostOs = "windows", supportsDisplayGeometryV2 = false)
+        assertEquals(100, lateOsWin.dpiPercent)
+        assertEquals(3840f, lateOsWin.logicalWidth, 1e-4f)
+
+        // 2. macOS without DisplayGeometryV2: MUST divide by scale (Retina 2x -> 1920x1080 logical)
+        val macState = RemoteDisplayGeometryState()
+        assertTrue(
+            macState.onHostDisplaysUpdate(
+                payload = displaysUpdate,
+                cachedGeometryV2 = null,
+                hostOs = "macos",
+                supportsDisplayGeometryV2 = false
+            )
+        )
+        assertEquals(200, macState.dpiPercent)
+        assertEquals(1920f, macState.logicalWidth, 1e-4f)
+        assertEquals(1080f, macState.logicalHeight, 1e-4f)
+
+        // 3. Windows >= v0.8.3 WITH DisplayGeometryV2: divides by exact DPI (e.g. 150% -> 2560x1440 logical)
+        val modernWin = RemoteDisplayGeometryState()
+        val v2 = DisplayGeometryV2Payload(
+            displays = listOf(
+                DisplayGeometryEntryV2Payload(
+                    stableDeviceId = "ccd:0:1:1",
+                    displayId = "primary",
+                    monitorRectPx = DisplayRectPx(0, 0, 3840, 2160),
+                    captureRectPx = DisplayRectPx(0, 0, 3840, 2160),
+                    dpiPercent = 150,
+                    isPrimary = true
+                )
+            ),
+            activeStableDeviceId = "ccd:0:1:1"
+        )
+        assertTrue(modernWin.onDisplayGeometryV2(v2))
+        assertEquals(RemoteDisplayGeometryState.Source.DISPLAY_GEOMETRY_V2, modernWin.source)
+        assertEquals(150, modernWin.dpiPercent)
+        assertEquals(2560f, modernWin.logicalWidth, 1e-4f)
+        assertEquals(1440f, modernWin.logicalHeight, 1e-4f)
     }
 }

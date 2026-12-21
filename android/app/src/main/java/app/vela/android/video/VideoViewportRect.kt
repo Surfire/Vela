@@ -344,6 +344,9 @@ class RemoteDisplayGeometryState {
     var source: Source = Source.NONE
         private set
 
+    @Volatile
+    private var lastFallbackScale: Int = 1
+
     val hasGeometry: Boolean
         get() = physicalWidth > 0 && physicalHeight > 0
 
@@ -377,7 +380,9 @@ class RemoteDisplayGeometryState {
 
     fun onHostDisplaysUpdate(
         payload: HostDisplaysUpdatePayload,
-        cachedGeometryV2: DisplayGeometryV2Payload? = null
+        cachedGeometryV2: DisplayGeometryV2Payload? = null,
+        hostOs: String = "",
+        supportsDisplayGeometryV2: Boolean = cachedGeometryV2 != null
     ): Boolean {
         val cleanActiveId = payload.activeDisplayId.trim()
         val opt = payload.displays.firstOrNull { cleanActiveId.isNotEmpty() && it.id == cleanActiveId }
@@ -404,12 +409,15 @@ class RemoteDisplayGeometryState {
 
         if (opt.width <= 0 || opt.height <= 0) return false
         val optScale = opt.scale.coerceIn(1, 4)
-        val resolvedDpiPercent = if (matchedV2 != null &&
-            (matchedV2.effectiveDpiPercent / 100f).roundToInt().coerceIn(1, 4) == optScale
-        ) {
-            matchedV2.effectiveDpiPercent
-        } else {
-            optScale * 100
+        lastFallbackScale = optScale
+        val isLegacyWindowsNoV2 = hostOs.trim().equals("windows", ignoreCase = true) &&
+            !supportsDisplayGeometryV2 &&
+            cachedGeometryV2 == null
+        val resolvedDpiPercent = when {
+            isLegacyWindowsNoV2 -> 100
+            matchedV2 != null && (matchedV2.effectiveDpiPercent / 100f).roundToInt().coerceIn(1, 4) == optScale ->
+                matchedV2.effectiveDpiPercent
+            else -> optScale * 100
         }
         physicalWidth = opt.width
         physicalHeight = opt.height
@@ -420,10 +428,22 @@ class RemoteDisplayGeometryState {
         return true
     }
 
+    /**
+     * Reconciles `dpiPercent` if `HostCapabilities` (revealing `hostOs = "windows"`) arrives after
+     * an initial `HostDisplaysUpdate` on a legacy Windows `<= v0.8.2` host that never negotiated
+     * `DisplayGeometryV2`.
+     */
+    fun onHostOsUpdated(hostOs: String, supportsDisplayGeometryV2: Boolean) {
+        if (source != Source.HOST_DISPLAYS_UPDATE || !hasGeometry) return
+        val isLegacyWindowsNoV2 = hostOs.trim().equals("windows", ignoreCase = true) && !supportsDisplayGeometryV2
+        dpiPercent = if (isLegacyWindowsNoV2) 100 else (lastFallbackScale.coerceIn(1, 4) * 100)
+    }
+
     fun reset() {
         physicalWidth = 0
         physicalHeight = 0
         dpiPercent = 100
+        lastFallbackScale = 1
         activeDisplayId = ""
         activeStableDeviceId = null
         source = Source.NONE
@@ -475,7 +495,8 @@ internal object RemotePointerDeltaSpace {
         viewportWidth: Int,
         viewportHeight: Int,
         remoteLogicalWidth: Float = 0f,
-        remoteLogicalHeight: Float = 0f
+        remoteLogicalHeight: Float = 0f,
+        supportsDisplayGeometryV2: Boolean = false
     ): Pair<Float, Float> {
         if (!dx.isFinite() || !dy.isFinite()) return 0f to 0f
         val denomW: Float
@@ -486,7 +507,10 @@ internal object RemotePointerDeltaSpace {
             denomW = remoteLogicalWidth.coerceAtLeast(1f)
             denomH = remoteLogicalHeight.coerceAtLeast(1f)
         } else if (remoteWidth > 0 && remoteHeight > 0) {
-            val safeScale = remoteScale.coerceIn(1, 4).toFloat()
+            // Legacy Windows <= v0.8.2 (without DisplayGeometryV2) applies PointerDelta in raw
+            // physical pixels without DPI scaling; do NOT divide by remoteScale on those hosts.
+            val isLegacyWindows = hostOs.trim().equals("windows", ignoreCase = true) && !supportsDisplayGeometryV2
+            val safeScale = if (isLegacyWindows) 1f else remoteScale.coerceIn(1, 4).toFloat()
             denomW = (remoteWidth.toFloat() / safeScale).coerceAtLeast(1f)
             denomH = (remoteHeight.toFloat() / safeScale).coerceAtLeast(1f)
         } else if (viewportWidth > 0 && viewportHeight > 0) {

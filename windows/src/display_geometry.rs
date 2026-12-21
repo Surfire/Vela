@@ -237,8 +237,23 @@ pub fn screen_px_to_norm_rect(sx: i32, sy: i32, rect: DisplayRectPx) -> (f32, f3
     (xn, yn)
 }
 
+#[inline]
+fn rel_px_to_virtual_65535(rel_px: i64, span: i32) -> i32 {
+    let span_i64 = i64::from(span.max(1));
+    if span_i64 <= 1 {
+        return 0;
+    }
+    let denom = span_i64 - 1;
+    let clamped = rel_px.clamp(0, denom);
+    // Exact integer ceiling `ceil(clamped * 65535 / (span - 1))`: guarantees 0px exact integer
+    // reconstruction across every pixel `0..span` (`span <= 65536`) under BOTH Windows kernel
+    // inverse formulas `floor(v * span / 65536)` and `floor(v * (span - 1) / 65535)`, preventing
+    // 1px left/top void-space undercut at multi-monitor boundaries (e.g. x=3840 on vw=5040).
+    ((clamped * 65_535 + (denom - 1)) / denom).clamp(0, 65_535) as i32
+}
+
 /// Maps a physical desktop pixel `(abs_x, abs_y)` into Win32 `MOUSEEVENTF_ABSOLUTE |
-/// MOUSEEVENTF_VIRTUALDESK` `[0..=65535]` coordinates targeting the exact pixel center.
+/// MOUSEEVENTF_VIRTUALDESK` `[0..=65535]` coordinates using ceiling-safe integer quantization.
 pub fn screen_px_to_virtual_desktop_rect(
     abs_x: i32,
     abs_y: i32,
@@ -254,19 +269,16 @@ pub fn screen_px_to_virtual_desktop_rect(
         virtual_desktop.top,
         virtual_desktop.top.saturating_add(vh - 1),
     );
-    let vx = (((f64::from(clamped_x) - f64::from(virtual_desktop.left) + 0.5) * 65536.0)
-        / f64::from(vw))
-    .floor()
-    .clamp(0.0, 65535.0) as i32;
-    let vy = (((f64::from(clamped_y) - f64::from(virtual_desktop.top) + 0.5) * 65536.0)
-        / f64::from(vh))
-    .floor()
-    .clamp(0.0, 65535.0) as i32;
-    (vx, vy)
+    let rel_x = i64::from(clamped_x) - i64::from(virtual_desktop.left);
+    let rel_y = i64::from(clamped_y) - i64::from(virtual_desktop.top);
+    (
+        rel_px_to_virtual_65535(rel_x, vw),
+        rel_px_to_virtual_65535(rel_y, vh),
+    )
 }
 
 /// Inverse of Win32 `MOUSEEVENTF_VIRTUALDESK` mapping (`[0..=65535] -> physical screen px`),
-/// matching Windows kernel desktop coordinate reconstruction for roundtrip precision tests.
+/// matching Windows kernel `(v * span) / 65536` desktop coordinate reconstruction.
 pub fn virtual_desktop_to_screen_px_rect(
     vx: i32,
     vy: i32,
@@ -283,6 +295,25 @@ pub fn virtual_desktop_to_screen_px_rect(
         .top
         .saturating_add(((cy * vh) / 65536) as i32);
     (abs_x, abs_y)
+}
+
+/// Alternate Windows kernel `(v * (span - 1)) / 65535` desktop coordinate reconstruction, exposed
+/// so unit tests verify 0px undercut across both kernel formulas.
+pub fn virtual_desktop_to_screen_px_span_minus_one_rect(
+    vx: i32,
+    vy: i32,
+    virtual_desktop: DisplayRectPx,
+) -> (i32, i32) {
+    let vw = i64::from(virtual_desktop.width.max(1));
+    let vh = i64::from(virtual_desktop.height.max(1));
+    let cx = i64::from(vx.clamp(0, 65535));
+    let cy = i64::from(vy.clamp(0, 65535));
+    let rx = if vw <= 1 { 0 } else { (cx * (vw - 1)) / 65_535 };
+    let ry = if vh <= 1 { 0 } else { (cy * (vh - 1)) / 65_535 };
+    (
+        virtual_desktop.left.saturating_add(rx as i32),
+        virtual_desktop.top.saturating_add(ry as i32),
+    )
 }
 
 impl DisplayGeometrySnapshot {
@@ -1094,5 +1125,86 @@ mod tests {
             store.load_active().is_none(),
             "disappeared target monitor MUST stop input instead of falling back to physical primary"
         );
+    }
+
+    #[test]
+    fn diagonal_corner_layout_5040x4760_has_zero_undercut_across_every_single_pixel() {
+        // Diagonal corner topology: Primary (0, 0) 3840x2160 + Portrait VDD (3840, 2160) 1200x2600
+        // -> union virtual desktop = (0, 0, 5040, 4760).
+        let vdesk = DisplayRectPx::new(0, 0, 5040, 4760);
+
+        // Explicitly check all 4 VDD corners never reconstruct into void space (3839 or 2159).
+        for &(cx, cy) in &[(3840, 2160), (3840, 4759), (5039, 2160), (5039, 4759)] {
+            let (vx, vy) = screen_px_to_virtual_desktop_rect(cx, cy, vdesk);
+            assert_eq!(
+                virtual_desktop_to_screen_px_rect(vx, vy, vdesk),
+                (cx, cy),
+                "65536 kernel reconstruction undercut at corner ({cx}, {cy}) -> ({vx}, {vy})"
+            );
+            assert_eq!(
+                virtual_desktop_to_screen_px_span_minus_one_rect(vx, vy, vdesk),
+                (cx, cy),
+                "65535 (span-1) kernel reconstruction undercut at corner ({cx}, {cy}) -> ({vx}, {vy})"
+            );
+        }
+
+        // Exhaustively verify EVERY SINGLE X pixel 0..5040 and EVERY SINGLE Y pixel 0..4760!
+        for x in 0..5040 {
+            let (vx, _) = screen_px_to_virtual_desktop_rect(x, 2160, vdesk);
+            let (rx_65536, _) = virtual_desktop_to_screen_px_rect(vx, 0, vdesk);
+            let (rx_65535, _) = virtual_desktop_to_screen_px_span_minus_one_rect(vx, 0, vdesk);
+            assert_eq!(
+                rx_65536, x,
+                "x={x} vx={vx} reconstructed {rx_65536} (/65536)"
+            );
+            assert_eq!(
+                rx_65535, x,
+                "x={x} vx={vx} reconstructed {rx_65535} (/65535)"
+            );
+        }
+        for y in 0..4760 {
+            let (_, vy) = screen_px_to_virtual_desktop_rect(3840, y, vdesk);
+            let (_, ry_65536) = virtual_desktop_to_screen_px_rect(0, vy, vdesk);
+            let (_, ry_65535) = virtual_desktop_to_screen_px_span_minus_one_rect(0, vy, vdesk);
+            assert_eq!(
+                ry_65536, y,
+                "y={y} vy={vy} reconstructed {ry_65536} (/65536)"
+            );
+            assert_eq!(
+                ry_65535, y,
+                "y={y} vy={vy} reconstructed {ry_65535} (/65535)"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_live_monitor_boundary_pixels_roundtrip_without_undercut() {
+        let monitors = crate::display::enumerate_monitors();
+        let vdesk = super::windows_impl::query_virtual_desktop_rect_win32()
+            .unwrap_or_else(|| compute_virtual_desktop_rect(&monitors));
+        for m in &monitors {
+            let left = m.left;
+            let top = m.top;
+            let right = m.left.saturating_add(i32::from(m.width).max(1) - 1);
+            let bottom = m.top.saturating_add(i32::from(m.height).max(1) - 1);
+            for &(cx, cy) in &[
+                (left, top),
+                (left, bottom),
+                (right, top),
+                (right, bottom),
+                (
+                    left.saturating_add(i32::from(m.width) / 2),
+                    top.saturating_add(i32::from(m.height) / 2),
+                ),
+            ] {
+                let (vx, vy) = screen_px_to_virtual_desktop_rect(cx, cy, vdesk);
+                assert_eq!(virtual_desktop_to_screen_px_rect(vx, vy, vdesk), (cx, cy));
+                assert_eq!(
+                    virtual_desktop_to_screen_px_span_minus_one_rect(vx, vy, vdesk),
+                    (cx, cy)
+                );
+            }
+        }
     }
 }

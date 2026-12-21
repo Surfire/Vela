@@ -151,6 +151,13 @@ public final class HostSessionController: @unchecked Sendable {
     public static let unlockDisplayAwakeDurationSec: TimeInterval = 30.0
     public static let maxFileTransferBytes: UInt64 = 512 * 1024 * 1024 // 512 MiB hard ceiling
     public static let droppedVideoKeyframeCooldownSec: TimeInterval = 0.25
+    /// Reserved `StillFrame (0x02)` `gop_id` for host-side loopback RFB lock-screen previews
+    /// (distinct from `SNAPSHOT_GOP_ID = UInt32.max` and normal live video GOPs).
+    public static let lockScreenStillGopId: UInt32 = UInt32.max - 1
+    /// Bounded `SCStream` self-heal backoff delays after unexpected `stream(_:didStopWithError:)`.
+    public static let scStreamSelfHealDelaysSec: [TimeInterval] = [0.25, 0.75, 2.00]
+    /// Active-session desktop/SecurePrompt/console polling cadence (zero idle timer when disconnected).
+    public static let desktopStatePollIntervalMs: Int = 350
 
     private struct EffectiveCaptureStreamConfig: Equatable {
         let displayID: CGDirectDisplayID
@@ -222,6 +229,11 @@ public final class HostSessionController: @unchecked Sendable {
     private var appLaunchObserver: NSObjectProtocol?
     private var screenLockedObserver: NSObjectProtocol?
     private var screenUnlockedObserver: NSObjectProtocol?
+    private var screensDidSleepObserver: NSObjectProtocol?
+    private var screensDidWakeObserver: NSObjectProtocol?
+    private var systemDidWakeObserver: NSObjectProtocol?
+    private var sessionDidResignActiveObserver: NSObjectProtocol?
+    private var sessionDidBecomeActiveObserver: NSObjectProtocol?
     private var sessionGeneration: UInt64 = 0
     private var explicitDisconnectReceived = false
     private var lastAccessibilityWarnUptime: TimeInterval = 0
@@ -235,6 +247,7 @@ public final class HostSessionController: @unchecked Sendable {
         get { displayBoundsLock.withLock { _activeDisplayTargetId } }
         set { displayBoundsLock.withLock { _activeDisplayTargetId = newValue } }
     }
+    private var desiredDisplayTarget: String = "virtual"
     private var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private var isVideoStreamPaused: Bool = false
     private var isCaptureWarmPaused: Bool = false
@@ -247,11 +260,32 @@ public final class HostSessionController: @unchecked Sendable {
     private var activeDisplayOrientation: VelaOrientation = .landscape
     private var lastStartedCaptureConfig: EffectiveCaptureStreamConfig?
     private var pendingLockedDisplaySpec: (width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation, codec: VelaVideoCodec)?
+    private let desktopStateMachine = MacDesktopStateMachine()
+    private let fastDesktopStateLock = OSAllocatedUnfairLock<VelaDesktopStateKind>(initialState: .interactive)
+    private var peerExtensionVersion: UInt16 = 0
+    private var peerSupportsDesktopStateV2: Bool = false
+    private var peerSupportsDisplayGeometryV2: Bool = false
+    private var transitioningWatchdogItem: DispatchWorkItem?
+    private var desktopStatePollTimer: DispatchSourceTimer?
+    private let desktopStatePollQueue = DispatchQueue(label: "app.vela.host.desktopstate.poll", qos: .utility)
+    private let rfbBridgeLock = NSLock()
+    private var rfbBridgeStorage: (any MacLoopbackRfbTransporting)?
+    private let rfbButtonMaskLock = OSAllocatedUnfairLock<UInt8>(initialState: 0)
+    private var rfbStillFrameSeq: UInt32 = 0
+    private var rfbLazyDisconnectItem: DispatchWorkItem?
+    private var scStreamSelfHealAttempt: Int = 0
+    private var scStreamSelfHealWorkItem: DispatchWorkItem?
     private let sendVideoDropKeyframeLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     internal var fileSha256ProviderForTest: (@Sendable (URL) throws -> String)?
     internal var onCaptureStartInvokedForTest: (@Sendable (Int) -> Void)?
     internal var onControlSentForTest: (@Sendable (Data) -> Void)?
+    internal var onStillSentForTest: (@Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ data: Data) -> Void)?
     internal var onAudioSentForTest: (@Sendable (_ seq: UInt32, _ ptsUs: UInt64, _ sampleRate: UInt32, _ channels: UInt8, _ codec: UInt8, _ data: Data) -> Void)?
+    internal var systemSnapshotProviderForTest: (@Sendable (_ screenSharingAvailable: Bool, _ activeDisplayTargetId: String) -> MacDesktopSystemSnapshot)?
+    internal var screenSharingProbeForTest: (@Sendable () -> Bool)?
+    internal var rfbBridgeFactoryForTest: (@Sendable () -> any MacLoopbackRfbTransporting)?
+    internal var onVirtualDisplayTeardownForTest: (@Sendable () -> Void)?
+    internal var onNormalUserInputInvokedForTest: (@Sendable (_ kind: String) -> Void)?
     private var captureStartInvocationCount: Int = 0
     private var cachedScreenSharingAvailable: Bool = true
     private var lastLeftDownPoint: CGPoint?
@@ -261,6 +295,7 @@ public final class HostSessionController: @unchecked Sendable {
     private let unlockAssertionLock = NSLock()
     private var unlockDisplayAssertionID: IOPMAssertionID = 0
     private var sessionDisplayAssertionID: IOPMAssertionID = 0
+    private var sessionSystemAssertionID: IOPMAssertionID = 0
     private var unlockDisplayAssertionTimer: DispatchWorkItem?
     private var unlockAssertionGeneration: UInt64 = 0
     private var sessionResourceScope: SessionResourceScope?
@@ -687,6 +722,11 @@ public final class HostSessionController: @unchecked Sendable {
                 )
             }
         }
+        self.capturePipeline?.onStreamStoppedWithError = { [weak self] displayID, nsError in
+            self?.workQueue.async { [weak self] in
+                self?.handleCaptureStreamStoppedWithError(displayID: displayID, error: nsError)
+            }
+        }
         self.capturePipeline?.pacerQueueDelayMsProvider = { [weak self] in
             guard let h = self?.currentServerHandle() else { return 0 }
             return vela_server_video_queue_delay_ms(h)
@@ -694,7 +734,9 @@ public final class HostSessionController: @unchecked Sendable {
         self.clipboardSync = ClipboardSyncManager(enabled: true) { [weak self] payload in
             guard let self else { return }
             self.workQueue.async { [weak self] in
-                guard let self, self.isClientConnected else { return }
+                guard let self,
+                      self.isClientConnected,
+                      MacDesktopStateMachine.allowsPasteboardAccess(self.currentDesktopState) else { return }
                 switch payload {
                 case let .text(text, _):
                     if let data = ProtocolCodec.clipboardPush(text: text) {
@@ -735,14 +777,16 @@ public final class HostSessionController: @unchecked Sendable {
         // NEVER call `stop()` or form `[weak self]` inside `deinit` (forming a weak reference
         // during deallocation triggers a fatal Swift runtime trap). Tear down owned handles,
         // timers, observers, capture, display, and CallbackBox directly using owned values.
-        let (unlockIdToRelease, sessionIdToRelease): (IOPMAssertionID, IOPMAssertionID) = unlockAssertionLock.withLock {
+        let (unlockIdToRelease, sessionIdToRelease, systemIdToRelease): (IOPMAssertionID, IOPMAssertionID, IOPMAssertionID) = unlockAssertionLock.withLock {
             unlockDisplayAssertionTimer?.cancel()
             unlockDisplayAssertionTimer = nil
             let uid = unlockDisplayAssertionID
             let sid = sessionDisplayAssertionID
+            let sysId = sessionSystemAssertionID
             unlockDisplayAssertionID = 0
             sessionDisplayAssertionID = 0
-            return (uid, sid)
+            sessionSystemAssertionID = 0
+            return (uid, sid, sysId)
         }
         if unlockIdToRelease != 0 {
             IOPMAssertionRelease(unlockIdToRelease)
@@ -750,6 +794,21 @@ public final class HostSessionController: @unchecked Sendable {
         if sessionIdToRelease != 0 {
             IOPMAssertionRelease(sessionIdToRelease)
         }
+        if systemIdToRelease != 0 {
+            IOPMAssertionRelease(systemIdToRelease)
+        }
+        transitioningWatchdogItem?.cancel()
+        scStreamSelfHealWorkItem?.cancel()
+        rfbLazyDisconnectItem?.cancel()
+        desktopStatePollTimer?.setEventHandler {}
+        desktopStatePollTimer?.cancel()
+        desktopStatePollTimer = nil
+        let rfbToClose: (any MacLoopbackRfbTransporting)? = rfbBridgeLock.withLock {
+            let b = rfbBridgeStorage
+            rfbBridgeStorage = nil
+            return b
+        }
+        rfbToClose?.disconnect()
         autoFollowWorkItem?.cancel()
         pendingWindowReturnItem?.cancel()
         warmPauseTeardownItem?.cancel()
@@ -770,6 +829,11 @@ public final class HostSessionController: @unchecked Sendable {
         let wsCenter = NSWorkspace.shared.notificationCenter
         if let obs = appActivationObserver { wsCenter.removeObserver(obs) }
         if let obs = appLaunchObserver { wsCenter.removeObserver(obs) }
+        if let obs = screensDidSleepObserver { wsCenter.removeObserver(obs) }
+        if let obs = screensDidWakeObserver { wsCenter.removeObserver(obs) }
+        if let obs = systemDidWakeObserver { wsCenter.removeObserver(obs) }
+        if let obs = sessionDidResignActiveObserver { wsCenter.removeObserver(obs) }
+        if let obs = sessionDidBecomeActiveObserver { wsCenter.removeObserver(obs) }
         let dnc = DistributedNotificationCenter.default()
         if let obs = screenLockedObserver { dnc.removeObserver(obs) }
         if let obs = screenUnlockedObserver { dnc.removeObserver(obs) }
@@ -1204,6 +1268,11 @@ public final class HostSessionController: @unchecked Sendable {
             self.clientMicReceiver.reset()
             self.capturePipeline?.setAudioEnabled(true)
             self.releaseUnlockDisplayAwakeAssertion()
+            self.releaseSessionSystemAwakeAssertion()
+            self.stopDesktopStatePollTimer()
+            self.cancelTransitioningWatchdog()
+            self.cancelScStreamSelfHeal()
+            self.teardownRfbBridgeNow()
             self.applySessionResourceState(.inactive, reason: "host_disconnected")
             self.incomingFiles.removeAll()
             self.outgoingFiles.removeAll()
@@ -1255,12 +1324,17 @@ public final class HostSessionController: @unchecked Sendable {
         VelaDiagnosticLog.log("host", "Host stopping")
         statusLock.withLock { _pairingToken = "" }
         releaseUnlockDisplayAwakeAssertion()
+        releaseSessionSystemAwakeAssertion()
+        stopDesktopStatePollTimer()
+        teardownRfbBridgeNow()
         applySessionResourceState(.inactive, reason: "host_stopped")
         autoFollowWorkItem?.cancel()
         autoFollowWorkItem = nil
         workQueue.async { [weak self] in
             self?.cancelWarmPauseTeardown()
             self?.cancelAntiSnatchChecks()
+            self?.cancelTransitioningWatchdog()
+            self?.cancelScStreamSelfHeal()
         }
         usbAdbWatcher.stop()
         removeNetworkPathMonitor()
@@ -1431,6 +1505,14 @@ public final class HostSessionController: @unchecked Sendable {
                 self.isClientConnected = true
                 self.pendingWindowReturnItem?.cancel()
                 self.pendingWindowReturnItem = nil
+                self.rfbLazyDisconnectItem?.cancel()
+                self.rfbLazyDisconnectItem = nil
+                self.cancelTransitioningWatchdog()
+                self.cancelScStreamSelfHeal()
+                self.scStreamSelfHealAttempt = 0
+                self.peerExtensionVersion = 0
+                self.peerSupportsDesktopStateV2 = false
+                self.peerSupportsDisplayGeometryV2 = false
                 self.explicitDisconnectReceived = false
                 self.targetRefreshHz = 60
                 self.telemetry.setTargetRefreshHz(60)
@@ -1442,6 +1524,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.currentClientDeviceKey = nil
                 self.restoredSavedWorkspaceProfile = false
                 self.activeDisplayTargetId = "virtual"
+                self.desiredDisplayTarget = "virtual"
                 self.activeDisplayID = CGMainDisplayID()
                 self.activeStreamTarget = nil
                 self.lastStartedCaptureConfig = nil
@@ -1464,11 +1547,14 @@ public final class HostSessionController: @unchecked Sendable {
                 self.capturePipeline?.setWarmPaused(false)
                 self.capturePipeline?.dynamicMaxBitrateKbps = CapturePipeline.maxBitrateKbps
                 self.capturePipeline?.setAudioEnabled(true)
-                let initialResourceState: SessionResourceState = Self.isScreenLocked() ? .warmPaused : .active
+                self.holdSessionSystemAwakeAssertion()
+                let connectOutcome = self.refreshDesktopStateOnWorkQueue(emitIfChanged: false)
+                let initialResourceState: SessionResourceState = MacDesktopStateMachine.allowsPasteboardAccess(connectOutcome.state) ? .active : .warmPaused
                 self.applySessionResourceState(
                     initialResourceState,
                     reason: "client_reconnected"
                 )
+                self.startDesktopStatePollTimer()
                 self.onStatusChange?(remote)
 
             case UInt32(VELA_EVENT_CLIENT_DISCONNECTED):
@@ -1501,6 +1587,11 @@ public final class HostSessionController: @unchecked Sendable {
                 self.clientMicReceiver.reset()
                 self.capturePipeline?.setAudioEnabled(true)
                 self.releaseUnlockDisplayAwakeAssertion()
+                self.releaseSessionSystemAwakeAssertion()
+                self.stopDesktopStatePollTimer()
+                self.cancelTransitioningWatchdog()
+                self.cancelScStreamSelfHeal()
+                self.scStreamSelfHealAttempt = 0
                 self.applySessionResourceState(.inactive, reason: "client_disconnected")
                 self.incomingFiles.removeAll()
                 self.outgoingFiles.removeAll()
@@ -1510,6 +1601,7 @@ public final class HostSessionController: @unchecked Sendable {
                 _ = self.capturePipeline?.enqueueStop()
                 let shouldAutoReturn = self.autoReturnPulledWindows
                 if wasExplicit {
+                    self.teardownRfbBridgeNow()
                     VelaDiagnosticLog.log("session", "Client cleanly disconnected: \(remote); tearing down virtual display")
                     let virtualBoundsBeforeTeardown = self.activeVirtualDisplayBounds()
                     if shouldAutoReturn {
@@ -1542,6 +1634,7 @@ public final class HostSessionController: @unchecked Sendable {
                     } else {
                         print("[vela-host] Client disconnected unexpectedly: \(remote) (tearing down virtual display in 20s unless reconnected)")
                     }
+                    self.scheduleLazyRfbDisconnect(afterSeconds: 20)
                     self.displayManager.scheduleLazyTeardown(
                         afterSeconds: 20,
                         beforeTeardown: { [weak self] in
@@ -1573,6 +1666,17 @@ public final class HostSessionController: @unchecked Sendable {
 
     private func handleFastInputEvent(_ data: Data) {
         guard let pkt = FastInputPacket.decode(data) else { return }
+        let desktopState = fastDesktopStateLock.withLock { $0 }
+        if !MacDesktopStateMachine.allowsNormalUserSessionInput(desktopState) {
+            if (desktopState == .locked || desktopState == .preLogon),
+               pkt.op == .pointerMove,
+               let rfb = activeUnpausedRfbBridge() {
+                let mask = rfbButtonMaskLock.withLock { $0 }
+                _ = rfb.sendPointer(xNorm: pkt.f0, yNorm: pkt.f1, buttonMask: mask)
+            }
+            return
+        }
+        onNormalUserInputInvokedForTest?("fast_\(pkt.op.rawValue)")
         let bounds = snapshotDisplayBounds()
         switch pkt.op {
         case .pointerMove:
@@ -1622,6 +1726,28 @@ public final class HostSessionController: @unchecked Sendable {
     /// order with binary `FastInputPacket` moves/deltas/scrolls, hopping asynchronously to `workQueue`
     /// only for heavy window-baseline / AX editable-focus probes.
     private func handleFastPointerControl(_ msg: IncomingControl) {
+        let desktopState = fastDesktopStateLock.withLock { $0 }
+        if !MacDesktopStateMachine.allowsNormalUserSessionInput(desktopState) {
+            if (desktopState == .locked || desktopState == .preLogon),
+               let rfb = activeUnpausedRfbBridge() {
+                switch msg {
+                case let .pointerMove(x, y):
+                    let mask = rfbButtonMaskLock.withLock { $0 }
+                    _ = rfb.sendPointer(xNorm: Float(x), yNorm: Float(y), buttonMask: mask)
+                case let .pointerButton(x, y, btn, down, _):
+                    let bit = Self.rfbButtonMaskBit(for: btn)
+                    let mask: UInt8 = rfbButtonMaskLock.withLock { current in
+                        if down { current |= bit } else { current &= ~bit }
+                        return current
+                    }
+                    _ = rfb.sendPointer(xNorm: Float(x), yNorm: Float(y), buttonMask: mask)
+                default:
+                    break
+                }
+            }
+            return
+        }
+        onNormalUserInputInvokedForTest?("fast_control")
         let bounds = snapshotDisplayBounds()
         switch msg {
         case let .pointerMove(x, y):
@@ -1713,7 +1839,8 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func syncCursorTrackerState() {
-        if isClientConnected && clientSupportsCursor && !isVideoStreamPaused && !Self.isScreenLocked() {
+        let state = fastDesktopStateLock.withLock { $0 }
+        if isClientConnected && clientSupportsCursor && !isVideoStreamPaused && MacDesktopStateMachine.allowsNormalUserSessionInput(state) {
             cursorTracker.start(
                 displayBoundsProvider: { [weak self] in
                     self?.snapshotDisplayBounds() ?? CGDisplayBounds(CGMainDisplayID())
@@ -1932,6 +2059,9 @@ public final class HostSessionController: @unchecked Sendable {
             do {
                 let started = try await startTask.value
                 if started {
+                    self?.workQueue.async { [weak self] in
+                        self?.scStreamSelfHealAttempt = 0
+                    }
                     print("[vela-host] Streaming display \(target.displayID) at \(target.width)x\(target.height) \(fps)Hz (\(target.codec.rawValue), mode=\(colorMode.rawValue), hideCursor=\(hideCursor))")
                     VelaDiagnosticLog.log("capture", "Stream active displayID=\(target.displayID) \(target.width)x\(target.height) \(fps)Hz codec=\(target.codec.rawValue) mode=\(colorMode.rawValue) hotSwitch=\(preferHotSwitch)")
                 } else {
@@ -1978,7 +2108,8 @@ public final class HostSessionController: @unchecked Sendable {
             case .hello, .windowListRequest, .windowThumbnailsRequest, .displayThumbnailsRequest,
                  .windowLocationsRequest,
                  .axInspectRequest, .snapshotRequest, .axTreeRequest, .guideOverlay,
-                 .videoStreamControl, .clientCapabilities, .rtcMediaCapabilities, .requestKeyframe, .ping, .disconnect,
+                 .videoStreamControl, .clientCapabilities, .rtcMediaCapabilities,
+                 .protocolExtensionCapabilities, .requestKeyframe, .ping, .disconnect,
                  .audioControl, .audioMicControl, .refreshRateControl, .videoQualityControl:
                 return nil
             case let .liveSessionControl(ctrl):
@@ -2020,6 +2151,7 @@ public final class HostSessionController: @unchecked Sendable {
         case let .axActionRequest(requestId, _, _, _): return requestId
         case let .windowLocationsRequest(requestId, _): return requestId
         case let .moveWindowToDisplay(requestId, _, _, _): return requestId
+        case let .unlockSessionRequest(requestId, _, _, _): return requestId
         default: return 0
         }
     }
@@ -2117,41 +2249,37 @@ public final class HostSessionController: @unchecked Sendable {
                 )
             }
             self.requestedVirtualSpec = (w, h, effectiveScale, ori)
+            self.desiredDisplayTarget = Self.normalizeDisplayTarget(preferredTarget)
             self.isVideoStreamPaused = false
             self.capturePipeline?.setWarmPaused(false)
             self.cancelWarmPauseTeardown()
+            self.cancelTransitioningWatchdog()
+            self.cancelScStreamSelfHeal()
+            self.scStreamSelfHealAttempt = 0
+            self.holdSessionSystemAwakeAssertion()
 
-            // FAST PATH: If Mac is currently locked, notify Android IMMEDIATELY (<5ms) BEFORE
-            // touching CGVirtualDisplay or extracting 30 app icons on serial iconQueue!
-            // Virtual display creation & window list sync run cleanly right after unlock.
-            if Self.isScreenLocked() {
-                print("[vela-host] Mac screen is currently locked; waking display natively via IOKit & holding keep-awake assertion for RFB remote unlock")
-                self.holdDisplayAwakeForUnlock()
+            // Unconditionally wake sleeping macOS displays on Hello (even when unlocked with display asleep!).
+            Self.wakeDisplayNatively()
+
+            let helloDesktopOutcome = self.refreshDesktopStateOnWorkQueue(emitIfChanged: false)
+
+            // FAST PATH: If Mac is currently locked / pre-logon / access-denied, enforce Primary-only
+            // display invariant (tearing down any lingering CGVirtualDisplay so screensharingd :5900
+            // exports ONLY the clean 1:1 Primary monitor) and notify peer immediately (<5ms).
+            if !MacDesktopStateMachine.allowsNormalUserSessionInput(helloDesktopOutcome.state) {
+                print("[vela-host] Mac screen is non-interactive (state=\(helloDesktopOutcome.state.rawValue)); enforcing Primary-only lock invariant & holding session-bound keep-awake assertion")
+                self.holdLockScreenAwakeAssertion()
                 self.pendingLockedDisplaySpec = (w, h, effectiveScale, ori, preferCodec)
-                let resolvedTargetId = Self.normalizeDisplayTarget(preferredTarget)
-                self.activeDisplayTargetId = resolvedTargetId
-                let existingBounds: CGRect
-                let ackW: UInt16
-                let ackH: UInt16
-                let ackScale: UInt8
-                let ackOri: VelaOrientation
-                if resolvedTargetId != "virtual",
-                   let physSpec = self.resolvePhysicalDisplaySpec(for: resolvedTargetId) {
-                    self.activeDisplayTargetId = physSpec.targetId
-                    self.activeDisplayID = physSpec.displayID
-                    existingBounds = CGDisplayBounds(physSpec.displayID)
-                    ackW = physSpec.streamWidth
-                    ackH = physSpec.streamHeight
-                    ackScale = physSpec.scale
-                    ackOri = physSpec.orientation
-                } else {
-                    existingBounds = displayManager.currentBounds
-                    ackW = existingBounds.width > 0 ? UInt16(existingBounds.width * CGFloat(effectiveScale)) : w
-                    ackH = existingBounds.height > 0 ? UInt16(existingBounds.height * CGFloat(effectiveScale)) : h
-                    ackScale = effectiveScale
-                    ackOri = ori
-                }
-                updateCachedDisplayBounds(existingBounds)
+                self.teardownVirtualDisplayForLockIfNeeded()
+                let primarySpec = self.resolvePhysicalDisplaySpec(for: "primary")
+                self.activeDisplayTargetId = "primary"
+                self.activeDisplayID = primarySpec?.displayID ?? CGMainDisplayID()
+                let existingBounds = primarySpec?.bounds ?? CGDisplayBounds(self.activeDisplayID)
+                let ackW = primarySpec?.streamWidth ?? (existingBounds.width > 0 ? UInt16(existingBounds.width * CGFloat(effectiveScale)) : w)
+                let ackH = primarySpec?.streamHeight ?? (existingBounds.height > 0 ? UInt16(existingBounds.height * CGFloat(effectiveScale)) : h)
+                let ackScale = primarySpec?.scale ?? effectiveScale
+                let ackOri = primarySpec?.orientation ?? ori
+                updateCachedDisplayBounds(existingBounds, displayID: self.activeDisplayID)
                 if let ack = ProtocolCodec.helloAck(
                     hostName: Host.current().localizedName ?? "Mac",
                     width: ackW,
@@ -2164,15 +2292,14 @@ public final class HostSessionController: @unchecked Sendable {
                 }
                 emitHostCapabilities()
                 emitHostDisplaysUpdate()
-                Self.wakeDisplayNatively()
-                emitCurrentScreenLockStateImmediate(locked: true)
+                emitDesktopStateAndLegacyLock(refreshSharingIfLocked: true)
                 return
             }
 
             self.releaseUnlockDisplayAwakeAssertion()
             self.pendingLockedDisplaySpec = nil
             let activated = activateDisplayTarget(
-                preferredTarget,
+                self.desiredDisplayTarget,
                 virtualSpec: (w, h, effectiveScale, ori),
                 allowVirtualFallback: true
             )
@@ -2192,7 +2319,7 @@ public final class HostSessionController: @unchecked Sendable {
             }
             emitHostCapabilities()
             emitHostDisplaysUpdate()
-            emitCurrentScreenLockStateImmediate(locked: false)
+            emitDesktopStateAndLegacyLock(refreshSharingIfLocked: false)
 
             // Emit current frontmost app right after HelloAck
             if let front = NSWorkspace.shared.frontmostApplication {
@@ -2228,8 +2355,9 @@ public final class HostSessionController: @unchecked Sendable {
             if let deviceKey = currentClientDeviceKey {
                 workspaceProfileStore.saveProfile(forClient: deviceKey, preferredScale: scale)
             }
-            if let pending = self.pendingLockedDisplaySpec {
-                self.pendingLockedDisplaySpec = (w, h, scale, ori, pending.codec)
+            if !MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState) || self.pendingLockedDisplaySpec != nil {
+                let codec = self.pendingLockedDisplaySpec?.codec ?? self.currentCodec
+                self.pendingLockedDisplaySpec = (w, h, scale, ori, codec)
                 print("[vela-host] Updated pending locked display spec -> \(ori.rawValue) (\(w)x\(h) @\(scale)x)")
                 return
             }
@@ -2243,29 +2371,67 @@ public final class HostSessionController: @unchecked Sendable {
             applyVirtualOrientationChange(ori: ori, width: w, height: h, scale: scale, retryRemaining: 2)
 
         case let .pointerMove(x, y):
+            let state = currentDesktopState
+            if !MacDesktopStateMachine.allowsNormalUserSessionInput(state) {
+                if (state == .locked || state == .preLogon), let rfb = activeUnpausedRfbBridge() {
+                    let mask = rfbButtonMaskLock.withLock { $0 }
+                    _ = rfb.sendPointer(xNorm: Float(x), yNorm: Float(y), buttonMask: mask)
+                }
+                return
+            }
+            onNormalUserInputInvokedForTest?("pointerMove")
             let pt = inputEngine.movePointerAbsolute(xNorm: x, yNorm: y, displayBounds: snapshotDisplayBounds())
             cursorTracker.notifyPointerMoved(targetPoint: pt)
 
         case let .pointerDelta(dx, dy):
+            guard MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState) else { return }
+            onNormalUserInputInvokedForTest?("pointerDelta")
             let pt = inputEngine.movePointerDelta(dx: dx, dy: dy, displayBounds: snapshotDisplayBounds())
             cursorTracker.notifyPointerMoved(targetPoint: pt)
 
         case let .pointerButton(x, y, btn, down, useCur):
+            let state = currentDesktopState
+            if !MacDesktopStateMachine.allowsNormalUserSessionInput(state) {
+                if (state == .locked || state == .preLogon), let rfb = activeUnpausedRfbBridge() {
+                    let bit = Self.rfbButtonMaskBit(for: btn)
+                    let mask: UInt8 = rfbButtonMaskLock.withLock { current in
+                        if down { current |= bit } else { current &= ~bit }
+                        return current
+                    }
+                    _ = rfb.sendPointer(xNorm: Float(x), yNorm: Float(y), buttonMask: mask)
+                }
+                return
+            }
+            onNormalUserInputInvokedForTest?("pointerButton")
             let bounds = snapshotDisplayBounds()
             processPointerButtonControl(
                 x: x, y: y, button: btn, down: down, useCurrentPos: useCur, bounds: bounds, dispatchWorkToWorkQueue: false
             )
 
         case let .confirmFocusBorrow(x, y, btn):
+            guard MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState) else { return }
+            onNormalUserInputInvokedForTest?("confirmFocusBorrow")
             let bounds = snapshotDisplayBounds()
             processConfirmFocusBorrowControl(
                 x: x, y: y, button: btn, bounds: bounds, dispatchWorkToWorkQueue: false
             )
 
         case let .scroll(x, y, dx, dy, phase):
+            guard MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState) else { return }
+            onNormalUserInputInvokedForTest?("scroll")
             inputEngine.handleScroll(xNorm: x, yNorm: y, dx: dx, dy: dy, phase: phase, displayBounds: snapshotDisplayBounds())
 
         case let .key(code, mods, down):
+            let state = currentDesktopState
+            if !MacDesktopStateMachine.allowsNormalUserSessionInput(state) {
+                if (state == .locked || state == .preLogon),
+                   let rfb = activeUnpausedRfbBridge(),
+                   let keysym = MacLoopbackRfbBridge.x11Keysym(forMacKeycode: code, modifiers: mods) {
+                    _ = rfb.sendKey(keysym: keysym, down: down)
+                }
+                return
+            }
+            onNormalUserInputInvokedForTest?("key")
             if down {
                 baselineKnownWindowsIfRemoteWasIdle()
             }
@@ -2275,10 +2441,17 @@ public final class HostSessionController: @unchecked Sendable {
 
         case let .textCommit(text, bracketed):
             guard !text.isEmpty else { return }
+            let state = currentDesktopState
+            guard MacDesktopStateMachine.allowsNormalUserSessionInput(state) else { return }
+            onNormalUserInputInvokedForTest?("textCommit")
             if !inputEngine.isMacPhysicalHidActive() {
                 baselineKnownWindowsIfRemoteWasIdle()
             }
-            let injectionResult = inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: bracketed)
+            let injectionResult = inputEngine.injectUnicodeText(
+                text,
+                bracketedPasteIfMultiline: bracketed,
+                secureInputActive: state == .securePrompt
+            )
             if injectionResult.didInject {
                 let hasNewline = text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
                 recordRemoteInput(scheduleAutoFollow: hasNewline)
@@ -2295,6 +2468,8 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .semanticTap(x, y):
+            guard MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState) else { return }
+            onNormalUserInputInvokedForTest?("semanticTap")
             let pt = inputEngine.mapNormalized(x, y, in: snapshotDisplayBounds())
             if let rects = protectedScreenRectsProvider?(), Self.isPointProtected(pt, protectedRects: rects) {
                 print("[safety] Blocked self-click on Vela Live HUD at (\(Int(pt.x)), \(Int(pt.y)))")
@@ -2387,13 +2562,16 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .clipboardPush(text):
+            guard MacDesktopStateMachine.allowsPasteboardAccess(currentDesktopState) else { return }
             clipboardSync?.handleIncomingText(text)
 
         case let .switchSpace(dir):
+            guard MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState) else { return }
             let target = snapshotDisplayTarget()
             inputEngine.switchSpace(direction: dir, displayBounds: target.bounds, displayID: target.displayID)
 
         case let .pinchZoom(delta, x, y):
+            guard MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState) else { return }
             inputEngine.pinchZoom(scaleDelta: delta, xNorm: x, yNorm: y, displayBounds: snapshotDisplayBounds())
 
         case let .audioControl(enabled):
@@ -2410,6 +2588,7 @@ public final class HostSessionController: @unchecked Sendable {
             capturePipeline?.requestKeyframe()
 
         case let .clipboardImage(mime, dataBase64, contentHash):
+            guard MacDesktopStateMachine.allowsPasteboardAccess(currentDesktopState) else { return }
             clipboardSync?.handleIncomingImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash)
 
         case let .fileOffer(transferId, filename, sizeBytes, sha256Hex):
@@ -2653,6 +2832,18 @@ public final class HostSessionController: @unchecked Sendable {
             break
 
         case let .snapshotRequest(reqId, displayId, windowId, maxWidth, format):
+            let snapDesktopState = currentDesktopState
+            if MacDesktopStateMachine.shouldRejectSnapshotAsLocked(snapDesktopState) {
+                if let err = ProtocolCodec.agentErrorJSON(
+                    requestId: reqId,
+                    code: "HOST_LOCKED",
+                    message: "macOS host screen is locked (state=\(snapDesktopState.rawValue)); unlock before capturing snapshots",
+                    retryable: true
+                ) {
+                    sendControl(err)
+                }
+                return
+            }
             let gen = self.sessionGeneration
             let resolvedDisplay: CGDirectDisplayID?
             if windowId != nil {
@@ -2797,6 +2988,30 @@ public final class HostSessionController: @unchecked Sendable {
             // Transport-layer `vela-transport` handles RtcMediaCapabilities negotiation natively.
             print("[vela-host] Peer RtcMediaCapabilities v\(version) maxDatagram=\(maxDatagramBytes)B fec=0x\(String(fecSchemes, radix: 16)) adaptive=\(adaptiveEnabled)")
 
+        case let .protocolExtensionCapabilities(version, supportsDesktopStateV2, supportsDisplayGeometryV2):
+            self.peerExtensionVersion = version
+            self.peerSupportsDesktopStateV2 = supportsDesktopStateV2
+            self.peerSupportsDisplayGeometryV2 = supportsDisplayGeometryV2
+            print("[vela-host] Negotiated ProtocolExtensionCapabilities v\(version) desktopV2=\(supportsDesktopStateV2) displayGeomV2=\(supportsDisplayGeometryV2)")
+            if let ack = ProtocolCodec.protocolExtensionCapabilitiesJSON(
+                version: 2,
+                supportsDesktopStateV2: true,
+                supportsDisplayGeometryV2: false
+            ) {
+                sendControl(ack)
+            }
+            if supportsDesktopStateV2 {
+                emitDesktopStateV2IfNegotiated()
+            }
+
+        case let .unlockSessionRequest(requestId, username, secret, autoSubmit):
+            handleUnlockSessionRequest(
+                requestId: requestId,
+                username: username,
+                secret: secret,
+                autoSubmit: autoSubmit
+            )
+
         case let .ping(tsUs):
             let currentKbps = capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps
             let currentFps = UInt8(clamping: capturePipeline?.currentTargetFps ?? Int(targetRefreshHz))
@@ -2823,6 +3038,11 @@ public final class HostSessionController: @unchecked Sendable {
             self.autoFollowWorkItem = nil
             self.cancelAntiSnatchChecks()
             self.releaseUnlockDisplayAwakeAssertion()
+            self.releaseSessionSystemAwakeAssertion()
+            self.stopDesktopStatePollTimer()
+            self.cancelTransitioningWatchdog()
+            self.cancelScStreamSelfHeal()
+            self.teardownRfbBridgeNow()
             self.applySessionResourceState(.inactive, reason: "client_disconnected")
             if self.autoReturnPulledWindows {
                 self.inputEngine.returnAllPulledWindows(
@@ -3117,11 +3337,13 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    /// Holds an active IOKit `kIOPMAssertionTypePreventUserIdleDisplaySleep` assertion for up to
-    /// `durationSeconds` (default 30s) so macOS does not re-sleep the display while the user
-    /// authenticates biometrics on Android and establishes the RFB lock-screen unlock session.
-    private func holdDisplayAwakeForUnlock(durationSeconds: TimeInterval = HostSessionController.unlockDisplayAwakeDurationSec) {
-        let gen: UInt64 = unlockAssertionLock.withLock {
+    /// Holds a **session-bound** IOKit `kIOPMAssertionTypePreventUserIdleDisplaySleep` assertion
+    /// continuously while a remote client is connected to the Lock Screen (eliminating the legacy
+    /// 30s expiring display-sleep cliff). Released deterministically on unlock promotion, client
+    /// disconnect, or host stop.
+    private func holdLockScreenAwakeAssertion() {
+        holdSessionSystemAwakeAssertion()
+        unlockAssertionLock.withLock {
             unlockDisplayAssertionTimer?.cancel()
             unlockDisplayAssertionTimer = nil
             unlockAssertionGeneration &+= 1
@@ -3130,24 +3352,14 @@ public final class HostSessionController: @unchecked Sendable {
                 let status = IOPMAssertionCreateWithName(
                     kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
                     IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                    "Vela Remote Unlock Display Keep-Awake" as CFString,
+                    "Vela Remote Lock Screen Display Keep-Awake" as CFString,
                     &newID
                 )
                 if status == kIOReturnSuccess && newID != 0 {
                     unlockDisplayAssertionID = newID
                 }
             }
-            return unlockAssertionGeneration
         }
-        let item = DispatchWorkItem { [weak self] in
-            self?.releaseUnlockDisplayAwakeAssertion(expectedGeneration: gen)
-        }
-        unlockAssertionLock.withLock {
-            if unlockAssertionGeneration == gen {
-                unlockDisplayAssertionTimer = item
-            }
-        }
-        workQueue.asyncAfter(deadline: .now() + durationSeconds, execute: item)
     }
 
     /// Immediately releases any held lock-screen display keep-awake `IOPMAssertionID`.
@@ -3167,10 +3379,41 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    /// Holds an active IOKit `kIOPMAssertionTypePreventUserIdleDisplaySleep` assertion while a
-    /// remote client is actively connected and unlocked so macOS does not unexpectedly lock the
-    /// screen mid-session while the user is working from Android.
+    /// Holds an active IOKit `kIOPMAssertionTypePreventUserIdleSystemSleep` assertion while any
+    /// remote client is connected (preventing closed-clamshell AC / DarkWake sleep drops) and
+    /// releases it immediately when disconnected for zero idle battery tax.
+    private func holdSessionSystemAwakeAssertion() {
+        unlockAssertionLock.withLock {
+            guard sessionSystemAssertionID == 0 else { return }
+            var newID: IOPMAssertionID = 0
+            let status = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "Vela Active Remote Session System Keep-Awake" as CFString,
+                &newID
+            )
+            if status == kIOReturnSuccess && newID != 0 {
+                sessionSystemAssertionID = newID
+            }
+        }
+    }
+
+    /// Releases the connected-session system-sleep assertion immediately on disconnect or host stop.
+    private func releaseSessionSystemAwakeAssertion() {
+        let idToRelease: IOPMAssertionID = unlockAssertionLock.withLock {
+            let id = sessionSystemAssertionID
+            sessionSystemAssertionID = 0
+            return id
+        }
+        if idToRelease != 0 {
+            IOPMAssertionRelease(idToRelease)
+        }
+    }
+
+    /// Holds active IOKit display & system sleep assertions while a remote client is actively
+    /// connected and unlocked so macOS does not unexpectedly sleep/lock mid-session.
     private func holdSessionDisplayAwakeAssertion() {
+        holdSessionSystemAwakeAssertion()
         unlockAssertionLock.withLock {
             guard sessionDisplayAssertionID == 0 else { return }
             var newID: IOPMAssertionID = 0
@@ -3201,14 +3444,433 @@ public final class HostSessionController: @unchecked Sendable {
 
     /// Returns true if the current macOS GUI session is locked (`loginwindow` active).
     public static func isScreenLocked() -> Bool {
-        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
-        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool {
-            return locked
+        MacDesktopSystemProbe.isScreenLocked()
+    }
+
+    private var currentDesktopState: VelaDesktopStateKind {
+        desktopStateMachine.currentState
+    }
+
+    private func captureCurrentDesktopSnapshot(screenSharingAvailable: Bool? = nil) -> MacDesktopSystemSnapshot {
+        let sharingOk = screenSharingAvailable ?? cachedScreenSharingAvailable
+        if let provider = systemSnapshotProviderForTest {
+            return provider(sharingOk, activeDisplayTargetId)
         }
-        if let num = dict["CGSSessionScreenIsLocked"] as? NSNumber {
-            return num.boolValue
+        return MacDesktopSystemProbe.captureLiveSnapshot(
+            screenSharingAvailable: sharingOk,
+            activeDisplayTargetId: activeDisplayTargetId,
+            suggestedUsername: NSUserName()
+        )
+    }
+
+    @discardableResult
+    private func refreshDesktopStateOnWorkQueue(
+        snapshot overrideSnapshot: MacDesktopSystemSnapshot? = nil,
+        emitIfChanged: Bool
+    ) -> MacDesktopStateMachine.EvaluationOutcome {
+        let snap = overrideSnapshot ?? captureCurrentDesktopSnapshot()
+        let outcome = desktopStateMachine.evaluate(
+            snapshot: snap,
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        )
+        fastDesktopStateLock.withLock { $0 = outcome.state }
+        syncClipboardForDesktopState(outcome.state)
+        if emitIfChanged && outcome.stateChanged && isClientConnected {
+            emitDesktopStateAndLegacyLock(refreshSharingIfLocked: outcome.state == .locked || outcome.state == .accessDenied || outcome.state == .preLogon)
         }
-        return false
+        return outcome
+    }
+
+    private func syncClipboardForDesktopState(_ state: VelaDesktopStateKind) {
+        if !MacDesktopStateMachine.allowsPasteboardAccess(state) {
+            clipboardSync?.stopMonitoring()
+        } else if isClientConnected && !isVideoStreamPaused && sessionResourceState == .active {
+            clipboardSync?.startMonitoring()
+        }
+    }
+
+    private func emitDesktopStateV2IfNegotiated() {
+        guard peerSupportsDesktopStateV2 else { return }
+        let wireState = desktopStateMachine.makeWireState(peerExtensionVersion: peerExtensionVersion)
+        if let data = ProtocolCodec.desktopStateV2JSON(wireState) {
+            sendControl(data)
+        }
+    }
+
+    private func emitDesktopStateAndLegacyLock(refreshSharingIfLocked: Bool) {
+        emitDesktopStateV2IfNegotiated()
+        let legacy = desktopStateMachine.legacyScreenLockState()
+        let gen = self.sessionGeneration
+        if let payload = ProtocolCodec.screenLockState(
+            locked: legacy.locked,
+            screenSharingAvailable: legacy.screenSharingAvailable,
+            suggestedUsername: legacy.suggestedUsername.isEmpty ? NSUserName() : legacy.suggestedUsername
+        ) {
+            self.sendControl(payload)
+        }
+        if refreshSharingIfLocked && legacy.locked {
+            refreshScreenSharingAvailabilityAsync(reemitIfChangedForGeneration: gen, locked: true)
+        }
+    }
+
+    private func startDesktopStatePollTimer() {
+        stopDesktopStatePollTimer()
+        let src = DispatchSource.makeTimerSource(queue: desktopStatePollQueue)
+        src.schedule(
+            deadline: .now() + .milliseconds(Self.desktopStatePollIntervalMs),
+            repeating: .milliseconds(Self.desktopStatePollIntervalMs),
+            leeway: .milliseconds(50)
+        )
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            let targetId = self.activeDisplayTargetId
+            let sharingOk = self.workQueue.sync { self.cachedScreenSharingAvailable }
+            let snap: MacDesktopSystemSnapshot
+            if let provider = self.systemSnapshotProviderForTest {
+                snap = provider(sharingOk, targetId)
+            } else {
+                snap = MacDesktopSystemProbe.captureLiveSnapshot(
+                    screenSharingAvailable: sharingOk,
+                    activeDisplayTargetId: targetId,
+                    suggestedUsername: NSUserName()
+                )
+            }
+            self.workQueue.async { [weak self] in
+                guard let self, self.isClientConnected else { return }
+                let outcome = self.refreshDesktopStateOnWorkQueue(snapshot: snap, emitIfChanged: true)
+                if outcome.stateChanged {
+                    self.syncCursorTrackerState()
+                    if outcome.previousState == .transitioning && MacDesktopStateMachine.allowsNormalUserSessionInput(outcome.state) {
+                        self.finishPostUnlockPromotionEffects()
+                    }
+                }
+            }
+        }
+        desktopStatePollTimer = src
+        src.resume()
+    }
+
+    private func stopDesktopStatePollTimer() {
+        desktopStatePollTimer?.setEventHandler {}
+        desktopStatePollTimer?.cancel()
+        desktopStatePollTimer = nil
+    }
+
+    private func cancelTransitioningWatchdog() {
+        transitioningWatchdogItem?.cancel()
+        transitioningWatchdogItem = nil
+    }
+
+    private func scheduleTransitioningWatchdog(generation: UInt64, desktopEpoch: UInt64) {
+        cancelTransitioningWatchdog()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.transitioningWatchdogItem = nil
+            guard self.isClientConnected,
+                  self.sessionGeneration == generation,
+                  self.desktopStateMachine.isTransitioning,
+                  self.desktopStateMachine.desktopEpoch == desktopEpoch else { return }
+            self.completePostUnlockTransitionIfNeeded(reason: "watchdog_1.5s")
+        }
+        transitioningWatchdogItem = item
+        workQueue.asyncAfter(
+            deadline: .now() + MacDesktopStateMachine.defaultTransitionWatchdogSec,
+            execute: item
+        )
+    }
+
+    private func completePostUnlockTransitionIfNeeded(reason: String) {
+        guard desktopStateMachine.isTransitioning else { return }
+        cancelTransitioningWatchdog()
+        let snap = captureCurrentDesktopSnapshot()
+        let outcome = desktopStateMachine.markPostUnlockKeyframeArrived(
+            snapshot: snap,
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        )
+        fastDesktopStateLock.withLock { $0 = outcome.state }
+        print("[vela-host] Post-unlock Transitioning promoted -> \(outcome.state.rawValue) (reason=\(reason))")
+        VelaDiagnosticLog.log("session", "Post-unlock Transitioning promoted -> \(outcome.state.rawValue) reason=\(reason)")
+        if MacDesktopStateMachine.allowsNormalUserSessionInput(outcome.state) {
+            finishPostUnlockPromotionEffects()
+        }
+        if isClientConnected {
+            emitDesktopStateAndLegacyLock(refreshSharingIfLocked: false)
+        }
+    }
+
+    private func finishPostUnlockPromotionEffects() {
+        releaseUnlockDisplayAwakeAssertion()
+        if isClientConnected && !isVideoStreamPaused {
+            applySessionResourceState(.active, reason: "post_unlock_promoted")
+            syncClipboardForDesktopState(currentDesktopState)
+        }
+        syncCursorTrackerState()
+    }
+
+    private func teardownVirtualDisplayForLockIfNeeded() {
+        guard displayManager.displayID != nil else { return }
+        let virtualBoundsBeforeTeardown = activeVirtualDisplayBounds()
+        if autoReturnPulledWindows {
+            inputEngine.returnAllPulledWindows(
+                virtualBounds: virtualBoundsBeforeTeardown,
+                synchronous: true
+            )
+        }
+        inputEngine.reclaimCursorFromVirtualDisplayBeforeTeardown(virtualBounds: virtualBoundsBeforeTeardown)
+        displayManager.teardownNow()
+        onVirtualDisplayTeardownForTest?()
+    }
+
+    // MARK: - Loopback RFB Unlock Bridge Helpers
+
+    private static func rfbButtonMaskBit(for button: VelaMouseButton) -> UInt8 {
+        switch button {
+        case .left: return 0x01
+        case .middle: return 0x02
+        case .right: return 0x04
+        }
+    }
+
+    private func activeUnpausedRfbBridge() -> (any MacLoopbackRfbTransporting)? {
+        rfbBridgeLock.withLock {
+            guard let bridge = rfbBridgeStorage, bridge.isConnected, !bridge.isPaused else { return nil }
+            return bridge
+        }
+    }
+
+    private func pauseRfbBridgeIfConnected() {
+        let bridge = rfbBridgeLock.withLock { rfbBridgeStorage }
+        if let bridge, bridge.isConnected {
+            _ = bridge.setPaused(true)
+            rfbButtonMaskLock.withLock { $0 = 0 }
+        }
+    }
+
+    private func teardownRfbBridgeNow() {
+        rfbLazyDisconnectItem?.cancel()
+        rfbLazyDisconnectItem = nil
+        rfbButtonMaskLock.withLock { $0 = 0 }
+        let toClose: (any MacLoopbackRfbTransporting)? = rfbBridgeLock.withLock {
+            let b = rfbBridgeStorage
+            rfbBridgeStorage = nil
+            return b
+        }
+        toClose?.disconnect()
+    }
+
+    private func scheduleLazyRfbDisconnect(afterSeconds: TimeInterval) {
+        let hasRfb = rfbBridgeLock.withLock { rfbBridgeStorage != nil }
+        guard hasRfb else { return }
+        rfbLazyDisconnectItem?.cancel()
+        let gen = sessionGeneration
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.rfbLazyDisconnectItem = nil
+            guard !self.isClientConnected, self.sessionGeneration == gen else { return }
+            print("[vela-host] Reconnect grace elapsed; disconnecting kept-alive loopback RFB session")
+            self.teardownRfbBridgeNow()
+        }
+        rfbLazyDisconnectItem = item
+        workQueue.asyncAfter(deadline: .now() + afterSeconds, execute: item)
+    }
+
+    private func sendUnlockResponse(requestId: UInt32, accepted: Bool, errorCode: String?, message: String) {
+        if let payload = ProtocolCodec.unlockSessionResponseJSON(
+            requestId: requestId,
+            accepted: accepted,
+            errorCode: errorCode,
+            message: message
+        ) {
+            sendControl(payload)
+        }
+    }
+
+    /// Handles `ControlMessage::UnlockSessionRequest (64)` via host-side loopback RFB (`127.0.0.1:5900`).
+    /// NEVER logs `secret` under any code path.
+    private func handleUnlockSessionRequest(
+        requestId: UInt32,
+        username: String,
+        secret: String,
+        autoSubmit: Bool
+    ) {
+        let state = currentDesktopState
+        if MacDesktopStateMachine.allowsNormalUserSessionInput(state) {
+            sendUnlockResponse(
+                requestId: requestId,
+                accepted: false,
+                errorCode: "HOST_NOT_LOCKED",
+                message: "远程 Mac 当前未处于锁屏状态"
+            )
+            return
+        }
+
+        let sharingOk = screenSharingProbeForTest?() ?? Self.isScreenSharingAvailable()
+        cachedScreenSharingAvailable = sharingOk
+        if !sharingOk {
+            _ = refreshDesktopStateOnWorkQueue(emitIfChanged: true)
+            sendUnlockResponse(
+                requestId: requestId,
+                accepted: false,
+                errorCode: "SCREEN_SHARING_DISABLED",
+                message: "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」"
+            )
+            return
+        }
+
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedUsername = trimmedUser.isEmpty ? NSUserName() : trimmedUser
+        Self.wakeDisplayNatively()
+        holdLockScreenAwakeAssertion()
+
+        if let existing = rfbBridgeLock.withLock({ rfbBridgeStorage }), existing.isConnected {
+            _ = existing.setPaused(false)
+            if autoSubmit && !secret.isEmpty {
+                let typed = existing.typeUnlockPassword(secret)
+                sendUnlockResponse(
+                    requestId: requestId,
+                    accepted: typed,
+                    errorCode: typed ? nil : "UNLOCK_FAILED",
+                    message: typed ? "已提交远程解锁密码" : "无法向锁屏会话提交密码"
+                )
+            } else {
+                sendUnlockResponse(
+                    requestId: requestId,
+                    accepted: true,
+                    errorCode: nil,
+                    message: "屏幕共享锁屏预览已就绪"
+                )
+            }
+            return
+        }
+
+        let bridge: any MacLoopbackRfbTransporting = rfbBridgeFactoryForTest?() ?? MacLoopbackRfbBridge()
+        let prevBridge: (any MacLoopbackRfbTransporting)? = rfbBridgeLock.withLock {
+            let old = rfbBridgeStorage
+            rfbBridgeStorage = bridge
+            return old
+        }
+        prevBridge?.disconnect()
+
+        let gen = sessionGeneration
+        bridge.connect(
+            username: resolvedUsername,
+            password: secret,
+            onFrame: { [weak self] width, height, jpegData in
+                guard let self else { return }
+                let liveState = self.fastDesktopStateLock.withLock { $0 }
+                guard !MacDesktopStateMachine.allowsNormalUserSessionInput(liveState) else { return }
+                self.workQueue.async { [weak self] in
+                    guard let self,
+                          self.isClientConnected,
+                          self.sessionGeneration == gen,
+                          !MacDesktopStateMachine.allowsNormalUserSessionInput(self.currentDesktopState) else { return }
+                    self.rfbStillFrameSeq &+= 1
+                    let frameId = max(1, self.rfbStillFrameSeq)
+                    self.sendStill(
+                        gopId: Self.lockScreenStillGopId,
+                        frameId: frameId,
+                        width: width,
+                        height: height,
+                        format: VelaStillFormat.jpeg.wireId,
+                        data: jpegData
+                    )
+                }
+            },
+            onDisconnected: { [weak self] _ in
+                self?.workQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.rfbBridgeLock.withLock {
+                        if self.rfbBridgeStorage === bridge {
+                            self.rfbBridgeStorage = nil
+                        }
+                    }
+                    self.rfbButtonMaskLock.withLock { $0 = 0 }
+                }
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                self.workQueue.async { [weak self] in
+                    guard let self, self.isClientConnected, self.sessionGeneration == gen else { return }
+                    switch result {
+                    case .success:
+                        if autoSubmit && !secret.isEmpty {
+                            let typed = bridge.typeUnlockPassword(secret)
+                            self.sendUnlockResponse(
+                                requestId: requestId,
+                                accepted: typed,
+                                errorCode: typed ? nil : "UNLOCK_FAILED",
+                                message: typed ? "已通过本机屏幕共享提交解锁" : "已连接屏幕共享，但密码输入失败"
+                            )
+                        } else {
+                            self.sendUnlockResponse(
+                                requestId: requestId,
+                                accepted: true,
+                                errorCode: nil,
+                                message: "已连接本机屏幕共享锁屏预览"
+                            )
+                        }
+                    case let .failure(err):
+                        self.rfbBridgeLock.withLock {
+                            if self.rfbBridgeStorage === bridge {
+                                self.rfbBridgeStorage = nil
+                            }
+                        }
+                        self.sendUnlockResponse(
+                            requestId: requestId,
+                            accepted: false,
+                            errorCode: err.errorCode,
+                            message: err.userMessage
+                        )
+                    }
+                }
+            }
+        )
+    }
+
+    // MARK: - Bounded SCStream Self-Heal
+
+    private func cancelScStreamSelfHeal() {
+        scStreamSelfHealWorkItem?.cancel()
+        scStreamSelfHealWorkItem = nil
+    }
+
+    private func handleCaptureStreamStoppedWithError(displayID: CGDirectDisplayID, error: NSError) {
+        lastStartedCaptureConfig = nil
+        guard isClientConnected,
+              !isVideoStreamPaused,
+              MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState) else {
+            return
+        }
+        guard scStreamSelfHealAttempt < Self.scStreamSelfHealDelaysSec.count else {
+            VelaDiagnosticLog.log(
+                "capture",
+                level: "ERROR",
+                "SCStream self-heal exhausted (\(Self.scStreamSelfHealDelaysSec.count) retries) displayID=\(displayID) code=\(error.code)"
+            )
+            return
+        }
+        let delay = Self.scStreamSelfHealDelaysSec[scStreamSelfHealAttempt]
+        scStreamSelfHealAttempt += 1
+        let attemptNum = scStreamSelfHealAttempt
+        let gen = sessionGeneration
+        VelaDiagnosticLog.log(
+            "capture",
+            level: "WARN",
+            "Scheduling SCStream self-heal attempt \(attemptNum)/\(Self.scStreamSelfHealDelaysSec.count) in \(delay)s displayID=\(displayID) code=\(error.code)"
+        )
+        cancelScStreamSelfHeal()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.scStreamSelfHealWorkItem = nil
+            guard self.isClientConnected,
+                  self.sessionGeneration == gen,
+                  !self.isVideoStreamPaused,
+                  MacDesktopStateMachine.allowsNormalUserSessionInput(self.currentDesktopState),
+                  self.activeStreamTarget != nil else { return }
+            self.startActiveCaptureStream(forceRestart: true)
+        }
+        scStreamSelfHealWorkItem = item
+        workQueue.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     /// Fast non-blocking loopback probe (<100ms) checking whether macOS Screen Sharing (RFB :5900)
@@ -3258,6 +3920,161 @@ public final class HostSessionController: @unchecked Sendable {
         return false
     }
 
+    private func handleScreenLockedOnWorkQueue(overrideSnapshot: MacDesktopSystemSnapshot? = nil) {
+        print("[vela-host] Screen locked; stopping capture, enforcing Primary-only display invariant & notifying connected client")
+        VelaDiagnosticLog.log("session", "Screen locked; enforcing Primary-only display invariant")
+        self.autoFollowWorkItem?.cancel()
+        self.autoFollowWorkItem = nil
+        self.cancelWarmPauseTeardown()
+        self.cancelTransitioningWatchdog()
+        self.cancelScStreamSelfHeal()
+        self.scStreamSelfHealAttempt = 0
+        self.lastStartedCaptureConfig = nil
+        self.inputEngine.resetPressedButtons()
+        _ = self.capturePipeline?.enqueueStop()
+
+        // Preserve desired display target & virtual spec for automatic post-unlock restore.
+        if MacDesktopStateMachine.allowsNormalUserSessionInput(self.currentDesktopState) {
+            self.desiredDisplayTarget = self.activeDisplayTargetId
+        }
+        if self.pendingLockedDisplaySpec == nil {
+            self.pendingLockedDisplaySpec = (
+                self.requestedVirtualSpec.width,
+                self.requestedVirtualSpec.height,
+                self.requestedVirtualSpec.scale,
+                self.requestedVirtualSpec.orientation,
+                self.currentCodec
+            )
+        }
+
+        // Hard Primary-only display invariant on lock: tear down CGVirtualDisplay so
+        // `screensharingd (:5900)` exports ONLY the clean 1:1 Primary monitor (no L-shaped black void).
+        self.teardownVirtualDisplayForLockIfNeeded()
+        self.activeDisplayTargetId = "primary"
+        self.activeDisplayID = CGMainDisplayID()
+        self.updateCachedDisplayBounds(CGDisplayBounds(self.activeDisplayID), displayID: self.activeDisplayID)
+
+        let snap = overrideSnapshot ?? MacDesktopSystemSnapshot(
+            screenIsLocked: true,
+            onConsole: true,
+            loginDone: true,
+            screenSharingAvailable: self.cachedScreenSharingAvailable,
+            suggestedUsername: NSUserName()
+        )
+        let outcome = self.desktopStateMachine.markScreenLocked(
+            snapshot: snap,
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        )
+        self.fastDesktopStateLock.withLock { $0 = outcome.state }
+        self.applySessionResourceState(
+            self.isClientConnected ? .warmPaused : .inactive,
+            reason: "screen_locked"
+        )
+        if self.isClientConnected {
+            self.holdLockScreenAwakeAssertion()
+            Self.wakeDisplayNatively()
+            self.emitHostDisplaysUpdate()
+            self.emitDesktopStateAndLegacyLock(refreshSharingIfLocked: true)
+        }
+    }
+
+    private func handleScreenUnlockedOnWorkQueue(overrideSnapshot: MacDesktopSystemSnapshot? = nil) {
+        print("[vela-host] Screen unlocked; entering Transitioning state, pausing loopback RFB keepalive & restoring desired display target")
+        VelaDiagnosticLog.log("session", "Screen unlocked; entering Transitioning state (desiredTarget=\(self.desiredDisplayTarget))")
+        // Pause loopback RFB without disconnecting so screensharingd does not auto-relock across roaming.
+        self.pauseRfbBridgeIfConnected()
+        guard self.isClientConnected else {
+            self.releaseUnlockDisplayAwakeAssertion()
+            let unlockedSnap = overrideSnapshot ?? MacDesktopSystemSnapshot(
+                screenIsLocked: false,
+                onConsole: true,
+                loginDone: true,
+                screenSharingAvailable: self.cachedScreenSharingAvailable,
+                suggestedUsername: NSUserName()
+            )
+            let outcome = self.desktopStateMachine.evaluate(
+                snapshot: unlockedSnap,
+                nowUptime: ProcessInfo.processInfo.systemUptime
+            )
+            self.fastDesktopStateLock.withLock { $0 = outcome.state }
+            return
+        }
+
+        let unlockedSnap = overrideSnapshot ?? MacDesktopSystemSnapshot(
+            screenIsLocked: false,
+            onConsole: true,
+            loginDone: true,
+            screenSharingAvailable: self.cachedScreenSharingAvailable,
+            suggestedUsername: NSUserName()
+        )
+        let transOutcome = self.desktopStateMachine.beginPostUnlockTransition(
+            snapshot: unlockedSnap,
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        )
+        self.fastDesktopStateLock.withLock { $0 = transOutcome.state }
+        // Emit DesktopStateV2(.transitioning) only — do NOT emit `locked: false` prematurely!
+        self.emitDesktopStateV2IfNegotiated()
+        self.emitHostCapabilities()
+
+        let gen = self.sessionGeneration
+        self.scheduleTransitioningWatchdog(generation: gen, desktopEpoch: transOutcome.desktopEpoch)
+
+        let spec = self.pendingLockedDisplaySpec ?? (
+            self.requestedVirtualSpec.width,
+            self.requestedVirtualSpec.height,
+            self.requestedVirtualSpec.scale,
+            self.requestedVirtualSpec.orientation,
+            self.currentCodec
+        )
+        self.pendingLockedDisplaySpec = nil
+        let targetToRestore = self.desiredDisplayTarget
+        let activated = self.activateDisplayTarget(
+            targetToRestore,
+            virtualSpec: (spec.width, spec.height, spec.scale, spec.orientation),
+            allowVirtualFallback: true
+        )
+        self.activeDisplayTargetId = activated.targetId
+        self.activeDisplayID = activated.displayID
+        self.updateCachedDisplayBounds(activated.bounds, displayID: activated.displayID)
+        self.activeStreamTarget = (activated.displayID, activated.streamWidth, activated.streamHeight, spec.codec)
+        self.activeDisplayScale = activated.scale
+        self.activeDisplayOrientation = activated.orientation
+        self.emitDisplayChanged(
+            width: activated.streamWidth,
+            height: activated.streamHeight,
+            scale: activated.scale,
+            orientation: activated.orientation
+        )
+        self.emitHostDisplaysUpdate()
+
+        if self.activeDisplayTargetId == "virtual",
+           let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired {
+            self.activeStreamTarget = (check.displayID, check.pixelWidth, check.pixelHeight, spec.codec)
+            self.updateCachedDisplayBounds()
+        }
+
+        self.startActiveCaptureStream(forceRestart: true)
+        self.seedKnownWindowsSnapshot()
+        self.sendWindowListAndMissingIcons()
+
+        // Secondary HiDPI guard at +0.90s: WindowServer + screensharingd can finish restoring
+        // display configuration slightly after screenIsUnlocked and silently revert a virtual
+        // display from 2x HiDPI down to 1x. Repair immediately if drifted.
+        self.workQueue.asyncAfter(deadline: .now() + 0.90) { [weak self] in
+            guard let self, self.isClientConnected, self.sessionGeneration == gen, self.activeDisplayTargetId == "virtual" else { return }
+            if let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired {
+                let repairedBounds = self.displayManager.currentBounds
+                self.updateCachedDisplayBounds(repairedBounds)
+                print("[vela-host] Post-unlock HiDPI guard repaired display \(check.displayID) to logical=\(Int(repairedBounds.width))x\(Int(repairedBounds.height)) pix=\(check.pixelWidth)x\(check.pixelHeight) @\(check.scale)x")
+                self.inputEngine.refitPulledWindows(to: repairedBounds)
+                if let t = self.activeStreamTarget {
+                    self.activeStreamTarget = (check.displayID, check.pixelWidth, check.pixelHeight, t.codec)
+                    self.startActiveCaptureStream()
+                }
+            }
+        }
+    }
+
     private func installScreenLockObservers() {
         removeScreenLockObservers()
         let dnc = DistributedNotificationCenter.default()
@@ -3267,22 +4084,8 @@ public final class HostSessionController: @unchecked Sendable {
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            self.workQueue.async {
-                print("[vela-host] Screen locked; pausing capture & notifying connected client")
-                self.autoFollowWorkItem?.cancel()
-                self.autoFollowWorkItem = nil
-                self.cancelWarmPauseTeardown()
-                self.lastStartedCaptureConfig = nil
-                _ = self.capturePipeline?.enqueueStop()
-                self.applySessionResourceState(
-                    self.isClientConnected ? .warmPaused : .inactive,
-                    reason: "screen_locked"
-                )
-                if self.isClientConnected {
-                    self.holdDisplayAwakeForUnlock()
-                    Self.wakeDisplayNatively()
-                    self.emitCurrentScreenLockStateImmediate(locked: true)
-                }
+            self.workQueue.async { [weak self] in
+                self?.handleScreenLockedOnWorkQueue()
             }
         }
         screenUnlockedObserver = dnc.addObserver(
@@ -3292,69 +4095,106 @@ public final class HostSessionController: @unchecked Sendable {
         ) { [weak self] _ in
             guard let self else { return }
             self.workQueue.async { [weak self] in
+                self?.handleScreenUnlockedOnWorkQueue()
+            }
+        }
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        screensDidSleepObserver = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.workQueue.async { [weak self] in
                 guard let self else { return }
-                print("[vela-host] Screen unlocked; releasing keep-awake assertion & resuming virtual display capture")
-                self.releaseUnlockDisplayAwakeAssertion()
-                guard self.isClientConnected else { return }
-                if !self.isVideoStreamPaused {
-                    self.applySessionResourceState(.active, reason: "screen_unlocked")
+                VelaDiagnosticLog.log("power", "NSWorkspace.screensDidSleepNotification clientConnected=\(self.isClientConnected)")
+                if self.isClientConnected {
+                    let outcome = self.refreshDesktopStateOnWorkQueue(emitIfChanged: true)
+                    if MacDesktopStateMachine.allowsNormalUserSessionInput(outcome.state) {
+                        Self.wakeDisplayNatively()
+                    }
                 }
-                self.emitHostCapabilities()
-                self.emitHostDisplaysUpdate()
-                self.emitCurrentScreenLockStateImmediate(locked: false)
-                let gen = self.sessionGeneration
-                self.workQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                    guard let self, self.isClientConnected, self.sessionGeneration == gen else { return }
-                    if let spec = self.pendingLockedDisplaySpec {
-                        self.pendingLockedDisplaySpec = nil
-                        let activated = self.activateDisplayTarget(
-                            self.activeDisplayTargetId,
-                            virtualSpec: (spec.width, spec.height, spec.scale, spec.orientation),
-                            allowVirtualFallback: true
-                        )
-                        self.activeDisplayTargetId = activated.targetId
-                        self.activeDisplayID = activated.displayID
-                        self.updateCachedDisplayBounds(activated.bounds)
-                        self.activeStreamTarget = (activated.displayID, activated.streamWidth, activated.streamHeight, spec.codec)
-                        self.activeDisplayScale = activated.scale
-                        self.activeDisplayOrientation = activated.orientation
-                        self.emitDisplayChanged(
-                            width: activated.streamWidth,
-                            height: activated.streamHeight,
-                            scale: activated.scale,
-                            orientation: activated.orientation
-                        )
-                        self.emitHostDisplaysUpdate()
-                    } else if self.activeDisplayTargetId == "virtual",
-                              let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired {
-                        print("[vela-host] Repaired post-unlock virtual display \(check.displayID) back to \(check.pixelWidth)x\(check.pixelHeight) @\(check.scale)x")
-                        if let existing = self.activeStreamTarget {
-                            self.activeStreamTarget = (check.displayID, check.pixelWidth, check.pixelHeight, existing.codec)
-                        }
-                        self.updateCachedDisplayBounds()
-                    } else {
+            }
+        }
+        screensDidWakeObserver = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.workQueue.async { [weak self] in
+                guard let self else { return }
+                VelaDiagnosticLog.log("power", "NSWorkspace.screensDidWakeNotification clientConnected=\(self.isClientConnected)")
+                guard self.isClientConnected else { return }
+                let outcome = self.refreshDesktopStateOnWorkQueue(emitIfChanged: true)
+                if MacDesktopStateMachine.allowsNormalUserSessionInput(outcome.state),
+                   !self.isVideoStreamPaused,
+                   self.activeStreamTarget != nil {
+                    self.startActiveCaptureStream(forceRestart: true)
+                }
+            }
+        }
+        systemDidWakeObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.workQueue.async { [weak self] in
+                guard let self else { return }
+                VelaDiagnosticLog.log("power", "NSWorkspace.didWakeNotification clientConnected=\(self.isClientConnected)")
+                self.publishCurrentDirectEndpoints(force: false)
+                guard self.isClientConnected else { return }
+                let outcome = self.refreshDesktopStateOnWorkQueue(emitIfChanged: true)
+                if MacDesktopStateMachine.allowsNormalUserSessionInput(outcome.state),
+                   !self.isVideoStreamPaused {
+                    if self.activeDisplayTargetId == "virtual",
+                       let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired,
+                       let t = self.activeStreamTarget {
+                        self.activeStreamTarget = (check.displayID, check.pixelWidth, check.pixelHeight, t.codec)
                         self.updateCachedDisplayBounds()
                     }
-                    guard self.activeStreamTarget != nil else { return }
-                    self.startActiveCaptureStream(forceRestart: true)
-                    self.seedKnownWindowsSnapshot()
-                    self.sendWindowListAndMissingIcons()
-
-                    // Secondary guard at +1.25s: macOS WindowServer + screensharingd can finish
-                    // restoring display configuration slightly after screenIsUnlocked and silently
-                    // revert a virtual display from 2x HiDPI down to 1x. Repair immediately if drifted.
-                    self.workQueue.asyncAfter(deadline: .now() + 0.90) { [weak self] in
-                        guard let self, self.isClientConnected, self.sessionGeneration == gen, self.activeDisplayTargetId == "virtual" else { return }
-                        if let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired {
-                            let repairedBounds = self.displayManager.currentBounds
-                            self.updateCachedDisplayBounds(repairedBounds)
-                            print("[vela-host] Post-unlock HiDPI guard repaired display \(check.displayID) to logical=\(Int(repairedBounds.width))x\(Int(repairedBounds.height)) pix=\(check.pixelWidth)x\(check.pixelHeight) @\(check.scale)x")
-                            self.inputEngine.refitPulledWindows(to: repairedBounds)
-                            if let t = self.activeStreamTarget {
-                                self.activeStreamTarget = (check.displayID, check.pixelWidth, check.pixelHeight, t.codec)
-                                self.startActiveCaptureStream()
-                            }
-                        }
+                    if self.activeStreamTarget != nil {
+                        self.startActiveCaptureStream(forceRestart: true)
+                    }
+                }
+            }
+        }
+        sessionDidResignActiveObserver = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.workQueue.async { [weak self] in
+                guard let self else { return }
+                VelaDiagnosticLog.log("session", "NSWorkspace.sessionDidResignActiveNotification (Fast User Switch / console resigned)")
+                _ = self.capturePipeline?.enqueueStop()
+                self.lastStartedCaptureConfig = nil
+                self.inputEngine.resetPressedButtons()
+                let snap = MacDesktopSystemSnapshot(
+                    screenIsLocked: true,
+                    onConsole: false,
+                    loginDone: false,
+                    screenSharingAvailable: self.cachedScreenSharingAvailable,
+                    suggestedUsername: NSUserName()
+                )
+                _ = self.refreshDesktopStateOnWorkQueue(snapshot: snap, emitIfChanged: true)
+                self.applySessionResourceState(self.isClientConnected ? .warmPaused : .inactive, reason: "session_resigned")
+            }
+        }
+        sessionDidBecomeActiveObserver = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.workQueue.async { [weak self] in
+                guard let self else { return }
+                VelaDiagnosticLog.log("session", "NSWorkspace.sessionDidBecomeActiveNotification (console active)")
+                guard self.isClientConnected else { return }
+                let outcome = self.refreshDesktopStateOnWorkQueue(emitIfChanged: true)
+                if MacDesktopStateMachine.allowsNormalUserSessionInput(outcome.state),
+                   !self.isVideoStreamPaused {
+                    self.applySessionResourceState(.active, reason: "session_became_active")
+                    if self.activeStreamTarget != nil {
+                        self.startActiveCaptureStream(forceRestart: true)
                     }
                 }
             }
@@ -3370,6 +4210,27 @@ public final class HostSessionController: @unchecked Sendable {
         if let obs = screenUnlockedObserver {
             dnc.removeObserver(obs)
             screenUnlockedObserver = nil
+        }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        if let obs = screensDidSleepObserver {
+            wsCenter.removeObserver(obs)
+            screensDidSleepObserver = nil
+        }
+        if let obs = screensDidWakeObserver {
+            wsCenter.removeObserver(obs)
+            screensDidWakeObserver = nil
+        }
+        if let obs = systemDidWakeObserver {
+            wsCenter.removeObserver(obs)
+            systemDidWakeObserver = nil
+        }
+        if let obs = sessionDidResignActiveObserver {
+            wsCenter.removeObserver(obs)
+            sessionDidResignActiveObserver = nil
+        }
+        if let obs = sessionDidBecomeActiveObserver {
+            wsCenter.removeObserver(obs)
+            sessionDidBecomeActiveObserver = nil
         }
     }
 
@@ -3969,6 +4830,18 @@ public final class HostSessionController: @unchecked Sendable {
         let requested = Self.normalizeDisplayTarget(rawTarget)
         print("[vela-host] DisplayTargetControl requested=\(requested) current=\(activeDisplayTargetId)")
         VelaDiagnosticLog.log("display", "DisplayTargetControl requested=\(requested) current=\(activeDisplayTargetId)")
+        desiredDisplayTarget = requested
+
+        // Hard Primary-only display invariant while locked / pre-logon / transitioning:
+        // store desired target for post-unlock auto-restore, refuse CGVirtualDisplay creation.
+        if !MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState) {
+            if let deviceKey = currentClientDeviceKey {
+                workspaceProfileStore.saveProfile(forClient: deviceKey, preferredDisplayTarget: requested)
+            }
+            activeDisplayTargetId = "primary"
+            emitHostDisplaysUpdate()
+            return
+        }
 
         if requested == activeDisplayTargetId && activeStreamTarget != nil {
             if let deviceKey = currentClientDeviceKey {
@@ -4135,38 +5008,17 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    /// Immediately sends `ScreenLockState` on `workQueue` (<1ms) using the warmed Screen Sharing cache
-    /// instead of queueing behind serial `iconQueue` or blocking on a loopback TCP :5900 probe.
-    private func emitCurrentScreenLockStateImmediate(locked: Bool) {
-        let user = NSUserName()
-        let gen = self.sessionGeneration
-        if let payload = ProtocolCodec.screenLockState(
-            locked: locked,
-            screenSharingAvailable: self.cachedScreenSharingAvailable,
-            suggestedUsername: user
-        ) {
-            self.sendControl(payload)
-        }
-        if locked {
-            refreshScreenSharingAvailabilityAsync(reemitIfChangedForGeneration: gen, locked: true)
-        }
-    }
-
     private func refreshScreenSharingAvailabilityAsync(reemitIfChangedForGeneration gen: UInt64?, locked: Bool) {
+        let probe = self.screenSharingProbeForTest
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let sharingOk = Self.isScreenSharingAvailable()
+            let sharingOk = probe?() ?? Self.isScreenSharingAvailable()
             self?.workQueue.async { [weak self] in
                 guard let self else { return }
                 let changed = (sharingOk != self.cachedScreenSharingAvailable)
                 self.cachedScreenSharingAvailable = sharingOk
                 if changed, let gen, self.isClientConnected, self.sessionGeneration == gen, locked {
-                    if let payload = ProtocolCodec.screenLockState(
-                        locked: true,
-                        screenSharingAvailable: sharingOk,
-                        suggestedUsername: NSUserName()
-                    ) {
-                        self.sendControl(payload)
-                    }
+                    _ = self.refreshDesktopStateOnWorkQueue(emitIfChanged: false)
+                    self.emitDesktopStateAndLegacyLock(refreshSharingIfLocked: false)
                 }
             }
         }
@@ -4268,6 +5120,12 @@ public final class HostSessionController: @unchecked Sendable {
         flags: UInt8,
         annexB: UnsafeBufferPointer<UInt8>
     ) {
+        let isKeyframe = (flags & 0x01) != 0
+        if isKeyframe && fastDesktopStateLock.withLock({ $0 == .transitioning }) {
+            workQueue.async { [weak self] in
+                self?.completePostUnlockTransitionIfNeeded(reason: "first_post_unlock_keyframe")
+            }
+        }
         guard let h = currentServerHandle(),
               let base = annexB.baseAddress,
               annexB.count > 0 else { return }
@@ -4328,16 +5186,78 @@ public final class HostSessionController: @unchecked Sendable {
         height: UInt16,
         scale: UInt8,
         orientation: VelaOrientation,
-        codec: VelaVideoCodec = .hevc
+        codec: VelaVideoCodec = .hevc,
+        screenSharingAvailable: Bool = true
     ) {
         workQueue.sync {
             let deviceKey = WorkspaceProfileStore.normalizeDeviceKey(clientName)
             self.currentClientDeviceKey = deviceKey
             self.isClientConnected = true
             self.currentCodec = codec
-            self.activeDisplayTargetId = "virtual"
+            self.desiredDisplayTarget = "virtual"
+            self.activeDisplayTargetId = "primary"
             self.requestedVirtualSpec = (width, height, scale, orientation)
             self.pendingLockedDisplaySpec = (width, height, scale, orientation, codec)
+            self.cachedScreenSharingAvailable = screenSharingAvailable
+            let snap = MacDesktopSystemSnapshot(
+                screenIsLocked: true,
+                onConsole: true,
+                loginDone: true,
+                screenSharingAvailable: screenSharingAvailable,
+                suggestedUsername: NSUserName()
+            )
+            let outcome = self.desktopStateMachine.markScreenLocked(
+                snapshot: snap,
+                nowUptime: ProcessInfo.processInfo.systemUptime
+            )
+            self.fastDesktopStateLock.withLock { $0 = outcome.state }
+        }
+    }
+
+    internal func testTriggerScreenLockedSync(snapshot: MacDesktopSystemSnapshot? = nil) {
+        workQueue.sync {
+            self.handleScreenLockedOnWorkQueue(overrideSnapshot: snapshot)
+        }
+    }
+
+    internal func testTriggerScreenUnlockedSync(snapshot: MacDesktopSystemSnapshot? = nil) {
+        workQueue.sync {
+            self.handleScreenUnlockedOnWorkQueue(overrideSnapshot: snapshot)
+        }
+    }
+
+    internal func testSimulatePostUnlockKeyframeSync() {
+        workQueue.sync {
+            self.completePostUnlockTransitionIfNeeded(reason: "test_keyframe")
+        }
+    }
+
+    internal func testSetDesktopStateSync(snapshot: MacDesktopSystemSnapshot) {
+        workQueue.sync {
+            _ = self.refreshDesktopStateOnWorkQueue(snapshot: snapshot, emitIfChanged: false)
+        }
+    }
+
+    internal var testCurrentDesktopState: VelaDesktopStateKind {
+        workQueue.sync { self.currentDesktopState }
+    }
+
+    internal var testDesiredDisplayTarget: String {
+        workQueue.sync { self.desiredDisplayTarget }
+    }
+
+    internal var testHasActiveRfbBridge: Bool {
+        rfbBridgeLock.withLock { rfbBridgeStorage?.isConnected ?? false }
+    }
+
+    internal var testIsRfbBridgePaused: Bool {
+        rfbBridgeLock.withLock { rfbBridgeStorage?.isPaused ?? false }
+    }
+
+    internal func testSetClipboardSync(_ sync: ClipboardSyncManager?) {
+        workQueue.sync {
+            self.clipboardSync?.stopMonitoring()
+            self.clipboardSync = sync
         }
     }
 
@@ -4357,10 +5277,17 @@ public final class HostSessionController: @unchecked Sendable {
             self.currentClientDeviceKey = deviceKey
             self.isClientConnected = true
             self.currentCodec = codec
+            self.desiredDisplayTarget = "virtual"
             self.activeDisplayTargetId = "virtual"
+            self.pendingLockedDisplaySpec = nil
             self.activeDisplayID = displayID
             self.activeDisplayScale = scale
             self.activeDisplayOrientation = orientation
+            let interactiveOutcome = self.desktopStateMachine.evaluate(
+                snapshot: MacDesktopSystemSnapshot(screenIsLocked: false),
+                nowUptime: ProcessInfo.processInfo.systemUptime
+            )
+            self.fastDesktopStateLock.withLock { $0 = interactiveOutcome.state }
             if let saved = workspaceProfileStore.profile(forClient: deviceKey) {
                 self.displayPlacement = saved.resolvedPlacement
                 self.targetRefreshHz = saved.targetRefreshHz
@@ -4463,6 +5390,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func sendStill(gopId: UInt32, frameId: UInt32, width: UInt16, height: UInt16, format: UInt8, data: Data) {
+        onStillSentForTest?(gopId, frameId, width, height, format, data)
         guard let h = currentServerHandle() else { return }
         data.withUnsafeBytes { buf in
             guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }

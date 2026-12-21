@@ -1073,7 +1073,11 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
             clear_jni_exception(&mut env);
             return JNI_FALSE;
         };
-        let Ok(msg) = serde_json::from_slice::<ControlMessage>(&raw) else {
+        let Some(msg) = crate::parse_control_json(&raw) else {
+            eprintln!(
+                "[vela-ffi] nativeSendControlJson rejected invalid ControlMessage JSON: {}",
+                crate::summarize_invalid_control_json_for_log(&raw)
+            );
             return JNI_FALSE;
         };
 

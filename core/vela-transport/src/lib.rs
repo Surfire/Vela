@@ -3577,6 +3577,39 @@ fn is_newer_u16_seq(candidate: u16, current: u16) -> bool {
     diff != 0 && diff < 32_768
 }
 
+/// Reconciles a reliable `0x06` `CursorUpdate` header against the freshest received `0x16`
+/// `CursorPosition` datagram `(ts, dx, dy, decho)` so neither a retransmitted PNG sprite packet
+/// nor a delayed `0x06` settle anchor can pull the cursor backward over a fresher `0x16` update.
+fn reconcile_reliable_cursor_with_datagram(
+    hdr: &mut CursorUpdateHeader,
+    has_png: bool,
+    pos_guard: &mut Option<(Instant, f32, f32, u16)>,
+    now: Instant,
+) {
+    if !hdr.visible {
+        *pos_guard = None;
+        return;
+    }
+    let Some((ts, dx, dy, decho)) = *pos_guard else {
+        return;
+    };
+    let elapsed = now.saturating_duration_since(ts);
+    if elapsed > Duration::from_millis(1_500) {
+        *pos_guard = None;
+        return;
+    }
+    if has_png || is_newer_u16_seq(decho, hdr.input_echo_seq) || elapsed < Duration::from_millis(45)
+    {
+        hdr.x_norm = dx;
+        hdr.y_norm = dy;
+        if is_newer_u16_seq(decho, hdr.input_echo_seq) {
+            hdr.input_echo_seq = decho;
+        }
+    } else {
+        *pos_guard = None;
+    }
+}
+
 struct MediaReceivers {
     audio_rx: mpsc::Receiver<(AudioFrameHeader, Bytes)>,
     video_rx: mpsc::Receiver<(VideoFrameHeader, Bytes)>,
@@ -3917,44 +3950,24 @@ impl VelaSession {
                                     Bytes::new()
                                 };
                                 // Prevent a retransmitted `0x06` PNG shape packet (or an earlier
-                                // `0x06` settle anchor delayed by 5G QUIC loss/PTO) from pulling
-                                // the cursor backward over a fresher `0x16` position datagram:
+                                // `0x06` settle anchor delayed by WAN/5G QUIC loss/PTO) from
+                                // pulling the cursor backward over a fresher `0x16` datagram:
                                 // - `!png.is_empty() && hdr.visible`: preserve live `0x16` coords
                                 //   for up to 1,500ms while applying the new PNG sprite.
-                                // - `png.is_empty() && hdr.visible`: host settle anchors are only
-                                //   emitted after >=50ms of zero motion, so if an unblocked `0x16`
-                                //   arrived <45ms ago this `0x06` packet is causally older; preserve
-                                //   the live `0x16` coordinate until motion truly settles.
-                                // - `!hdr.visible` or post-idle `0x06` settle (`>=45ms`): strictly
-                                //   authoritative and clears `dgram_cursor_pos`.
+                                // - `png.is_empty() && hdr.visible`: preserve `0x16` whenever
+                                //   `decho` is monotonically newer than `hdr.input_echo_seq` OR
+                                //   `< 45ms` has elapsed (within the 1,500ms staleness cap).
+                                // - `!hdr.visible`, `> 1,500ms`, or caught-up settle (`>= decho`
+                                //   AND `>= 45ms`): accept `hdr` and clear `dgram_cursor_pos`.
                                 {
                                     let mut pos_guard =
                                         dgram_cursor_pos.lock().unwrap_or_else(|e| e.into_inner());
-                                    if !png.is_empty() && hdr.visible {
-                                        if let Some((ts, dx, dy, decho)) = *pos_guard
-                                            && ts.elapsed() <= Duration::from_millis(1_500)
-                                        {
-                                            hdr.x_norm = dx;
-                                            hdr.y_norm = dy;
-                                            if is_newer_u16_seq(decho, hdr.input_echo_seq) {
-                                                hdr.input_echo_seq = decho;
-                                            }
-                                        }
-                                    } else if hdr.visible {
-                                        if let Some((ts, dx, dy, decho)) = *pos_guard
-                                            && ts.elapsed() < Duration::from_millis(45)
-                                        {
-                                            hdr.x_norm = dx;
-                                            hdr.y_norm = dy;
-                                            if is_newer_u16_seq(decho, hdr.input_echo_seq) {
-                                                hdr.input_echo_seq = decho;
-                                            }
-                                        } else {
-                                            *pos_guard = None;
-                                        }
-                                    } else {
-                                        *pos_guard = None;
-                                    }
+                                    reconcile_reliable_cursor_with_datagram(
+                                        &mut hdr,
+                                        !png.is_empty(),
+                                        &mut pos_guard,
+                                        Instant::now(),
+                                    );
                                 }
                                 match cursor_tx.try_send((hdr, png)) {
                                     Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -12461,5 +12474,129 @@ mod tests {
         server.close();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
         let _ = std::fs::remove_dir_all(&cert_dir);
+    }
+
+    #[test]
+    fn reconcile_reliable_cursor_fences_delayed_settle_by_monotonic_echo_seq() {
+        let make_hdr = |visible: bool, x: f32, y: f32, echo: u16| CursorUpdateHeader {
+            visible,
+            in_bounds: true,
+            hot_x: 0,
+            hot_y: 0,
+            width: 0,
+            height: 0,
+            x_norm: x,
+            y_norm: y,
+            shape_hash: 1,
+            img_len: 0,
+            input_echo_seq: echo,
+        };
+
+        let t0 = Instant::now();
+
+        // 1. Delayed 0x06 settle (seq=50, png empty) arriving 80ms after fresher 0x16 (seq=55)
+        //    MUST preserve 0x16's (dx, dy, 55) and MUST NOT snap backward or clear pos_guard.
+        let mut pos_guard = Some((t0, 0.75_f32, 0.60_f32, 55_u16));
+        let mut stale_settle = make_hdr(true, 0.25, 0.20, 50);
+        reconcile_reliable_cursor_with_datagram(
+            &mut stale_settle,
+            false,
+            &mut pos_guard,
+            t0 + Duration::from_millis(80),
+        );
+        assert_eq!(stale_settle.x_norm, 0.75);
+        assert_eq!(stale_settle.y_norm, 0.60);
+        assert_eq!(stale_settle.input_echo_seq, 55);
+        assert!(
+            pos_guard.is_some(),
+            "stale 0x06 settle must keep pos_guard active until caught up"
+        );
+
+        // 2. Caught-up 0x06 settle anchor (seq=55) arriving 50ms after 0x16 (seq=55)
+        //    IS accepted and clears pos_guard.
+        let mut caught_up_settle = make_hdr(true, 0.78, 0.62, 55);
+        reconcile_reliable_cursor_with_datagram(
+            &mut caught_up_settle,
+            false,
+            &mut pos_guard,
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(caught_up_settle.x_norm, 0.78);
+        assert_eq!(caught_up_settle.y_norm, 0.62);
+        assert_eq!(caught_up_settle.input_echo_seq, 55);
+        assert!(
+            pos_guard.is_none(),
+            "caught-up 0x06 settle >=45ms must clear pos_guard"
+        );
+
+        // 2b. Even a caught-up 0x06 settle (seq=55) arriving <45ms after 0x16 still preserves 0x16.
+        let mut pos_guard_recent = Some((t0, 0.80_f32, 0.65_f32, 55_u16));
+        let mut early_settle = make_hdr(true, 0.79, 0.64, 55);
+        reconcile_reliable_cursor_with_datagram(
+            &mut early_settle,
+            false,
+            &mut pos_guard_recent,
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(early_settle.x_norm, 0.80);
+        assert_eq!(early_settle.y_norm, 0.65);
+        assert!(pos_guard_recent.is_some());
+
+        // 3. 0x06 with visible=false clears pos_guard immediately and is accepted untouched.
+        let mut pos_guard_hide = Some((t0, 0.80_f32, 0.65_f32, 55_u16));
+        let mut hidden = make_hdr(false, 0.10, 0.10, 40);
+        reconcile_reliable_cursor_with_datagram(
+            &mut hidden,
+            false,
+            &mut pos_guard_hide,
+            t0 + Duration::from_millis(5),
+        );
+        assert!(!hidden.visible);
+        assert_eq!(hidden.x_norm, 0.10);
+        assert_eq!(hidden.input_echo_seq, 40);
+        assert!(pos_guard_hide.is_none());
+
+        // 4. u16 sequence wraparound (65535 -> 1):
+        //    a) 0x16 at seq=1 protects against delayed 0x06 at seq=65535 even at 120ms.
+        let mut pos_guard_wrap = Some((t0, 0.90_f32, 0.85_f32, 1_u16));
+        let mut pre_wrap_settle = make_hdr(true, 0.30, 0.35, 65_535);
+        reconcile_reliable_cursor_with_datagram(
+            &mut pre_wrap_settle,
+            false,
+            &mut pos_guard_wrap,
+            t0 + Duration::from_millis(120),
+        );
+        assert_eq!(pre_wrap_settle.x_norm, 0.90);
+        assert_eq!(pre_wrap_settle.y_norm, 0.85);
+        assert_eq!(pre_wrap_settle.input_echo_seq, 1);
+        assert!(pos_guard_wrap.is_some());
+
+        //    b) 0x06 at seq=1 arriving 60ms after 0x16 at seq=65535 IS newer and clears pos_guard.
+        let mut pos_guard_wrap2 = Some((t0, 0.30_f32, 0.35_f32, 65_535_u16));
+        let mut post_wrap_settle = make_hdr(true, 0.92, 0.88, 1);
+        reconcile_reliable_cursor_with_datagram(
+            &mut post_wrap_settle,
+            false,
+            &mut pos_guard_wrap2,
+            t0 + Duration::from_millis(60),
+        );
+        assert_eq!(post_wrap_settle.x_norm, 0.92);
+        assert_eq!(post_wrap_settle.y_norm, 0.88);
+        assert_eq!(post_wrap_settle.input_echo_seq, 1);
+        assert!(pos_guard_wrap2.is_none());
+
+        // 5. After >1,500ms staleness cap, pos_guard expires and 0x06 is accepted.
+        let mut pos_guard_expired = Some((t0, 0.90_f32, 0.85_f32, 100_u16));
+        let mut late_settle = make_hdr(true, 0.40, 0.45, 50);
+        reconcile_reliable_cursor_with_datagram(
+            &mut late_settle,
+            false,
+            &mut pos_guard_expired,
+            t0 + Duration::from_millis(1_501),
+        );
+        assert_eq!(late_settle.x_norm, 0.40);
+        assert_eq!(late_settle.y_norm, 0.45);
+        assert_eq!(late_settle.input_echo_seq, 50);
+        assert!(pos_guard_expired.is_none());
     }
 }

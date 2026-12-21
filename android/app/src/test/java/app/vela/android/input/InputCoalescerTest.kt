@@ -135,4 +135,36 @@ class InputCoalescerTest {
             coalescer.drainPending()
         )
     }
+
+    @Test
+    fun flushTimeSeqProviderAllocatesContiguousMonotonicSeqsWithZeroGapsAcrossCoalescedDeltas() {
+        var nextSeq = 0
+        val seqProvider = {
+            nextSeq += 1
+            nextSeq
+        }
+        val coalescer = InputCoalescer(seqProvider = seqProvider)
+
+        // Burst 1: 3 coalesced deltas -> MUST consume exactly 1 wire seq (1), zero gaps!
+        coalescer.enqueuePointerDelta(2f, 1f)
+        coalescer.enqueuePointerDelta(3f, -1f)
+        coalescer.enqueuePointerDelta(5f, 4f)
+        val batch1 = coalescer.drainPending()
+        assertEquals(listOf(CoalescedInputEvent.PointerDelta(10f, 4f, inputSeq = 1)), batch1)
+
+        // Burst 2: 2 coalesced moves -> MUST consume exact next seq (2)
+        coalescer.enqueuePointerMove(0.2f, 0.3f)
+        coalescer.enqueuePointerMove(0.6f, 0.7f)
+        val batch2 = coalescer.drainPending()
+        assertEquals(listOf(CoalescedInputEvent.PointerMove(0.6f, 0.7f, inputSeq = 2)), batch2)
+
+        // Burst 3: stylus hover -> contact transition -> contiguous seqs (3, 4)
+        coalescer.enqueueStylus(0.1f, 0.1f, 0f, 0f, 0f, StylusTiltConverter.FLAG_HOVER)
+        coalescer.enqueueStylus(0.2f, 0.2f, 0.5f, 0f, 0f, StylusTiltConverter.FLAG_CONTACT)
+        val batch3 = coalescer.drainPending()
+        assertEquals(2, batch3.size)
+        assertEquals(3, (batch3[0] as CoalescedInputEvent.Stylus).inputSeq)
+        assertEquals(4, (batch3[1] as CoalescedInputEvent.Stylus).inputSeq)
+        assertEquals(4, nextSeq)
+    }
 }

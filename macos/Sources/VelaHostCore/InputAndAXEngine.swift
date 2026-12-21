@@ -1937,8 +1937,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
         bundleId: String,
         bracketedPasteIfMultiline: Bool,
         canUseAX: Bool,
-        isElectronApp: Bool = false
+        isElectronApp: Bool = false,
+        secureInputActive: Bool = false
     ) -> TextInjectionRoute {
+        // Under macOS Secure Event Input (`IsSecureEventInputEnabled()` / SecurityAgent / password fields):
+        // NEVER touch `NSPasteboard.general` (`TransientClipboard` + `Cmd+V`) or `AXSelectedText`;
+        // inject strictly via direct HID-tap `CGEvent` Unicode keystrokes so secrets never leak to pasteboard.
+        if secureInputActive {
+            return .cgEventUnicode(text: text)
+        }
         let isTerminalOrIde = isTerminalBundleId(bundleId) || isIntegratedTerminalIdeBundleId(bundleId)
         // Inspect Unicode scalars so Windows CRLF (`\r\n`, a single Swift Character grapheme cluster)
         // is reliably recognized as multiline alongside standalone `\n` and `\r`.
@@ -2051,7 +2058,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
     public func injectUnicodeText(
         _ text: String,
         bracketedPasteIfMultiline: Bool,
-        forceBorrow: Bool = false
+        forceBorrow: Bool = false,
+        secureInputActive: Bool = false
     ) -> TextInjectionResult {
         guard !text.isEmpty else { return .ignoredEmpty }
         guard forceBorrow || !isMacPhysicalHidActive() else {
@@ -2059,9 +2067,34 @@ public final class InputAndAXEngine: @unchecked Sendable {
             return .blockedByLocalHid
         }
 
+        let hasTestDeps = (textInjectionDepsOverrideForTest ?? textInjectionDeps) != nil
+        let effectiveSecureInput = secureInputActive || (!hasTestDeps && MacDesktopSystemProbe.isSecureEventInputEnabled())
+
         let initialFrontmost = currentFrontmostApp()
         let frontmostPid = initialFrontmost.pid
         let frontmostBundleId = initialFrontmost.bundleId
+
+        // Fast-path during Secure Event Input / SecurityAgent prompts:
+        // bypass AX queries and TransientClipboard completely, and inject directly via HID-tap
+        // `CGEvent` keystrokes (`targetPid: 0`, never `postToPid`).
+        if effectiveSecureInput {
+            let planned = Self.planTextInjection(
+                text: text,
+                bundleId: frontmostBundleId,
+                bracketedPasteIfMultiline: bracketedPasteIfMultiline,
+                canUseAX: false,
+                isElectronApp: false,
+                secureInputActive: true
+            )
+            let posted = dispatchCGEventUnicode(text, targetPid: 0)
+            let result: TextInjectionResult = posted ? .injected(planned) : .failed(reason: "cg_event_unicode_failed")
+            let level = posted ? "INFO" : "WARN"
+            emitInputDiagnostic(
+                level: level,
+                "injectUnicodeText tier=CGEventUnicode(securePrompt) utf16=\(text.utf16.count) result=\(Self.diagnosticResultCode(result))"
+            )
+            return result
+        }
 
         // Query the actual focused AX element on the 80ms-fused serial queue so non-activating
         // LSUIElement floating panels (Spotlight, Raycast, Alfred) are identified by their

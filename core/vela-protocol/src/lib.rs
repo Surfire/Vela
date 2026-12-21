@@ -1636,9 +1636,11 @@ pub struct WindowLocationEntry {
     pub is_frontmost: bool,
 }
 
-/// Five-state desktop classification used by trailing `ControlMessage::DesktopStateV2` (`61`).
+/// Six-state desktop classification used by trailing `ControlMessage::DesktopStateV2` (`61`).
 ///
 /// Never modifies the wire-frozen legacy `ControlMessage::ScreenLockState` (`24`) variant.
+/// `PreLogon` (discriminant `5`) is emitted only when `ProtocolExtensionCapabilities.version >= 2`
+/// (hosts fall back to `Locked` for `v1` peers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DesktopStateKind {
@@ -1648,6 +1650,9 @@ pub enum DesktopStateKind {
     SecurePrompt,
     AccessDenied,
     Transitioning,
+    /// Pre-logon / FileVault / reboot LoginWindow / Windows pre-signin desktop.
+    /// Emitted only when `ProtocolExtensionCapabilities.version >= 2` (fallback to `Locked` for `v1`).
+    PreLogon,
 }
 
 /// Immutable physical-pixel display geometry entry carried by trailing
@@ -2161,6 +2166,25 @@ pub enum ControlMessage {
         supports_desktop_state_v2: bool,
         #[serde(default)]
         supports_display_geometry_v2: bool,
+    },
+    /// Discriminant 64 — Client -> Host: encrypted credential/unlock submission over mTLS 1.3 QUIC
+    /// Stream 0 (used for unified macOS loopback RFB & Windows Winlogon unlock). Never log `secret`.
+    UnlockSessionRequest {
+        request_id: u32,
+        #[serde(default)]
+        username: String,
+        secret: String,
+        #[serde(default)]
+        auto_submit: bool,
+    },
+    /// Discriminant 65 — Host -> Client: authoritative unlock acceptance/rejection response.
+    UnlockSessionResponse {
+        request_id: u32,
+        accepted: bool,
+        #[serde(default)]
+        error_code: Option<String>,
+        #[serde(default)]
+        message: String,
     },
 }
 
@@ -3597,6 +3621,131 @@ mod tests {
 
         // Truncation and trailing garbage fail closed on every new trailing variant.
         for wire in [&caps_wire, &desktop_wire, &geom_wire] {
+            assert!(decode_control(&wire[4..wire.len() - 1]).is_err());
+            let mut trailing = wire[4..].to_vec();
+            trailing.push(0x00);
+            assert!(decode_control(&trailing).is_err());
+        }
+    }
+
+    #[test]
+    fn v09_trailing_prelogon_and_unlock_session_golden_roundtrip() {
+        // DesktopStateKind::PreLogon MUST be discriminant 5 (trailing after Transitioning = 4).
+        let prelogon_raw = postcard::to_allocvec(&DesktopStateKind::PreLogon).unwrap();
+        assert_eq!(
+            prelogon_raw,
+            vec![5],
+            "DesktopStateKind::PreLogon MUST be discriminant 5"
+        );
+        assert_eq!(
+            serde_json::to_string(&DesktopStateKind::PreLogon).unwrap(),
+            "\"pre_logon\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DesktopStateKind>("\"pre_logon\"").unwrap(),
+            DesktopStateKind::PreLogon
+        );
+
+        let desktop_prelogon = ControlMessage::DesktopStateV2 {
+            session_id: 1,
+            desktop_epoch: 2,
+            state: DesktopStateKind::PreLogon,
+            desktop_name: "LoginWindow".into(),
+            can_capture_secure_desktop: false,
+            can_send_sas: false,
+            input_frozen: true,
+            suggested_username: "alice".into(),
+        };
+        let desktop_prelogon_golden: &[u8] = &[
+            61, 1, 2, 5, 11, b'L', b'o', b'g', b'i', b'n', b'W', b'i', b'n', b'd', b'o', b'w', 0,
+            0, 1, 5, b'a', b'l', b'i', b'c', b'e',
+        ];
+        let desktop_wire = encode_control(&desktop_prelogon).unwrap();
+        assert_eq!(&desktop_wire[4..], desktop_prelogon_golden);
+        assert_eq!(
+            decode_control(desktop_prelogon_golden).unwrap(),
+            desktop_prelogon
+        );
+        let desktop_json = serde_json::to_string(&desktop_prelogon).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&desktop_json).unwrap(),
+            desktop_prelogon
+        );
+
+        // UnlockSessionRequest MUST be discriminant 64.
+        let unlock_req = ControlMessage::UnlockSessionRequest {
+            request_id: 42,
+            username: "alice".into(),
+            secret: "s3cr3t".into(),
+            auto_submit: true,
+        };
+        let unlock_req_golden: &[u8] = &[
+            64, 42, 5, b'a', b'l', b'i', b'c', b'e', 6, b's', b'3', b'c', b'r', b'3', b't', 1,
+        ];
+        let req_wire = encode_control(&unlock_req).unwrap();
+        assert_eq!(
+            req_wire[4], 64,
+            "UnlockSessionRequest MUST be discriminant 64"
+        );
+        assert_eq!(&req_wire[4..], unlock_req_golden);
+        assert_eq!(decode_control(unlock_req_golden).unwrap(), unlock_req);
+        let req_json = serde_json::to_string(&unlock_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&req_json).unwrap(),
+            unlock_req
+        );
+        // Optional fields default cleanly in JSON.
+        let minimal_req: ControlMessage =
+            serde_json::from_str(r#"{"UnlockSessionRequest":{"request_id":7,"secret":"pw"}}"#)
+                .unwrap();
+        assert_eq!(
+            minimal_req,
+            ControlMessage::UnlockSessionRequest {
+                request_id: 7,
+                username: String::new(),
+                secret: "pw".into(),
+                auto_submit: false,
+            }
+        );
+
+        // UnlockSessionResponse MUST be discriminant 65.
+        let unlock_resp = ControlMessage::UnlockSessionResponse {
+            request_id: 42,
+            accepted: false,
+            error_code: Some("auth_failed".into()),
+            message: "bad password".into(),
+        };
+        let unlock_resp_golden: &[u8] = &[
+            65, 42, 0, 1, 11, b'a', b'u', b't', b'h', b'_', b'f', b'a', b'i', b'l', b'e', b'd', 12,
+            b'b', b'a', b'd', b' ', b'p', b'a', b's', b's', b'w', b'o', b'r', b'd',
+        ];
+        let resp_wire = encode_control(&unlock_resp).unwrap();
+        assert_eq!(
+            resp_wire[4], 65,
+            "UnlockSessionResponse MUST be discriminant 65"
+        );
+        assert_eq!(&resp_wire[4..], unlock_resp_golden);
+        assert_eq!(decode_control(unlock_resp_golden).unwrap(), unlock_resp);
+        let resp_json = serde_json::to_string(&unlock_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&resp_json).unwrap(),
+            unlock_resp
+        );
+        let minimal_resp: ControlMessage =
+            serde_json::from_str(r#"{"UnlockSessionResponse":{"request_id":42,"accepted":true}}"#)
+                .unwrap();
+        assert_eq!(
+            minimal_resp,
+            ControlMessage::UnlockSessionResponse {
+                request_id: 42,
+                accepted: true,
+                error_code: None,
+                message: String::new(),
+            }
+        );
+
+        // Truncation and trailing garbage fail closed on every new trailing variant.
+        for wire in [&desktop_wire, &req_wire, &resp_wire] {
             assert!(decode_control(&wire[4..wire.len() - 1]).is_err());
             let mut trailing = wire[4..].to_vec();
             trailing.push(0x00);

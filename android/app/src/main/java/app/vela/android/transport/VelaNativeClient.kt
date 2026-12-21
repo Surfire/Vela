@@ -1224,8 +1224,8 @@ class VelaNativeClient internal constructor(
     }
 
     fun sendProtocolExtensionCapabilities(
-        version: Int = 1,
-        supportsDesktopStateV2: Boolean = false,
+        version: Int = 2,
+        supportsDesktopStateV2: Boolean = true,
         supportsDisplayGeometryV2: Boolean = true
     ): Boolean {
         val body = JSONObject().apply {
@@ -1234,6 +1234,25 @@ class VelaNativeClient internal constructor(
             put("supports_display_geometry_v2", supportsDisplayGeometryV2)
         }
         return sendControlJson(JSONObject().put("ProtocolExtensionCapabilities", body).toString())
+    }
+
+    /**
+     * Submits encrypted remote lock/login credentials over mTLS 1.3 QUIC Stream 0
+     * (`ControlMessage::UnlockSessionRequest`, discriminant 64). Never logs `secret`.
+     */
+    fun sendUnlockSessionRequest(
+        requestId: Int,
+        username: String,
+        secret: String,
+        autoSubmit: Boolean = true
+    ): Boolean {
+        val body = JSONObject().apply {
+            put("request_id", requestId.coerceAtLeast(0))
+            put("username", username)
+            put("secret", secret)
+            put("auto_submit", autoSubmit)
+        }
+        return sendControlJson(JSONObject().put("UnlockSessionRequest", body).toString())
     }
 
     fun sendDisconnect() = sendControlJson("\"Disconnect\"")

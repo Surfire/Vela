@@ -43,6 +43,16 @@ typedef struct VelaClientHandle VelaClientHandle;
 #define VELA_CLIENT_EVENT_CURSOR_UPDATE 7
 #define VELA_CLIENT_EVENT_BINARY_ASSET  8
 
+/// Event kinds pushed from Rust `vela-rfb` Apple Screen Sharing (RFB 3.8/3.889) client.
+/// - CONNECTED: `width`/`height` framebuffer size; `data`/`data_len` optional UTF-8 server name
+/// - FRAME_RGBA: `width`/`height` output image size; `data`/`data_len` RGBA8 pixels
+/// - DISCONNECTED: `data`/`data_len` UTF-8 disconnect reason
+/// - ERROR: `data`/`data_len` UTF-8 error message
+#define VELA_RFB_EVENT_CONNECTED    1
+#define VELA_RFB_EVENT_FRAME_RGBA   2
+#define VELA_RFB_EVENT_DISCONNECTED 3
+#define VELA_RFB_EVENT_ERROR        4
+
 /// Status codes returned by `vela_server_send_video_ex`.
 #define VELA_SEND_OK            0
 #define VELA_SEND_QUEUE_FULL    1
@@ -61,6 +71,15 @@ typedef void (*VelaClientEventCallback)(
     uint32_t event_kind,
     const uint8_t *data,
     size_t len
+);
+
+typedef void (*VelaRfbEventCallback)(
+    void *user_ctx,
+    uint32_t event_kind,
+    uint16_t width,
+    uint16_t height,
+    const uint8_t *data,
+    size_t data_len
 );
 
 /// Starts the QUIC server on `bind_addr` (e.g. "0.0.0.0:47890") with persistent cert in `cert_dir`.
@@ -408,6 +427,39 @@ bool vela_client_send_binary_asset(
 /// Rebinds the client's underlying UDP socket / notifies `iroh` after a network interface switch
 /// (Wi-Fi <-> Ethernet / 5G roaming) for seamless QUIC migration.
 bool vela_client_rebind_network(const VelaClientHandle *handle);
+
+// --- Cross-Platform `vela-rfb` Apple Screen Sharing (RFB 3.8/3.889) C-ABI ---
+
+/// Connects to comma-separated `host:port` RFB endpoints (e.g. `"127.0.0.1:5900"`) using
+/// Apple DH (Security Type 30) with `RfbConnectOptions::default()` (Security Type 1 / None
+/// is strictly rejected). Returns a non-zero handle ID on success, or `0` on invalid arguments
+/// or connection/authentication failure (emitting `VELA_RFB_EVENT_ERROR` on failure when `cb`
+/// is non-NULL).
+uint64_t vela_rfb_connect(
+    const char *endpoints_csv,
+    const char *username,
+    const char *password,
+    VelaRfbEventCallback cb,
+    void *user_ctx
+);
+
+/// Queues lock-screen wake + unlock password typing over an active RFB handle.
+/// Password bytes are zeroized on drop and never logged.
+bool vela_rfb_type_unlock_password(uint64_t handle, const char *password);
+
+/// Sends a normalized pointer event (`x_norm`, `y_norm` in `[0.0, 1.0]`, RFB `button_mask`).
+bool vela_rfb_send_pointer(uint64_t handle, float x_norm, float y_norm, uint8_t button_mask);
+
+/// Sends an X11 keysym key press/release event over an active RFB handle.
+bool vela_rfb_send_key(uint64_t handle, uint32_t keysym, bool down);
+
+/// Pauses or resumes framebuffer updates while keeping the RFB TCP session alive.
+bool vela_rfb_set_paused(uint64_t handle, bool paused);
+
+/// Disconnects an active RFB handle, suppresses subsequent callbacks, drains all in-flight
+/// callbacks so `user_ctx` is never accessed after return, and shuts down the runtime.
+/// Safe no-op for `0` or already-disconnected handles.
+void vela_rfb_disconnect(uint64_t handle);
 
 #ifdef __cplusplus
 }
