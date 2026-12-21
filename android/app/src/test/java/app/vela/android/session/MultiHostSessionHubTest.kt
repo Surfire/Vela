@@ -14,7 +14,7 @@ import org.junit.Test
 class MultiHostSessionHubTest {
 
     private class FakeTransport : HostSessionTransport<String> {
-        val events = ArrayList<String>()
+        val events: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
         var attachedSurface: String? = null
         var disconnected = false
 

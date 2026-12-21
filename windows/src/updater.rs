@@ -45,6 +45,11 @@ pub const WINDOWS_MANIFEST_ASSET_NAME: &str = "vela-update-windows.json";
 pub const GITHUB_RAW_UPDATE_FEED_PREFIX: &str =
     "https://raw.githubusercontent.com/Surfire/Vela/update-feed/";
 
+/// Direct GitHub Raw URL for the Windows stable signed manifest feed (single-hop mirrored in Tier 3,
+/// avoiding cross-origin 302 redirects on `releases/latest/download/...` when CDN caches lag).
+pub const STABLE_UPDATE_FEED_RAW_URL: &str =
+    "https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-stable.json";
+
 /// Direct GitHub Raw URL for the Windows prerelease signed manifest feed (mirrored in Tier 3).
 pub const PRERELEASE_UPDATE_FEED_RAW_URL: &str =
     "https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json";
@@ -1948,7 +1953,7 @@ where
     F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
 {
     let target_feed_url = match channel {
-        UpdateChannel::Stable => DEFAULT_UPDATE_FEED_URL,
+        UpdateChannel::Stable => STABLE_UPDATE_FEED_RAW_URL,
         UpdateChannel::Prerelease => PRERELEASE_UPDATE_FEED_RAW_URL,
     };
     let target_sig_url = format!("{target_feed_url}.sig");
@@ -3575,6 +3580,45 @@ mod tests {
         assert!(matches!(
             rescued,
             UpdateCheckOutcome::Available { manifest } if manifest.version == "0.7.0-rc.5"
+        ));
+
+        // 4. Direct fails + ALL CDN nodes stale on STABLE channel (0.8.3 <= installed 0.8.3) ->
+        //    MUST rescue via single-hop mirrored `raw.githubusercontent.com/.../windows-stable.json`!
+        let stable_old_bytes = br#"{"version":"0.8.3","build":"45","url":"https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-0.8.3-win64-setup.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+        let stable_old_sig = signer.sign_base64(stable_old_bytes).into_bytes();
+        let stable_new_bytes = br#"{"version":"0.8.4","build":"46","url":"https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-0.8.4-win64-setup.exe","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#;
+        let stable_new_sig = signer.sign_base64(stable_new_bytes).into_bytes();
+        let mirror_stable_manifest = apply_mirror_prefix_for_update_url(
+            DEFAULT_GITHUB_MIRROR_PREFIXES[0],
+            STABLE_UPDATE_FEED_RAW_URL,
+        )
+        .unwrap();
+        let mirror_stable_sig = format!("{mirror_stable_manifest}.sig");
+
+        let rescued_stable = check_for_updates_with_fetcher(
+            "0.8.3",
+            UpdateChannel::Stable,
+            &pub_hex,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    bail!("direct unreachable")
+                } else if url.ends_with("windows-stable.json") && url.contains("jsdelivr.net") {
+                    Ok(stable_old_bytes.to_vec())
+                } else if url.ends_with("windows-stable.json.sig") && url.contains("jsdelivr.net") {
+                    Ok(stable_old_sig.clone())
+                } else if url == mirror_stable_manifest {
+                    Ok(stable_new_bytes.to_vec())
+                } else if url == mirror_stable_sig {
+                    Ok(stable_new_sig.clone())
+                } else {
+                    bail!("unavailable: {url}")
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            rescued_stable,
+            UpdateCheckOutcome::Available { manifest } if manifest.version == "0.8.4"
         ));
     }
 
