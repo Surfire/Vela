@@ -1,5 +1,7 @@
 package app.vela.android.transport
 
+import app.vela.android.session.SessionDisconnectClassifier
+import app.vela.android.session.SessionStateStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -89,5 +91,79 @@ class ReconnectBackoffTest {
             randomUnit = { 1.0 }
         )
         assertEquals(1200L, highJitter.nextDelayMs())
+    }
+
+    @Test
+    fun sessionHandoffDisconnectClassifierAndFastBackoffSchedule() {
+        assertEquals(
+            SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF,
+            SessionDisconnectClassifier.classify("connection closed: session handoff")
+        )
+        assertEquals(
+            SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF,
+            SessionDisconnectClassifier.classify("ApplicationClose: server shutdown (code 0)")
+        )
+        assertEquals(
+            SessionDisconnectClassifier.DisconnectReasonKind.AUTH_REJECTED,
+            SessionDisconnectClassifier.classify("401 unauthorized")
+        )
+        assertEquals(
+            SessionDisconnectClassifier.DisconnectReasonKind.STANDARD,
+            SessionDisconnectClassifier.classify("connection timed out")
+        )
+
+        val backoff = ReconnectBackoff()
+        backoff.resetForMode(ReconnectBackoff.ReconnectMode.SESSION_HANDOFF)
+        assertEquals(ReconnectBackoff.ReconnectMode.SESSION_HANDOFF, backoff.mode)
+        assertEquals(6, backoff.maxAttempts)
+
+        val expectedHandoff = listOf(200L, 450L, 900L, 1800L, 3500L, 6000L)
+        val actualHandoff = mutableListOf<Long>()
+        repeat(expectedHandoff.size) {
+            actualHandoff.add(backoff.nextDelayMs()!!)
+        }
+        assertEquals(expectedHandoff, actualHandoff)
+        assertNull(backoff.nextDelayMs())
+
+        // Reset restores standard exponential schedule
+        backoff.reset()
+        assertEquals(ReconnectBackoff.ReconnectMode.STANDARD, backoff.mode)
+        assertEquals(5, backoff.maxAttempts)
+        assertEquals(1000L, backoff.nextDelayMs())
+    }
+
+    @Test
+    fun sessionStateStorePreservesLastRenderedFrameAcrossSessionHandoffReconnect() {
+        val store = SessionStateStore()
+        store.onHostCapabilities(
+            hostOs = "windows",
+            audioSupported = true,
+            p2pEndpointId = "",
+            fileTransferSupported = true
+        )
+        store.onConnected("192.168.1.10:47890", "已连接 · 局域网")
+        assertTrue(store.onFirstFrameRendered())
+        assertTrue(store.current.hasFirstFrame)
+
+        // Session handoff disconnect MUST retain hasFirstFrame=true (zero black flash!)
+        store.onDisconnected(preserveFrameForHandoff = true)
+        assertFalse(store.current.isConnected)
+        assertTrue(store.current.hasFirstFrame)
+        assertTrue(store.current.isSessionHandoffReconnecting)
+        assertEquals("正在切换 Windows 桌面会话…", store.current.statusText)
+
+        store.onAutoReconnectScheduled(attempt = 1, maxAttempts = 6, isSessionHandoff = true)
+        assertTrue(store.current.hasFirstFrame)
+        assertTrue(store.current.isSessionHandoffReconnecting)
+        assertEquals("正在切换 Windows 桌面会话…", store.current.statusText)
+
+        store.onTransportConnected("192.168.1.10:47890", preserveFrameForHandoff = true)
+        assertTrue(store.current.hasFirstFrame)
+        assertTrue(store.current.isSessionHandoffReconnecting)
+
+        store.onConnected("192.168.1.10:47890", "已自动重连 · 局域网")
+        assertTrue(store.onFirstFrameRendered())
+        assertFalse(store.current.isSessionHandoffReconnecting)
+        assertTrue(store.current.hasFirstFrame)
     }
 }

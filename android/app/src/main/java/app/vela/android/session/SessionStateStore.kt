@@ -134,6 +134,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isHandshaking = false,
                 hasFirstFrame = false,
                 waitingForFrameRecovery = false,
+                isSessionHandoffReconnecting = false,
                 lastError = "",
                 reconnectExhausted = false,
                 authRejected = false
@@ -149,6 +150,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 hasFirstFrame = false,
                 waitingForFrameRecovery = false,
                 isReconnecting = false,
+                isSessionHandoffReconnecting = false,
                 reconnectExhausted = true,
                 statusText = when {
                     !overrideStatusText.isNullOrBlank() -> overrideStatusText
@@ -164,19 +166,33 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
      * confirms authentication and session readiness. Keeps `isConnected = false` and
      * `isHandshaking = true` so pre-HelloAck connections never show "已连接" or unlock input.
      */
-    fun onTransportConnected(remoteAddr: String, statusText: String = "正在握手认证…") {
+    fun onTransportConnected(
+        remoteAddr: String,
+        statusText: String = "正在握手认证…",
+        preserveFrameForHandoff: Boolean = false
+    ) {
         _state.update {
+            val keepHandoff = preserveFrameForHandoff || it.isSessionHandoffReconnecting
             it.copy(
                 isConnected = false,
                 isHandshaking = true,
-                hasFirstFrame = false,
+                hasFirstFrame = if (keepHandoff) it.hasFirstFrame else false,
                 waitingForFrameRecovery = false,
                 isReconnecting = false,
+                isSessionHandoffReconnecting = keepHandoff,
                 reconnectExhausted = false,
                 authRejected = false,
                 lastError = "",
                 connectedAddr = remoteAddr,
-                statusText = statusText
+                statusText = if (keepHandoff) {
+                    if (WindowsLockUnlockPolicy.isWindowsHost(it.hostOs)) {
+                        "正在切换 Windows 桌面会话…"
+                    } else {
+                        "正在切换桌面会话…"
+                    }
+                } else {
+                    statusText
+                }
             )
         }
     }
@@ -226,12 +242,13 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 it
             } else {
                 applied = true
-                if (it.hasFirstFrame && !it.waitingForFrameRecovery) {
+                if (it.hasFirstFrame && !it.waitingForFrameRecovery && !it.isSessionHandoffReconnecting) {
                     it
                 } else {
                     it.copy(
                         hasFirstFrame = true,
-                        waitingForFrameRecovery = false
+                        waitingForFrameRecovery = false,
+                        isSessionHandoffReconnecting = false
                     )
                 }
             }
@@ -261,13 +278,23 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
-    fun onDisconnected() {
+    fun onDisconnected(preserveFrameForHandoff: Boolean = false) {
         _state.update {
             it.copy(
                 isConnected = false,
                 isHandshaking = false,
-                hasFirstFrame = false,
+                hasFirstFrame = if (preserveFrameForHandoff) it.hasFirstFrame else false,
                 waitingForFrameRecovery = false,
+                isSessionHandoffReconnecting = preserveFrameForHandoff,
+                statusText = if (preserveFrameForHandoff) {
+                    if (WindowsLockUnlockPolicy.isWindowsHost(it.hostOs)) {
+                        "正在切换 Windows 桌面会话…"
+                    } else {
+                        "正在切换桌面会话…"
+                    }
+                } else {
+                    it.statusText
+                },
                 liveFps = 0,
                 liveStillActive = false,
                 hasReceivedFpsSample = false,
@@ -293,12 +320,12 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
             it.copy(
                 isConnected = false,
                 isHandshaking = false,
-                hasFirstFrame = false,
+                hasFirstFrame = if (it.isSessionHandoffReconnecting) it.hasFirstFrame else false,
                 waitingForFrameRecovery = false,
                 micStreamingEnabled = false,
                 negotiatedColorPrimaries = null,
                 negotiatedColorTransfer = null,
-                lastError = error,
+                lastError = if (it.isSessionHandoffReconnecting) "" else error,
                 fileTransferBanner = null,
                 pendingIncomingFileOffer = null,
                 voiceCapsuleText = null,
@@ -309,7 +336,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 gamepadStatusMessage = null,
                 lastPongAtMs = 0L,
                 lastRemoteInputAtMs = 0L,
-                statusText = if (!it.isReconnecting) "连接错误: $error" else it.statusText
+                statusText = if (!it.isReconnecting && !it.isSessionHandoffReconnecting) "连接错误: $error" else it.statusText
             )
         }
     }
@@ -322,6 +349,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 hasFirstFrame = false,
                 waitingForFrameRecovery = false,
                 isReconnecting = false,
+                isSessionHandoffReconnecting = false,
                 reconnectExhausted = true,
                 authRejected = true,
                 micStreamingEnabled = false,
@@ -343,15 +371,29 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
-    fun onAutoReconnectScheduled(attempt: Int, maxAttempts: Int) {
+    fun onAutoReconnectScheduled(
+        attempt: Int,
+        maxAttempts: Int,
+        isSessionHandoff: Boolean = false
+    ) {
         _state.update {
+            val handoff = isSessionHandoff || it.isSessionHandoffReconnecting
             it.copy(
                 isConnected = false,
                 isHandshaking = false,
                 waitingForFrameRecovery = false,
                 isReconnecting = true,
+                isSessionHandoffReconnecting = handoff,
                 reconnectExhausted = false,
-                statusText = "连接中断，正在自动重连 ($attempt/$maxAttempts)…"
+                statusText = if (handoff) {
+                    if (WindowsLockUnlockPolicy.isWindowsHost(it.hostOs)) {
+                        "正在切换 Windows 桌面会话…"
+                    } else {
+                        "正在切换桌面会话…"
+                    }
+                } else {
+                    "连接中断，正在自动重连 ($attempt/$maxAttempts)…"
+                }
             )
         }
     }
@@ -363,6 +405,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isHandshaking = false,
                 waitingForFrameRecovery = false,
                 isReconnecting = false,
+                isSessionHandoffReconnecting = false,
                 reconnectExhausted = true,
                 statusText = "连接中断，自动重连失败"
             )
@@ -376,6 +419,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isHandshaking = false,
                 waitingForFrameRecovery = false,
                 isReconnecting = true,
+                isSessionHandoffReconnecting = false,
                 reconnectExhausted = false,
                 authRejected = false,
                 lastError = "",

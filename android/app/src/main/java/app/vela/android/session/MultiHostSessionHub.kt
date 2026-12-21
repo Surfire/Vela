@@ -171,7 +171,15 @@ class HostSessionSlot<S : Any>(
     @Volatile
     var supportsV06Controls: Boolean = false
     @Volatile
+    var protocolExtensionVersion: Int = 0
+    @Volatile
+    var supportsDesktopStateV2: Boolean = false
+    @Volatile
     var supportsDisplayGeometryV2: Boolean = false
+    @Volatile
+    var desktopStateV2: DesktopStateV2Payload? = null
+    @Volatile
+    var lastDisconnectWasSessionHandoff: Boolean = false
     @Volatile
     var virtualDisplaySupported: Boolean = true
     var displays: List<HostDisplayOption> = emptyList()
@@ -479,7 +487,10 @@ class MultiHostSessionHub<S : Any>(
             slot.hasFirstFrame = false
             slot.remoteLocked = false
             slot.supportsV06Controls = false
+            slot.protocolExtensionVersion = 0
+            slot.supportsDesktopStateV2 = false
             slot.supportsDisplayGeometryV2 = false
+            slot.desktopStateV2 = null
             slot.displays = emptyList()
             slot.displayGeometryV2 = null
             slot.remoteDisplayGeometry.reset()
@@ -689,6 +700,10 @@ class MultiHostSessionHub<S : Any>(
             slot = slots[hostId] ?: return null
             if (hostOs.isNotBlank()) {
                 slot.spec = slot.spec.copy(hostOs = hostOs.trim().lowercase())
+                slot.remoteDisplayGeometry.onHostOsUpdated(
+                    hostOs = slot.spec.hostOs,
+                    supportsDisplayGeometryV2 = slot.supportsDisplayGeometryV2
+                )
             }
             slot.hostAudioSupported = audioSupported
             if (p2pEndpointId.isNotBlank()) {
@@ -739,7 +754,12 @@ class MultiHostSessionHub<S : Any>(
             slot.displays = payload.displays
             slot.activeDisplayId = payload.activeDisplayId
             slot.virtualDisplaySupported = payload.virtualSupported
-            slot.remoteDisplayGeometry.onHostDisplaysUpdate(payload, slot.displayGeometryV2)
+            slot.remoteDisplayGeometry.onHostDisplaysUpdate(
+                payload = payload,
+                cachedGeometryV2 = slot.displayGeometryV2,
+                hostOs = slot.spec.hostOs,
+                supportsDisplayGeometryV2 = slot.supportsDisplayGeometryV2
+            )
 
             targetToAutoSwitch = if (slot.helloAcked && !slot.preferredDisplayTargetApplied) {
                 slot.preferredDisplayTargetApplied = true

@@ -1,13 +1,22 @@
 package app.vela.android
 
 import android.view.KeyEvent
+import android.view.Surface
 import app.vela.android.input.HardwareInputMapper
 import app.vela.android.input.MacModifiers
+import app.vela.android.session.DesktopStateKind
+import app.vela.android.session.DesktopStateV2Payload
 import app.vela.android.session.LockScreenMode
+import app.vela.android.session.SessionControlParser
 import app.vela.android.session.WindowsLockUnlockPolicy
+import app.vela.android.transport.VelaNativeBridge
+import app.vela.android.transport.VelaNativeCallback
+import app.vela.android.transport.VelaNativeClient
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -141,5 +150,266 @@ class WindowsLockUnlockPolicyTest {
         assertFalse(WindowsLockUnlockPolicy.shouldAllowManualRfbUnlock("windows", hasRfbCandidates = true))
         assertTrue(WindowsLockUnlockPolicy.shouldAllowManualRfbUnlock("macos", hasRfbCandidates = true))
         assertFalse(WindowsLockUnlockPolicy.shouldAllowManualRfbUnlock("macos", hasRfbCandidates = false))
+        assertFalse(
+            WindowsLockUnlockPolicy.shouldAllowManualRfbUnlock(
+                hostOs = "macos",
+                hasRfbCandidates = true,
+                hostSupportsDesktopStateV2 = true
+            )
+        )
+    }
+
+    @Test
+    fun parsesDesktopStateV2AllStatesAndUnlockSessionResponseCleanly() {
+        val preLogon = SessionControlParser.parseDesktopStateV2(
+            JSONObject(
+                """
+                {
+                  "session_id": 1,
+                  "desktop_epoch": 9,
+                  "state": "pre_logon",
+                  "desktop_name": "Winlogon",
+                  "can_capture_secure_desktop": true,
+                  "can_inject_secure_desktop": true,
+                  "can_send_sas": true,
+                  "input_frozen": false,
+                  "requires_user_action": false,
+                  "suggested_username": "chenm"
+                }
+                """.trimIndent()
+            )
+        )
+        assertEquals(DesktopStateKind.PRE_LOGON, preLogon.state)
+        assertEquals(1L, preLogon.sessionId)
+        assertEquals(9L, preLogon.desktopEpoch)
+        assertEquals("chenm", preLogon.suggestedUsername)
+        assertTrue(preLogon.canCaptureSecureDesktop)
+        assertTrue(preLogon.canInjectSecureDesktop)
+        assertTrue(preLogon.canSendSas)
+        assertFalse(preLogon.requiresUserAction)
+
+        val securePrompt = SessionControlParser.parseDesktopStateV2(
+            JSONObject("""{"session_id":2,"desktop_epoch":10,"state":"secure_prompt","can_capture_secure_desktop":true,"can_send_sas":true}""")
+        )
+        assertEquals(DesktopStateKind.SECURE_PROMPT, securePrompt.state)
+
+        val accessDenied = SessionControlParser.parseDesktopStateV2(
+            JSONObject("""{"session_id":2,"desktop_epoch":11,"state":"access_denied"}""")
+        )
+        assertEquals(DesktopStateKind.ACCESS_DENIED, accessDenied.state)
+        assertTrue(accessDenied.requiresUserAction)
+
+        val transitioning = SessionControlParser.parseDesktopStateV2(
+            JSONObject("""{"session_id":2,"desktop_epoch":12,"state":"transitioning"}""")
+        )
+        assertEquals(DesktopStateKind.TRANSITIONING, transitioning.state)
+
+        val respRejected = SessionControlParser.parseUnlockSessionResponse(
+            JSONObject("""{"request_id":42,"accepted":false,"error_code":"auth_failed","message":"bad password"}""")
+        )
+        assertEquals(42, respRejected.requestId)
+        assertFalse(respRejected.accepted)
+        assertEquals("auth_failed", respRejected.errorCode)
+        assertEquals("bad password", respRejected.message)
+
+        val respAccepted = SessionControlParser.parseUnlockSessionResponse(
+            JSONObject("""{"request_id":43,"accepted":true}""")
+        )
+        assertEquals(43, respAccepted.requestId)
+        assertTrue(respAccepted.accepted)
+        assertNull(respAccepted.errorCode)
+        assertEquals("", respAccepted.message)
+    }
+
+    @Test
+    fun unifiedV2LockPolicyRoutesMacOsAndWindowsOverQuicAndPreservesLegacyFallback() {
+        val preLogonPayload = DesktopStateV2Payload(
+            sessionId = 1,
+            desktopEpoch = 2,
+            state = DesktopStateKind.PRE_LOGON,
+            canCaptureSecureDesktop = true,
+            canSendSas = true,
+            suggestedUsername = "chenm"
+        )
+
+        // 1. Modern macOS (v2 + supportsDesktopStateV2): primary path is QUIC UnlockSessionRequest (NO direct :5900 RFB!)
+        val macV2 = WindowsLockUnlockPolicy.resolveDesktopState(
+            hostOs = "macos",
+            desktopState = preLogonPayload,
+            legacyLocked = true,
+            screenSharingAvailable = true,
+            hostProtocolExtVersion = 2,
+            hostSupportsDesktopStateV2 = true
+        )
+        assertEquals(LockScreenMode.MAC_QUIC_UNLOCK, macV2.mode)
+        assertTrue(macV2.isLocked)
+        assertTrue(macV2.useQuicUnlockSession)
+        assertFalse(macV2.useMacRfb)
+        assertTrue(macV2.keepLiveStream)
+        assertTrue(macV2.showUnlockBar)
+        assertTrue(macV2.isPreLogon)
+
+        // 2. Legacy macOS (no DesktopStateV2): falls back to direct Apple RFB :5900
+        val macLegacy = WindowsLockUnlockPolicy.resolveDesktopState(
+            hostOs = "macos",
+            desktopState = null,
+            legacyLocked = true,
+            screenSharingAvailable = true,
+            hostProtocolExtVersion = 1,
+            hostSupportsDesktopStateV2 = false
+        )
+        assertEquals(LockScreenMode.MAC_RFB, macLegacy.mode)
+        assertTrue(macLegacy.useMacRfb)
+        assertFalse(macLegacy.useQuicUnlockSession)
+
+        // 3. Modern Windows (v2 + pre_logon): Unlock Bar + UnlockSessionRequest over QUIC
+        val winV2 = WindowsLockUnlockPolicy.resolveDesktopState(
+            hostOs = "windows",
+            desktopState = preLogonPayload,
+            legacyLocked = true,
+            screenSharingAvailable = true,
+            hostProtocolExtVersion = 2,
+            hostSupportsDesktopStateV2 = true
+        )
+        assertEquals(LockScreenMode.WINDOWS_LIVE_SERVICE, winV2.mode)
+        assertTrue(winV2.showWindowsUnlockBar)
+        assertTrue(winV2.useQuicUnlockSession)
+        assertTrue(winV2.canSendSas)
+        assertTrue(winV2.isPreLogon)
+
+        // 4. Legacy Windows (v1): Unlock Bar falls back to TextCommit (!useQuicUnlockSession)
+        val winV1 = WindowsLockUnlockPolicy.resolveDesktopState(
+            hostOs = "windows",
+            desktopState = preLogonPayload.copy(state = DesktopStateKind.LOCKED),
+            legacyLocked = true,
+            screenSharingAvailable = true,
+            hostProtocolExtVersion = 1,
+            hostSupportsDesktopStateV2 = true
+        )
+        assertEquals(LockScreenMode.WINDOWS_LIVE_SERVICE, winV1.mode)
+        assertTrue(winV1.showWindowsUnlockBar)
+        assertFalse(winV1.useQuicUnlockSession)
+
+        // 5. secure_prompt (UAC / macOS SecurityAgent): non-blocking pill, NO password bar!
+        for (os in listOf("windows", "macos")) {
+            val uac = WindowsLockUnlockPolicy.resolveDesktopState(
+                hostOs = os,
+                desktopState = DesktopStateV2Payload(state = DesktopStateKind.SECURE_PROMPT),
+                legacyLocked = false,
+                screenSharingAvailable = true,
+                hostProtocolExtVersion = 2,
+                hostSupportsDesktopStateV2 = true
+            )
+            assertEquals(LockScreenMode.SECURE_PROMPT, uac.mode)
+            assertFalse(uac.isLocked)
+            assertFalse(uac.showUnlockBar)
+            assertFalse(uac.showWindowsUnlockBar)
+            assertTrue(uac.showSecurePromptPill)
+            assertTrue(uac.keepLiveStream)
+            assertEquals(WindowsLockUnlockPolicy.SECURE_PROMPT_PILL_TEXT, uac.statusBannerText)
+        }
+
+        // 6. access_denied: OS-specific actionable remediation card
+        val macDenied = WindowsLockUnlockPolicy.resolveDesktopState(
+            hostOs = "macos",
+            desktopState = DesktopStateV2Payload(state = DesktopStateKind.ACCESS_DENIED),
+            legacyLocked = true,
+            screenSharingAvailable = false,
+            hostProtocolExtVersion = 2,
+            hostSupportsDesktopStateV2 = true
+        )
+        assertEquals(LockScreenMode.ACCESS_DENIED, macDenied.mode)
+        assertTrue(macDenied.showAccessDeniedCard)
+        assertEquals(WindowsLockUnlockPolicy.MAC_ACCESS_DENIED_MESSAGE, macDenied.accessDeniedMessage)
+
+        val winDenied = WindowsLockUnlockPolicy.resolveDesktopState(
+            hostOs = "windows",
+            desktopState = DesktopStateV2Payload(state = DesktopStateKind.ACCESS_DENIED),
+            legacyLocked = true,
+            screenSharingAvailable = false,
+            hostProtocolExtVersion = 2,
+            hostSupportsDesktopStateV2 = true
+        )
+        assertEquals(LockScreenMode.ACCESS_DENIED, winDenied.mode)
+        assertTrue(winDenied.showAccessDeniedCard)
+        assertEquals(WindowsLockUnlockPolicy.WINDOWS_ACCESS_DENIED_MESSAGE, winDenied.accessDeniedMessage)
+
+        // 7. transitioning: frame-preserving subtle pill (zero black flash)
+        val trans = WindowsLockUnlockPolicy.resolveDesktopState(
+            hostOs = "windows",
+            desktopState = DesktopStateV2Payload(state = DesktopStateKind.TRANSITIONING),
+            legacyLocked = false,
+            screenSharingAvailable = true,
+            hostProtocolExtVersion = 2,
+            hostSupportsDesktopStateV2 = true
+        )
+        assertEquals(LockScreenMode.TRANSITIONING, trans.mode)
+        assertFalse(trans.isLocked)
+        assertTrue(trans.keepLiveStream)
+        assertTrue(trans.showTransitioningPill)
+        assertEquals(WindowsLockUnlockPolicy.TRANSITIONING_PILL_TEXT, trans.statusBannerText)
+    }
+
+    @Test
+    fun nativeClientEmitsProtocolExtensionV2AndUnlockSessionRequestJson() {
+        var lastJson = ""
+        val bridge = object : VelaNativeBridge {
+            override fun connect(
+                endpoints: Array<String>,
+                pinnedFingerprint: String,
+                p2pEndpointId: String,
+                p2pEnabled: Boolean,
+                customRelayUrl: String,
+                callback: VelaNativeCallback
+            ): Long = 1L
+            override fun sendControlJson(handle: Long, jsonBytes: ByteArray): Boolean {
+                lastJson = String(jsonBytes, Charsets.UTF_8)
+                return true
+            }
+            override fun sendFile(handle: Long, transferId: Long, filePath: String): Boolean = true
+            override fun setDownloadDir(handle: Long, dirPath: String): Boolean = true
+            override fun attachVideoSurface(handle: Long, surface: Surface): Boolean = true
+            override fun detachVideoSurface(handle: Long) {}
+            override fun sendFastInput(
+                handle: Long, op: Int, flags: Int, aux: Int,
+                f0: Float, f1: Float, f2: Float, f3: Float, f4: Float
+            ): Boolean = true
+            override fun rebindNetwork(handle: Long): Boolean = true
+            override fun pollNdkTelemetry(handle: Long): LongArray? = null
+            override fun disconnect(handle: Long) {}
+        }
+        val noopCb = object : VelaNativeCallback {
+            override fun onConnected(remoteAddr: String, fingerprintHex: String) {}
+            override fun onDisconnected(reason: String) {}
+            override fun onError(error: String) {}
+            override fun onControlJson(json: String) {}
+            override fun onVideoFrame(gopId: Int, frameId: Int, ptsUs: Long, width: Int, height: Int, codec: Int, flags: Int, payload: ByteArray) {}
+            override fun onStillFrame(gopId: Int, frameId: Int, width: Int, height: Int, format: Int, payload: ByteArray) {}
+        }
+        val client = VelaNativeClient(bridge)
+        assertTrue(client.connect(listOf("127.0.0.1:47890"), "", noopCb))
+
+        // Default ProtocolExtensionCapabilities advertises v2 + desktop_state_v2 + display_geometry_v2
+        assertTrue(client.sendProtocolExtensionCapabilities())
+        val caps = JSONObject(lastJson).getJSONObject("ProtocolExtensionCapabilities")
+        assertEquals(2, caps.getInt("version"))
+        assertTrue(caps.getBoolean("supports_desktop_state_v2"))
+        assertTrue(caps.getBoolean("supports_display_geometry_v2"))
+
+        // UnlockSessionRequest wire format matches Rust ControlMessage::UnlockSessionRequest (64)
+        assertTrue(
+            client.sendUnlockSessionRequest(
+                requestId = 7,
+                username = "chenm",
+                secret = "test-secret",
+                autoSubmit = true
+            )
+        )
+        val req = JSONObject(lastJson).getJSONObject("UnlockSessionRequest")
+        assertEquals(7, req.getInt("request_id"))
+        assertEquals("chenm", req.getString("username"))
+        assertEquals("test-secret", req.getString("secret"))
+        assertTrue(req.getBoolean("auto_submit"))
+        client.disconnect()
     }
 }

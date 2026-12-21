@@ -1,7 +1,12 @@
 import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
@@ -30,6 +35,51 @@ abstract class CopyVelaLicenseAssetsTask : DefaultTask() {
                 "Required Vela license/source file missing or empty: ${src.absolutePath}"
             }
             src.copyTo(targetDir.resolve(src.name), overwrite = true)
+        }
+    }
+}
+
+abstract class CheckNativeLibFreshnessTask : DefaultTask() {
+    @get:InputFiles
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val rustSources: ConfigurableFileCollection
+
+    @get:Input
+    abstract val strictFailure: Property<Boolean>
+
+    @get:Optional
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val nativeLibFile: RegularFileProperty
+
+    @TaskAction
+    fun checkFreshness() {
+        val soFile = nativeLibFile.orNull?.asFile ?: return
+        if (!soFile.isFile) {
+            logger.warn(
+                "[Vela] WARNING: Native library ${soFile.path} not found. " +
+                    "Run cargo-ndk / scripts/build-android-ffi.sh before installing the APK."
+            )
+            return
+        }
+        val soMtime = soFile.lastModified()
+        val newestRust = rustSources.files
+            .filter { it.isFile && it.extension == "rs" }
+            .maxByOrNull { it.lastModified() }
+            ?: return
+        if (newestRust.lastModified() > soMtime) {
+            val msg = buildString {
+                appendLine("[Vela] WARNING: Prebuilt arm64-v8a/libvela_ffi.so is STALE!")
+                appendLine("  Newer Rust source : ${newestRust.path} (mtime=${newestRust.lastModified()})")
+                appendLine("  Prebuilt .so      : ${soFile.path} (mtime=$soMtime)")
+                append("  Rebuild with cargo-ndk (e.g. cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p vela-ffi).")
+            }
+            if (strictFailure.getOrElse(false)) {
+                throw GradleException(msg)
+            } else {
+                logger.warn(msg)
+            }
         }
     }
 }
@@ -145,6 +195,23 @@ androidComponents {
             CopyVelaLicenseAssetsTask::outputDir,
         )
     }
+}
+
+val checkNativeLibFreshness = tasks.register<CheckNativeLibFreshnessTask>("checkNativeLibFreshness") {
+    val repoRoot = rootProject.projectDir.parentFile
+    rustSources.from(
+        fileTree(repoRoot.resolve("core/vela-protocol/src")) { include("**/*.rs") },
+        fileTree(repoRoot.resolve("core/vela-ffi/src")) { include("**/*.rs") },
+    )
+    nativeLibFile.set(layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libvela_ffi.so"))
+    strictFailure.set(
+        (project.findProperty("VELA_STRICT_NATIVE_FRESHNESS") as String?)
+            ?.equals("true", ignoreCase = true) == true
+    )
+}
+
+tasks.matching { it.name == "assembleDebug" || it.name == "assembleRelease" }.configureEach {
+    dependsOn(checkNativeLibFreshness)
 }
 
 dependencies {
