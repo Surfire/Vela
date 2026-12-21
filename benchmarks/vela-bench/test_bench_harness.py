@@ -169,7 +169,7 @@ class SvgRenderTests(unittest.TestCase):
         run = schema.ShootoutRun(
             schema_version=demo.schema_version,
             run_id="escape-test",
-            vela_version="v0.8.3",
+            vela_version="v0.8.4",
             created_at=demo.created_at,
             synthetic=False,
             environment=tricky_env,
