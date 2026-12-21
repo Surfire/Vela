@@ -709,11 +709,13 @@ mod windows_uia {
                     };
                     let res = capture_tree_impl(
                         uia,
-                        window_id,
-                        container_bounds,
-                        &candidates,
-                        max_depth,
-                        max_nodes,
+                        CaptureTreeRequest {
+                            window_id,
+                            container_bounds,
+                            candidates: &candidates,
+                            max_depth,
+                            max_nodes,
+                        },
                         &mut generation,
                         &mut cache,
                     );
@@ -755,16 +757,27 @@ mod windows_uia {
         }
     }
 
-    fn capture_tree_impl(
-        uia: &IUIAutomation,
+    struct CaptureTreeRequest<'a> {
         window_id: Option<u32>,
         container_bounds: (i32, i32, i32, i32),
-        candidates: &[DisplayWindowCandidate],
+        candidates: &'a [DisplayWindowCandidate],
         max_depth: u8,
         max_nodes: u16,
+    }
+
+    fn capture_tree_impl(
+        uia: &IUIAutomation,
+        req: CaptureTreeRequest<'_>,
         generation: &mut u32,
         cache: &mut HashMap<usize, CachedUiaNode>,
     ) -> Result<WinAxTreeCapture, (String, String, bool)> {
+        let CaptureTreeRequest {
+            window_id,
+            container_bounds,
+            candidates,
+            max_depth,
+            max_nodes,
+        } = req;
         let start = Instant::now();
         let (depth_cap, node_cap) = clamp_tree_limits(max_depth, max_nodes);
 
