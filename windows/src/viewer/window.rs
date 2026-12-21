@@ -3143,7 +3143,8 @@ mod win32 {
                 .pending_handoff_deadlines
                 .borrow()
                 .iter()
-                .filter_map(|(id, &dl)| (dl <= now).then(|| id.clone()))
+                .filter(|&(_, &dl)| dl <= now)
+                .map(|(id, _)| id.clone())
                 .collect();
             for id in &due_ids {
                 self.pending_handoff_deadlines.borrow_mut().remove(id);
@@ -4563,9 +4564,7 @@ mod win32 {
                         slot_lock_state.screen_sharing_available,
                     );
                     let mut parts: Vec<String> = Vec::new();
-                    if slot.is_handoff_reconnecting {
-                        parts.push(slot.status_text.clone());
-                    } else if slot.is_disconnected {
+                    if slot.is_handoff_reconnecting || slot.is_disconnected {
                         parts.push(slot.status_text.clone());
                     } else if slot.is_connecting {
                         parts.push(if zh {
