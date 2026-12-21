@@ -300,6 +300,8 @@ internal data class ProbeScore(
 object VelaUpdateChecker {
     const val STABLE_MANIFEST_URL =
         "https://github.com/Surfire/Vela/releases/latest/download/vela-update-android.json"
+    const val STABLE_FEED_RAW_URL =
+        "https://raw.githubusercontent.com/Surfire/Vela/update-feed/android-stable.json"
     const val PRERELEASE_FEED_RAW_URL =
         "https://raw.githubusercontent.com/Surfire/Vela/update-feed/android-prerelease.json"
     const val RELEASES_API_URL =
@@ -528,7 +530,7 @@ object VelaUpdateChecker {
     }
 
     internal fun mirrorManifestUrlForChannel(channel: VelaUpdateChannel): String = when (channel) {
-        VelaUpdateChannel.STABLE -> STABLE_MANIFEST_URL
+        VelaUpdateChannel.STABLE -> STABLE_FEED_RAW_URL
         VelaUpdateChannel.PRERELEASE -> PRERELEASE_FEED_RAW_URL
     }
 

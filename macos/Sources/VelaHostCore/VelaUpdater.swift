@@ -1818,7 +1818,7 @@ public final class VelaUpdater: Sendable {
         let mirrors = await resolveGitHubMirrors()
         let directManifestURL: URL = switch channel {
         case .stable:
-            Self.stableFeedURL
+            URL(string: "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-stable.json")!
         case .prerelease:
             URL(string: "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json")!
         }
@@ -1831,9 +1831,8 @@ public final class VelaUpdater: Sendable {
                   let mirrorHost = URL(string: normalized)?.host?.lowercased() else {
                 continue
             }
-            let allowRawFeed = (channel == .prerelease)
             let validator: @Sendable (URL) -> Bool = { url in
-                Self.isAllowedMirrorURL(url, mirrorHost: mirrorHost, allowRawFeed: allowRawFeed)
+                Self.isAllowedMirrorURL(url, mirrorHost: mirrorHost, allowRawFeed: true)
             }
             do {
                 let manifestData = try await downloadBytes(

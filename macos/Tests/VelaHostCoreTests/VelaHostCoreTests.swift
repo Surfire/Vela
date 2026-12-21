@@ -8064,6 +8064,36 @@ final class VelaHostCoreTests: XCTestCase {
         )
         let res3 = try await mirrorRescuesUpdater.checkForUpdates(channel: .prerelease)
         XCTAssertEqual(res3.release?.version, "0.7.0-rc.5")
+
+        // 4. Direct fails + all CDNs stale on .stable -> MUST rescue via single-hop mirrored raw macos-stable.json!
+        let (stableOldData, stableOldSig) = try signedManifest("0.8.3", build: "45")
+        let (stableNewData, stableNewSig) = try signedManifest("0.8.4", build: "46")
+        let stableMirrorRescuesUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "github.com" {
+                    throw VelaUpdateError("direct unreachable")
+                }
+                if url.host == "fastly.jsdelivr.net" || url.host == "cdn.jsdelivr.net" {
+                    if url.path.contains("mirrors.json") {
+                        throw VelaUpdateError("use default mirrors")
+                    }
+                    return url.path.hasSuffix(".sig") ? stableOldSig : stableOldData
+                }
+                if url.host == "gh-proxy.org" && url.absoluteString.contains("raw.githubusercontent.com/Surfire/Vela/update-feed/macos-stable.json") {
+                    return url.absoluteString.hasSuffix(".sig") ? stableNewSig : stableNewData
+                }
+                throw VelaUpdateError("unexpected \(url.absoluteString)")
+            },
+            preferCDNRaceOverride: true,
+            currentVersionOverride: "0.8.3",
+            currentBuildOverride: "45",
+            cdnFreshnessGraceSeconds: 0.2,
+            staleDirectWaitSeconds: 0.5
+        )
+        let res4 = try await stableMirrorRescuesUpdater.checkForUpdates(channel: .stable)
+        XCTAssertEqual(res4.release?.version, "0.8.4")
     }
 
     func testWindowPlacementLedgerIdempotencyAndStraddleClamping() {
