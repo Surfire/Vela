@@ -1,6 +1,6 @@
-# Vela `v0.8.3` 同网同机横评工具链 (`benchmarks/vela-bench/`)
+# Vela `v0.8.4` 同网同机横评工具链 (`benchmarks/vela-bench/`)
 
-公平、可复现、SHA256 存证、**零 `Vela` 闭源依赖**的同网同机（Mac 客户端 ↔ Win11 宿主机）横评套件，对标 **Vela `v0.8.3` vs RustDesk / Moonlight+Sunshine / Parsec / 连连控**。
+公平、可复现、SHA256 存证、**零 `Vela` 闭源依赖**的同网同机（Mac 客户端 ↔ Win11 宿主机）横评套件，对标 **Vela `v0.8.4` vs RustDesk / Moonlight+Sunshine / Parsec / 连连控**。
 
 ## 目录结构
 
@@ -18,7 +18,7 @@
 1. 不能自动采集或待实拍的竞品指标必须标为 `na`（且 `value=None`）或 `manual`，绝不编造数字。
 2. 合成预览数据必须显式设置 `synthetic=true`，报告与 SVG 会自动打上 `DEMO DATA` 醒目标识，严禁用于对外发布。
 3. 弱网受控损伤口径为 **5 Mbps / 100 ms RTT / 3% loss**；传输层可复现基线复用既有 [`scripts/run-vela-rtc-rdbench.py`](../../scripts/run-vela-rtc-rdbench.py)。
-4. 开源协议与特性矩阵按公开事实保守填写（Vela `v0.8.3` 为 `AGPL-3.0-or-later` 核心 + `MIT` 协议胶水）。
+4. 开源协议与特性矩阵按公开事实保守填写（Vela `v0.8.4` 为 `AGPL-3.0-or-later` 核心 + `MIT` 协议胶水）。
 
 ## 离线测试与合成预览图导出
 

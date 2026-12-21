@@ -5,6 +5,29 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.4] - 2026-12-21
+
+> **Vela v0.8.4 正式版（build 45）：跨版本鼠标不跟手/回跳与四角死区彻底根治（协议能力门控向后兼容 `<=0.8.2`、单调 `input_echo_seq` 防旧回声拉回、向上取整虚拟桌面量化、PerMonitorV2 2D `SetCursorPos` 与真实 `WM_DISPLAYCHANGE` 订阅）· Windows 与 macOS 统一锁屏/登出/登录全生命周期架构（6 态无死锁 `DesktopState`、`PreLogon` 与 `UnlockSessionRequest/Response`、Windows 服务 `SendSAS` 修复与 `tscon` 合并、macOS Host 本机回环 RFB 解锁桥与锁屏 `CGVirtualDisplay` 自动回收、四端跨平台解锁栏与无闪烁 `SoftReconnect`）**
+
+### 核心更新（简体中文）
+
+- **跨版本鼠标回跳、边缘截断与多屏漂移彻底根治（#66）**
+  - **协议能力门控与跨版本兼容**：Windows 端按 `peer_supports_display_geometry_v2` 动态切换 `PointerDelta` 逻辑/物理坐标缩放（`dpi_percent / 100.0` vs 旧客户端 `capture_rect_px / encoded_size`），Android 端对旧版 Windows `<=0.8.2` 自动保持物理像素基准，彻底消除跨版本混用时的 `1.7x` 比例错配与漂移；新增 `android/app/build.gradle.kts` `checkNativeLibFreshness` 构建守卫防止打包陈旧 JNI `.so`。
+  - **单调 `input_echo_seq` 光标回声围栏**：Rust `vela-transport` 新增 `reconcile_reliable_cursor_with_datagram` 在 `0x06`/`0x16` 双通道上强制 `is_newer_u16_seq` 单调校验（`<45ms` 窗口与 `1500ms` 封顶）；Android `RemoteCursorOverlayView` 与 `InputCoalescer` 在滑动/点击全链路强制单调序列号围栏，旧回声仅缓存图标、绝不将光标拉回旧坐标。
+  - **Windows 指针坐标与显示事件根治**：将 `[0..=65535]` 虚拟桌面坐标量化修正为向上取整映射（消除 `3840 -> 3839` 右下角死区），2D 非拖拽移动采用 `PerMonitorV2` 精确 `SetCursorPos`、拖拽保留 `SendInput(ABSOLUTE|VIRTUALDESK)`，点击前执行 `>1px` 坐标锚定并统一出界重入策略；为 `--session-agent` 补齐隐藏顶层 `WS_POPUP` 窗口以可靠接收真实 `WM_DISPLAYCHANGE`。
+- **Windows 与 macOS 统一锁屏 / 登出 / 登录全生命周期架构（#66）**
+  - **协议 v2 契约与跨平台 `vela-rfb` C FFI**：向后兼容新增 `DesktopStateKind::PreLogon (5)`、`UnlockSessionRequest (64)` 与 `UnlockSessionResponse (65)`（所有密码缓冲均以 `Zeroizing` 擦除且严禁日志落盘）；将 `vela-rfb` 提升为跨平台 FFI 能力，供 macOS Host 直接复用于本机回环解锁。
+  - **Windows 6 态无死锁 Winlogon / RDP 切换**：引入 `PreLogon` 态、移除 `CredentialUIBroker.exe` 误判 UAC 与新增 `1.5s` `Transitioning` 看门狗；非交互态坚持 Primary-Only 采集并在解锁后自动恢复 VDD；修复 `GetDIBits` `HBITMAP` 解绑与鼠标合成、修复 `main.rs` 丢弃 `SendSAS (Ctrl+Alt+Del)` 请求、隔离 `WinlogonOnly` / `DefaultOnly` 输入围栏、在 `PreLogon` 下为唯一断开用户保留 `service-state.json` 读 ACE、新增 `280ms` `tscon` 抖动合并器并在退场前先释放 UDP `:47890`。
+  - **macOS Host 本机回环 RFB 解锁与睡眠/合盖自愈**：新增 `MacLoopbackRfbBridge`（Host 本机连 `127.0.0.1:5900` 经既有 QUIC 通道推送 `StillFrame (0x02)` 与 `UnlockSessionRequest/Response`，且解锁后保持暂停态回环保活避免漫游误重锁）与 `MacDesktopStateMachine`（6 态 + `IsSecureEventInputEnabled()` + `SecurityAgent`/`CoreAuthUI`）；锁屏瞬间硬冻结远程输入/剪贴板并销毁 `CGVirtualDisplay`（根治 L 型黑边死区），解锁后保持 `.transitioning` 直至首帧真实 IDR，补齐 `Hello` 主动唤醒、会话级锁屏防休眠、`NSWorkspace` 休眠/唤醒监听与 `SCStream` 有界自愈。
+  - **全端统一解锁栏与无闪烁 `SoftReconnect`**：Windows Viewer、macOS Viewer 与 Android 客户端全部升级至协议 v2，提供跨 Windows/macOS 统一内嵌解锁栏（支持 Windows `Ctrl+Alt+Del`、macOS 屏幕共享引导与 `SecurePrompt` 徽章），并在收到 `"session handoff"` / `"server shutdown (code 0)"` 时执行保留末帧与全屏态的快速指数退避重连（`200ms–6000ms`）。
+
+### Highlights (English)
+
+- **Root-Cause Cure for Cross-Version Mouse Jumping, Corner Dead-Zones & Display Drift (#66)**: Added capability-gated `PointerDelta` scaling on Windows (`peer_supports_display_geometry_v2`: `dpi_percent / 100.0` vs legacy `capture_rect_px / encoded_size`) and legacy `<=0.8.2` compatibility on Android (`checkNativeLibFreshness` Gradle guard prevents stale JNI `.so` packaging); enforced monotonic `input_echo_seq` fencing in both `vela-transport` (`0x06`/`0x16` cursor reconciliation) and Android `RemoteCursorOverlayView`/`InputCoalescer` so stale echoes never pull the cursor backward; fixed `[0..=65535]` virtual-desktop ceiling quantization (eliminating the `3840 -> 3839` corner undercut), switched 2D non-drag moves to `PerMonitorV2` `SetCursorPos` with `>1px` pre-click anchoring and unified off-display re-entry, and added a hidden top-level `WS_POPUP` window in `--session-agent` for real `WM_DISPLAYCHANGE` delivery.
+- **Unified Windows & macOS Lock / Pre-Logon / Unlock Lifecycle (#66)**: Added backward-compatible v2 protocol messages (`DesktopStateKind::PreLogon`, `UnlockSessionRequest`/`Response` with `Zeroizing` buffers and redacted logging) and promoted `vela-rfb` to cross-platform C FFI; hardened Windows into a 6-state deadlock-free Winlogon/RDP lifecycle (removing `CredentialUIBroker.exe` UAC false positives, `1.5s` `Transitioning` watchdog, Primary-Only non-interactive capture with VDD auto-restore, fixed `GetDIBits` `HBITMAP` deselection + cursor compositing, restored `SendSAS` `Ctrl+Alt+Del` handling, `WinlogonOnly`/`DefaultOnly` policy fencing, `PreLogon` sole-user `service-state.json` ACE, `280ms` WTS `tscon` coalescer, and early UDP `:47890` release); added macOS host-side `MacLoopbackRfbBridge` (`127.0.0.1:5900` -> QUIC `StillFrame` + unlock over single QUIC port with post-unlock paused keepalive), `MacDesktopStateMachine`, locked input/clipboard freeze, mid-session `CGVirtualDisplay` teardown, post-unlock IDR fencing, `wakeDisplayNatively()` on `Hello`, and `NSWorkspace`/`SCStream` recovery; and unified the Windows, macOS, and Android viewers with cross-OS inline unlock bars (`Ctrl+Alt+Del`, `SecurePrompt`) and frame-preserving fast `SoftReconnect` (`200ms–6000ms`) on session handoff.
+
+---
+
 ## [0.8.3] - 2026-12-21
 
 > **Vela v0.8.3 正式版（build 44）：根治 Windows P0 鼠标跳动与失灵并全面优化公网游戏串流（双模式相对/桌面指针、零队头阻塞 `0x15` 累计 `PointerDelta`、Android 逻辑坐标几何协商 `DisplayGeometryV2`、纯 Rust 公网 Opus 音频省 94% 带宽、抖动免疫 GCC/Pacer/IDR 保护与 NDK `AdaptivePlayoutPacer`）· Windows 免 UAC 自治系统服务与便携版无感自升级 · macOS 空闲自动原位更新策略与设置开关**
