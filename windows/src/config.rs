@@ -40,8 +40,9 @@ pub fn is_valid_windows_sid(sid: &str) -> bool {
 ///
 /// Always grants `SYSTEM` + `Administrators` full control and blocks inherited `BU` (Built-in Users)
 /// read access so other local users on a multi-user Windows host cannot read `pairing_token`.
-/// When an active interactive user SID is present, grants read-only (`FR`) solely to that SID so
-/// the logged-in user's companion GUI can display live pairing & connection state.
+/// When an interactive user SID is present (active or sole disconnected console/RDP user), grants
+/// read-only (`FR`) solely to that SID so the user's companion GUI can display live state without
+/// `Permission denied` across RDP/PreLogon session transitions.
 pub fn service_state_sddl(interactive_user_sid: Option<&str>) -> String {
     match interactive_user_sid.map(str::trim) {
         Some(sid) if is_valid_windows_sid(sid) => {
@@ -49,6 +50,38 @@ pub fn service_state_sddl(interactive_user_sid: Option<&str>) -> String {
         }
         _ => "D:P(A;;FA;;;SY)(A;;FA;;;BA)".to_string(),
     }
+}
+
+/// Resolves which user SID should receive read-only `(A;;FR;;;{sid})` access on
+/// `service-state.json` and `service-instance.json`:
+/// - Prefers the currently active logged-in interactive user SID (`active_sid`).
+/// - When the active console session is at `PreLogon` (`active_sid == None`, e.g. Session 2 right
+///   after RDP disconnect), preserves read access strictly for the **sole unique** valid
+///   `WTSDisconnected` interactive user SID until a different user logs in (or logs off).
+/// - Fails closed (`None`, SY+BA only) whenever zero or multiple distinct users are disconnected.
+pub fn resolve_service_state_reader_sid(
+    active_sid: Option<&str>,
+    disconnected_sids: &[String],
+) -> Option<String> {
+    if let Some(sid) = active_sid
+        .map(str::trim)
+        .filter(|s| is_valid_windows_sid(s))
+    {
+        return Some(sid.to_string());
+    }
+    let mut unique_valid: Option<&str> = None;
+    for raw in disconnected_sids {
+        let sid = raw.trim();
+        if !is_valid_windows_sid(sid) {
+            continue;
+        }
+        match unique_valid {
+            None => unique_valid = Some(sid),
+            Some(existing) if existing == sid => {}
+            Some(_) => return None,
+        }
+    }
+    unique_valid.map(ToString::to_string)
 }
 
 /// Builds a protected Windows SDDL (`D:P`) for `--session-agent` security command events
@@ -457,6 +490,8 @@ pub fn should_skip_program_data_root_child_dacl(name: &str) -> bool {
         || lower.starts_with(".update-pending.json.")
         || lower == "service-state.json"
         || lower.starts_with(".service-state.json.")
+        || lower == "service-instance.json"
+        || lower.starts_with(".service-instance.json.")
 }
 
 /// Creates `%ProgramData%\Vela` (if absent), verifies no reparse points or untrusted pre-planted
@@ -1114,8 +1149,8 @@ pub fn write_service_state(state: &ServiceRuntimeState) -> Result<()> {
     #[cfg(windows)]
     if crate::service::is_running_as_system() {
         let _ = ensure_program_data_hardened();
-        let active_sid = windows_security::active_interactive_user_sid();
-        let sddl = service_state_sddl(active_sid.as_deref());
+        let reader_sid = windows_security::effective_service_state_reader_sid();
+        let sddl = service_state_sddl(reader_sid.as_deref());
         let json = serde_json::to_string_pretty(state)
             .context("failed to serialize ServiceRuntimeState")?;
         let path = service_state_path();
@@ -1134,8 +1169,8 @@ pub fn write_service_instance_marker(marker: &ServiceInstanceMarker) -> Result<(
     #[cfg(windows)]
     if crate::service::is_running_as_system() {
         let _ = ensure_program_data_hardened();
-        let active_sid = windows_security::active_interactive_user_sid();
-        let sddl = service_state_sddl(active_sid.as_deref());
+        let reader_sid = windows_security::effective_service_state_reader_sid();
+        let sddl = service_state_sddl(reader_sid.as_deref());
         let json = serde_json::to_string_pretty(marker)
             .context("failed to serialize ServiceInstanceMarker")?;
         let path = service_instance_marker_path();
@@ -1291,7 +1326,8 @@ mod windows_security {
     };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::RemoteDesktop::{
-        ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+        ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSDisconnected,
+        WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
     };
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
@@ -1661,12 +1697,12 @@ mod windows_security {
         resolve_known_folder(&FOLDERID_Downloads, None)
     }
 
-    /// Resolves the string SID (`S-1-5-21-...`) of the currently logged-in interactive desktop
-    /// session user via `WTSQueryUserToken` + `GetTokenInformation(TokenUser)`.
-    pub fn active_interactive_user_sid() -> Option<String> {
-        let sid = active_interactive_session_id()?;
+    fn sid_string_for_session_win32(session_id: u32) -> Option<String> {
+        if session_id == 0 || session_id == 0xFFFF_FFFF {
+            return None;
+        }
         let mut user_token = HANDLE::default();
-        unsafe { WTSQueryUserToken(sid, &mut user_token) }.ok()?;
+        unsafe { WTSQueryUserToken(session_id, &mut user_token) }.ok()?;
         let token_guard = HandleGuard(user_token);
 
         let mut needed: u32 = 0;
@@ -1691,6 +1727,61 @@ mod windows_security {
         let _sid_guard = LocalFreeGuard(HLOCAL(sid_pwstr.0.cast()));
         let sid_str = unsafe { sid_pwstr.to_string() }.ok()?;
         super::is_valid_windows_sid(&sid_str).then_some(sid_str)
+    }
+
+    /// Resolves the string SID (`S-1-5-21-...`) of the currently logged-in interactive desktop
+    /// session user via `WTSQueryUserToken` + `GetTokenInformation(TokenUser)`.
+    pub fn active_interactive_user_sid() -> Option<String> {
+        let sid = active_interactive_session_id()?;
+        sid_string_for_session_win32(sid)
+    }
+
+    fn disconnected_interactive_user_sids() -> Vec<String> {
+        let mut sessions_ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let mut sids = Vec::new();
+        if unsafe {
+            WTSEnumerateSessionsW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                0,
+                1,
+                &mut sessions_ptr,
+                &mut count,
+            )
+        }
+        .is_ok()
+        {
+            if !sessions_ptr.is_null() && count > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(sessions_ptr, count as usize) };
+                for entry in slice {
+                    if entry.SessionId != 0
+                        && entry.SessionId != 0xFFFF_FFFF
+                        && entry.State == WTSDisconnected
+                        && let Some(sid_str) = sid_string_for_session_win32(entry.SessionId)
+                    {
+                        sids.push(sid_str);
+                    }
+                }
+            }
+            if !sessions_ptr.is_null() {
+                unsafe {
+                    WTSFreeMemory(sessions_ptr as *mut c_void);
+                }
+            }
+        }
+        sids
+    }
+
+    /// Resolves the effective user SID allowed to read `service-state.json` and
+    /// `service-instance.json`, preserving read ACE `(A;;FR;;;{sid})` for the sole disconnected
+    /// interactive user when the active console session is at `PreLogon`.
+    pub fn effective_service_state_reader_sid() -> Option<String> {
+        let active = active_interactive_user_sid();
+        if active.is_some() {
+            return active;
+        }
+        let disconnected = disconnected_interactive_user_sids();
+        super::resolve_service_state_reader_sid(None, &disconnected)
     }
 }
 
@@ -2128,6 +2219,31 @@ mod tests {
         assert!(!is_valid_windows_sid("BU"));
         assert!(!is_valid_windows_sid("S-1-"));
         assert!(is_valid_windows_sid(user_sid));
+
+        // PreLogon sole-disconnected-user ACL preservation:
+        let other_sid = "S-1-5-21-3623811015-3361044348-30300820-1014";
+        // Active user always wins over disconnected user.
+        assert_eq!(
+            resolve_service_state_reader_sid(Some(other_sid), &[user_sid.to_string()]),
+            Some(other_sid.to_string())
+        );
+        // Active=None (Session 2 PreLogon) + single disconnected user -> preserves user_sid read ACE!
+        assert_eq!(
+            resolve_service_state_reader_sid(None, &[user_sid.to_string()]),
+            Some(user_sid.to_string())
+        );
+        // Duplicate disconnected sessions of the SAME user still preserve that user's SID.
+        assert_eq!(
+            resolve_service_state_reader_sid(None, &[user_sid.to_string(), user_sid.to_string()]),
+            Some(user_sid.to_string())
+        );
+        // Multiple DISTINCT disconnected users fail closed to None (SY+BA only).
+        assert_eq!(
+            resolve_service_state_reader_sid(None, &[user_sid.to_string(), other_sid.to_string()]),
+            None
+        );
+        // Zero disconnected users (after logoff / clean boot) -> None (SY+BA only).
+        assert_eq!(resolve_service_state_reader_sid(None, &[]), None);
     }
 
     #[test]
@@ -2261,6 +2377,9 @@ mod tests {
         ));
         assert!(should_skip_program_data_root_child_dacl(
             "SERVICE-STATE.JSON"
+        ));
+        assert!(should_skip_program_data_root_child_dacl(
+            "service-instance.json"
         ));
         let staged_name = generate_hardened_temp_path(Path::new("service-state.json"))
             .file_name()

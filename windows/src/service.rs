@@ -673,6 +673,40 @@ impl Drop for CaptureThreadPriorityGuard {
     }
 }
 
+/// Coalescing settle window (`280ms`) for rapid WTS session-change bursts (`tscon` `type=2,4,1,7,8`)
+/// so transient console detaches settle back onto the running session without killing `--session-agent`.
+pub const WTS_SESSION_CHANGE_COALESCE_WINDOW: std::time::Duration =
+    std::time::Duration::from_millis(280);
+
+/// Hard upper bound (`600ms`) on total WTS burst coalescing wait so continuous events cannot starve handoffs.
+pub const WTS_SESSION_CHANGE_COALESCE_MAX_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(600);
+
+/// Per-session rapid-respawn window (`2s`) used to detect tight crash loops in the *same* WTS session.
+pub const SESSION_CRASH_THROTTLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Backoff delay (`1,500ms`) applied ONLY when the *same* WTS session respawns within [`SESSION_CRASH_THROTTLE_WINDOW`].
+pub const SESSION_CRASH_THROTTLE_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(1_500);
+
+/// Returns `true` strictly when `target_session_id` matches the previous spawned session ID AND
+/// elapsed time since `prev_spawn_at` is under `min_interval`.
+///
+/// Cross-session handoffs (e.g. `Session 2 PreLogon -> Session 1 Interactive` after login or `tscon`)
+/// NEVER suffer the `1,500ms` crash-throttle sleep!
+pub fn should_throttle_session_respawn(
+    last_spawn: Option<(u32, std::time::Instant)>,
+    target_session_id: u32,
+    now: std::time::Instant,
+    min_interval: std::time::Duration,
+) -> bool {
+    matches!(
+        last_spawn,
+        Some((prev_sid, prev_at))
+            if prev_sid == target_session_id && now.saturating_duration_since(prev_at) < min_interval
+    )
+}
+
 /// Connects to the Windows Service Control Manager via `StartServiceCtrlDispatcherW` and runs
 /// the `VelaHostService` Session 0 supervisor loop until stopped.
 pub fn run_windows_service() -> Result<()> {
@@ -690,14 +724,16 @@ pub fn run_windows_service() -> Result<()> {
 mod windows_impl {
     use super::{
         COMPLETE_SERVICE_UPDATE_FLAG, SERVICE_TRIGGER_UPDATE_EVENT_NAME,
-        SESSION_AGENT_GRACEFUL_SHUTDOWN_MS, SOFTWARE_SAS_GENERATION_ALL,
-        SOFTWARE_SAS_POLICY_SUBKEY, SOFTWARE_SAS_POLICY_VALUE, SecurityEventAclTracker,
-        ServiceSessionDecision, VELA_FIREWALL_RULE_NAME, VELA_SERVICE_APP_FIREWALL_RULE_NAME,
-        VELA_SERVICE_DESCRIPTION, VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME, WtsSessionCandidate,
-        build_firewall_netsh_args, build_service_command_line,
-        build_service_program_firewall_netsh_args, build_session_agent_command_line,
-        decide_service_session_action, is_safe_service_binary_path,
-        select_target_interactive_session, session_agent_stop_event_name, staged_service_dir,
+        SESSION_AGENT_GRACEFUL_SHUTDOWN_MS, SESSION_CRASH_THROTTLE_DELAY,
+        SESSION_CRASH_THROTTLE_WINDOW, SOFTWARE_SAS_GENERATION_ALL, SOFTWARE_SAS_POLICY_SUBKEY,
+        SOFTWARE_SAS_POLICY_VALUE, SecurityEventAclTracker, ServiceSessionDecision,
+        VELA_FIREWALL_RULE_NAME, VELA_SERVICE_APP_FIREWALL_RULE_NAME, VELA_SERVICE_DESCRIPTION,
+        VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME, WTS_SESSION_CHANGE_COALESCE_MAX_WAIT,
+        WTS_SESSION_CHANGE_COALESCE_WINDOW, WtsSessionCandidate, build_firewall_netsh_args,
+        build_service_command_line, build_service_program_firewall_netsh_args,
+        build_session_agent_command_line, decide_service_session_action,
+        is_safe_service_binary_path, select_target_interactive_session,
+        session_agent_stop_event_name, should_throttle_session_respawn, staged_service_dir,
         staged_service_exe_path, system32_executable_path,
     };
     use crate::{auto_update, config, updater};
@@ -755,13 +791,23 @@ mod windows_impl {
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
         PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, ResetEvent, STARTUPINFOW, SetEvent,
         SetPriorityClass, SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-        TerminateProcess, WaitForSingleObject,
+        TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
     };
     use windows::core::{HRESULT, PCWSTR, PWSTR};
 
     static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
     static SESSION_CHANGE_SIGNALED: AtomicBool = AtomicBool::new(false);
     static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
+    static SERVICE_SUPERVISOR_WAKE_EVENT_RAW: AtomicIsize = AtomicIsize::new(0);
+
+    fn signal_supervisor_wake_event() {
+        let raw = SERVICE_SUPERVISOR_WAKE_EVENT_RAW.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = SetEvent(HANDLE(raw as *mut c_void));
+            }
+        }
+    }
 
     struct HandleGuard(HANDLE);
 
@@ -1555,6 +1601,7 @@ mod windows_impl {
         match control {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
                 SERVICE_STOP_REQUESTED.store(true, Ordering::SeqCst);
+                signal_supervisor_wake_event();
                 let raw = SERVICE_STATUS_HANDLE_RAW.load(Ordering::SeqCst);
                 let handle = SERVICE_STATUS_HANDLE(raw as *mut c_void);
                 report_service_status(handle, SERVICE_STOP_PENDING, NO_ERROR.0, 4000);
@@ -1562,6 +1609,7 @@ mod windows_impl {
             }
             SERVICE_CONTROL_SESSIONCHANGE => {
                 SESSION_CHANGE_SIGNALED.store(true, Ordering::SeqCst);
+                signal_supervisor_wake_event();
                 info!("SCM session change event received (type={event_type})");
                 NO_ERROR.0
             }
@@ -2329,16 +2377,64 @@ mod windows_impl {
         )
     }
 
+    fn wait_on_supervisor_wake(timeout_ms: u32) {
+        let wake_raw = SERVICE_SUPERVISOR_WAKE_EVENT_RAW.load(Ordering::Acquire);
+        if wake_raw != 0 {
+            let wake_h = HANDLE(wake_raw as *mut c_void);
+            let _ = unsafe { WaitForSingleObject(wake_h, timeout_ms) };
+        } else {
+            std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+        }
+    }
+
+    fn wait_for_child_or_supervisor_wake(child_handle: HANDLE, timeout_ms: u32) {
+        let wake_raw = SERVICE_SUPERVISOR_WAKE_EVENT_RAW.load(Ordering::Acquire);
+        if wake_raw != 0 {
+            let handles = [child_handle, HANDLE(wake_raw as *mut c_void)];
+            let _ = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
+        } else {
+            let _ = unsafe { WaitForSingleObject(child_handle, timeout_ms) };
+        }
+    }
+
     fn sleep_interruptible(duration: Duration) {
-        let step = Duration::from_millis(100);
-        let mut waited = Duration::ZERO;
-        while waited < duration
-            && !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst)
-            && !SESSION_CHANGE_SIGNALED.swap(false, Ordering::SeqCst)
+        let deadline = Instant::now() + duration;
+        while !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst)
+            && !SESSION_CHANGE_SIGNALED.load(Ordering::SeqCst)
         {
-            let slice = (duration - waited).min(step);
-            std::thread::sleep(slice);
-            waited += slice;
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let slice_ms = (deadline - now).as_millis().min(500) as u32;
+            wait_on_supervisor_wake(slice_ms.max(1));
+        }
+    }
+
+    /// Coalesces rapid WTS session-change bursts (`tscon` `type=2,4,1,7,8`) over a `280ms` quiet
+    /// window (capped at `600ms` total) while `child_handle` remains alive so transient console
+    /// detaches that settle back onto `running_sid` keep `--session-agent` running with 0ms drop.
+    fn coalesce_wts_session_change_burst(child_handle: HANDLE) {
+        let burst_started = Instant::now();
+        let mut quiet_deadline = burst_started + WTS_SESSION_CHANGE_COALESCE_WINDOW;
+        let hard_deadline = burst_started + WTS_SESSION_CHANGE_COALESCE_MAX_WAIT;
+        loop {
+            if SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
+                break;
+            }
+            if unsafe { WaitForSingleObject(child_handle, 0) } != WAIT_TIMEOUT {
+                break;
+            }
+            let now = Instant::now();
+            let effective_deadline = quiet_deadline.min(hard_deadline);
+            if now >= effective_deadline {
+                break;
+            }
+            let wait_ms = (effective_deadline - now).as_millis().clamp(1, 280) as u32;
+            wait_for_child_or_supervisor_wake(child_handle, wait_ms);
+            if SESSION_CHANGE_SIGNALED.swap(false, Ordering::SeqCst) {
+                quiet_deadline = Instant::now() + WTS_SESSION_CHANGE_COALESCE_WINDOW;
+            }
         }
     }
 
@@ -2466,8 +2562,17 @@ mod windows_impl {
                 .ok()
         };
 
+        let supervisor_wake_guard = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+            .ok()
+            .map(HandleGuard);
+        let supervisor_wake_raw = supervisor_wake_guard
+            .as_ref()
+            .map(|g| g.0.0 as isize)
+            .unwrap_or(0);
+        SERVICE_SUPERVISOR_WAKE_EVENT_RAW.store(supervisor_wake_raw, Ordering::Release);
+
         let mut running_child: Option<(u32, HandleGuard, HandleGuard)> = None;
-        let mut last_spawn_at: Option<Instant> = None;
+        let mut last_spawn_by_session: Option<(u32, Instant)> = None;
 
         loop {
             if let Some(ref trig) = trigger_event_guard {
@@ -2504,6 +2609,15 @@ mod windows_impl {
                 }
             }
 
+            let session_change_arrived = SESSION_CHANGE_SIGNALED.swap(false, Ordering::SeqCst);
+            if session_change_arrived
+                && !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst)
+                && let Some((_, ref child_guard, _)) = running_child
+                && unsafe { WaitForSingleObject(child_guard.0, 0) } == WAIT_TIMEOUT
+            {
+                coalesce_wts_session_change_burst(child_guard.0);
+            }
+
             let stop_requested = SERVICE_STOP_REQUESTED.load(Ordering::SeqCst);
             let active_session = query_active_interactive_session();
             let (running_sid, agent_alive) = match running_child.as_ref() {
@@ -2533,7 +2647,7 @@ mod windows_impl {
                 }
                 ServiceSessionDecision::KeepRunning { .. } => {
                     if let Some((_, guard, _)) = running_child.as_ref() {
-                        let _ = unsafe { WaitForSingleObject(guard.0, 500) };
+                        wait_for_child_or_supervisor_wake(guard.0, 500);
                     } else {
                         sleep_interruptible(Duration::from_millis(500));
                     }
@@ -2545,16 +2659,20 @@ mod windows_impl {
                     if terminate_existing || !agent_alive {
                         terminate_child(&mut running_child);
                     }
-                    // Prevent tight crash-respawn loops if the child exits immediately.
-                    if let Some(prev) = last_spawn_at
-                        && prev.elapsed() < Duration::from_secs(2)
-                    {
-                        sleep_interruptible(Duration::from_millis(1500));
+                    // Prevent tight crash-respawn loops ONLY within the same session; never penalize
+                    // legitimate Session 2 -> Session 1 login / tscon handoffs with 1,500ms sleep!
+                    if should_throttle_session_respawn(
+                        last_spawn_by_session,
+                        session_id,
+                        Instant::now(),
+                        SESSION_CRASH_THROTTLE_WINDOW,
+                    ) {
+                        sleep_interruptible(SESSION_CRASH_THROTTLE_DELAY);
                         if SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
                             break;
                         }
                     }
-                    last_spawn_at = Some(Instant::now());
+                    last_spawn_by_session = Some((session_id, Instant::now()));
                     match spawn_system_session_agent(&exe_path, session_id) {
                         Ok((guard, stop_evt, agent_pid)) => {
                             running_child = Some((session_id, guard, stop_evt));
@@ -2563,12 +2681,15 @@ mod windows_impl {
                         Err(err) => {
                             error!("Failed to launch session agent in session {session_id}: {err}");
                             write_marker(Some(session_id), None);
-                            sleep_interruptible(Duration::from_millis(1500));
+                            sleep_interruptible(SESSION_CRASH_THROTTLE_DELAY);
                         }
                     }
                 }
             }
         }
+
+        SERVICE_SUPERVISOR_WAKE_EVENT_RAW.store(0, Ordering::Release);
+        drop(supervisor_wake_guard);
 
         updater_stop.store(true, Ordering::SeqCst);
         if let Some(ref trig) = trigger_event_guard {
@@ -2830,6 +2951,43 @@ mod tests {
         assert_eq!(
             decide_service_session_action(true, Some(1), Some(1), true),
             ServiceSessionDecision::Stop
+        );
+    }
+
+    #[test]
+    fn per_session_crash_backoff_never_throttles_cross_session_handoffs() {
+        let t0 = std::time::Instant::now();
+        // Same session crashing within 2s MUST throttle.
+        assert!(should_throttle_session_respawn(
+            Some((1, t0)),
+            1,
+            t0 + std::time::Duration::from_millis(400),
+            SESSION_CRASH_THROTTLE_WINDOW,
+        ));
+        // Same session after 2s window expires MUST NOT throttle.
+        assert!(!should_throttle_session_respawn(
+            Some((1, t0)),
+            1,
+            t0 + std::time::Duration::from_millis(2_100),
+            SESSION_CRASH_THROTTLE_WINDOW,
+        ));
+        // Session 2 (PreLogon) -> Session 1 (Interactive user login / tscon) within 100ms MUST NOT throttle!
+        assert!(!should_throttle_session_respawn(
+            Some((2, t0)),
+            1,
+            t0 + std::time::Duration::from_millis(100),
+            SESSION_CRASH_THROTTLE_WINDOW,
+        ));
+        // Cold boot (`None`) never throttles.
+        assert!(!should_throttle_session_respawn(
+            None,
+            1,
+            t0,
+            SESSION_CRASH_THROTTLE_WINDOW,
+        ));
+        assert_eq!(
+            WTS_SESSION_CHANGE_COALESCE_WINDOW,
+            std::time::Duration::from_millis(280)
         );
     }
 

@@ -5,9 +5,9 @@
 use super::HostPlatform;
 use crate::input::{
     STYLUS_FLAG_CONTACT, STYLUS_FLAG_HOVER, apply_clamped_delta_in_monitor, is_point_in_monitor,
-    record_input_cum_recovered, record_input_focus_drop,
+    record_input_focus_drop,
 };
-use crate::lock_screen::{DesktopCoordinator, is_sas_key_chord};
+use crate::lock_screen::{DesktopCoordinator, DesktopState, DesktopSwitchPolicy, is_sas_key_chord};
 use crate::windows_mgr::interaction::FocusDecision;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -19,6 +19,7 @@ use vela_protocol::{
     POINTER_DELTA_FLAG_CUMULATIVE,
 };
 use vela_transport::{ClientPermissionTier, HostAuthManager, VelaSession};
+use zeroize::Zeroizing;
 
 pub use crate::input::Win32InputWorker;
 
@@ -173,12 +174,63 @@ impl SessionInputState {
         self.unlock_canceller.end_session();
     }
 
+    /// Launches a dedicated short-lived `"vela-win-unlock"` OS thread to type `secret` onto
+    /// `"Winlogon"` (`PreLogon | Locked`) with zeroizing memory hygiene and instant cancellation
+    /// on desktop transition or session teardown. Never logs `secret`.
+    pub(crate) fn spawn_winlogon_unlock_attempt(
+        &self,
+        secret: Zeroizing<String>,
+        wake_curtain_first: bool,
+        auto_submit: bool,
+        force_replace_active: bool,
+        platform: &Arc<dyn HostPlatform>,
+        last_remote_input_ms: &AtomicU64,
+    ) -> std::result::Result<(), &'static str> {
+        let now_ms = elapsed_ms(self.session_start).max(1);
+        last_remote_input_ms.store(now_ms, Ordering::Relaxed);
+        if !force_replace_active && self.unlock_typing_active.swap(true, Ordering::SeqCst) {
+            return Err("UNLOCK_ALREADY_IN_PROGRESS");
+        }
+        if force_replace_active {
+            self.unlock_typing_active.store(true, Ordering::SeqCst);
+        }
+        let Some(cancel_token) = self.unlock_canceller.begin_attempt() else {
+            self.unlock_typing_active.store(false, Ordering::SeqCst);
+            return Err("SESSION_CLOSED");
+        };
+        self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
+        let plat_u = Arc::clone(platform);
+        let typing_flag = Arc::clone(&self.unlock_typing_active);
+        let wake_ref = Arc::clone(&self.last_lock_wake_ms);
+        let start = self.session_start;
+        if std::thread::Builder::new()
+            .name("vela-win-unlock".to_string())
+            .spawn(move || {
+                let _reset_guard = ResetAtomicBoolOnDrop(typing_flag);
+                plat_u.inject_winlogon_unlock_text(
+                    secret.as_str(),
+                    wake_curtain_first,
+                    auto_submit,
+                    cancel_token,
+                );
+                wake_ref.store(elapsed_ms(start).max(1), Ordering::Relaxed);
+            })
+            .is_err()
+        {
+            self.unlock_typing_active.store(false, Ordering::SeqCst);
+            return Err("THREAD_SPAWN_FAILED");
+        }
+        Ok(())
+    }
+
     /// Handles one `ControlMessage::Input(event)` and returns `true` when auto-follow should be
     /// nudged after a short input debounce.
     ///
-    /// Enforces [`DesktopCoordinator`] isolation (freezing all normal input during `Locked`,
-    /// `SecurePrompt`, `AccessDenied`, `Transitioning`, and post-unlock `awaiting_interactive_keyframe`)
-    /// and stops input cleanly whenever the bound target display has disappeared.
+    /// Routes direct input via [`DesktopCoordinator::required_input_policy`] (`DefaultOnly` on
+    /// `Interactive` after 1st IDR; `WinlogonOnly` on `PreLogon | Locked` after 1st lock still
+    /// and `SecurePrompt` after 1st lock still + 250ms UAC guard; `None` on `Transitioning |
+    /// AccessDenied`), checks `SendSAS` BEFORE `required_input_policy`, bypasses `FocusArbitrator`
+    /// on `PreLogon | Locked`, and stops input cleanly whenever the bound display disappeared.
     pub(crate) async fn handle_input_event(
         &mut self,
         event: InputEvent,
@@ -188,8 +240,16 @@ impl SessionInputState {
         last_remote_input_ms: &AtomicU64,
     ) -> Result<bool> {
         let mut trigger_auto_follow = false;
-        let normal_input_allowed =
-            desktop_coordinator.allows_normal_input() && !platform.is_display_target_missing();
+        let desktop_state = desktop_coordinator.state();
+        let target_missing = platform.is_display_target_missing();
+        let input_policy = if target_missing {
+            None
+        } else {
+            desktop_coordinator.required_input_policy()
+        };
+        let normal_default_allowed = desktop_coordinator.allows_normal_input() && !target_missing;
+        let bypass_focus_borrow =
+            matches!(desktop_state, DesktopState::PreLogon | DesktopState::Locked);
         match event {
             InputEvent::PointerButton {
                 x_norm,
@@ -198,11 +258,13 @@ impl SessionInputState {
                 down: true,
                 use_current_pos,
             } => {
-                if !normal_input_allowed {
+                let Some(policy) = input_policy else {
                     return Ok(false);
-                }
+                };
                 let bounds = platform.target_monitor_bounds();
-                if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                if !bypass_focus_borrow
+                    && platform.check_focus_click(false) == FocusDecision::RequireBorrow
+                {
                     record_input_focus_drop();
                     self.suppressed_button_mask |= mouse_button_bit(button);
                     if button == MouseButton::Left {
@@ -240,13 +302,16 @@ impl SessionInputState {
                     last_remote_input_ms
                         .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
                     platform.record_remote_input();
-                    platform.inject_input(&InputEvent::PointerButton {
-                        x_norm,
-                        y_norm,
-                        button,
-                        down: true,
-                        use_current_pos,
-                    });
+                    platform.inject_input_with_policy(
+                        &InputEvent::PointerButton {
+                            x_norm,
+                            y_norm,
+                            button,
+                            down: true,
+                            use_current_pos,
+                        },
+                        policy,
+                    );
                 }
             }
             InputEvent::PointerButton {
@@ -262,43 +327,53 @@ impl SessionInputState {
                     if button == MouseButton::Left {
                         self.left_down_px = None;
                     }
-                } else if !normal_input_allowed {
-                    self.left_down_px = None;
-                    return Ok(false);
                 } else {
+                    let Some(policy) = input_policy else {
+                        self.left_down_px = None;
+                        return Ok(false);
+                    };
                     last_remote_input_ms
                         .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
                     platform.record_remote_input();
-                    platform.inject_input(&InputEvent::PointerButton {
-                        x_norm,
-                        y_norm,
-                        button,
-                        down: false,
-                        use_current_pos,
-                    });
+                    platform.inject_input_with_policy(
+                        &InputEvent::PointerButton {
+                            x_norm,
+                            y_norm,
+                            button,
+                            down: false,
+                            use_current_pos,
+                        },
+                        policy,
+                    );
                     let mut allow_auto_follow = true;
                     if button == MouseButton::Left
                         && let Some(down_px) = self.left_down_px.take()
                     {
-                        let bounds = platform.target_monitor_bounds();
-                        let up_px = if use_current_pos {
-                            match platform.current_cursor_screen_pos() {
-                                Some(pos) if is_point_in_monitor(pos, bounds) => pos,
-                                Some(_) => apply_clamped_delta_in_monitor(None, 0.0, 0.0, bounds),
-                                None => norm_to_screen_px(x_norm, y_norm, bounds),
+                        if normal_default_allowed {
+                            let bounds = platform.target_monitor_bounds();
+                            let up_px = if use_current_pos {
+                                match platform.current_cursor_screen_pos() {
+                                    Some(pos) if is_point_in_monitor(pos, bounds) => pos,
+                                    Some(_) => {
+                                        apply_clamped_delta_in_monitor(None, 0.0, 0.0, bounds)
+                                    }
+                                    None => norm_to_screen_px(x_norm, y_norm, bounds),
+                                }
+                            } else {
+                                norm_to_screen_px(x_norm, y_norm, bounds)
+                            };
+                            if is_non_drag_click(down_px, up_px) {
+                                platform.probe_editable_focus_after_click(up_px.0, up_px.1, bounds);
+                            } else {
+                                // Drag gestures (e.g. intentionally dragging a window onto the physical
+                                // monitor) must not trigger auto-follow pull-back.
+                                allow_auto_follow = false;
                             }
                         } else {
-                            norm_to_screen_px(x_norm, y_norm, bounds)
-                        };
-                        if is_non_drag_click(down_px, up_px) {
-                            platform.probe_editable_focus_after_click(up_px.0, up_px.1, bounds);
-                        } else {
-                            // Drag gestures (e.g. intentionally dragging a window onto the physical
-                            // monitor) must not trigger auto-follow pull-back.
                             allow_auto_follow = false;
                         }
                     }
-                    if allow_auto_follow && desktop_coordinator.allows_normal_input() {
+                    if allow_auto_follow && normal_default_allowed {
                         trigger_auto_follow = true;
                     }
                 }
@@ -308,34 +383,39 @@ impl SessionInputState {
                 y_norm,
                 button,
             } => {
-                if !normal_input_allowed {
+                let Some(policy) = input_policy else {
                     return Ok(false);
-                }
+                };
                 self.suppressed_button_mask &= !mouse_button_bit(button);
                 self.left_down_px = None;
                 last_remote_input_ms
                     .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
                 platform.confirm_focus_borrow();
                 platform.record_remote_input();
-                platform.inject_input(&InputEvent::ConfirmFocusBorrow {
-                    x_norm,
-                    y_norm,
-                    button,
-                });
-                if button == MouseButton::Left {
-                    let bounds = platform.target_monitor_bounds();
-                    let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
-                    platform.probe_editable_focus_after_click(sx, sy, bounds);
-                }
-                if desktop_coordinator.allows_normal_input() {
+                platform.inject_input_with_policy(
+                    &InputEvent::ConfirmFocusBorrow {
+                        x_norm,
+                        y_norm,
+                        button,
+                    },
+                    policy,
+                );
+                if normal_default_allowed {
+                    if button == MouseButton::Left {
+                        let bounds = platform.target_monitor_bounds();
+                        let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
+                        platform.probe_editable_focus_after_click(sx, sy, bounds);
+                    }
                     trigger_auto_follow = true;
                 }
             }
             InputEvent::SemanticTap { x_norm, y_norm } => {
-                if !normal_input_allowed {
+                let Some(policy) = input_policy else {
                     return Ok(false);
-                }
-                if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                };
+                if !bypass_focus_borrow
+                    && platform.check_focus_click(false) == FocusDecision::RequireBorrow
+                {
                     record_input_focus_drop();
                     session
                         .send_control(&ControlMessage::FocusRequiredNotice {
@@ -348,11 +428,14 @@ impl SessionInputState {
                     last_remote_input_ms
                         .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
                     platform.record_remote_input();
-                    platform.inject_input(&InputEvent::SemanticTap { x_norm, y_norm });
-                    let bounds = platform.target_monitor_bounds();
-                    let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
-                    platform.probe_editable_focus_after_click(sx, sy, bounds);
-                    if desktop_coordinator.allows_normal_input() {
+                    platform.inject_input_with_policy(
+                        &InputEvent::SemanticTap { x_norm, y_norm },
+                        policy,
+                    );
+                    if normal_default_allowed {
+                        let bounds = platform.target_monitor_bounds();
+                        let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
+                        platform.probe_editable_focus_after_click(sx, sy, bounds);
                         trigger_auto_follow = true;
                     }
                 }
@@ -373,10 +456,23 @@ impl SessionInputState {
                     if !desktop_coordinator.allows_sas_chord() {
                         return Ok(false);
                     }
-                } else if !normal_input_allowed {
+                    let now_ms = elapsed_ms(self.session_start).max(1);
+                    if down {
+                        self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
+                    }
+                    last_remote_input_ms.store(now_ms, Ordering::Relaxed);
+                    platform.record_remote_input();
+                    platform.inject_input(&InputEvent::Key {
+                        mac_keycode,
+                        modifiers,
+                        down,
+                    });
                     return Ok(false);
                 }
-                if !sas {
+                let Some(policy) = input_policy else {
+                    return Ok(false);
+                };
+                if !bypass_focus_borrow {
                     if down {
                         if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
                             record_input_focus_drop();
@@ -404,19 +500,25 @@ impl SessionInputState {
                             return Ok(false);
                         }
                     }
+                } else if down {
+                    self.suppressed_keycodes.remove(&mac_keycode);
+                    self.active_keycodes.insert(mac_keycode);
+                } else {
+                    self.suppressed_keycodes.remove(&mac_keycode);
+                    self.active_keycodes.remove(&mac_keycode);
                 }
                 let now_ms = elapsed_ms(self.session_start).max(1);
-                if sas && down {
-                    self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
-                }
                 last_remote_input_ms.store(now_ms, Ordering::Relaxed);
                 platform.record_remote_input();
-                platform.inject_input(&InputEvent::Key {
-                    mac_keycode,
-                    modifiers,
-                    down,
-                });
-                if down && !sas && desktop_coordinator.allows_normal_input() {
+                platform.inject_input_with_policy(
+                    &InputEvent::Key {
+                        mac_keycode,
+                        modifiers,
+                        down,
+                    },
+                    policy,
+                );
+                if down && normal_default_allowed {
                     trigger_auto_follow = true;
                 }
             }
@@ -424,49 +526,34 @@ impl SessionInputState {
                 text,
                 bracketed_paste_if_multiline,
             } => {
-                if desktop_coordinator.state() == crate::lock_screen::DesktopState::Locked {
+                if matches!(desktop_state, DesktopState::PreLogon | DesktopState::Locked) {
                     if !desktop_coordinator.allows_winlogon_unlock_input() {
                         return Ok(false);
                     }
-                    let now_ms = elapsed_ms(self.session_start).max(1);
-                    last_remote_input_ms.store(now_ms, Ordering::Relaxed);
-                    if !text.is_empty() && !self.unlock_typing_active.swap(true, Ordering::SeqCst) {
-                        let Some(cancel_token) = self.unlock_canceller.begin_attempt() else {
-                            self.unlock_typing_active.store(false, Ordering::SeqCst);
-                            return Ok(false);
-                        };
+                    let secret = Zeroizing::new(text);
+                    if !secret.is_empty() {
+                        let now_ms = elapsed_ms(self.session_start).max(1);
                         let prev_wake = self.last_lock_wake_ms.load(Ordering::Relaxed);
                         let need_wake = should_wake_lock_curtain(prev_wake, now_ms);
-                        self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
-                        let plat_u = Arc::clone(platform);
-                        let typing_flag = Arc::clone(&self.unlock_typing_active);
-                        let wake_ref = Arc::clone(&self.last_lock_wake_ms);
-                        let start = self.session_start;
-                        // Run Winlogon unlock typing on a dedicated short-lived OS thread
-                        // (never Tokio's blocking pool) so SetThreadDesktop stays isolated,
-                        // bound to `cancel_token` for instant abort on unlock or disconnect.
-                        if std::thread::Builder::new()
-                            .name("vela-win-unlock".to_string())
-                            .spawn(move || {
-                                let _reset_guard = ResetAtomicBoolOnDrop(typing_flag);
-                                plat_u.inject_winlogon_unlock_text(
-                                    &text,
-                                    need_wake,
-                                    true,
-                                    cancel_token,
-                                );
-                                wake_ref.store(elapsed_ms(start).max(1), Ordering::Relaxed);
-                            })
-                            .is_err()
-                        {
-                            self.unlock_typing_active.store(false, Ordering::SeqCst);
-                        }
+                        let _ = self.spawn_winlogon_unlock_attempt(
+                            secret,
+                            need_wake,
+                            true,
+                            false,
+                            platform,
+                            last_remote_input_ms,
+                        );
                     }
                 } else {
-                    if !normal_input_allowed || text.is_empty() {
+                    let Some(policy) = input_policy else {
+                        return Ok(false);
+                    };
+                    if text.is_empty() {
                         return Ok(false);
                     }
-                    if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                    if !bypass_focus_borrow
+                        && platform.check_focus_click(false) == FocusDecision::RequireBorrow
+                    {
                         record_input_focus_drop();
                         session
                             .send_control(&ControlMessage::FocusRequiredNotice {
@@ -482,20 +569,24 @@ impl SessionInputState {
                     let now_ms = elapsed_ms(self.session_start).max(1);
                     last_remote_input_ms.store(now_ms, Ordering::Relaxed);
                     platform.record_remote_input();
-                    platform.inject_input(&InputEvent::TextCommit {
-                        text,
-                        bracketed_paste_if_multiline,
-                    });
+                    platform.inject_input_with_policy(
+                        &InputEvent::TextCommit {
+                            text,
+                            bracketed_paste_if_multiline: bracketed_paste_if_multiline
+                                && policy == DesktopSwitchPolicy::DefaultOnly,
+                        },
+                        policy,
+                    );
                 }
             }
             other => {
-                if !normal_input_allowed {
+                let Some(policy) = input_policy else {
                     return Ok(false);
-                }
+                };
                 last_remote_input_ms
                     .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
                 platform.record_remote_input();
-                platform.inject_input(&other);
+                platform.inject_input_with_policy(&other, policy);
             }
         }
         Ok(trigger_auto_follow)
@@ -695,9 +786,13 @@ impl PointerDeltaCumState {
 }
 
 /// Spawns the dedicated binary `FastInputPacket` (`0x05`) receiver task for one `VelaSession`.
-/// Suppresses ALL fast input (pointer, scroll, stylus, AND virtual gamepad) whenever
-/// [`DesktopCoordinator`] freezes input (`Locked`, `SecurePrompt`, `AccessDenied`, `Transitioning`,
-/// or awaiting post-unlock real keyframe) or when the target display has disappeared.
+///
+/// Cumulative `0x15` `PointerDelta` gap recovery is already performed authoritatively inside
+/// `VelaSession::recv_fast_input()`, so zero duplicate `PointerDeltaCumState` runs here.
+/// Routes fast pointer/scroll/stylus input through [`DesktopCoordinator::required_input_policy`]
+/// (`DefaultOnly` on `Interactive`, `WinlogonOnly` on `PreLogon | Locked | SecurePrompt` once
+/// unfrozen, and blocked on `Transitioning | AccessDenied`), bypasses `FocusArbitrator` on
+/// `PreLogon | Locked`, and restricts virtual gamepads strictly to `Interactive`.
 pub(crate) fn spawn_fast_input_task(
     session: Arc<VelaSession>,
     platform: Arc<dyn HostPlatform>,
@@ -708,50 +803,54 @@ pub(crate) fn spawn_fast_input_task(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stylus_gate = FastInputStylusGate::new();
-        let mut cum_delta = PointerDeltaCumState::new();
         while let Ok(pkt) = session.recv_fast_input().await {
             if let Some(ref auth) = host_auth
                 && let Some(peer_id) = session.peer_auth_id()
                 && auth.permission_tier(peer_id) == ClientPermissionTier::ObserveOnly
             {
-                if matches!(pkt.op_kind(), Ok(FastInputOp::PointerDelta)) {
-                    cum_delta.discard_packet(&pkt);
-                }
                 continue;
             }
+            let target_missing = platform.is_display_target_missing();
             let is_gamepad = matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState));
-            let isolated_or_frozen =
-                !desktop_coordinator.allows_normal_input() || platform.is_display_target_missing();
-            let decision = if isolated_or_frozen || is_gamepad {
+            if is_gamepad {
+                if !desktop_coordinator.allows_normal_input() || target_missing {
+                    let _ = stylus_gate.should_forward(&pkt, true, FocusDecision::Allow);
+                    continue;
+                }
+                last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
+                platform.record_remote_input();
+                platform.inject_fast_input_with_policy(&pkt, DesktopSwitchPolicy::DefaultOnly);
+                continue;
+            }
+            let input_policy = if target_missing {
+                None
+            } else {
+                desktop_coordinator.required_input_policy()
+            };
+            let Some(policy) = input_policy else {
+                let _ = stylus_gate.should_forward(&pkt, true, FocusDecision::Allow);
+                continue;
+            };
+            let bypass_focus = matches!(
+                desktop_coordinator.state(),
+                DesktopState::PreLogon | DesktopState::Locked
+            );
+            let decision = if bypass_focus {
                 FocusDecision::Allow
             } else {
                 platform.check_focus_click(false)
             };
-            if !stylus_gate.should_forward(&pkt, isolated_or_frozen, decision) {
-                if matches!(pkt.op_kind(), Ok(FastInputOp::PointerDelta)) {
-                    cum_delta.discard_packet(&pkt);
-                }
-                if decision == FocusDecision::RequireBorrow && !isolated_or_frozen {
+            if !stylus_gate.should_forward(&pkt, false, decision) {
+                if decision == FocusDecision::RequireBorrow {
                     record_input_focus_drop();
                 }
                 continue;
             }
-            let pkt = if matches!(pkt.op_kind(), Ok(FastInputOp::PointerDelta)) {
-                let Some((resolved, recovered)) = cum_delta.resolve(&pkt) else {
-                    continue;
-                };
-                if recovered > 0 {
-                    record_input_cum_recovered(recovered);
-                }
-                resolved
-            } else {
-                pkt
-            };
             if decision != FocusDecision::RequireBorrow {
                 last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
             }
             platform.record_remote_input();
-            platform.inject_fast_input(&pkt);
+            platform.inject_fast_input_with_policy(&pkt, policy);
         }
     })
 }

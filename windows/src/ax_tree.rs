@@ -120,7 +120,8 @@ pub fn control_request_id(msg: &ControlMessage) -> u32 {
         | ControlMessage::AxTreeRequest { request_id, .. }
         | ControlMessage::AxActionRequest { request_id, .. }
         | ControlMessage::WindowLocationsRequest { request_id, .. }
-        | ControlMessage::MoveWindowToDisplay { request_id, .. } => *request_id,
+        | ControlMessage::MoveWindowToDisplay { request_id, .. }
+        | ControlMessage::UnlockSessionRequest { request_id, .. } => *request_id,
         _ => 0,
     }
 }
@@ -146,6 +147,7 @@ pub fn check_permission_tier(
             | ControlMessage::WindowLocationsRequest { .. }
             | ControlMessage::VideoStreamControl { .. }
             | ControlMessage::ClientCapabilities { .. }
+            | ControlMessage::ProtocolExtensionCapabilities { .. }
             | ControlMessage::RtcMediaCapabilities { .. }
             | ControlMessage::RequestKeyframe
             | ControlMessage::Ping { .. }

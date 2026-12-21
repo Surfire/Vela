@@ -47,6 +47,20 @@ impl DisconnectKind {
     }
 }
 
+/// Fast auto-reconnect retry schedule (`[200, 450, 900, 1800, 3500, 6000]` ms) when a remote
+/// host closes QUIC for a session switch (`"session handoff"` / `"server shutdown (code 0)"`).
+pub const SESSION_HANDOFF_RETRY_DELAYS_MS: [u64; 6] = [200, 450, 900, 1_800, 3_500, 6_000];
+
+/// Returns `true` when a transport disconnect reason indicates a remote session switch or
+/// graceful daemon handoff (`"session handoff"` or `"server shutdown (code 0)"`).
+pub fn is_session_handoff_disconnect(reason: &str) -> bool {
+    let lower = reason.trim().to_ascii_lowercase();
+    lower.contains("session handoff")
+        || lower.contains("session_handoff")
+        || lower.contains("server shutdown (code 0)")
+        || (lower.contains("server shutdown") && lower.contains("code 0"))
+}
+
 /// Classifies a transport / handshake error string into a typed [`DisconnectKind`].
 pub fn classify_disconnect_reason(reason: &str, user_closed: bool) -> DisconnectKind {
     if user_closed {
@@ -488,6 +502,12 @@ where
             color_transfer: Some("srgb".to_string()),
         };
         let _ = session.send_control(&caps).await;
+        let ext_caps = ControlMessage::ProtocolExtensionCapabilities {
+            version: 2,
+            supports_desktop_state_v2: true,
+            supports_display_geometry_v2: true,
+        };
+        let _ = session.send_control(&ext_caps).await;
 
         // Flush any outbound commands buffered while waiting for `HelloAck` in FIFO order.
         while let Some(cmd) = pending_outbound.pop_front() {
@@ -728,6 +748,19 @@ mod tests {
         assert_eq!(
             classify_disconnect_reason("anything", true),
             DisconnectKind::UserRequested
+        );
+        assert!(is_session_handoff_disconnect(
+            "closed by peer: server shutdown (code 0)"
+        ));
+        assert!(is_session_handoff_disconnect(
+            "closed by peer: session handoff (code 0)"
+        ));
+        assert!(!is_session_handoff_disconnect(
+            "connection lost: idle timeout"
+        ));
+        assert_eq!(
+            SESSION_HANDOFF_RETRY_DELAYS_MS,
+            [200, 450, 900, 1_800, 3_500, 6_000]
         );
     }
 

@@ -125,9 +125,29 @@ fn now_epoch_sec() -> u64 {
         .as_secs()
 }
 
+/// Resolves the on-disk path for `workspace-profiles.json`:
+/// - Under `LocalSystem` (`VelaHostService --session-agent`), shares
+///   `%ProgramData%\Vela\workspace-profiles.json` across `PreLogon` and user session handoffs.
+/// - Under interactive user mode, stores alongside `config.json` in `%APPDATA%\Vela\`.
+pub fn resolve_workspace_profiles_path(
+    is_system: bool,
+    program_data_dir: &Path,
+    user_config_path: &Path,
+) -> PathBuf {
+    if is_system {
+        program_data_dir.join("workspace-profiles.json")
+    } else {
+        user_config_path.with_file_name("workspace-profiles.json")
+    }
+}
+
 /// Returns the default on-disk path for per-client workspace profiles (`workspace-profiles.json`).
 pub fn default_workspace_profiles_path() -> PathBuf {
-    config::active_user_config_path().with_file_name("workspace-profiles.json")
+    resolve_workspace_profiles_path(
+        crate::service::is_running_as_system(),
+        &config::program_data_dir(),
+        &config::active_user_config_path(),
+    )
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -402,5 +422,22 @@ mod tests {
         assert!(store.get("device-70").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_shared_programdata_workspace_profiles_path_under_system_service() {
+        let prog_data = Path::new(r"C:\ProgramData\Vela");
+        let user_cfg = PathBuf::from("AppData")
+            .join("Roaming")
+            .join("Vela")
+            .join("config.json");
+        assert_eq!(
+            resolve_workspace_profiles_path(true, prog_data, &user_cfg),
+            prog_data.join("workspace-profiles.json")
+        );
+        assert_eq!(
+            resolve_workspace_profiles_path(false, prog_data, &user_cfg),
+            user_cfg.with_file_name("workspace-profiles.json")
+        );
     }
 }
