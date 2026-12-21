@@ -242,6 +242,17 @@ public final class HostSessionController: @unchecked Sendable {
     private var cachedScreenNames: [CGDirectDisplayID: String] = [:]
     private var cachedScreenVisibleQuartz: [CGDirectDisplayID: CGRect] = [:]
     private var screenParamsObserver: NSObjectProtocol?
+    private struct EmergencyStopRuntimeState: Sendable {
+        var inputBlocked: Bool = false
+        var remoteSessionActive: Bool = false
+        var isAgentSessionActive: Bool = false
+        var isLocalInteractiveSessionActive: Bool = false
+    }
+
+    private let emergencyStopStateLock = OSAllocatedUnfairLock<EmergencyStopRuntimeState>(
+        initialState: EmergencyStopRuntimeState()
+    )
+    private var lastObservedDisplayId: String?
     private var _activeDisplayTargetId: String = "virtual"
     private var activeDisplayTargetId: String {
         get { displayBoundsLock.withLock { _activeDisplayTargetId } }
@@ -286,6 +297,10 @@ public final class HostSessionController: @unchecked Sendable {
     internal var rfbBridgeFactoryForTest: (@Sendable () -> any MacLoopbackRfbTransporting)?
     internal var onVirtualDisplayTeardownForTest: (@Sendable () -> Void)?
     internal var onNormalUserInputInvokedForTest: (@Sendable (_ kind: String) -> Void)?
+    internal var snapshotDisplayTargetResolverForTest: (@Sendable (_ displayId: String?) -> (displayID: CGDirectDisplayID, bounds: CGRect)?)?
+    internal var onControlStreamFlushForTest: (@Sendable () -> Void)?
+    internal var onTransportCloseForTest: (@Sendable () -> Void)?
+    internal var permissionTierOverrideForTest: (@Sendable () -> VelaClientPermissionTier)?
     private var captureStartInvocationCount: Int = 0
     private var cachedScreenSharingAvailable: Bool = true
     private var lastLeftDownPoint: CGPoint?
@@ -310,6 +325,8 @@ public final class HostSessionController: @unchecked Sendable {
     private var _onStatusChange: (@Sendable (_ connectedClient: String?) -> Void)?
     private var _onFileTransferNotice: (@Sendable (_ message: String) -> Void)?
     private var _onAgentSessionChanged: (@Sendable (_ isAgent: Bool, _ tier: VelaClientPermissionTier, _ peerId: String?) -> Void)?
+    private var _onLocalInteractiveSessionChanged: (@Sendable (_ active: Bool) -> Void)?
+    private var _onLocalEmergencyStop: (@Sendable () -> Void)?
     private var _onGuideOverlay: (@Sendable (_ annotations: [VelaGuideAnnotation], _ clear: Bool, _ displayBoundsCG: CGRect) -> Void)?
     private var _protectedScreenRectsProvider: (@Sendable () -> [CGRect])?
     private var _autoReturnPulledWindows: Bool = true
@@ -361,6 +378,64 @@ public final class HostSessionController: @unchecked Sendable {
     public var onAgentSessionChanged: (@Sendable (_ isAgent: Bool, _ tier: VelaClientPermissionTier, _ peerId: String?) -> Void)? {
         get { statusLock.withLock { _onAgentSessionChanged } }
         set { statusLock.withLock { _onAgentSessionChanged = newValue } }
+    }
+
+    /// Optional callback invoked when a local interactive/live host session starts or stops.
+    public var onLocalInteractiveSessionChanged: (@Sendable (_ active: Bool) -> Void)? {
+        get { statusLock.withLock { _onLocalInteractiveSessionChanged } }
+        set { statusLock.withLock { _onLocalInteractiveSessionChanged = newValue } }
+    }
+
+    /// Optional synchronous callback invoked in `<5ms` during emergency stop to halt local
+    /// interactive/live host actions or audio playback immediately.
+    public var onLocalEmergencyStop: (@Sendable () -> Void)? {
+        get { statusLock.withLock { _onLocalEmergencyStop } }
+        set { statusLock.withLock { _onLocalEmergencyStop = newValue } }
+    }
+
+    /// Whether a remote AI agent session (`form_factor == "agent"`) is currently active.
+    public var isAgentSessionActive: Bool {
+        emergencyStopStateLock.withLock { $0.isAgentSessionActive }
+    }
+
+    /// Whether a local interactive/live host session is currently active.
+    public var isLocalInteractiveSessionActive: Bool {
+        emergencyStopStateLock.withLock { $0.isLocalInteractiveSessionActive }
+    }
+
+    /// True whenever Double-`Esc` emergency-stop monitoring should be mounted (either remote Agent
+    /// OR local interactive/live host session is active; `false` when idle).
+    public var shouldMonitorEmergencyStop: Bool {
+        emergencyStopStateLock.withLock { $0.isAgentSessionActive || $0.isLocalInteractiveSessionActive }
+    }
+
+    /// Marks a local interactive/live host session active or inactive, updating emergency-stop
+    /// monitoring scope without installing idle hooks when inactive.
+    public func setLocalInteractiveSessionActive(_ active: Bool) {
+        let changed: Bool = emergencyStopStateLock.withLock { state in
+            let prev = state.isLocalInteractiveSessionActive
+            state.isLocalInteractiveSessionActive = active
+            if active {
+                state.inputBlocked = false
+            }
+            return prev != active
+        }
+        if changed {
+            onLocalInteractiveSessionChanged?(active)
+        }
+    }
+
+    private func isEmergencyStopInputBlocked() -> Bool {
+        emergencyStopStateLock.withLock { $0.inputBlocked }
+    }
+
+    private static func shouldDropControlDuringEmergencyStop(_ msg: IncomingControl) -> Bool {
+        switch msg {
+        case .hello, .disconnect:
+            return false
+        default:
+            return true
+        }
     }
 
     /// Optional callback invoked when a client sends read-only Guide overlay annotations (`GuideOverlay`).
@@ -1231,66 +1306,164 @@ public final class HostSessionController: @unchecked Sendable {
         try telemetry.exportDiagnosticJSON(prettyPrinted: prettyPrinted)
     }
 
+    /// Executes the bounded (`<50ms`) Double-`Esc` emergency stop sequence across both remote Agent
+    /// and local interactive/live host sessions:
+    /// (a) `<5ms` synchronously latches the input-drop fence, clears local guide/HUD overlay, halts
+    ///     local interactive actions, releases held keys/buttons, and resets cached AX tokens;
+    /// (b) if a remote session is active, enqueues `ControlMessage::AgentError(code="EMERGENCY_STOP")`
+    ///     onto Stream 0 FIRST, flushes the Stream 0 control buffer, and then sends `Disconnect` to
+    ///     close the QUIC connection cleanly while heavy session cleanup runs off-path.
+    @discardableResult
+    public func emergencyStopSession(
+        reason: String = EmergencyStopProtocol.defaultMessage
+    ) -> EmergencyStopOutcome {
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        VelaDiagnosticLog.log("host", level: "WARN", "Emergency stop triggered: \(reason)")
+
+        let snapshot: (hadRemote: Bool, hadAgent: Bool, hadLocal: Bool) = emergencyStopStateLock.withLock { state in
+            let hadRemote = state.remoteSessionActive
+            let hadAgent = state.isAgentSessionActive
+            let hadLocal = state.isLocalInteractiveSessionActive
+            if hadRemote {
+                state.inputBlocked = true
+            }
+            state.remoteSessionActive = false
+            state.isAgentSessionActive = false
+            state.isLocalInteractiveSessionActive = false
+            return (hadRemote, hadAgent, hadLocal)
+        }
+
+        // (a) <5ms immediate local clear — never waits behind `workQueue` AX/window IPC.
+        onGuideOverlay?([], true, .zero)
+        onLocalEmergencyStop?()
+        if snapshot.hadLocal {
+            onLocalInteractiveSessionChanged?(false)
+        }
+        inputEngine.resetPressedButtons()
+        axTreeEngine.resetSession()
+        let localClearElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+
+        // (b) Flush Stream 0 `AgentError(code="EMERGENCY_STOP")` strictly BEFORE closing QUIC session.
+        var sentAgentError = false
+        var sentDisconnect = false
+        if snapshot.hadRemote {
+            if let errPayload = ProtocolCodec.agentErrorJSON(
+                requestId: EmergencyStopProtocol.requestId,
+                code: EmergencyStopProtocol.errorCode,
+                message: reason,
+                retryable: EmergencyStopProtocol.retryable
+            ) {
+                sendControl(errPayload)
+                sentAgentError = true
+            }
+
+            // Flush barrier: Rust `vela-ffi` `control_tx` is a single-consumer strictly FIFO channel
+            // feeding QUIC Stream 0 (`send_control(&AgentError).await` completes writing all bytes
+            // onto Stream 0 strictly before any subsequent `Disconnect` is dequeued and sent).
+            onControlStreamFlushForTest?()
+
+            if let byePayload = ProtocolCodec.disconnectJSON() {
+                sendControl(byePayload)
+                sentDisconnect = true
+            }
+            onTransportCloseForTest?()
+
+            workQueue.async { [weak self] in
+                self?.teardownActiveSessionOnWorkQueue(
+                    sendDisconnectControl: false,
+                    reason: "emergency_stop"
+                )
+            }
+        }
+
+        let totalElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+        return EmergencyStopOutcome(
+            hadRemoteSession: snapshot.hadRemote,
+            hadAgentSession: snapshot.hadAgent,
+            hadLocalInteractiveSession: snapshot.hadLocal,
+            sentAgentError: sentAgentError,
+            sentDisconnect: sentDisconnect,
+            localClearElapsedMs: localClearElapsedMs,
+            totalElapsedMs: totalElapsedMs
+        )
+    }
+
     /// Stops active remote control cleanly without revoking the peer's saved pairing authorization:
     /// sends `Disconnect` to the client, stops capture/sidecars, returns pulled windows if configured,
     /// and tears down the virtual display immediately.
     public func disconnectActiveClient() {
         VelaDiagnosticLog.log("host", "Disconnect requested for active client")
-        workQueue.async { [weak self] in
-            guard let self else { return }
-            if let bye = ProtocolCodec.disconnectJSON() {
-                self.sendControl(bye)
-            }
-            self.explicitDisconnectReceived = true
-            self.isClientConnected = false
-            self.clientFormFactor = ""
-            self.axTreeEngine.resetSession()
-            self.onGuideOverlay?([], true, .zero)
-            self.onAgentSessionChanged?(false, .fullControl, nil)
-            self.activeStreamTarget = nil
-            self.activeDisplayTargetId = "virtual"
-            self.activeDisplayID = CGMainDisplayID()
-            self.isVideoStreamPaused = false
-            self.cancelWarmPauseTeardown()
-            self.autoFollowWorkItem?.cancel()
-            self.autoFollowWorkItem = nil
-            self.cancelAntiSnatchChecks()
-            self.pendingWindowReturnItem?.cancel()
-            self.pendingWindowReturnItem = nil
-            self.currentClientDeviceKey = nil
-            self.restoredSavedWorkspaceProfile = false
-            self.audioRoutingLock.withLock {
-                self.desktopAudioRequestedByClient = true
-                self.standaloneMicEnabled = false
-            }
-            self.windowOrchestrator.resetSessionState(clearIconCache: false)
-            self.clientMicReceiver.setFrameHandler(nil)
-            self.clientMicReceiver.reset()
-            self.capturePipeline?.setAudioEnabled(true)
-            self.releaseUnlockDisplayAwakeAssertion()
-            self.releaseSessionSystemAwakeAssertion()
-            self.stopDesktopStatePollTimer()
-            self.cancelTransitioningWatchdog()
-            self.cancelScStreamSelfHeal()
-            self.teardownRfbBridgeNow()
-            self.applySessionResourceState(.inactive, reason: "host_disconnected")
-            self.incomingFiles.removeAll()
-            self.outgoingFiles.removeAll()
-            self.inputEngine.resetPressedButtons()
-            _ = self.capturePipeline?.enqueueStop()
-            let virtualBoundsBeforeTeardown = self.activeVirtualDisplayBounds()
-            if self.autoReturnPulledWindows {
-                self.inputEngine.returnAllPulledWindows(
-                    virtualBounds: virtualBoundsBeforeTeardown,
-                    synchronous: true
-                )
-            }
-            self.inputEngine.reclaimCursorFromVirtualDisplayBeforeTeardown(virtualBounds: virtualBoundsBeforeTeardown)
-            self.displayManager.teardownNow()
-            self.inputEngine.clearPreConnectPhysicalFrames()
-            self.updateCachedDisplayBounds()
-            self.onStatusChange?(nil)
+        emergencyStopStateLock.withLock { state in
+            state.remoteSessionActive = false
+            state.isAgentSessionActive = false
+            state.inputBlocked = false
         }
+        workQueue.async { [weak self] in
+            self?.teardownActiveSessionOnWorkQueue(
+                sendDisconnectControl: true,
+                reason: "host_disconnected"
+            )
+        }
+    }
+
+    private func teardownActiveSessionOnWorkQueue(sendDisconnectControl: Bool, reason: String) {
+        if sendDisconnectControl, let bye = ProtocolCodec.disconnectJSON() {
+            self.sendControl(bye)
+        }
+        self.explicitDisconnectReceived = true
+        self.isClientConnected = false
+        self.clientFormFactor = ""
+        self.lastObservedDisplayId = nil
+        self.emergencyStopStateLock.withLock { state in
+            state.remoteSessionActive = false
+            state.isAgentSessionActive = false
+        }
+        self.axTreeEngine.resetSession()
+        self.onGuideOverlay?([], true, .zero)
+        self.onAgentSessionChanged?(false, .fullControl, nil)
+        self.activeStreamTarget = nil
+        self.activeDisplayTargetId = "virtual"
+        self.activeDisplayID = CGMainDisplayID()
+        self.isVideoStreamPaused = false
+        self.cancelWarmPauseTeardown()
+        self.autoFollowWorkItem?.cancel()
+        self.autoFollowWorkItem = nil
+        self.cancelAntiSnatchChecks()
+        self.pendingWindowReturnItem?.cancel()
+        self.pendingWindowReturnItem = nil
+        self.currentClientDeviceKey = nil
+        self.restoredSavedWorkspaceProfile = false
+        self.audioRoutingLock.withLock {
+            self.desktopAudioRequestedByClient = true
+            self.standaloneMicEnabled = false
+        }
+        self.windowOrchestrator.resetSessionState(clearIconCache: false)
+        self.clientMicReceiver.setFrameHandler(nil)
+        self.clientMicReceiver.reset()
+        self.capturePipeline?.setAudioEnabled(true)
+        self.releaseUnlockDisplayAwakeAssertion()
+        self.releaseSessionSystemAwakeAssertion()
+        self.stopDesktopStatePollTimer()
+        self.cancelTransitioningWatchdog()
+        self.cancelScStreamSelfHeal()
+        self.teardownRfbBridgeNow()
+        self.applySessionResourceState(.inactive, reason: reason)
+        self.incomingFiles.removeAll()
+        self.outgoingFiles.removeAll()
+        self.inputEngine.resetPressedButtons()
+        _ = self.capturePipeline?.enqueueStop()
+        let virtualBoundsBeforeTeardown = self.activeVirtualDisplayBounds()
+        if self.autoReturnPulledWindows {
+            self.inputEngine.returnAllPulledWindows(
+                virtualBounds: virtualBoundsBeforeTeardown,
+                synchronous: true
+            )
+        }
+        self.inputEngine.reclaimCursorFromVirtualDisplayBeforeTeardown(virtualBounds: virtualBoundsBeforeTeardown)
+        self.displayManager.teardownNow()
+        self.inputEngine.clearPreConnectPhysicalFrames()
+        self.updateCachedDisplayBounds()
+        self.onStatusChange?(nil)
     }
 
     public func returnAllWindowsNow() {
@@ -1331,10 +1504,17 @@ public final class HostSessionController: @unchecked Sendable {
         autoFollowWorkItem?.cancel()
         autoFollowWorkItem = nil
         workQueue.async { [weak self] in
+            self?.lastObservedDisplayId = nil
             self?.cancelWarmPauseTeardown()
             self?.cancelAntiSnatchChecks()
             self?.cancelTransitioningWatchdog()
             self?.cancelScStreamSelfHeal()
+        }
+        emergencyStopStateLock.withLock { state in
+            state.inputBlocked = false
+            state.remoteSessionActive = false
+            state.isAgentSessionActive = false
+            state.isLocalInteractiveSessionActive = false
         }
         usbAdbWatcher.stop()
         removeNetworkPathMonitor()
@@ -1495,6 +1675,20 @@ public final class HostSessionController: @unchecked Sendable {
             break
         }
 
+        if kind == UInt32(VELA_EVENT_CLIENT_CONNECTED) {
+            emergencyStopStateLock.withLock { state in
+                state.remoteSessionActive = true
+                state.inputBlocked = false
+                state.isAgentSessionActive = false
+            }
+        } else if kind == UInt32(VELA_EVENT_CLIENT_DISCONNECTED) {
+            emergencyStopStateLock.withLock { state in
+                state.remoteSessionActive = false
+                state.isAgentSessionActive = false
+                state.inputBlocked = false
+            }
+        }
+
         workQueue.async { [weak self] in
             guard let self else { return }
             switch kind {
@@ -1503,6 +1697,7 @@ public final class HostSessionController: @unchecked Sendable {
                 print("[vela-host] Client connected: \(remote)")
                 VelaDiagnosticLog.log("session", "Client connected: \(remote)")
                 self.isClientConnected = true
+                self.lastObservedDisplayId = nil
                 self.pendingWindowReturnItem?.cancel()
                 self.pendingWindowReturnItem = nil
                 self.rfbLazyDisconnectItem?.cancel()
@@ -1563,6 +1758,12 @@ public final class HostSessionController: @unchecked Sendable {
                 self.explicitDisconnectReceived = false
                 self.isClientConnected = false
                 self.clientFormFactor = ""
+                self.lastObservedDisplayId = nil
+                self.emergencyStopStateLock.withLock { state in
+                    state.remoteSessionActive = false
+                    state.isAgentSessionActive = false
+                    state.inputBlocked = false
+                }
                 self.axTreeEngine.resetSession()
                 self.onGuideOverlay?([], true, .zero)
                 self.onAgentSessionChanged?(false, .fullControl, nil)
@@ -1665,6 +1866,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func handleFastInputEvent(_ data: Data) {
+        guard !isEmergencyStopInputBlocked() else { return }
         guard let pkt = FastInputPacket.decode(data) else { return }
         let desktopState = fastDesktopStateLock.withLock { $0 }
         if !MacDesktopStateMachine.allowsNormalUserSessionInput(desktopState) {
@@ -1726,6 +1928,7 @@ public final class HostSessionController: @unchecked Sendable {
     /// order with binary `FastInputPacket` moves/deltas/scrolls, hopping asynchronously to `workQueue`
     /// only for heavy window-baseline / AX editable-focus probes.
     private func handleFastPointerControl(_ msg: IncomingControl) {
+        guard !isEmergencyStopInputBlocked() else { return }
         let desktopState = fastDesktopStateLock.withLock { $0 }
         if !MacDesktopStateMachine.allowsNormalUserSessionInput(desktopState) {
             if (desktopState == .locked || desktopState == .preLogon),
@@ -2157,11 +2360,17 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func activeClientPermissionTier() -> VelaClientPermissionTier {
+        if let override = permissionTierOverrideForTest {
+            return override()
+        }
         guard let handle = currentServerHandle() else { return .fullControl }
         return VelaClientPermissionTier.fromCode(vela_server_active_client_permission_tier(handle))
     }
 
     private func resolveSnapshotDisplayTarget(_ displayId: String?) -> (displayID: CGDirectDisplayID, bounds: CGRect)? {
+        if let override = snapshotDisplayTargetResolverForTest {
+            return override(displayId)
+        }
         guard let raw = displayId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return (activeDisplayID, snapshotDisplayBounds())
         }
@@ -2175,6 +2384,9 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func handleControl(_ msg: IncomingControl) {
+        if isEmergencyStopInputBlocked() && Self.shouldDropControlDuringEmergencyStop(msg) {
+            return
+        }
         let liveTier = activeClientPermissionTier()
         if let denial = Self.checkPermissionTier(liveTier, for: msg, activeDisplayTargetId: activeDisplayTargetId) {
             let reqId = Self.requestId(for: msg)
@@ -2205,6 +2417,12 @@ public final class HostSessionController: @unchecked Sendable {
             print("[vela-host] Hello from \(clientName): \(w)x\(h) @\(scale)x \(ori.rawValue) codec=\(preferCodec.rawValue)")
             VelaDiagnosticLog.log("session", "Hello: \(w)x\(h) @\(scale)x \(ori.rawValue) codec=\(preferCodec.rawValue)")
             self.clientFormFactor = ""
+            self.lastObservedDisplayId = nil
+            self.emergencyStopStateLock.withLock { state in
+                state.remoteSessionActive = true
+                state.inputBlocked = false
+                state.isAgentSessionActive = false
+            }
             self.axTreeEngine.resetSession()
             let trimmedClientName = clientName.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedClientName.isEmpty {
@@ -2696,13 +2914,17 @@ public final class HostSessionController: @unchecked Sendable {
             clientSupportsHevc444 = supportsHevc444
             clientSupportsCursor = supportsClientCursor
 
-            if clientFormFactor == "agent" && isVideoStreamPaused {
+            let isAgent = (clientFormFactor == "agent")
+            self.emergencyStopStateLock.withLock { state in
+                state.isAgentSessionActive = isAgent
+            }
+            if isAgent && isVideoStreamPaused {
                 cancelWarmPauseTeardown()
                 lastStartedCaptureConfig = nil
                 _ = capturePipeline?.enqueueStop()
             }
             self.onAgentSessionChanged?(
-                clientFormFactor == "agent",
+                isAgent,
                 activeClientPermissionTier(),
                 activeClientPeerId()
             )
@@ -2845,10 +3067,20 @@ public final class HostSessionController: @unchecked Sendable {
                 return
             }
             let gen = self.sessionGeneration
+            let explicitDisplayId = displayId?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedDisplay: CGDirectDisplayID?
             if windowId != nil {
+                if let explicitDisplayId, !explicitDisplayId.isEmpty {
+                    let normalized = Self.normalizeDisplayTarget(explicitDisplayId)
+                    if self.resolveSnapshotDisplayTarget(normalized) != nil {
+                        self.lastObservedDisplayId = normalized
+                    }
+                }
                 resolvedDisplay = nil
             } else if let target = self.resolveSnapshotDisplayTarget(displayId) {
+                if let explicitDisplayId, !explicitDisplayId.isEmpty {
+                    self.lastObservedDisplayId = Self.normalizeDisplayTarget(explicitDisplayId)
+                }
                 resolvedDisplay = target.displayID
             } else {
                 if let err = ProtocolCodec.agentErrorJSON(
@@ -2898,6 +3130,12 @@ public final class HostSessionController: @unchecked Sendable {
 
         case let .axTreeRequest(reqId, displayId, windowId, maxDepth, maxNodes):
             let gen = self.sessionGeneration
+            if let rawDisplayId = displayId?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDisplayId.isEmpty {
+                let normalized = Self.normalizeDisplayTarget(rawDisplayId)
+                if self.resolveSnapshotDisplayTarget(normalized) != nil {
+                    self.lastObservedDisplayId = normalized
+                }
+            }
             let bounds = self.resolveSnapshotDisplayTarget(displayId)?.bounds ?? self.snapshotDisplayBounds()
             self.axTreeEngine.captureTree(
                 windowId: windowId,
@@ -2955,7 +3193,7 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .guideOverlay(annotations, clear):
-            let bounds = snapshotDisplayBounds()
+            let bounds = resolveSnapshotDisplayTarget(lastObservedDisplayId)?.bounds ?? snapshotDisplayBounds()
             self.onGuideOverlay?(annotations, clear, bounds)
 
         case let .liveSessionControl(control):
@@ -3022,6 +3260,12 @@ public final class HostSessionController: @unchecked Sendable {
         case .disconnect:
             self.explicitDisconnectReceived = true
             self.clientFormFactor = ""
+            self.lastObservedDisplayId = nil
+            self.emergencyStopStateLock.withLock { state in
+                state.remoteSessionActive = false
+                state.isAgentSessionActive = false
+                state.inputBlocked = false
+            }
             self.audioRoutingLock.withLock {
                 self.desktopAudioRequestedByClient = true
                 self.standaloneMicEnabled = false
@@ -4839,6 +5083,7 @@ public final class HostSessionController: @unchecked Sendable {
                 workspaceProfileStore.saveProfile(forClient: deviceKey, preferredDisplayTarget: requested)
             }
             activeDisplayTargetId = "primary"
+            lastObservedDisplayId = "primary"
             emitHostDisplaysUpdate()
             return
         }
@@ -4847,6 +5092,7 @@ public final class HostSessionController: @unchecked Sendable {
             if let deviceKey = currentClientDeviceKey {
                 workspaceProfileStore.saveProfile(forClient: deviceKey, preferredDisplayTarget: activeDisplayTargetId)
             }
+            lastObservedDisplayId = activeDisplayTargetId
             emitHostDisplaysUpdate()
             return
         }
@@ -4871,6 +5117,7 @@ public final class HostSessionController: @unchecked Sendable {
             allowVirtualFallback: false
         )
         activeDisplayTargetId = activated.targetId
+        lastObservedDisplayId = activated.targetId
         activeDisplayID = activated.displayID
         updateCachedDisplayBounds(activated.bounds)
         activeStreamTarget = (activated.displayID, activated.streamWidth, activated.streamHeight, currentCodec)
@@ -5193,6 +5440,12 @@ public final class HostSessionController: @unchecked Sendable {
             let deviceKey = WorkspaceProfileStore.normalizeDeviceKey(clientName)
             self.currentClientDeviceKey = deviceKey
             self.isClientConnected = true
+            self.lastObservedDisplayId = nil
+            self.emergencyStopStateLock.withLock { state in
+                state.remoteSessionActive = true
+                state.inputBlocked = false
+                state.isAgentSessionActive = false
+            }
             self.currentCodec = codec
             self.desiredDisplayTarget = "virtual"
             self.activeDisplayTargetId = "primary"
@@ -5276,6 +5529,12 @@ public final class HostSessionController: @unchecked Sendable {
             let deviceKey = WorkspaceProfileStore.normalizeDeviceKey(trimmedId.isEmpty ? clientName : trimmedId)
             self.currentClientDeviceKey = deviceKey
             self.isClientConnected = true
+            self.lastObservedDisplayId = nil
+            self.emergencyStopStateLock.withLock { state in
+                state.remoteSessionActive = true
+                state.inputBlocked = false
+                state.isAgentSessionActive = false
+            }
             self.currentCodec = codec
             self.desiredDisplayTarget = "virtual"
             self.activeDisplayTargetId = "virtual"
@@ -5355,6 +5614,14 @@ public final class HostSessionController: @unchecked Sendable {
 
     internal func testWaitForWorkQueueSync() {
         workQueue.sync {}
+    }
+
+    internal var testLastObservedDisplayId: String? {
+        workQueue.sync { self.lastObservedDisplayId }
+    }
+
+    internal var testIsEmergencyStopInputBlocked: Bool {
+        isEmergencyStopInputBlocked()
     }
 
     internal struct TestSessionSnapshot: Sendable {

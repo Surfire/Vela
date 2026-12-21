@@ -281,6 +281,22 @@ impl VddHealthSnapshot {
         }
     }
 
+    /// Snapshot emitted when `prefer_virtual_display == false` (`--no-vdd`), short-circuiting
+    /// background SetupAPI / registry driver probes for strict EDR environments.
+    pub fn disabled_by_policy(generation: u64, is_rdp: bool) -> Self {
+        Self {
+            driver_kind: VddDriverKind::None,
+            state: VddHealthState::Unknown,
+            reason_code: VddReasonCode::NoDriverFound,
+            evidence: vec!["vdd_probe_skipped:prefer_virtual_display=false".to_string()],
+            active_monitor: None,
+            is_rdp,
+            capture_ready: false,
+            checked_generation: generation,
+            recommended_action: VddRecommendedAction::None,
+        }
+    }
+
     /// Returns `true` when the driver is confirmed installed or online-ready.
     pub fn is_healthy_or_ready(&self) -> bool {
         matches!(
@@ -297,7 +313,10 @@ impl VddHealthSnapshot {
                 | VddHealthState::Installed
                 | VddHealthState::NeedReboot
                 | VddHealthState::AdminRequired
-        )
+        ) || self
+            .evidence
+            .iter()
+            .any(|e| e.starts_with("vdd_probe_skipped:"))
     }
 
     /// Official trusted download/guide URL for the current state.
@@ -954,6 +973,19 @@ fn parse_utf16_multi_sz(buf: &[u16]) -> Vec<String> {
 }
 
 /// Collects a 100% read-only [`VddProbeEvidence`] snapshot from the local OS.
+/// When `prefer_virtual_display == false`, short-circuits immediately with zero SetupAPI or
+/// registry driver probes (safe for strict EDR machines).
+pub fn collect_vdd_probe_evidence_if_enabled(
+    checked_generation: u64,
+    prefer_virtual_display: bool,
+) -> Option<VddProbeEvidence> {
+    if !prefer_virtual_display {
+        return None;
+    }
+    Some(collect_vdd_probe_evidence(checked_generation))
+}
+
+/// Collects a 100% read-only [`VddProbeEvidence`] snapshot from the local OS.
 pub fn collect_vdd_probe_evidence(checked_generation: u64) -> VddProbeEvidence {
     let is_rdp = is_rdp_session();
     #[cfg(windows)]
@@ -969,6 +1001,20 @@ pub fn collect_vdd_probe_evidence(checked_generation: u64) -> VddProbeEvidence {
             ..Default::default()
         }
     }
+}
+
+/// Runs a single bounded read-only VDD health probe off the caller thread with explicit timeout
+/// protection, or short-circuits immediately with zero SetupAPI / registry probes when
+/// `prefer_virtual_display == false` (`--no-vdd`).
+pub fn probe_vdd_health_bounded_with_preference(
+    checked_generation: u64,
+    timeout: std::time::Duration,
+    prefer_virtual_display: bool,
+) -> VddHealthSnapshot {
+    if !prefer_virtual_display {
+        return VddHealthSnapshot::disabled_by_policy(checked_generation, is_rdp_session());
+    }
+    probe_vdd_health_bounded(checked_generation, timeout)
 }
 
 /// Runs a single bounded read-only VDD health probe off the caller thread with explicit timeout
@@ -1937,6 +1983,16 @@ pub fn detect_driver_kind_from_monitors(monitors: &[MonitorDescriptor]) -> VddDr
 /// Probes the local Windows host for installed IddCx virtual display drivers (active monitors,
 /// inactive `EnumDisplayDevicesW` adapters, Display Class registry for RDP/detached VDDs, and
 /// `HKLM\SOFTWARE\SudoMaker\SudoVDA` registry).
+/// Detects the highest-priority installed VDD driver when `prefer_virtual_display == true`.
+/// When `prefer_virtual_display == false` (`--no-vdd`), short-circuits immediately to
+/// [`VddDriverKind::None`] with zero SetupAPI / registry / display adapter probing.
+pub fn detect_installed_vdd_driver_if_enabled(prefer_virtual_display: bool) -> VddDriverKind {
+    if !prefer_virtual_display {
+        return VddDriverKind::None;
+    }
+    detect_installed_vdd_driver()
+}
+
 pub fn detect_installed_vdd_driver() -> VddDriverKind {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut best = detect_driver_kind_from_monitors(&enumerate_monitors());
@@ -7904,5 +7960,32 @@ mod tests {
             Some(r"\\.\DISPLAY2")
         );
         assert!(mgr.active_lease().is_some());
+    }
+
+    #[test]
+    fn no_vdd_preference_short_circuits_background_probes_and_retries() {
+        assert_eq!(
+            detect_installed_vdd_driver_if_enabled(false),
+            VddDriverKind::None
+        );
+        assert!(collect_vdd_probe_evidence_if_enabled(7, false).is_none());
+
+        let snap = probe_vdd_health_bounded_with_preference(
+            7,
+            std::time::Duration::from_millis(500),
+            false,
+        );
+        assert_eq!(snap.driver_kind, VddDriverKind::None);
+        assert_eq!(snap.state, VddHealthState::Unknown);
+        assert_eq!(snap.reason_code, VddReasonCode::NoDriverFound);
+        assert_eq!(snap.recommended_action, VddRecommendedAction::None);
+        assert_eq!(snap.checked_generation, 7);
+        assert!(!snap.capture_ready);
+        assert!(snap.should_stop_retry());
+        assert!(
+            snap.evidence
+                .iter()
+                .any(|e| e == "vdd_probe_skipped:prefer_virtual_display=false")
+        );
     }
 }

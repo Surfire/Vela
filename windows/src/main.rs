@@ -91,6 +91,7 @@ struct CliOptions {
     complete_service_update: bool,
     cleanup_old_exe: bool,
     session_agent: bool,
+    no_vdd: bool,
     port_override: Option<u16>,
 }
 
@@ -160,6 +161,8 @@ where
             opts.cleanup_old_exe = true;
         } else if arg == "--session-agent" {
             opts.session_agent = true;
+        } else if arg == "--no-vdd" {
+            opts.no_vdd = true;
         } else if arg == "--port" {
             let val = iter
                 .next()
@@ -435,7 +438,10 @@ fn spawn_relaunched_self(exe_path: &std::path::Path, background: bool) -> Result
 
 /// Waits briefly for a freshly spawned `--session-agent` to write `service-state.json`, falling
 /// back to local host placeholders (populated automatically on the 2s companion refresh tick).
-fn wait_for_initial_service_state(fallback_port: u16) -> config::ServiceRuntimeState {
+fn wait_for_initial_service_state(
+    fallback_port: u16,
+    prefer_virtual_display: bool,
+) -> config::ServiceRuntimeState {
     for attempt in 0..10 {
         if let Some(state) = config::read_fresh_service_state(SERVICE_STATE_MAX_AGE_MS) {
             return state;
@@ -449,7 +455,7 @@ fn wait_for_initial_service_state(fallback_port: u16) -> config::ServiceRuntimeS
     let host_name = pairing::detect_host_name();
     let (lan_ip, tailscale_ip) = pairing::detect_local_ipv4s();
     let vdd_driver = vela_win::ui_window::format_vdd_driver_label(
-        vela_win::display::vdd::detect_installed_vdd_driver(),
+        vela_win::display::vdd::detect_installed_vdd_driver_if_enabled(prefer_virtual_display),
     )
     .to_string();
     config::ServiceRuntimeState {
@@ -602,6 +608,7 @@ struct LiveWindowsPlatform {
     client_mic: Arc<session::ClientMicReceiver>,
     gamepad_manager: Arc<GamepadManager>,
     ax_tree: WinAxTreeEngine,
+    emergency_stop_monitor: Mutex<Option<vela_win::emergency_stop::EmergencyStopMonitor>>,
 }
 
 impl LiveWindowsPlatform {
@@ -663,6 +670,7 @@ impl LiveWindowsPlatform {
             client_mic: Arc::new(session::ClientMicReceiver::new()),
             gamepad_manager: Arc::new(GamepadManager::new_default()),
             ax_tree: WinAxTreeEngine::new(),
+            emergency_stop_monitor: Mutex::new(None),
         };
         platform.refresh_current_geometry(None);
         platform
@@ -1346,14 +1354,31 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn capture_ax_tree(
         &self,
-        _display_id: Option<&str>,
+        display_id: Option<&str>,
         window_id: Option<u32>,
         max_depth: u8,
         max_nodes: u16,
     ) -> Result<WinAxTreeCapture, (String, String, bool)> {
-        self.ax_tree.capture_tree(
-            window_id,
+        let bounds_list = self.windows_mgr.display_placement_bounds();
+        let target_bounds = vela_win::ax_tree::resolve_ax_tree_display_bounds(
+            &bounds_list,
+            display_id,
             self.resolved_monitor_bounds(),
+        )?;
+        let candidates: Vec<vela_win::ax_tree::DisplayWindowCandidate> = self
+            .windows_mgr
+            .list_raw_spatial_windows(&bounds_list)
+            .into_iter()
+            .map(|w| vela_win::ax_tree::DisplayWindowCandidate {
+                window_id: w.window_id,
+                rect: w.rect,
+                is_foreground: w.is_frontmost,
+            })
+            .collect();
+        self.ax_tree.capture_tree_for_display(
+            window_id,
+            target_bounds,
+            candidates,
             max_depth,
             max_nodes,
         )
@@ -1379,6 +1404,21 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn reset_ax_tree_session(&self) {
         self.ax_tree.reset_session();
+    }
+
+    fn start_emergency_stop_monitor(&self, tx: mpsc::Sender<()>) {
+        let monitor = vela_win::emergency_stop::EmergencyStopMonitor::start(move || {
+            let _ = tx.try_send(());
+        });
+        if let Ok(mut guard) = self.emergency_stop_monitor.lock() {
+            *guard = Some(monitor);
+        }
+    }
+
+    fn stop_emergency_stop_monitor(&self) {
+        if let Ok(mut guard) = self.emergency_stop_monitor.lock() {
+            let _ = guard.take();
+        }
     }
 
     fn set_clipboard_text(&self, text: &str) {
@@ -2241,6 +2281,7 @@ fn main() -> Result<()> {
         cfg.port = p;
         cfg.normalize();
     }
+    cfg.apply_no_vdd_override(opts.no_vdd);
 
     if opts.smoke {
         let host_name = pairing::detect_host_name();
@@ -2359,7 +2400,7 @@ fn main() -> Result<()> {
     // When `VelaHostService` (`--session-agent`) is already active, launch the desktop GUI in
     // read-only Service Companion Viewer mode instead of crashing with UDP AddrInUse.
     if is_companion_only {
-        let svc_state = wait_for_initial_service_state(cfg.port);
+        let svc_state = wait_for_initial_service_state(cfg.port, cfg.prefer_virtual_display);
         info!(
             "Active VelaHostService session agent detected; opening Service Companion Viewer (port={}).",
             svc_state.port
@@ -2521,8 +2562,11 @@ fn main() -> Result<()> {
     let _service_state_cleanup = ServiceStateCleanupGuard(is_service_agent);
     let state_refresh_notify = Arc::new(tokio::sync::Notify::new());
     let service_state_task = if is_service_agent {
+        let no_vdd_cli = opts.no_vdd;
         let initial_vdd_driver = vela_win::ui_window::format_vdd_driver_label(
-            vela_win::display::vdd::detect_installed_vdd_driver(),
+            vela_win::display::vdd::detect_installed_vdd_driver_if_enabled(
+                cfg.prefer_virtual_display,
+            ),
         )
         .to_string();
         let self_pid = std::process::id();
@@ -2671,12 +2715,15 @@ fn main() -> Result<()> {
                                 }
                             }
                         }
+                        let mut reloaded = HostConfig::load_for_service_agent();
+                        reloaded.apply_no_vdd_override(no_vdd_cli);
+                        prefer_vdd_ref.store(reloaded.prefer_virtual_display, Ordering::Relaxed);
                         cur_vdd = vela_win::ui_window::format_vdd_driver_label(
-                            vela_win::display::vdd::detect_installed_vdd_driver(),
+                            vela_win::display::vdd::detect_installed_vdd_driver_if_enabled(
+                                reloaded.prefer_virtual_display,
+                            ),
                         )
                         .to_string();
-                        let reloaded = HostConfig::load_for_service_agent();
-                        prefer_vdd_ref.store(reloaded.prefer_virtual_display, Ordering::Relaxed);
                         vdd_ref.set_auto_detach_virtual_display(
                             reloaded.auto_detach_virtual_display,
                         );
@@ -2870,7 +2917,7 @@ mod windows_shell {
     use vela_win::display::vdd::{
         SUDOVDA_RELEASE_URL, SnapshotRestoreStatus, VDD_GUIDE_URL, VDD_PROBE_TIMEOUT_MS,
         VddHealthSnapshot, VddProbeCoordinator, VddRetrySchedule, VirtualDisplayManager,
-        has_pending_recovery_snapshots, probe_vdd_health_bounded,
+        has_pending_recovery_snapshots, probe_vdd_health_bounded_with_preference,
     };
     use vela_win::health::{
         self, COMPANION_POLL_INTERVAL_MS, ServiceHealthSnapshot, ServiceRuntimeEvidence,
@@ -3372,15 +3419,24 @@ mod windows_shell {
                 self.vdd_probe_thread_active.store(false, Ordering::SeqCst);
                 return;
             };
+            let prefer_virtual = self.prefer_virtual_flag.load(Ordering::Relaxed);
+            if !prefer_virtual {
+                self.vdd_probe_thread_active.store(false, Ordering::SeqCst);
+                let skipped = VddHealthSnapshot::disabled_by_policy(generation, is_rdp);
+                self.vdd_probe.borrow_mut().apply_result(skipped);
+                self.vdd_retry.borrow_mut().cancel();
+                return;
+            }
             let active_flag = Arc::clone(&self.vdd_probe_thread_active);
             let pending = Arc::clone(&self.pending_vdd_result);
             let hwnd_raw = self.host_hwnd.get();
             let spawn_res = std::thread::Builder::new()
                 .name(format!("vela-win-vdd-health-{generation}"))
                 .spawn(move || {
-                    let snapshot = probe_vdd_health_bounded(
+                    let snapshot = probe_vdd_health_bounded_with_preference(
                         generation,
                         std::time::Duration::from_millis(VDD_PROBE_TIMEOUT_MS),
+                        prefer_virtual,
                     );
                     if let Ok(mut guard) = pending.lock() {
                         let should_replace = guard.as_ref().is_none_or(|prev| {
@@ -5248,9 +5304,21 @@ mod tests {
             parse_cli_args(args(&["--session-agent"])).unwrap(),
             CliOptions {
                 session_agent: true,
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--no-vdd", "--headless"])).unwrap(),
+            CliOptions {
+                no_vdd: true,
+                headless: true,
                 ..default_opts
             }
         );
+        let mut cfg = HostConfig::default();
+        assert!(cfg.prefer_virtual_display);
+        cfg.apply_no_vdd_override(true);
+        assert!(!cfg.prefer_virtual_display);
         assert!(parse_cli_args(args(&["--unknown"])).is_err());
     }
 

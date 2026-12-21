@@ -264,6 +264,13 @@ impl HostConfig {
         }
     }
 
+    /// Applies the `--no-vdd` CLI alias override (`prefer_virtual_display = false`).
+    pub fn apply_no_vdd_override(&mut self, no_vdd: bool) {
+        if no_vdd {
+            self.prefer_virtual_display = false;
+        }
+    }
+
     /// Loads configuration from `path`, falling back to defaults when the file is absent.
     pub fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {
@@ -2782,5 +2789,15 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_vdd_override_maps_to_prefer_virtual_display_false() {
+        let mut cfg = HostConfig::default();
+        assert!(cfg.prefer_virtual_display);
+        cfg.apply_no_vdd_override(false);
+        assert!(cfg.prefer_virtual_display);
+        cfg.apply_no_vdd_override(true);
+        assert!(!cfg.prefer_virtual_display);
     }
 }

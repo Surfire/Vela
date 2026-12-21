@@ -8,8 +8,23 @@
 //! - Hard zero-read invariant on password fields: checks `UIA_IsPasswordPropertyId` /
 //!   `ES_PASSWORD` BEFORE ever reading `UIA_ValueValuePropertyId` or `ValuePattern::CurrentValue`.
 
+use crate::windows_mgr::{DisplayPlacementBounds, resolve_strict_display_target};
 use vela_protocol::{AX_TREE_MAX_DEPTH, AX_TREE_MAX_NODES, AxElementNode, ControlMessage};
 use vela_transport::ClientPermissionTier;
+
+/// Default maximum number of intersecting top-level windows traversed on a target display
+/// when `window_id` is omitted.
+pub const AX_TREE_MAX_DISPLAY_WINDOWS: usize = 4;
+
+/// Candidate top-level window metadata (Z-order) used for display-scoped UIA window selection
+/// and off-display culling before touching COM/UIA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayWindowCandidate {
+    pub window_id: u32,
+    /// `(left, top, width, height)` in virtual-desktop screen pixels (may have negative origin).
+    pub rect: (i32, i32, i32, i32),
+    pub is_foreground: bool,
+}
 
 /// Structured result of an on-demand sparse UIA tree capture.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,8 +101,111 @@ pub fn parse_token(raw: &str) -> Option<(u32, usize)> {
     Some((gen_id, idx))
 }
 
+/// Computes the overlapping pixel area between `window_rect` `(left, top, width, height)`
+/// and `display_bounds` `(left, top, width, height)` using overflow-safe `i64` arithmetic.
+/// Supports negative-origin secondary monitors (left/above primary).
+pub fn intersection_area_with_display(
+    window_rect: (i32, i32, i32, i32),
+    display_bounds: (i32, i32, i32, i32),
+) -> i64 {
+    let (wl, wt, ww, wh) = window_rect;
+    let (dl, dt, dw, dh) = display_bounds;
+    if ww <= 0 || wh <= 0 || dw <= 0 || dh <= 0 {
+        return 0;
+    }
+    let w_left = i64::from(wl);
+    let w_top = i64::from(wt);
+    let w_right = w_left + i64::from(ww);
+    let w_bottom = w_top + i64::from(wh);
+
+    let d_left = i64::from(dl);
+    let d_top = i64::from(dt);
+    let d_right = d_left + i64::from(dw);
+    let d_bottom = d_top + i64::from(dh);
+
+    let ix = w_right.min(d_right) - w_left.max(d_left);
+    let iy = w_bottom.min(d_bottom) - w_top.max(d_top);
+    if ix > 0 && iy > 0 { ix * iy } else { 0 }
+}
+
+/// Returns `true` iff `window_rect` `(left, top, width, height)` intersects `display_bounds`
+/// `(left, top, width, height)` with non-zero overlapping area.
+pub fn rect_intersects_display(
+    window_rect: (i32, i32, i32, i32),
+    display_bounds: (i32, i32, i32, i32),
+) -> bool {
+    intersection_area_with_display(window_rect, display_bounds) > 0
+}
+
+/// Display/window rectangle `(left, top, width, height)` in virtual-desktop pixels.
+pub type ScreenRect = (i32, i32, i32, i32);
+
+/// Resolves the exact target display bounds `(left, top, width, height)` for `capture_ax_tree`.
+///
+/// When `display_id` is non-empty, strictly routes through [`resolve_strict_display_target`]
+/// without silently falling back to another monitor. When omitted/blank, uses `fallback_bounds`.
+pub fn resolve_ax_tree_display_bounds(
+    displays: &[DisplayPlacementBounds],
+    display_id: Option<&str>,
+    fallback_bounds: ScreenRect,
+) -> Result<ScreenRect, (String, String, bool)> {
+    if let Some(raw) = display_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let target = resolve_strict_display_target(displays, raw)?;
+        Ok(target.monitor_rect)
+    } else {
+        Ok(fallback_bounds)
+    }
+}
+
+/// Selects top-level window ID(s) belonging to `display_bounds` and culls off-display windows
+/// before UIA traversal.
+///
+/// - When `requested_window_id` is `Some(wid)` (`wid != 0`): if `wid` appears in `candidates`,
+///   culls it if disjoint from `display_bounds`; otherwise returns `[wid]` for Win32 rect check.
+/// - When `requested_window_id` is `None` (or `Some(0)`): culls every candidate disjoint from
+///   `display_bounds`, prioritizes the foreground window ONLY when it intersects `display_bounds`,
+///   and keeps up to `max_windows` intersecting windows in Z-order.
+pub fn select_target_display_windows(
+    candidates: &[DisplayWindowCandidate],
+    display_bounds: (i32, i32, i32, i32),
+    requested_window_id: Option<u32>,
+    max_windows: usize,
+) -> Vec<u32> {
+    if let Some(wid) = requested_window_id.filter(|&id| id != 0) {
+        if let Some(found) = candidates.iter().find(|c| c.window_id == wid) {
+            return if rect_intersects_display(found.rect, display_bounds) {
+                vec![wid]
+            } else {
+                Vec::new()
+            };
+        }
+        return vec![wid];
+    }
+
+    let cap = max_windows.max(1);
+    let mut selected = Vec::with_capacity(cap);
+    if let Some(fg) = candidates.iter().find(|c| {
+        c.window_id != 0 && c.is_foreground && rect_intersects_display(c.rect, display_bounds)
+    }) {
+        selected.push(fg.window_id);
+    }
+    for cand in candidates {
+        if selected.len() >= cap {
+            break;
+        }
+        if cand.window_id == 0 || selected.contains(&cand.window_id) {
+            continue;
+        }
+        if rect_intersects_display(cand.rect, display_bounds) {
+            selected.push(cand.window_id);
+        }
+    }
+    selected
+}
+
 /// Normalizes a screen-space rectangle `(left, top, right, bottom)` against `container_bounds`
 /// `(c_left, c_top, c_width, c_height)` into `[x, y, w, h]` clamped to `[0.0, 1.0]`.
+/// Properly handles negative-origin secondary monitors (e.g. `c_left = -1920`, `c_top = -1080`).
 pub fn normalize_rect(
     left: i32,
     top: i32,
@@ -99,18 +217,68 @@ pub fn normalize_rect(
     if cw <= 0 || ch <= 0 {
         return [0.0, 0.0, 0.0, 0.0];
     }
+    let cl_f = f64::from(cl);
+    let ct_f = f64::from(ct);
     let cw_f = f64::from(cw);
     let ch_f = f64::from(ch);
-    let x0 = ((f64::from(left - cl)) / cw_f).clamp(0.0, 1.0);
-    let y0 = ((f64::from(top - ct)) / ch_f).clamp(0.0, 1.0);
-    let x1 = ((f64::from(right - cl)) / cw_f).clamp(x0, 1.0);
-    let y1 = ((f64::from(bottom - ct)) / ch_f).clamp(y0, 1.0);
+    let x0 = ((f64::from(left) - cl_f) / cw_f).clamp(0.0, 1.0);
+    let y0 = ((f64::from(top) - ct_f) / ch_f).clamp(0.0, 1.0);
+    let x1 = ((f64::from(right) - cl_f) / cw_f).clamp(x0, 1.0);
+    let y1 = ((f64::from(bottom) - ct_f) / ch_f).clamp(y0, 1.0);
     [
         x0 as f32,
         y0 as f32,
         (x1 - x0).max(0.0) as f32,
         (y1 - y0).max(0.0) as f32,
     ]
+}
+
+/// Normalizes a screen-space rectangle `(left, top, right, bottom)` relative to `display_bounds`,
+/// returning `None` when a non-empty rectangle is completely outside `display_bounds`.
+pub fn normalize_rect_on_display(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    display_bounds: (i32, i32, i32, i32),
+) -> Option<[f32; 4]> {
+    let width = right.saturating_sub(left);
+    let height = bottom.saturating_sub(top);
+    if width > 0
+        && height > 0
+        && !rect_intersects_display((left, top, width, height), display_bounds)
+    {
+        return None;
+    }
+    Some(normalize_rect(left, top, right, bottom, display_bounds))
+}
+
+/// Converts normalized `[x, y, w, h]` in `[0.0, 1.0]` to `[x0, y0, w, h]` in `norm1000`
+/// using dual-endpoint `(x0, y0)` / `(x1, y1)` quantization before computing `w = x1 - x0`
+/// and `h = y1 - y0`, avoiding cumulative rounding drift (`<= 2px` on 1920p/2560p).
+pub fn quantize_rect_norm_to_1000(rect_norm: [f32; 4]) -> [u16; 4] {
+    let x0_f = f64::from(rect_norm[0]).clamp(0.0, 1.0);
+    let y0_f = f64::from(rect_norm[1]).clamp(0.0, 1.0);
+    let x1_f = (x0_f + f64::from(rect_norm[2]).max(0.0)).clamp(x0_f, 1.0);
+    let y1_f = (y0_f + f64::from(rect_norm[3]).max(0.0)).clamp(y0_f, 1.0);
+
+    let x0 = (x0_f * 1000.0).round().clamp(0.0, 1000.0) as u16;
+    let y0 = (y0_f * 1000.0).round().clamp(0.0, 1000.0) as u16;
+    let x1 = (x1_f * 1000.0).round().clamp(f64::from(x0), 1000.0) as u16;
+    let y1 = (y1_f * 1000.0).round().clamp(f64::from(y0), 1000.0) as u16;
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
+/// Normalizes screen-space `(left, top, right, bottom)` directly against `display_bounds` into
+/// dual-endpoint quantized `norm1000` `[x0, y0, w, h]`.
+pub fn normalize_rect_to_1000(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    display_bounds: (i32, i32, i32, i32),
+) -> [u16; 4] {
+    quantize_rect_norm_to_1000(normalize_rect(left, top, right, bottom, display_bounds))
 }
 
 /// Extracts correlated `request_id` from v0.8 request messages (`0` for unsolicited/other frames).
@@ -223,6 +391,7 @@ enum WorkerCmd {
     CaptureTree {
         window_id: Option<u32>,
         container_bounds: (i32, i32, i32, i32),
+        candidates: Vec<DisplayWindowCandidate>,
         max_depth: u8,
         max_nodes: u16,
         reply: std::sync::mpsc::Sender<Result<WinAxTreeCapture, (String, String, bool)>>,
@@ -277,6 +446,23 @@ impl WinAxTreeEngine {
         max_depth: u8,
         max_nodes: u16,
     ) -> Result<WinAxTreeCapture, (String, String, bool)> {
+        self.capture_tree_for_display(
+            window_id,
+            container_bounds,
+            Vec::new(),
+            max_depth,
+            max_nodes,
+        )
+    }
+
+    pub fn capture_tree_for_display(
+        &self,
+        window_id: Option<u32>,
+        container_bounds: (i32, i32, i32, i32),
+        candidates: Vec<DisplayWindowCandidate>,
+        max_depth: u8,
+        max_nodes: u16,
+    ) -> Result<WinAxTreeCapture, (String, String, bool)> {
         #[cfg(windows)]
         {
             let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -284,6 +470,7 @@ impl WinAxTreeEngine {
                 .send(WorkerCmd::CaptureTree {
                     window_id,
                     container_bounds,
+                    candidates,
                     max_depth,
                     max_nodes,
                     reply: reply_tx,
@@ -307,7 +494,13 @@ impl WinAxTreeEngine {
         }
         #[cfg(not(windows))]
         {
-            let _ = (window_id, container_bounds, max_depth, max_nodes);
+            let _ = (
+                window_id,
+                container_bounds,
+                candidates,
+                max_depth,
+                max_nodes,
+            );
             Err((
                 "NOT_SUPPORTED".into(),
                 "Windows UIA tree capture is only available on Windows".into(),
@@ -397,8 +590,10 @@ impl WinAxTreeEngine {
 #[cfg(windows)]
 mod windows_uia {
     use super::{
-        WinAxActionOutcome, WinAxTreeCapture, WorkerCmd, clamp_tree_limits, format_token,
-        is_secure_password_control, normalize_rect, parse_token,
+        AX_TREE_MAX_DISPLAY_WINDOWS, DisplayWindowCandidate, WinAxActionOutcome, WinAxTreeCapture,
+        WorkerCmd, clamp_tree_limits, format_token, is_secure_password_control,
+        normalize_rect_on_display, parse_token, rect_intersects_display,
+        select_target_display_windows,
     };
     use std::collections::{HashMap, VecDeque};
     use std::sync::mpsc::Receiver;
@@ -496,6 +691,7 @@ mod windows_uia {
                 WorkerCmd::CaptureTree {
                     window_id,
                     container_bounds,
+                    candidates,
                     max_depth,
                     max_nodes,
                     reply,
@@ -513,10 +709,13 @@ mod windows_uia {
                     };
                     let res = capture_tree_impl(
                         uia,
-                        window_id,
-                        container_bounds,
-                        max_depth,
-                        max_nodes,
+                        CaptureTreeRequest {
+                            window_id,
+                            container_bounds,
+                            candidates: &candidates,
+                            max_depth,
+                            max_nodes,
+                        },
                         &mut generation,
                         &mut cache,
                     );
@@ -558,48 +757,105 @@ mod windows_uia {
         }
     }
 
-    fn capture_tree_impl(
-        uia: &IUIAutomation,
+    struct CaptureTreeRequest<'a> {
         window_id: Option<u32>,
         container_bounds: (i32, i32, i32, i32),
+        candidates: &'a [DisplayWindowCandidate],
         max_depth: u8,
         max_nodes: u16,
+    }
+
+    fn capture_tree_impl(
+        uia: &IUIAutomation,
+        req: CaptureTreeRequest<'_>,
         generation: &mut u32,
         cache: &mut HashMap<usize, CachedUiaNode>,
     ) -> Result<WinAxTreeCapture, (String, String, bool)> {
+        let CaptureTreeRequest {
+            window_id,
+            container_bounds,
+            candidates,
+            max_depth,
+            max_nodes,
+        } = req;
         let start = Instant::now();
         let (depth_cap, node_cap) = clamp_tree_limits(max_depth, max_nodes);
 
-        let hwnd = match window_id {
-            Some(wid) if wid != 0 => HWND(wid as usize as *mut core::ffi::c_void),
-            _ => unsafe { GetForegroundWindow() },
-        };
-        if hwnd.0.is_null() {
-            return Err((
-                "TARGET_NOT_FOUND".into(),
-                "No target window found for UIA tree capture".into(),
-                true,
-            ));
+        let mut target_wids = select_target_display_windows(
+            candidates,
+            container_bounds,
+            window_id,
+            AX_TREE_MAX_DISPLAY_WINDOWS,
+        );
+        if target_wids.is_empty() && candidates.is_empty() && window_id.is_none() {
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.0.is_null() {
+                let mut wr = RECT::default();
+                let on_display = if unsafe { GetWindowRect(fg, &mut wr) }.is_ok() {
+                    rect_intersects_display(
+                        (
+                            wr.left,
+                            wr.top,
+                            wr.right.saturating_sub(wr.left),
+                            wr.bottom.saturating_sub(wr.top),
+                        ),
+                        container_bounds,
+                    )
+                } else {
+                    true
+                };
+                if on_display {
+                    target_wids.push(fg.0 as usize as u32);
+                }
+            }
         }
 
-        let effective_bounds = if window_id.is_some() {
+        // Always normalize coordinates relative to the target display's exact rect
+        // (never per-window rect), matching macOS `AxTreeSnapshotEngine`.
+        let display_bounds = container_bounds;
+
+        let mut roots: Vec<(u32, IUIAutomationElement)> = Vec::new();
+        for wid in target_wids {
+            let hwnd = HWND(wid as usize as *mut core::ffi::c_void);
+            if hwnd.0.is_null() {
+                continue;
+            }
             let mut wr = RECT::default();
             if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
-                (wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top)
-            } else {
-                container_bounds
+                let rw = wr.right.saturating_sub(wr.left);
+                let rh = wr.bottom.saturating_sub(wr.top);
+                if rw > 0
+                    && rh > 0
+                    && !rect_intersects_display((wr.left, wr.top, rw, rh), display_bounds)
+                {
+                    // Cull off-display window before UIA COM traversal.
+                    continue;
+                }
             }
-        } else {
-            container_bounds
-        };
+            if let Ok(root) = unsafe { uia.ElementFromHandle(hwnd) } {
+                roots.push((wid, root));
+            }
+        }
 
-        let root = unsafe { uia.ElementFromHandle(hwnd) }.map_err(|e| {
-            (
-                "TARGET_NOT_FOUND".into(),
-                format!("UIA ElementFromHandle failed: {e}"),
-                true,
-            )
-        })?;
+        *generation = generation.wrapping_add(1);
+        if *generation == 0 {
+            *generation = 1;
+        }
+        let gen_id = *generation;
+
+        if roots.is_empty() {
+            cache.clear();
+            let elapsed_ms = start.elapsed().as_millis().min(u128::from(u16::MAX)) as u16;
+            return Ok(WinAxTreeCapture {
+                generation: gen_id,
+                window_id: None,
+                truncated: false,
+                elapsed_ms,
+                elements: Vec::new(),
+            });
+        }
+
+        let primary_wid = roots.first().map(|(wid, _)| *wid);
         let walker = unsafe { uia.ControlViewWalker() }.map_err(|e| {
             (
                 "CAPTURE_FAILED".into(),
@@ -608,15 +864,12 @@ mod windows_uia {
             )
         })?;
 
-        *generation = generation.wrapping_add(1);
-        if *generation == 0 {
-            *generation = 1;
-        }
-        let gen_id = *generation;
         let mut next_cache: HashMap<usize, CachedUiaNode> = HashMap::with_capacity(node_cap);
         let mut elements: Vec<AxElementNode> = Vec::with_capacity(node_cap);
         let mut queue: VecDeque<(IUIAutomationElement, u8)> = VecDeque::new();
-        queue.push_back((root, 0));
+        for (_, root) in roots {
+            queue.push_back((root, 0));
+        }
 
         let mut truncated = false;
         let mut visited = 0usize;
@@ -684,9 +937,19 @@ mod windows_uia {
             let focused = unsafe { el.CurrentHasKeyboardFocus() }
                 .map(|b| b.as_bool())
                 .unwrap_or(false);
-            let rect_norm = unsafe { el.CurrentBoundingRectangle() }
-                .map(|r| normalize_rect(r.left, r.top, r.right, r.bottom, effective_bounds))
-                .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+            let rect_norm = match unsafe { el.CurrentBoundingRectangle() } {
+                Ok(r) => match normalize_rect_on_display(
+                    r.left,
+                    r.top,
+                    r.right,
+                    r.bottom,
+                    display_bounds,
+                ) {
+                    Some(norm) => norm,
+                    None => continue,
+                },
+                Err(_) => [0.0, 0.0, 0.0, 0.0],
+            };
 
             if is_secure || focused || !actions.is_empty() || !name.is_empty() || !value.is_empty()
             {
@@ -737,7 +1000,7 @@ mod windows_uia {
         let elapsed_ms = start.elapsed().as_millis().min(u128::from(u16::MAX)) as u16;
         Ok(WinAxTreeCapture {
             generation: gen_id,
-            window_id: Some(hwnd.0 as usize as u32),
+            window_id: primary_wid,
             truncated,
             elapsed_ms,
             elements,
@@ -1013,6 +1276,198 @@ mod tests {
         assert!((rect[1] - 0.20).abs() < 1e-5);
         assert!((rect[2] - 0.25).abs() < 1e-5);
         assert!((rect[3] - 0.20).abs() < 1e-5);
+    }
+
+    #[test]
+    fn negative_origin_secondary_monitors_normalize_without_clamping_to_zero() {
+        // Left secondary display: x in [-1920, 0), y in [0, 1080)
+        let left_display = (-1920, 0, 1920, 1080);
+        let btn = normalize_rect(-1440, 270, -960, 540, left_display);
+        assert!((btn[0] - 0.25).abs() < 1e-5);
+        assert!((btn[1] - 0.25).abs() < 1e-5);
+        assert!((btn[2] - 0.25).abs() < 1e-5);
+        assert!((btn[3] - 0.25).abs() < 1e-5);
+
+        // Above secondary display: x in [0, 2560), y in [-1440, 0)
+        let above_display = (0, -1440, 2560, 1440);
+        let top_btn = normalize_rect(640, -1080, 1280, -720, above_display);
+        assert!((top_btn[0] - 0.25).abs() < 1e-5);
+        assert!((top_btn[1] - 0.25).abs() < 1e-5);
+        assert!((top_btn[2] - 0.25).abs() < 1e-5);
+        assert!((top_btn[3] - 0.25).abs() < 1e-5);
+
+        // Diagonal negative-origin display: x in [-2560, 0), y in [-1440, 0)
+        let diag_display = (-2560, -1440, 2560, 1440);
+        let diag_btn = normalize_rect(-1280, -720, -640, -360, diag_display);
+        assert!((diag_btn[0] - 0.50).abs() < 1e-5);
+        assert!((diag_btn[1] - 0.50).abs() < 1e-5);
+        assert!((diag_btn[2] - 0.25).abs() < 1e-5);
+        assert!((diag_btn[3] - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn resolve_ax_tree_display_bounds_uses_strict_target_including_negative_monitors() {
+        let displays = vec![
+            DisplayPlacementBounds {
+                display_id: "primary".into(),
+                label: "Primary".into(),
+                device_name: r"\\.\DISPLAY1".into(),
+                is_virtual: false,
+                is_primary: true,
+                monitor_rect: (0, 0, 1920, 1080),
+                work_area: (0, 0, 1920, 1040),
+            },
+            DisplayPlacementBounds {
+                display_id: "physical:DISPLAY2".into(),
+                label: "Left Monitor".into(),
+                device_name: r"\\.\DISPLAY2".into(),
+                is_virtual: false,
+                is_primary: false,
+                monitor_rect: (-1920, -240, 1920, 1080),
+                work_area: (-1920, -240, 1920, 1040),
+            },
+            DisplayPlacementBounds {
+                display_id: "virtual".into(),
+                label: "Vela Virtual".into(),
+                device_name: r"\\.\DISPLAY3".into(),
+                is_virtual: true,
+                is_primary: false,
+                monitor_rect: (1920, 0, 1440, 900),
+                work_area: (1920, 0, 1440, 860),
+            },
+        ];
+
+        assert_eq!(
+            resolve_ax_tree_display_bounds(
+                &displays,
+                Some("physical:DISPLAY2"),
+                (0, 0, 1920, 1080)
+            ),
+            Ok((-1920, -240, 1920, 1080))
+        );
+        assert_eq!(
+            resolve_ax_tree_display_bounds(&displays, Some("virtual"), (0, 0, 1920, 1080)),
+            Ok((1920, 0, 1440, 900))
+        );
+        assert_eq!(
+            resolve_ax_tree_display_bounds(&displays, None, (0, 0, 1920, 1080)),
+            Ok((0, 0, 1920, 1080))
+        );
+        let err = resolve_ax_tree_display_bounds(
+            &displays,
+            Some("physical:DISPLAY99"),
+            (0, 0, 1920, 1080),
+        )
+        .expect_err("unknown display must not silently fall back");
+        assert_eq!(err.0, "TARGET_NOT_FOUND");
+    }
+
+    #[test]
+    fn off_monitor_window_culling_selects_target_display_windows_not_blind_foreground() {
+        let left_display = (-1920, 0, 1920, 1080);
+        let candidates = vec![
+            // Foreground window is on primary display (0..1920) -> MUST be culled for left_display
+            DisplayWindowCandidate {
+                window_id: 100,
+                rect: (100, 100, 800, 600),
+                is_foreground: true,
+            },
+            // Touches boundary x == -1920 + 1920 == 0 with 0 overlap -> MUST be culled
+            DisplayWindowCandidate {
+                window_id: 101,
+                rect: (0, 50, 600, 400),
+                is_foreground: false,
+            },
+            // Topmost window on left secondary display -> MUST be selected first
+            DisplayWindowCandidate {
+                window_id: 201,
+                rect: (-1700, 80, 1200, 800),
+                is_foreground: false,
+            },
+            // Window spanning across boundary into left display -> intersects, kept in Z-order
+            DisplayWindowCandidate {
+                window_id: 202,
+                rect: (-200, 100, 500, 400),
+                is_foreground: false,
+            },
+        ];
+
+        assert_eq!(
+            select_target_display_windows(&candidates, left_display, None, 4),
+            vec![201, 202]
+        );
+        // Explicit window_id on primary display is culled when targeting left display
+        assert_eq!(
+            select_target_display_windows(&candidates, left_display, Some(100), 4),
+            Vec::<u32>::new()
+        );
+        // Explicit window_id on left display is preserved
+        assert_eq!(
+            select_target_display_windows(&candidates, left_display, Some(201), 4),
+            vec![201]
+        );
+        // Off-display UIA element rect returns None instead of clamping to x=1.0 edge
+        assert_eq!(
+            normalize_rect_on_display(100, 100, 300, 200, left_display),
+            None
+        );
+        // On-display negative-coord element normalizes accurately
+        assert!(normalize_rect_on_display(-1600, 100, -1200, 300, left_display).is_some());
+
+        // When foreground IS on left_display, it is prioritized ahead of earlier Z-order entries
+        let mut fg_on_left = candidates;
+        fg_on_left[0].is_foreground = false;
+        fg_on_left[3].is_foreground = true;
+        assert_eq!(
+            select_target_display_windows(&fg_on_left, left_display, None, 4),
+            vec![202, 201]
+        );
+    }
+
+    #[test]
+    fn dual_endpoint_quantization_preserves_sub_2px_accuracy_across_monitors() {
+        // Classic single-width drift case: x0=0.0004, w=0.0004 -> x1=0.0008.
+        // Naive round(x0)+round(w) yields [0, 0, 0, 0]; dual-endpoint yields [0, 0, 1, 1].
+        let q = quantize_rect_norm_to_1000([0.0004, 0.0004, 0.0004, 0.0004]);
+        assert_eq!(q, [0, 0, 1, 1]);
+
+        // Sweep boxes across negative-origin 1920x1080 and 2560x1440 monitors:
+        // round-trip error on all 4 edges must remain <= 2.0 px!
+        for &(dl, dt, dw, dh) in &[
+            (-1920, 0, 1920, 1080),
+            (0, -1440, 2560, 1440),
+            (-2560, -1440, 2560, 1440),
+        ] {
+            for step in 0..20 {
+                let x = dl + step * (dw / 22);
+                let y = dt + step * (dh / 22);
+                let w = 137;
+                let h = 41;
+                let q1000 = normalize_rect_to_1000(x, y, x + w, y + h, (dl, dt, dw, dh));
+                let rx0 = f64::from(dl) + (f64::from(q1000[0]) / 1000.0) * f64::from(dw);
+                let ry0 = f64::from(dt) + (f64::from(q1000[1]) / 1000.0) * f64::from(dh);
+                let rx1 = f64::from(dl) + (f64::from(q1000[0] + q1000[2]) / 1000.0) * f64::from(dw);
+                let ry1 = f64::from(dt) + (f64::from(q1000[1] + q1000[3]) / 1000.0) * f64::from(dh);
+                assert!(
+                    (rx0 - f64::from(x)).abs() <= 2.0,
+                    "x0 drift > 2px: got {rx0}, expected {x} on ({dl},{dt},{dw},{dh})"
+                );
+                assert!(
+                    (ry0 - f64::from(y)).abs() <= 2.0,
+                    "y0 drift > 2px: got {ry0}, expected {y} on ({dl},{dt},{dw},{dh})"
+                );
+                assert!(
+                    (rx1 - f64::from(x + w)).abs() <= 2.0,
+                    "x1 drift > 2px: got {rx1}, expected {} on ({dl},{dt},{dw},{dh})",
+                    x + w
+                );
+                assert!(
+                    (ry1 - f64::from(y + h)).abs() <= 2.0,
+                    "y1 drift > 2px: got {ry1}, expected {} on ({dl},{dt},{dw},{dh})",
+                    y + h
+                );
+            }
+        }
     }
 
     #[test]

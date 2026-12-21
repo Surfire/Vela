@@ -18,6 +18,7 @@ use crate::daemon::session::{ConnectParams, StepSpec};
 use crate::daemon::{DaemonRequest, run_daemon_server, send_rpc};
 use crate::mcp::run_mcp_stdio;
 use crate::plugin::{PluginInstallOptions, PluginTarget, run_plugin_install};
+use crate::readiness::{ReadinessOptions, format_human_summary, run_readiness_check};
 use crate::store::{
     SavedCliHost, cli_client_id, ensure_cli_identity, identity_dir, import_desktop_hosts,
     load_hosts, remove_host, resolve_host, split_host_port, state_dir, upsert_host,
@@ -29,6 +30,7 @@ USAGE:
   vela <command> [args] [options]
 
 TRUST & HOSTS:
+  vela readiness [--json] [--mira-url <url>] Read-only <300ms local readiness check (permissions, displays, VDD, Mira)
   vela identity                              Show CLI's independent Ed25519 fingerprint & peer_id
   vela hosts list                            List saved remote Vela hosts
   vela hosts import-desktop                  Import host addresses/fingerprints read-only from Desktop Viewer
@@ -196,6 +198,47 @@ pub async fn run_cli(args: Vec<String>) -> i32 {
             if let Err(e) = run_mcp_stdio().await {
                 eprintln!("{e}");
                 return 1;
+            }
+            return 0;
+        }
+        "readiness" => {
+            let mut json_mode = false;
+            let mut opts = ReadinessOptions::default();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json_mode = true;
+                        i += 1;
+                    }
+                    "--mira-url" if i + 1 < args.len() => {
+                        opts.mira_url = args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        let err = ApiResponse::err(
+                            "INVALID_ARG",
+                            format!("unknown option '{other}' for `vela readiness`"),
+                            false,
+                        );
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&err)
+                                .unwrap_or_else(|_| "{\"ok\":false}".into())
+                        );
+                        return 1;
+                    }
+                }
+            }
+            let report = run_readiness_check(&opts).await;
+            if json_mode {
+                let resp = ApiResponse::ok(json!(report));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{\"ok\":false}".into())
+                );
+            } else {
+                print!("{}", format_human_summary(&report));
             }
             return 0;
         }

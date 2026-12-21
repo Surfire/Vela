@@ -12,6 +12,7 @@ pub mod config;
 pub mod cursor;
 pub mod diag_log;
 pub mod display;
+pub mod emergency_stop;
 pub mod gamepad;
 pub mod health;
 pub mod input;
