@@ -806,19 +806,36 @@ where
 /// Captures the thread's active desktop via GDI (`GetDC(None)` + `BitBlt(SRCCOPY | CAPTUREBLT)` +
 /// top-down 32bpp `GetDIBits`) as `(width, height, bgra_bytes)` with opaque alpha (`255`).
 pub fn capture_gdi_desktop_bgra() -> Result<(u16, u16, Vec<u8>)> {
+    capture_gdi_desktop_bgra_with_cursor(false)
+}
+
+/// Captures the thread's active desktop via GDI, optionally compositing the visible Win32 cursor
+/// (`draw_cursor == true` when `!client_cursor_enabled`).
+pub fn capture_gdi_desktop_bgra_with_cursor(draw_cursor: bool) -> Result<(u16, u16, Vec<u8>)> {
     #[cfg(windows)]
     {
-        sources::win32::capture_gdi_desktop_bgra_win32()
+        sources::win32::capture_gdi_desktop_bgra_win32(draw_cursor)
     }
     #[cfg(not(windows))]
     {
+        let _ = draw_cursor;
         anyhow::bail!("GDI desktop capture is only available on Windows")
     }
 }
 
 /// Captures the thread's active desktop via GDI and encodes a lossless crisp PNG [`EncodedStillFrame`].
 pub fn capture_gdi_still_frame(gop_id: u32, frame_id: u32) -> Result<EncodedStillFrame> {
-    let (w, h, bgra) = capture_gdi_desktop_bgra()?;
+    capture_gdi_still_frame_with_cursor(gop_id, frame_id, false)
+}
+
+/// Captures the thread's active desktop via GDI (optionally compositing the cursor) and encodes
+/// a lossless crisp PNG [`EncodedStillFrame`].
+pub fn capture_gdi_still_frame_with_cursor(
+    gop_id: u32,
+    frame_id: u32,
+    draw_cursor: bool,
+) -> Result<EncodedStillFrame> {
+    let (w, h, bgra) = capture_gdi_desktop_bgra_with_cursor(draw_cursor)?;
     still_worker::build_still_frame_png(
         gop_id,
         frame_id,
@@ -966,6 +983,7 @@ fn capture_region_or_window_bgra_win32(
             },
             ..Default::default()
         };
+        let _ = SelectObject(mem_dc, old);
         let mut bgra = vec![0u8; (cap_w as usize) * (cap_h as usize) * 4];
         let lines = if captured {
             GetDIBits(
@@ -981,7 +999,6 @@ fn capture_region_or_window_bgra_win32(
             0
         };
 
-        let _ = SelectObject(mem_dc, old);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);

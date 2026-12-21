@@ -26,6 +26,7 @@ pub struct ViewerHostSlotState {
     pub is_connecting: bool,
     pub is_connected: bool,
     pub is_disconnected: bool,
+    pub is_handoff_reconnecting: bool,
     pub is_standby: bool,
     pub has_received_first_frame: bool,
     pub disconnect_kind: Option<DisconnectKind>,
@@ -74,6 +75,7 @@ impl ViewerHostSlotState {
             is_connecting: true,
             is_connected: false,
             is_disconnected: false,
+            is_handoff_reconnecting: false,
             is_standby: false,
             has_received_first_frame: false,
             disconnect_kind: None,
@@ -125,6 +127,7 @@ impl ViewerHostSlotState {
         self.is_connecting = true;
         self.is_connected = false;
         self.is_disconnected = false;
+        self.is_handoff_reconnecting = false;
         self.is_standby = false;
         self.has_received_first_frame = false;
         self.disconnect_kind = None;
@@ -285,14 +288,20 @@ impl ViewerSessionPool {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let is_active = g.active_id.as_deref() == Some(slot_id);
         let entry = g.slots.get_mut(slot_id)?;
+        let preserve_last_frame = entry.is_handoff_reconnecting && entry.has_received_first_frame;
         entry.is_connecting = false;
         entry.is_connected = true;
         entry.is_disconnected = false;
+        entry.is_handoff_reconnecting = false;
         entry.disconnect_kind = None;
         entry.disconnect_reason.clear();
-        entry.has_received_first_frame = false;
+        entry.has_received_first_frame = preserve_last_frame;
         entry.is_likely_wan_route = is_likely_wan;
-        entry.status_text = format!("已确认连接 · 等待首帧 · {remote_label}");
+        entry.status_text = if preserve_last_frame {
+            format!("已恢复会话 · {remote_label}")
+        } else {
+            format!("已确认连接 · 等待首帧 · {remote_label}")
+        };
         entry.is_standby = !is_active;
         Some(SlotConnectedOutcome {
             is_active,
@@ -341,6 +350,7 @@ impl ViewerSessionPool {
         entry.is_connecting = false;
         entry.is_connected = false;
         entry.is_disconnected = true;
+        entry.is_handoff_reconnecting = false;
         entry.is_standby = false;
         entry.has_received_first_frame = false;
         entry.live_fps = 0;
@@ -373,6 +383,7 @@ impl ViewerSessionPool {
         entry.is_connecting = false;
         entry.is_connected = false;
         entry.is_disconnected = true;
+        entry.is_handoff_reconnecting = false;
         entry.is_standby = false;
         entry.has_received_first_frame = false;
         entry.live_fps = 0;
@@ -390,6 +401,30 @@ impl ViewerSessionPool {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = g.slots.get_mut(slot_id)?;
         entry.reset_for_reconnect(None, "正在重新连接并验证配对权限…");
+        Some(entry.saved_host.clone())
+    }
+
+    /// Marks `slot_id` as undergoing a seamless remote session handoff (`"正在切换远程会话…"`),
+    /// keeping `has_received_first_frame` and `remote_video_size` intact so the D3D11 canvas
+    /// continues displaying the last rendered frame without flashing black or exiting fullscreen.
+    pub fn mark_slot_handoff_reconnecting(
+        &self,
+        slot_id: &str,
+        status_text: &str,
+    ) -> Option<SavedHost> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = g.slots.get_mut(slot_id)?;
+        entry.is_handoff_reconnecting = true;
+        entry.is_connecting = true;
+        entry.is_connected = false;
+        entry.is_disconnected = false;
+        entry.disconnect_kind = None;
+        entry.disconnect_reason.clear();
+        entry.status_text = status_text.to_string();
+        entry.live_fps = 0;
+        entry.did_apply_initial_display_target = false;
+        entry.did_auto_correct_dpi = false;
+        entry.focus_notice_text = None;
         Some(entry.saved_host.clone())
     }
 

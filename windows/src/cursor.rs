@@ -1119,8 +1119,13 @@ mod windows_impl {
         let mut next_poll_at = Instant::now();
 
         let is_system = crate::service::is_running_as_system();
+        let mut last_attached_epoch: Option<u64> = None;
         let mut desktop_attached = if is_system {
-            crate::lock_screen::switch_current_thread_to_input_desktop_result().is_ok()
+            let ok = crate::lock_screen::switch_current_thread_to_input_desktop_result().is_ok();
+            if ok {
+                last_attached_epoch = desktop_coordinator.as_ref().map(|c| c.epoch());
+            }
+            ok
         } else {
             true
         };
@@ -1193,11 +1198,20 @@ mod windows_impl {
                 }
             }
 
+            let epoch_changed =
+                is_system && captured_epoch.is_some() && captured_epoch != last_attached_epoch;
+            if epoch_changed {
+                desktop_attached = false;
+                cached_shape = None;
+            }
             if is_system && !desktop_attached {
-                if last_desktop_attach.elapsed() >= Duration::from_millis(250) {
+                if epoch_changed || last_desktop_attach.elapsed() >= Duration::from_millis(250) {
                     desktop_attached =
                         crate::lock_screen::switch_current_thread_to_input_desktop_result().is_ok();
                     last_desktop_attach = Instant::now();
+                    if desktop_attached {
+                        last_attached_epoch = captured_epoch;
+                    }
                 }
                 if !desktop_attached {
                     next_poll_at = Instant::now() + Duration::from_millis(16);
@@ -1214,6 +1228,9 @@ mod windows_impl {
                     desktop_attached =
                         crate::lock_screen::switch_current_thread_to_input_desktop_result().is_ok();
                     last_desktop_attach = Instant::now();
+                    if desktop_attached {
+                        last_attached_epoch = captured_epoch;
+                    }
                 }
                 next_poll_at = Instant::now() + Duration::from_millis(16);
                 continue;

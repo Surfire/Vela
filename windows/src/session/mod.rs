@@ -50,7 +50,10 @@ use crate::display::{
 use crate::gamepad::{
     ActiveGamepadSummary, GamepadRumbleEvent, GamepadStatusSnapshot, VIGEMBUS_MISSING_MESSAGE,
 };
-use crate::lock_screen::{DesktopCapabilities, DesktopCoordinator, LockStateSnapshot};
+use crate::lock_screen::{
+    DesktopCapabilities, DesktopCoordinator, DesktopState, DesktopSwitchPolicy,
+    DesktopTransitionAction, LockStateSnapshot, SECURE_PROMPT_INPUT_GUARD,
+};
 use crate::windows_mgr::interaction::{ActiveAppInfo, EditableFocusResult, FocusDecision};
 use crate::windows_mgr::{
     DisplayPlacementBounds, MoveWindowOutcome, RawSpatialWindow, WindowSpatialTracker,
@@ -429,6 +432,9 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn display_status(&self) -> DisplayModeStatus;
     fn clipboard_sync_enabled(&self) -> bool;
     fn inject_input(&self, event: &InputEvent);
+    fn inject_input_with_policy(&self, event: &InputEvent, _policy: DesktopSwitchPolicy) {
+        self.inject_input(event);
+    }
     fn inject_winlogon_unlock_text(
         &self,
         text: &str,
@@ -444,6 +450,12 @@ pub trait HostPlatform: Send + Sync + 'static {
         );
     }
     fn inject_fast_input(&self, pkt: &FastInputPacket);
+    fn inject_fast_input_with_policy(&self, pkt: &FastInputPacket, _policy: DesktopSwitchPolicy) {
+        self.inject_fast_input(pkt);
+    }
+    /// Toggles v0.8.3+ logical-point `PointerDelta` DPI scaling (`true` ONLY when peer negotiated
+    /// `ProtocolExtensionCapabilities { supports_display_geometry_v2: true }`).
+    fn set_logical_delta_mode(&self, _enabled: bool) {}
     /// Releases all held remote keyboard keys, mouse buttons, synthetic pen contact/range, and
     /// zeroes all connected virtual gamepad slots to neutral without unplugging them.
     fn release_all_keys(&self) {}
@@ -652,6 +664,16 @@ pub trait HostPlatform: Send + Sync + 'static {
     ) -> Result<EncodedStillFrame> {
         self.capture_lock_screen_frame(gop_id, frame_id)
             .ok_or_else(|| anyhow::anyhow!("lock-screen still capture unavailable"))
+    }
+    /// Strict lock-screen GDI capture with optional Win32 cursor compositing (`draw_cursor == true`
+    /// when `!client_cursor_enabled`).
+    fn capture_lock_screen_frame_with_cursor_checked(
+        &self,
+        gop_id: u32,
+        frame_id: u32,
+        _draw_cursor: bool,
+    ) -> Result<EncodedStillFrame> {
+        self.capture_lock_screen_frame_checked(gop_id, frame_id)
     }
 
     // --- Wave 2 Adaptive Workspace Profiles & Opt-in Telemetry ---
@@ -862,10 +884,16 @@ enum AutoFollowTrigger {
     AfterInputDelay,
 }
 
-/// Converts a `LockStateSnapshot` into the wire `ControlMessage::ScreenLockState`.
+/// Converts a `LockStateSnapshot` into the wire `ControlMessage::ScreenLockState`
+/// (`locked: true` for `PreLogon | Locked`, `locked: false` for `SecurePrompt`).
 pub fn lock_snapshot_to_control_message(snap: &LockStateSnapshot) -> ControlMessage {
+    let locked = match snap.effective_state() {
+        DesktopState::PreLogon | DesktopState::Locked => true,
+        DesktopState::SecurePrompt => false,
+        _ => snap.locked,
+    };
     ControlMessage::ScreenLockState {
-        locked: snap.locked,
+        locked,
         screen_sharing_available: snap.service_unlock_available,
         suggested_username: snap.suggested_username.clone(),
     }
@@ -889,12 +917,15 @@ struct LockGdiPump {
 }
 
 impl LockGdiPump {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         session: Arc<VelaSession>,
         platform: Arc<dyn HostPlatform>,
         latest_video_ids: Arc<AtomicU64>,
         video_paused_flag: Arc<AtomicBool>,
+        client_cursor_flag: Arc<AtomicBool>,
         desktop_coordinator: Arc<DesktopCoordinator>,
+        lock_still_unfrozen_tx: mpsc::Sender<u64>,
         capture_epoch: u64,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
@@ -915,6 +946,9 @@ impl LockGdiPump {
                 {
                     break;
                 }
+                if coord_send.mark_lock_still_delivered(capture_epoch) {
+                    let _ = lock_still_unfrozen_tx.try_send(capture_epoch);
+                }
             }
         });
 
@@ -933,7 +967,12 @@ impl LockGdiPump {
                             unpack_video_ids(latest_video_ids.load(Ordering::Relaxed));
                         let gop_id = last_gop.max(1);
                         let frame_id = last_frame.saturating_add(gdi_seq);
-                        match platform.capture_lock_screen_frame_checked(gop_id, frame_id) {
+                        let draw_cursor = !client_cursor_flag.load(Ordering::Acquire);
+                        match platform.capture_lock_screen_frame_with_cursor_checked(
+                            gop_id,
+                            frame_id,
+                            draw_cursor,
+                        ) {
                             Ok(frame) => {
                                 if desktop_coordinator.can_publish_lock_still(capture_epoch) {
                                     let _ = tx.try_send(frame);
@@ -1146,6 +1185,71 @@ fn build_session_displays_update(
         active_display_id: resolved_active_id,
         virtual_supported,
     }
+}
+
+/// Enforces the hard Primary-only `(0, 0)` display invariant whenever `!state.is_interactive()`
+/// (`PreLogon | Locked | SecurePrompt | Transitioning | AccessDenied`):
+/// - Never creates or configures a virtual display.
+/// - Binds session target & `SharedDisplayGeometry` strictly to the Primary physical monitor at `(0, 0)`.
+/// - Advertises `HostDisplaysUpdate { displays: [primary_only], active_display_id: "primary", virtual_supported: false }`.
+fn bind_non_interactive_primary_display(
+    platform: &Arc<dyn HostPlatform>,
+    desktop_epoch: u64,
+) -> (u16, u16, u8, Orientation, Option<String>, ControlMessage) {
+    let monitors = platform.enumerate_displays();
+    let disp = platform.display_status();
+    let mut primary_mon = monitors
+        .iter()
+        .find(|m| !m.is_virtual && m.is_primary)
+        .or_else(|| monitors.iter().find(|m| !m.is_virtual))
+        .cloned()
+        .unwrap_or_else(|| MonitorDescriptor {
+            device_name: String::new(),
+            adapter_string: disp.active_monitor_name.clone(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: disp.width.max(2),
+            height: disp.height.max(2),
+            scale: disp.scale.clamp(1, 3),
+            refresh_hz: 60,
+        });
+    primary_mon.is_primary = true;
+    primary_mon.is_virtual = false;
+    primary_mon.left = 0;
+    primary_mon.top = 0;
+    let (enc_w, enc_h) = compute_encode_dimensions(
+        primary_mon.width,
+        primary_mon.height,
+        primary_mon.width,
+        primary_mon.height,
+    );
+    let scale = primary_mon.scale.clamp(1, 3);
+    let orientation = if enc_w >= enc_h {
+        Orientation::Landscape
+    } else {
+        Orientation::Portrait
+    };
+    let dev_opt =
+        (!primary_mon.device_name.trim().is_empty()).then(|| primary_mon.device_name.clone());
+    platform.bind_session_display_target(dev_opt.clone(), false);
+    if let Some(geom_store) = platform.shared_display_geometry() {
+        let snaps = crate::display::build_display_geometry_snapshots(
+            std::slice::from_ref(&primary_mon),
+            desktop_epoch,
+            dev_opt.as_deref().map(|dev| (dev, enc_w, enc_h)),
+        );
+        let _ = geom_store.bind_and_refresh(snaps, None, dev_opt.as_deref());
+    }
+    let displays =
+        build_host_display_list_with_virtual_hint(std::slice::from_ref(&primary_mon), false, None);
+    let displays_msg = ControlMessage::HostDisplaysUpdate {
+        displays,
+        active_display_id: "primary".to_string(),
+        virtual_supported: false,
+    };
+    (enc_w, enc_h, scale, orientation, dev_opt, displays_msg)
 }
 
 fn restart_cursor_pump(
@@ -1362,7 +1466,7 @@ struct ActiveVideoHandles {
     display_scale: Arc<AtomicU8>,
     desktop_coordinator: Arc<DesktopCoordinator>,
     keyframe_unfrozen_tx: mpsc::Sender<u64>,
-    peer_ext_caps: Arc<Mutex<(bool, bool)>>,
+    peer_ext_caps: Arc<Mutex<(u16, bool, bool)>>,
     is_wan_flag: Arc<AtomicBool>,
 }
 
@@ -1371,7 +1475,7 @@ impl ActiveVideoHandles {
         video_paused_flag: Arc<AtomicBool>,
         desktop_coordinator: Arc<DesktopCoordinator>,
         keyframe_unfrozen_tx: mpsc::Sender<u64>,
-        peer_ext_caps: Arc<Mutex<(bool, bool)>>,
+        peer_ext_caps: Arc<Mutex<(u16, bool, bool)>>,
         is_wan_flag: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -1570,7 +1674,7 @@ impl ActiveVideoHandles {
                             );
                             break;
                         }
-                        if ext_caps_v.lock().map(|g| g.1).unwrap_or(false)
+                        if ext_caps_v.lock().map(|g| g.2).unwrap_or(false)
                             && let Some(geom_store) = plat_v.shared_display_geometry()
                             && let Err(err) =
                                 sess_v.send_control(&geom_store.to_wire_message()).await
@@ -1703,6 +1807,7 @@ pub async fn run_server_loop_with_control(
     status_tx: watch::Sender<SessionStatusSnapshot>,
     control: SessionControlHandle,
 ) {
+    let mut server = Some(server);
     let mut pending_next: Option<VelaSession> = None;
     let mut came_from_supersede = false;
     loop {
@@ -1712,11 +1817,17 @@ pub async fn run_server_loop_with_control(
                 came_from_supersede = false;
                 (s, prev)
             }
-            None => match server.accept().await {
-                Some(s) => (s, false),
-                None => break,
-            },
+            None => {
+                let Some(srv) = server.as_ref() else {
+                    break;
+                };
+                match srv.accept().await {
+                    Some(s) => (s, false),
+                    None => break,
+                }
+            }
         };
+        let host_auth = server.as_ref().map(|srv| Arc::clone(srv.auth()));
         let session = Arc::new(session);
         control.set_active(Some(Arc::clone(&session)));
         let _active_guard = ActiveSessionGuard {
@@ -1731,13 +1842,18 @@ pub async fn run_server_loop_with_control(
             WARM_PAUSE_GRACE_DURATION,
             Arc::clone(&superseded),
             from_supersede,
-            Some(Arc::clone(server.auth())),
+            host_auth,
         ));
         let res = loop {
             tokio::select! {
                 biased;
                 done = &mut sess_fut => break done,
-                next = server.accept(), if pending_next.is_none() => {
+                next = async {
+                    match server.as_ref() {
+                        Some(srv) => srv.accept().await,
+                        None => None,
+                    }
+                }, if pending_next.is_none() && server.is_some() => {
                     match next {
                         Some(new_sess) => {
                             info!(
@@ -1751,6 +1867,9 @@ pub async fn run_server_loop_with_control(
                             came_from_supersede = true;
                         }
                         None => {
+                            // Drop our `Arc<VelaServer>` immediately before awaiting slow capture/VDD
+                            // session teardown so UDP `:47890` unbinds in <100ms for session handoff.
+                            server = None;
                             break sess_fut.await;
                         }
                     }
@@ -1875,16 +1994,23 @@ async fn handle_session_with_options(
     });
     let _ = desktop_coordinator.on_state_change(&initial_probe_lock);
     platform.set_desktop_epoch(desktop_coordinator.epoch());
-    let is_locked_flag = Arc::new(AtomicBool::new(initial_probe_lock.locked));
-    let peer_ext_caps = Arc::new(Mutex::new((false, false)));
+    platform.set_logical_delta_mode(false);
+    let is_locked_flag = Arc::new(AtomicBool::new(
+        !desktop_coordinator.state().is_interactive(),
+    ));
+    let peer_ext_caps = Arc::new(Mutex::new((0u16, false, false)));
     let mut sent_ext_caps_ack = false;
-    let (desktop_rebuild_tx, mut desktop_rebuild_rx) = mpsc::channel::<u64>(8);
+    let (desktop_transition_tx, mut desktop_transition_rx) =
+        mpsc::unbounded_channel::<(LockStateSnapshot, DesktopTransitionAction)>();
     let (keyframe_unfrozen_tx, mut keyframe_unfrozen_rx) = mpsc::channel::<u64>(8);
+    let (lock_still_unfrozen_tx, mut lock_still_unfrozen_rx) = mpsc::channel::<u64>(8);
+    let mut uac_guard_unfreeze_deadline: Option<tokio::time::Instant> = None;
     let last_remote_input_ms = Arc::new(AtomicU64::new(0));
     let known_window_ids = Arc::new(Mutex::new(HashSet::<u32>::new()));
     let suppressed_return_ids = Arc::new(Mutex::new(HashSet::<u32>::new()));
     let has_vdd_flag = Arc::new(AtomicBool::new(false));
     let video_paused_flag = Arc::new(AtomicBool::new(false));
+    let client_cursor_flag = Arc::new(AtomicBool::new(true));
     let profile_store = platform.workspace_profile_store();
     let telemetry = platform.telemetry();
     let client_mic = platform
@@ -2386,6 +2512,7 @@ async fn handle_session_with_options(
     let mut cursor_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_app_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut lock_pump_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut gdi_pump: Option<LockGdiPump> = None;
     let display_thumb_flight = ThumbnailSingleFlight::new();
     let window_thumb_flight = ThumbnailSingleFlight::new();
     let mut input_state = SessionInputState::new(session_start);
@@ -2413,7 +2540,8 @@ async fn handle_session_with_options(
     let mut current_target_hz: u16 = 60;
     let mut active_vdd_hz: Option<u16> = None;
     let mut active_device_name: Option<String> = None;
-    let mut current_display_target: Option<String> = None;
+    let mut desired_display_target: Option<String> = None;
+    let mut vdd_attached_spec: Option<(VirtualDisplaySpec, Option<String>)> = None;
     let mut active_target_is_virtual = false;
     let mut active_display_id = "virtual".to_string();
     let mut video_paused = false;
@@ -2476,7 +2604,11 @@ async fn handle_session_with_options(
                             Err(_) => break 'session_loop,
                         },
                         Some((new_w, new_h, reason)) = res_change_rx.recv() => {
-                            if has_completed_hello && !video_paused && (new_w != current_enc_width || new_h != current_enc_height) {
+                            if has_completed_hello
+                                && !video_paused
+                                && desktop_coordinator.state().is_interactive()
+                                && (new_w != current_enc_width || new_h != current_enc_height)
+                            {
                                 current_enc_width = new_w;
                                 current_enc_height = new_h;
                                 let effective_color = effective_video_color_mode(
@@ -2532,8 +2664,267 @@ async fn handle_session_with_options(
                                 });
                             }
                         },
-                        Some(_rebuild_epoch) = desktop_rebuild_rx.recv() => {
-                            if has_completed_hello && !video_paused {
+                        Some((snap, action)) = desktop_transition_rx.recv() => {
+                            uac_guard_unfreeze_deadline = None;
+                            if session
+                                .send_control(&lock_snapshot_to_control_message(&snap))
+                                .await
+                                .is_err()
+                            {
+                                break 'session_loop;
+                            }
+                            let (ext_ver, send_v2, send_geom_v2) = peer_ext_caps
+                                .lock()
+                                .map(|g| *g)
+                                .unwrap_or((0, false, false));
+                            if send_v2
+                                && session
+                                    .send_control(
+                                        &desktop_coordinator.to_desktop_state_v2_for_version(ext_ver),
+                                    )
+                                    .await
+                                    .is_err()
+                            {
+                                break 'session_loop;
+                            }
+                            if !action.next_state.is_interactive() {
+                                // Non-interactive (`PreLogon | Locked | SecurePrompt | Transitioning | AccessDenied`):
+                                // 1. Pause/stop WGC/MF video pipeline WITHOUT detaching VDD so open
+                                //    windows stay put during UAC or short lock!
+                                warm_pause_deadline = None;
+                                video_handles.stop().await;
+                                if let Some(prev) = gdi_pump.take() {
+                                    prev.stop_async().await;
+                                }
+                                // 2. Rebind SharedDisplayGeometry & effective target strictly to Primary (0, 0).
+                                let plat_prim = Arc::clone(&platform);
+                                let epoch_prim = action.desktop_epoch;
+                                let (prim_w, prim_h, prim_scale, prim_orient, prim_dev, displays_msg) =
+                                    tokio::task::spawn_blocking(move || {
+                                        bind_non_interactive_primary_display(&plat_prim, epoch_prim)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        bind_non_interactive_primary_display(&platform, epoch_prim)
+                                    });
+                                active_target_is_virtual = false;
+                                active_display_id = "primary".to_string();
+                                active_device_name = prim_dev;
+                                has_vdd_flag.store(false, Ordering::Relaxed);
+                                current_enc_width = prim_w;
+                                current_enc_height = prim_h;
+                                current_enc_scale = prim_scale;
+                                current_enc_orientation = prim_orient;
+                                status_tx.send_modify(|s| {
+                                    s.encode_width = Some(prim_w);
+                                    s.encode_height = Some(prim_h);
+                                });
+                                if has_completed_hello {
+                                    let _ = session
+                                        .send_control(&ControlMessage::DisplayChanged {
+                                            width: prim_w,
+                                            height: prim_h,
+                                            scale: prim_scale,
+                                            orientation: prim_orient,
+                                            color_primaries: Some("bt709".to_string()),
+                                            color_transfer: Some("sdr".to_string()),
+                                        })
+                                        .await;
+                                    let _ = session.send_control(&displays_msg).await;
+                                    if send_geom_v2
+                                        && let Some(geom_store) = platform.shared_display_geometry()
+                                    {
+                                        let _ =
+                                            session.send_control(&geom_store.to_wire_message()).await;
+                                    }
+                                }
+                                // 3. Start ~6 FPS GDI lock still pump on PreLogon | Locked | SecurePrompt.
+                                if desktop_coordinator.can_publish_lock_still(action.desktop_epoch) {
+                                    gdi_pump = Some(LockGdiPump::start(
+                                        Arc::clone(&session),
+                                        Arc::clone(&platform),
+                                        Arc::clone(&video_handles.latest_video_ids),
+                                        Arc::clone(&video_paused_flag),
+                                        Arc::clone(&client_cursor_flag),
+                                        Arc::clone(&desktop_coordinator),
+                                        lock_still_unfrozen_tx.clone(),
+                                        action.desktop_epoch,
+                                    ));
+                                }
+                            } else if action.rebuild_interactive_capture {
+                                // Transition `-> Interactive`: stop LockGdiPump, restore
+                                // `desired_display_target` (calling `ensure_virtual_display` if
+                                // `"virtual"` isn't already live at the desired spec), rebind
+                                // SharedDisplayGeometry, emit DisplayChanged + HostDisplaysUpdate +
+                                // DisplayGeometryV2, and start WgcMfPipeline!
+                                if let Some(prev) = gdi_pump.take() {
+                                    prev.stop_async().await;
+                                }
+                                let effective_desired = match desired_display_target.as_deref() {
+                                    Some(t) => t,
+                                    None if platform.prefers_virtual_display() => "virtual",
+                                    None => "primary",
+                                };
+                                let wants_physical = matches!(
+                                    parse_display_target(effective_desired),
+                                    Some(
+                                        DisplayTargetRequest::Primary
+                                            | DisplayTargetRequest::Physical(_)
+                                    )
+                                );
+                                let req_w = if current_req_width == 0 {
+                                    1920
+                                } else {
+                                    current_req_width
+                                };
+                                let req_h = if current_req_height == 0 {
+                                    1080
+                                } else {
+                                    current_req_height
+                                };
+                                let (enc_w, enc_h, resolved_scale, resolved_orientation, resolved_dev) =
+                                    if wants_physical {
+                                        let target_owned = effective_desired.to_string();
+                                        let plat_enum = Arc::clone(&platform);
+                                        let monitors = tokio::task::spawn_blocking(move || {
+                                            plat_enum.enumerate_displays()
+                                        })
+                                        .await
+                                        .unwrap_or_default();
+                                        let disp = platform.display_status();
+                                        let (ew, eh, escale, eorient, edev, eid) =
+                                            resolve_physical_target_geometry(
+                                                &target_owned,
+                                                &monitors,
+                                                &disp,
+                                            );
+                                        active_target_is_virtual = false;
+                                        active_vdd_hz = None;
+                                        active_display_id = eid;
+                                        has_vdd_flag.store(false, Ordering::Relaxed);
+                                        platform.bind_session_display_target(edev.clone(), false);
+                                        (ew, eh, escale, eorient, edev)
+                                    } else {
+                                        let spec = VirtualDisplaySpec {
+                                            width: req_w,
+                                            height: req_h,
+                                            refresh_hz: current_target_hz,
+                                            scale: current_req_scale,
+                                            orientation: current_req_orientation,
+                                            placement: current_placement,
+                                        };
+                                        let plat_check = Arc::clone(&platform);
+                                        let live_monitors = tokio::task::spawn_blocking(move || {
+                                            plat_check.enumerate_displays()
+                                        })
+                                        .await
+                                        .unwrap_or_default();
+                                        let reusable_vdd_mon =
+                                            vdd_attached_spec.as_ref().and_then(|(prev_spec, prev_dev)| {
+                                                if *prev_spec != spec {
+                                                    return None;
+                                                }
+                                                live_monitors
+                                                    .iter()
+                                                    .find(|m| {
+                                                        m.is_virtual
+                                                            && prev_dev.as_deref().is_none_or(|d| {
+                                                                m.device_name.eq_ignore_ascii_case(d)
+                                                            })
+                                                    })
+                                                    .cloned()
+                                            });
+                                        if let Some(existing_vdd) = reusable_vdd_mon {
+                                            let (ew, eh) = compute_encode_dimensions(
+                                                existing_vdd.width,
+                                                existing_vdd.height,
+                                                req_w,
+                                                req_h,
+                                            );
+                                            let escale = spec.scale.clamp(1, 3);
+                                            let eorient = if ew >= eh {
+                                                Orientation::Landscape
+                                            } else {
+                                                Orientation::Portrait
+                                            };
+                                            let edev = (!existing_vdd.device_name.trim().is_empty())
+                                                .then(|| existing_vdd.device_name.clone());
+                                            active_target_is_virtual = true;
+                                            active_vdd_hz = Some(current_target_hz);
+                                            active_display_id = "virtual".to_string();
+                                            has_vdd_flag.store(edev.is_some(), Ordering::Relaxed);
+                                            platform.bind_session_display_target(edev.clone(), true);
+                                            (ew, eh, escale, eorient, edev)
+                                        } else {
+                                            platform.bind_session_display_target(None, true);
+                                            let plat_vdd = Arc::clone(&platform);
+                                            let vdd_res = tokio::task::spawn_blocking(move || {
+                                                plat_vdd.ensure_virtual_display(spec)
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                            let disp = platform.display_status();
+                                            let fallback_dev = platform.active_display_device_name();
+                                            let (ew, eh, escale, eorient, edev) =
+                                                resolve_display_geometry(
+                                                    vdd_res.as_ref(),
+                                                    &disp,
+                                                    fallback_dev,
+                                                    req_w,
+                                                    req_h,
+                                                );
+                                            let is_actually_virtual = match vdd_res.as_ref() {
+                                                Some(res) => res.is_virtual(),
+                                                None => disp.has_virtual_display && edev.is_some(),
+                                            };
+                                            if is_actually_virtual {
+                                                vdd_attached_spec = Some((spec, edev.clone()));
+                                            } else {
+                                                vdd_attached_spec = None;
+                                            }
+                                            active_target_is_virtual = is_actually_virtual;
+                                            active_vdd_hz =
+                                                is_actually_virtual.then_some(current_target_hz);
+                                            has_vdd_flag.store(
+                                                edev.is_some() && is_actually_virtual,
+                                                Ordering::Relaxed,
+                                            );
+                                            platform.bind_session_display_target(
+                                                edev.clone(),
+                                                is_actually_virtual,
+                                            );
+                                            active_display_id = if is_actually_virtual {
+                                                "virtual".to_string()
+                                            } else {
+                                                let monitors = platform.enumerate_displays();
+                                                display_id_for_device(&monitors, edev.as_deref())
+                                            };
+                                            (ew, eh, escale, eorient, edev)
+                                        }
+                                    };
+                                current_enc_width = enc_w;
+                                current_enc_height = enc_h;
+                                current_enc_scale = resolved_scale;
+                                current_enc_orientation = resolved_orientation;
+                                active_device_name = resolved_dev;
+                                resolution_ladder
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .reset_base(enc_w, enc_h);
+                                keyframe_req_dedup.reset();
+                                {
+                                    let plat_geo = Arc::clone(&platform);
+                                    let dev_geo = active_device_name.clone();
+                                    let epoch_geo = action.desktop_epoch;
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        plat_geo.refresh_shared_geometry(
+                                            epoch_geo,
+                                            dev_geo.as_deref().map(|d| (d, enc_w, enc_h)),
+                                        );
+                                    })
+                                    .await;
+                                }
                                 let effective_color = effective_video_color_mode(
                                     current_color_mode,
                                     client_supports_hevc_10bit,
@@ -2545,44 +2936,145 @@ async fn handle_session_with_options(
                                     effective_color,
                                     desktop_is_hdr,
                                 );
-                                let abr_max_fps = session.abr_caps().1;
-                                let target_kbps = latest_abr
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .target_bitrate_kbps
-                                    .max(2_000);
-                                let req = VideoSessionRequest {
-                                    width: current_enc_width,
-                                    height: current_enc_height,
-                                    fps: abr_max_fps,
-                                    bitrate_kbps: target_kbps,
-                                    codec: current_codec,
-                                    hide_cursor: client_cursor_enabled,
-                                    color_mode: effective_color,
-                                    target_device_name: active_device_name.clone(),
-                                };
-                                video_handles
-                                    .restart(
-                                        &session,
+                                let (color_primaries, color_transfer) =
+                                    display_color_metadata_for_profile(profile);
+                                status_tx.send_modify(|s| {
+                                    s.encode_width = Some(enc_w);
+                                    s.encode_height = Some(enc_h);
+                                });
+                                if has_completed_hello {
+                                    let _ = session
+                                        .send_control(&ControlMessage::DisplayChanged {
+                                            width: enc_w,
+                                            height: enc_h,
+                                            scale: resolved_scale,
+                                            orientation: resolved_orientation,
+                                            color_primaries,
+                                            color_transfer,
+                                        })
+                                        .await;
+                                    let displays_msg = build_session_displays_update(
                                         &platform,
-                                        req,
+                                        &active_display_id,
+                                        active_target_is_virtual,
+                                        current_req_width,
+                                        current_req_height,
+                                        current_req_scale,
+                                        current_req_orientation,
+                                        current_enc_width,
+                                        current_enc_height,
                                         current_enc_scale,
-                                        profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
-                                    )
-                                    .await;
+                                    );
+                                    let _ = session.send_control(&displays_msg).await;
+                                    if send_geom_v2
+                                        && let Some(geom_store) = platform.shared_display_geometry()
+                                    {
+                                        let _ =
+                                            session.send_control(&geom_store.to_wire_message()).await;
+                                    }
+                                    if !video_paused {
+                                        let abr_max_fps = session.abr_caps().1;
+                                        let target_kbps = latest_abr
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .target_bitrate_kbps
+                                            .max(2_000);
+                                        let req = VideoSessionRequest {
+                                            width: current_enc_width,
+                                            height: current_enc_height,
+                                            fps: abr_max_fps,
+                                            bitrate_kbps: target_kbps,
+                                            codec: current_codec,
+                                            hide_cursor: client_cursor_enabled,
+                                            color_mode: effective_color,
+                                            target_device_name: active_device_name.clone(),
+                                        };
+                                        video_handles
+                                            .restart(
+                                                &session,
+                                                &platform,
+                                                req,
+                                                current_enc_scale,
+                                                profile,
+                                                telemetry.clone(),
+                                                Arc::clone(&latest_abr),
+                                                Some(capture_target_tx.clone()),
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Some(unfrozen_lock_epoch) = lock_still_unfrozen_rx.recv() => {
+                            if has_completed_hello
+                                && desktop_coordinator.epoch() == unfrozen_lock_epoch
+                                && !desktop_coordinator.state().is_interactive()
+                            {
+                                if client_cursor_enabled && !video_paused {
+                                    restart_cursor_pump(
+                                        &mut cursor_pump_task,
+                                        &platform,
+                                        &session,
+                                        &desktop_coordinator,
+                                    );
+                                }
+                                if desktop_coordinator.state() == DesktopState::SecurePrompt {
+                                    uac_guard_unfreeze_deadline = Some(
+                                        tokio::time::Instant::now() + SECURE_PROMPT_INPUT_GUARD,
+                                    );
+                                } else {
+                                    let (ext_ver, send_v2, _) = peer_ext_caps
+                                        .lock()
+                                        .map(|g| *g)
+                                        .unwrap_or((0, false, false));
+                                    if send_v2 {
+                                        let _ = session
+                                            .send_control(
+                                                &desktop_coordinator
+                                                    .to_desktop_state_v2_for_version(ext_ver),
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        _ = async {
+                            match uac_guard_unfreeze_deadline {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            uac_guard_unfreeze_deadline = None;
+                            if has_completed_hello
+                                && desktop_coordinator.state() == DesktopState::SecurePrompt
+                            {
+                                let (ext_ver, send_v2, _) = peer_ext_caps
+                                    .lock()
+                                    .map(|g| *g)
+                                    .unwrap_or((0, false, false));
+                                if send_v2 {
+                                    let _ = session
+                                        .send_control(
+                                            &desktop_coordinator
+                                                .to_desktop_state_v2_for_version(ext_ver),
+                                        )
+                                        .await;
+                                }
                             }
                             continue;
                         }
                         Some(_unfrozen_epoch) = keyframe_unfrozen_rx.recv() => {
                             if has_completed_hello && desktop_coordinator.allows_normal_input() {
                                 if !platform.is_display_target_missing() {
-                                    platform.inject_input(&InputEvent::PointerMove {
-                                        x_norm: 0.5,
-                                        y_norm: 0.5,
-                                    });
+                                    platform.inject_input_with_policy(
+                                        &InputEvent::PointerMove {
+                                            x_norm: 0.5,
+                                            y_norm: 0.5,
+                                        },
+                                        DesktopSwitchPolicy::DefaultOnly,
+                                    );
                                 }
                                 if client_cursor_enabled && !video_paused {
                                     restart_cursor_pump(
@@ -2592,10 +3084,16 @@ async fn handle_session_with_options(
                                         &desktop_coordinator,
                                     );
                                 }
-                                let send_v2 = peer_ext_caps.lock().map(|g| g.0).unwrap_or(false);
+                                let (ext_ver, send_v2, _) = peer_ext_caps
+                                    .lock()
+                                    .map(|g| *g)
+                                    .unwrap_or((0, false, false));
                                 if send_v2 {
                                     let _ = session
-                                        .send_control(&desktop_coordinator.to_desktop_state_v2())
+                                        .send_control(
+                                            &desktop_coordinator
+                                                .to_desktop_state_v2_for_version(ext_ver),
+                                        )
                                         .await;
                                 }
                             }
@@ -2803,14 +3301,25 @@ async fn handle_session_with_options(
                     live_tier.as_str(),
                     denial
                 );
-                session
-                    .send_control(&ControlMessage::AgentError {
-                        request_id: req_id,
-                        code: "TIER_DENIED".into(),
-                        message: denial.into(),
-                        retryable: false,
-                    })
-                    .await?;
+                if matches!(msg, ControlMessage::UnlockSessionRequest { .. }) {
+                    session
+                        .send_control(&ControlMessage::UnlockSessionResponse {
+                            request_id: req_id,
+                            accepted: false,
+                            error_code: Some("TIER_DENIED".into()),
+                            message: denial.into(),
+                        })
+                        .await?;
+                } else {
+                    session
+                        .send_control(&ControlMessage::AgentError {
+                            request_id: req_id,
+                            code: "TIER_DENIED".into(),
+                            message: denial.into(),
+                            retryable: false,
+                        })
+                        .await?;
+                }
                 continue;
             }
 
@@ -2849,13 +3358,22 @@ async fn handle_session_with_options(
                     client_id,
                 } => {
                     warm_pause_deadline = None;
+                    uac_guard_unfreeze_deadline = None;
                     video_paused = false;
                     is_agent_client = false;
                     keyframe_req_dedup.reset();
                     platform.reset_ax_tree_session();
+                    platform.set_logical_delta_mode(false);
+                    if let Ok(mut caps) = peer_ext_caps.lock() {
+                        *caps = (0, false, false);
+                    }
+                    sent_ext_caps_ack = false;
                     video_paused_flag.store(false, Ordering::Release);
                     if has_completed_hello {
                         video_handles.stop().await;
+                        if let Some(prev) = gdi_pump.take() {
+                            prev.stop_async().await;
+                        }
                     }
                     active_profile_key = client_id
                         .as_deref()
@@ -2872,7 +3390,7 @@ async fn handle_session_with_options(
                     current_color_mode = VideoColorMode::Auto;
                     current_target_hz = 60;
                     active_vdd_hz = None;
-                    current_display_target = None;
+                    desired_display_target = None;
 
                     if let Some(saved) = profile_store
                         .as_ref()
@@ -2882,7 +3400,7 @@ async fn handle_session_with_options(
                         current_target_hz = saved.target_refresh_hz.clamp(30, 120);
                         current_color_mode = saved.color_mode_enum();
                         current_req_scale = saved.preferred_scale.clamp(1, 3);
-                        current_display_target = saved
+                        desired_display_target = saved
                             .preferred_display_target
                             .as_deref()
                             .and_then(sanitize_display_target);
@@ -2894,11 +3412,22 @@ async fn handle_session_with_options(
                             current_target_hz,
                             current_color_mode.as_wire(),
                             current_req_scale,
-                            current_display_target
+                            desired_display_target
                         );
                     }
 
-                    let initial_target = match current_display_target.as_deref() {
+                    // Probe authoritative desktop state BEFORE touching VDD or starting capture:
+                    // while `!state.is_interactive()` (`PreLogon | Locked | SecurePrompt |
+                    // Transitioning | AccessDenied`), NEVER call `ensure_virtual_display` and
+                    // NEVER start wasted `WgcMfPipeline` — save `desired_display_target` & VDD
+                    // parameters in memory and bind strictly to Primary `(0, 0)`.
+                    let initial_lock = platform.probe_lock_state();
+                    let _ = desktop_coordinator.on_state_change(&initial_lock);
+                    platform.set_desktop_epoch(desktop_coordinator.epoch());
+                    let hello_is_interactive = desktop_coordinator.state().is_interactive();
+                    is_locked_flag.store(!hello_is_interactive, Ordering::Relaxed);
+
+                    let initial_target = match desired_display_target.as_deref() {
                         Some(t) => t,
                         None if platform.prefers_virtual_display() => "virtual",
                         None => "primary",
@@ -2908,90 +3437,142 @@ async fn handle_session_with_options(
                         Some(DisplayTargetRequest::Primary | DisplayTargetRequest::Physical(_))
                     );
 
-                    let (enc_w, enc_h, resolved_scale, resolved_orientation, resolved_dev) =
-                        if wants_physical {
-                            // If this session immediately superseded a previous virtual session
-                            // whose VDD was kept attached for fast handover, release/detach it now
-                            // because this client explicitly targets a physical monitor.
-                            if came_from_supersede {
-                                let plat_rel = Arc::clone(&platform);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    plat_rel.restore_virtual_display();
-                                })
-                                .await;
-                            }
-                            // Open directly on the saved/configured physical display WITHOUT
-                            // creating or flashing a virtual display.
-                            let plat_enum = Arc::clone(&platform);
-                            let monitors = tokio::task::spawn_blocking(move || {
-                                plat_enum.enumerate_displays()
+                    let (
+                        enc_w,
+                        enc_h,
+                        resolved_scale,
+                        resolved_orientation,
+                        resolved_dev,
+                        hello_displays_msg,
+                    ) = if !hello_is_interactive {
+                        let plat_prim = Arc::clone(&platform);
+                        let epoch_prim = desktop_coordinator.epoch();
+                        let (ew, eh, escale, eorient, edev, dmsg) =
+                            tokio::task::spawn_blocking(move || {
+                                bind_non_interactive_primary_display(&plat_prim, epoch_prim)
                             })
                             .await
-                            .unwrap_or_default();
-                            let disp = platform.display_status();
-                            let (ew, eh, escale, eorient, edev, eid) =
-                                resolve_physical_target_geometry(initial_target, &monitors, &disp);
+                            .unwrap_or_else(|_| {
+                                bind_non_interactive_primary_display(&platform, epoch_prim)
+                            });
+                        active_target_is_virtual = false;
+                        active_vdd_hz = None;
+                        active_display_id = "primary".to_string();
+                        has_vdd_flag.store(false, Ordering::Relaxed);
+                        (ew, eh, escale, eorient, edev, dmsg)
+                    } else if wants_physical {
+                        // If this session immediately superseded a previous virtual session
+                        // whose VDD was kept attached for fast handover, release/detach it now
+                        // because this client explicitly targets a physical monitor.
+                        if came_from_supersede {
+                            vdd_attached_spec = None;
+                            let plat_rel = Arc::clone(&platform);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                plat_rel.restore_virtual_display();
+                            })
+                            .await;
+                        }
+                        // Open directly on the saved/configured physical display WITHOUT
+                        // creating or flashing a virtual display.
+                        let plat_enum = Arc::clone(&platform);
+                        let monitors = tokio::task::spawn_blocking(move || {
+                            plat_enum.enumerate_displays()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let disp = platform.display_status();
+                        let (ew, eh, escale, eorient, edev, eid) =
+                            resolve_physical_target_geometry(initial_target, &monitors, &disp);
+                        if let Some(msg) =
+                            physical_low_refresh_warning(&monitors, edev.as_deref(), false)
+                        {
+                            warn!("[vela-win-display] {msg}");
+                        }
+                        active_target_is_virtual = false;
+                        active_display_id = eid;
+                        has_vdd_flag.store(false, Ordering::Relaxed);
+                        platform.bind_session_display_target(edev.clone(), false);
+                        let dmsg = build_session_displays_update(
+                            &platform,
+                            &active_display_id,
+                            false,
+                            current_req_width,
+                            current_req_height,
+                            current_req_scale,
+                            current_req_orientation,
+                            ew,
+                            eh,
+                            escale,
+                        );
+                        (ew, eh, escale, eorient, edev, dmsg)
+                    } else {
+                        platform.bind_session_display_target(None, true);
+                        let spec = VirtualDisplaySpec {
+                            width,
+                            height,
+                            refresh_hz: current_target_hz,
+                            scale: current_req_scale,
+                            orientation,
+                            placement: current_placement,
+                        };
+                        let plat_vdd = Arc::clone(&platform);
+                        let vdd_res = tokio::task::spawn_blocking(move || {
+                            plat_vdd.ensure_virtual_display(spec)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                        let disp = platform.display_status();
+                        let fallback_dev = platform.active_display_device_name();
+                        let (ew, eh, escale, eorient, edev) = resolve_display_geometry(
+                            vdd_res.as_ref(),
+                            &disp,
+                            fallback_dev,
+                            width,
+                            height,
+                        );
+                        let is_actually_virtual = match vdd_res.as_ref() {
+                            Some(res) => res.is_virtual(),
+                            None => disp.has_virtual_display && edev.is_some(),
+                        };
+                        if is_actually_virtual {
+                            vdd_attached_spec = Some((spec, edev.clone()));
+                        } else {
+                            vdd_attached_spec = None;
+                        }
+                        active_target_is_virtual = is_actually_virtual;
+                        active_vdd_hz = is_actually_virtual.then_some(current_target_hz);
+                        has_vdd_flag.store(
+                            edev.is_some() && is_actually_virtual,
+                            Ordering::Relaxed,
+                        );
+                        platform.bind_session_display_target(edev.clone(), is_actually_virtual);
+                        active_display_id = if is_actually_virtual {
+                            "virtual".to_string()
+                        } else {
+                            let monitors = platform.enumerate_displays();
                             if let Some(msg) =
                                 physical_low_refresh_warning(&monitors, edev.as_deref(), false)
                             {
                                 warn!("[vela-win-display] {msg}");
                             }
-                            active_target_is_virtual = false;
-                            active_display_id = eid;
-                            has_vdd_flag.store(false, Ordering::Relaxed);
-                            platform.bind_session_display_target(edev.clone(), false);
-                            (ew, eh, escale, eorient, edev)
-                        } else {
-                            platform.bind_session_display_target(None, true);
-                            let spec = VirtualDisplaySpec {
-                                width,
-                                height,
-                                refresh_hz: current_target_hz,
-                                scale: current_req_scale,
-                                orientation,
-                                placement: current_placement,
-                            };
-                            let plat_vdd = Arc::clone(&platform);
-                            let vdd_res = tokio::task::spawn_blocking(move || {
-                                plat_vdd.ensure_virtual_display(spec)
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-
-                            let disp = platform.display_status();
-                            let fallback_dev = platform.active_display_device_name();
-                            let (ew, eh, escale, eorient, edev) = resolve_display_geometry(
-                                vdd_res.as_ref(),
-                                &disp,
-                                fallback_dev,
-                                width,
-                                height,
-                            );
-                            let is_actually_virtual = match vdd_res.as_ref() {
-                                Some(res) => res.is_virtual(),
-                                None => disp.has_virtual_display && edev.is_some(),
-                            };
-                            active_target_is_virtual = is_actually_virtual;
-                            active_vdd_hz = is_actually_virtual.then_some(current_target_hz);
-                            has_vdd_flag.store(
-                                edev.is_some() && is_actually_virtual,
-                                Ordering::Relaxed,
-                            );
-                            platform.bind_session_display_target(edev.clone(), is_actually_virtual);
-                            active_display_id = if is_actually_virtual {
-                                "virtual".to_string()
-                            } else {
-                                let monitors = platform.enumerate_displays();
-                                if let Some(msg) =
-                                    physical_low_refresh_warning(&monitors, edev.as_deref(), false)
-                                {
-                                    warn!("[vela-win-display] {msg}");
-                                }
-                                display_id_for_device(&monitors, edev.as_deref())
-                            };
-                            (ew, eh, escale, eorient, edev)
+                            display_id_for_device(&monitors, edev.as_deref())
                         };
+                        let dmsg = build_session_displays_update(
+                            &platform,
+                            &active_display_id,
+                            active_target_is_virtual,
+                            current_req_width,
+                            current_req_height,
+                            current_req_scale,
+                            current_req_orientation,
+                            ew,
+                            eh,
+                            escale,
+                        );
+                        (ew, eh, escale, eorient, edev, dmsg)
+                    };
 
                     current_enc_width = enc_w;
                     current_enc_height = enc_h;
@@ -3002,6 +3583,18 @@ async fn handle_session_with_options(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .reset_base(enc_w, enc_h);
+                    if hello_is_interactive {
+                        let plat_geo = Arc::clone(&platform);
+                        let dev_geo = active_device_name.clone();
+                        let epoch_geo = desktop_coordinator.epoch();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            plat_geo.refresh_shared_geometry(
+                                epoch_geo,
+                                dev_geo.as_deref().map(|d| (d, enc_w, enc_h)),
+                            );
+                        })
+                        .await;
+                    }
 
                     let live_path = session.path_identity();
                     status.client_name = client_name.clone();
@@ -3042,24 +3635,8 @@ async fn handle_session_with_options(
                         })
                         .await?;
 
-                    let displays_msg = build_session_displays_update(
-                        &platform,
-                        &active_display_id,
-                        active_target_is_virtual,
-                        current_req_width,
-                        current_req_height,
-                        current_req_scale,
-                        current_req_orientation,
-                        current_enc_width,
-                        current_enc_height,
-                        current_enc_scale,
-                    );
-                    session.send_control(&displays_msg).await?;
+                    session.send_control(&hello_displays_msg).await?;
 
-                    let initial_lock = platform.probe_lock_state();
-                    let _ = desktop_coordinator.on_state_change(&initial_lock);
-                    platform.set_desktop_epoch(desktop_coordinator.epoch());
-                    is_locked_flag.store(initial_lock.locked, Ordering::Relaxed);
                     session
                         .send_control(&lock_snapshot_to_control_message(&initial_lock))
                         .await?;
@@ -3067,13 +3644,16 @@ async fn handle_session_with_options(
                     if desktop_coordinator.allows_normal_input()
                         && !platform.is_display_target_missing()
                     {
-                        platform.inject_input(&InputEvent::PointerMove {
-                            x_norm: 0.5,
-                            y_norm: 0.5,
-                        });
+                        platform.inject_input_with_policy(
+                            &InputEvent::PointerMove {
+                                x_norm: 0.5,
+                                y_norm: 0.5,
+                            },
+                            DesktopSwitchPolicy::DefaultOnly,
+                        );
                     }
 
-                    {
+                    if hello_is_interactive {
                         let plat_seed = Arc::clone(&platform);
                         let known_seed = Arc::clone(&known_window_ids);
                         let _ = tokio::task::spawn_blocking(move || {
@@ -3087,42 +3667,38 @@ async fn handle_session_with_options(
                         .await;
                     }
 
+                    let initial_epoch = desktop_coordinator.epoch();
+                    if desktop_coordinator.can_publish_lock_still(initial_epoch) {
+                        gdi_pump = Some(LockGdiPump::start(
+                            Arc::clone(&session),
+                            Arc::clone(&platform),
+                            Arc::clone(&video_handles.latest_video_ids),
+                            Arc::clone(&video_paused_flag),
+                            Arc::clone(&client_cursor_flag),
+                            Arc::clone(&desktop_coordinator),
+                            lock_still_unfrozen_tx.clone(),
+                            initial_epoch,
+                        ));
+                    }
+
                     if lock_pump_task.is_none() {
                         let (l_tx, mut l_rx) = mpsc::channel::<LockStateSnapshot>(16);
                         platform.start_lock_monitor(l_tx);
-                        let sess_l = Arc::clone(&session);
                         let plat_l = Arc::clone(&platform);
-                        let ctrl_l = Arc::clone(&video_handles.shared_ctrl);
-                        let ids_l = Arc::clone(&video_handles.latest_video_ids);
                         let locked_l = Arc::clone(&is_locked_flag);
-                        let paused_l = Arc::clone(&video_paused_flag);
                         let coord_l = Arc::clone(&desktop_coordinator);
-                        let ext_caps_l = Arc::clone(&peer_ext_caps);
-                        let rebuild_tx_l = desktop_rebuild_tx.clone();
+                        let trans_tx = desktop_transition_tx.clone();
                         let unlock_canceller_l = input_state.unlock_canceller();
                         let seed_lock = initial_lock;
                         lock_pump_task = Some(tokio::spawn(async move {
                             let mut last_lock = seed_lock;
-                            let initial_epoch = coord_l.epoch();
-                            let mut gdi_pump: Option<LockGdiPump> =
-                                if coord_l.can_publish_lock_still(initial_epoch) {
-                                    Some(LockGdiPump::start(
-                                        Arc::clone(&sess_l),
-                                        Arc::clone(&plat_l),
-                                        Arc::clone(&ids_l),
-                                        Arc::clone(&paused_l),
-                                        Arc::clone(&coord_l),
-                                        initial_epoch,
-                                    ))
-                                } else {
-                                    None
-                                };
-
                             while let Some(snap) = l_rx.recv().await {
-                                locked_l.store(snap.locked, Ordering::SeqCst);
                                 let action = coord_l.on_state_change(&snap);
+                                locked_l.store(!action.next_state.is_interactive(), Ordering::SeqCst);
                                 plat_l.set_desktop_epoch(action.desktop_epoch);
-                                if action.cancel_unlock_typing || !snap.locked {
+                                if action.cancel_unlock_typing
+                                    || !action.next_state.is_legacy_screen_locked()
+                                {
                                     // Immediately abort any in-flight Winlogon unlock typing before
                                     // keystrokes can spill onto the unlocked Default desktop.
                                     unlock_canceller_l.cancel_active();
@@ -3137,59 +3713,18 @@ async fn handle_session_with_options(
                                     // state on ANY desktop state transition!
                                     plat_l.release_all_keys();
                                 }
-                                if sess_l
-                                    .send_control(&lock_snapshot_to_control_message(&snap))
-                                    .await
-                                    .is_err()
-                                {
+                                if trans_tx.send((snap, action)).is_err() {
                                     break;
                                 }
-                                let send_v2 = ext_caps_l.lock().map(|g| g.0).unwrap_or(false);
-                                if send_v2
-                                    && sess_l
-                                        .send_control(&coord_l.to_desktop_state_v2())
-                                        .await
-                                        .is_err()
-                                {
-                                    break;
-                                }
-                                if coord_l.can_publish_lock_still(action.desktop_epoch) {
-                                    if let Some(prev) = gdi_pump.take() {
-                                        prev.stop_async().await;
-                                    }
-                                    gdi_pump = Some(LockGdiPump::start(
-                                        Arc::clone(&sess_l),
-                                        Arc::clone(&plat_l),
-                                        Arc::clone(&ids_l),
-                                        Arc::clone(&paused_l),
-                                        Arc::clone(&coord_l),
-                                        action.desktop_epoch,
-                                    ));
-                                } else {
-                                    if let Some(pump) = gdi_pump.take() {
-                                        pump.stop_async().await;
-                                    }
-                                    if action.rebuild_interactive_capture {
-                                        // Returning to Interactive: rebuild normal capture on the
-                                        // new desktop epoch and wait for a REAL new keyframe before
-                                        // unfreezing input (handled by video_pump + keyframe_unfrozen_rx).
-                                        let _ = rebuild_tx_l.try_send(action.desktop_epoch);
-                                        if let Ok(guard) = ctrl_l.lock()
-                                            && let Some(ctrl) = guard.as_ref()
-                                        {
-                                            ctrl.request_keyframe();
-                                        }
-                                    }
-                                }
-                            }
-
-                            if let Some(pump) = gdi_pump.take() {
-                                pump.stop_async().await;
                             }
                         }));
                     }
 
-                    let initial_app = platform.query_foreground_app();
+                    let initial_app = if hello_is_interactive {
+                        platform.query_foreground_app()
+                    } else {
+                        None
+                    };
                     if let Some(ref app) = initial_app {
                         session.send_control(&app.to_control_message()).await?;
                     }
@@ -3198,9 +3733,13 @@ async fn handle_session_with_options(
                         platform.start_active_app_watcher(app_tx);
                         let sess_app = Arc::clone(&session);
                         let af_tx_app = auto_follow_tx.clone();
+                        let coord_app = Arc::clone(&desktop_coordinator);
                         let mut last_app = initial_app;
                         active_app_pump_task = Some(tokio::spawn(async move {
                             while let Some(info) = app_rx.recv().await {
+                                if !coord_app.state().is_interactive() {
+                                    continue;
+                                }
                                 if last_app.as_ref() == Some(&info) {
                                     continue;
                                 }
@@ -3219,14 +3758,17 @@ async fn handle_session_with_options(
 
                     let effective_color =
                         effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
-                    let desktop_is_hdr =
-                        platform.is_active_display_hdr(active_device_name.as_deref());
+                    let desktop_is_hdr = if hello_is_interactive {
+                        platform.is_active_display_hdr(active_device_name.as_deref())
+                    } else {
+                        false
+                    };
                     let resolved_profile = resolve_capture_color_profile(
                         prefer_codec,
                         effective_color,
                         desktop_is_hdr,
                     );
-                    if resolved_profile.is_hdr_pq() {
+                    if hello_is_interactive && resolved_profile.is_hdr_pq() {
                         let (color_primaries, color_transfer) =
                             display_color_metadata_for_profile(resolved_profile);
                         session
@@ -3241,7 +3783,8 @@ async fn handle_session_with_options(
                             .await?;
                     }
 
-                    if !video_paused {
+                    // Do NOT start wasted WgcMfPipeline while `!hello_is_interactive`!
+                    if !video_paused && hello_is_interactive {
                         let abr_max_fps = session.abr_caps().1;
                         let auth_action = session.current_abr_action();
                         let req = VideoSessionRequest {
@@ -3340,14 +3883,19 @@ async fn handle_session_with_options(
                         *slot = synced_action;
                     }
                     client_cursor_enabled = supports_client_cursor;
+                    client_cursor_flag.store(supports_client_cursor, Ordering::Release);
                     if let Some(ctrl) = video_handles.control() {
                         ctrl.set_target_fps(synced_action.target_fps);
                         ctrl.set_hide_cursor(supports_client_cursor);
                         video_handles
                             .sync_live_control(synced_action.target_fps, supports_client_cursor);
                     }
-                    let desktop_is_hdr =
-                        platform.is_active_display_hdr(active_device_name.as_deref());
+                    let is_interactive_now = desktop_coordinator.state().is_interactive();
+                    let desktop_is_hdr = if is_interactive_now {
+                        platform.is_active_display_hdr(active_device_name.as_deref())
+                    } else {
+                        false
+                    };
                     let prev_profile = resolve_capture_color_profile(
                         current_codec,
                         prev_effective_color,
@@ -3359,6 +3907,7 @@ async fn handle_session_with_options(
                         desktop_is_hdr,
                     );
                     if has_completed_hello
+                        && is_interactive_now
                         && new_effective_color != prev_effective_color
                         && new_profile != prev_profile
                     {
@@ -3415,7 +3964,7 @@ async fn handle_session_with_options(
                         if parsed != current_placement {
                             current_placement = parsed;
                             profile_dirty = true;
-                            if active_target_is_virtual {
+                            if is_interactive_now && active_target_is_virtual {
                                 let plat_pl = Arc::clone(&platform);
                                 if let Ok(Some(res)) = tokio::task::spawn_blocking(move || {
                                     plat_pl.set_display_placement(parsed)
@@ -3425,6 +3974,10 @@ async fn handle_session_with_options(
                                     && !dev.trim().is_empty()
                                 {
                                     active_device_name = Some(dev.to_string());
+                                    if let Some((ref mut sp, ref mut d)) = vdd_attached_spec {
+                                        sp.placement = parsed;
+                                        *d = active_device_name.clone();
+                                    }
                                     platform.bind_session_display_target(
                                         active_device_name.clone(),
                                         true,
@@ -3441,12 +3994,15 @@ async fn handle_session_with_options(
                             current_target_hz,
                             current_color_mode,
                             current_req_scale,
-                            current_display_target.as_deref(),
+                            desired_display_target.as_deref(),
                         );
                     }
 
                     if supports_client_cursor {
-                        if !video_paused && cursor_pump_task.is_none() {
+                        if !video_paused
+                            && cursor_pump_task.is_none()
+                            && desktop_coordinator.allows_cursor()
+                        {
                             restart_cursor_pump(
                                 &mut cursor_pump_task,
                                 &platform,
@@ -3463,13 +4019,19 @@ async fn handle_session_with_options(
                     supports_desktop_state_v2,
                     supports_display_geometry_v2,
                 } => {
+                    let negotiated_ver = version.max(1);
                     if let Ok(mut caps) = peer_ext_caps.lock() {
-                        *caps = (supports_desktop_state_v2, supports_display_geometry_v2);
+                        *caps = (
+                            negotiated_ver,
+                            supports_desktop_state_v2,
+                            supports_display_geometry_v2,
+                        );
                     }
+                    platform.set_logical_delta_mode(supports_display_geometry_v2);
                     if !sent_ext_caps_ack {
                         session
                             .send_control(&ControlMessage::ProtocolExtensionCapabilities {
-                                version: 1,
+                                version: 2,
                                 supports_desktop_state_v2: true,
                                 supports_display_geometry_v2: true,
                             })
@@ -3478,7 +4040,9 @@ async fn handle_session_with_options(
                     }
                     if supports_desktop_state_v2 {
                         session
-                            .send_control(&desktop_coordinator.to_desktop_state_v2())
+                            .send_control(
+                                &desktop_coordinator.to_desktop_state_v2_for_version(negotiated_ver),
+                            )
                             .await?;
                     }
                     if supports_display_geometry_v2
@@ -3487,7 +4051,7 @@ async fn handle_session_with_options(
                         session.send_control(&geom_store.to_wire_message()).await?;
                     }
                     info!(
-                        "Negotiated ProtocolExtensionCapabilities: v{version}, desktop_v2={supports_desktop_state_v2}, geometry_v2={supports_display_geometry_v2}"
+                        "Negotiated ProtocolExtensionCapabilities: peer_v{version} (ack=v2), desktop_v2={supports_desktop_state_v2}, geometry_v2={supports_display_geometry_v2}"
                     );
                 }
                 ControlMessage::RtcMediaCapabilities {
@@ -3524,9 +4088,12 @@ async fn handle_session_with_options(
                         current_target_hz,
                         current_color_mode,
                         current_req_scale,
-                        current_display_target.as_deref(),
+                        desired_display_target.as_deref(),
                     );
-                    if placement_changed && active_target_is_virtual {
+                    if placement_changed
+                        && desktop_coordinator.state().is_interactive()
+                        && active_target_is_virtual
+                    {
                         let plat_pl = Arc::clone(&platform);
                         if let Ok(Some(res)) = tokio::task::spawn_blocking(move || {
                             plat_pl.set_display_placement(parsed)
@@ -3536,6 +4103,10 @@ async fn handle_session_with_options(
                             && !dev.trim().is_empty()
                         {
                             active_device_name = Some(dev.to_string());
+                            if let Some((ref mut sp, ref mut d)) = vdd_attached_spec {
+                                sp.placement = parsed;
+                                *d = active_device_name.clone();
+                            }
                             platform.bind_session_display_target(active_device_name.clone(), true);
                         }
                     }
@@ -3555,8 +4126,11 @@ async fn handle_session_with_options(
                         current_target_hz,
                         current_color_mode,
                         current_req_scale,
-                        current_display_target.as_deref(),
+                        desired_display_target.as_deref(),
                     );
+                    if !desktop_coordinator.state().is_interactive() {
+                        continue;
+                    }
 
                     let vdd_needs_higher_hz =
                         should_reconfigure_vdd_refresh(active_vdd_hz, current_target_hz);
@@ -3597,6 +4171,11 @@ async fn handle_session_with_options(
                                     current_req_height,
                                 );
                             let is_actually_virtual = res.is_virtual();
+                            if is_actually_virtual {
+                                vdd_attached_spec = Some((spec, resolved_dev.clone()));
+                            } else {
+                                vdd_attached_spec = None;
+                            }
                             active_device_name = resolved_dev;
                             active_target_is_virtual = is_actually_virtual;
                             active_vdd_hz = is_actually_virtual.then_some(current_target_hz);
@@ -3709,8 +4288,11 @@ async fn handle_session_with_options(
                         current_target_hz,
                         current_color_mode,
                         current_req_scale,
-                        current_display_target.as_deref(),
+                        desired_display_target.as_deref(),
                     );
+                    if !desktop_coordinator.state().is_interactive() {
+                        continue;
+                    }
                     let desktop_is_hdr =
                         platform.is_active_display_hdr(active_device_name.as_deref());
                     let prev_profile = resolve_capture_color_profile(
@@ -4370,6 +4952,83 @@ async fn handle_session_with_options(
                         );
                     }
                 }
+                ControlMessage::UnlockSessionRequest {
+                    request_id,
+                    username,
+                    secret,
+                    auto_submit,
+                } => {
+                    // CRITICAL: Wrap secret in Zeroizing immediately and NEVER log it!
+                    let secret = zeroize::Zeroizing::new(secret);
+                    info!(
+                        "UnlockSessionRequest #{request_id} received (has_username={}, auto_submit={auto_submit}, state={:?})",
+                        !username.trim().is_empty(),
+                        desktop_coordinator.state()
+                    );
+                    if !desktop_coordinator.allows_winlogon_unlock_input() {
+                        let (code, message) =
+                            if !desktop_coordinator.capabilities().can_switch_desktop {
+                                (
+                                    "UNSUPPORTED_NO_SERVICE",
+                                    "Windows host requires VelaHostService (LocalSystem) privileges to unlock Winlogon",
+                                )
+                            } else {
+                                (
+                                    "HOST_NOT_LOCKED",
+                                    "Windows host desktop is not in PreLogon or Locked state",
+                                )
+                            };
+                        session
+                            .send_control(&ControlMessage::UnlockSessionResponse {
+                                request_id,
+                                accepted: false,
+                                error_code: Some(code.to_string()),
+                                message: message.to_string(),
+                            })
+                            .await?;
+                        continue;
+                    }
+                    if secret.is_empty() && !auto_submit {
+                        session
+                            .send_control(&ControlMessage::UnlockSessionResponse {
+                                request_id,
+                                accepted: false,
+                                error_code: Some("EMPTY_SECRET".to_string()),
+                                message: "Unlock password or PIN must not be empty".to_string(),
+                            })
+                            .await?;
+                        continue;
+                    }
+                    match input_state.spawn_winlogon_unlock_attempt(
+                        secret,
+                        true,
+                        auto_submit,
+                        true,
+                        &platform,
+                        &last_remote_input_ms,
+                    ) {
+                        Ok(()) => {
+                            session
+                                .send_control(&ControlMessage::UnlockSessionResponse {
+                                    request_id,
+                                    accepted: true,
+                                    error_code: None,
+                                    message: String::new(),
+                                })
+                                .await?;
+                        }
+                        Err(code) => {
+                            session
+                                .send_control(&ControlMessage::UnlockSessionResponse {
+                                    request_id,
+                                    accepted: false,
+                                    error_code: Some(code.to_string()),
+                                    message: "Failed to launch Winlogon unlock worker".to_string(),
+                                })
+                                .await?;
+                        }
+                    }
+                }
                 ControlMessage::SetOrientation {
                     orientation,
                     width,
@@ -4383,7 +5042,7 @@ async fn handle_session_with_options(
                         height,
                         scale,
                         active_target_is_virtual,
-                        current_display_target,
+                        desired_display_target,
                         video_paused
                     );
                     current_req_width = width;
@@ -4397,14 +5056,29 @@ async fn handle_session_with_options(
                         current_target_hz,
                         current_color_mode,
                         current_req_scale,
-                        current_display_target.as_deref(),
+                        desired_display_target.as_deref(),
                     );
+                    if !desktop_coordinator.state().is_interactive() {
+                        // Save desired VDD dimensions/orientation for auto-restore on `-> Interactive`,
+                        // keep display strictly on Primary `(0, 0)`, and acknowledge Primary geometry.
+                        session
+                            .send_control(&ControlMessage::DisplayChanged {
+                                width: current_enc_width,
+                                height: current_enc_height,
+                                scale: current_enc_scale,
+                                orientation: current_enc_orientation,
+                                color_primaries: Some("bt709".to_string()),
+                                color_transfer: Some("sdr".to_string()),
+                            })
+                            .await?;
+                        continue;
+                    }
 
                     if !active_target_is_virtual {
                         // Physical display mode: NEVER spawn a virtual display or mutate physical
                         // resolution/DPI. Refresh native physical monitor geometry and report its
                         // actual DisplayChanged.
-                        let target_key = current_display_target
+                        let target_key = desired_display_target
                             .as_deref()
                             .unwrap_or(active_display_id.as_str())
                             .to_string();
@@ -4535,6 +5209,11 @@ async fn handle_session_with_options(
                             Some(res) => res.is_virtual(),
                             None => disp.has_virtual_display && resolved_dev.is_some(),
                         };
+                        if is_actually_virtual {
+                            vdd_attached_spec = Some((spec, resolved_dev.clone()));
+                        } else {
+                            vdd_attached_spec = None;
+                        }
                         match vdd_res.as_ref() {
                             Some(VirtualDisplayResult::FallbackPhysical {
                                 driver_detected,
@@ -4659,11 +5338,14 @@ async fn handle_session_with_options(
                                 .await;
                         }
 
-                        if !is_locked_flag.load(Ordering::Relaxed) {
-                            platform.inject_input(&InputEvent::PointerMove {
-                                x_norm: 0.5,
-                                y_norm: 0.5,
-                            });
+                        if desktop_coordinator.allows_normal_input() {
+                            platform.inject_input_with_policy(
+                                &InputEvent::PointerMove {
+                                    x_norm: 0.5,
+                                    y_norm: 0.5,
+                                },
+                                DesktopSwitchPolicy::DefaultOnly,
+                            );
                         }
                     }
                 }
@@ -4676,7 +5358,7 @@ async fn handle_session_with_options(
                         continue;
                     };
 
-                    current_display_target = Some(sanitized_target.clone());
+                    desired_display_target = Some(sanitized_target.clone());
                     if !from_agent_follow {
                         persist_profile(
                             &profile_store,
@@ -4685,10 +5367,25 @@ async fn handle_session_with_options(
                             current_target_hz,
                             current_color_mode,
                             current_req_scale,
-                            current_display_target.as_deref(),
+                            desired_display_target.as_deref(),
                         );
                     }
                     if !has_completed_hello {
+                        continue;
+                    }
+                    if !desktop_coordinator.state().is_interactive() {
+                        // Save desired target for auto-restore on `-> Interactive`; keep live
+                        // non-interactive capture & geometry strictly on Primary `(0, 0)`.
+                        let plat_prim = Arc::clone(&platform);
+                        let epoch_prim = desktop_coordinator.epoch();
+                        let (_, _, _, _, _, displays_msg) = tokio::task::spawn_blocking(move || {
+                            bind_non_interactive_primary_display(&plat_prim, epoch_prim)
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            bind_non_interactive_primary_display(&platform, epoch_prim)
+                        });
+                        session.send_control(&displays_msg).await?;
                         continue;
                     }
 
@@ -4703,6 +5400,7 @@ async fn handle_session_with_options(
                                 sanitized_target, active_target_is_virtual
                             );
                             if active_target_is_virtual || has_vdd_flag.load(Ordering::Relaxed) {
+                                vdd_attached_spec = None;
                                 let plat_teardown = Arc::clone(&platform);
                                 let _ = tokio::task::spawn_blocking(move || {
                                     // Evacuate stranded windows off the virtual display asynchronously
@@ -4801,6 +5499,11 @@ async fn handle_session_with_options(
                                 Some(res) => res.is_virtual(),
                                 None => disp.has_virtual_display && resolved_dev.is_some(),
                             };
+                            if is_actually_virtual {
+                                vdd_attached_spec = Some((spec, resolved_dev.clone()));
+                            } else {
+                                vdd_attached_spec = None;
+                            }
                             current_enc_width = enc_w;
                             current_enc_height = enc_h;
                             resolution_ladder
@@ -4906,14 +5609,14 @@ async fn handle_session_with_options(
                             .await;
                     }
 
-                    // Nudge the newly targeted monitor's cursor AFTER capture restart when unlocked
-                    // so an idle display immediately presents a fresh frame to clear the client's
-                    // switch overlay.
-                    if !is_locked_flag.load(Ordering::Relaxed) {
-                        platform.inject_input(&InputEvent::PointerMove {
-                            x_norm: 0.5,
-                            y_norm: 0.5,
-                        });
+                    if desktop_coordinator.allows_normal_input() {
+                        platform.inject_input_with_policy(
+                            &InputEvent::PointerMove {
+                                x_norm: 0.5,
+                                y_norm: 0.5,
+                            },
+                            DesktopSwitchPolicy::DefaultOnly,
+                        );
                     }
                 }
                 ControlMessage::VideoStreamControl { paused } => {
@@ -4948,7 +5651,10 @@ async fn handle_session_with_options(
                         });
 
                         if has_completed_hello {
-                            if client_cursor_enabled && cursor_pump_task.is_none() {
+                            if client_cursor_enabled
+                                && cursor_pump_task.is_none()
+                                && desktop_coordinator.allows_cursor()
+                            {
                                 restart_cursor_pump(
                                     &mut cursor_pump_task,
                                     &platform,
@@ -4956,47 +5662,49 @@ async fn handle_session_with_options(
                                     &desktop_coordinator,
                                 );
                             }
-                            let abr_max_fps = session.abr_caps().1;
-                            if let Some(ctrl) = video_handles.control() {
-                                ctrl.set_target_fps(abr_max_fps);
-                                ctrl.set_target_bitrate_kbps(resume_kbps);
-                                ctrl.set_hide_cursor(client_cursor_enabled);
-                                ctrl.request_keyframe();
-                                ctrl.set_paused(false);
-                            } else {
-                                let effective_color = effective_video_color_mode(
-                                    current_color_mode,
-                                    client_supports_hevc_10bit,
-                                );
-                                let desktop_is_hdr =
-                                    platform.is_active_display_hdr(active_device_name.as_deref());
-                                let profile = resolve_capture_color_profile(
-                                    current_codec,
-                                    effective_color,
-                                    desktop_is_hdr,
-                                );
-                                let req = VideoSessionRequest {
-                                    width: current_enc_width,
-                                    height: current_enc_height,
-                                    fps: abr_max_fps,
-                                    bitrate_kbps: resume_kbps,
-                                    codec: current_codec,
-                                    hide_cursor: client_cursor_enabled,
-                                    color_mode: effective_color,
-                                    target_device_name: active_device_name.clone(),
-                                };
-                                video_handles
-                                    .restart(
-                                        &session,
-                                        &platform,
-                                        req,
-                                        current_enc_scale,
-                                        profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
-                                    )
-                                    .await;
+                            if desktop_coordinator.state().is_interactive() {
+                                let abr_max_fps = session.abr_caps().1;
+                                if let Some(ctrl) = video_handles.control() {
+                                    ctrl.set_target_fps(abr_max_fps);
+                                    ctrl.set_target_bitrate_kbps(resume_kbps);
+                                    ctrl.set_hide_cursor(client_cursor_enabled);
+                                    ctrl.request_keyframe();
+                                    ctrl.set_paused(false);
+                                } else {
+                                    let effective_color = effective_video_color_mode(
+                                        current_color_mode,
+                                        client_supports_hevc_10bit,
+                                    );
+                                    let desktop_is_hdr = platform
+                                        .is_active_display_hdr(active_device_name.as_deref());
+                                    let profile = resolve_capture_color_profile(
+                                        current_codec,
+                                        effective_color,
+                                        desktop_is_hdr,
+                                    );
+                                    let req = VideoSessionRequest {
+                                        width: current_enc_width,
+                                        height: current_enc_height,
+                                        fps: abr_max_fps,
+                                        bitrate_kbps: resume_kbps,
+                                        codec: current_codec,
+                                        hide_cursor: client_cursor_enabled,
+                                        color_mode: effective_color,
+                                        target_device_name: active_device_name.clone(),
+                                    };
+                                    video_handles
+                                        .restart(
+                                            &session,
+                                            &platform,
+                                            req,
+                                            current_enc_scale,
+                                            profile,
+                                            telemetry.clone(),
+                                            Arc::clone(&latest_abr),
+                                            Some(capture_target_tx.clone()),
+                                        )
+                                        .await;
+                                }
                             }
                         }
                     }
@@ -5162,6 +5870,9 @@ async fn handle_session_with_options(
             abort_handle.abort();
         }
     }
+    if let Some(pump) = gdi_pump.take() {
+        pump.stop_async().await;
+    }
     audio_stream_gen.fetch_add(1, Ordering::AcqRel);
     platform.stop_audio_stream();
     if let Some(task) = audio_pump_task {
@@ -5193,6 +5904,7 @@ async fn handle_session_with_options(
 
     platform.release_all_keys();
     platform.set_windows_native_keys(false);
+    platform.set_logical_delta_mode(false);
     platform.clear_session_display_target();
     let plat_cleanup = Arc::clone(&platform);
     let superseded_cleanup = Arc::clone(&superseded_by_next);
@@ -7027,6 +7739,20 @@ mod tests {
                 suggested_username: "DemoUser".into(),
             }
         );
+        // Mid-session Interactive -> Locked pauses WGC/MF (keeping VDD attached!) and pushes
+        // honest Primary-only DisplayChanged + HostDisplaysUpdate(virtual_supported=false).
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged { .. }
+        ));
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::HostDisplaysUpdate {
+                ref active_display_id,
+                virtual_supported: false,
+                ..
+            } if active_display_id == "primary"
+        ));
         let gdi_still = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
             .expect("winlogon GDI still timeout")
@@ -7056,6 +7782,14 @@ mod tests {
                 suggested_username: String::new(),
             }
         );
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged { .. }
+        ));
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::HostDisplaysUpdate { .. }
+        ));
         tokio::time::sleep(Duration::from_millis(40)).await;
         let kf_after_unlock = platform
             .video_control
@@ -10417,10 +11151,14 @@ mod tests {
             .send_control(&ControlMessage::Ping { ts_us: 1234 })
             .await
             .unwrap();
-        assert!(matches!(
-            client.recv_control().await.unwrap(),
-            ControlMessage::Pong { ts_us: 1234, .. }
-        ));
+        loop {
+            if matches!(
+                client.recv_control().await.unwrap(),
+                ControlMessage::Pong { ts_us: 1234, .. }
+            ) {
+                break;
+            }
+        }
         assert_eq!(platform.gamepad_backend.applied_states().len(), 4);
 
         // 4. After unlock, still-attached virtual controllers resume receiving input seamlessly.
@@ -10435,10 +11173,14 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(matches!(
-            client.recv_control().await.unwrap(),
-            ControlMessage::ScreenLockState { locked: false, .. }
-        ));
+        loop {
+            if matches!(
+                client.recv_control().await.unwrap(),
+                ControlMessage::ScreenLockState { locked: false, .. }
+            ) {
+                break;
+            }
+        }
         // Wait for the rebuilt interactive capture pipeline to deliver a fresh keyframe
         // before expecting normal/gamepad input to unfreeze.
         let kf_deadline = Instant::now() + Duration::from_secs(2);
@@ -12553,5 +13295,223 @@ mod tests {
 
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[tokio::test]
+    async fn prelogon_enforces_primary_only_invariant_handles_unlock_session_request_and_restores_vdd_on_interactive()
+     {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        let geo = Arc::new(SharedDisplayGeometry::new());
+        *platform.shared_geometry.lock().unwrap() = Some(Arc::clone(&geo));
+        *platform.initial_lock.lock().unwrap() = crate::lock_screen::resolve_lock_state_v3(
+            Some("Winlogon"),
+            false,
+            false,
+            None,
+            None,
+            None,
+            true,
+            "alice".into(),
+        );
+
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let srv_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(srv_ref.accept().await.unwrap());
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "AndroidTablet".into(),
+                width: 1600,
+                height: 2560,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: Some("tab-prelogon".into()),
+            })
+            .await
+            .unwrap();
+
+        // 1. On PreLogon Hello: ZERO `ensure_virtual_display` calls, ZERO `WgcMfPipeline` starts,
+        //    HelloAck uses Primary (2560x1440), and HostDisplaysUpdate advertises primary-only (`virtual_supported=false`)!
+        let ack = client.recv_control().await.unwrap();
+        assert!(matches!(
+            ack,
+            ControlMessage::HelloAck {
+                display_width: 2560,
+                display_height: 1440,
+                ..
+            }
+        ));
+        let _ = client.recv_control().await.unwrap(); // HostCapabilities
+        let displays = client.recv_control().await.unwrap();
+        assert!(matches!(
+            displays,
+            ControlMessage::HostDisplaysUpdate {
+                ref displays,
+                ref active_display_id,
+                virtual_supported: false,
+            } if displays.len() == 1 && active_display_id == "primary"
+        ));
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ScreenLockState {
+                locked: true,
+                screen_sharing_available: true,
+                ref suggested_username,
+            } if suggested_username == "alice"
+        ));
+        assert!(
+            platform.vdd_specs.lock().unwrap().is_empty(),
+            "PreLogon must NEVER invoke ensure_virtual_display"
+        );
+        assert!(
+            platform.video_requests.lock().unwrap().is_empty(),
+            "PreLogon must NEVER start wasted WgcMfPipeline"
+        );
+
+        // 2. Negotiate ProtocolExtensionCapabilities v2 -> ack is v2 and DesktopStateV2 reports PreLogon!
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: 2,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .unwrap();
+        let mut saw_v2_ack = false;
+        let mut saw_prelogon = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(saw_v2_ack && saw_prelogon) && Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ControlMessage::ProtocolExtensionCapabilities { version: 2, .. } => {
+                    saw_v2_ack = true;
+                }
+                ControlMessage::DesktopStateV2 {
+                    state: vela_protocol::DesktopStateKind::PreLogon,
+                    ref suggested_username,
+                    ..
+                } if suggested_username == "alice" => {
+                    saw_prelogon = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_v2_ack && saw_prelogon);
+
+        // 3. SetOrientation & DisplayTargetControl("virtual") while PreLogon save desired spec
+        //    WITHOUT calling ensure_virtual_display or starting WgcMfPipeline.
+        client
+            .send_control(&ControlMessage::SetOrientation {
+                orientation: Orientation::Portrait,
+                width: 1200,
+                height: 2600,
+                scale: 2,
+            })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::DisplayTargetControl {
+                target: "virtual".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::UnlockSessionRequest {
+                request_id: 91,
+                username: "alice".into(),
+                secret: "Pin8899".into(),
+                auto_submit: true,
+            })
+            .await
+            .unwrap();
+        loop {
+            if let ControlMessage::UnlockSessionResponse {
+                request_id: 91,
+                accepted: true,
+                error_code: None,
+                ..
+            } = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                break;
+            }
+        }
+        assert!(platform.vdd_specs.lock().unwrap().is_empty());
+        assert!(platform.video_requests.lock().unwrap().is_empty());
+        let unlock_deadline = Instant::now() + Duration::from_secs(1);
+        while platform.unlock_texts.lock().unwrap().is_empty() && Instant::now() < unlock_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *platform.unlock_texts.lock().unwrap(),
+            vec![("Pin8899".to_string(), true, true)]
+        );
+
+        // 4. Transition PreLogon -> Interactive: stops LockGdiPump, materializes desired Portrait VDD
+        //    (1200x2600) via ensure_virtual_display, starts WgcMfPipeline, and rejects further UnlockSessionRequest!
+        let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
+        lock_tx.send(LockStateSnapshot::default()).await.unwrap();
+
+        let vdd_deadline = Instant::now() + Duration::from_secs(2);
+        while (platform.vdd_specs.lock().unwrap().is_empty()
+            || platform.video_requests.lock().unwrap().is_empty())
+            && Instant::now() < vdd_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(platform.vdd_specs.lock().unwrap().len(), 1);
+        assert_eq!(platform.vdd_specs.lock().unwrap()[0].width, 1200);
+        assert_eq!(platform.vdd_specs.lock().unwrap()[0].height, 2600);
+        assert_eq!(platform.video_requests.lock().unwrap().len(), 1);
+
+        client
+            .send_control(&ControlMessage::UnlockSessionRequest {
+                request_id: 92,
+                username: String::new(),
+                secret: "LatePin".into(),
+                auto_submit: true,
+            })
+            .await
+            .unwrap();
+        loop {
+            if let ControlMessage::UnlockSessionResponse {
+                request_id: 92,
+                accepted: false,
+                error_code: Some(ref code),
+                ..
+            } = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+                && code == "HOST_NOT_LOCKED"
+            {
+                break;
+            }
+        }
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
     }
 }

@@ -154,7 +154,10 @@ pub(crate) mod win32 {
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo,
+        GetSystemMetrics, ICONINFO, SM_CXSCREEN, SM_CYSCREEN,
+    };
     use windows::core::Interface;
 
     /// Resolves an exact Windows display device name (e.g. `r"\\.\DISPLAY2"`) to its live
@@ -1012,7 +1015,9 @@ pub(crate) mod win32 {
 
     /// Captures the thread's active desktop (including `WinSta0\Winlogon` when switched by the
     /// SYSTEM service) via GDI `BitBlt(SRCCOPY | CAPTUREBLT)` + top-down 32bpp `GetDIBits`.
-    pub(crate) fn capture_gdi_desktop_bgra_win32() -> Result<(u16, u16, Vec<u8>)> {
+    /// When `draw_cursor` is `true`, composites the active visible cursor onto `mem_dc` via
+    /// `GetCursorInfo` + `DrawIconEx` before deselecting `hbm`.
+    pub(crate) fn capture_gdi_desktop_bgra_win32(draw_cursor: bool) -> Result<(u16, u16, Vec<u8>)> {
         struct ScreenDcGuard(HDC);
         impl Drop for ScreenDcGuard {
             fn drop(&mut self) {
@@ -1088,10 +1093,10 @@ pub(crate) mod win32 {
         let _bm_guard = BitmapGuard(hbm);
 
         let old_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(hbm.0)) };
-        let _sel_guard = SelectGuard {
+        let mut sel_guard = Some(SelectGuard {
             dc: mem_dc,
             old: old_obj,
-        };
+        });
 
         unsafe {
             BitBlt(
@@ -1107,6 +1112,51 @@ pub(crate) mod win32 {
             )
         }
         .context("GDI BitBlt(SRCCOPY | CAPTUREBLT) failed")?;
+
+        if draw_cursor {
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetCursorInfo(&mut ci) }.is_ok()
+                && (ci.flags.0 & CURSOR_SHOWING.0) != 0
+                && !ci.hCursor.is_invalid()
+            {
+                let mut draw_x = ci.ptScreenPos.x;
+                let mut draw_y = ci.ptScreenPos.y;
+                let mut icon_info = ICONINFO::default();
+                if unsafe { GetIconInfo(ci.hCursor.into(), &mut icon_info) }.is_ok() {
+                    draw_x = draw_x.saturating_sub(icon_info.xHotspot as i32);
+                    draw_y = draw_y.saturating_sub(icon_info.yHotspot as i32);
+                    if !icon_info.hbmColor.is_invalid() {
+                        unsafe {
+                            let _ = DeleteObject(HGDIOBJ(icon_info.hbmColor.0));
+                        }
+                    }
+                    if !icon_info.hbmMask.is_invalid() {
+                        unsafe {
+                            let _ = DeleteObject(HGDIOBJ(icon_info.hbmMask.0));
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = DrawIconEx(
+                        mem_dc,
+                        draw_x,
+                        draw_y,
+                        ci.hCursor.into(),
+                        0,
+                        0,
+                        0,
+                        None,
+                        DI_NORMAL,
+                    );
+                }
+            }
+        }
+
+        // Per MSDN contract, `hbm` MUST NOT be selected into a DC when `GetDIBits` is called.
+        drop(sel_guard.take());
 
         let mut bmi = BITMAPINFO::default();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -1216,6 +1266,10 @@ pub(crate) mod win32 {
             }
             anyhow::bail!("GDI BitBlt monitor capture failed");
         }
+        // Per MSDN contract, deselect `bmp` from `mem_dc` BEFORE calling `GetDIBits`.
+        unsafe {
+            let _ = SelectObject(mem_dc, prev_obj);
+        }
 
         let total = (width as usize) * (height as usize) * 4;
         out_bgra.resize(total, 0);
@@ -1242,9 +1296,6 @@ pub(crate) mod win32 {
                 DIB_RGB_COLORS,
             )
         };
-        unsafe {
-            let _ = SelectObject(mem_dc, prev_obj);
-        }
         if rows <= 0 {
             anyhow::bail!("GDI GetDIBits returned {rows}");
         }
