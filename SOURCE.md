@@ -17,7 +17,7 @@ Third-party dependency notices and platform SDK boundaries are documented in [`T
 To comply with **GNU AGPL-3.0-or-later §6 and §13**, every official release provides the exact Corresponding Source matching the distributed binaries (tagged release commit — not merely a moving `main` branch link):
 
 1. **Release Asset Corresponding Source Archive (Preferred)**:
-   Each official GitHub Release (`https://github.com/Surfire/Vela/releases/tag/<TAG>`, e.g., `v0.8.2`) attaches the version-pinned source archive:
+   Each official GitHub Release (`https://github.com/Surfire/Vela/releases/tag/<TAG>`, e.g., `v0.8.3`) attaches the version-pinned source archive:
    - `Vela-<TAG>-src.tar.gz` (checksummed in `SHA256SUMS.txt` alongside the binary artifacts)
    - Verify integrity before extracting:
      ```sh

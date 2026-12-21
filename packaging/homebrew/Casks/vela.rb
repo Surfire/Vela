@@ -1,6 +1,6 @@
 cask "vela" do
   # Synced with Surfire/homebrew-tap Casks/vela.rb on release.
-  version "0.8.2"
+  version "0.8.3"
   sha256 "8ad55760bea04c141b5309eeb3623ba9e40741444e1e967d3fb2566f96ea1955"
 
   url "https://github.com/Surfire/Vela/releases/download/v#{version}/Vela-macos-arm64.zip"
