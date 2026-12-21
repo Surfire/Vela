@@ -16,8 +16,8 @@ pub use gpu_yuv::{
     wants_fp16_surface_capture, wants_p010_hevc,
 };
 pub use mf_encoder::{
-    MfVuiDescriptor, apply_video_color_flags, is_annexb_keyframe, make_video_header,
-    vui_descriptor_for_profile,
+    MfVuiDescriptor, apply_video_color_flags, compute_mf_gop_frames, is_annexb_keyframe,
+    make_video_header, vui_descriptor_for_profile,
 };
 pub use sources::{
     DXGI_ACQUIRE_INITIAL_WAIT_MS, DXGI_ACQUIRE_STEADY_WAIT_MS,
@@ -267,6 +267,41 @@ pub enum CaptureTargetEvent {
     },
 }
 
+/// Pacer queue delay threshold (`> 38ms`) above which raw capture frames are skipped BEFORE
+/// feeding Media Foundation encode (parity with macOS `CapturePipeline.swift:443-452`).
+pub const PACER_BACKPRESSURE_SKIP_THRESHOLD_MS: u64 = 38;
+/// Maximum consecutive ingress skip window (`120ms`) so the remote stream never freezes even
+/// under sustained severe congestion.
+pub const PACER_BACKPRESSURE_MAX_SKIP_WINDOW: std::time::Duration =
+    std::time::Duration::from_millis(120);
+
+/// Pure ingress backpressure predicate matching macOS `CapturePipeline.shouldSkipIngressForPacerBackpressure`:
+/// skips raw capture/encode BEFORE feeding MFT whenever `pacer_delay_ms > 38`, `!force_idr`,
+/// and `since_last_encoded < 120ms` (never skipping forced keyframes or starving updates past 120ms).
+pub fn should_skip_capture_ingress_for_pacer(
+    pacer_delay_ms: u64,
+    force_idr: bool,
+    since_last_encoded: std::time::Duration,
+) -> bool {
+    if force_idr || pacer_delay_ms <= PACER_BACKPRESSURE_SKIP_THRESHOLD_MS {
+        return false;
+    }
+    since_last_encoded < PACER_BACKPRESSURE_MAX_SKIP_WINDOW
+}
+
+static SESSION_WAN_HINT: AtomicBool = AtomicBool::new(false);
+
+/// Publishes the active session's WAN hint (`true` for non-LAN/non-USB paths) so newly started
+/// capture pipelines adopt the 30s WAN GOP even when launched through `CaptureExtras::default()`.
+pub fn set_session_wan_hint(is_wan: bool) {
+    SESSION_WAN_HINT.store(is_wan, Ordering::Release);
+}
+
+/// Reads the active session's WAN hint (`true` for non-LAN/non-USB paths).
+pub fn session_wan_hint() -> bool {
+    SESSION_WAN_HINT.load(Ordering::Acquire)
+}
+
 /// Optional extended capture parameters (color profile & exact Windows display device targeting)
 /// kept separate from [`CaptureConfig`] for backwards-compatible struct initialization.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -280,6 +315,9 @@ pub struct CaptureExtras {
     /// Permits falling back cleanly to the primary physical display after sustained virtual
     /// display unavailability instead of freezing capture forever.
     pub allow_physical_fallback: bool,
+    /// Explicit WAN/non-LAN override for encoder GOP sizing (`None` inherits `CaptureControl` /
+    /// session WAN hint).
+    pub is_wan: Option<bool>,
 }
 
 /// Video capture & encoder configuration.
@@ -308,6 +346,14 @@ impl Default for CaptureConfig {
     }
 }
 
+struct PacerDelayProvider(Arc<dyn Fn() -> u64 + Send + Sync>);
+
+impl std::fmt::Debug for PacerDelayProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PacerDelayProvider(..)")
+    }
+}
+
 /// Shared lock-free runtime control handle passed between `SessionController` and the capture loop.
 #[derive(Debug)]
 pub struct CaptureControl {
@@ -321,6 +367,9 @@ pub struct CaptureControl {
     dropped_reference: AtomicU64,
     queue_full_events: AtomicU64,
     measured_fps_x100: AtomicU32,
+    pacer_queue_delay_ms: AtomicU64,
+    pacer_queue_delay_provider: std::sync::OnceLock<PacerDelayProvider>,
+    is_wan: AtomicBool,
 }
 
 impl CaptureControl {
@@ -336,6 +385,9 @@ impl CaptureControl {
             dropped_reference: AtomicU64::new(0),
             queue_full_events: AtomicU64::new(0),
             measured_fps_x100: AtomicU32::new(0),
+            pacer_queue_delay_ms: AtomicU64::new(0),
+            pacer_queue_delay_provider: std::sync::OnceLock::new(),
+            is_wan: AtomicBool::new(false),
         })
     }
 
@@ -421,6 +473,37 @@ impl CaptureControl {
     pub fn measured_fps_x100(&self) -> u32 {
         self.measured_fps_x100.load(Ordering::Relaxed)
     }
+
+    /// Updates the fallback atomic pacer queue delay in milliseconds (used when no live
+    /// provider callback is attached, e.g. in unit tests).
+    pub fn set_pacer_queue_delay_ms(&self, delay_ms: u64) {
+        self.pacer_queue_delay_ms.store(delay_ms, Ordering::Relaxed);
+    }
+
+    /// Attaches a lock-free live provider reading `VelaSession::rtc_pacer_queue_delay_ms()`
+    /// directly on every capture tick with zero mutex overhead.
+    pub fn set_pacer_queue_delay_provider(&self, provider: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        let _ = self
+            .pacer_queue_delay_provider
+            .set(PacerDelayProvider(provider));
+    }
+
+    /// Reads the live RTC pacer queue delay in milliseconds (`0` when no backlog is present).
+    pub fn pacer_queue_delay_ms(&self) -> u64 {
+        if let Some(provider) = self.pacer_queue_delay_provider.get() {
+            (provider.0)()
+        } else {
+            self.pacer_queue_delay_ms.load(Ordering::Relaxed)
+        }
+    }
+
+    pub fn set_is_wan(&self, is_wan: bool) {
+        self.is_wan.store(is_wan, Ordering::Relaxed);
+    }
+
+    pub fn is_wan(&self) -> bool {
+        self.is_wan.load(Ordering::Relaxed)
+    }
 }
 
 /// Runtime capability & fallback summary for diagnostics / headless CI.
@@ -469,14 +552,14 @@ pub fn compute_encode_dimensions(
     )
 }
 
-/// Sustained congestion duration (`7s`) required before stepping encode resolution down one rung
+/// Sustained congestion duration (`15s`) required before stepping encode resolution down one rung
 /// so transient cellular/WAN spikes never trigger back-to-back multi-second MFT restarts.
-pub const RESOLUTION_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(7);
+pub const RESOLUTION_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(15);
 /// Sustained healthy duration (`8s`) required before stepping encode resolution up one rung.
 pub const RESOLUTION_UPSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
-/// Minimum cooldown (`15s`) between consecutive MFT full-pipeline resolution restarts so 3D games
-/// never suffer back-to-back 5–7s encoder re-initialization blackouts on entry.
-pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+/// Minimum cooldown (`45s`) between consecutive MFT full-pipeline resolution restarts so 3D games
+/// never suffer back-to-back mid-game encoder re-initialization blackouts.
+pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Minimum relative bitrate delta (`8%`) that triggers an in-place dynamic encoder bitrate update.
 pub const DYNAMIC_BITRATE_UPDATE_MIN_PCT: u32 = 8;
@@ -563,8 +646,8 @@ impl EncodeResolutionLadder {
 
     /// Evaluates one telemetry tick.
     ///
-    /// - Enforces [`RESOLUTION_RESTART_COOLDOWN`] (`15s`) between consecutive MFT restarts.
-    /// - Returns `Some((new_w, new_h, true))` after sustained congestion (`>= 7s`) while bitrate
+    /// - Enforces [`RESOLUTION_RESTART_COOLDOWN`] (`45s`) between consecutive MFT restarts.
+    /// - Returns `Some((new_w, new_h, true))` after sustained congestion (`>= 15s`) while bitrate
     ///   has already been reduced, stepping down one rung at a time.
     /// - Returns `Some((new_w, new_h, false))` after sustained healthy ticks (`>= 8s`), stepping
     ///   back up one rung at a time toward the negotiated base dimensions.
@@ -1447,6 +1530,11 @@ fn run_capture_loop_with_factory_and_events<P, F>(
         let mut attempt_extras = active_extras.clone();
         attempt_extras.allow_virtual_rebind = allow_rebind;
         attempt_extras.allow_physical_fallback = allow_fallback;
+        attempt_extras.is_wan = Some(
+            active_extras
+                .is_wan
+                .unwrap_or_else(|| control.is_wan() || session_wan_hint()),
+        );
         let mut pipeline = match start_pipeline(active_config.clone(), attempt_extras) {
             Ok(p) => {
                 if start_failures > 0 {
@@ -1549,6 +1637,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
         let mut resume_force_kf = false;
         let mut next_frame_deadline = std::time::Instant::now();
         let mut waited_since_last_emit = false;
+        let mut last_encoded_at: Option<std::time::Instant> = None;
 
         while !control.is_stopped() && !video_tx.is_closed() {
             if control.is_paused() {
@@ -1561,6 +1650,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 resume_force_kf = true;
                 next_frame_deadline = std::time::Instant::now();
                 waited_since_last_emit = false;
+                last_encoded_at = None;
                 stats_window_start = std::time::Instant::now();
                 stats_frames = 0;
                 info_stats_window_start = std::time::Instant::now();
@@ -1598,12 +1688,26 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             let cur_kf_gen = control.keyframe_generation();
             let force_kf = (cur_kf_gen != last_kf_gen) || resume_force_kf;
 
+            let pacer_delay_ms = control.pacer_queue_delay_ms();
+            let since_last_encoded = last_encoded_at.map_or(std::time::Duration::MAX, |prev| {
+                tick_now.saturating_duration_since(prev)
+            });
+            if should_skip_capture_ingress_for_pacer(pacer_delay_ms, force_kf, since_last_encoded) {
+                control.record_dropped_disposable();
+                info_dropped_disp += 1;
+                let skip_slice = frame_budget.min(std::time::Duration::from_millis(8));
+                pacer.wait(skip_slice);
+                continue;
+            }
+
             let mut first_frame_timing: Option<(std::time::Instant, u64)> = None;
             let mut waited_in_kernel_empty = false;
             let mut had_error = false;
             match pipeline.poll_encoded_frame_with_wait_info(force_kf) {
                 Ok((Some(first_frame), _)) => {
-                    first_frame_timing = Some((std::time::Instant::now(), first_frame.encode_us));
+                    let encoded_now = std::time::Instant::now();
+                    last_encoded_at = Some(encoded_now);
+                    first_frame_timing = Some((encoded_now, first_frame.encode_us));
                     consecutive_errors = 0;
                     consecutive_reopens = 0;
                     let mut next_ready = Some(first_frame);
@@ -2009,6 +2113,7 @@ mod windows_pipeline {
 
             let fps = u32::from(config.fps.clamp(15, 120));
             let bitrate_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
+            let is_wan = extras.is_wan.unwrap_or(false);
             let encoder = match MfEncoderSession::open(
                 &opened.device,
                 &opened.context,
@@ -2022,6 +2127,7 @@ mod windows_pipeline {
                 extras.color_mode,
                 opened.desktop_is_hdr,
                 opened.is_fp16,
+                is_wan,
             ) {
                 Ok(enc) => enc,
                 Err(first_err) => {
@@ -2050,6 +2156,7 @@ mod windows_pipeline {
                             extras.color_mode,
                             opened.desktop_is_hdr,
                             opened.is_fp16,
+                            is_wan,
                         )?
                     } else {
                         return Err(first_err);
@@ -4172,7 +4279,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_resolution_ladder_steps_down_7s_with_15s_cooldown_and_recovers_8s() {
+    fn encode_resolution_ladder_steps_down_15s_with_45s_cooldown_and_recovers_8s() {
         let mut ladder = EncodeResolutionLadder::new(2560, 1600);
         assert_eq!(ladder.rungs(), &[2560, 1920, 1600, 1280]);
         assert_eq!(ladder.current_dimensions(), (2560, 1600));
@@ -4182,62 +4289,62 @@ mod tests {
         assert!(ladder.on_sample(t0, true, false, false).is_none());
         assert!(
             ladder
-                .on_sample(t0 + std::time::Duration::from_secs(10), true, false, false)
+                .on_sample(t0 + std::time::Duration::from_secs(20), true, false, false)
                 .is_none()
         );
         assert_eq!(ladder.current_dimensions(), (2560, 1600));
 
-        // Transient < 7s congestion (e.g. 2s..6.9s cellular burst) must NOT downscale.
+        // Transient < 15s congestion (e.g. 2s..14.9s cellular burst) must NOT downscale.
         assert!(ladder.on_sample(t0, true, true, false).is_none());
         assert!(
             ladder
                 .on_sample(
-                    t0 + std::time::Duration::from_millis(6900),
+                    t0 + std::time::Duration::from_millis(14_900),
                     true,
                     true,
                     false
                 )
                 .is_none()
         );
-        let step1 = ladder.on_sample(t0 + std::time::Duration::from_secs(7), true, true, false);
+        let step1 = ladder.on_sample(t0 + std::time::Duration::from_secs(15), true, true, false);
         assert_eq!(step1, Some((1920, 1200, true)));
         assert_eq!(ladder.current_long_edge(), 1920);
 
-        // Cooldown (15s) blocks back-to-back MFT restarts even if congestion persists >= 7s.
-        let t1 = t0 + std::time::Duration::from_secs(7);
+        // Cooldown (45s) blocks back-to-back MFT restarts even if congestion persists >= 15s.
+        let t1 = t0 + std::time::Duration::from_secs(15);
         assert!(ladder.on_sample(t1, true, true, false).is_none());
         assert!(
             ladder
-                .on_sample(t1 + std::time::Duration::from_secs(14), true, true, false)
+                .on_sample(t1 + std::time::Duration::from_secs(44), true, true, false)
                 .is_none(),
-            "15s MFT restart cooldown must suppress back-to-back downscales"
+            "45s MFT restart cooldown must suppress back-to-back downscales"
         );
         assert_eq!(
-            ladder.on_sample(t1 + std::time::Duration::from_secs(15), true, true, false),
+            ladder.on_sample(t1 + std::time::Duration::from_secs(45), true, true, false),
             Some((1600, 1000, true))
         );
 
-        let t2 = t1 + std::time::Duration::from_secs(15);
+        let t2 = t1 + std::time::Duration::from_secs(45);
         assert!(ladder.on_sample(t2, true, true, false).is_none());
         assert_eq!(
-            ladder.on_sample(t2 + std::time::Duration::from_secs(15), true, true, false),
+            ladder.on_sample(t2 + std::time::Duration::from_secs(45), true, true, false),
             Some((1280, 800, true))
         );
         // Floor holds at 1280.
-        let t3 = t2 + std::time::Duration::from_secs(15);
+        let t3 = t2 + std::time::Duration::from_secs(45);
         assert!(
             ladder
-                .on_sample(t3 + std::time::Duration::from_secs(20), true, true, false)
+                .on_sample(t3 + std::time::Duration::from_secs(50), true, true, false)
                 .is_none()
         );
 
-        // Healthy recovery respects both >= 8s hold AND 15s restart cooldown.
-        let th = t3 + std::time::Duration::from_secs(8);
+        // Healthy recovery respects both >= 8s hold AND 45s restart cooldown.
+        let th = t3 + std::time::Duration::from_secs(37);
         assert!(ladder.on_sample(th, false, false, true).is_none());
         assert!(
             ladder
                 .on_sample(
-                    th + std::time::Duration::from_millis(7900),
+                    th + std::time::Duration::from_millis(7_900),
                     false,
                     false,
                     true
@@ -4252,13 +4359,194 @@ mod tests {
         assert!(ladder.on_sample(th2, false, false, true).is_none());
         assert!(
             ladder
-                .on_sample(th2 + std::time::Duration::from_secs(14), false, false, true)
+                .on_sample(th2 + std::time::Duration::from_secs(44), false, false, true)
                 .is_none()
         );
         assert_eq!(
-            ladder.on_sample(th2 + std::time::Duration::from_secs(15), false, false, true),
+            ladder.on_sample(th2 + std::time::Duration::from_secs(45), false, false, true),
             Some((1920, 1200, false))
         );
+
+        // reset_base cleanly replaces orientation/base dims (e.g. Portrait -> Landscape SetOrientation).
+        ladder.reset_base(2240, 1034);
+        assert_eq!(ladder.base_dimensions(), (2240, 1034));
+        assert_eq!(ladder.current_dimensions(), (2240, 1034));
+        assert!(!ladder.is_downscaled());
+    }
+
+    #[test]
+    fn capture_ingress_pacer_backpressure_skips_above_38ms_caps_at_120ms_and_never_skips_idr() {
+        // Pure predicate checks matching macOS CapturePipeline.shouldSkipIngressForPacerBackpressure.
+        assert!(!should_skip_capture_ingress_for_pacer(
+            38,
+            false,
+            std::time::Duration::from_millis(16)
+        ));
+        assert!(should_skip_capture_ingress_for_pacer(
+            39,
+            false,
+            std::time::Duration::from_millis(16)
+        ));
+        assert!(should_skip_capture_ingress_for_pacer(
+            90,
+            false,
+            std::time::Duration::from_millis(119)
+        ));
+        // Capped at 120ms: must emit a frame once 120ms has elapsed since last encode.
+        assert!(!should_skip_capture_ingress_for_pacer(
+            90,
+            false,
+            std::time::Duration::from_millis(120)
+        ));
+        // Forced IDR is NEVER skipped regardless of pacer queue delay.
+        assert!(!should_skip_capture_ingress_for_pacer(
+            500,
+            true,
+            std::time::Duration::from_millis(5)
+        ));
+
+        // Live capture loop test: verify CaptureControl provider skips raw poll_encoded_frame calls
+        // under pacer backlog > 38ms, still emits periodic frames once >= 120ms elapsed, and
+        // immediately honors forced IDR without waiting 120ms.
+        struct CountingPipeline {
+            polls: Arc<std::sync::atomic::AtomicUsize>,
+            frame_id: u32,
+            gop_id: u32,
+        }
+        impl CapturePipelineOps for CountingPipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (1920, 1080)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::Hevc
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_encoded_frame(
+                &mut self,
+                force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                self.frame_id += 1;
+                if force_keyframe || self.gop_id == 0 {
+                    self.gop_id += 1;
+                }
+                let mut hdr = VideoFrameHeader {
+                    gop_id: self.gop_id,
+                    frame_id: self.frame_id,
+                    pts_us: u64::from(self.frame_id) * 16_666,
+                    width: 1920,
+                    height: 1080,
+                    codec: VideoCodec::Hevc,
+                    flags: if force_keyframe || self.frame_id == 1 {
+                        vela_protocol::VIDEO_FLAG_KEYFRAME
+                    } else {
+                        0
+                    },
+                };
+                if force_keyframe {
+                    hdr.flags |= vela_protocol::VIDEO_FLAG_KEYFRAME;
+                }
+                Ok(Some(EncodedVideoFrame {
+                    header: hdr,
+                    payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
+                    encode_us: 1_000,
+                }))
+            }
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let delay_atomic = Arc::new(AtomicU64::new(0));
+        let control = CaptureControl::new(60, 4_000, false);
+        {
+            let d = Arc::clone(&delay_atomic);
+            control.set_pacer_queue_delay_provider(Arc::new(move || d.load(Ordering::Relaxed)));
+        }
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (v_tx, mut v_rx) = tokio::sync::mpsc::channel::<EncodedVideoFrame>(32);
+        let ctrl_loop = Arc::clone(&control);
+        let polls_loop = Arc::clone(&polls);
+        let handle = std::thread::spawn(move || {
+            run_capture_loop_with_factory(
+                CaptureConfig {
+                    fps: 60,
+                    ..CaptureConfig::default()
+                },
+                CaptureExtras {
+                    is_wan: Some(true),
+                    ..CaptureExtras::default()
+                },
+                ctrl_loop,
+                v_tx,
+                None,
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_millis(10),
+                move |_cfg, _ext| {
+                    Ok(CountingPipeline {
+                        polls: Arc::clone(&polls_loop),
+                        frame_id: 0,
+                        gop_id: 0,
+                    })
+                },
+            );
+        });
+
+        // Wait for initial IDR frame, then engage heavy pacer backlog (80ms > 38ms).
+        let first = v_rx.blocking_recv().expect("initial frame");
+        assert!(first.header.is_keyframe());
+        delay_atomic.store(80, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(75));
+        // Drain any frames emitted in that ~75ms window; raw polls must be severely throttled
+        // (far below the 4-5 frames 60fps would normally encode in 75ms).
+        let mut drained_under_backlog = 0usize;
+        while v_rx.try_recv().is_ok() {
+            drained_under_backlog += 1;
+        }
+        assert!(
+            drained_under_backlog <= 2,
+            "pacer backlog > 38ms must throttle raw capture ingress (got {drained_under_backlog} frames in 75ms)"
+        );
+
+        // Request forced IDR while pacer backlog is STILL 80ms -> must emit keyframe promptly (< 60ms).
+        control.request_keyframe();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+        let mut saw_forced_idr = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(frame) = v_rx.try_recv()
+                && frame.header.is_keyframe()
+            {
+                saw_forced_idr = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        assert!(
+            saw_forced_idr,
+            "forced IDR must never be blocked by pacer ingress backpressure"
+        );
+
+        control.stop();
+        let _ = handle.join();
     }
 
     #[test]

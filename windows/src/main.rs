@@ -591,7 +591,7 @@ struct LiveWindowsPlatform {
     windows_mgr: WindowManager,
     active_app_watcher: ActiveAppWatcher,
     focus_prober: Mutex<Option<EditableFocusProber>>,
-    focus_arbitrator: FocusArbitrator,
+    focus_arbitrator: Arc<FocusArbitrator>,
     lock_monitor: Mutex<Option<LockStateMonitor>>,
     audio: WasapiLoopbackController,
     cursor: CursorTrackerController,
@@ -619,6 +619,7 @@ impl LiveWindowsPlatform {
             DesktopCapabilities::from_system_privilege(service::is_running_as_system()),
         ));
         let shared_geometry = Arc::new(SharedDisplayGeometry::new());
+        let focus_arbitrator = Arc::new(FocusArbitrator::new());
         let cursor = CursorTrackerController::new();
         let input_worker =
             input::Win32InputWorker::spawn_with_epoch(desktop_coordinator.epoch_handle());
@@ -626,6 +627,9 @@ impl LiveWindowsPlatform {
         input_worker.set_pointer_move_callback(Some(Arc::new(move |pt, seq| {
             cursor_notifier.notify_pointer_moved(pt, seq);
         })));
+        input_worker.set_os_cursor_hidden_flag(Some(cursor.os_cursor_hidden_flag()));
+        input_worker.set_relative_mode_flag(Some(cursor.relative_mode_flag()));
+        input_worker.set_focus_arbitrator(Some(Arc::clone(&focus_arbitrator)));
         let platform = Self {
             host_name,
             p2p_endpoint_id,
@@ -639,7 +643,7 @@ impl LiveWindowsPlatform {
             windows_mgr: WindowManager::new(),
             active_app_watcher: ActiveAppWatcher::new(),
             focus_prober: Mutex::new(None),
-            focus_arbitrator: FocusArbitrator::new(),
+            focus_arbitrator,
             lock_monitor: Mutex::new(None),
             audio: WasapiLoopbackController::new(),
             cursor,

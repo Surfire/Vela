@@ -4,7 +4,12 @@ import android.view.Choreographer
 
 sealed class CoalescedInputEvent {
     data class PointerMove(val xNorm: Float, val yNorm: Float, val inputSeq: Int = 0) : CoalescedInputEvent()
-    data class PointerDelta(val dx: Float, val dy: Float, val inputSeq: Int = 0) : CoalescedInputEvent()
+    data class PointerDelta(
+        val dx: Float,
+        val dy: Float,
+        val inputSeq: Int = 0,
+        val rawRelative: Boolean = false
+    ) : CoalescedInputEvent()
     data class Scroll(
         val xNorm: Float,
         val yNorm: Float,
@@ -42,6 +47,7 @@ class InputCoalescer {
     private var deltaX = 0f
     private var deltaY = 0f
     private var deltaSeq = 0
+    private var deltaRawRelative = false
 
     private var hasScroll = false
     private var scrollX = 0f
@@ -68,14 +74,23 @@ class InputCoalescer {
         if (inputSeq != 0) moveSeq = inputSeq
     }
 
-    fun enqueuePointerDelta(dx: Float, dy: Float, inputSeq: Int = 0) {
+    fun enqueuePointerDelta(
+        dx: Float,
+        dy: Float,
+        inputSeq: Int = 0,
+        rawRelative: Boolean = false
+    ) {
         if (dx == 0f && dy == 0f) return
         if (hasMove) {
             commitPendingMove()
         }
+        if (hasDelta && deltaRawRelative != rawRelative) {
+            commitPendingDelta()
+        }
         hasDelta = true
         deltaX += dx
         deltaY += dy
+        deltaRawRelative = rawRelative
         if (inputSeq != 0) deltaSeq = inputSeq
     }
 
@@ -152,6 +167,7 @@ class InputCoalescer {
         deltaX = 0f
         deltaY = 0f
         deltaSeq = 0
+        deltaRawRelative = false
         hasScroll = false
         scrollX = 0f
         scrollY = 0f
@@ -172,12 +188,20 @@ class InputCoalescer {
     private fun commitPendingDelta() {
         if (!hasDelta) return
         if (deltaX != 0f || deltaY != 0f) {
-            orderedEvents.add(CoalescedInputEvent.PointerDelta(deltaX, deltaY, deltaSeq))
+            orderedEvents.add(
+                CoalescedInputEvent.PointerDelta(
+                    dx = deltaX,
+                    dy = deltaY,
+                    inputSeq = deltaSeq,
+                    rawRelative = deltaRawRelative
+                )
+            )
         }
         hasDelta = false
         deltaX = 0f
         deltaY = 0f
         deltaSeq = 0
+        deltaRawRelative = false
     }
 
     private fun commitPendingScroll() {
@@ -248,11 +272,16 @@ class VsyncInputDispatcher(
         }
     }
 
-    fun enqueuePointerDelta(dx: Float, dy: Float, inputSeq: Int = 0) {
+    fun enqueuePointerDelta(
+        dx: Float,
+        dy: Float,
+        inputSeq: Int = 0,
+        rawRelative: Boolean = false
+    ) {
         if (released) return
         val nowMs = uptimeMsProvider()
         val immediate = canFlushImmediately(nowMs)
-        coalescer.enqueuePointerDelta(dx, dy, inputSeq)
+        coalescer.enqueuePointerDelta(dx, dy, inputSeq, rawRelative)
         if (immediate) {
             lastFlushMs = nowMs
             coalescer.flush(sink)

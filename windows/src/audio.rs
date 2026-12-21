@@ -1,18 +1,245 @@
 //! WASAPI Loopback audio capture (`AUDCLNT_STREAMFLAGS_LOOPBACK`) streaming 48kHz stereo
-//! 16-bit PCM (`AudioCodec::Pcm16`, 20ms packets = 960 frames = 3840 bytes) over Vela QUIC
-//! with zero external `libopus` C build dependencies on MSVC.
+//! 20ms frames (960 samples/channel) over Vela QUIC with zero external C build dependencies:
+//! - **WAN (`!is_lan && !is_usb`)**: Pure-Rust RFC 6716 Opus (`AudioCodec::Opus`, `96 kbps`,
+//!   `~200–240 B/packet` with DTX silence suppression — 94% bandwidth savings vs PCM16).
+//! - **LAN / USB (or Opus init fallback)**: Lossless 16-bit PCM (`AudioCodec::Pcm16`, `3840 B/packet`).
 
+use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
+use rusty_opus::{Application, Bandwidth, OpusEncoder};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use vela_protocol::{AudioCodec, AudioFrameHeader};
+use vela_transport::TransportPathKind;
 
 /// Standard Vela audio streaming parameters (48 kHz, stereo, 20ms = 960 frames).
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const TARGET_CHANNELS: u8 = 2;
 pub const PACKET_FRAMES: usize = 960;
 pub const PACKET_BYTES: usize = PACKET_FRAMES * (TARGET_CHANNELS as usize) * 2;
+/// Default WAN Opus target bitrate (`96 kbps` fullband stereo).
+pub const OPUS_TARGET_BITRATE_BPS: u32 = 96_000;
+/// Active wire audio bitrate estimate in kbps when streaming Opus (`96 kbps`).
+pub const OPUS_ACTIVE_BITRATE_KBPS: u32 = 96;
+/// Active wire audio bitrate estimate in kbps when streaming uncompressed 48kHz stereo PCM16
+/// (`1,536 kbps` raw payload + QUIC uni-stream framing overhead ≈ `1,650 kbps`).
+pub const PCM16_ACTIVE_BITRATE_KBPS: u32 = 1_650;
+
+/// Returns `true` when the active transport path should prefer Opus compression (WAN / non-LAN, non-USB).
+pub fn should_prefer_opus(is_lan: bool, is_usb: bool) -> bool {
+    !is_lan && !is_usb
+}
+
+/// Returns `true` when `path_kind` is a confirmed local high-bandwidth link (LAN or USB bridge).
+pub fn is_lan_or_usb_path(path_kind: TransportPathKind) -> bool {
+    matches!(
+        path_kind,
+        TransportPathKind::LanDirect | TransportPathKind::UsbBridge
+    )
+}
+
+/// Returns `true` when `path_kind` should encode audio with Opus (`!is_lan && !is_usb`).
+pub fn prefer_opus_for_path(path_kind: TransportPathKind) -> bool {
+    let is_lan = matches!(path_kind, TransportPathKind::LanDirect);
+    let is_usb = matches!(path_kind, TransportPathKind::UsbBridge);
+    should_prefer_opus(is_lan, is_usb)
+}
+
+/// Pure-Rust RFC 6716 Opus encoder for 48 kHz stereo 20ms (`960` samples/channel) frames.
+///
+/// Pre-allocates reusable float/output scratch buffers so steady-state encoding performs zero
+/// per-frame heap allocations, and enables RFC 6716 DTX so sustained silence collapses into
+/// 1-byte TOC-only packets.
+pub struct OpusFrameEncoder {
+    encoder: OpusEncoder,
+    bitrate_bps: u32,
+    f32_scratch: Vec<f32>,
+    out_scratch: Vec<u8>,
+}
+
+impl OpusFrameEncoder {
+    /// Creates a new 48 kHz stereo RFC 6716 Opus encoder configured for low-latency WAN streaming.
+    pub fn new(bitrate_bps: u32) -> Result<Self> {
+        let clamped_bps = bitrate_bps.clamp(24_000, 128_000);
+        let mut encoder = OpusEncoder::new(
+            TARGET_SAMPLE_RATE as i32,
+            usize::from(TARGET_CHANNELS),
+            Application::Audio,
+        )
+        .map_err(|e| anyhow!("rusty-opus encoder init failed: {e}"))?;
+        encoder.bitrate_bps = clamped_bps as i32;
+        encoder.complexity = 5;
+        encoder.use_cbr = false;
+        encoder.use_dtx = true;
+        encoder.lsb_depth = 16;
+        encoder.max_bandwidth = Bandwidth::Fullband;
+        // Constrained-VBR per-packet byte ceiling (~1.25x target bitrate; 300 B at 96 kbps) so
+        // transient onsets never burst above a single QUIC packet while preserving full VBR quality
+        // (~200-240 B/packet steady-state) and 1-byte RFC 6716 DTX silence frames.
+        let max_packet_bytes = ((clamped_bps as usize / 400) * 5 / 4).clamp(160, 360);
+        Ok(Self {
+            encoder,
+            bitrate_bps: clamped_bps,
+            f32_scratch: vec![0.0f32; PACKET_FRAMES * usize::from(TARGET_CHANNELS)],
+            out_scratch: vec![0u8; max_packet_bytes],
+        })
+    }
+
+    pub fn bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
+    }
+
+    /// Encodes exactly one 20ms interleaved 48 kHz stereo `i16` frame (`1920` samples) into an
+    /// RFC 6716 Opus packet.
+    pub fn encode_i16_20ms(&mut self, samples: &[i16]) -> Result<Bytes> {
+        let expected = PACKET_FRAMES * usize::from(TARGET_CHANNELS);
+        if samples.len() != expected {
+            anyhow::bail!(
+                "OpusFrameEncoder::encode_i16_20ms requires {expected} interleaved stereo samples, got {}",
+                samples.len()
+            );
+        }
+        const INV_I16: f32 = 1.0 / 32_768.0;
+        for (dst, &src) in self.f32_scratch.iter_mut().zip(samples.iter()) {
+            *dst = f32::from(src) * INV_I16;
+        }
+        let written = self
+            .encoder
+            .encode(&self.f32_scratch, PACKET_FRAMES, &mut self.out_scratch)
+            .map_err(|e| anyhow!("rusty-opus encode failed: {e}"))?;
+        if written == 0 {
+            anyhow::bail!("rusty-opus produced empty Opus packet");
+        }
+        Ok(Bytes::copy_from_slice(&self.out_scratch[..written]))
+    }
+
+    /// Encodes a 20ms little-endian stereo PCM16 packet (`sample_rate` Hz, 2 channels) into an
+    /// RFC 6716 48 kHz stereo Opus packet. When `sample_rate == 48_000`, converts 1:1 with zero
+    /// resampling; for other WASAPI rates (e.g. `44_100` or `96_000` Hz), linearly resamples the
+    /// 20ms frame to 960 stereo frames at 48 kHz.
+    pub fn encode_pcm16_le_20ms(&mut self, pcm16_le: &[u8], sample_rate: u32) -> Result<Bytes> {
+        const INV_I16: f32 = 1.0 / 32_768.0;
+        if sample_rate == TARGET_SAMPLE_RATE && pcm16_le.len() == PACKET_BYTES {
+            for (dst, &chunk) in self.f32_scratch.iter_mut().zip(pcm16_le.as_chunks::<2>().0) {
+                let s = i16::from_le_bytes(chunk);
+                *dst = f32::from(s) * INV_I16;
+            }
+        } else {
+            let src_frames = pcm16_le.len() / 4;
+            if src_frames < 2 || !pcm16_le.len().is_multiple_of(4) {
+                anyhow::bail!(
+                    "OpusFrameEncoder::encode_pcm16_le_20ms received invalid stereo PCM16 byte len {} at {}Hz",
+                    pcm16_le.len(),
+                    sample_rate
+                );
+            }
+            let read_sample = |frame_idx: usize, ch: usize| -> f32 {
+                let byte_off = frame_idx * 4 + ch * 2;
+                let s = i16::from_le_bytes([pcm16_le[byte_off], pcm16_le[byte_off + 1]]);
+                f32::from(s) * INV_I16
+            };
+            let max_src = src_frames - 1;
+            let scale = (src_frames as f64) / (PACKET_FRAMES as f64);
+            for dst_frame in 0..PACKET_FRAMES {
+                let pos = (dst_frame as f64) * scale;
+                let idx0 = (pos.floor() as usize).min(max_src);
+                let idx1 = (idx0 + 1).min(max_src);
+                let frac = (pos - (idx0 as f64)) as f32;
+                let l = read_sample(idx0, 0) * (1.0 - frac) + read_sample(idx1, 0) * frac;
+                let r = read_sample(idx0, 1) * (1.0 - frac) + read_sample(idx1, 1) * frac;
+                self.f32_scratch[dst_frame * 2] = l;
+                self.f32_scratch[dst_frame * 2 + 1] = r;
+            }
+        }
+
+        let written = self
+            .encoder
+            .encode(&self.f32_scratch, PACKET_FRAMES, &mut self.out_scratch)
+            .map_err(|e| anyhow!("rusty-opus encode failed: {e}"))?;
+        if written == 0 {
+            anyhow::bail!("rusty-opus produced empty Opus packet");
+        }
+        Ok(Bytes::copy_from_slice(&self.out_scratch[..written]))
+    }
+}
+
+/// Stateful per-session audio transcoder that converts incoming 20ms `AudioCodec::Pcm16` frames
+/// into RFC 6716 `AudioCodec::Opus` whenever `prefer_opus` is enabled (WAN) and cleanly passes
+/// through `AudioCodec::Pcm16` on LAN/USB or if Opus encoder initialization/encoding fails.
+pub struct WanAudioTranscoder {
+    encoder: Option<OpusFrameEncoder>,
+    init_failed: bool,
+    bitrate_bps: u32,
+}
+
+impl Default for WanAudioTranscoder {
+    fn default() -> Self {
+        Self::new(OPUS_TARGET_BITRATE_BPS)
+    }
+}
+
+impl WanAudioTranscoder {
+    pub fn new(bitrate_bps: u32) -> Self {
+        Self {
+            encoder: None,
+            init_failed: false,
+            bitrate_bps,
+        }
+    }
+
+    /// Processes one outgoing `(AudioFrameHeader, Bytes)` packet according to `prefer_opus`.
+    /// Returns the wire-ready `(header, payload)` and the resulting [`AudioCodec`].
+    pub fn process_packet(
+        &mut self,
+        mut header: AudioFrameHeader,
+        payload: Bytes,
+        prefer_opus: bool,
+    ) -> (AudioFrameHeader, Bytes) {
+        if !prefer_opus || header.codec != AudioCodec::Pcm16 || header.channels != TARGET_CHANNELS {
+            return (header, payload);
+        }
+        if self.init_failed {
+            return (header, payload);
+        }
+        if self.encoder.is_none() {
+            match OpusFrameEncoder::new(self.bitrate_bps)
+                .context("initialize Windows WAN Opus encoder")
+            {
+                Ok(enc) => {
+                    tracing::info!(
+                        "[vela-win-audio] Initialized pure-Rust RFC 6716 Opus encoder (48kHz stereo, {}kbps, DTX=on)",
+                        enc.bitrate_bps() / 1000
+                    );
+                    self.encoder = Some(enc);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "[vela-win-audio] Opus encoder init failed ({err:#}); falling back to PCM16"
+                    );
+                    self.init_failed = true;
+                    return (header, payload);
+                }
+            }
+        }
+        if let Some(enc) = self.encoder.as_mut() {
+            match enc.encode_pcm16_le_20ms(&payload, header.sample_rate) {
+                Ok(opus_bytes) => {
+                    header.codec = AudioCodec::Opus;
+                    header.sample_rate = TARGET_SAMPLE_RATE;
+                    return (header, opus_bytes);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "[vela-win-audio] Opus frame encode failed ({err:#}); falling back to PCM16 for frame seq={}",
+                        header.seq
+                    );
+                }
+            }
+        }
+        (header, payload)
+    }
+}
 
 /// Converts interleaved IEEE f32 stereo/mono samples to clamped 48kHz stereo little-endian PCM16.
 pub fn f32_to_stereo_pcm16_le(samples: &[f32], src_channels: usize, out: &mut Vec<u8>) {
@@ -114,6 +341,7 @@ pub fn classify_wasapi_sample_format(
 
 /// Accumulates PCM16 bytes and slices exact 20ms `AudioFrameHeader` + `Bytes` packets
 /// with monotonic sample-clock PTS so bursts never emit duplicate timestamps.
+/// Optionally encodes emitted packets into RFC 6716 Opus when `prefer_opus` is enabled.
 pub struct AudioPacketizer {
     buf: Vec<u8>,
     seq: u32,
@@ -121,6 +349,8 @@ pub struct AudioPacketizer {
     packet_bytes: usize,
     packet_duration_us: u64,
     next_pts_us: Option<u64>,
+    prefer_opus: bool,
+    transcoder: WanAudioTranscoder,
 }
 
 impl Default for AudioPacketizer {
@@ -131,6 +361,10 @@ impl Default for AudioPacketizer {
 
 impl AudioPacketizer {
     pub fn with_sample_rate(sample_rate: u32) -> Self {
+        Self::with_codec(sample_rate, false)
+    }
+
+    pub fn with_codec(sample_rate: u32, prefer_opus: bool) -> Self {
         let mut p = Self {
             buf: Vec::new(),
             seq: 0,
@@ -138,9 +372,15 @@ impl AudioPacketizer {
             packet_bytes: PACKET_BYTES,
             packet_duration_us: 20_000,
             next_pts_us: None,
+            prefer_opus,
+            transcoder: WanAudioTranscoder::default(),
         };
         p.reconfigure_sample_rate(sample_rate);
         p
+    }
+
+    pub fn set_prefer_opus(&mut self, prefer_opus: bool) {
+        self.prefer_opus = prefer_opus;
     }
 
     /// Reconfigures the packetizer for a newly opened/reopened WASAPI endpoint while preserving
@@ -182,7 +422,10 @@ impl AudioPacketizer {
                 channels: TARGET_CHANNELS,
                 codec: AudioCodec::Pcm16,
             };
-            packets.push((header, Bytes::from(chunk)));
+            let (out_hdr, out_bytes) =
+                self.transcoder
+                    .process_packet(header, Bytes::from(chunk), self.prefer_opus);
+            packets.push((out_hdr, out_bytes));
         }
         packets
     }
@@ -218,6 +461,15 @@ impl WasapiLoopbackController {
     where
         F: Fn(AudioFrameHeader, Bytes) + Send + 'static,
     {
+        self.start_with_opus_preference(false, on_packet);
+    }
+
+    /// Starts WASAPI loopback capture on a background OS thread, encoding 20ms packets as RFC 6716
+    /// Opus when `prefer_opus` is `true` (falling back cleanly to PCM16 if encoder init fails).
+    pub fn start_with_opus_preference<F>(&self, prefer_opus: bool, on_packet: F)
+    where
+        F: Fn(AudioFrameHeader, Bytes) + Send + 'static,
+    {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -233,7 +485,9 @@ impl WasapiLoopbackController {
             let handle = std::thread::Builder::new()
                 .name("vela-win-wasapi".to_string())
                 .spawn(move || {
-                    if let Err(err) = windows_impl::run_wasapi_loopback(&flag, on_packet) {
+                    if let Err(err) =
+                        windows_impl::run_wasapi_loopback(&flag, prefer_opus, on_packet)
+                    {
                         tracing::warn!("WASAPI loopback capture stopped: {err}");
                     }
                     flag.store(false, Ordering::SeqCst);
@@ -245,7 +499,7 @@ impl WasapiLoopbackController {
         }
         #[cfg(not(windows))]
         {
-            let _ = (flag, on_packet);
+            let _ = (flag, prefer_opus, on_packet);
         }
     }
 
@@ -339,7 +593,11 @@ mod windows_impl {
         }
     }
 
-    pub fn run_wasapi_loopback<F>(running: &AtomicBool, on_packet: F) -> Result<()>
+    pub fn run_wasapi_loopback<F>(
+        running: &AtomicBool,
+        prefer_opus: bool,
+        on_packet: F,
+    ) -> Result<()>
     where
         F: Fn(AudioFrameHeader, Bytes) + Send + 'static,
     {
@@ -360,7 +618,7 @@ mod windows_impl {
         let mut scratch = Vec::with_capacity(8192);
         // Persist a single AudioPacketizer across WASAPI endpoint switches/reopens so `seq` stays
         // strictly monotonic (never resetting to 0 and tripping receiver jitter-buffer stale drops).
-        let mut packetizer = AudioPacketizer::default();
+        let mut packetizer = AudioPacketizer::with_codec(super::TARGET_SAMPLE_RATE, prefer_opus);
 
         while running.load(Ordering::SeqCst) {
             let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
@@ -635,5 +893,147 @@ mod tests {
         assert_eq!(after_reopen_3[0].0.seq, 6);
         assert_eq!(after_reopen_3[0].0.sample_rate, 48_000);
         assert_eq!(after_reopen_3[0].0.pts_us, 350_000);
+    }
+
+    #[test]
+    fn rusty_opus_48khz_stereo_20ms_roundtrip_toc_size_and_dtx_silence() {
+        use rusty_opus::OpusDecoder;
+
+        let mut enc = OpusFrameEncoder::new(OPUS_TARGET_BITRATE_BPS).expect("init Opus encoder");
+        let mut dec = OpusDecoder::new(TARGET_SAMPLE_RATE as i32, usize::from(TARGET_CHANNELS))
+            .expect("init Opus decoder");
+
+        // Synthesize 25 consecutive 20ms stereo frames (500ms) of 440Hz L / 880Hz R sine wave.
+        let mut active_sizes = Vec::new();
+        let mut last_decoded = vec![0.0f32; PACKET_FRAMES * 2];
+        for frame_idx in 0..25usize {
+            let mut pcm_i16 = Vec::with_capacity(PACKET_FRAMES * 2);
+            for s in 0..PACKET_FRAMES {
+                let t = ((frame_idx * PACKET_FRAMES + s) as f64) / (TARGET_SAMPLE_RATE as f64);
+                let l = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 16_000.0) as i16;
+                let r = ((2.0 * std::f64::consts::PI * 880.0 * t).sin() * 16_000.0) as i16;
+                pcm_i16.push(l);
+                pcm_i16.push(r);
+            }
+            let packet = enc.encode_i16_20ms(&pcm_i16).expect("encode active frame");
+            assert!(
+                !packet.is_empty() && packet.len() < 400,
+                "active 96kbps 20ms Opus packet must be < 400 B (vs 3840 B PCM16), got {} B",
+                packet.len()
+            );
+
+            // Validate RFC 6716 TOC byte:
+            // - bits 0..2 (c): frame count code == 0 (single 20ms frame per packet)
+            // - bit 2 (s): stereo flag == 1 (0x04)
+            // - bits 3..8 (config): valid RFC 6716 config (0..=31)
+            let toc = packet[0];
+            assert_eq!(toc & 0x03, 0, "expected RFC 6716 single-frame TOC (c=0)");
+            assert_ne!(toc & 0x04, 0, "expected RFC 6716 stereo TOC bit (s=1)");
+
+            let decoded_frames = dec
+                .decode(&packet, PACKET_FRAMES, &mut last_decoded)
+                .expect("decode Opus packet");
+            assert_eq!(decoded_frames, PACKET_FRAMES);
+            active_sizes.push(packet.len());
+        }
+
+        // Steady-state packets (skip warmup) should be ~200-260 B (< 400 B, >90% savings vs 3840 B).
+        let steady_avg = active_sizes[5..].iter().sum::<usize>() / (active_sizes.len() - 5);
+        assert!(
+            (80..400).contains(&steady_avg),
+            "expected steady 96kbps Opus packet avg ~200-240 B, got {steady_avg} B"
+        );
+
+        // Verify decoded signal energy is strong (not silence/corrupt).
+        let rms =
+            (last_decoded.iter().map(|v| v * v).sum::<f32>() / last_decoded.len() as f32).sqrt();
+        assert!(
+            rms > 0.25,
+            "decoded stereo sine RMS should be strong (>0.25), got {rms:.4}"
+        );
+
+        // Feed 35 consecutive 20ms all-zero silence frames (700ms) -> verify RFC 6716 DTX
+        // collapses packet size down to <= 3 B (1-byte TOC-only DTX packet after 400ms).
+        let silent_pcm = vec![0i16; PACKET_FRAMES * 2];
+        let mut min_silent_bytes = usize::MAX;
+        let mut last_silent_bytes = usize::MAX;
+        for _ in 0..35 {
+            let pkt = enc.encode_i16_20ms(&silent_pcm).expect("encode silence");
+            assert!(!pkt.is_empty());
+            min_silent_bytes = min_silent_bytes.min(pkt.len());
+            last_silent_bytes = pkt.len();
+            let mut sil_out = vec![0.0f32; PACKET_FRAMES * 2];
+            let n = dec
+                .decode(&pkt, PACKET_FRAMES, &mut sil_out)
+                .expect("decode silent/DTX packet");
+            assert_eq!(n, PACKET_FRAMES);
+        }
+        assert!(
+            min_silent_bytes <= 3 && last_silent_bytes <= 10,
+            "sustained silence must trigger Opus DTX/silence suppression (min={min_silent_bytes}B, last={last_silent_bytes}B)"
+        );
+    }
+
+    #[test]
+    fn wan_selects_opus_and_lan_usb_selects_pcm16_including_44k_resample() {
+        assert!(should_prefer_opus(false, false));
+        assert!(!should_prefer_opus(true, false));
+        assert!(!should_prefer_opus(false, true));
+        assert!(!should_prefer_opus(true, true));
+
+        assert!(prefer_opus_for_path(TransportPathKind::WanDirect));
+        assert!(prefer_opus_for_path(TransportPathKind::Relay));
+        assert!(prefer_opus_for_path(TransportPathKind::Unknown));
+        assert!(!prefer_opus_for_path(TransportPathKind::LanDirect));
+        assert!(!prefer_opus_for_path(TransportPathKind::UsbBridge));
+
+        let mut pcm48 = Vec::with_capacity(PACKET_BYTES);
+        for s in 0..PACKET_FRAMES {
+            let v = (((s as f64 / 48.0).sin()) * 12_000.0) as i16;
+            pcm48.extend_from_slice(&v.to_le_bytes());
+            pcm48.extend_from_slice(&v.to_le_bytes());
+        }
+
+        // WAN transcoder converts PCM16 -> Opus (< 400 B).
+        let mut transcoder = WanAudioTranscoder::default();
+        let hdr_in = AudioFrameHeader {
+            seq: 1,
+            pts_us: 20_000,
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: TARGET_CHANNELS,
+            codec: AudioCodec::Pcm16,
+        };
+        let (wan_hdr, wan_bytes) =
+            transcoder.process_packet(hdr_in, Bytes::from(pcm48.clone()), true);
+        assert_eq!(wan_hdr.codec, AudioCodec::Opus);
+        assert_eq!(wan_hdr.sample_rate, TARGET_SAMPLE_RATE);
+        assert!(wan_bytes.len() < 400);
+
+        // LAN/USB transcoder preserves lossless PCM16 (3840 B).
+        let (lan_hdr, lan_bytes) =
+            transcoder.process_packet(hdr_in, Bytes::from(pcm48.clone()), false);
+        assert_eq!(lan_hdr.codec, AudioCodec::Pcm16);
+        assert_eq!(lan_bytes.len(), PACKET_BYTES);
+
+        // Non-48kHz WASAPI endpoint (44.1kHz -> 882 stereo frames = 3528 B) resamples cleanly to 48kHz Opus.
+        let frames_44k = 44_100usize / 50;
+        let mut pcm44 = Vec::with_capacity(frames_44k * 4);
+        for s in 0..frames_44k {
+            let v = (((s as f64 / 44.1).sin()) * 12_000.0) as i16;
+            pcm44.extend_from_slice(&v.to_le_bytes());
+            pcm44.extend_from_slice(&v.to_le_bytes());
+        }
+        let hdr_44 = AudioFrameHeader {
+            seq: 2,
+            pts_us: 40_000,
+            sample_rate: 44_100,
+            channels: TARGET_CHANNELS,
+            codec: AudioCodec::Pcm16,
+        };
+        let (resamp_hdr, resamp_bytes) =
+            transcoder.process_packet(hdr_44, Bytes::from(pcm44), true);
+        assert_eq!(resamp_hdr.codec, AudioCodec::Opus);
+        assert_eq!(resamp_hdr.sample_rate, TARGET_SAMPLE_RATE);
+        assert!(resamp_bytes.len() < 400);
     }
 }

@@ -58,12 +58,17 @@ pub const GCC_STANDING_QUEUE_BACKOFF_MS: f64 = 20.0;
 pub const GCC_STANDING_QUEUE_HOLD_MS: f64 = 10.0;
 /// Sustained duration (`>= 100ms`) on LAN links before standing-queue inflation triggers backoff.
 pub const GCC_STANDING_QUEUE_HOLD_DURATION: Duration = Duration::from_millis(100);
-/// Relaxed WAN/cellular (`baseline_rtt_ms >= 15ms`) standing-queue backoff floor (`>= 25ms`) so
-/// routine 5G radio jitter (e.g. `19ms -> 39ms` = `+20ms`) never triggers `0.85x` slashes while
-/// deep-buffer DERP (`p95 < 35ms`) and 16-pkt shallow policers (`46ms` cap) still drain cleanly.
-pub const GCC_WAN_STANDING_QUEUE_BACKOFF_MS: f64 = 25.0;
-/// Sustained WAN/cellular standing-queue duration (`>= 180ms`) required before backing off.
-pub const GCC_WAN_STANDING_QUEUE_HOLD_DURATION: Duration = Duration::from_millis(180);
+/// Relaxed WAN/cellular (`baseline_rtt_ms >= 15ms`) standing-queue backoff floor (`>= 45ms`,
+/// scaling with `baseline * 0.75`) so routine high-speed rail / 5G radio jitter never triggers
+/// zero-loss cliff drops while sustained deep-buffer bloat still drains cleanly.
+pub const GCC_WAN_STANDING_QUEUE_BACKOFF_MS: f64 = 45.0;
+/// Sustained WAN/cellular standing-queue duration (`>= 350ms`) required before backing off at 0% loss
+/// unless positive OLS delay trendline slope (`trendline_slope > 0`) confirms active queue growth.
+pub const GCC_WAN_STANDING_QUEUE_HOLD_DURATION: Duration = Duration::from_millis(350);
+/// Clean anti-thrash dwell before promoting `30 -> 60fps` at `>= 3_000 kbps`.
+pub const GCC_FPS_PROMOTE_DWELL: Duration = Duration::from_millis(1_500);
+/// Longer anti-thrash dwell after a recent `60 -> 30fps` drop to prevent `30 <-> 60fps` oscillation.
+pub const GCC_FPS_POST_DROP_DWELL: Duration = Duration::from_secs(4);
 
 const MAX_OVERUSE_DELTA_MS: f64 = 60.0;
 const MAX_THRESHOLD_UPDATE_DELTA_MS: f64 = 100.0;
@@ -120,8 +125,11 @@ pub struct GccController {
     observed_loss_rate: f64,
     last_acked_receive_kbps: Option<u32>,
     last_backoff_at: Option<Instant>,
+    last_real_congestion_backoff_at: Option<Instant>,
     last_backoff_anchored_to_acked: bool,
     last_increase_at: Option<Instant>,
+    promote_60_since: Option<Instant>,
+    last_fps_drop_at: Option<Instant>,
 }
 
 impl GccController {
@@ -156,8 +164,11 @@ impl GccController {
             observed_loss_rate: 0.0,
             last_acked_receive_kbps: None,
             last_backoff_at: None,
+            last_real_congestion_backoff_at: None,
             last_backoff_anchored_to_acked: false,
             last_increase_at: None,
+            promote_60_since: None,
+            last_fps_drop_at: None,
         }
     }
 
@@ -207,8 +218,11 @@ impl GccController {
         self.baseline_rtt_ms = 0.0;
         self.standing_queue_since = None;
         self.last_backoff_at = None;
+        self.last_real_congestion_backoff_at = None;
         self.last_backoff_anchored_to_acked = false;
         self.last_increase_at = Some(now);
+        self.promote_60_since = None;
+        self.last_fps_drop_at = None;
     }
 
     pub fn on_feedback(
@@ -275,8 +289,13 @@ impl GccController {
 
         let standing_queue_ms = self.update_standing_queue_ms(now, rtt);
         let is_wan_path = self.baseline_rtt_ms >= crate::abr::ABR_APP_LIMITED_MIN_RTT_MS;
-        let standing_queue_backoff_ms = if is_wan_path {
-            (self.baseline_rtt_ms * 0.55).max(GCC_WAN_STANDING_QUEUE_BACKOFF_MS)
+        let zero_loss_wan = is_wan_path && loss_rate <= 0.005;
+        let standing_queue_backoff_ms = if zero_loss_wan {
+            (self.baseline_rtt_ms * 0.75).max(GCC_WAN_STANDING_QUEUE_BACKOFF_MS)
+        } else if is_wan_path {
+            // Under active packet loss (> 0.5%), elevated standing queue is a real overflowing
+            // shallow policer rather than zero-loss cellular radio jitter.
+            (self.baseline_rtt_ms * 0.55).max(25.0)
         } else {
             GCC_STANDING_QUEUE_BACKOFF_MS
         };
@@ -285,21 +304,44 @@ impl GccController {
         } else {
             (self.baseline_rtt_ms * 0.35).max(GCC_STANDING_QUEUE_HOLD_MS)
         };
-        let standing_queue_hold_dur = if is_wan_path {
+        let standing_queue_hold_dur = if zero_loss_wan {
             Duration::from_millis(
                 ((self.baseline_rtt_ms - 50.0).max(0.0) * 6.0
                     + GCC_WAN_STANDING_QUEUE_HOLD_DURATION.as_millis() as f64)
                     .clamp(
                         GCC_WAN_STANDING_QUEUE_HOLD_DURATION.as_millis() as f64,
-                        400.0,
+                        500.0,
                     ) as u64,
+            )
+        } else if is_wan_path {
+            Duration::from_millis(
+                ((self.baseline_rtt_ms - 50.0).max(0.0) * 6.0 + 180.0).clamp(180.0, 400.0) as u64,
             )
         } else {
             GCC_STANDING_QUEUE_HOLD_DURATION
         };
+        // On WAN/cellular paths at 0% loss:
+        // - Flat-slope cellular jitter bumps require >= max(baseline * 0.75, 45ms) sustained for
+        //   >= 350ms before backing off (immune to transient cellular scheduling spikes).
+        // - Genuine actively growing FIFO queues confirmed by positive OLS delay trendline slope
+        //   (`trendline_slope > 0 && modified_trend > 2.0`) back off early above max(baseline * 0.55, 25ms)
+        //   to keep deep-buffer DERP p95 < 35ms and shallow 16-pkt policers below tail-drop.
+        let actively_growing_queue = self.trendline_slope > 0.0 && self.modified_trend > 2.0;
+        let wan_growing_backoff_ms = (self.baseline_rtt_ms * 0.55).max(25.0);
         let sustained_standing_queue = if standing_queue_ms >= standing_queue_backoff_ms {
             let since = *self.standing_queue_since.get_or_insert(now);
-            now.saturating_duration_since(since) >= standing_queue_hold_dur
+            let held_long_enough = now.saturating_duration_since(since) >= standing_queue_hold_dur;
+            if zero_loss_wan {
+                held_long_enough || self.trendline_slope > 0.0
+            } else {
+                held_long_enough
+            }
+        } else if zero_loss_wan
+            && actively_growing_queue
+            && standing_queue_ms >= wan_growing_backoff_ms
+        {
+            let since = *self.standing_queue_since.get_or_insert(now);
+            now.saturating_duration_since(since) >= Duration::from_millis(120)
         } else {
             self.standing_queue_since = None;
             false
@@ -362,8 +404,11 @@ impl GccController {
         self.observed_loss_rate = 0.0;
         self.last_acked_receive_kbps = None;
         self.last_backoff_at = None;
+        self.last_real_congestion_backoff_at = None;
         self.last_backoff_anchored_to_acked = false;
         self.last_increase_at = Some(now);
+        self.promote_60_since = None;
+        self.last_fps_drop_at = None;
     }
 
     /// Fully resets GCC for a new cold-start or roamed path with explicit seed `(initial_kbps, fps)`
@@ -638,6 +683,10 @@ impl GccController {
                         .is_some_and(|acked| u64::from(acked) * 100 < u64::from(send_kbps) * 75)
             });
 
+        let app_limited_idle = actual_send_kbps.is_some_and(|send_kbps| {
+            u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 55
+        });
+
         let standing_queue_congested =
             sustained_standing_queue && self.usage != BandwidthUsage::Underusing;
 
@@ -671,38 +720,51 @@ impl GccController {
                     && now.saturating_duration_since(cut_at)
                         < rtt.saturating_mul(2).max(GCC_MIN_BACKOFF_COOLDOWN)
             });
+            let real_video_congestion = self.usage == BandwidthUsage::Overusing
+                || severe_loss
+                || loss_rate > 0.005
+                || wire_bottlenecked;
+            let anchor_to_acked =
+                !send_app_limited && real_video_congestion && acked_receive_kbps.is_some();
             let can_backoff = !stale_pre_cut_feedback
                 && self
                     .last_backoff_at
                     .is_none_or(|t| now.saturating_duration_since(t) >= effective_cooldown);
             if can_backoff {
                 self.in_startup = false;
-                // Anchor backoff to `min(current_kbps, acked_receive_kbps)` when the path is
-                // actively bottlenecked (standard WebRTC GCC) so a single step drains a finite
-                // 5G/TUN queue instead of slowly decaying from an inflated target.
-                let backoff_base = if !send_app_limited && let Some(acked) = acked_receive_kbps {
+                // Anchor backoff to `min(current_kbps, acked_receive_kbps)` ONLY when video itself
+                // is actively congested (`Overusing`, real loss, or wire bottleneck deficit). On a
+                // pure zero-loss standing-queue event where video delivery is healthy (e.g. cellular
+                // jitter or concurrent non-video audio traffic), step smoothly `0.85x` from
+                // `current_kbps` without cliff-dropping video down to 2000 kbps.
+                let backoff_base = if anchor_to_acked && let Some(acked) = acked_receive_kbps {
                     self.current_kbps.min(acked)
                 } else {
                     self.current_kbps
                 };
                 let mut reduced = ((f64::from(backoff_base)) * GCC_BACKOFF_FACTOR).round() as u32;
-                if let Some(upper) = acked_upper_kbps
-                    && !send_app_limited
-                {
+                if anchor_to_acked && let Some(upper) = acked_upper_kbps {
                     reduced = reduced.min(upper);
                 }
                 self.current_kbps = reduced.clamp(self.min_kbps, self.max_kbps);
                 self.last_backoff_at = Some(now);
-                self.last_backoff_anchored_to_acked =
-                    !send_app_limited && acked_receive_kbps.is_some();
+                if real_video_congestion {
+                    self.last_real_congestion_backoff_at = Some(now);
+                }
+                self.last_backoff_anchored_to_acked = anchor_to_acked;
                 self.last_increase_at = Some(now);
-                self.update_fps_for_bitrate(loss_rate, now, true);
-            } else if let Some(upper) = acked_upper_kbps
-                && !send_app_limited
+                self.update_fps_for_bitrate(
+                    loss_rate,
+                    now,
+                    real_video_congestion && wire_bottlenecked,
+                    app_limited_idle,
+                );
+            } else if anchor_to_acked
+                && let Some(upper) = acked_upper_kbps
                 && self.current_kbps > upper
             {
                 self.current_kbps = upper.clamp(self.min_kbps, self.max_kbps);
-                self.update_fps_for_bitrate(loss_rate, now, true);
+                self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked, app_limited_idle);
             }
             return;
         }
@@ -736,7 +798,7 @@ impl GccController {
             && self.current_kbps > upper
         {
             self.current_kbps = upper.clamp(self.min_kbps, self.max_kbps);
-            self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked);
+            self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked, app_limited_idle);
         }
 
         if self.usage == BandwidthUsage::Underusing || standing_queue_ms >= standing_queue_hold_ms {
@@ -756,6 +818,34 @@ impl GccController {
             && no_recent_backoff
             && ((rtt >= crate::rtc::router::ROUTER_WAN_RTT_TRIGGER && loss_rate <= 0.045)
                 || (rtt >= Duration::from_millis(50) && loss_rate <= 0.015));
+
+        // On a shallow policer experiencing sustained > 2.5% tail-drop without delay-gradient
+        // overuse (`!uncongested_wan_random_loss`), converge smoothly down to `0.95 * acked` so
+        // `media * (1 + fec)` stops hammering the policer cap forever.
+        if loss_rate > 0.025
+            && !uncongested_wan_random_loss
+            && !is_app_limited
+            && !send_app_limited
+            && let Some(acked) = acked_receive_kbps
+        {
+            let policer_ceiling = ((f64::from(acked)) * 0.95)
+                .round()
+                .clamp(f64::from(self.min_kbps), f64::from(self.max_kbps))
+                as u32;
+            if self.current_kbps > policer_ceiling
+                && self
+                    .last_backoff_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= backoff_cooldown)
+            {
+                self.current_kbps = policer_ceiling;
+                self.last_backoff_at = Some(now);
+                self.last_real_congestion_backoff_at = Some(now);
+                self.last_increase_at = Some(now);
+                self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked, app_limited_idle);
+                return;
+            }
+        }
+
         if loss_rate > 0.03 && !uncongested_wan_random_loss {
             return;
         }
@@ -811,7 +901,7 @@ impl GccController {
 
         if self.current_kbps >= ramp_cap {
             // Never ramp upward past `ramp_cap` (`1.5 * acked`, idle ceiling, or `max_kbps`).
-            self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked);
+            self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked, app_limited_idle);
             return;
         }
 
@@ -841,38 +931,67 @@ impl GccController {
         } else {
             self.current_kbps = self.current_kbps.saturating_add(250).min(ramp_cap);
         }
-        self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked);
+        self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked, app_limited_idle);
     }
 
-    fn update_fps_for_bitrate(&mut self, loss_rate: f64, now: Instant, wire_bottlenecked: bool) {
+    fn update_fps_for_bitrate(
+        &mut self,
+        loss_rate: f64,
+        now: Instant,
+        wire_bottlenecked: bool,
+        app_limited_idle: bool,
+    ) {
         let cap_60 = ABR_DEFAULT_MAX_FPS.min(self.max_fps);
-        // If this link recently hit real congestion backoff (within 10s), active loss (> 0.5%),
-        // or wire bottleneck deficit (`acked < 75% * send`), keep conservative 3.2/4.8 Mbps
-        // hysteresis so a 3 Mbps shallow policer with active FEC stays smoothly at 30fps without
-        // oscillating 30 <-> 60fps into tail-drop.
-        // On a clean WAN link (<= 0.5% loss, no recent congestion backoff, wire keeping up), hold
-        // 60fps down to 2.2 Mbps and promote 30 -> 60fps cleanly at >= 3.2 Mbps.
+        // If this link recently hit real congestion backoff (loss/overuse/wire-deficit within 10s),
+        // active loss (> 0.5%), or wire bottleneck deficit (`acked < 75% * send`), keep protective
+        // 3.2/4.8 Mbps hysteresis so a 3 Mbps shallow policer with active FEC stays smoothly at
+        // 30fps without oscillating 30 <-> 60fps into tail-drop.
+        // On a clean 0%-loss link (no active loss/overuse/wire-deficit), hold 60fps down to 1.8 Mbps
+        // (below ABR_MIN_KBPS = 2.0 Mbps) and promote 30 -> 60fps at >= 3.0 Mbps after clean dwell.
         let constrained_bottleneck = wire_bottlenecked
             || loss_rate > 0.005
             || self.usage == BandwidthUsage::Overusing
             || self
-                .last_backoff_at
+                .last_real_congestion_backoff_at
                 .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(10));
-        let drop_to_30_kbps = if constrained_bottleneck { 3_200 } else { 2_200 };
-        let promote_to_60_kbps = if constrained_bottleneck { 4_800 } else { 3_200 };
-        self.current_fps = if self.current_kbps <= drop_to_30_kbps {
-            ABR_MIN_FPS
+        let drop_to_30_kbps = if constrained_bottleneck { 3_200 } else { 1_800 };
+        let promote_to_60_kbps = if constrained_bottleneck { 4_800 } else { 3_000 };
+        let prev_fps = self.current_fps;
+
+        if self.current_kbps <= drop_to_30_kbps {
+            self.promote_60_since = None;
+            self.current_fps = ABR_MIN_FPS;
+            if prev_fps > ABR_MIN_FPS {
+                self.last_fps_drop_at = Some(now);
+            }
         } else if self.current_kbps >= 12_000 && loss_rate <= 0.005 {
-            self.max_fps
+            self.promote_60_since = None;
+            self.current_fps = self.max_fps;
         } else if self.current_fps <= ABR_MIN_FPS {
-            if self.current_kbps >= promote_to_60_kbps && loss_rate <= 0.005 {
-                cap_60
+            if self.current_kbps >= promote_to_60_kbps && loss_rate <= 0.005 && !app_limited_idle {
+                let since = *self.promote_60_since.get_or_insert(now);
+                let required_dwell = if self
+                    .last_fps_drop_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(10))
+                {
+                    GCC_FPS_POST_DROP_DWELL
+                } else {
+                    GCC_FPS_PROMOTE_DWELL
+                };
+                if now.saturating_duration_since(since) >= required_dwell {
+                    self.current_fps = cap_60;
+                    self.promote_60_since = None;
+                } else {
+                    self.current_fps = ABR_MIN_FPS;
+                }
             } else {
-                ABR_MIN_FPS
+                self.promote_60_since = None;
+                self.current_fps = ABR_MIN_FPS;
             }
         } else {
-            cap_60
-        };
+            self.promote_60_since = None;
+            self.current_fps = cap_60;
+        }
     }
 }
 
@@ -1484,9 +1603,25 @@ mod tests {
             "5G 60ms periodic radio spikes/ripples must not trigger standing-queue collapse: min_kbps={min_kbps}"
         );
 
-        // Genuine +45ms standing bloat (52.5ms -> 97.5ms) sustained for 300ms MUST back off smoothly.
+        // Genuine +45ms standing bloat (52.5ms -> 97.5ms) sustained for >= 350ms MUST back off smoothly,
+        // while brief < 350ms zero-loss cellular bumps must NOT back off.
         let pre_bloat = gcc.current_action().target_bitrate_kbps;
-        for step in 251..=266u64 {
+        for step in 251..=265u64 {
+            now = t0 + Duration::from_millis(step * 20);
+            let _ = gcc.on_feedback_with_rates(
+                &make_feedback(step as u32 + 1, 0.0, Vec::new()),
+                now,
+                Duration::from_micros(97_500),
+                Some(14_000),
+                Some(16_000),
+            );
+        }
+        assert_eq!(
+            gcc.current_action().target_bitrate_kbps,
+            pre_bloat,
+            "zero-loss cellular RTT spike < 350ms without positive OLS slope must not falsely back off"
+        );
+        for step in 266..=272u64 {
             now = t0 + Duration::from_millis(step * 20);
             let _ = gcc.on_feedback_with_rates(
                 &make_feedback(step as u32 + 1, 0.0, Vec::new()),
@@ -1499,7 +1634,7 @@ mod tests {
         let after_bloat = gcc.current_action().target_bitrate_kbps;
         assert!(
             after_bloat < pre_bloat,
-            "genuine +45ms standing bloat must back off smoothly: before={pre_bloat}, after={after_bloat}"
+            "genuine +45ms standing bloat sustained >= 350ms must back off smoothly: before={pre_bloat}, after={after_bloat}"
         );
     }
 
@@ -1837,7 +1972,80 @@ mod tests {
         );
         assert_eq!(
             dropped_30.target_fps, 30,
-            "bitrate <= 2.2 Mbps must still step down cleanly to 30fps"
+            "wire-bottlenecked bitrate <= 3.2 Mbps must still step down cleanly to 30fps"
+        );
+    }
+
+    #[test]
+    fn gcc_high_speed_rail_zero_loss_jitter_never_cliff_drops_or_thrashes_fps() {
+        // Reproduce live #26 GTA high-speed rail cellular profile:
+        // baseline RTT 24ms, frequent 0%-loss jitter bumps 52..95ms lasting 200..300ms,
+        // video-only acked ~2_100 kbps while target is 4_000 kbps (e.g. concurrent audio).
+        let mut gcc = GccController::new(4_000, 50_000, 60);
+        let t0 = Instant::now();
+        gcc.seed_rate(4_000, 60, t0);
+
+        // Anchor baseline RTT at 24ms.
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(1, 0.0, Vec::new()),
+            t0,
+            Duration::from_millis(24),
+            Some(2_200),
+            Some(2_100),
+        );
+
+        let mut min_kbps = u32::MAX;
+        let mut fps_flips = 0u32;
+        let mut prev_fps = 60u8;
+        for step in 1..=200u64 {
+            let now = t0 + Duration::from_millis(step * 50); // 10s total
+            let phase = (step * 50) % 1_000;
+            // 250ms cellular bump up to 88ms (+64ms above 24ms baseline, < 350ms hold, flat slope).
+            let rtt_ms = if phase < 250 { 88 } else { 32 };
+            let act = gcc.on_feedback_with_rates(
+                &make_feedback(step as u32 + 1, 0.0, Vec::new()),
+                now,
+                Duration::from_millis(rtt_ms),
+                Some(2_200),
+                Some(2_100),
+            );
+            min_kbps = min_kbps.min(act.target_bitrate_kbps);
+            if act.target_fps != prev_fps {
+                fps_flips += 1;
+                prev_fps = act.target_fps;
+            }
+        }
+        assert!(
+            min_kbps >= 3_800,
+            "zero-loss rail jitter (< 350ms, flat slope) must never cliff-drop to 2000 kbps: min_kbps={min_kbps}"
+        );
+        assert_eq!(
+            fps_flips, 0,
+            "zero-loss rail jitter must never thrash 30 <-> 60fps: fps_flips={fps_flips}"
+        );
+
+        // Even when a genuine >= 350ms zero-loss standing queue occurs while video delivery is
+        // healthy (acked >= 75% * send, e.g. audio-induced queue), backoff must step smoothly
+        // 0.85x from current_kbps (NOT cliff-drop to 0.85 * video_acked = 2000 kbps) and keep 60fps.
+        let pre = gcc.current_action().target_bitrate_kbps;
+        let mut post = gcc.current_action();
+        for step in 201..=212u64 {
+            let now = t0 + Duration::from_millis(step * 50); // 600ms sustained +66ms bloat
+            post = gcc.on_feedback_with_rates(
+                &make_feedback(step as u32 + 1, 0.0, Vec::new()),
+                now,
+                Duration::from_millis(90),
+                Some(2_200),
+                Some(2_100),
+            );
+        }
+        assert!(
+            post.target_bitrate_kbps < pre && post.target_bitrate_kbps >= 2_800,
+            "zero-loss non-video standing queue must step smoothly from current_kbps without cliff-dropping to 2000: pre={pre}, post={post:?}"
+        );
+        assert_eq!(
+            post.target_fps, 60,
+            "zero-loss stream above 1800 kbps must hold 60fps cleanly"
         );
     }
 }

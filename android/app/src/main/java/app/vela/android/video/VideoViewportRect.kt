@@ -1,5 +1,8 @@
 package app.vela.android.video
 
+import app.vela.android.session.DisplayGeometryEntryV2Payload
+import app.vela.android.session.DisplayGeometryV2Payload
+import app.vela.android.session.HostDisplaysUpdatePayload
 import kotlin.math.roundToInt
 
 /**
@@ -306,39 +309,186 @@ internal object ImeViewportShiftPolicy {
 }
 
 /**
- * Pure JVM-testable converter mapping trackpad relative pointer deltas `(dx, dy)` into the
- * exact normalized `[0, 1]` screen fraction moved by the remote host, so local cursor prediction
- * matches the host 1:1 instead of drifting by `viewportPx / hostLogicalPt` (e.g. 2.38x on HiDPI Mac).
+ * Pure JVM-testable tracker deriving authoritative remote monitor physical dimensions, DPI, and
+ * logical-point dimensions from `ControlMessage::DisplayGeometryV2` (with `HostDisplaysUpdate`
+ * fallback), completely decoupled from ABR-scaled encoded video dimensions (`remoteVideoWidth`).
+ */
+class RemoteDisplayGeometryState {
+    enum class Source {
+        NONE,
+        HOST_DISPLAYS_UPDATE,
+        DISPLAY_GEOMETRY_V2
+    }
+
+    @Volatile
+    var physicalWidth: Int = 0
+        private set
+
+    @Volatile
+    var physicalHeight: Int = 0
+        private set
+
+    @Volatile
+    var dpiPercent: Int = 100
+        private set
+
+    @Volatile
+    var activeDisplayId: String = ""
+        private set
+
+    @Volatile
+    var activeStableDeviceId: String? = null
+        private set
+
+    @Volatile
+    var source: Source = Source.NONE
+        private set
+
+    val hasGeometry: Boolean
+        get() = physicalWidth > 0 && physicalHeight > 0
+
+    val dpiScale: Float
+        get() = (dpiPercent.coerceIn(100, 400).toFloat() / 100f)
+
+    val logicalWidth: Float
+        get() = if (hasGeometry) (physicalWidth.toFloat() / dpiScale).coerceAtLeast(1f) else 0f
+
+    val logicalHeight: Float
+        get() = if (hasGeometry) (physicalHeight.toFloat() / dpiScale).coerceAtLeast(1f) else 0f
+
+    fun onDisplayGeometryV2(
+        payload: DisplayGeometryV2Payload,
+        fallbackActiveDisplayId: String = activeDisplayId
+    ): Boolean {
+        val entry = resolveActiveGeometryV2Entry(payload, fallbackActiveDisplayId) ?: return false
+        val pw = entry.physicalWidth
+        val ph = entry.physicalHeight
+        if (pw <= 0 || ph <= 0) return false
+        physicalWidth = pw
+        physicalHeight = ph
+        dpiPercent = entry.effectiveDpiPercent
+        if (entry.displayId.isNotBlank()) {
+            activeDisplayId = entry.displayId
+        }
+        activeStableDeviceId = entry.stableDeviceId.takeIf { it.isNotBlank() } ?: payload.activeStableDeviceId
+        source = Source.DISPLAY_GEOMETRY_V2
+        return true
+    }
+
+    fun onHostDisplaysUpdate(
+        payload: HostDisplaysUpdatePayload,
+        cachedGeometryV2: DisplayGeometryV2Payload? = null
+    ): Boolean {
+        val cleanActiveId = payload.activeDisplayId.trim()
+        val opt = payload.displays.firstOrNull { cleanActiveId.isNotEmpty() && it.id == cleanActiveId }
+            ?: payload.displays.firstOrNull { it.isVirtual }
+            ?: payload.displays.firstOrNull { it.isPrimary }
+            ?: payload.displays.firstOrNull()
+            ?: return false
+
+        val matchedV2 = cachedGeometryV2?.displays?.firstOrNull { it.displayId == opt.id }
+        if (matchedV2 != null &&
+            matchedV2.physicalWidth > 0 &&
+            matchedV2.physicalHeight > 0 &&
+            (opt.width <= 0 || opt.height <= 0 ||
+                (matchedV2.physicalWidth == opt.width && matchedV2.physicalHeight == opt.height))
+        ) {
+            physicalWidth = matchedV2.physicalWidth
+            physicalHeight = matchedV2.physicalHeight
+            dpiPercent = matchedV2.effectiveDpiPercent
+            activeDisplayId = opt.id
+            activeStableDeviceId = matchedV2.stableDeviceId.takeIf { it.isNotBlank() }
+            source = Source.DISPLAY_GEOMETRY_V2
+            return true
+        }
+
+        if (opt.width <= 0 || opt.height <= 0) return false
+        val optScale = opt.scale.coerceIn(1, 4)
+        val resolvedDpiPercent = if (matchedV2 != null &&
+            (matchedV2.effectiveDpiPercent / 100f).roundToInt().coerceIn(1, 4) == optScale
+        ) {
+            matchedV2.effectiveDpiPercent
+        } else {
+            optScale * 100
+        }
+        physicalWidth = opt.width
+        physicalHeight = opt.height
+        dpiPercent = resolvedDpiPercent.coerceIn(100, 400)
+        activeDisplayId = opt.id
+        activeStableDeviceId = matchedV2?.stableDeviceId?.takeIf { it.isNotBlank() }
+        source = Source.HOST_DISPLAYS_UPDATE
+        return true
+    }
+
+    fun reset() {
+        physicalWidth = 0
+        physicalHeight = 0
+        dpiPercent = 100
+        activeDisplayId = ""
+        activeStableDeviceId = null
+        source = Source.NONE
+    }
+
+    companion object {
+        fun resolveActiveGeometryV2Entry(
+            payload: DisplayGeometryV2Payload,
+            fallbackActiveDisplayId: String = ""
+        ): DisplayGeometryEntryV2Payload? {
+            if (payload.displays.isEmpty()) return null
+            val activeStable = payload.activeStableDeviceId?.trim()?.takeIf { it.isNotEmpty() }
+            if (activeStable != null) {
+                payload.displays.firstOrNull { it.stableDeviceId == activeStable }?.let { return it }
+            }
+            val cleanDisplayId = fallbackActiveDisplayId.trim()
+            if (cleanDisplayId.isNotEmpty()) {
+                payload.displays.firstOrNull { it.displayId == cleanDisplayId }?.let { return it }
+            }
+            return payload.displays.firstOrNull { it.isVirtual }
+                ?: payload.displays.firstOrNull { it.isPrimary }
+                ?: payload.displays.firstOrNull()
+        }
+    }
+}
+
+/**
+ * Pure JVM-testable converter mapping trackpad & captured-mouse relative pointer deltas `(dx, dy)`
+ * (expressed in unified 2D Desktop **logical points** across both macOS and Windows) into the exact
+ * normalized `[0, 1]` monitor fraction moved by the remote host:
  *
- * - macOS hosts apply `(dx, dy)` in CoreGraphics logical points (`remoteWidth / remoteScale`).
- * - Windows hosts apply `(dx, dy)` in Win32 physical desktop pixels (`remoteWidth`, `remoteHeight`).
+ * - Primary path (`remoteLogicalWidth > 0f && remoteLogicalHeight > 0f` from `DisplayGeometryV2`
+ *   `capture_rect_px / (dpi_percent / 100f)` or `HostDisplaysUpdate` `width / scale`):
+ *   `dnx = dx / remoteLogicalWidth`, `dny = dy / remoteLogicalHeight`.
+ *   Because Windows scales 2D desktop `PointerDelta` by `dpi_percent / 100.0` into physical pixels
+ *   and macOS applies `PointerDelta` in CoreGraphics logical points, `(dx / remoteLogicalWidth)`
+ *   matches host cursor travel 1.000:1 even while ABR dynamically rescales encoded video frames!
+ * - Pre-geometry fallback (`remoteLogicalWidth <= 0f`): divides `remoteWidth / remoteScale`
+ *   (or `viewportWidth / viewportHeight` before the first frame/handshake arrives).
  */
 internal object RemotePointerDeltaSpace {
     fun computeNormalizedDelta(
         dx: Float,
         dy: Float,
-        hostOs: String,
+        hostOs: String = "",
         remoteWidth: Int,
         remoteHeight: Int,
         remoteScale: Int,
         viewportWidth: Int,
-        viewportHeight: Int
+        viewportHeight: Int,
+        remoteLogicalWidth: Float = 0f,
+        remoteLogicalHeight: Float = 0f
     ): Pair<Float, Float> {
         if (!dx.isFinite() || !dy.isFinite()) return 0f to 0f
-        val isMacOs = hostOs.trim().equals("macos", ignoreCase = true) ||
-            hostOs.trim().equals("darwin", ignoreCase = true) ||
-            hostOs.trim().isEmpty()
         val denomW: Float
         val denomH: Float
-        if (remoteWidth > 0 && remoteHeight > 0) {
-            if (isMacOs) {
-                val safeScale = remoteScale.coerceIn(1, 4).toFloat()
-                denomW = (remoteWidth.toFloat() / safeScale).coerceAtLeast(1f)
-                denomH = (remoteHeight.toFloat() / safeScale).coerceAtLeast(1f)
-            } else {
-                denomW = remoteWidth.toFloat().coerceAtLeast(1f)
-                denomH = remoteHeight.toFloat().coerceAtLeast(1f)
-            }
+        if (remoteLogicalWidth.isFinite() && remoteLogicalHeight.isFinite() &&
+            remoteLogicalWidth > 0f && remoteLogicalHeight > 0f
+        ) {
+            denomW = remoteLogicalWidth.coerceAtLeast(1f)
+            denomH = remoteLogicalHeight.coerceAtLeast(1f)
+        } else if (remoteWidth > 0 && remoteHeight > 0) {
+            val safeScale = remoteScale.coerceIn(1, 4).toFloat()
+            denomW = (remoteWidth.toFloat() / safeScale).coerceAtLeast(1f)
+            denomH = (remoteHeight.toFloat() / safeScale).coerceAtLeast(1f)
         } else if (viewportWidth > 0 && viewportHeight > 0) {
             denomW = viewportWidth.toFloat()
             denomH = viewportHeight.toFloat()

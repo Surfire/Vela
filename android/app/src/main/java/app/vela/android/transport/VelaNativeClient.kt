@@ -163,6 +163,19 @@ class VelaNativeClient internal constructor(
 
     private var disconnectEpoch: Long = 0L
 
+    private val pendingPointerLock = Any()
+    @Volatile
+    private var hasPendingPointerMotion: Boolean = false
+    private var pendingMoveActive: Boolean = false
+    private var pendingMoveX: Float = 0f
+    private var pendingMoveY: Float = 0f
+    private var pendingMoveSeq: Int = 0
+    private var pendingDeltaActive: Boolean = false
+    private var pendingDeltaX: Float = 0f
+    private var pendingDeltaY: Float = 0f
+    private var pendingDeltaFlags: Int = 0
+    private var pendingDeltaSeq: Int = 0
+
     val isPermanentlyClosed: Boolean
         get() = permanentlyClosed.get()
 
@@ -535,14 +548,193 @@ class VelaNativeClient internal constructor(
     }
 
     fun sendFastPointerMove(xNorm: Float, yNorm: Float, inputSeq: Int = 0) {
-        if (!sendFastInput(FAST_INPUT_OP_POINTER_MOVE, 0, inputSeq and 0xFFFF, xNorm, yNorm, 0f, 0f, 0f)) {
-            sendPointerMove(xNorm, yNorm)
+        if (!xNorm.isFinite() || !yNorm.isFinite()) return
+        val seq = inputSeq and 0xFFFF
+        if (!hasPendingPointerMotion) {
+            if (sendFastInput(FAST_INPUT_OP_POINTER_MOVE, 0, seq, xNorm, yNorm, 0f, 0f, 0f)) {
+                return
+            }
+        }
+        if (closingCount.get() > 0 || handle == 0L) return
+        synchronized(pendingPointerLock) {
+            if (pendingDeltaActive) {
+                if (sendFastInput(
+                        FAST_INPUT_OP_POINTER_DELTA,
+                        pendingDeltaFlags,
+                        pendingDeltaSeq,
+                        pendingDeltaX,
+                        pendingDeltaY,
+                        0f,
+                        0f,
+                        0f
+                    )
+                ) {
+                    pendingDeltaActive = false
+                    pendingDeltaX = 0f
+                    pendingDeltaY = 0f
+                    pendingDeltaFlags = 0
+                    pendingDeltaSeq = 0
+                }
+            }
+            val mergedSeq = if (seq != 0) seq else if (pendingMoveActive) pendingMoveSeq else 0
+            if (!pendingDeltaActive &&
+                sendFastInput(FAST_INPUT_OP_POINTER_MOVE, 0, mergedSeq, xNorm, yNorm, 0f, 0f, 0f)
+            ) {
+                pendingMoveActive = false
+                pendingMoveSeq = 0
+                hasPendingPointerMotion = false
+            } else {
+                // Never fall back to Stream-0 JSON (which reorders newer moves ahead of older
+                // fast-input packets and drops `inputSeq`); replace pending move in place.
+                pendingMoveActive = true
+                pendingMoveX = xNorm
+                pendingMoveY = yNorm
+                pendingMoveSeq = mergedSeq
+                hasPendingPointerMotion = true
+            }
         }
     }
 
-    fun sendFastPointerDelta(dx: Float, dy: Float, inputSeq: Int = 0) {
-        if (!sendFastInput(FAST_INPUT_OP_POINTER_DELTA, 0, inputSeq and 0xFFFF, dx, dy, 0f, 0f, 0f)) {
-            sendPointerDelta(dx, dy)
+    fun sendFastPointerDelta(
+        dx: Float,
+        dy: Float,
+        inputSeq: Int = 0,
+        rawRelative: Boolean = false
+    ) {
+        if (!dx.isFinite() || !dy.isFinite() || (dx == 0f && dy == 0f)) return
+        val flags = if (rawRelative) POINTER_DELTA_FLAG_RAW_RELATIVE else 0
+        val seq = inputSeq and 0xFFFF
+        if (!hasPendingPointerMotion) {
+            if (sendFastInput(FAST_INPUT_OP_POINTER_DELTA, flags, seq, dx, dy, 0f, 0f, 0f)) {
+                return
+            }
+        }
+        if (closingCount.get() > 0 || handle == 0L) return
+        synchronized(pendingPointerLock) {
+            if (pendingMoveActive) {
+                if (sendFastInput(
+                        FAST_INPUT_OP_POINTER_MOVE,
+                        0,
+                        pendingMoveSeq,
+                        pendingMoveX,
+                        pendingMoveY,
+                        0f,
+                        0f,
+                        0f
+                    )
+                ) {
+                    pendingMoveActive = false
+                    pendingMoveSeq = 0
+                }
+            }
+            if (pendingDeltaActive && pendingDeltaFlags != flags) {
+                if (!pendingMoveActive &&
+                    sendFastInput(
+                        FAST_INPUT_OP_POINTER_DELTA,
+                        pendingDeltaFlags,
+                        pendingDeltaSeq,
+                        pendingDeltaX,
+                        pendingDeltaY,
+                        0f,
+                        0f,
+                        0f
+                    )
+                ) {
+                    pendingDeltaActive = false
+                    pendingDeltaX = 0f
+                    pendingDeltaY = 0f
+                    pendingDeltaFlags = 0
+                    pendingDeltaSeq = 0
+                }
+            }
+            val canMerge = pendingDeltaActive && pendingDeltaFlags == flags
+            val totalDx = if (canMerge) pendingDeltaX + dx else dx
+            val totalDy = if (canMerge) pendingDeltaY + dy else dy
+            val mergedSeq = if (seq != 0) seq else if (canMerge) pendingDeltaSeq else 0
+            if (!pendingMoveActive && (!pendingDeltaActive || canMerge) &&
+                sendFastInput(FAST_INPUT_OP_POINTER_DELTA, flags, mergedSeq, totalDx, totalDy, 0f, 0f, 0f)
+            ) {
+                pendingDeltaActive = false
+                pendingDeltaX = 0f
+                pendingDeltaY = 0f
+                pendingDeltaFlags = 0
+                pendingDeltaSeq = 0
+                hasPendingPointerMotion = false
+            } else {
+                // Never fall back to Stream-0 JSON; coalesce pending delta in place.
+                pendingDeltaActive = true
+                pendingDeltaX = totalDx
+                pendingDeltaY = totalDy
+                pendingDeltaFlags = flags
+                pendingDeltaSeq = mergedSeq
+                hasPendingPointerMotion = true
+            }
+        }
+    }
+
+    internal fun flushPendingPointerMotion(): Boolean {
+        if (!hasPendingPointerMotion) return true
+        if (closingCount.get() > 0 || handle == 0L) {
+            clearPendingPointerMotion()
+            return false
+        }
+        synchronized(pendingPointerLock) {
+            if (pendingMoveActive) {
+                if (!sendFastInput(
+                        FAST_INPUT_OP_POINTER_MOVE,
+                        0,
+                        pendingMoveSeq,
+                        pendingMoveX,
+                        pendingMoveY,
+                        0f,
+                        0f,
+                        0f
+                    )
+                ) {
+                    return false
+                }
+                pendingMoveActive = false
+                pendingMoveSeq = 0
+            }
+            if (pendingDeltaActive) {
+                if (!sendFastInput(
+                        FAST_INPUT_OP_POINTER_DELTA,
+                        pendingDeltaFlags,
+                        pendingDeltaSeq,
+                        pendingDeltaX,
+                        pendingDeltaY,
+                        0f,
+                        0f,
+                        0f
+                    )
+                ) {
+                    hasPendingPointerMotion = true
+                    return false
+                }
+                pendingDeltaActive = false
+                pendingDeltaX = 0f
+                pendingDeltaY = 0f
+                pendingDeltaFlags = 0
+                pendingDeltaSeq = 0
+            }
+            hasPendingPointerMotion = false
+            return true
+        }
+    }
+
+    private fun clearPendingPointerMotion() {
+        if (!hasPendingPointerMotion) return
+        synchronized(pendingPointerLock) {
+            pendingMoveActive = false
+            pendingMoveX = 0f
+            pendingMoveY = 0f
+            pendingMoveSeq = 0
+            pendingDeltaActive = false
+            pendingDeltaX = 0f
+            pendingDeltaY = 0f
+            pendingDeltaFlags = 0
+            pendingDeltaSeq = 0
+            hasPendingPointerMotion = false
         }
     }
 
@@ -615,6 +807,7 @@ class VelaNativeClient internal constructor(
     }
 
     fun disconnect() {
+        clearPendingPointerMotion()
         closingCount.incrementAndGet()
         try {
             val hToDisconnect: Long
@@ -698,6 +891,9 @@ class VelaNativeClient internal constructor(
         down: Boolean,
         useCurrentPos: Boolean
     ) {
+        if (hasPendingPointerMotion) {
+            flushPendingPointerMotion()
+        }
         val ev = JSONObject().put(
             "PointerButton",
             JSONObject()
@@ -1027,6 +1223,19 @@ class VelaNativeClient internal constructor(
         return sendControlJson(JSONObject().put("RtcMediaCapabilities", body).toString())
     }
 
+    fun sendProtocolExtensionCapabilities(
+        version: Int = 1,
+        supportsDesktopStateV2: Boolean = false,
+        supportsDisplayGeometryV2: Boolean = true
+    ): Boolean {
+        val body = JSONObject().apply {
+            put("version", version.coerceIn(0, 65535))
+            put("supports_desktop_state_v2", supportsDesktopStateV2)
+            put("supports_display_geometry_v2", supportsDisplayGeometryV2)
+        }
+        return sendControlJson(JSONObject().put("ProtocolExtensionCapabilities", body).toString())
+    }
+
     fun sendDisconnect() = sendControlJson("\"Disconnect\"")
 
     private object JniNativeBridge : VelaNativeBridge {
@@ -1191,6 +1400,8 @@ class VelaNativeClient internal constructor(
         const val FAST_INPUT_OP_SCROLL = 3
         const val FAST_INPUT_OP_STYLUS = 4
         const val FAST_INPUT_OP_GAMEPAD_STATE = 5
+
+        const val POINTER_DELTA_FLAG_RAW_RELATIVE = 0x01
 
         private val nativeLoaded: Boolean by lazy {
             System.loadLibrary("vela_ffi")

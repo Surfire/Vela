@@ -1075,6 +1075,7 @@ pub(crate) mod win32 {
         mft: &IMFTransform,
         fps: u32,
         bitrate_bps: u32,
+        is_wan: bool,
     ) -> CodecApiApplyMask {
         let Ok(codec_api) = mft.cast::<ICodecAPI>() else {
             return CodecApiApplyMask::default();
@@ -1133,9 +1134,10 @@ pub(crate) mod win32 {
                 .SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v_max_ref)
                 .is_ok();
 
-            // Bound GOP to <= 3s (60..=360 frames) instead of 10s/1200 frames so keyframe recovery
-            // never stalls in multi-second black screens if an IDR is dropped under load.
-            let gop_frames = fps.saturating_mul(3).clamp(60, 360);
+            // On WAN/cellular (`is_wan == true`), use a 30s GOP (450..=3600 frames) relying on
+            // PLI / RequestKeyframe for loss recovery to eliminate periodic 3s ~100KB IDR bursts;
+            // on LAN/USB keep a compact 3s GOP (60..=360 frames).
+            let gop_frames = super::compute_mf_gop_frames(fps, is_wan);
             let v_gop = VARIANT::from(gop_frames);
             let gop = codec_api
                 .SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop)
@@ -1182,6 +1184,7 @@ pub(crate) mod win32 {
         bitrate_bps: u32,
         codec: VideoCodec,
         color_profile: CaptureColorProfile,
+        is_wan: bool,
     ) -> Result<(bool, bool)> {
         let mut is_async = false;
         if let Ok(attrs) = unsafe { mft.GetAttributes() } {
@@ -1205,7 +1208,7 @@ pub(crate) mod win32 {
         // because NVIDIA NVENC (`nvEncMFTH265.dll`) initializes its hardware encoder session during
         // type negotiation and ignores CBR / MaxBitRate / VBV BufferSize / LowLatency if only set
         // afterward. Re-apply again after SetInputType for MFTs that reset defaults on type change.
-        let pre_api = apply_codec_api_defaults(mft, fps, bitrate_bps);
+        let pre_api = apply_codec_api_defaults(mft, fps, bitrate_bps, is_wan);
 
         let vui = vui_descriptor_for_profile(codec, color_profile);
         let out_subtype = match codec {
@@ -1283,10 +1286,11 @@ pub(crate) mod win32 {
             })?;
         }
 
-        let post_api = apply_codec_api_defaults(mft, fps, bitrate_bps);
+        let post_api = apply_codec_api_defaults(mft, fps, bitrate_bps, is_wan);
         let (mean_bps, max_bps, vbv_bytes) = super::compute_mf_vbv_caps(bitrate_bps);
+        let gop_frames = super::compute_mf_gop_frames(fps, is_wan);
         tracing::info!(
-            "[vela-win-capture] MFT ICodecAPI configured (codec={codec:?} mean={}kbps max={}kbps vbv={}KiB pre={}/9[rc={} vbv={} ll={} qvs={}] post={}/9[rc={} vbv={} ll={} qvs={}])",
+            "[vela-win-capture] MFT ICodecAPI configured (codec={codec:?} wan={is_wan} gop={gop_frames} mean={}kbps max={}kbps vbv={}KiB pre={}/9[rc={} vbv={} ll={} qvs={}] post={}/9[rc={} vbv={} ll={} qvs={}])",
             mean_bps / 1000,
             max_bps / 1000,
             vbv_bytes / 1024,
@@ -1492,6 +1496,7 @@ pub(crate) mod win32 {
             requested_color_mode: VideoColorMode,
             desktop_is_hdr: bool,
             src_is_fp16: bool,
+            is_wan: bool,
         ) -> Result<Self> {
             let dxgi_manager = create_dxgi_device_manager(device);
             let adapter_luid = query_device_adapter_luid(device);
@@ -1528,6 +1533,7 @@ pub(crate) mod win32 {
                                 bitrate_bps,
                                 VideoCodec::Hevc,
                                 desired_profile,
+                                is_wan,
                             ) {
                                 Ok((is_async, zc)) => {
                                     ten_bit_setup = Some((
@@ -1622,6 +1628,7 @@ pub(crate) mod win32 {
                                 bitrate_bps,
                                 codec_try,
                                 sdr_profile,
+                                is_wan,
                             ) {
                                 Ok((is_async, zc)) => {
                                     selected = Some((mft_try, codec_try, hw_try, is_async, zc));
@@ -2010,6 +2017,7 @@ pub(crate) mod win32 {
                 color_mode,
                 hdr_desktop,
                 use_fp16,
+                false,
             )?;
             if !encoder.dxgi_zero_copy {
                 anyhow::bail!("DXGI zero-copy rejected by MFT");
@@ -2160,6 +2168,20 @@ where
     }
 }
 
+/// Computes Media Foundation `CODECAPI_AVEncMPVGOPSize` (in frames) for `fps` and path class.
+///
+/// - **WAN / non-LAN (`is_wan == true`)**: `fps * 30` (`450..=3600` frames = 30s GOP), relying
+///   on PLI / `RequestKeyframe` for packet-loss recovery so constrained cellular links never
+///   suffer periodic 3-second ~100KB IDR bursts.
+/// - **LAN / USB (`is_wan == false`)**: `fps * 3` (`60..=360` frames = 3s GOP).
+pub fn compute_mf_gop_frames(fps: u32, is_wan: bool) -> u32 {
+    if is_wan {
+        fps.saturating_mul(30).clamp(450, 3_600)
+    } else {
+        fps.saturating_mul(3).clamp(60, 360)
+    }
+}
+
 /// Computes bounded Media Foundation bitrate + VBV caps `(mean_bps, max_bps, vbv_buffer_bytes)`
 /// to prevent unguarded IDR/scene-change bursts from flooding LAN Wi-Fi AP rings or WAN links.
 pub fn compute_mf_vbv_caps(bitrate_bps: u32) -> (u32, u32, u32) {
@@ -2179,6 +2201,22 @@ pub fn compute_mf_vbv_caps(bitrate_bps: u32) -> (u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_mf_gop_frames_uses_30s_wan_gop_and_3s_lan_gop() {
+        // WAN: 30s GOP clamped to [450, 3600] frames.
+        assert_eq!(compute_mf_gop_frames(15, true), 450);
+        assert_eq!(compute_mf_gop_frames(30, true), 900);
+        assert_eq!(compute_mf_gop_frames(60, true), 1_800);
+        assert_eq!(compute_mf_gop_frames(120, true), 3_600);
+        assert_eq!(compute_mf_gop_frames(240, true), 3_600);
+
+        // LAN/USB: 3s GOP clamped to [60, 360] frames.
+        assert_eq!(compute_mf_gop_frames(15, false), 60);
+        assert_eq!(compute_mf_gop_frames(30, false), 90);
+        assert_eq!(compute_mf_gop_frames(60, false), 180);
+        assert_eq!(compute_mf_gop_frames(120, false), 360);
+    }
 
     #[test]
     fn compute_mf_vbv_caps_bounds_mean_max_and_vbv_buffer() {

@@ -66,15 +66,16 @@ use bytes::Bytes;
 use input_worker::{SessionInputState, elapsed_ms, spawn_fast_input_task};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use vela_protocol::{
-    AppIconEntry, AudioFrameHeader, ControlMessage, CursorUpdateHeader, DisplayThumbnailEntry,
-    FastInputPacket, GamepadKind, GuideAnnotation, InputEvent, Orientation, PROTOCOL_VERSION,
-    StillFormat, VideoCodec, WindowInfo, WindowLocationEntry, WindowThumbnailEntry,
+    AppIconEntry, AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader,
+    DisplayThumbnailEntry, FastInputPacket, GamepadKind, GuideAnnotation, InputEvent, Orientation,
+    PROTOCOL_VERSION, StillFormat, VideoCodec, WindowInfo, WindowLocationEntry,
+    WindowThumbnailEntry,
 };
 use vela_transport::abr::{ABR_HARD_MAX_KBPS, AbrAction, TransportStatsSample};
 use vela_transport::rtc::VideoTransportMode;
@@ -210,6 +211,97 @@ fn transport_mode_wire(mode: VideoTransportMode) -> &'static str {
     }
 }
 
+/// Bounded encoded-frame channel capacity between the Windows capture thread and transport pump.
+/// Kept compact (`3` frames) so capture cannot stack 133–266ms ahead of transport under congestion.
+pub const VIDEO_FRAME_CHANNEL_CAPACITY: usize = 3;
+/// Minimum target bitrate (`6_000 kbps`) required before `EncodeResolutionLadder` upscales back
+/// toward base resolution (prevents upscaling back to 2240p on a 2–3 Mbps cellular WAN link).
+pub const RESOLUTION_UPSCALE_MIN_BITRATE_KBPS: u32 = 6_000;
+/// Minimum server-side deduplication cooldown (`400ms`) for client `RequestKeyframe` bursts.
+pub const KEYFRAME_REQUEST_MIN_COOLDOWN_MS: u64 = 400;
+
+/// Returns the active wire audio bitrate in kbps (`96` for Opus, `1650` for PCM16, `0` when
+/// muted/disabled), ready to forward into `VelaSession::set_audio_bitrate_kbps(...)`.
+pub fn active_audio_bitrate_kbps(audio_enabled: bool, codec: AudioCodec) -> u32 {
+    if !audio_enabled {
+        0
+    } else {
+        match codec {
+            AudioCodec::Opus => crate::audio::OPUS_ACTIVE_BITRATE_KBPS,
+            AudioCodec::Pcm16 => crate::audio::PCM16_ACTIVE_BITRATE_KBPS,
+        }
+    }
+}
+
+/// Atomically reconciles the live session audio bitrate accounting on a LAN/USB <-> WAN path roam.
+/// When audio streaming is active (`active_audio_kbps > 0`), switches immediately between WAN Opus
+/// (`96` kbps) and LAN/USB PCM16 (`1650` kbps) and forwards the new bitrate to `VelaSession`;
+/// when audio is muted (`0`), preserves `0` without racing against concurrent mute transitions.
+pub(crate) fn sync_session_audio_bitrate_on_path_change(
+    session: &VelaSession,
+    active_audio_kbps: &AtomicU32,
+    is_wan: bool,
+) -> u32 {
+    let expected_codec = if is_wan {
+        AudioCodec::Opus
+    } else {
+        AudioCodec::Pcm16
+    };
+    let next_kbps = active_audio_bitrate_kbps(true, expected_codec);
+    let mut cur = active_audio_kbps.load(Ordering::Acquire);
+    let applied = loop {
+        if cur == 0 {
+            break 0;
+        }
+        match active_audio_kbps.compare_exchange_weak(
+            cur,
+            next_kbps,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break next_kbps,
+            Err(observed) => cur = observed,
+        }
+    };
+    session.set_audio_bitrate_kbps(applied);
+    applied
+}
+
+/// Computes the server-side `RequestKeyframe` deduplication cooldown: `max(400ms, 2 * rtt)`.
+pub(crate) fn compute_keyframe_request_cooldown(rtt: Duration) -> Duration {
+    Duration::from_millis(KEYFRAME_REQUEST_MIN_COOLDOWN_MS).max(rtt.saturating_mul(2))
+}
+
+/// Server-side `RequestKeyframe` deduplicator enforcing `max(400ms, 2 * rtt)` between
+/// client-initiated IDR requests so bursts cannot trigger IDR storms on WAN links.
+#[derive(Debug, Default)]
+pub(crate) struct KeyframeRequestDedup {
+    last_accepted_at: Option<Instant>,
+}
+
+impl KeyframeRequestDedup {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_accepted_at: None,
+        }
+    }
+
+    pub(crate) fn should_accept(&mut self, now: Instant, rtt: Duration) -> bool {
+        let cooldown = compute_keyframe_request_cooldown(rtt);
+        if let Some(prev) = self.last_accepted_at
+            && now.saturating_duration_since(prev) < cooldown
+        {
+            return false;
+        }
+        self.last_accepted_at = Some(now);
+        true
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last_accepted_at = None;
+    }
+}
+
 /// Evaluates whether the encoder resolution ladder should count the current tick as genuinely
 /// congested (requiring real loss `>= 3%` or GCC `Overusing` — never mere elevated WAN RTT).
 pub(crate) fn is_resolution_ladder_congested(
@@ -224,6 +316,26 @@ pub(crate) fn is_resolution_ladder_congested(
     loss_permille.is_some_and(|l| l >= 30)
         || bandwidth_usage == vela_transport::rtc::BandwidthUsage::Overusing
         || (congestion_events_delta >= 3 && loss_permille.is_some_and(|l| l >= 20))
+}
+
+/// Evaluates whether `EncodeResolutionLadder` may upscale back toward base resolution: requires
+/// `target_bitrate_kbps >= 6_000` in addition to low loss (`<= 0.5%`), zero congestion events,
+/// non-Overusing GCC state, and `0 < rtt_ms < 100`.
+pub(crate) fn is_resolution_ladder_healthy_for_upscale(
+    is_paused: bool,
+    loss_permille: Option<u32>,
+    congestion_events_delta: u64,
+    bandwidth_usage: vela_transport::rtc::BandwidthUsage,
+    rtt_ms: u32,
+    target_bitrate_kbps: u32,
+) -> bool {
+    !is_paused
+        && target_bitrate_kbps >= RESOLUTION_UPSCALE_MIN_BITRATE_KBPS
+        && loss_permille.is_none_or(|l| l <= 5)
+        && congestion_events_delta == 0
+        && bandwidth_usage != vela_transport::rtc::BandwidthUsage::Overusing
+        && rtt_ms > 0
+        && rtt_ms < 100
 }
 
 /// Returns a non-intrusive diagnostic notice when capturing a physical display whose current
@@ -453,6 +565,24 @@ pub trait HostPlatform: Send + Sync + 'static {
     /// Optional shared read-only [`SharedDisplayGeometry`] store.
     fn shared_display_geometry(&self) -> Option<Arc<SharedDisplayGeometry>> {
         None
+    }
+    /// Refreshes [`SharedDisplayGeometry`] with live display enumeration and optional active
+    /// encoded dimensions `(device_name, enc_w, enc_h)` (used on passive capture dimension changes
+    /// so pointer mapping and `DisplayGeometryV2` stay synchronized with the real video stream).
+    fn refresh_shared_geometry(
+        &self,
+        desktop_epoch: u64,
+        encoded_override: Option<(&str, u16, u16)>,
+    ) {
+        if let Some(geom_store) = self.shared_display_geometry() {
+            let monitors = self.enumerate_displays();
+            let snapshots = crate::display::build_display_geometry_snapshots(
+                &monitors,
+                desktop_epoch,
+                encoded_override,
+            );
+            let _ = geom_store.refresh_topology(snapshots);
+        }
     }
     /// Returns `true` when an explicitly bound target display vanished and input must stop.
     fn is_display_target_missing(&self) -> bool {
@@ -1232,6 +1362,8 @@ struct ActiveVideoHandles {
     display_scale: Arc<AtomicU8>,
     desktop_coordinator: Arc<DesktopCoordinator>,
     keyframe_unfrozen_tx: mpsc::Sender<u64>,
+    peer_ext_caps: Arc<Mutex<(bool, bool)>>,
+    is_wan_flag: Arc<AtomicBool>,
 }
 
 impl ActiveVideoHandles {
@@ -1239,6 +1371,8 @@ impl ActiveVideoHandles {
         video_paused_flag: Arc<AtomicBool>,
         desktop_coordinator: Arc<DesktopCoordinator>,
         keyframe_unfrozen_tx: mpsc::Sender<u64>,
+        peer_ext_caps: Arc<Mutex<(bool, bool)>>,
+        is_wan_flag: Arc<AtomicBool>,
     ) -> Self {
         Self {
             started: None,
@@ -1251,6 +1385,8 @@ impl ActiveVideoHandles {
             display_scale: Arc::new(AtomicU8::new(1)),
             desktop_coordinator,
             keyframe_unfrozen_tx,
+            peer_ext_caps,
+            is_wan_flag,
         }
     }
 
@@ -1318,21 +1454,35 @@ impl ActiveVideoHandles {
         let (color_primaries_v, color_transfer_v) =
             display_color_metadata_for_profile(color_profile);
 
-        let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(8);
+        let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(VIDEO_FRAME_CHANNEL_CAPACITY);
         let (s_tx, mut s_rx) = mpsc::channel::<EncodedStillFrame>(2);
+        let is_wan = self.is_wan_flag.load(Ordering::Acquire);
+        crate::capture::set_session_wan_hint(is_wan);
+        let target_dev_v = req.target_device_name.clone();
         info!(
-            "Restarting capture pipeline: {}x{} @ {}fps {}kbps codec={:?} color={:?} target={:?}",
+            "Restarting capture pipeline: {}x{} @ {}fps {}kbps codec={:?} color={:?} hide_cursor={} wan={} target={:?}",
             req.width,
             req.height,
             req.fps,
             req.bitrate_kbps,
             req.codec,
             req.color_mode,
+            req.hide_cursor,
+            is_wan,
             req.target_device_name
         );
         if let Some(started) =
             platform.start_video_session_with_events(req, v_tx, Some(s_tx), target_event_tx)
         {
+            started.control.set_is_wan(is_wan);
+            {
+                let sess_pacer = Arc::clone(session);
+                started
+                    .control
+                    .set_pacer_queue_delay_provider(Arc::new(move || {
+                        u64::from(sess_pacer.rtc_pacer_queue_delay_ms())
+                    }));
+            }
             if self.desktop_coordinator.awaiting_interactive_keyframe() {
                 started.control.request_keyframe();
             }
@@ -1340,11 +1490,13 @@ impl ActiveVideoHandles {
                 *guard = Some(Arc::clone(&started.control));
             }
             let sess_v = Arc::clone(session);
+            let plat_v = Arc::clone(platform);
             let ctrl_v = Arc::clone(&started.control);
             let ids_v = Arc::clone(&self.latest_video_ids);
             let paused_v = Arc::clone(&self.video_paused_flag);
             let scale_v = Arc::clone(&self.display_scale);
             let coord_v = Arc::clone(&self.desktop_coordinator);
+            let ext_caps_v = Arc::clone(&self.peer_ext_caps);
             let capture_epoch = coord_v.epoch();
             let kf_unfrozen_tx = self.keyframe_unfrozen_tx.clone();
             let mut awaiting_post_switch_idr =
@@ -1387,6 +1539,21 @@ impl ActiveVideoHandles {
                             orientation,
                             scale
                         );
+                        {
+                            let plat_geo = Arc::clone(&plat_v);
+                            let dev_geo = target_dev_v.clone();
+                            let epoch_geo = coord_v.epoch();
+                            let (fw, fh) = frame_dims;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let active_dev =
+                                    dev_geo.or_else(|| plat_geo.active_display_device_name());
+                                plat_geo.refresh_shared_geometry(
+                                    epoch_geo,
+                                    active_dev.as_deref().map(|dev| (dev, fw, fh)),
+                                );
+                            })
+                            .await;
+                        }
                         if let Err(err) = sess_v
                             .send_control(&ControlMessage::DisplayChanged {
                                 width: frame_dims.0,
@@ -1400,6 +1567,16 @@ impl ActiveVideoHandles {
                         {
                             warn!(
                                 "Video frame pump stopped on passive DisplayChanged send error: {err}"
+                            );
+                            break;
+                        }
+                        if ext_caps_v.lock().map(|g| g.1).unwrap_or(false)
+                            && let Some(geom_store) = plat_v.shared_display_geometry()
+                            && let Err(err) =
+                                sess_v.send_control(&geom_store.to_wire_message()).await
+                        {
+                            warn!(
+                                "Video frame pump stopped on passive DisplayGeometryV2 send error: {err}"
                             );
                             break;
                         }
@@ -1927,16 +2104,26 @@ async fn handle_session_with_options(
         })
     };
 
+    let is_wan_flag = Arc::new(AtomicBool::new(!crate::audio::is_lan_or_usb_path(
+        initial_policy.path_kind,
+    )));
+    let active_audio_kbps = Arc::new(AtomicU32::new(0));
+    let audio_stream_gen = Arc::new(AtomicU64::new(0));
+    session.set_audio_bitrate_kbps(0);
     let mut video_handles = ActiveVideoHandles::new(
         Arc::clone(&video_paused_flag),
         Arc::clone(&desktop_coordinator),
         keyframe_unfrozen_tx.clone(),
+        Arc::clone(&peer_ext_caps),
+        Arc::clone(&is_wan_flag),
     );
     let abr_task = {
         let sess_abr = Arc::clone(&session);
         let latest_ref = Arc::clone(&latest_abr);
         let ctrl_ref = Arc::clone(&video_handles.shared_ctrl);
         let paused_abr = Arc::clone(&video_paused_flag);
+        let is_wan_abr = Arc::clone(&is_wan_flag);
+        let audio_kbps_abr = Arc::clone(&active_audio_kbps);
         let status_tx_abr = status_tx.clone();
         let ladder_ref = Arc::clone(&resolution_ladder);
         let res_tx = res_change_tx.clone();
@@ -1971,6 +2158,14 @@ async fn handle_session_with_options(
                         max_fps: caps_now.1,
                     })
                 {
+                    let new_is_wan = !crate::audio::is_lan_or_usb_path(new_policy.path_kind);
+                    is_wan_abr.store(new_is_wan, Ordering::Release);
+                    crate::capture::set_session_wan_hint(new_is_wan);
+                    sync_session_audio_bitrate_on_path_change(
+                        &sess_abr,
+                        &audio_kbps_abr,
+                        new_is_wan,
+                    );
                     path_baseline_kbps = new_policy.initial_bitrate_kbps;
                     last_adaptation_reason = "roam_reset";
                     if let Ok(mut slot) = latest_ref.lock() {
@@ -1979,6 +2174,7 @@ async fn handle_session_with_options(
                     if let Ok(guard) = ctrl_ref.lock()
                         && let Some(ctrl) = guard.as_ref()
                     {
+                        ctrl.set_is_wan(new_is_wan);
                         ctrl.set_target_bitrate_kbps(roam_action.target_bitrate_kbps);
                         ctrl.set_target_fps(roam_action.target_fps);
                         ctrl.request_keyframe();
@@ -2078,12 +2274,20 @@ async fn handle_session_with_options(
                     && rtc_tel.bandwidth_usage != vela_transport::rtc::BandwidthUsage::Overusing
                     && rtt_ms > 0
                     && rtt_ms < 100;
+                let can_upscale = is_resolution_ladder_healthy_for_upscale(
+                    is_paused,
+                    loss_permille,
+                    sample.congestion_events_delta,
+                    rtc_tel.bandwidth_usage,
+                    rtt_ms,
+                    action.target_bitrate_kbps,
+                );
 
                 if !is_paused {
                     let step = ladder_ref
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .on_sample(now, is_congested, bitrate_reduced, is_healthy);
+                        .on_sample(now, is_congested, bitrate_reduced, can_upscale);
                     if let Some((new_w, new_h, stepped_down)) = step {
                         let reason = if stepped_down {
                             "congestion_resolution"
@@ -2186,7 +2390,11 @@ async fn handle_session_with_options(
     let window_thumb_flight = ThumbnailSingleFlight::new();
     let mut input_state = SessionInputState::new(session_start);
 
-    let mut client_cursor_enabled = false;
+    // Default to `true` so frame 0 hides the host cursor consistently on handshake/reconnect when
+    // modern clients render the remote cursor overlay; `ClientCapabilities { supports_client_cursor: false }`
+    // flips it back to `false` cleanly for legacy/agent clients.
+    let mut client_cursor_enabled = true;
+    let mut keyframe_req_dedup = KeyframeRequestDedup::new();
     let mut client_supports_hevc_10bit: Option<bool> = None;
     let mut has_completed_hello = false;
     let mut sent_rtc_caps = false;
@@ -2417,6 +2625,10 @@ async fn handle_session_with_options(
                                     if dims_changed && width >= 2 && height >= 2 {
                                         current_enc_width = width;
                                         current_enc_height = height;
+                                        resolution_ladder
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .reset_base(width, height);
                                         current_enc_orientation = if width >= height {
                                             Orientation::Landscape
                                         } else {
@@ -2499,6 +2711,10 @@ async fn handle_session_with_options(
                                     if width >= 2 && height >= 2 {
                                         current_enc_width = width;
                                         current_enc_height = height;
+                                        resolution_ladder
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .reset_base(width, height);
                                         current_enc_orientation = if width >= height {
                                             Orientation::Landscape
                                         } else {
@@ -2635,6 +2851,7 @@ async fn handle_session_with_options(
                     warm_pause_deadline = None;
                     video_paused = false;
                     is_agent_client = false;
+                    keyframe_req_dedup.reset();
                     platform.reset_ax_tree_session();
                     video_paused_flag.store(false, Ordering::Release);
                     if has_completed_hello {
@@ -3394,6 +3611,10 @@ async fn handle_session_with_options(
                             if enc_w != current_enc_width || enc_h != current_enc_height {
                                 current_enc_width = enc_w;
                                 current_enc_height = enc_h;
+                                resolution_ladder
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .reset_base(enc_w, enc_h);
                                 current_enc_scale = resolved_scale;
                                 current_enc_orientation = resolved_orientation;
                                 let eff_color = effective_video_color_mode(
@@ -3776,6 +3997,7 @@ async fn handle_session_with_options(
                 }
                 ControlMessage::AudioControl { enabled } => {
                     if enabled {
+                        let my_audio_gen = audio_stream_gen.fetch_add(1, Ordering::AcqRel) + 1;
                         if let Some(task) = audio_pump_task.take() {
                             task.abort();
                         }
@@ -3783,18 +4005,48 @@ async fn handle_session_with_options(
                         let (a_tx, mut a_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(32);
                         platform.start_audio_stream(a_tx);
                         let sess_a = Arc::clone(&session);
+                        let is_wan_a = Arc::clone(&is_wan_flag);
+                        let audio_kbps_a = Arc::clone(&active_audio_kbps);
+                        let audio_gen_a = Arc::clone(&audio_stream_gen);
+                        let initial_codec = if is_wan_a.load(Ordering::Acquire) {
+                            AudioCodec::Opus
+                        } else {
+                            AudioCodec::Pcm16
+                        };
+                        let initial_audio_kbps = active_audio_bitrate_kbps(true, initial_codec);
+                        audio_kbps_a.store(initial_audio_kbps, Ordering::Release);
+                        sess_a.set_audio_bitrate_kbps(initial_audio_kbps);
                         audio_pump_task = Some(tokio::spawn(async move {
+                            let mut transcoder = crate::audio::WanAudioTranscoder::default();
                             while let Some((hdr, payload)) = a_rx.recv().await {
-                                if sess_a.send_audio_frame(hdr, payload).await.is_err() {
+                                let prefer_opus = is_wan_a.load(Ordering::Acquire);
+                                let (wire_hdr, wire_payload) =
+                                    transcoder.process_packet(hdr, payload, prefer_opus);
+                                let live_kbps = active_audio_bitrate_kbps(true, wire_hdr.codec);
+                                if audio_kbps_a.swap(live_kbps, Ordering::AcqRel) != live_kbps {
+                                    sess_a.set_audio_bitrate_kbps(live_kbps);
+                                }
+                                if sess_a
+                                    .send_audio_frame(wire_hdr, wire_payload)
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
+                            if audio_gen_a.load(Ordering::Acquire) == my_audio_gen {
+                                audio_kbps_a.store(0, Ordering::Release);
+                                sess_a.set_audio_bitrate_kbps(0);
+                            }
                         }));
                     } else {
+                        audio_stream_gen.fetch_add(1, Ordering::AcqRel);
                         platform.stop_audio_stream();
                         if let Some(task) = audio_pump_task.take() {
                             task.abort();
                         }
+                        active_audio_kbps.store(0, Ordering::Release);
+                        session.set_audio_bitrate_kbps(0);
                     }
                     status.audio_streaming = enabled;
                     status_tx.send_modify(|s| {
@@ -4106,8 +4358,16 @@ async fn handle_session_with_options(
                 ControlMessage::LiveSessionEvent { .. }
                 | ControlMessage::WindowLocationsResponse { .. } => {}
                 ControlMessage::RequestKeyframe => {
-                    if let Some(ctrl) = video_handles.control() {
-                        ctrl.request_keyframe();
+                    let rtt = session.rtt();
+                    if keyframe_req_dedup.should_accept(Instant::now(), rtt) {
+                        if let Some(ctrl) = video_handles.control() {
+                            ctrl.request_keyframe();
+                        }
+                    } else {
+                        tracing::debug!(
+                            "Suppressed duplicate RequestKeyframe within {}ms cooldown",
+                            compute_keyframe_request_cooldown(rtt).as_millis()
+                        );
                     }
                 }
                 ControlMessage::SetOrientation {
@@ -4162,6 +4422,11 @@ async fn handle_session_with_options(
                             || resolved_dev != active_device_name;
                         current_enc_width = enc_w;
                         current_enc_height = enc_h;
+                        resolution_ladder
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .reset_base(enc_w, enc_h);
+                        keyframe_req_dedup.reset();
                         current_enc_scale = resolved_scale;
                         video_handles.set_display_scale(resolved_scale);
                         current_enc_orientation = resolved_orientation;
@@ -4296,6 +4561,11 @@ async fn handle_session_with_options(
                         let was_virtual_before = active_target_is_virtual;
                         current_enc_width = enc_w;
                         current_enc_height = enc_h;
+                        resolution_ladder
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .reset_base(enc_w, enc_h);
+                        keyframe_req_dedup.reset();
                         current_enc_scale = resolved_scale;
                         video_handles.set_display_scale(resolved_scale);
                         current_enc_orientation = resolved_orientation;
@@ -4475,6 +4745,11 @@ async fn handle_session_with_options(
                             }
                             current_enc_width = enc_w;
                             current_enc_height = enc_h;
+                            resolution_ladder
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .reset_base(enc_w, enc_h);
+                            keyframe_req_dedup.reset();
                             current_enc_scale = resolved_scale;
                             current_enc_orientation = resolved_orientation;
                             active_device_name = resolved_dev;
@@ -4528,6 +4803,11 @@ async fn handle_session_with_options(
                             };
                             current_enc_width = enc_w;
                             current_enc_height = enc_h;
+                            resolution_ladder
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .reset_base(enc_w, enc_h);
+                            keyframe_req_dedup.reset();
                             current_enc_scale = resolved_scale;
                             current_enc_orientation = resolved_orientation;
                             active_device_name = resolved_dev;
@@ -4658,6 +4938,7 @@ async fn handle_session_with_options(
                     } else {
                         warm_pause_deadline = None;
                         video_paused = false;
+                        keyframe_req_dedup.reset();
                         video_paused_flag.store(false, Ordering::Release);
                         let action = *latest_abr.lock().unwrap_or_else(|e| e.into_inner());
                         let resume_kbps = action.target_bitrate_kbps.max(2_000);
@@ -4881,10 +5162,13 @@ async fn handle_session_with_options(
             abort_handle.abort();
         }
     }
+    audio_stream_gen.fetch_add(1, Ordering::AcqRel);
     platform.stop_audio_stream();
     if let Some(task) = audio_pump_task {
         task.abort();
     }
+    active_audio_kbps.store(0, Ordering::Release);
+    session.set_audio_bitrate_kbps(0);
     platform.stop_cursor_tracker();
     if let Some(task) = cursor_pump_task {
         task.abort();
@@ -11731,5 +12015,543 @@ mod tests {
 
         // Virtual display never emits physical low-refresh warning.
         assert!(physical_low_refresh_warning(&monitors, Some(r"\\.\DISPLAY5"), true).is_none());
+    }
+
+    #[test]
+    fn active_audio_bitrate_kbps_reports_opus_pcm16_and_muted_truthfully() {
+        assert_eq!(active_audio_bitrate_kbps(true, AudioCodec::Opus), 96);
+        assert_eq!(active_audio_bitrate_kbps(true, AudioCodec::Pcm16), 1_650);
+        assert_eq!(active_audio_bitrate_kbps(false, AudioCodec::Opus), 0);
+        assert_eq!(active_audio_bitrate_kbps(false, AudioCodec::Pcm16), 0);
+    }
+
+    #[test]
+    fn resolution_ladder_upscale_requires_6000kbps_and_clean_link() {
+        use vela_transport::rtc::BandwidthUsage;
+        // 2-3 Mbps cellular WAN with 0% loss and 35ms RTT MUST NOT upscale back to 2240p!
+        assert!(!is_resolution_ladder_healthy_for_upscale(
+            false,
+            Some(0),
+            0,
+            BandwidthUsage::Normal,
+            35,
+            2_000
+        ));
+        assert!(!is_resolution_ladder_healthy_for_upscale(
+            false,
+            Some(0),
+            0,
+            BandwidthUsage::Normal,
+            35,
+            5_999
+        ));
+        // >= 6000 kbps with low RTT (<100ms) and <=0.5% loss permits upscale.
+        assert!(is_resolution_ladder_healthy_for_upscale(
+            false,
+            Some(0),
+            0,
+            BandwidthUsage::Normal,
+            35,
+            6_000
+        ));
+        assert!(is_resolution_ladder_healthy_for_upscale(
+            false,
+            Some(5),
+            0,
+            BandwidthUsage::Normal,
+            99,
+            12_000
+        ));
+        // Loss > 0.5%, RTT >= 100ms, Overusing, or paused still blocks upscale.
+        assert!(!is_resolution_ladder_healthy_for_upscale(
+            false,
+            Some(6),
+            0,
+            BandwidthUsage::Normal,
+            35,
+            12_000
+        ));
+        assert!(!is_resolution_ladder_healthy_for_upscale(
+            false,
+            Some(0),
+            0,
+            BandwidthUsage::Normal,
+            100,
+            12_000
+        ));
+        assert!(!is_resolution_ladder_healthy_for_upscale(
+            false,
+            Some(0),
+            0,
+            BandwidthUsage::Overusing,
+            35,
+            12_000
+        ));
+        assert!(!is_resolution_ladder_healthy_for_upscale(
+            true,
+            Some(0),
+            0,
+            BandwidthUsage::Normal,
+            35,
+            12_000
+        ));
+    }
+
+    #[test]
+    fn request_keyframe_dedup_enforces_max_400ms_or_2x_rtt() {
+        assert_eq!(
+            compute_keyframe_request_cooldown(Duration::from_millis(20)),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            compute_keyframe_request_cooldown(Duration::from_millis(200)),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            compute_keyframe_request_cooldown(Duration::from_millis(260)),
+            Duration::from_millis(520)
+        );
+
+        let mut dedup = KeyframeRequestDedup::new();
+        let t0 = Instant::now();
+        // First request always accepted.
+        assert!(dedup.should_accept(t0, Duration::from_millis(30)));
+        // Duplicate at +100ms / +399ms suppressed (400ms floor).
+        assert!(!dedup.should_accept(t0 + Duration::from_millis(100), Duration::from_millis(30)));
+        assert!(!dedup.should_accept(t0 + Duration::from_millis(399), Duration::from_millis(30)));
+        // Accepted at +400ms.
+        let t1 = t0 + Duration::from_millis(400);
+        assert!(dedup.should_accept(t1, Duration::from_millis(30)));
+
+        // High RTT (300ms -> 2*RTT = 600ms > 400ms): suppressed at +500ms, accepted at +600ms.
+        assert!(!dedup.should_accept(t1 + Duration::from_millis(500), Duration::from_millis(300)));
+        assert!(dedup.should_accept(t1 + Duration::from_millis(600), Duration::from_millis(300)));
+    }
+
+    #[tokio::test]
+    async fn session_handshake_sets_hide_cursor_true_dedups_keyframe_bursts_and_refreshes_passive_geometry()
+     {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        platform.retain_video_tx.store(true, Ordering::SeqCst);
+        let geo = Arc::new(SharedDisplayGeometry::new());
+        let mons = platform.monitors.lock().unwrap().clone();
+        let snaps = crate::display::build_display_geometry_snapshots(&mons, 1, None);
+        let _ = geo.bind_and_refresh(snaps, None, None);
+        *platform.shared_geometry.lock().unwrap() = Some(Arc::clone(&geo));
+
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let plat_srv = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let conn = Arc::new(server.accept().await.unwrap());
+            handle_session(conn, plat_srv, status_tx).await
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "vivo-test".into(),
+                width: 1200,
+                height: 2600,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: Some("vivo-test".into()),
+            })
+            .await
+            .unwrap();
+
+        // Drain HelloAck, HostCapabilities, HostDisplaysUpdate, ScreenLockState.
+        for _ in 0..4 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // Wait for initial video frame & verify initial VideoSessionRequest had hide_cursor=true from frame 0!
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let reqs = platform.video_requests.lock().unwrap();
+            assert!(!reqs.is_empty());
+            assert!(
+                reqs[0].hide_cursor,
+                "initial VideoSessionRequest on handshake must start with hide_cursor=true"
+            );
+        }
+
+        // Negotiate DisplayGeometryV2.
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: 1,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .unwrap();
+        // Drain the 3 negotiation responses (ProtocolExtensionCapabilities + DesktopStateV2 + DisplayGeometryV2).
+        for _ in 0..3 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        // Send a burst of 3 RequestKeyframe messages back-to-back -> server dedup must allow ONLY 1!
+        let ctrl = platform
+            .video_control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        let kf_before = ctrl.keyframe_generation();
+        for _ in 0..3 {
+            client
+                .send_control(&ControlMessage::RequestKeyframe)
+                .await
+                .unwrap();
+        }
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 123_456 })
+            .await
+            .unwrap();
+        let mut saw_pong = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_pong {
+            if let Ok(Ok(ControlMessage::Pong { ts_us: 123_456, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), client.recv_control()).await
+            {
+                saw_pong = true;
+            }
+        }
+        assert!(saw_pong);
+        assert_eq!(
+            ctrl.keyframe_generation(),
+            kf_before + 1,
+            "3 back-to-back RequestKeyframe messages must be deduped to 1 IDR within 400ms cooldown"
+        );
+
+        // Rotate Portrait -> Landscape via SetOrientation -> verify capture restarts cleanly in Landscape.
+        client
+            .send_control(&ControlMessage::SetOrientation {
+                orientation: Orientation::Landscape,
+                width: 2240,
+                height: 1056,
+                scale: 2,
+            })
+            .await
+            .unwrap();
+        let mut saw_landscape_display = false;
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 && !saw_landscape_display {
+            if let Ok(Ok(ControlMessage::DisplayChanged { width, height, .. })) =
+                tokio::time::timeout(Duration::from_millis(250), client.recv_control()).await
+                && width > height
+            {
+                saw_landscape_display = true;
+            }
+        }
+        assert!(
+            saw_landscape_display,
+            "SetOrientation Landscape must emit Landscape DisplayChanged"
+        );
+
+        // Wait for first post-SetOrientation video frame so video_pump has cleared awaiting_post_switch_idr.
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Inject a passive capture dimension change frame (1920x886) and verify BOTH
+        // SharedDisplayGeometry is refreshed AND DisplayGeometryV2 is pushed to the negotiated client!
+        let epoch_before = geo.epoch();
+        let v_tx = platform
+            .retained_video_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("retained video_tx");
+        v_tx.send(EncodedVideoFrame {
+            header: VideoFrameHeader {
+                gop_id: 2,
+                frame_id: 10,
+                pts_us: 500_000,
+                width: 1920,
+                height: 886,
+                codec: VideoCodec::Hevc,
+                flags: VIDEO_FLAG_KEYFRAME,
+            },
+            payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
+            encode_us: 800,
+        })
+        .await
+        .unwrap();
+
+        let mut saw_passive_display_changed = false;
+        let mut saw_passive_geometry_v2 = false;
+        let deadline3 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline3
+            && !(saw_passive_display_changed && saw_passive_geometry_v2)
+        {
+            if let Ok(Ok(msg)) =
+                tokio::time::timeout(Duration::from_millis(250), client.recv_control()).await
+            {
+                match msg {
+                    ControlMessage::DisplayChanged {
+                        width: 1920,
+                        height: 886,
+                        ..
+                    } => saw_passive_display_changed = true,
+                    ControlMessage::DisplayGeometryV2 { displays, .. } if !displays.is_empty() => {
+                        saw_passive_geometry_v2 = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_passive_display_changed,
+            "passive capture dimension change must emit DisplayChanged"
+        );
+        assert!(
+            saw_passive_geometry_v2,
+            "passive capture dimension change must push DisplayGeometryV2 to negotiated clients"
+        );
+        assert!(
+            geo.epoch() > epoch_before,
+            "passive capture dimension change must refresh SharedDisplayGeometry"
+        );
+
+        drop(v_tx);
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[tokio::test]
+    async fn session_audio_bitrate_tracks_enable_mute_and_wan_opus_lan_pcm16_transitions() {
+        struct AudioBitratePlatform {
+            audio_tx: Mutex<Option<mpsc::Sender<(AudioFrameHeader, Bytes)>>>,
+        }
+
+        impl HostPlatform for AudioBitratePlatform {
+            fn host_name(&self) -> String {
+                "AudioBitrateHost".into()
+            }
+            fn p2p_endpoint_id(&self) -> String {
+                String::new()
+            }
+            fn downloads_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn display_status(&self) -> DisplayModeStatus {
+                DisplayModeStatus::default()
+            }
+            fn clipboard_sync_enabled(&self) -> bool {
+                false
+            }
+            fn inject_input(&self, _event: &InputEvent) {}
+            fn inject_fast_input(&self, _pkt: &FastInputPacket) {}
+            fn switch_space(&self, _direction: i8) {}
+            fn pinch_zoom(&self, _scale_delta: f32, _x_norm: f32, _y_norm: f32) {}
+            fn list_windows(&self) -> Vec<WindowInfo> {
+                Vec::new()
+            }
+            fn pull_window(&self, _window_id: u32) {}
+            fn return_window(&self, _window_id: u32) {}
+            fn return_all_windows(&self) {}
+            fn focus_window(&self, _window_id: u32) {}
+            fn set_clipboard_text(&self, _text: &str) {}
+            fn set_clipboard_image(&self, _mime: &str, _bytes: &[u8]) {}
+            fn start_audio_stream(&self, tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {
+                *self.audio_tx.lock().unwrap() = Some(tx);
+            }
+            fn stop_audio_stream(&self) {
+                let _ = self.audio_tx.lock().unwrap().take();
+            }
+        }
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(AudioBitratePlatform {
+            audio_tx: Mutex::new(None),
+        });
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let (sess_tx, sess_rx) = tokio::sync::oneshot::channel::<Arc<VelaSession>>();
+
+        let srv_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(srv_ref.accept().await.unwrap());
+            let _ = sess_tx.send(Arc::clone(&sess));
+            let _ = handle_session_with_options(
+                sess,
+                plat_ref,
+                status_tx,
+                Duration::ZERO,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                None,
+            )
+            .await;
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 101 })
+            .await
+            .unwrap();
+        let server_session = sess_rx.await.unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(pong, ControlMessage::Pong { ts_us: 101, .. }));
+
+        // 1. Freshly connected session with audio disabled must account 0 kbps (not 96 kbps default).
+        assert_eq!(server_session.audio_bitrate_kbps(), 0);
+
+        // 2. Enabling audio on LAN/loopback accounts 1650 kbps (PCM16) immediately and on PCM16 packet.
+        client
+            .send_control(&ControlMessage::AudioControl { enabled: true })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 102 })
+            .await
+            .unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(pong, ControlMessage::Pong { ts_us: 102, .. }));
+        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
+
+        let a_tx = platform
+            .audio_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("audio_tx must be active");
+        a_tx.send((
+            AudioFrameHeader {
+                seq: 1,
+                pts_us: 20_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Pcm16,
+            },
+            Bytes::from(vec![0u8; 3_840]),
+        ))
+        .await
+        .unwrap();
+        let media_pcm = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            media_pcm,
+            ReceivedMedia::Audio { header, .. } if header.codec == AudioCodec::Pcm16
+        ));
+        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
+
+        // 3. Switching to WAN Opus packet updates VelaSession audio bitrate accounting to 96 kbps,
+        //    and switching back to LAN PCM16 updates it back to 1650 kbps.
+        a_tx.send((
+            AudioFrameHeader {
+                seq: 2,
+                pts_us: 40_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Opus,
+            },
+            Bytes::from_static(&[0xFC, 0x10, 0x20, 0x30]),
+        ))
+        .await
+        .unwrap();
+        let media_opus = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            media_opus,
+            ReceivedMedia::Audio { header, .. } if header.codec == AudioCodec::Opus
+        ));
+        assert_eq!(server_session.audio_bitrate_kbps(), 96);
+
+        a_tx.send((
+            AudioFrameHeader {
+                seq: 3,
+                pts_us: 60_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Pcm16,
+            },
+            Bytes::from(vec![0u8; 3_840]),
+        ))
+        .await
+        .unwrap();
+        let media_pcm2 = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            media_pcm2,
+            ReceivedMedia::Audio { header, .. } if header.codec == AudioCodec::Pcm16
+        ));
+        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
+
+        // 4. Path-roam helper reconciles WAN Opus (96) <-> LAN PCM16 (1650) atomically on active audio,
+        //    and preserves 0 when muted.
+        let tracked_kbps = AtomicU32::new(1_650);
+        assert_eq!(
+            sync_session_audio_bitrate_on_path_change(&server_session, &tracked_kbps, true),
+            96
+        );
+        assert_eq!(server_session.audio_bitrate_kbps(), 96);
+        assert_eq!(
+            sync_session_audio_bitrate_on_path_change(&server_session, &tracked_kbps, false),
+            1_650
+        );
+        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
+        let muted_kbps = AtomicU32::new(0);
+        assert_eq!(
+            sync_session_audio_bitrate_on_path_change(&server_session, &muted_kbps, true),
+            0
+        );
+        assert_eq!(server_session.audio_bitrate_kbps(), 0);
+        // Restore active state before testing AudioControl mute end-to-end.
+        server_session.set_audio_bitrate_kbps(1_650);
+
+        // 5. Disabling audio (mute) drops VelaSession audio bitrate accounting back to 0 kbps.
+        drop(a_tx);
+        client
+            .send_control(&ControlMessage::AudioControl { enabled: false })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 103 })
+            .await
+            .unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(pong, ControlMessage::Pong { ts_us: 103, .. }));
+        assert_eq!(server_session.audio_bitrate_kbps(), 0);
+
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
     }
 }

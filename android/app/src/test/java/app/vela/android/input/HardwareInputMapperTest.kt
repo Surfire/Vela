@@ -233,4 +233,43 @@ class HardwareInputMapperTest {
             )
         )
     }
+
+    @Test
+    fun sumCapturedPointerRelativeDeltaAccumulatesAllHistoricalSamplesPlusCurrentSampleWithZeroLoss() {
+        val histX = floatArrayOf(3.5f, -1.25f, 8.0f, 4.75f)
+        val histY = floatArrayOf(-2.0f, 5.5f, -0.5f, 3.0f)
+        val (dx, dy) = HardwareInputMapper.sumCapturedPointerRelativeDelta(
+            historySize = 4,
+            historicalX = { idx -> histX[idx] },
+            historicalY = { idx -> histY[idx] },
+            currentX = 6.0f,
+            currentY = -1.5f
+        )
+        // 3.5 - 1.25 + 8.0 + 4.75 + 6.0 = 21.0
+        // -2.0 + 5.5 - 0.5 + 3.0 - 1.5 = 4.5
+        assertEquals(21.0f, dx, 1e-5f)
+        assertEquals(4.5f, dy, 1e-5f)
+
+        // Single-sample unbatched report (historySize = 0) passes through unchanged
+        val (singleDx, singleDy) = HardwareInputMapper.sumCapturedPointerRelativeDelta(
+            historySize = 0,
+            historicalX = { error("must not access empty history") },
+            historicalY = { error("must not access empty history") },
+            currentX = -4.25f,
+            currentY = 9.5f
+        )
+        assertEquals(-4.25f, singleDx, 1e-5f)
+        assertEquals(9.5f, singleDy, 1e-5f)
+
+        // Non-finite samples are safely ignored without poisoning valid motion
+        val (safeDx, safeDy) = HardwareInputMapper.sumCapturedPointerRelativeDelta(
+            historySize = 2,
+            historicalX = { if (it == 0) Float.NaN else 5.0f },
+            historicalY = { if (it == 1) Float.POSITIVE_INFINITY else -3.0f },
+            currentX = 2.0f,
+            currentY = Float.NEGATIVE_INFINITY
+        )
+        assertEquals(7.0f, safeDx, 1e-5f)
+        assertEquals(-3.0f, safeDy, 1e-5f)
+    }
 }

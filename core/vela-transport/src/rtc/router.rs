@@ -8,7 +8,7 @@
 //!    with zero FEC/datagram tax. `Auto` enters `VelaRtc` (when peer capabilities + QUIC datagram
 //!    MTU are met) when EITHER:
 //!    - **1A (High-RTT WAN)**: `rtt >= 80ms` is sustained for `>= 2s`, OR
-//!    - **1B (Non-LAN HOL-Stall Cost)**: `rtt >= 20ms && loss >= 1.5%` is sustained for `>= 1.5s`,
+//!    - **1B (Non-LAN HOL-Stall Cost)**: `rtt >= 20ms && loss >= 1.0%` is sustained for `>= 0.5s`,
 //!      where QUIC stream retransmission head-of-line stall cost (`RTT * loss`) hurts interactive
 //!      smoothness and paced `VelaRtc` + 0-RTT FEC eliminates retransmission stalls.
 //! 2. **No Loss-Driven Fallback Lockout**:
@@ -29,11 +29,11 @@ pub const ROUTER_WAN_RTT_HOLD: Duration = Duration::from_secs(2);
 /// Rule 1B: Non-LAN RTT floor (`>= 20ms`) for sustained real-loss HOL-stall entry into `VelaRtc`.
 /// LAN/USB (`< 20ms`) stays 100% on zero-tax `StreamPerFrame`.
 pub const ROUTER_HOL_LOSS_MIN_RTT: Duration = Duration::from_millis(20);
-/// Rule 1B: Sustained real packet loss floor (`>= 1.5%`) on non-LAN (`>= 20ms`) paths where
+/// Rule 1B: Sustained real packet loss floor (`>= 1.0%`) on non-LAN (`>= 20ms`) paths where
 /// QUIC stream retransmission HOL stall cost (`RTT * loss`) hurts interactive smoothness.
-pub const ROUTER_HOL_LOSS_TRIGGER: f64 = 0.015;
-/// Rule 1B: Sustained duration (`>= 1.5s`) at `rtt >= 20ms && loss >= 1.5%` before entering `VelaRtc`.
-pub const ROUTER_HOL_LOSS_HOLD: Duration = Duration::from_millis(1_500);
+pub const ROUTER_HOL_LOSS_TRIGGER: f64 = 0.01;
+/// Rule 1B: Sustained duration (`>= 0.5s`) at `rtt >= 20ms && loss >= 1.0%` before entering `VelaRtc`.
+pub const ROUTER_HOL_LOSS_HOLD: Duration = Duration::from_millis(500);
 
 /// RTT ceiling (`< 15ms`) required for clean LAN return from `VelaRtc` to `StreamPerFrame`.
 /// Strictly disjoint from `ROUTER_HOL_LOSS_MIN_RTT` (`20ms`) and aligned with
@@ -212,8 +212,8 @@ impl AdaptiveVideoRouter {
                 };
 
                 // Rule 1B (Non-LAN HOL-Stall Cost): keep zero-loss LAN/USB/5G 100% on zero-tax
-                // `StreamPerFrame`, and enter `VelaRtc` when sustained real loss (`>= 1.5%`) on a
-                // non-LAN path (`rtt >= 20ms`) persists for `>= 1.5s`.
+                // `StreamPerFrame`, and enter `VelaRtc` when sustained real loss (`>= 1.0%`) on a
+                // non-LAN path (`rtt >= 20ms`) persists for `>= 0.5s`.
                 let enter_for_hol_loss =
                     if rtt >= ROUTER_HOL_LOSS_MIN_RTT && loss >= ROUTER_HOL_LOSS_TRIGGER {
                         let start = *self.loss_hol_since.get_or_insert(now);
@@ -683,14 +683,14 @@ mod tests {
         negotiate(&mut router);
         let t0 = Instant::now();
 
-        // Brief 1.2s burst of 2.5% loss on 30ms 5G (< 1.5s hold) resets cleanly when loss subsides.
+        // Brief 400ms burst of 2.5% loss on 30ms 5G (< 500ms hold) resets cleanly when loss subsides.
         assert_eq!(
             router.evaluate(t0, Duration::from_millis(30), 0.025, Some(1150)),
             VideoTransportMode::StreamPerFrame
         );
         assert_eq!(
             router.evaluate(
-                t0 + Duration::from_millis(1_200),
+                t0 + Duration::from_millis(400),
                 Duration::from_millis(30),
                 0.025,
                 Some(1150),
@@ -699,7 +699,7 @@ mod tests {
         );
         assert_eq!(
             router.evaluate(
-                t0 + Duration::from_millis(1_300),
+                t0 + Duration::from_millis(450),
                 Duration::from_millis(30),
                 0.005,
                 Some(1150),
@@ -708,37 +708,37 @@ mod tests {
         );
         assert_eq!(router.mode_switches(), 0);
 
-        // Sustained >= 1.5% real loss on >= 20ms 5G holds until 1.5s, then smoothly enters VelaRtc.
+        // Sustained >= 1.0% real loss on >= 20ms 5G holds until 500ms, then smoothly enters VelaRtc.
         let t_loss = t0 + Duration::from_secs(2);
         assert_eq!(
-            router.evaluate(t_loss, Duration::from_millis(20), 0.015, Some(1150)),
+            router.evaluate(t_loss, Duration::from_millis(20), 0.01, Some(1150)),
             VideoTransportMode::StreamPerFrame
         );
         assert_eq!(
             router.evaluate(
-                t_loss + Duration::from_millis(1_499),
+                t_loss + Duration::from_millis(499),
                 Duration::from_millis(25),
-                0.02,
+                0.012,
                 Some(1150),
             ),
             VideoTransportMode::StreamPerFrame
         );
-        // Roam mid-countdown resets the 1.5s HOL-loss timer cleanly.
-        router.reset_on_roam(t_loss + Duration::from_millis(1_499));
+        // Roam mid-countdown resets the 500ms HOL-loss timer cleanly.
+        router.reset_on_roam(t_loss + Duration::from_millis(499));
         assert_eq!(
             router.evaluate(
-                t_loss + Duration::from_millis(1_600),
+                t_loss + Duration::from_millis(600),
                 Duration::from_millis(25),
-                0.02,
+                0.012,
                 Some(1150),
             ),
             VideoTransportMode::StreamPerFrame
         );
         assert_eq!(
             router.evaluate(
-                t_loss + Duration::from_millis(3_100),
+                t_loss + Duration::from_millis(1_100),
                 Duration::from_millis(25),
-                0.02,
+                0.012,
                 Some(1150),
             ),
             VideoTransportMode::VelaRtc

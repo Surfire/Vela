@@ -30,6 +30,7 @@ import app.vela.android.session.OrientationLayoutReconciler
 import app.vela.android.session.SessionOrientationGeometry
 import app.vela.android.input.ChordedSecondaryRole
 import app.vela.android.input.GesturePreset
+import app.vela.android.input.HardwareInputMapper
 import app.vela.android.input.RemoteDesktopGestureAction
 import app.vela.android.input.ThreeFingerRole
 import app.vela.android.input.TouchpadGestureEngine
@@ -46,6 +47,7 @@ import app.vela.android.ui.CollapsedHandleGestureStateMachine
 import app.vela.android.ui.CollapsedHandleGestureThresholds
 import app.vela.android.ui.CollapsedHandleInwardActionMode
 import app.vela.android.ui.DockHandleEdge
+import app.vela.android.video.RemoteCursorOverlayView
 import app.vela.android.video.VideoViewportRect
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1339,6 +1341,94 @@ class AndroidOsBoundaryRobolectricTest {
         )
         assertEquals(ContainerLayoutDisposition.STALE_PRE_LAYOUT, reconciler.onContainerLayout(2960, 1848))
         assertEquals(ContainerLayoutDisposition.SETTLED, reconciler.onContainerLayout(1848, 2960))
+    }
+
+    @Test
+    fun realBatchedCapturedMouseMotionEventAndRemoteCursorOverlayHiddenSuppression() {
+        // 1. Real Android MotionEvent with 4 historical relative samples + 1 current sample (500Hz mouse batch)
+        val ev = MotionEvent.obtain(1000L, 1000L, MotionEvent.ACTION_MOVE, 2.5f, -1.0f, 0)
+        ev.source = InputDevice.SOURCE_MOUSE_RELATIVE
+        ev.addBatch(1002L, 4.0f, 0.5f, 0f, 0f, 0)
+        ev.addBatch(1004L, -1.5f, 3.0f, 0f, 0f, 0)
+        ev.addBatch(1006L, 6.0f, -2.5f, 0f, 0f, 0)
+        ev.addBatch(1008L, 3.0f, 1.5f, 0f, 0f, 0)
+        try {
+            assertEquals(4, ev.historySize)
+            val (sumDx, sumDy) = HardwareInputMapper.sumCapturedPointerRelativeDelta(ev)
+            // 2.5 + 4.0 - 1.5 + 6.0 + 3.0 = 14.0; -1.0 + 0.5 + 3.0 - 2.5 + 1.5 = 1.5
+            assertEquals(14.0f, sumDx, 1e-5f)
+            assertEquals(1.5f, sumDy, 1e-5f)
+        } finally {
+            ev.recycle()
+        }
+
+        // 2. Real RemoteCursorOverlayView stays hidden when host sent visible = false OR relativeMouseForced = true
+        val overlay = RemoteCursorOverlayView(app)
+        assertFalse(overlay.isCursorVisible)
+
+        // Pre-host-update local motion shows fallback arrow immediately
+        overlay.applyLocalDelta(0.05f, 0.05f, inputSeq = 1)
+        assertTrue(overlay.isCursorVisible)
+
+        // Host hides OS cursor (3D game / GTA) with matching causal inputEchoSeq = 1 -> hides immediately
+        overlay.updateFromHost(
+            visible = false,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.5f,
+            yNorm = 0.5f,
+            shapeHash = 0L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 1
+        )
+        assertFalse("Host visible=false must hide cursor overlay", overlay.isCursorVisible)
+
+        // Subsequent local deltas while host cursor is hidden MUST NOT flash ghost cursor!
+        overlay.applyLocalDelta(0.10f, -0.05f, inputSeq = 2)
+        assertFalse("applyLocalDelta must NOT un-hide cursor while host cursor is hidden", overlay.isCursorVisible)
+
+        // Host returns to 2D desktop (visible = true) -> cursor becomes visible again
+        overlay.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.5f,
+            yNorm = 0.5f,
+            shapeHash = 0L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 2
+        )
+        assertTrue(overlay.isCursorVisible)
+
+        // Manual Relative Mouse (FPS) override hides cursor immediately and suppresses applyLocalDelta + host echoes
+        overlay.setRelativeMouseForced(true)
+        assertFalse(overlay.isCursorVisible)
+        overlay.applyLocalDelta(0.08f, 0.04f, inputSeq = 3)
+        assertFalse("applyLocalDelta must stay hidden when relativeMouseForced=true", overlay.isCursorVisible)
+        overlay.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.6f,
+            yNorm = 0.6f,
+            shapeHash = 0L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 3
+        )
+        assertFalse("Host visible=true echo must stay suppressed when relativeMouseForced=true", overlay.isCursorVisible)
+
+        // Turning off manual override restores latest authoritative host visibility
+        overlay.setRelativeMouseForced(false)
+        assertTrue(overlay.isCursorVisible)
     }
 
     companion object {

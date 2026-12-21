@@ -123,6 +123,70 @@ data class HostDisplaysUpdatePayload(
 )
 
 /**
+ * Physical pixel rectangle `[left, top, width, height]` carried inside `DisplayGeometryEntryV2`.
+ */
+data class DisplayRectPx(
+    val left: Int = 0,
+    val top: Int = 0,
+    val width: Int = 0,
+    val height: Int = 0
+)
+
+/**
+ * Parsed entry of `ControlMessage::DisplayGeometryV2` (discriminant 62).
+ */
+data class DisplayGeometryEntryV2Payload(
+    val epoch: Long = 0L,
+    val stableDeviceId: String,
+    val displayId: String,
+    val desktopEpoch: Long = 0L,
+    val monitorRectPx: DisplayRectPx = DisplayRectPx(),
+    val workAreaPx: DisplayRectPx = DisplayRectPx(),
+    val virtualDesktopRectPx: DisplayRectPx = DisplayRectPx(),
+    val dpiX: Int = 96,
+    val dpiY: Int = 96,
+    val dpiPercent: Int = 100,
+    val rotation: Int = 0,
+    val captureRectPx: DisplayRectPx = DisplayRectPx(),
+    val encodedWidth: Int = 0,
+    val encodedHeight: Int = 0,
+    val contentViewportPx: DisplayRectPx = DisplayRectPx(),
+    val isPrimary: Boolean = false,
+    val isVirtual: Boolean = false
+) {
+    val physicalWidth: Int
+        get() = if (captureRectPx.width > 0) captureRectPx.width else monitorRectPx.width.coerceAtLeast(0)
+
+    val physicalHeight: Int
+        get() = if (captureRectPx.height > 0) captureRectPx.height else monitorRectPx.height.coerceAtLeast(0)
+
+    val effectiveDpiPercent: Int
+        get() = when {
+            dpiPercent > 0 -> dpiPercent.coerceIn(100, 400)
+            dpiX > 0 -> kotlin.math.round(dpiX * 100f / 96f).toInt().coerceIn(100, 400)
+            else -> 100
+        }
+}
+
+/**
+ * Parsed payload of `ControlMessage::DisplayGeometryV2` (discriminant 62).
+ */
+data class DisplayGeometryV2Payload(
+    val displays: List<DisplayGeometryEntryV2Payload>,
+    val activeStableDeviceId: String?,
+    val targetReselectRequired: Boolean = false
+)
+
+/**
+ * Parsed payload of `ControlMessage::ProtocolExtensionCapabilities` (discriminant 63).
+ */
+data class ProtocolExtensionCapabilitiesPayload(
+    val version: Int,
+    val supportsDesktopStateV2: Boolean,
+    val supportsDisplayGeometryV2: Boolean
+)
+
+/**
  * Parsed entry of `ControlMessage::DisplayThumbnailsResponse`.
  */
 data class DisplayThumbnailPayload(
@@ -259,6 +323,7 @@ data class SessionUiState(
     val dockExpanded: Boolean = true,
     val showShortcutStrip: Boolean = false,
     val directTouchMode: Boolean = false,
+    val relativeMouseForced: Boolean = false,
     val orientationLocked: Boolean = false,
     val orientationMode: SessionOrientationMode = SessionOrientationMode.AUTO,
     val isPortrait: Boolean = true,
@@ -491,6 +556,72 @@ object SessionControlParser {
         val eventJson = obj.optString("event_json", "").trim()
         if (eventJson.isEmpty()) return null
         return LiveSessionEventPayload(eventJson = eventJson)
+    }
+
+    private fun parseRectPx(arr: org.json.JSONArray?): DisplayRectPx {
+        if (arr == null || arr.length() < 4) return DisplayRectPx()
+        return DisplayRectPx(
+            left = arr.optInt(0, 0),
+            top = arr.optInt(1, 0),
+            width = arr.optInt(2, 0).coerceAtLeast(0),
+            height = arr.optInt(3, 0).coerceAtLeast(0)
+        )
+    }
+
+    fun parseDisplayGeometryV2(obj: JSONObject): DisplayGeometryV2Payload {
+        val arr = obj.optJSONArray("displays")
+        val displays = if (arr != null && arr.length() > 0) {
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val displayId = item.optString("display_id", "").trim()
+                    val stableDeviceId = item.optString("stable_device_id", "").trim()
+                    if (displayId.isEmpty() && stableDeviceId.isEmpty()) continue
+                    add(
+                        DisplayGeometryEntryV2Payload(
+                            epoch = item.optLong("epoch", 0L).coerceAtLeast(0L),
+                            stableDeviceId = stableDeviceId,
+                            displayId = displayId,
+                            desktopEpoch = item.optLong("desktop_epoch", 0L).coerceAtLeast(0L),
+                            monitorRectPx = parseRectPx(item.optJSONArray("monitor_rect_px")),
+                            workAreaPx = parseRectPx(item.optJSONArray("work_area_px")),
+                            virtualDesktopRectPx = parseRectPx(item.optJSONArray("virtual_desktop_rect_px")),
+                            dpiX = item.optInt("dpi_x", 96).coerceAtLeast(0),
+                            dpiY = item.optInt("dpi_y", 96).coerceAtLeast(0),
+                            dpiPercent = item.optInt("dpi_percent", 100).coerceAtLeast(0),
+                            rotation = item.optInt("rotation", 0).coerceIn(0, 270),
+                            captureRectPx = parseRectPx(item.optJSONArray("capture_rect_px")),
+                            encodedWidth = item.optInt("encoded_width", 0).coerceAtLeast(0),
+                            encodedHeight = item.optInt("encoded_height", 0).coerceAtLeast(0),
+                            contentViewportPx = parseRectPx(item.optJSONArray("content_viewport_px")),
+                            isPrimary = item.optBoolean("is_primary", displayId == "primary"),
+                            isVirtual = item.optBoolean("is_virtual", displayId == "virtual")
+                        )
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
+        val activeStable = if (obj.has("active_stable_device_id") && !obj.isNull("active_stable_device_id")) {
+            obj.optString("active_stable_device_id", "").trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val reselect = obj.optBoolean("target_reselect_required", false)
+        return DisplayGeometryV2Payload(
+            displays = displays,
+            activeStableDeviceId = activeStable,
+            targetReselectRequired = reselect
+        )
+    }
+
+    fun parseProtocolExtensionCapabilities(obj: JSONObject): ProtocolExtensionCapabilitiesPayload {
+        return ProtocolExtensionCapabilitiesPayload(
+            version = obj.optInt("version", 1).coerceIn(0, 65535),
+            supportsDesktopStateV2 = obj.optBoolean("supports_desktop_state_v2", false),
+            supportsDisplayGeometryV2 = obj.optBoolean("supports_display_geometry_v2", false)
+        )
     }
 }
 

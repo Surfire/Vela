@@ -1,5 +1,10 @@
 package app.vela.android.video
 
+import app.vela.android.session.DisplayGeometryEntryV2Payload
+import app.vela.android.session.DisplayGeometryV2Payload
+import app.vela.android.session.DisplayRectPx
+import app.vela.android.session.HostDisplayOption
+import app.vela.android.session.HostDisplaysUpdatePayload
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -316,7 +321,7 @@ class VideoViewportRectTest {
     }
 
     @Test
-    fun remotePointerDeltaSpaceMatchesMacLogicalPointsAndWindowsPhysicalPixels() {
+    fun remotePointerDeltaSpaceMatchesUnifiedLogicalPointsAcrossMacAndWindows() {
         // macOS @2x virtual display (1056x2240 px = 528x1120 logical pt) displayed in 1257x2666 phone viewport:
         // local cursor delta MUST divide by 528x1120 (NOT 1257x2666, which caused 2.38x slowdown/offset!).
         val (macDnx, macDny) = RemotePointerDeltaSpace.computeNormalizedDelta(
@@ -332,10 +337,11 @@ class VideoViewportRectTest {
         assertEquals(0.10f, macDnx, 1e-4f)
         assertEquals(0.10f, macDny, 1e-4f)
 
-        // Windows host moves in physical Win32 desktop pixels regardless of DPI scale.
+        // Windows 2D Desktop Mode shares the exact same logical-point contract (host multiplies by
+        // dpi_percent / 100.0 into physical pixels): 2560x1440 @ 200% (scale=2) -> 1280x720 logical.
         val (winDnx, winDny) = RemotePointerDeltaSpace.computeNormalizedDelta(
-            dx = 256.0f,
-            dy = 144.0f,
+            dx = 128.0f,
+            dy = 72.0f,
             hostOs = "windows",
             remoteWidth = 2560,
             remoteHeight = 1440,
@@ -359,5 +365,124 @@ class VideoViewportRectTest {
         )
         assertEquals(0.10f, fbDnx, 1e-4f)
         assertEquals(0.10f, fbDny, 1e-4f)
+    }
+
+    @Test
+    fun displayGeometryV2Physical2600x1200At200DpiHolds1To1PredictionUnderAbrDownscaleWithZeroSnapBack() {
+        // Reproduce live SURFIRE-SERVER GTA / 2D Desktop case:
+        // Physical virtual monitor \\.\DISPLAY5 is 2600x1200 @ 200% DPI (logical 1300x600),
+        // while ABR dynamically rescales encoded video stream 2240x1034 -> 1920x886 -> 1600x738!
+        val geomState = RemoteDisplayGeometryState()
+        val v2Payload = DisplayGeometryV2Payload(
+            displays = listOf(
+                DisplayGeometryEntryV2Payload(
+                    epoch = 1L,
+                    stableDeviceId = "ccd:0:111:1",
+                    displayId = "primary",
+                    monitorRectPx = DisplayRectPx(0, 0, 3840, 2160),
+                    captureRectPx = DisplayRectPx(0, 0, 3840, 2160),
+                    dpiPercent = 150,
+                    encodedWidth = 3840,
+                    encodedHeight = 2160,
+                    isPrimary = true,
+                    isVirtual = false
+                ),
+                DisplayGeometryEntryV2Payload(
+                    epoch = 2L,
+                    stableDeviceId = "vdd:mtt:5",
+                    displayId = "virtual",
+                    monitorRectPx = DisplayRectPx(3840, 2160, 2600, 1200),
+                    captureRectPx = DisplayRectPx(3840, 2160, 2600, 1200),
+                    dpiPercent = 200,
+                    encodedWidth = 2240,
+                    encodedHeight = 1034,
+                    isPrimary = false,
+                    isVirtual = true
+                )
+            ),
+            activeStableDeviceId = "vdd:mtt:5",
+            targetReselectRequired = false
+        )
+
+        assertTrue(geomState.onDisplayGeometryV2(v2Payload))
+        assertEquals(2600, geomState.physicalWidth)
+        assertEquals(1200, geomState.physicalHeight)
+        assertEquals(200, geomState.dpiPercent)
+        assertEquals(1300f, geomState.logicalWidth, 1e-4f)
+        assertEquals(600f, geomState.logicalHeight, 1e-4f)
+
+        // Windows host moves dx * (200 / 100) = 130 * 2.0 = 260 physical px on 2600px (= +0.100000 norm),
+        // and dy * (200 / 100) = -60 * 2.0 = -120 physical px on 1200px (= -0.100000 norm).
+        val dxLogical = 130f
+        val dyLogical = -60f
+        val expectedWinXNormDelta = (dxLogical * 2.0f) / 2600f
+        val expectedWinYNormDelta = (dyLogical * 2.0f) / 1200f
+
+        for ((encW, encH) in listOf(2240 to 1034, 1920 to 886, 1600 to 738)) {
+            val (predDnx, predDny) = RemotePointerDeltaSpace.computeNormalizedDelta(
+                dx = dxLogical,
+                dy = dyLogical,
+                hostOs = "windows",
+                remoteWidth = encW,
+                remoteHeight = encH,
+                remoteScale = 2,
+                viewportWidth = 2400,
+                viewportHeight = 1108,
+                remoteLogicalWidth = geomState.logicalWidth,
+                remoteLogicalHeight = geomState.logicalHeight
+            )
+            assertEquals("Zero X prediction drift at ABR ${encW}x${encH}", expectedWinXNormDelta, predDnx, 1e-6f)
+            assertEquals("Zero Y prediction drift at ABR ${encW}x${encH}", expectedWinYNormDelta, predDny, 1e-6f)
+
+            // Verify causal host echo arrival produces 0.0px snap-back in RemoteCursorOverlayView reconciler:
+            val localX = 0.50f + predDnx
+            val localY = 0.50f + predDny
+            val hostX = 0.50f + expectedWinXNormDelta
+            val hostY = 0.50f + expectedWinYNormDelta
+            val reconciled = RemoteCursorOverlayView.reconcileHostUpdate(
+                currentXNorm = localX,
+                currentYNorm = localY,
+                currentVisible = true,
+                hostVisible = true,
+                hostXNorm = hostX,
+                hostYNorm = hostY,
+                lastLocalPredictionMs = 1_000L,
+                nowMs = 1_040L,
+                liveRttMs = 40L,
+                localInputSeq = 7,
+                hostEchoSeq = 7
+            )
+            assertEquals("Zero X snap-back at ABR ${encW}x${encH}", localX, reconciled.xNorm, 1e-6f)
+            assertEquals("Zero Y snap-back at ABR ${encW}x${encH}", localY, reconciled.yNorm, 1e-6f)
+        }
+
+        // Switching to primary 3840x2160 @ 150% fractional DPI via HostDisplaysUpdate preserves exact 150% (2560x1440 logical)
+        val primaryUpdate = HostDisplaysUpdatePayload(
+            displays = listOf(
+                HostDisplayOption(id = "virtual", name = "虚拟副屏", width = 2600, height = 1200, scale = 2, isVirtual = true),
+                HostDisplayOption(id = "primary", name = "主屏", width = 3840, height = 2160, scale = 2, isPrimary = true)
+            ),
+            activeDisplayId = "primary",
+            virtualSupported = true
+        )
+        assertTrue(geomState.onHostDisplaysUpdate(primaryUpdate, cachedGeometryV2 = v2Payload))
+        assertEquals(3840, geomState.physicalWidth)
+        assertEquals(2160, geomState.physicalHeight)
+        assertEquals(150, geomState.dpiPercent)
+        assertEquals(2560f, geomState.logicalWidth, 1e-4f)
+        assertEquals(1440f, geomState.logicalHeight, 1e-4f)
+
+        // HostDisplaysUpdate fallback (without DisplayGeometryV2, e.g. macOS or rotated VDD before V2 refresh)
+        val fallbackState = RemoteDisplayGeometryState()
+        val rotatedVddUpdate = HostDisplaysUpdatePayload(
+            displays = listOf(
+                HostDisplayOption(id = "virtual", name = "虚拟副屏", width = 1200, height = 2600, scale = 2, isVirtual = true)
+            ),
+            activeDisplayId = "virtual",
+            virtualSupported = true
+        )
+        assertTrue(fallbackState.onHostDisplaysUpdate(rotatedVddUpdate, cachedGeometryV2 = null))
+        assertEquals(600f, fallbackState.logicalWidth, 1e-4f)
+        assertEquals(1300f, fallbackState.logicalHeight, 1e-4f)
     }
 }

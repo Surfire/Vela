@@ -410,4 +410,52 @@ class RemoteCursorOverlayViewTest {
         assertFalse(atExpiry.visible)
         assertEquals(0L, atExpiry.nextDelayMs)
     }
+
+    @Test
+    fun shouldShowCursorOnLocalDeltaSuppressesGhostCursorWhenHostHiddenOrRelativeForced() {
+        // 1. Initial connect before first host cursor packet (hasAuthoritativeHostState = false):
+        //    show local fallback arrow immediately unless relativeMouseForced is on.
+        assertTrue(
+            RemoteCursorOverlayView.shouldShowCursorOnLocalDelta(
+                hasAuthoritativeHostState = false,
+                latestHostVisible = false,
+                relativeMouseForced = false
+            )
+        )
+        assertFalse(
+            RemoteCursorOverlayView.shouldShowCursorOnLocalDelta(
+                hasAuthoritativeHostState = false,
+                latestHostVisible = false,
+                relativeMouseForced = true
+            )
+        )
+
+        // 2. Host explicitly sent cursor.visible == false (e.g. 3D game / GTA hid OS cursor):
+        //    applyLocalDelta MUST keep cursor hidden (0 ghost cursor flashing!).
+        assertFalse(
+            RemoteCursorOverlayView.shouldShowCursorOnLocalDelta(
+                hasAuthoritativeHostState = true,
+                latestHostVisible = false,
+                relativeMouseForced = false
+            )
+        )
+
+        // 3. Normal 2D desktop (host cursor visible, relativeMouseForced == false): show cursor.
+        assertTrue(
+            RemoteCursorOverlayView.shouldShowCursorOnLocalDelta(
+                hasAuthoritativeHostState = true,
+                latestHostVisible = true,
+                relativeMouseForced = false
+            )
+        )
+
+        // 4. Manual Relative Mouse (FPS) override ON: stay hidden even if host reported visible = true.
+        assertFalse(
+            RemoteCursorOverlayView.shouldShowCursorOnLocalDelta(
+                hasAuthoritativeHostState = true,
+                latestHostVisible = true,
+                relativeMouseForced = true
+            )
+        )
+    }
 }

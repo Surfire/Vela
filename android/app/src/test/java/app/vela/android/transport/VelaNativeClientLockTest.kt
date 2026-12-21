@@ -39,6 +39,9 @@ class VelaNativeClientLockTest {
 
         @Volatile
         var emitConnectedSynchronously: Boolean = true
+        @Volatile
+        var fastInputAccepts: Boolean = true
+        val recordedFastInputs = java.util.Collections.synchronizedList(ArrayList<String>())
 
         override fun connect(
             endpoints: Array<String>,
@@ -95,6 +98,8 @@ class VelaNativeClientLockTest {
             f4: Float
         ): Boolean {
             if (!checkLive(handle)) return false
+            if (!fastInputAccepts) return false
+            recordedFastInputs.add("op=$op,flags=$flags,aux=$aux,f0=$f0,f1=$f1")
             totalFastInputs.incrementAndGet()
             return true
         }
@@ -686,6 +691,54 @@ class VelaNativeClientLockTest {
 
         releaseFirstDrain.countDown()
         assertTrue(firstDone.await(1, TimeUnit.SECONDS))
+        assertEquals(0, bridge.useAfterFreeViolations.get())
+        assertEquals(0, bridge.liveCount())
+    }
+
+    @Test
+    fun saturatedFastInputCoalescesPointerDeltasAndReplacesMovesWithZeroStream0Fallback() {
+        val bridge = FakeNativeBridge()
+        val client = VelaNativeClient(bridge)
+        assertTrue(client.connect(listOf("192.168.1.10:47890"), "", noopCallback))
+
+        // Simulate Rust fast_input_tx saturation (sendFastInput returns false):
+        bridge.fastInputAccepts = false
+        client.sendFastPointerDelta(3.5f, -1.5f, inputSeq = 10, rawRelative = true)
+        client.sendFastPointerDelta(6.5f, 4.5f, inputSeq = 11, rawRelative = true)
+        assertEquals(
+            "Saturated sendFastPointerDelta must NEVER fall back to Stream-0 JSON control stream",
+            0,
+            bridge.totalControlWrites.get()
+        )
+        assertEquals(0, bridge.totalFastInputs.get())
+
+        // Once queue drains, next delta flushes coalesced total (3.5 + 6.5 + 2.0 = 12.0, -1.5 + 4.5 - 1.0 = 2.0)
+        // with latest inputSeq (12) and preserved POINTER_DELTA_FLAG_RAW_RELATIVE (0x01)!
+        bridge.fastInputAccepts = true
+        client.sendFastPointerDelta(2.0f, -1.0f, inputSeq = 12, rawRelative = true)
+        assertEquals(0, bridge.totalControlWrites.get())
+        assertEquals(
+            listOf("op=2,flags=1,aux=12,f0=12.0,f1=2.0"),
+            bridge.recordedFastInputs.toList()
+        )
+
+        // Saturated absolute PointerMove replaces stale pending move in place without Stream-0 fallback,
+        // and flushes cleanly right before a discrete sendPointerButton click!
+        bridge.recordedFastInputs.clear()
+        bridge.fastInputAccepts = false
+        client.sendFastPointerMove(0.20f, 0.30f, inputSeq = 21)
+        client.sendFastPointerMove(0.75f, 0.85f, inputSeq = 22)
+        assertEquals("Saturated sendFastPointerMove must NEVER write Stream-0 JSON", 0, bridge.totalControlWrites.get())
+
+        bridge.fastInputAccepts = true
+        client.sendPointerButton(0.75f, 0.85f, "Left", down = true, useCurrentPos = false)
+        assertEquals(
+            listOf("op=1,flags=0,aux=22,f0=0.75,f1=0.85"),
+            bridge.recordedFastInputs.toList()
+        )
+        assertEquals(1, bridge.totalControlWrites.get())
+
+        client.disconnect()
         assertEquals(0, bridge.useAfterFreeViolations.get())
         assertEquals(0, bridge.liveCount())
     }

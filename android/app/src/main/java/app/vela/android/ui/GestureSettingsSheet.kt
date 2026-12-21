@@ -202,9 +202,13 @@ fun buildGestureCheatSheetItems(
     }
 }
 
-internal fun formatGestureTuningSummary(config: TouchpadTuningConfig): String {
+internal fun formatGestureTuningSummary(
+    config: TouchpadTuningConfig,
+    relativeMouseForced: Boolean = false
+): String {
     val clean = config.sanitized()
     val parts = buildList {
+        if (relativeMouseForced) add("相对鼠标 (FPS)")
         add("指针 ${formatSpeedMultiplier(clean.pointerSpeed)}")
         add("滚轮 ${formatSpeedMultiplier(clean.scrollSpeed)}")
         add(if (clean.naturalScroll) "自然滚动" else "传统滚动")
@@ -233,7 +237,9 @@ fun GestureSettingsSheetContent(
     threeFingerRomConflictDetected: Boolean,
     onConfigChange: (TouchpadTuningConfig) -> Unit,
     onSwitchToChordedPreset: () -> Unit,
-    onResetDefaults: () -> Unit = { onConfigChange(TouchpadTuningConfig.DEFAULT) }
+    onResetDefaults: () -> Unit = { onConfigChange(TouchpadTuningConfig.DEFAULT) },
+    relativeMouseForced: Boolean = false,
+    onToggleRelativeMouseForced: (Boolean) -> Unit = {}
 ) {
     val composeView = LocalView.current
     val cleanConfig = remember(config) { config.sanitized() }
@@ -247,7 +253,9 @@ fun GestureSettingsSheetContent(
         animationSpec = tween(durationMillis = 180),
         label = "gestureTuningChevron"
     )
-    val tuningSummary = remember(cleanConfig) { formatGestureTuningSummary(cleanConfig) }
+    val tuningSummary = remember(cleanConfig, relativeMouseForced) {
+        formatGestureTuningSummary(cleanConfig, relativeMouseForced)
+    }
 
     Column(
         modifier = Modifier
@@ -276,7 +284,7 @@ fun GestureSettingsSheetContent(
                     color = VelaColors.TextSecondary
                 )
             }
-            if (cleanConfig != TouchpadTuningConfig.DEFAULT) {
+            if (cleanConfig != TouchpadTuningConfig.DEFAULT || relativeMouseForced) {
                 Surface(
                     color = VelaColors.ElevatedSurface,
                     shape = RoundedCornerShape(10.dp),
@@ -640,6 +648,16 @@ fun GestureSettingsSheetContent(
                             checked = cleanConfig.twoFingerBackForwardEnabled,
                             onCheckedChange = { enabled ->
                                 onConfigChange(cleanConfig.copy(twoFingerBackForwardEnabled = enabled))
+                            }
+                        )
+
+                        GestureSwitchRow(
+                            label = "相对鼠标 (FPS) / Relative Mouse",
+                            subtitle = "强制 3D 游戏原生相对位移并隐藏浮层光标（默认关闭自动识别）",
+                            checked = relativeMouseForced,
+                            onCheckedChange = { enabled ->
+                                VelaHaptics.tick(composeView)
+                                onToggleRelativeMouseForced(enabled)
                             }
                         )
                     }

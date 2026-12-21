@@ -26,11 +26,13 @@ use crate::rtc::router::VideoTransportMode;
 /// Default conservative startup bitrates (kbps) by verified transport path class.
 pub const STARTUP_USB_KBPS: u32 = 45_000;
 pub const STARTUP_LAN_KBPS: u32 = 35_000;
-pub const STARTUP_WAN_DEFAULT_KBPS: u32 = 6_000;
-pub const STARTUP_WAN_GOOD_KBPS: u32 = 8_000;
+pub const STARTUP_WAN_DEFAULT_KBPS: u32 = 4_500;
+pub const STARTUP_WAN_GOOD_KBPS: u32 = 5_000;
 pub const STARTUP_RELAY_OR_UNKNOWN_KBPS: u32 = 4_000;
-/// Audio headroom (kbps) reserved on constrained (`<= 8 Mbps`) links alongside FEC overhead.
+/// Default active audio bitrate reserve (kbps, Opus stereo) deducted across the full target range.
 pub const STARTUP_AUDIO_RESERVE_KBPS: u32 = 96;
+/// Upper sanity clamp for externally reported audio bitrate (covers uncompressed 48kHz PCM16 + header overhead).
+pub const MAX_AUDIO_BITRATE_KBPS: u32 = 4_000;
 /// Observed RTT ceiling for promoting WAN direct startup from 6 Mbps to 8 Mbps.
 pub const STARTUP_GOOD_WAN_MAX_RTT: Duration = Duration::from_millis(60);
 /// Observed RTT threshold above which even direct paths start conservatively at 4 Mbps / 30 fps.
@@ -126,7 +128,7 @@ pub struct InitialVideoPolicy {
 ///
 /// - Confirmed `UsbBridge`: `45_000` kbps
 /// - Confirmed `LanDirect`: `35_000` kbps (downgraded to WAN/Relay if observed RTT contradicts LAN)
-/// - `WanDirect`: `6_000` kbps default (up to `8_000` kbps when RTT `<= 60ms`, `4_000` when `>= 120ms`)
+/// - `WanDirect`: `4_500` kbps default (up to `5_000` kbps when RTT `<= 60ms`, `4_000` when `>= 120ms`)
 /// - `Relay` / high RTT / `Unknown`: `4_000` kbps
 pub fn initial_video_policy(
     path: TransportPathKind,
@@ -198,6 +200,7 @@ pub struct UnifiedRateController {
     gcc: GccController,
     rtc_media_action: Option<AbrAction>,
     path_epoch: u64,
+    audio_bitrate_kbps: u32,
 }
 
 impl UnifiedRateController {
@@ -209,7 +212,19 @@ impl UnifiedRateController {
             gcc,
             rtc_media_action: None,
             path_epoch: 0,
+            audio_bitrate_kbps: STARTUP_AUDIO_RESERVE_KBPS,
         }
+    }
+
+    /// Updates the live audio wire bitrate (e.g. `96` kbps for Opus, `1650` kbps for PCM16, or
+    /// `0` kbps when muted) deducted across the full target video bitrate range.
+    pub fn set_audio_bitrate_kbps(&mut self, kbps: u32) {
+        self.audio_bitrate_kbps = kbps.min(MAX_AUDIO_BITRATE_KBPS);
+    }
+
+    /// Returns the currently accounted audio wire bitrate in kbps.
+    pub fn audio_bitrate_kbps(&self) -> u32 {
+        self.audio_bitrate_kbps
     }
 
     pub fn path_epoch(&self) -> u64 {
@@ -424,31 +439,30 @@ impl UnifiedRateController {
             effective_acked_kbps,
             last_acked_packet_sent_at,
         );
-        let action = if fec_ratio > 0.0
+        let audio_reserve = f64::from(self.audio_bitrate_kbps);
+        let fec_coupled = fec_ratio > 0.0
             && (observed_loss_rate > 0.02
                 || self.gcc.bandwidth_usage() == BandwidthUsage::Overusing
                 || effective_acked_kbps.is_some_and(|acked| {
                     ((f64::from(gcc_action.target_bitrate_kbps)) * (1.0 + fec_ratio)).round() as u32
                         > acked
-                })) {
-            let audio_reserve = if gcc_action.target_bitrate_kbps >= 4_000
-                && gcc_action.target_bitrate_kbps <= 8_000
-            {
-                f64::from(STARTUP_AUDIO_RESERVE_KBPS)
-            } else {
-                0.0
-            };
-            let media_kbps = (((f64::from(gcc_action.target_bitrate_kbps)) - audio_reserve)
+                }));
+        let media_kbps = if fec_coupled {
+            (((f64::from(gcc_action.target_bitrate_kbps)) - audio_reserve)
                 .max(f64::from(ABR_MIN_KBPS))
                 / (1.0 + fec_ratio))
                 .round()
-                .max(f64::from(ABR_MIN_KBPS)) as u32;
-            AbrAction {
-                target_bitrate_kbps: media_kbps,
-                target_fps: gcc_action.target_fps,
-            }
+                .max(f64::from(ABR_MIN_KBPS)) as u32
+        } else if audio_reserve > 0.0 {
+            ((f64::from(gcc_action.target_bitrate_kbps)) - audio_reserve)
+                .round()
+                .max(f64::from(ABR_MIN_KBPS)) as u32
         } else {
-            gcc_action
+            gcc_action.target_bitrate_kbps
+        };
+        let action = AbrAction {
+            target_bitrate_kbps: media_kbps.clamp(ABR_MIN_KBPS, self.stream.max_kbps()),
+            target_fps: gcc_action.target_fps,
         };
         self.rtc_media_action = Some(action);
         action
@@ -658,17 +672,17 @@ mod tests {
             caps,
         );
         assert_eq!(tunneled_private.path_kind, TransportPathKind::WanDirect);
-        assert_eq!(tunneled_private.initial_bitrate_kbps, 6_000);
+        assert_eq!(tunneled_private.initial_bitrate_kbps, 4_500);
 
         let good_wan = initial_video_policy(
             TransportPathKind::WanDirect,
             Some(Duration::from_millis(45)),
             caps,
         );
-        assert_eq!(good_wan.initial_bitrate_kbps, 8_000);
+        assert_eq!(good_wan.initial_bitrate_kbps, 5_000);
 
         let default_wan = initial_video_policy(TransportPathKind::WanDirect, None, caps);
-        assert_eq!(default_wan.initial_bitrate_kbps, 6_000);
+        assert_eq!(default_wan.initial_bitrate_kbps, 4_500);
 
         let high_rtt_wan = initial_video_policy(
             TransportPathKind::WanDirect,
@@ -832,5 +846,77 @@ mod tests {
             act.target_bitrate_kbps,
             total_wire
         );
+    }
+
+    #[test]
+    fn audio_bitrate_deducts_cleanly_across_full_target_range_for_muted_opus_and_pcm16() {
+        let t0 = Instant::now();
+        let make_clean_fb = |seq: u32| VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: seq,
+            echo_send_ts_us: seq * 10_000,
+            hold_time_us: 0,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: seq,
+            pli_gop_id: 0,
+            loss_rate_q16: 0,
+            twcc_samples: Vec::new(),
+            nack_entries: Vec::new(),
+        };
+
+        // Default is 96 kbps (Opus).
+        let mut ctrl = UnifiedRateController::new(12_000, 50_000, 60);
+        assert_eq!(ctrl.audio_bitrate_kbps(), STARTUP_AUDIO_RESERVE_KBPS);
+        let act_opus_12m = ctrl.on_rtc_feedback(
+            &make_clean_fb(1),
+            t0,
+            Duration::from_millis(35),
+            12_000,
+            Some(12_000),
+            0.0,
+            0.0,
+        );
+        // Previously audio reserve was ONLY applied in 4..=8 Mbps with FEC > 0; now it applies at 12 Mbps too!
+        assert_eq!(act_opus_12m.target_bitrate_kbps, 12_000 - 96);
+
+        // PCM16 (1650 kbps) deducts across both low (3.8 Mbps) and high (12 Mbps) targets.
+        ctrl.set_audio_bitrate_kbps(1_650);
+        assert_eq!(ctrl.audio_bitrate_kbps(), 1_650);
+        let act_pcm_12m = ctrl.on_rtc_feedback(
+            &make_clean_fb(2),
+            t0 + Duration::from_millis(50),
+            Duration::from_millis(35),
+            12_000,
+            Some(12_000),
+            0.0,
+            0.0,
+        );
+        assert_eq!(act_pcm_12m.target_bitrate_kbps, 12_000 - 1_650);
+
+        let mut low_ctrl = UnifiedRateController::new(3_800, 50_000, 60);
+        low_ctrl.set_audio_bitrate_kbps(1_650);
+        let act_pcm_low = low_ctrl.on_rtc_feedback(
+            &make_clean_fb(1),
+            t0,
+            Duration::from_millis(35),
+            3_800,
+            Some(3_800),
+            0.0,
+            0.0,
+        );
+        assert_eq!(act_pcm_low.target_bitrate_kbps, 3_800 - 1_650);
+
+        // Muted (0 kbps) applies zero deduction.
+        low_ctrl.set_audio_bitrate_kbps(0);
+        let act_muted = low_ctrl.on_rtc_feedback(
+            &make_clean_fb(2),
+            t0 + Duration::from_millis(50),
+            Duration::from_millis(35),
+            3_800,
+            Some(3_800),
+            0.0,
+            0.0,
+        );
+        assert_eq!(act_muted.target_bitrate_kbps, 3_800);
     }
 }

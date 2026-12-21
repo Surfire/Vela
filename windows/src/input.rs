@@ -6,12 +6,16 @@ use crate::keymap::{
     KeyTranslationMode, TranslatedKeyChord, is_extended_vk, pinch_zoom_chord, switch_space_chord,
     translate_key_chord, translate_key_chord_with_mode, vk,
 };
+use crate::windows_mgr::interaction::FocusArbitrator;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use vela_protocol::{FastInputOp, FastInputPacket, InputEvent, MouseButton, ScrollPhase};
+use vela_protocol::{
+    FastInputOp, FastInputPacket, InputEvent, MouseButton, POINTER_DELTA_FLAG_RAW_RELATIVE,
+    ScrollPhase,
+};
 
 /// One low-level Win32 keyboard transition emitted by `KeyboardStateTracker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,6 +382,436 @@ pub fn set_key_translation_mode(mode: KeyTranslationMode) {
 /// Callback invoked after synthetic pointer input resolves a target screen pixel and optional
 /// causal `FastInputPacket.aux` sequence number (`0` for non-fast control events).
 pub type PointerMoveCallback = Arc<dyn Fn(Option<(i32, i32)>, u16) + Send + Sync + 'static>;
+/// Optional callback invoked on `Win32InputWorker` immediately after each input command executes.
+pub type PostSendInputCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Resolved mouse injection mode for `PointerDelta`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerDeltaMode {
+    /// 2D desktop mode: DPI-scaled `f64` sub-pixel accumulation + `MOUSEEVENTF_MOVE |
+    /// MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` (immune to Windows `MouseSpeed=1`).
+    #[default]
+    DesktopAbsolute,
+    /// 3D game / raw-relative mode: pure relative `MOUSEEVENTF_MOVE` (WITHOUT `MOUSEEVENTF_ABSOLUTE`
+    /// or `MOUSEEVENTF_VIRTUALDESK`) with `f64` sub-pixel remainder accumulation and zero clamping.
+    RelativeGame,
+}
+
+impl PointerDeltaMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DesktopAbsolute => "desktop",
+            Self::RelativeGame => "relative",
+        }
+    }
+
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::DesktopAbsolute => 0,
+            Self::RelativeGame => 1,
+        }
+    }
+
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::RelativeGame,
+            _ => Self::DesktopAbsolute,
+        }
+    }
+}
+
+/// Pure classifier deciding whether `PointerDelta` injects in [`PointerDeltaMode::RelativeGame`]
+/// or [`PointerDeltaMode::DesktopAbsolute`].
+#[inline]
+pub fn resolve_pointer_delta_mode(
+    explicit_raw_relative: bool,
+    os_cursor_hidden: bool,
+    cursor_clipped_to_fg: bool,
+) -> PointerDeltaMode {
+    if explicit_raw_relative || os_cursor_hidden || cursor_clipped_to_fg {
+        PointerDeltaMode::RelativeGame
+    } else {
+        PointerDeltaMode::DesktopAbsolute
+    }
+}
+
+/// Returns `true` when Win32 `GetClipCursor` reports a non-empty clip rectangle strictly smaller
+/// than `monitor_bounds` and contained inside `fg_window_rect` (3D game cursor confinement).
+///
+/// Both `clip_rect` and `fg_window_rect` use Win32 `RECT` `(left, top, right, bottom)` edges;
+/// `monitor_bounds` uses `(left, top, width, height)`.
+pub fn is_cursor_clipped_to_foreground_window(
+    clip_rect: (i32, i32, i32, i32),
+    fg_window_rect: (i32, i32, i32, i32),
+    monitor_bounds: (i32, i32, i32, i32),
+) -> bool {
+    let (cl, ct, cr, cb) = clip_rect;
+    let (wl, wt, wr, wb) = fg_window_rect;
+    let (_, _, mw, mh) = monitor_bounds;
+    if mw <= 0 || mh <= 0 {
+        return false;
+    }
+    let clip_w = i64::from(cr) - i64::from(cl);
+    let clip_h = i64::from(cb) - i64::from(ct);
+    let win_w = i64::from(wr) - i64::from(wl);
+    let win_h = i64::from(wb) - i64::from(wt);
+    if clip_w <= 0 || clip_h <= 0 || win_w <= 0 || win_h <= 0 {
+        return false;
+    }
+    let mon_w = i64::from(mw);
+    let mon_h = i64::from(mh);
+    let strictly_smaller_than_monitor =
+        (clip_w < mon_w && clip_h <= mon_h) || (clip_h < mon_h && clip_w <= mon_w);
+    if !strictly_smaller_than_monitor {
+        return false;
+    }
+    // Allow 2px border tolerance for DWM invisible frame / DPI rounding around the foreground window.
+    cl >= wl.saturating_sub(2)
+        && ct >= wt.saturating_sub(2)
+        && cr <= wr.saturating_add(2)
+        && cb <= wb.saturating_add(2)
+}
+
+/// Computes the physical-pixel scale factor for 2D Desktop logical-point `PointerDelta` input
+/// from `DisplayGeometrySnapshot::dpi_percent` (clamped to `[1.0, 4.0]`, defaulting to `1.0`).
+#[inline]
+pub fn desktop_delta_dpi_scale(geometry: Option<&crate::display::DisplayGeometrySnapshot>) -> f64 {
+    let pct = geometry.map(|g| g.dpi_percent).unwrap_or(100);
+    if pct == 0 {
+        1.0
+    } else {
+        (f64::from(pct) / 100.0).clamp(1.0, 4.0)
+    }
+}
+
+/// Sub-pixel `f64` remainder accumulator for pure relative `MOUSEEVENTF_MOVE` injection in 3D games.
+///
+/// Preserves fractional counts across high-frequency updates so slow micro-aim never stalls at `0`
+/// while emitting exact integer `(dx, dy)` counts with zero bounds clamping and zero `GetCursorPos`
+/// readback dependency.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RelativeMouseAccumulator {
+    rem_x: f64,
+    rem_y: f64,
+}
+
+impl RelativeMouseAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+    }
+
+    pub fn remainder(&self) -> (f64, f64) {
+        (self.rem_x, self.rem_y)
+    }
+
+    /// Accumulates `(dx, dy)` in `f64`, emitting truncated integer counts `(ix, iy)` and keeping
+    /// the exact fractional remainder in `(-1.0, 1.0)` for the next sample.
+    pub fn accumulate(&mut self, dx: f64, dy: f64) -> (i32, i32) {
+        let sx = if dx.is_finite() {
+            dx.clamp(-100_000.0, 100_000.0)
+        } else {
+            0.0
+        };
+        let sy = if dy.is_finite() {
+            dy.clamp(-100_000.0, 100_000.0)
+        } else {
+            0.0
+        };
+        let total_x = self.rem_x + sx;
+        let total_y = self.rem_y + sy;
+        let ix = total_x.trunc();
+        let iy = total_y.trunc();
+        self.rem_x = total_x - ix;
+        self.rem_y = total_y - iy;
+        (ix as i32, iy as i32)
+    }
+}
+
+/// Planned Win32 `SendInput` mouse motion emitted by [`plan_pointer_delta_dispatch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlannedMouseMove {
+    /// Sub-pixel accumulation did not cross an integer step yet; skip `SendInput`.
+    None,
+    /// 2D Desktop Mode: `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
+    /// targeting physical desktop pixel `(screen_x, screen_y)`.
+    DesktopAbsolute { screen_x: i32, screen_y: i32 },
+    /// 3D Relative Game Mode: pure `MOUSEEVENTF_MOVE` (NO `ABSOLUTE`, NO `VIRTUALDESK`) with exact
+    /// integer relative counts `(dx, dy)`.
+    RelativeMove { dx: i32, dy: i32 },
+}
+
+/// Single-source-of-truth dual-mode `PointerDelta` planner shared by Windows `SendInput` and
+/// cross-platform unit tests.
+///
+/// - In [`PointerDeltaMode::RelativeGame`]: resets `virtual_cursor`, accumulates `(dx, dy)` in
+///   `relative_acc`, emits `PlannedMouseMove::RelativeMove { dx, dy }` (or `None` when `(0, 0)`),
+///   and returns `target_px = None` so no synthetic `visible = true` cursor echo is emitted.
+/// - In [`PointerDeltaMode::DesktopAbsolute`]: resets `relative_acc`, scales incoming logical
+///   deltas by `desktop_delta_dpi_scale(geometry)`, accumulates in `virtual_cursor`, and emits
+///   `PlannedMouseMove::DesktopAbsolute` when the rounded physical pixel advances.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_pointer_delta_dispatch(
+    dx: f64,
+    dy: f64,
+    explicit_raw_relative: bool,
+    os_cursor_hidden: bool,
+    cursor_clipped_to_fg: bool,
+    live_pos: Option<(i32, i32)>,
+    monitor_bounds: (i32, i32, i32, i32),
+    geometry: Option<&crate::display::DisplayGeometrySnapshot>,
+    virtual_cursor: &mut VirtualCursorState,
+    relative_acc: &mut RelativeMouseAccumulator,
+    now: Instant,
+) -> (PlannedMouseMove, Option<(i32, i32)>, PointerDeltaMode) {
+    let effective_bounds = geometry
+        .map(|g| g.capture_rect_px.to_tuple())
+        .unwrap_or(monitor_bounds);
+    let mode = resolve_pointer_delta_mode(
+        explicit_raw_relative,
+        os_cursor_hidden,
+        cursor_clipped_to_fg,
+    );
+    match mode {
+        PointerDeltaMode::RelativeGame => {
+            virtual_cursor.reset();
+            let (ix, iy) = relative_acc.accumulate(dx, dy);
+            let mv = if ix != 0 || iy != 0 {
+                PlannedMouseMove::RelativeMove { dx: ix, dy: iy }
+            } else {
+                PlannedMouseMove::None
+            };
+            (mv, None, PointerDeltaMode::RelativeGame)
+        }
+        PointerDeltaMode::DesktopAbsolute => {
+            relative_acc.reset();
+            let dpi_scale = desktop_delta_dpi_scale(geometry);
+            let scaled_dx = if dx.is_finite() { dx * dpi_scale } else { 0.0 };
+            let scaled_dy = if dy.is_finite() { dy * dpi_scale } else { 0.0 };
+            let ((nx, ny), should_send) = virtual_cursor.apply_delta_f64(
+                live_pos,
+                scaled_dx,
+                scaled_dy,
+                effective_bounds,
+                now,
+            );
+            let mv = if should_send {
+                PlannedMouseMove::DesktopAbsolute {
+                    screen_x: nx,
+                    screen_y: ny,
+                }
+            } else {
+                PlannedMouseMove::None
+            };
+            (mv, Some((nx, ny)), PointerDeltaMode::DesktopAbsolute)
+        }
+    }
+}
+
+/// Per-thread `desktop_epoch`-keyed input desktop attachment cache eliminating 240Hz
+/// `OpenInputDesktop` / `GetUserObjectInformationW` churn on `Win32InputWorker`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DesktopAttachCache {
+    attached_epoch: Option<u64>,
+    last_attempt: Option<Instant>,
+}
+
+impl DesktopAttachCache {
+    /// Retry cadence when a previous attachment attempt failed.
+    pub const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+    /// Re-verification interval when no `DesktopCoordinator` epoch (`0`) is wired.
+    pub const EPOCH_ZERO_TTL: Duration = Duration::from_millis(1_000);
+
+    pub const fn new() -> Self {
+        Self {
+            attached_epoch: None,
+            last_attempt: None,
+        }
+    }
+
+    /// Returns `true` when the thread is already attached for `current_epoch`.
+    pub fn is_attached_for(&self, current_epoch: u64, now: Instant) -> bool {
+        if current_epoch != 0 {
+            self.attached_epoch == Some(current_epoch)
+        } else {
+            self.attached_epoch == Some(0)
+                && self
+                    .last_attempt
+                    .is_some_and(|t| now.saturating_duration_since(t) < Self::EPOCH_ZERO_TTL)
+        }
+    }
+
+    /// Returns `true` when the thread should call `switch_current_thread_to_input_desktop_result`.
+    pub fn should_attempt(&self, current_epoch: u64, now: Instant) -> bool {
+        if self.is_attached_for(current_epoch, now) {
+            return false;
+        }
+        match self.last_attempt {
+            None => true,
+            Some(prev) => {
+                // Immediately re-attach on epoch transition; throttle retries after a failure.
+                (current_epoch != 0 && self.attached_epoch.is_some())
+                    || (current_epoch == 0 && self.attached_epoch == Some(0))
+                    || now.saturating_duration_since(prev) >= Self::RETRY_INTERVAL
+            }
+        }
+    }
+
+    pub fn record_result(&mut self, current_epoch: u64, succeeded: bool, now: Instant) {
+        self.last_attempt = Some(now);
+        if succeeded {
+            self.attached_epoch = Some(current_epoch);
+        } else {
+            self.attached_epoch = None;
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.attached_epoch = None;
+    }
+}
+
+/// Snapshot of runtime Win32 input telemetry counters for diagnostics and tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputTelemetrySnapshot {
+    pub mode: PointerDeltaMode,
+    pub dpi_pct: u32,
+    pub uipi_drops: u64,
+    pub focus_drops: u64,
+    pub cum_recovered: u64,
+    pub last_send_input_error: u32,
+}
+
+struct InputTelemetryState {
+    mode: AtomicU8,
+    dpi_pct: AtomicU32,
+    uipi_drops: AtomicU64,
+    focus_drops: AtomicU64,
+    cum_recovered: AtomicU64,
+    last_send_input_error: AtomicU32,
+    last_log_at: Mutex<Option<Instant>>,
+}
+
+impl InputTelemetryState {
+    fn new() -> Self {
+        Self {
+            mode: AtomicU8::new(PointerDeltaMode::DesktopAbsolute.as_u8()),
+            dpi_pct: AtomicU32::new(100),
+            uipi_drops: AtomicU64::new(0),
+            focus_drops: AtomicU64::new(0),
+            cum_recovered: AtomicU64::new(0),
+            last_send_input_error: AtomicU32::new(0),
+            last_log_at: Mutex::new(None),
+        }
+    }
+
+    fn snapshot(&self) -> InputTelemetrySnapshot {
+        InputTelemetrySnapshot {
+            mode: PointerDeltaMode::from_u8(self.mode.load(Ordering::Relaxed)),
+            dpi_pct: self.dpi_pct.load(Ordering::Relaxed),
+            uipi_drops: self.uipi_drops.load(Ordering::Relaxed),
+            focus_drops: self.focus_drops.load(Ordering::Relaxed),
+            cum_recovered: self.cum_recovered.load(Ordering::Relaxed),
+            last_send_input_error: self.last_send_input_error.load(Ordering::Relaxed),
+        }
+    }
+
+    fn maybe_log_summary(&self, force: bool) {
+        let now = Instant::now();
+        let should_log = if let Ok(mut last) = self.last_log_at.lock() {
+            let due = match *last {
+                None => true,
+                Some(prev) => now.saturating_duration_since(prev) >= Duration::from_secs(5),
+            };
+            if force || due {
+                *last = Some(now);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_log {
+            let snap = self.snapshot();
+            tracing::info!(
+                "[vela-win-input] mode={} dpi_pct={} uipi_drops={} focus_drops={} cum_recovered={} last_err={}",
+                snap.mode.as_str(),
+                snap.dpi_pct,
+                snap.uipi_drops,
+                snap.focus_drops,
+                snap.cum_recovered,
+                snap.last_send_input_error,
+            );
+        }
+    }
+}
+
+static INPUT_TELEMETRY: OnceLock<InputTelemetryState> = OnceLock::new();
+
+fn input_telemetry() -> &'static InputTelemetryState {
+    INPUT_TELEMETRY.get_or_init(InputTelemetryState::new)
+}
+
+/// Returns a lock-free snapshot of Win32 input diagnostics (`mode`, `dpi_pct`, `uipi_drops`,
+/// `focus_drops`, `cum_recovered`, `last_send_input_error`).
+pub fn input_telemetry_snapshot() -> InputTelemetrySnapshot {
+    input_telemetry().snapshot()
+}
+
+/// Records an active `PointerDeltaMode` & display DPI percentage, logging mode transitions and
+/// rate-limited 5s summaries.
+pub fn record_pointer_delta_telemetry(mode: PointerDeltaMode, dpi_pct: u32) {
+    let tel = input_telemetry();
+    let prev_mode = tel.mode.swap(mode.as_u8(), Ordering::Relaxed);
+    let clean_dpi = if dpi_pct == 0 { 100 } else { dpi_pct };
+    tel.dpi_pct.store(clean_dpi, Ordering::Relaxed);
+    tel.maybe_log_summary(prev_mode != mode.as_u8());
+}
+
+/// Records a `FocusDecision::RequireBorrow` drop and emits rate-limited telemetry.
+pub fn record_input_focus_drop() {
+    let tel = input_telemetry();
+    let total = tel.focus_drops.fetch_add(1, Ordering::Relaxed) + 1;
+    tel.maybe_log_summary(total == 1);
+}
+
+/// Records lost `0x15` `PointerDelta` datagrams recovered via cumulative totals.
+pub fn record_input_cum_recovered(packets: u64) {
+    if packets == 0 {
+        return;
+    }
+    let tel = input_telemetry();
+    let prev = tel.cum_recovered.fetch_add(packets, Ordering::Relaxed);
+    tel.maybe_log_summary(prev == 0);
+}
+
+/// Records a Win32 `SendInput(...) == 0` failure (typically UIPI elevation mismatch or desktop
+/// switch) with its `GetLastError()` code and emits a rate-limited warning.
+pub fn record_send_input_uipi_drop(expected_inputs: usize, win32_err: u32) {
+    let tel = input_telemetry();
+    let total = tel.uipi_drops.fetch_add(1, Ordering::Relaxed) + 1;
+    tel.last_send_input_error
+        .store(win32_err, Ordering::Relaxed);
+    if total == 1 || total == 10 || total.is_multiple_of(128) {
+        let snap = tel.snapshot();
+        tracing::warn!(
+            "[vela-win-input] SendInput returned 0 (expected={}, win32_err={}, mode={}, dpi_pct={}, uipi_drops={}, focus_drops={}, cum_recovered={})",
+            expected_inputs,
+            win32_err,
+            snap.mode.as_str(),
+            snap.dpi_pct,
+            snap.uipi_drops,
+            snap.focus_drops,
+            snap.cum_recovered,
+        );
+    }
+    tel.maybe_log_summary(false);
+}
 
 /// Maximum queued non-coalescible items before bounded backpressure activates on `Win32InputWorker`.
 pub const INPUT_WORKER_MAX_QUEUE_ITEMS: usize = 512;
@@ -410,6 +844,7 @@ enum InputWorkerCmd {
         dx: f64,
         dy: f64,
         aux: u16,
+        raw_relative: bool,
         is_fast: bool,
         monitor_bounds: (i32, i32, i32, i32),
         geometry: Option<Arc<crate::display::DisplayGeometrySnapshot>>,
@@ -435,6 +870,10 @@ enum InputWorkerCmd {
         desktop_epoch: Option<u64>,
     },
     SetPointerMoveCallback(Option<PointerMoveCallback>),
+    SetOsCursorHiddenFlag(Option<Arc<AtomicBool>>),
+    SetRelativeModeFlag(Option<Arc<AtomicBool>>),
+    SetFocusArbitrator(Option<Arc<FocusArbitrator>>),
+    SetPostSendCallback(Option<PostSendInputCallback>),
     ResetVirtualCursor,
     ClipboardText(String),
     ClipboardImage {
@@ -471,6 +910,10 @@ fn is_critical_input_cmd(cmd: &InputWorkerCmd) -> bool {
             | InputWorkerCmd::Shutdown
             | InputWorkerCmd::ResetVirtualCursor
             | InputWorkerCmd::SetPointerMoveCallback(_)
+            | InputWorkerCmd::SetOsCursorHiddenFlag(_)
+            | InputWorkerCmd::SetRelativeModeFlag(_)
+            | InputWorkerCmd::SetFocusArbitrator(_)
+            | InputWorkerCmd::SetPostSendCallback(_)
             | InputWorkerCmd::SetKeyTranslationMode(_)
             | InputWorkerCmd::Input {
                 event: InputEvent::PointerButton { down: false, .. }
@@ -508,6 +951,7 @@ impl BoundedInputQueue {
                 dx: f64::from(dx),
                 dy: f64::from(dy),
                 aux: 0,
+                raw_relative: false,
                 is_fast: false,
                 monitor_bounds,
                 geometry,
@@ -523,6 +967,7 @@ impl BoundedInputQueue {
                     dx: f64::from(pkt.f0),
                     dy: f64::from(pkt.f1),
                     aux: pkt.aux,
+                    raw_relative: (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE) != 0,
                     is_fast: true,
                     monitor_bounds,
                     geometry,
@@ -636,6 +1081,7 @@ impl BoundedInputQueue {
                     dx: tdx,
                     dy: tdy,
                     aux: taux,
+                    raw_relative: traw,
                     is_fast: tfast,
                     monitor_bounds: tb,
                     geometry: tg,
@@ -645,12 +1091,13 @@ impl BoundedInputQueue {
                     dx: ndx,
                     dy: ndy,
                     aux: naux,
+                    raw_relative: nraw,
                     is_fast: nfast,
                     monitor_bounds: nb,
                     geometry: ng,
                     desktop_epoch: ne,
                 },
-            ) if tb == nb && te == ne && same_input_geometry(tg, ng) => {
+            ) if traw == nraw && tb == nb && te == ne && same_input_geometry(tg, ng) => {
                 if ndx.is_finite() {
                     *tdx += *ndx;
                 }
@@ -783,7 +1230,13 @@ impl Win32InputWorker {
             .name("vela-win-input".to_string())
             .spawn(move || {
                 let mut pointer_cb: Option<PointerMoveCallback> = None;
+                let mut os_cursor_hidden_flag: Option<Arc<AtomicBool>> = None;
+                let mut relative_mode_flag: Option<Arc<AtomicBool>> = None;
+                let mut focus_arbitrator: Option<Arc<FocusArbitrator>> = None;
+                let mut post_send_cb: Option<PostSendInputCallback> = None;
                 let mut virtual_cursor = VirtualCursorState::new();
+                let mut relative_acc = RelativeMouseAccumulator::new();
+                let mut last_delta_mode = PointerDeltaMode::DesktopAbsolute;
                 let epoch_matches = |cmd_epoch: Option<u64>| -> bool {
                     match cmd_epoch {
                         None => true,
@@ -807,6 +1260,8 @@ impl Win32InputWorker {
                             guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    #[cfg(windows)]
+                    windows_impl::set_thread_desktop_epoch(epoch_bg.load(Ordering::Acquire));
                     match cmd {
                         InputWorkerCmd::Input {
                             event,
@@ -817,12 +1272,35 @@ impl Win32InputWorker {
                             if !epoch_matches(desktop_epoch) {
                                 continue;
                             }
+                            if matches!(
+                                event,
+                                InputEvent::PointerMove { .. }
+                                    | InputEvent::SemanticTap { .. }
+                                    | InputEvent::ConfirmFocusBorrow { .. }
+                            ) {
+                                relative_acc.reset();
+                                last_delta_mode = PointerDeltaMode::DesktopAbsolute;
+                                if let Some(ref rel_flag) = relative_mode_flag {
+                                    rel_flag.store(false, Ordering::Relaxed);
+                                }
+                                #[cfg(windows)]
+                                windows_impl::set_relative_mode_active_win32(false);
+                            }
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
+                            }
                             let target_px = dispatch_input_event_with_cursor_and_geometry(
                                 &event,
                                 monitor_bounds,
                                 &mut virtual_cursor,
                                 geometry.as_deref(),
                             );
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
+                            }
+                            if let Some(ref cb) = post_send_cb {
+                                cb();
+                            }
                             if let Some(ref cb) = pointer_cb
                                 && target_px.is_some()
                             {
@@ -838,12 +1316,33 @@ impl Win32InputWorker {
                             if !epoch_matches(desktop_epoch) {
                                 continue;
                             }
+                            if matches!(
+                                pkt.op_kind(),
+                                Ok(FastInputOp::PointerMove | FastInputOp::Stylus)
+                            ) {
+                                relative_acc.reset();
+                                last_delta_mode = PointerDeltaMode::DesktopAbsolute;
+                                if let Some(ref rel_flag) = relative_mode_flag {
+                                    rel_flag.store(false, Ordering::Relaxed);
+                                }
+                                #[cfg(windows)]
+                                windows_impl::set_relative_mode_active_win32(false);
+                            }
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
+                            }
                             let target_px = dispatch_fast_input_with_cursor_and_geometry(
                                 &pkt,
                                 monitor_bounds,
                                 &mut virtual_cursor,
                                 geometry.as_deref(),
                             );
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
+                            }
+                            if let Some(ref cb) = post_send_cb {
+                                cb();
+                            }
                             if let Some(ref cb) = pointer_cb
                                 && matches!(
                                     pkt.op_kind(),
@@ -859,6 +1358,7 @@ impl Win32InputWorker {
                             dx,
                             dy,
                             aux,
+                            raw_relative,
                             is_fast,
                             monitor_bounds,
                             geometry,
@@ -867,19 +1367,48 @@ impl Win32InputWorker {
                             if !epoch_matches(desktop_epoch) {
                                 continue;
                             }
-                            let event = InputEvent::PointerDelta {
-                                dx: dx as f32,
-                                dy: dy as f32,
-                            };
-                            let target_px = dispatch_input_event_with_cursor_and_geometry(
-                                &event,
+                            let os_cursor_hidden = os_cursor_hidden_flag
+                                .as_ref()
+                                .map(|f| f.load(Ordering::Relaxed))
+                                .unwrap_or_else(crate::cursor::last_observed_os_cursor_hidden);
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
+                            }
+                            let (target_px, mode) = dispatch_pointer_delta_dual_mode(
+                                dx,
+                                dy,
+                                raw_relative,
+                                os_cursor_hidden,
                                 monitor_bounds,
                                 &mut virtual_cursor,
+                                &mut relative_acc,
                                 geometry.as_deref(),
                             );
-                            if let Some(ref cb) = pointer_cb {
-                                cb(target_px, if is_fast { aux } else { 0 });
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
                             }
+                            if let Some(ref cb) = post_send_cb {
+                                cb();
+                            }
+                            let is_relative = mode == PointerDeltaMode::RelativeGame;
+                            if let Some(ref rel_flag) = relative_mode_flag {
+                                rel_flag.store(is_relative, Ordering::Relaxed);
+                            }
+                            let dpi_pct = geometry.as_deref().map(|g| g.dpi_percent).unwrap_or(100);
+                            record_pointer_delta_telemetry(mode, dpi_pct);
+                            let seq = if is_fast { aux } else { 0 };
+                            if !is_relative {
+                                if let Some(ref cb) = pointer_cb {
+                                    cb(target_px, seq);
+                                }
+                            } else if last_delta_mode != PointerDeltaMode::RelativeGame
+                                && let Some(ref cb) = pointer_cb
+                            {
+                                // Single hide wakeup on desktop -> relative transition; zero echo
+                                // spam while remaining in Relative Game Mode.
+                                cb(None, seq);
+                            }
+                            last_delta_mode = mode;
                         }
                         InputWorkerCmd::CoalescedScroll {
                             x_norm,
@@ -902,18 +1431,44 @@ impl Win32InputWorker {
                                 dy: dy as f32,
                                 phase: ScrollPhase::Changed,
                             };
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
+                            }
                             let _ = dispatch_input_event_with_cursor_and_geometry(
                                 &event,
                                 monitor_bounds,
                                 &mut virtual_cursor,
                                 geometry.as_deref(),
                             );
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
+                            }
+                            if let Some(ref cb) = post_send_cb {
+                                cb();
+                            }
                         }
                         InputWorkerCmd::SetPointerMoveCallback(cb) => {
                             pointer_cb = cb;
                         }
+                        InputWorkerCmd::SetOsCursorHiddenFlag(flag) => {
+                            os_cursor_hidden_flag = flag;
+                        }
+                        InputWorkerCmd::SetRelativeModeFlag(flag) => {
+                            relative_mode_flag = flag;
+                        }
+                        InputWorkerCmd::SetFocusArbitrator(arb) => {
+                            focus_arbitrator = arb;
+                        }
+                        InputWorkerCmd::SetPostSendCallback(cb) => {
+                            post_send_cb = cb;
+                        }
                         InputWorkerCmd::ResetVirtualCursor => {
                             virtual_cursor.reset();
+                            relative_acc.reset();
+                            last_delta_mode = PointerDeltaMode::DesktopAbsolute;
+                            if let Some(ref rel_flag) = relative_mode_flag {
+                                rel_flag.store(false, Ordering::Relaxed);
+                            }
                             reset_global_virtual_cursor();
                         }
                         InputWorkerCmd::SwitchSpace {
@@ -923,7 +1478,16 @@ impl Win32InputWorker {
                             if !epoch_matches(desktop_epoch) {
                                 continue;
                             }
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
+                            }
                             dispatch_switch_space(direction);
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
+                            }
+                            if let Some(ref cb) = post_send_cb {
+                                cb();
+                            }
                         }
                         InputWorkerCmd::PinchZoom {
                             scale_delta,
@@ -932,7 +1496,16 @@ impl Win32InputWorker {
                             if !epoch_matches(desktop_epoch) {
                                 continue;
                             }
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
+                            }
                             dispatch_pinch_zoom(scale_delta);
+                            if let Some(ref arb) = focus_arbitrator {
+                                arb.record_remote_send_complete_now();
+                            }
+                            if let Some(ref cb) = post_send_cb {
+                                cb();
+                            }
                         }
                         InputWorkerCmd::ClipboardText(text) => {
                             if let Err(err) =
@@ -958,6 +1531,10 @@ impl Win32InputWorker {
                     }
                 }
                 virtual_cursor.reset();
+                relative_acc.reset();
+                if let Some(ref rel_flag) = relative_mode_flag {
+                    rel_flag.store(false, Ordering::Relaxed);
+                }
                 reset_global_virtual_cursor();
                 release_all_held_keys();
             })
@@ -992,6 +1569,32 @@ impl Win32InputWorker {
     /// Registers a callback fired immediately after synthetic pointer motion is resolved/sent.
     pub fn set_pointer_move_callback(&self, cb: Option<PointerMoveCallback>) {
         self.enqueue(InputWorkerCmd::SetPointerMoveCallback(cb));
+    }
+
+    /// Wires `CursorTrackerController::os_cursor_hidden_flag()` into the input worker so hidden OS
+    /// cursors (`CURSOR_SHOWING == 0`) automatically switch `PointerDelta` into Relative Game Mode.
+    pub fn set_os_cursor_hidden_flag(&self, flag: Option<Arc<AtomicBool>>) {
+        self.enqueue(InputWorkerCmd::SetOsCursorHiddenFlag(flag));
+    }
+
+    /// Wires `CursorTrackerController::relative_mode_flag()` into the input worker so cursor
+    /// tracking suppresses synthetic `visible = true` echoes while Relative Game Mode is active.
+    pub fn set_relative_mode_flag(&self, flag: Option<Arc<AtomicBool>>) {
+        self.enqueue(InputWorkerCmd::SetRelativeModeFlag(flag));
+    }
+
+    /// Wires a shared [`FocusArbitrator`] into the input worker so `record_remote_send_complete_now()`
+    /// stamps `last_remote_tick_ms` immediately before and after every `SendInput` dispatch on the
+    /// worker thread without re-sampling `GetLastInputInfo()` against queued/concurrent synthetic
+    /// events (ingress already latches true local physical HID before enqueueing).
+    pub fn set_focus_arbitrator(&self, arbitrator: Option<Arc<FocusArbitrator>>) {
+        self.enqueue(InputWorkerCmd::SetFocusArbitrator(arbitrator));
+    }
+
+    /// Registers an optional hook invoked on the worker thread immediately after each input
+    /// command finishes executing (useful for custom post-send telemetry or deterministic tests).
+    pub fn set_post_send_callback(&self, cb: Option<PostSendInputCallback>) {
+        self.enqueue(InputWorkerCmd::SetPostSendCallback(cb));
     }
 
     /// Clears the cached floating-point virtual cursor position (e.g. on display switch or session stop).
@@ -1334,6 +1937,19 @@ impl VirtualCursorState {
         monitor_bounds: (i32, i32, i32, i32),
         now: Instant,
     ) -> ((i32, i32), bool) {
+        self.apply_delta_f64(live_pos, f64::from(dx), f64::from(dy), monitor_bounds, now)
+    }
+
+    /// High-precision `f64` relative trackpad delta accumulator inside `monitor_bounds`.
+    /// Returns `(target_screen_px, should_send_input)`.
+    pub fn apply_delta_f64(
+        &mut self,
+        live_pos: Option<(i32, i32)>,
+        dx: f64,
+        dy: f64,
+        monitor_bounds: (i32, i32, i32, i32),
+        now: Instant,
+    ) -> ((i32, i32), bool) {
         let synthetic_fresh = self.is_synthetic_fresh(monitor_bounds, now);
         let live_inside = live_pos.is_some_and(|p| is_point_in_monitor(p, monitor_bounds));
         let prev_sent_px = if synthetic_fresh {
@@ -1344,12 +1960,12 @@ impl VirtualCursorState {
         let (base_x, base_y) = self.resolve_effective_point(live_pos, monitor_bounds, now);
 
         let step_x = if dx.is_finite() {
-            f64::from(dx.clamp(-100_000.0, 100_000.0))
+            dx.clamp(-100_000.0, 100_000.0)
         } else {
             0.0
         };
         let step_y = if dy.is_finite() {
-            f64::from(dy.clamp(-100_000.0, 100_000.0))
+            dy.clamp(-100_000.0, 100_000.0)
         } else {
             0.0
         };
@@ -1968,6 +2584,50 @@ pub fn dispatch_input_event_with_cursor(
     dispatch_input_event_with_cursor_and_geometry(event, monitor_bounds, virtual_cursor, None)
 }
 
+/// Dispatches a `PointerDelta` using dual-mode resolution (`RelativeGame` pure `MOUSEEVENTF_MOVE`
+/// vs `DesktopAbsolute` DPI-scaled `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`).
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_pointer_delta_dual_mode(
+    dx: f64,
+    dy: f64,
+    explicit_raw_relative: bool,
+    os_cursor_hidden: bool,
+    monitor_bounds: (i32, i32, i32, i32),
+    virtual_cursor: &mut VirtualCursorState,
+    relative_acc: &mut RelativeMouseAccumulator,
+    geometry: Option<&crate::display::DisplayGeometrySnapshot>,
+) -> (Option<(i32, i32)>, PointerDeltaMode) {
+    #[cfg(windows)]
+    {
+        let _ = (virtual_cursor, relative_acc);
+        windows_impl::dispatch_pointer_delta_win32(
+            dx,
+            dy,
+            explicit_raw_relative,
+            os_cursor_hidden,
+            monitor_bounds,
+            geometry,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let (_, target_px, mode) = plan_pointer_delta_dispatch(
+            dx,
+            dy,
+            explicit_raw_relative,
+            os_cursor_hidden,
+            false,
+            None,
+            monitor_bounds,
+            geometry,
+            virtual_cursor,
+            relative_acc,
+            Instant::now(),
+        );
+        (target_px, mode)
+    }
+}
+
 /// Dispatches one Vela `InputEvent` using both `virtual_cursor` and an optional immutable
 /// [`crate::display::DisplayGeometrySnapshot`], returning the resolved target pixel coordinate.
 pub fn dispatch_input_event_with_cursor_and_geometry(
@@ -1999,7 +2659,14 @@ pub fn dispatch_input_event_with_cursor_and_geometry(
                 Some(virtual_cursor.sync_absolute(ax, ay, effective_bounds, now))
             }
             InputEvent::PointerDelta { dx, dy } => {
-                let (pt, _) = virtual_cursor.apply_delta(None, *dx, *dy, effective_bounds, now);
+                let dpi_scale = desktop_delta_dpi_scale(geometry);
+                let (pt, _) = virtual_cursor.apply_delta_f64(
+                    None,
+                    f64::from(*dx) * dpi_scale,
+                    f64::from(*dy) * dpi_scale,
+                    effective_bounds,
+                    now,
+                );
                 Some(pt)
             }
             InputEvent::PointerButton {
@@ -2075,15 +2742,22 @@ pub fn dispatch_fast_input_with_cursor_and_geometry(
             virtual_cursor,
             geometry,
         ),
-        FastInputOp::PointerDelta => dispatch_input_event_with_cursor_and_geometry(
-            &InputEvent::PointerDelta {
-                dx: pkt.f0,
-                dy: pkt.f1,
-            },
-            monitor_bounds,
-            virtual_cursor,
-            geometry,
-        ),
+        FastInputOp::PointerDelta => {
+            let raw_relative = (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE) != 0;
+            let os_cursor_hidden = crate::cursor::last_observed_os_cursor_hidden();
+            let mut local_rel = RelativeMouseAccumulator::new();
+            let (target_px, _) = dispatch_pointer_delta_dual_mode(
+                f64::from(pkt.f0),
+                f64::from(pkt.f1),
+                raw_relative,
+                os_cursor_hidden,
+                monitor_bounds,
+                virtual_cursor,
+                &mut local_rel,
+                geometry,
+            );
+            target_px
+        }
         FastInputOp::Scroll => {
             let _ = dispatch_input_event_with_cursor_and_geometry(
                 &InputEvent::Scroll {
@@ -2178,19 +2852,25 @@ pub fn translate_input_key(mac_keycode: u16, modifiers: u32) -> Option<Translate
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        HeldPointerStateTracker, KeyAction, KeyboardStateTracker, PointerReleaseAction,
+        DesktopAttachCache, HeldPointerStateTracker, KeyAction, KeyboardStateTracker,
+        PlannedMouseMove, PointerDeltaMode, PointerReleaseAction, RelativeMouseAccumulator,
         TerminalPasteShortcut, TextCommitPlan, UnlockCharPlan, UnlockInjectionOp,
         VirtualCursorState, apply_clamped_delta_in_monitor, encode_unicode_units,
-        is_point_in_monitor, map_norm_to_virtual_desktop, map_screen_px_to_virtual_desktop,
-        map_stylus_to_pen_params, map_stylus_to_pen_params_with_geometry, norm_to_abs_f64,
-        plan_text_commit, run_winlogon_unlock_sequence, should_restore_clipboard_seq,
+        is_cursor_clipped_to_foreground_window, is_point_in_monitor, map_norm_to_virtual_desktop,
+        map_screen_px_to_virtual_desktop, map_stylus_to_pen_params,
+        map_stylus_to_pen_params_with_geometry, norm_to_abs_f64, plan_pointer_delta_dispatch,
+        plan_text_commit, record_send_input_uipi_drop, run_winlogon_unlock_sequence,
+        should_restore_clipboard_seq,
     };
     use crate::keymap::{TranslatedKeyChord, is_extended_vk, vk};
-    use std::sync::atomic::AtomicBool;
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use vela_protocol::{FastInputPacket, InputEvent, MouseButton};
-    use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, POINT};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, GlobalFree, HANDLE, HGLOBAL, POINT, RECT,
+    };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
         GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -2222,10 +2902,10 @@ mod windows_impl {
         POINTER_INFO, POINTER_PEN_INFO,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
-        PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE,
-        PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+        GetWindowThreadProcessId, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED,
+        PEN_FLAG_NONE, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
     use windows_core::{PCWSTR, PWSTR};
 
@@ -2253,15 +2933,42 @@ mod windows_impl {
     }
 
     static VIRTUAL_CURSOR_STATE: OnceLock<Mutex<VirtualCursorState>> = OnceLock::new();
+    static RELATIVE_MOUSE_ACC: OnceLock<Mutex<RelativeMouseAccumulator>> = OnceLock::new();
+    static RELATIVE_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        static THREAD_DESKTOP_CACHE: RefCell<DesktopAttachCache> = const { RefCell::new(DesktopAttachCache::new()) };
+        static THREAD_DESKTOP_EPOCH: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub fn set_thread_desktop_epoch(epoch: u64) {
+        THREAD_DESKTOP_EPOCH.with(|cell| cell.set(epoch));
+    }
+
+    fn invalidate_thread_desktop_cache() {
+        THREAD_DESKTOP_CACHE.with(|cache| cache.borrow_mut().invalidate());
+    }
+
+    pub fn set_relative_mode_active_win32(active: bool) {
+        RELATIVE_MODE_ACTIVE.store(active, Ordering::Relaxed);
+    }
 
     fn virtual_cursor_state() -> &'static Mutex<VirtualCursorState> {
         VIRTUAL_CURSOR_STATE.get_or_init(|| Mutex::new(VirtualCursorState::new()))
+    }
+
+    fn relative_mouse_acc() -> &'static Mutex<RelativeMouseAccumulator> {
+        RELATIVE_MOUSE_ACC.get_or_init(|| Mutex::new(RelativeMouseAccumulator::new()))
     }
 
     pub fn reset_virtual_cursor_win32() {
         if let Ok(mut vc) = virtual_cursor_state().lock() {
             vc.reset();
         }
+        if let Ok(mut acc) = relative_mouse_acc().lock() {
+            acc.reset();
+        }
+        RELATIVE_MODE_ACTIVE.store(false, Ordering::Relaxed);
     }
 
     fn send_key_actions(actions: &[KeyAction]) {
@@ -2368,19 +3075,59 @@ mod windows_impl {
     }
 
     fn ensure_input_desktop_if_system() -> bool {
-        if crate::service::is_running_as_system() {
-            match crate::lock_screen::switch_current_thread_to_input_desktop_result() {
-                Ok(_) => true,
-                Err(err) => {
-                    tracing::warn!(
-                        "Refusing Win32 input injection after desktop switch failure: {err}"
-                    );
-                    false
-                }
-            }
-        } else {
-            true
+        if !crate::service::is_running_as_system() {
+            return true;
         }
+        let epoch = THREAD_DESKTOP_EPOCH.with(Cell::get);
+        let now = Instant::now();
+        let (already_attached, should_attempt) = THREAD_DESKTOP_CACHE.with(|cache| {
+            let c = cache.borrow();
+            (c.is_attached_for(epoch, now), c.should_attempt(epoch, now))
+        });
+        if already_attached {
+            return true;
+        }
+        if !should_attempt {
+            return false;
+        }
+        match crate::lock_screen::switch_current_thread_to_input_desktop_result() {
+            Ok(_) => {
+                THREAD_DESKTOP_CACHE
+                    .with(|cache| cache.borrow_mut().record_result(epoch, true, now));
+                true
+            }
+            Err(err) => {
+                THREAD_DESKTOP_CACHE
+                    .with(|cache| cache.borrow_mut().record_result(epoch, false, now));
+                tracing::warn!(
+                    "Refusing Win32 input injection after desktop switch failure: {err}"
+                );
+                false
+            }
+        }
+    }
+
+    fn query_cursor_clipped_to_fg_win32(monitor_bounds: (i32, i32, i32, i32)) -> bool {
+        if !ensure_input_desktop_if_system() {
+            return false;
+        }
+        let mut clip = RECT::default();
+        if unsafe { GetClipCursor(&mut clip) }.is_err() {
+            return false;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut fg_rect = RECT::default();
+        if unsafe { GetWindowRect(fg, &mut fg_rect) }.is_err() {
+            return false;
+        }
+        is_cursor_clipped_to_foreground_window(
+            (clip.left, clip.top, clip.right, clip.bottom),
+            (fg_rect.left, fg_rect.top, fg_rect.right, fg_rect.bottom),
+            monitor_bounds,
+        )
     }
 
     pub fn current_cursor_pos() -> Option<(i32, i32)> {
@@ -2402,9 +3149,93 @@ mod windows_impl {
         if !ensure_input_desktop_if_system() {
             return;
         }
-        unsafe {
-            let _ = SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            let err_code = unsafe { GetLastError().0 };
+            invalidate_thread_desktop_cache();
+            record_send_input_uipi_drop(inputs.len(), err_code);
         }
+    }
+
+    pub fn dispatch_pointer_delta_win32(
+        dx: f64,
+        dy: f64,
+        explicit_raw_relative: bool,
+        os_cursor_hidden: bool,
+        monitor_bounds: (i32, i32, i32, i32),
+        geometry: Option<&crate::display::DisplayGeometrySnapshot>,
+    ) -> (Option<(i32, i32)>, PointerDeltaMode) {
+        let now = Instant::now();
+        let effective_bounds = geometry
+            .map(|g| g.capture_rect_px.to_tuple())
+            .unwrap_or(monitor_bounds);
+        let clipped_to_fg = if explicit_raw_relative || os_cursor_hidden {
+            false
+        } else {
+            query_cursor_clipped_to_fg_win32(effective_bounds)
+        };
+        let is_relative_preview = explicit_raw_relative || os_cursor_hidden || clipped_to_fg;
+        // Bypass GetCursorPos() completely in Relative Game Mode.
+        let live_pos = if is_relative_preview {
+            None
+        } else {
+            current_cursor_pos()
+        };
+        let (planned, target_px, mode) =
+            match (virtual_cursor_state().lock(), relative_mouse_acc().lock()) {
+                (Ok(mut vc), Ok(mut acc)) => plan_pointer_delta_dispatch(
+                    dx,
+                    dy,
+                    explicit_raw_relative,
+                    os_cursor_hidden,
+                    clipped_to_fg,
+                    live_pos,
+                    monitor_bounds,
+                    geometry,
+                    &mut vc,
+                    &mut acc,
+                    now,
+                ),
+                _ => {
+                    let mut tmp_vc = VirtualCursorState::new();
+                    let mut tmp_acc = RelativeMouseAccumulator::new();
+                    plan_pointer_delta_dispatch(
+                        dx,
+                        dy,
+                        explicit_raw_relative,
+                        os_cursor_hidden,
+                        clipped_to_fg,
+                        live_pos,
+                        monitor_bounds,
+                        geometry,
+                        &mut tmp_vc,
+                        &mut tmp_acc,
+                        now,
+                    )
+                }
+            };
+        RELATIVE_MODE_ACTIVE.store(mode == PointerDeltaMode::RelativeGame, Ordering::Relaxed);
+        match planned {
+            PlannedMouseMove::RelativeMove { dx: ix, dy: iy } => {
+                send_inputs(&[mouse_input(ix, iy, 0, MOUSEEVENTF_MOVE)]);
+            }
+            PlannedMouseMove::DesktopAbsolute { screen_x, screen_y } => {
+                let (vx, vy) = match geometry {
+                    Some(g) => g.screen_px_to_virtual_desktop(screen_x, screen_y),
+                    None => {
+                        map_screen_px_to_virtual_desktop(screen_x, screen_y, virtual_desktop_rect())
+                    }
+                };
+                send_inputs(&[mouse_input(
+                    vx,
+                    vy,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                )]);
+            }
+            PlannedMouseMove::None => {}
+        }
+        (target_px, mode)
     }
 
     fn mouse_input(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -3077,26 +3908,16 @@ mod windows_impl {
                 Some(px)
             }
             InputEvent::PointerDelta { dx, dy } => {
-                let cur = current_cursor_pos();
-                let ((nx, ny), should_send) = virtual_cursor_state()
-                    .lock()
-                    .ok()
-                    .map(|mut vc| vc.apply_delta(cur, *dx, *dy, effective_bounds, now))
-                    .unwrap_or_else(|| {
-                        let inside = cur.is_some_and(|p| is_point_in_monitor(p, effective_bounds));
-                        let pt = apply_clamped_delta_in_monitor(cur, *dx, *dy, effective_bounds);
-                        (pt, !inside || cur != Some(pt))
-                    });
-                if should_send {
-                    let (vx, vy) = map_px(nx, ny);
-                    send_inputs(&[mouse_input(
-                        vx,
-                        vy,
-                        0,
-                        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    )]);
-                }
-                Some((nx, ny))
+                let os_cursor_hidden = crate::cursor::last_observed_os_cursor_hidden();
+                let (target_px, _) = dispatch_pointer_delta_win32(
+                    f64::from(*dx),
+                    f64::from(*dy),
+                    false,
+                    os_cursor_hidden,
+                    monitor_bounds,
+                    geometry,
+                );
+                target_px
             }
             InputEvent::PointerButton {
                 x_norm,
@@ -3120,7 +3941,7 @@ mod windows_impl {
                         0,
                         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     ));
-                } else {
+                } else if !RELATIVE_MODE_ACTIVE.load(Ordering::Relaxed) {
                     let cur = current_cursor_pos();
                     let live_in_bounds =
                         cur.is_some_and(|p| is_point_in_monitor(p, effective_bounds));
@@ -4277,5 +5098,329 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, InputWorkerCmd::ReleaseAllKeys))
         );
+    }
+
+    #[test]
+    fn relative_game_mode_emits_pure_relative_move_with_f64_remainder_and_zero_center_warp_runaway()
+    {
+        // Corner 200% VDD monitor (3840, 2160, 2600, 1200) matching SURFIRE-SERVER GTA forensics.
+        let vdd_bounds = (3840, 2160, 2600, 1200);
+        let center = (3840 + 1300, 2160 + 600);
+        let t0 = Instant::now();
+        let mut vc = VirtualCursorState::new();
+        let mut acc = RelativeMouseAccumulator::new();
+
+        // Prime desktop virtual cursor first, then enter 3D game where game calls SetCursorPos(center)
+        // every frame AND hides/clips cursor.
+        vc.sync_absolute(f64::from(center.0), f64::from(center.1), vdd_bounds, t0);
+
+        // 100 consecutive sub-pixel pans of (+1.35, -0.65) while game warps live_pos back to center!
+        let mut total_dx: i32 = 0;
+        let mut total_dy: i32 = 0;
+        for step in 0..100u64 {
+            let (planned, target_px, mode) = plan_pointer_delta_dispatch(
+                1.35,
+                -0.65,
+                false,
+                true, // OS cursor hidden (CURSOR_SHOWING == 0)
+                false,
+                Some(center), // game keeps warping cursor back to center every 8ms!
+                vdd_bounds,
+                None,
+                &mut vc,
+                &mut acc,
+                t0 + Duration::from_millis(step * 8),
+            );
+            assert_eq!(mode, PointerDeltaMode::RelativeGame);
+            assert!(
+                target_px.is_none(),
+                "RelativeGame must never emit synthetic visible=true cursor echo"
+            );
+            assert!(
+                vc.cached_pos().is_none(),
+                "RelativeGame must bypass and clear VirtualCursorState"
+            );
+            match planned {
+                PlannedMouseMove::RelativeMove { dx, dy } => {
+                    // Constant bounded counts (1..=2, -1..=0) — ZERO quadratic SetCursorPos runaway!
+                    assert!((1..=2).contains(&dx), "unexpected runaway dx={dx}");
+                    assert!((-1..=0).contains(&dy), "unexpected runaway dy={dy}");
+                    total_dx += dx;
+                    total_dy += dy;
+                }
+                PlannedMouseMove::DesktopAbsolute { .. } => {
+                    panic!("RelativeGame must NEVER emit MOUSEEVENTF_ABSOLUTE");
+                }
+                PlannedMouseMove::None => {}
+            }
+        }
+        // 100 * 1.35 = 135.0, 100 * -0.65 = -65.0 — exact sub-pixel conservation!
+        assert_eq!(total_dx, 135);
+        assert_eq!(total_dy, -65);
+        assert!(acc.remainder().0.abs() < 1e-9);
+        assert!(acc.remainder().1.abs() < 1e-9);
+
+        // Also verify cursor-confinement detector matches borderless 2134x1200 game on 2600x1200 VDD.
+        let vodka_win = (3840, 2160, 3840 + 2134, 2160 + 1200);
+        assert!(is_cursor_clipped_to_foreground_window(
+            vodka_win, vodka_win, vdd_bounds
+        ));
+        assert!(is_cursor_clipped_to_foreground_window(
+            (4900, 2760, 4901, 2761),
+            vodka_win,
+            vdd_bounds
+        ));
+        // Unclipped full virtual desktop (0,0)-(6440,3360) must NOT trigger relative mode.
+        assert!(!is_cursor_clipped_to_foreground_window(
+            (0, 0, 6440, 3360),
+            (0, 0, 6440, 3360),
+            vdd_bounds
+        ));
+        // Full single-monitor clip equal to monitor_bounds must NOT trigger relative mode.
+        assert!(!is_cursor_clipped_to_foreground_window(
+            (3840, 2160, 3840 + 2600, 2160 + 1200),
+            (3840, 2160, 3840 + 2600, 2160 + 1200),
+            vdd_bounds
+        ));
+    }
+
+    #[test]
+    fn desktop_2d_pointer_delta_scales_by_dpi_percent_with_f64_subpixel_remainder() {
+        use crate::display::{ContentViewportPx, DisplayGeometrySnapshot, DisplayRectPx};
+
+        let vdd_rect = DisplayRectPx::new(3840, 2160, 2600, 1200);
+        let geom = DisplayGeometrySnapshot {
+            epoch: 1,
+            stable_device_id: "dev:vdd".into(),
+            device_name: r"\\.\DISPLAY5".into(),
+            display_id: "disp5".into(),
+            desktop_epoch: 1,
+            monitor_rect_px: vdd_rect,
+            work_area_px: vdd_rect,
+            virtual_desktop_rect_px: DisplayRectPx::new(0, 0, 6440, 3360),
+            dpi_x: 192,
+            dpi_y: 192,
+            dpi_percent: 200,
+            rotation: 0,
+            capture_rect_px: vdd_rect,
+            encoded_size: (1600, 738),
+            content_viewport: ContentViewportPx::full(1600, 738),
+            is_primary: false,
+            is_virtual: true,
+        };
+        assert_eq!(desktop_delta_dpi_scale(Some(&geom)), 2.0);
+        assert_eq!(desktop_delta_dpi_scale(None), 1.0);
+
+        let t0 = Instant::now();
+        let mut vc = VirtualCursorState::new();
+        let mut acc = RelativeMouseAccumulator::new();
+        let start = (3840 + 100, 2160 + 100);
+
+        // Two logical steps of (+10.25, +0.25) @ 200% DPI -> (+20.5, +0.5) each = (+41, +1) physical px!
+        let (mv1, px1, mode1) = plan_pointer_delta_dispatch(
+            10.25,
+            0.25,
+            false,
+            false,
+            false,
+            Some(start),
+            vdd_rect.to_tuple(),
+            Some(&geom),
+            &mut vc,
+            &mut acc,
+            t0,
+        );
+        assert_eq!(mode1, PointerDeltaMode::DesktopAbsolute);
+        assert_eq!(px1, Some((3840 + 121, 2160 + 101)));
+        assert_eq!(
+            mv1,
+            PlannedMouseMove::DesktopAbsolute {
+                screen_x: 3840 + 121,
+                screen_y: 2160 + 101,
+            }
+        );
+
+        let (mv2, px2, mode2) = plan_pointer_delta_dispatch(
+            10.25,
+            0.25,
+            false,
+            false,
+            false,
+            Some(start),
+            vdd_rect.to_tuple(),
+            Some(&geom),
+            &mut vc,
+            &mut acc,
+            t0 + Duration::from_millis(8),
+        );
+        assert_eq!(mode2, PointerDeltaMode::DesktopAbsolute);
+        assert_eq!(px2, Some((3840 + 141, 2160 + 101)));
+        assert_eq!(
+            mv2,
+            PlannedMouseMove::DesktopAbsolute {
+                screen_x: 3840 + 141,
+                screen_y: 2160 + 101,
+            }
+        );
+
+        // Explicit RAW_RELATIVE (flags & 0x01) switches to RelativeGame without DPI scaling
+        // and resets VirtualCursorState cleanly.
+        let (mv_rel, px_rel, mode_rel) = plan_pointer_delta_dispatch(
+            10.0,
+            -5.0,
+            true,
+            false,
+            false,
+            Some((3840 + 141, 2160 + 101)),
+            vdd_rect.to_tuple(),
+            Some(&geom),
+            &mut vc,
+            &mut acc,
+            t0 + Duration::from_millis(16),
+        );
+        assert_eq!(mode_rel, PointerDeltaMode::RelativeGame);
+        assert!(px_rel.is_none());
+        assert_eq!(mv_rel, PlannedMouseMove::RelativeMove { dx: 10, dy: -5 });
+    }
+
+    #[test]
+    fn bounded_queue_separates_raw_relative_and_desktop_coalesced_deltas() {
+        let mut q = BoundedInputQueue::new(32);
+        let bounds = (0, 0, 1920, 1080);
+        let desktop_pkt = FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: 0,
+            aux: 1,
+            f0: 3.0,
+            f1: 4.0,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        let raw_pkt = FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: POINTER_DELTA_FLAG_RAW_RELATIVE,
+            aux: 2,
+            f0: 5.0,
+            f1: -2.0,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        assert!(q.push(InputWorkerCmd::FastInput {
+            pkt: desktop_pkt,
+            monitor_bounds: bounds,
+            geometry: None,
+            desktop_epoch: Some(1),
+        }));
+        assert!(q.push(InputWorkerCmd::FastInput {
+            pkt: raw_pkt,
+            monitor_bounds: bounds,
+            geometry: None,
+            desktop_epoch: Some(1),
+        }));
+        assert_eq!(
+            q.stats.depth, 2,
+            "desktop and raw-relative PointerDelta packets must never coalesce across mode boundary"
+        );
+    }
+
+    #[test]
+    fn desktop_attach_cache_avoids_per_input_churn_and_reattaches_on_epoch_or_invalidation() {
+        let t0 = Instant::now();
+        let mut cache = DesktopAttachCache::new();
+        assert!(cache.should_attempt(1, t0));
+        cache.record_result(1, true, t0);
+        // Same epoch: zero redundant OpenInputDesktop calls across 240Hz input!
+        assert!(cache.is_attached_for(1, t0 + Duration::from_millis(4)));
+        assert!(!cache.should_attempt(1, t0 + Duration::from_secs(60)));
+        // Desktop epoch transition (e.g. lock/UAC): re-attaches immediately!
+        assert!(!cache.is_attached_for(2, t0 + Duration::from_secs(60)));
+        assert!(cache.should_attempt(2, t0 + Duration::from_secs(60)));
+        cache.record_result(2, true, t0 + Duration::from_secs(60));
+        assert!(cache.is_attached_for(2, t0 + Duration::from_secs(61)));
+        // Invalidation after SendInput==0 forces retry once retry interval elapses.
+        cache.invalidate();
+        assert!(!cache.is_attached_for(2, t0 + Duration::from_secs(61)));
+        assert!(cache.should_attempt(2, t0 + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn win32_input_worker_stamps_focus_arbitrator_and_suppresses_relative_cursor_echo() {
+        let worker = Win32InputWorker::spawn();
+        let arb = Arc::new(FocusArbitrator::new());
+        let os_hidden = Arc::new(AtomicBool::new(false));
+        let rel_flag = Arc::new(AtomicBool::new(false));
+        let (ptr_tx, ptr_rx) = mpsc::channel();
+        let (post_tx, post_rx) = mpsc::channel();
+
+        worker.set_focus_arbitrator(Some(Arc::clone(&arb)));
+        worker.set_os_cursor_hidden_flag(Some(Arc::clone(&os_hidden)));
+        worker.set_relative_mode_flag(Some(Arc::clone(&rel_flag)));
+        worker.set_pointer_move_callback(Some(Arc::new(move |pt, seq| {
+            let _ = ptr_tx.send((pt, seq));
+        })));
+        worker.set_post_send_callback(Some(Arc::new(move || {
+            let _ = post_tx.send(crate::windows_mgr::interaction::current_tick_ms());
+        })));
+
+        // Desktop delta emits Some(pt) and sets relative_mode = false.
+        let desktop_pkt = FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: 0,
+            aux: 10,
+            f0: 6.0,
+            f1: -4.0,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        worker.send_fast_input(desktop_pkt, (0, 0, 1920, 1080));
+        let (pt, seq) = ptr_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("desktop echo expected");
+        assert!(pt.is_some());
+        assert_eq!(seq, 10);
+        let stamp_ms = post_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("post-send stamp expected");
+        assert!(!rel_flag.load(Ordering::Relaxed));
+        assert_eq!(
+            arb.check_click_at(stamp_ms, stamp_ms + 5, false),
+            crate::windows_mgr::interaction::FocusDecision::Allow
+        );
+
+        // Relative delta (flags & 0x01) sets relative_mode = true, wakes cursor ONCE with None,
+        // and emits ZERO subsequent cursor callbacks.
+        let raw_pkt1 = FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: POINTER_DELTA_FLAG_RAW_RELATIVE,
+            aux: 11,
+            f0: 15.0,
+            f1: -8.0,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        let raw_pkt2 = FastInputPacket {
+            aux: 12,
+            ..raw_pkt1
+        };
+        worker.send_fast_input(raw_pkt1, (0, 0, 1920, 1080));
+        let (pt_hide, seq_hide) = ptr_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("single hide wakeup expected on desktop -> relative transition");
+        assert!(pt_hide.is_none());
+        assert_eq!(seq_hide, 11);
+        let _ = post_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(rel_flag.load(Ordering::Relaxed));
+
+        worker.send_fast_input(raw_pkt2, (0, 0, 1920, 1080));
+        let _ = post_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            ptr_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "steady-state relative mode must emit zero cursor echoes"
+        );
+        drop(worker);
     }
 }
