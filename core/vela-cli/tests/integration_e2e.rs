@@ -724,3 +724,139 @@ async fn real_quic_mtls_and_unix_daemon_end_to_end_contract() {
     let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
     let _ = fs::remove_dir_all(&base_dir);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emergency_stop_and_unexpected_disconnect_kill_managed_process_group_under_50ms() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+    use vela_cli::daemon::session::{ConnectParams, RemoteAgentSession};
+    use vela_cli::process_group::unix_process_exists;
+
+    for trigger_unexpected_disconnect in [false, true] {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let token = server.active_pairing_token();
+
+        let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_ref = Arc::clone(&server);
+        let srv_task = tokio::spawn(async move {
+            let sess = srv_ref.accept().await.unwrap();
+            let _ = sess.recv_control().await.unwrap(); // Hello
+            sess.send_control(&ControlMessage::HelloAck {
+                protocol_version: PROTOCOL_VERSION,
+                host_name: "EmergencyStop-MockHost".into(),
+                display_width: 1920,
+                display_height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                active_codec: VideoCodec::Hevc,
+            })
+            .await
+            .unwrap();
+            let _ = trigger_rx.await;
+            if trigger_unexpected_disconnect {
+                sess.close();
+            } else {
+                sess.send_control(&ControlMessage::AgentError {
+                    request_id: 0,
+                    code: "EMERGENCY_STOP".into(),
+                    message: "Double-Esc emergency stop".into(),
+                    retryable: false,
+                })
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                sess.close();
+            }
+        });
+
+        let host = SavedCliHost {
+            id: format!("emerg-host-{trigger_unexpected_disconnect}"),
+            name: "EmergencyStop-MockHost".into(),
+            host_os: "windows".into(),
+            addresses: vec![addr.ip().to_string()],
+            port: addr.port(),
+            fingerprint: fp,
+            p2p_endpoint_id: String::new(),
+            last_connected_unix: 0,
+        };
+        let remote_sess = RemoteAgentSession::connect(ConnectParams {
+            host,
+            pairing_token: token,
+            display: None,
+            width: 1440,
+            height: 900,
+            live: true,
+            idle_timeout_secs: 60,
+        })
+        .await
+        .expect("connect to mock host for emergency stop test");
+
+        // Spawn a real parent shell + grandchild sleep 60 in an isolated Unix process group.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("sleep 60 & echo $!; wait")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = remote_sess
+            .process_supervisor()
+            .spawn_and_return_child(&mut cmd)
+            .expect("spawn managed parent+grandchild process group");
+        let parent_pid = child.id();
+        let stdout = child.stdout.take().unwrap();
+        let mut pid_line = String::new();
+        BufReader::new(stdout).read_line(&mut pid_line).unwrap();
+        let grandchild_pid: u32 = pid_line
+            .trim()
+            .parse()
+            .expect("must capture grandchild sleep PID");
+
+        assert!(unix_process_exists(parent_pid));
+        assert!(unix_process_exists(grandchild_pid));
+
+        let closed_notify = remote_sess.closed_notify();
+        let closed_fut = closed_notify.notified();
+        tokio::pin!(closed_fut);
+        closed_fut.as_mut().enable();
+
+        let t_trigger = Instant::now();
+        let _ = trigger_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), closed_fut)
+            .await
+            .expect("session must close upon emergency stop or disconnect");
+        let _ = child.wait();
+        let elapsed = t_trigger.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "emergency kill took {:?} (mode disconnect={trigger_unexpected_disconnect}), expected <50ms",
+            elapsed
+        );
+        if !trigger_unexpected_disconnect {
+            assert!(remote_sess.is_emergency_stopped());
+        }
+        assert_eq!(remote_sess.process_supervisor().active_count(), 0);
+
+        let reap_deadline = Instant::now() + Duration::from_millis(20);
+        while (unix_process_exists(parent_pid) || unix_process_exists(grandchild_pid))
+            && Instant::now() < reap_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            !unix_process_exists(parent_pid),
+            "parent PID {parent_pid} survived (disconnect={trigger_unexpected_disconnect})"
+        );
+        assert!(
+            !unix_process_exists(grandchild_pid),
+            "grandchild orphan PID {grandchild_pid} survived (disconnect={trigger_unexpected_disconnect})"
+        );
+
+        let _ = srv_task.await;
+        server.close();
+    }
+}

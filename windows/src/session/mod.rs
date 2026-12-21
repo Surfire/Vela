@@ -767,6 +767,8 @@ pub trait HostPlatform: Send + Sync + 'static {
         ("Unknown".into(), String::new(), String::new(), Vec::new())
     }
     fn reset_ax_tree_session(&self) {}
+    fn start_emergency_stop_monitor(&self, _tx: mpsc::Sender<()>) {}
+    fn stop_emergency_stop_monitor(&self) {}
 
     // --- v0.8 Spatial Window Orchestration & Mobile Live Integration ---
     fn list_display_bounds(&self) -> Vec<DisplayPlacementBounds> {
@@ -2546,6 +2548,8 @@ async fn handle_session_with_options(
     let mut active_display_id = "virtual".to_string();
     let mut video_paused = false;
     let mut is_agent_client = false;
+    let mut emergency_stop_mounted = false;
+    let (emergency_stop_tx, mut emergency_stop_rx) = mpsc::channel::<()>(1);
     let mut warm_pause_deadline: Option<tokio::time::Instant> = None;
 
     let (capture_target_tx, mut capture_target_rx) =
@@ -2599,6 +2603,37 @@ async fn handle_session_with_options(
                 loop {
                     tokio::select! {
                         biased;
+                        Some(()) = emergency_stop_rx.recv() => {
+                            warn!("Double-Esc emergency stop triggered during active Agent session");
+                            // 1. Immediately clear local pending input/state (<5ms).
+                            platform.release_all_keys();
+                            platform.reset_ax_tree_session();
+                            platform.stop_emergency_stop_monitor();
+                            emergency_stop_mounted = false;
+                            // 2. Send AgentError(52, code="EMERGENCY_STOP") and flush Stream 0 first.
+                            let stop_msg = ControlMessage::AgentError {
+                                request_id: 0,
+                                code: crate::emergency_stop::EMERGENCY_STOP_ERROR_CODE.into(),
+                                message: crate::emergency_stop::EMERGENCY_STOP_ERROR_MESSAGE.into(),
+                                retryable: false,
+                            };
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(20),
+                                session.send_control(&stop_msg),
+                            )
+                            .await;
+                            // Let QUIC Stream 0 flush the packet before CONNECTION_CLOSE
+                            // (returns immediately if peer closes upon receiving EMERGENCY_STOP).
+                            tokio::task::yield_now().await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(15),
+                                &mut recv_fut,
+                            )
+                            .await;
+                            // 3. Close QUIC connection cleanly.
+                            session.close();
+                            break 'session_loop;
+                        },
                         recv_res = &mut recv_fut => match recv_res {
                             Ok(m) => break (m, false),
                             Err(_) => break 'session_loop,
@@ -3361,6 +3396,10 @@ async fn handle_session_with_options(
                     uac_guard_unfreeze_deadline = None;
                     video_paused = false;
                     is_agent_client = false;
+                    if emergency_stop_mounted {
+                        platform.stop_emergency_stop_monitor();
+                        emergency_stop_mounted = false;
+                    }
                     keyframe_req_dedup.reset();
                     platform.reset_ax_tree_session();
                     platform.set_logical_delta_mode(false);
@@ -3859,6 +3898,13 @@ async fn handle_session_with_options(
                         form_factor.eq_ignore_ascii_case("desktop-windows"),
                     );
                     is_agent_client = form_factor.trim().eq_ignore_ascii_case("agent");
+                    if is_agent_client && !emergency_stop_mounted {
+                        platform.start_emergency_stop_monitor(emergency_stop_tx.clone());
+                        emergency_stop_mounted = true;
+                    } else if !is_agent_client && emergency_stop_mounted {
+                        platform.stop_emergency_stop_monitor();
+                        emergency_stop_mounted = false;
+                    }
                     if is_agent_client && video_paused {
                         warm_pause_deadline = None;
                         video_handles.stop().await;
@@ -5902,6 +5948,9 @@ async fn handle_session_with_options(
         info!("[vela-diagnostics] {}", t.export_diagnostic_json());
     }
 
+    if emergency_stop_mounted {
+        platform.stop_emergency_stop_monitor();
+    }
     platform.release_all_keys();
     platform.set_windows_native_keys(false);
     platform.set_logical_delta_mode(false);
@@ -6036,6 +6085,9 @@ mod tests {
         spatial: Mutex<WindowSpatialTracker>,
         guides: Mutex<Vec<(Vec<GuideAnnotation>, bool)>>,
         shared_geometry: Mutex<Option<Arc<SharedDisplayGeometry>>>,
+        emergency_stop_tx: Mutex<Option<mpsc::Sender<()>>>,
+        emergency_stop_starts: AtomicUsize,
+        emergency_stop_stops: AtomicUsize,
     }
 
     impl MockPlatform {
@@ -6137,6 +6189,9 @@ mod tests {
                 spatial: Mutex::new(WindowSpatialTracker::new()),
                 guides: Mutex::new(Vec::new()),
                 shared_geometry: Mutex::new(None),
+                emergency_stop_tx: Mutex::new(None),
+                emergency_stop_starts: AtomicUsize::new(0),
+                emergency_stop_stops: AtomicUsize::new(0),
             }
         }
     }
@@ -7005,6 +7060,20 @@ mod tests {
                 String::new(),
                 vec!["AXPress".into()],
             )
+        }
+        fn reset_ax_tree_session(&self) {
+            self.call_trace
+                .lock()
+                .unwrap()
+                .push("reset_ax_tree_session".into());
+        }
+        fn start_emergency_stop_monitor(&self, tx: mpsc::Sender<()>) {
+            self.emergency_stop_starts.fetch_add(1, Ordering::SeqCst);
+            *self.emergency_stop_tx.lock().unwrap() = Some(tx);
+        }
+        fn stop_emergency_stop_monitor(&self) {
+            self.emergency_stop_stops.fetch_add(1, Ordering::SeqCst);
+            *self.emergency_stop_tx.lock().unwrap() = None;
         }
     }
 
@@ -13512,6 +13581,132 @@ mod tests {
             .await
             .unwrap();
         srv_task.await.unwrap();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn double_esc_emergency_stop_mounts_only_for_agent_flushes_agent_error_then_closes() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let token = server.active_pairing_token();
+
+        let platform = Arc::new(MockPlatform::new());
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let srv = Arc::clone(&server);
+        let plat = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(srv.accept().await.unwrap());
+            let _ = handle_session(sess, plat, status_tx).await;
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Vela Agent CLI".into(),
+                width: 1440,
+                height: 900,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: token,
+                client_id: Some("agent-emergency-test".into()),
+            })
+            .await
+            .unwrap();
+
+        // Wait for HelloAck before capabilities; non-agent phase has 0 hooks mounted.
+        loop {
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ControlMessage::HelloAck { .. }
+            ) {
+                break;
+            }
+        }
+        assert_eq!(platform.emergency_stop_starts.load(Ordering::SeqCst), 0);
+
+        // Announce form_factor="agent" -> mounts session-scoped Double-Esc monitor.
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 60,
+                form_factor: "agent".into(),
+                display_placement: "right".into(),
+                supports_hevc_10bit: false,
+                supports_hevc_444: false,
+                supports_client_cursor: false,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: None,
+                color_transfer: None,
+            })
+            .await
+            .unwrap();
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while platform.emergency_stop_starts.load(Ordering::SeqCst) == 0
+            && Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(platform.emergency_stop_starts.load(Ordering::SeqCst), 1);
+
+        // Trigger Double-Esc emergency stop -> must clear input, flush AgentError("EMERGENCY_STOP")
+        // over Stream 0 BEFORE closing QUIC, and complete cleanly within <200ms.
+        let trigger_tx = platform
+            .emergency_stop_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("agent session must have emergency stop channel mounted");
+        let t_trigger = Instant::now();
+        trigger_tx.send(()).await.unwrap();
+
+        let err_msg = loop {
+            match tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .expect("client must receive EMERGENCY_STOP AgentError before QUIC close")
+            {
+                ControlMessage::AgentError {
+                    request_id,
+                    code,
+                    message,
+                    retryable,
+                } => break (request_id, code, message, retryable),
+                _ => continue,
+            }
+        };
+        assert_eq!(err_msg.0, 0);
+        assert_eq!(err_msg.1, "EMERGENCY_STOP");
+        assert_eq!(err_msg.2, "Double-Esc emergency stop");
+        assert!(!err_msg.3);
+        assert!(
+            t_trigger.elapsed() < Duration::from_millis(200),
+            "emergency stop delivery exceeded budget: {:?}",
+            t_trigger.elapsed()
+        );
+
+        // Next recv must observe clean connection close from host.
+        let close_res = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap();
+        assert!(
+            close_res.is_err(),
+            "host must close QUIC session after flushing EMERGENCY_STOP"
+        );
+
+        srv_task.await.unwrap();
+        assert!(platform.release_all_keys_count.load(Ordering::SeqCst) >= 1);
+        assert!(platform.emergency_stop_stops.load(Ordering::SeqCst) >= 1);
         server.close();
     }
 }

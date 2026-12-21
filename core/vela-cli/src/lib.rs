@@ -162,6 +162,20 @@ pub mod core {
             let y = (f64::from(y_norm.clamp(0.0, 1.0)) * 1000.0).round() as u16;
             (x.min(1000), y.min(1000))
         }
+
+        /// Dual-endpoint `(x0, y0)` / `(x1, y1)` quantization of normalized `[x, y, w, h]` into
+        /// `norm1000` `[x0, y0, w, h]`, eliminating independent rounding drift.
+        pub fn rect_norm_to_norm1000(rect_norm: [f32; 4]) -> [u16; 4] {
+            let x0_f = f64::from(rect_norm[0]).clamp(0.0, 1.0);
+            let y0_f = f64::from(rect_norm[1]).clamp(0.0, 1.0);
+            let x1_f = (x0_f + f64::from(rect_norm[2]).max(0.0)).clamp(x0_f, 1.0);
+            let y1_f = (y0_f + f64::from(rect_norm[3]).max(0.0)).clamp(y0_f, 1.0);
+            let x0 = (x0_f * 1000.0).round().clamp(0.0, 1000.0) as u16;
+            let y0 = (y0_f * 1000.0).round().clamp(0.0, 1000.0) as u16;
+            let x1 = (x1_f * 1000.0).round().clamp(f64::from(x0), 1000.0) as u16;
+            let y1 = (y1_f * 1000.0).round().clamp(f64::from(y0), 1000.0) as u16;
+            [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+        }
     }
 
     pub mod grid {
@@ -1245,4 +1259,6 @@ pub mod cli;
 pub mod daemon;
 pub mod mcp;
 pub mod plugin;
+pub mod process_group;
+pub mod readiness;
 pub mod store;

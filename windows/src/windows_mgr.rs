@@ -632,6 +632,22 @@ impl WindowManager {
         }
     }
 
+    /// Enumerates visible top-level windows in Z-order for UIA target-display selection.
+    pub fn list_raw_spatial_windows(
+        &self,
+        displays: &[DisplayPlacementBounds],
+    ) -> Vec<RawSpatialWindow> {
+        #[cfg(windows)]
+        {
+            windows_impl::enumerate_spatial_windows_win32(displays)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = displays;
+            Vec::new()
+        }
+    }
+
     /// Resolves a window ID matching `app_query` using CN/EN fuzzy alias rules.
     pub fn resolve_window_id_by_app(
         &self,

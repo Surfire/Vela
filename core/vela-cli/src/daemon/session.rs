@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,7 @@ use vela_protocol::{
 use vela_transport::{ReceivedMedia, UsbTransportPriority, VelaSession, connect_race_with_options};
 
 use crate::core::ApiResponse;
-use crate::core::coords::{CoordSpace, to_wire_norm, wire_norm_to_norm1000};
+use crate::core::coords::{CoordSpace, rect_norm_to_norm1000, to_wire_norm, wire_norm_to_norm1000};
 use crate::core::grid::overlay_norm1000_grid;
 use crate::core::instant::InstantCommand;
 use crate::core::keymap::parse_key_combo;
@@ -38,6 +38,7 @@ use crate::core::safety::{ActionContext, ExecutionMode, GateDecision, SafetyGate
 use crate::core::telemetry::{
     SixClocks, TelemetryRecord, append_record, default_telemetry_path, now_unix_ms,
 };
+use crate::process_group::ManagedProcessSupervisor;
 use crate::store::{SavedCliHost, cli_client_id, ensure_cli_identity, state_dir, upsert_host};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,12 +263,16 @@ pub struct RemoteAgentSession {
     last_activity: Mutex<Instant>,
     idle_timeout: Duration,
     closed_notify: Arc<Notify>,
+    emergency_stopped: Arc<AtomicBool>,
+    emergency_stop_notify: Arc<Notify>,
+    process_supervisor: Arc<ManagedProcessSupervisor>,
     ctrl_task: tokio::task::AbortHandle,
     media_task: tokio::task::AbortHandle,
 }
 
 impl Drop for RemoteAgentSession {
     fn drop(&mut self) {
+        let _ = self.process_supervisor.kill_all_immediate();
         self.ctrl_task.abort();
         self.media_task.abort();
         self.session.close();
@@ -333,18 +338,51 @@ impl RemoteAgentSession {
             .hello_ack_waiter = Some(ack_tx);
 
         let closed_notify = Arc::new(Notify::new());
+        let emergency_stopped = Arc::new(AtomicBool::new(false));
+        let emergency_stop_notify = Arc::new(Notify::new());
+        let process_supervisor = Arc::new(ManagedProcessSupervisor::new());
 
         let ctrl_sess = Arc::clone(&session);
         let ctrl_state = Arc::clone(&state);
         let ctrl_closed = Arc::clone(&closed_notify);
+        let ctrl_emergency_stopped = Arc::clone(&emergency_stopped);
+        let ctrl_emergency_notify = Arc::clone(&emergency_stop_notify);
+        let ctrl_supervisor = Arc::clone(&process_supervisor);
         let ctrl_task = tokio::spawn(async move {
             loop {
                 match ctrl_sess.recv_control().await {
-                    Ok(msg) => handle_host_control(&ctrl_state, msg),
+                    Ok(msg) => {
+                        let is_emergency_stop = matches!(
+                            &msg,
+                            ControlMessage::AgentError { code, .. }
+                                if code.eq_ignore_ascii_case("EMERGENCY_STOP")
+                        );
+                        let is_disconnect = matches!(msg, ControlMessage::Disconnect);
+                        if is_emergency_stop {
+                            let _ = ctrl_supervisor.kill_all_immediate();
+                            ctrl_emergency_stopped.store(true, Ordering::SeqCst);
+                        } else if is_disconnect {
+                            let _ = ctrl_supervisor.kill_all_immediate();
+                        }
+                        handle_host_control(&ctrl_state, msg);
+                        if is_emergency_stop {
+                            ctrl_emergency_notify.notify_waiters();
+                            ctrl_closed.notify_waiters();
+                            ctrl_sess.close();
+                            break;
+                        }
+                        if is_disconnect {
+                            ctrl_closed.notify_waiters();
+                            break;
+                        }
+                    }
                     Err(e) => {
+                        let _ = ctrl_supervisor.kill_all_immediate();
                         let mut st = ctrl_state.lock().unwrap_or_else(|e| e.into_inner());
                         let reason = e.to_string();
-                        st.disconnected_reason = Some(reason.clone());
+                        if st.disconnected_reason.is_none() {
+                            st.disconnected_reason = Some(reason.clone());
+                        }
                         if let Some(tx) = st.hello_ack_waiter.take() {
                             let _ = tx.send(Err(reason.clone()));
                         }
@@ -531,6 +569,9 @@ impl RemoteAgentSession {
             last_activity: Mutex::new(Instant::now()),
             idle_timeout: Duration::from_secs(params.idle_timeout_secs.max(30)),
             closed_notify,
+            emergency_stopped,
+            emergency_stop_notify,
+            process_supervisor,
             ctrl_task,
             media_task,
         };
@@ -556,6 +597,25 @@ impl RemoteAgentSession {
             .disconnected_reason
             .is_some()
             || self.session.is_closed()
+    }
+
+    /// Returns the managed child-process group supervisor bound to this session.
+    /// Any process spawned through it is killed immediately (`<15ms`, 0 orphans) upon
+    /// `ControlMessage::AgentError(code = "EMERGENCY_STOP")`, unexpected disconnect, or teardown.
+    pub fn process_supervisor(&self) -> Arc<ManagedProcessSupervisor> {
+        Arc::clone(&self.process_supervisor)
+    }
+
+    pub fn is_emergency_stopped(&self) -> bool {
+        self.emergency_stopped.load(Ordering::Acquire)
+    }
+
+    pub fn emergency_stop_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.emergency_stop_notify)
+    }
+
+    pub fn closed_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.closed_notify)
     }
 
     pub fn is_idle_expired(&self) -> bool {
@@ -643,6 +703,7 @@ impl RemoteAgentSession {
     }
 
     pub async fn disconnect(&self) -> ApiResponse {
+        let _ = self.process_supervisor.kill_all_immediate();
         let _ = self.session.send_control(&ControlMessage::Disconnect).await;
         tokio::time::sleep(Duration::from_millis(25)).await;
         self.session.close();
@@ -3164,7 +3225,37 @@ fn handle_host_control(state: &Arc<Mutex<SharedState>>, msg: ControlMessage) {
             message,
             retryable,
         } => {
-            if request_id != 0 {
+            if code.eq_ignore_ascii_case("EMERGENCY_STOP") {
+                st.disconnected_reason = Some(format!("EMERGENCY_STOP: {message}"));
+                for (_, tx) in st.snapshot_waiters.drain() {
+                    let _ = tx.send(SnapshotReply::Error {
+                        code: code.clone(),
+                        message: message.clone(),
+                        retryable: false,
+                    });
+                }
+                for (_, tx) in st.ax_tree_waiters.drain() {
+                    let _ = tx.send(AxTreeReply::Error {
+                        code: code.clone(),
+                        message: message.clone(),
+                        retryable: false,
+                    });
+                }
+                for (_, tx) in st.ax_action_waiters.drain() {
+                    let _ = tx.send(AxActionReply::Error {
+                        code: code.clone(),
+                        message: message.clone(),
+                        retryable: false,
+                    });
+                }
+                for (_, tx) in st.window_locations_waiters.drain() {
+                    let _ = tx.send(Err(Box::new(ApiResponse::err(
+                        code.clone(),
+                        message.clone(),
+                        false,
+                    ))));
+                }
+            } else if request_id != 0 {
                 if let Some(tx) = st.snapshot_waiters.remove(&request_id) {
                     let _ = tx.send(SnapshotReply::Error {
                         code: code.clone(),
@@ -3213,6 +3304,7 @@ fn format_tree_with_norm1000(tree: &AxTreePayload) -> Value {
         .elements
         .iter()
         .map(|n| {
+            let rect_1000 = rect_norm_to_norm1000(n.rect_norm);
             let cx = (n.rect_norm[0] + n.rect_norm[2] * 0.5).clamp(0.0, 1.0);
             let cy = (n.rect_norm[1] + n.rect_norm[3] * 0.5).clamp(0.0, 1.0);
             let (cx1000, cy1000) = wire_norm_to_norm1000(cx, cy);
@@ -3223,6 +3315,7 @@ fn format_tree_with_norm1000(tree: &AxTreePayload) -> Value {
                 "name": n.name,
                 "value": if n.is_secure { "" } else { &n.value },
                 "rect_norm": n.rect_norm,
+                "rect_1000": rect_1000,
                 "center_1000": [cx1000, cy1000],
                 "actions": if n.is_secure { Vec::<String>::new() } else { n.actions.clone() },
                 "enabled": n.enabled,
