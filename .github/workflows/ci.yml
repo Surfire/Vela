@@ -242,13 +242,13 @@ jobs:
           fi
           ./scripts/build-rust-android.sh
 
-      - name: Run Android unit tests and debug assembly (PR fast path)
+      - name: Run Android unit tests, lint, and debug assembly (PR fast path)
         if: needs.scope.outputs.full_release_check != 'true'
-        run: cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug
+        run: cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug -PVELA_STRICT_NATIVE_FRESHNESS=true
 
-      - name: Run Android unit tests and release assembly (full release check)
+      - name: Run Android unit tests, lint, and release assembly (full release check)
         if: needs.scope.outputs.full_release_check == 'true'
-        run: cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease
+        run: cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
 
       - name: Verify Android release APK metadata
         if: needs.scope.outputs.full_release_check == 'true'

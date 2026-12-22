@@ -55,12 +55,15 @@ abstract class CheckNativeLibFreshnessTask : DefaultTask() {
 
     @TaskAction
     fun checkFreshness() {
-        val soFile = nativeLibFile.orNull?.asFile ?: return
-        if (!soFile.isFile) {
-            logger.warn(
-                "[Vela] WARNING: Native library ${soFile.path} not found. " +
-                    "Run cargo-ndk / scripts/build-android-ffi.sh before installing the APK."
-            )
+        val soFile = nativeLibFile.orNull?.asFile
+        if (soFile == null || !soFile.isFile) {
+            val msg = "[Vela] WARNING: Native library ${soFile?.path ?: "<unset>"} not found. " +
+                "Run scripts/build-rust-android.sh before installing the APK."
+            if (strictFailure.getOrElse(false)) {
+                throw GradleException(msg)
+            } else {
+                logger.warn(msg)
+            }
             return
         }
         val soMtime = soFile.lastModified()
@@ -154,6 +157,10 @@ android {
     }
     kotlinOptions {
         jvmTarget = "17"
+        allWarningsAsErrors = true
+    }
+    lint {
+        abortOnError = true
     }
     buildFeatures {
         compose = true

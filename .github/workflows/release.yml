@@ -296,7 +296,7 @@ jobs:
           VELA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           ./scripts/build-rust-android.sh
-          (cd android && ./gradlew :app:testDebugUnitTest)
+          (cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug)
           if [ "${{ steps.android_meta.outputs.signed }}" = "true" ]; then
             scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
           else
