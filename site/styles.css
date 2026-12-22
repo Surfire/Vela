@@ -344,6 +344,153 @@ html[data-theme="dark"] .theme-icon-moon {
   text-decoration: underline;
 }
 
+.locale-notice-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.locale-notice-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease;
+}
+
+.locale-notice-dismiss:hover,
+.locale-notice-dismiss:focus-visible {
+  color: var(--ink);
+  background: var(--well);
+  border-color: var(--border);
+}
+
+/* Mobile Navigation Drawer */
+.mobile-menu-btn {
+  display: none;
+}
+
+.mobile-menu-btn .menu-icon-close {
+  display: none;
+}
+
+.mobile-menu-btn[aria-expanded="true"] .menu-icon-open {
+  display: none;
+}
+
+.mobile-menu-btn[aria-expanded="true"] .menu-icon-close {
+  display: block;
+}
+
+.mobile-nav-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 38;
+  background: rgba(15, 23, 42, 0.26);
+  backdrop-filter: blur(1px);
+  -webkit-backdrop-filter: blur(1px);
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) .mobile-nav-backdrop {
+    background: rgba(0, 0, 0, 0.54);
+  }
+}
+
+html[data-theme="dark"] .mobile-nav-backdrop {
+  background: rgba(0, 0, 0, 0.54);
+}
+
+.mobile-nav-drawer {
+  position: fixed;
+  top: 61px;
+  left: 0;
+  right: 0;
+  z-index: 39;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 14px 32px -8px rgba(15, 23, 42, 0.16);
+  max-height: calc(100vh - 61px);
+  overflow-y: auto;
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) .mobile-nav-drawer {
+    box-shadow: 0 18px 40px -10px rgba(0, 0, 0, 0.65);
+  }
+}
+
+html[data-theme="dark"] .mobile-nav-drawer {
+  box-shadow: 0 18px 40px -10px rgba(0, 0, 0, 0.65);
+}
+
+.mobile-nav-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 16px;
+}
+
+.mobile-nav-list li + li {
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+
+.mobile-nav-list a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 48px;
+  padding: 12px 0;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--ink);
+  text-decoration: none;
+  transition: color 150ms ease;
+}
+
+.mobile-nav-list a:hover,
+.mobile-nav-list a:focus-visible {
+  color: var(--accent-text);
+}
+
+.mobile-nav-footer {
+  padding: 2px 16px;
+  background: var(--bg-alt);
+  border-top: 1px solid var(--border);
+}
+
+.mobile-nav-footer a {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 44px;
+  padding: 10px 0;
+  font-size: 13px;
+  color: var(--ink-3);
+  text-decoration: none;
+  transition: color 150ms ease;
+}
+
+.mobile-nav-footer a:hover,
+.mobile-nav-footer a:focus-visible {
+  color: var(--ink);
+}
+
+.mobile-nav-readme-link {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: var(--border-strong);
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
 /* Hero */
 .hero {
   padding: clamp(34px, 4.8vw, 60px) 0 clamp(44px, 5.5vw, 72px);
@@ -1667,6 +1814,36 @@ html[data-theme="dark"] .theme-icon-moon {
     display: none;
   }
 
+  .mobile-menu-btn {
+    display: inline-flex;
+  }
+
+  .brand {
+    min-height: 44px;
+  }
+
+  .lang-select,
+  .icon-link,
+  .toggle-btn {
+    min-height: 44px;
+    height: 44px;
+  }
+
+  .toggle-btn {
+    min-width: 44px;
+    width: 44px;
+    padding: 0;
+  }
+
+  .icon-link {
+    min-width: 44px;
+  }
+
+  .locale-notice-dismiss {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
   .bench-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1761,12 +1938,26 @@ html[data-theme="dark"] .theme-icon-moon {
 }
 
 @media (max-width: 520px) {
+  .header-inner {
+    gap: 8px;
+  }
+
+  .header-actions {
+    gap: 6px;
+  }
+
   .github-label {
     display: none;
   }
 
+  .icon-link {
+    width: 44px;
+    padding: 0;
+  }
+
   .lang-select {
-    max-width: 112px;
+    max-width: 102px;
+    padding: 0 6px;
     font-size: 12px;
   }
 
