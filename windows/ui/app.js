@@ -16,6 +16,18 @@
   let vddGuidePendingRecheck = false;
   let updateCheckInFlight = false;
   let lastUpdateOutcome = null;
+  let settingsStatusTimer = null;
+  let lastSavedRelay = "";
+  let lastSavedPort = 47890;
+
+  const DEGRADED_SERVICE_STATES = new Set([
+    "starting",
+    "stopped",
+    "access-denied",
+    "stale",
+    "session-mismatch",
+    "upgrade-required",
+  ]);
 
   const MTT_VDD_RELEASES_URL =
     "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
@@ -638,6 +650,102 @@
     }
   }
 
+  function isServiceDegraded(s) {
+    const svcState = s && s.health && s.health.service && s.health.service.state;
+    return Boolean(svcState && DEGRADED_SERVICE_STATES.has(String(svcState)));
+  }
+
+  function isDisplayHealthDegraded(s) {
+    const h = (s && typeof s.vdd_health === "object" && s.vdd_health) ? s.vdd_health : null;
+    if (!h) return false;
+    const st = String(h.state || "");
+    const reason = String(h.reason_code || "");
+    if (st === "need-reboot" || st === "admin-required") return true;
+    if (st === "unknown" && reason !== "probe_pending") return true;
+    if (st === "installed" && (reason === "driver_hidden_by_rdp" || reason === "virtual_monitor_not_ready")) {
+      return true;
+    }
+    return false;
+  }
+
+  function renderReadinessSummary(s, zh) {
+    const card = document.getElementById("readiness-summary-card");
+    const navDriversBadge = document.getElementById("nav-drivers-badge");
+    const warnBadge = document.getElementById("readiness-warning-badge");
+    const svcPill = document.getElementById("readiness-service-pill");
+    const dispPill = document.getElementById("readiness-display-pill");
+    const usbPill = document.getElementById("readiness-usb-pill");
+
+    const svcDegraded = isServiceDegraded(s);
+    const vddDegraded = isDisplayHealthDegraded(s);
+    const degraded = svcDegraded || vddDegraded;
+
+    if (card) {
+      card.classList.toggle("is-degraded", degraded);
+      card.setAttribute("data-degraded", degraded ? "true" : "false");
+    }
+    if (navDriversBadge) {
+      navDriversBadge.hidden = !degraded;
+      navDriversBadge.textContent = zh ? "注意" : "Alert";
+    }
+    if (warnBadge) {
+      warnBadge.hidden = !degraded;
+      warnBadge.textContent = zh ? "需要关注" : "Attention Needed";
+    }
+
+    if (svcPill) {
+      const svcHealthBadge = document.getElementById("service-health-badge");
+      const svcState = s && s.health && s.health.service && s.health.service.state;
+      if (svcState === "service-ready") {
+        svcPill.className = "badge green";
+        svcPill.textContent = zh ? "后台服务就绪" : "Background Service Healthy";
+      } else if (svcState && svcHealthBadge && svcHealthBadge.textContent) {
+        svcPill.className = svcHealthBadge.className;
+        svcPill.textContent = svcHealthBadge.textContent;
+      } else if (s && s.service_mode_active) {
+        svcPill.className = "badge green";
+        svcPill.textContent = zh ? "后台服务就绪" : "Background Service Healthy";
+      } else {
+        svcPill.className = "badge subtle";
+        svcPill.textContent = zh ? "桌面模式" : "Desktop Mode";
+      }
+    }
+
+    if (dispPill) {
+      const isVirtual = (s && s.serving_display_mode === "virtual")
+        || !!(s && s.display && s.display.has_virtual_display);
+      const baseLabel = isVirtual
+        ? (zh ? "虚拟副屏" : "Virtual Display")
+        : (zh ? "主显示器" : "Primary Display");
+      const resSuffix = (s && s.display && s.display.width && s.display.height)
+        ? ` ${s.display.width} × ${s.display.height}`
+        : "";
+      if (vddDegraded) {
+        const vddStateEl = document.getElementById("vdd-health-state");
+        const stateText = (vddStateEl && vddStateEl.textContent)
+          ? vddStateEl.textContent
+          : (zh ? "状态异常" : "Degraded");
+        dispPill.className = "badge amber";
+        dispPill.textContent = `${baseLabel} · ${stateText}`;
+      } else {
+        dispPill.className = "badge green";
+        dispPill.textContent = `${baseLabel}${resSuffix}`;
+      }
+    }
+
+    if (usbPill) {
+      const usbHealthBadge = document.getElementById("usb-health-badge");
+      const usbState = s && s.health && s.health.usb && s.health.usb.state;
+      if (usbState && usbHealthBadge && usbHealthBadge.textContent) {
+        usbPill.className = usbHealthBadge.className;
+        usbPill.textContent = usbHealthBadge.textContent;
+      } else {
+        usbPill.className = "badge subtle";
+        usbPill.textContent = zh ? "未连接 USB" : "No USB Device";
+      }
+    }
+  }
+
   function formatPathKind(kind, zh) {
     switch (kind) {
       case "usb_bridge": return zh ? "USB-C 桥接" : "USB-C Bridge";
@@ -994,6 +1102,7 @@
 
     renderSystemHealth(s, zh);
     renderVddHealth(s, zh);
+    renderReadinessSummary(s, zh);
 
     const vigemBadge = document.getElementById("vigem-badge");
     const vigemActivePill = document.getElementById("vigem-active-pill");
@@ -1038,6 +1147,8 @@
     }
 
     if (s.config) {
+      lastSavedRelay = s.config.custom_relay_url || "";
+      lastSavedPort = Number(s.config.port || 47890);
       const active = document.activeElement;
       const syncChecked = (id, val) => {
         const el = document.getElementById(id);
@@ -1045,7 +1156,7 @@
       };
       const syncValue = (id, val) => {
         const el = document.getElementById(id);
-        if (el && el !== active) el.value = val;
+        if (el && el !== active && !el.classList.contains("is-invalid")) el.value = val;
       };
       syncChecked("opt-launch", !!s.config.launch_at_login);
       syncChecked("opt-clipboard", !!s.config.clipboard_sync);
@@ -1492,14 +1603,84 @@
     }
   }
 
+  function validateRelayUrl(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) {
+      return { ok: true, value: "" };
+    }
+    if (/\s/.test(trimmed) || !/^https:\/\/[^\s/?#]+/i.test(trimmed)) {
+      return { ok: false, value: trimmed };
+    }
+    if (typeof URL === "function") {
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "https:" || !parsed.hostname) {
+          return { ok: false, value: trimmed };
+        }
+      } catch (_err) {
+        return { ok: false, value: trimmed };
+      }
+    }
+    return { ok: true, value: trimmed };
+  }
+
+  function validatePort(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return { ok: false, value: null };
+    }
+    const num = Number(trimmed);
+    if (!Number.isInteger(num) || num < 1024 || num > 65535) {
+      return { ok: false, value: null };
+    }
+    return { ok: true, value: num };
+  }
+
+  function setFieldValidationError(inputId, errorId, message) {
+    const inputEl = document.getElementById(inputId);
+    const errorEl = document.getElementById(errorId);
+    const hasErr = Boolean(message);
+    if (inputEl) {
+      inputEl.classList.toggle("is-invalid", hasErr);
+      inputEl.setAttribute("aria-invalid", hasErr ? "true" : "false");
+    }
+    if (errorEl) {
+      errorEl.textContent = message || "";
+      errorEl.hidden = !hasErr;
+    }
+  }
+
+  function showSettingsSaveStatus(kind, message) {
+    const statusEl = document.getElementById("settings-save-status");
+    if (!statusEl) return;
+    clearTimeout(settingsStatusTimer);
+    if (kind === "clear") {
+      statusEl.hidden = true;
+      statusEl.textContent = "";
+      statusEl.className = "settings-save-status";
+      return;
+    }
+    statusEl.textContent = message || "";
+    statusEl.className = kind === "error"
+      ? "settings-save-status is-error"
+      : "settings-save-status is-saved";
+    statusEl.hidden = false;
+    if (kind === "saved") {
+      settingsStatusTimer = setTimeout(() => {
+        statusEl.hidden = true;
+      }, 2400);
+    }
+  }
+
   function collectConfig() {
-    const port = parseInt(document.getElementById("opt-port").value, 10) || 47890;
+    const portCheck = validatePort(document.getElementById("opt-port").value);
+    const relayCheck = validateRelayUrl(document.getElementById("opt-relay").value);
     return {
-      port: Math.min(65535, Math.max(1024, port)),
+      port: portCheck.ok ? portCheck.value : lastSavedPort,
       launch_at_login: document.getElementById("opt-launch").checked,
       clipboard_sync: document.getElementById("opt-clipboard").checked,
       p2p_enabled: document.getElementById("opt-p2p").checked,
-      custom_relay_url: document.getElementById("opt-relay").value.trim(),
+      custom_relay_url: relayCheck.ok ? relayCheck.value : lastSavedRelay,
       prefer_virtual_display: document.getElementById("opt-vdd").checked,
       auto_detach_virtual_display: !!(
         document.getElementById("opt-auto-detach-vdd")
@@ -1514,12 +1695,75 @@
     };
   }
 
+  function commitTextSetting(targetId, forceCommit) {
+    const zh = isZh();
+    if (targetId === "opt-relay") {
+      const inputEl = document.getElementById("opt-relay");
+      if (!inputEl) return false;
+      const check = validateRelayUrl(inputEl.value);
+      if (!check.ok) {
+        setFieldValidationError(
+          "opt-relay",
+          "opt-relay-error",
+          zh ? "Relay URL 必须以 https:// 开头且包含有效主机名" : "Relay URL must be a valid https:// URL"
+        );
+        showSettingsSaveStatus("error", zh ? "Relay URL 无效，未保存" : "Invalid Relay URL — not saved");
+        return false;
+      }
+      setFieldValidationError("opt-relay", "opt-relay-error", "");
+      inputEl.value = check.value;
+      if (!forceCommit && check.value === lastSavedRelay) {
+        const portErr = document.getElementById("opt-port-error");
+        if (!portErr || portErr.hidden) showSettingsSaveStatus("clear");
+        return true;
+      }
+      lastSavedRelay = check.value;
+      postToHost({ type: "save_config", config: collectConfig() });
+      showSettingsSaveStatus("saved", zh ? "已保存" : "Saved");
+      return true;
+    }
+
+    if (targetId === "opt-port") {
+      const inputEl = document.getElementById("opt-port");
+      if (!inputEl) return false;
+      const check = validatePort(inputEl.value);
+      if (!check.ok) {
+        setFieldValidationError(
+          "opt-port",
+          "opt-port-error",
+          zh ? "端口必须是 1024–65535 之间的整数" : "Port must be an integer between 1024 and 65535"
+        );
+        showSettingsSaveStatus("error", zh ? "端口无效，未保存" : "Invalid port — not saved");
+        return false;
+      }
+      setFieldValidationError("opt-port", "opt-port-error", "");
+      inputEl.value = String(check.value);
+      if (!forceCommit && check.value === lastSavedPort) {
+        const relayErr = document.getElementById("opt-relay-error");
+        if (!relayErr || relayErr.hidden) showSettingsSaveStatus("clear");
+        return true;
+      }
+      lastSavedPort = check.value;
+      postToHost({ type: "save_config", config: collectConfig() });
+      showSettingsSaveStatus("saved", zh ? "已保存" : "Saved");
+      return true;
+    }
+    return false;
+  }
+
   // Tab navigation
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => {
       switchTab(btn.getAttribute("data-tab"));
     });
   });
+
+  const btnOpenDrivers = document.getElementById("btn-open-drivers-health");
+  if (btnOpenDrivers) {
+    btnOpenDrivers.addEventListener("click", () => {
+      switchTab("drivers");
+    });
+  }
 
   const updatePillBtn = document.getElementById("update-pill");
   if (updatePillBtn) {
@@ -1681,8 +1925,7 @@
       postToHost({ type: "open_external_url", url });
     });
   }
-  // Auto-save toggle switches immediately so enabling launch-at-login or other options never
-  // silently resets on reboot or periodic state snapshots if the user forgets to click Save (Issue #19).
+  // Auto-save toggle switches and selects immediately so preferences never silently reset (Issue #19).
   [
     "opt-launch",
     "opt-clipboard",
@@ -1698,12 +1941,30 @@
     if (el) {
       el.addEventListener("change", () => {
         postToHost({ type: "save_config", config: collectConfig() });
+        showSettingsSaveStatus("saved", isZh() ? "已保存" : "Saved");
       });
     }
   });
 
-  document.getElementById("btn-save-config").addEventListener("click", () => {
-    postToHost({ type: "save_config", config: collectConfig() });
+  // Validated auto-save on blur and Enter for custom relay URL and QUIC listen port.
+  [
+    { id: "opt-relay", errorId: "opt-relay-error" },
+    { id: "opt-port", errorId: "opt-port-error" },
+  ].forEach(({ id, errorId }) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("input", () => {
+      setFieldValidationError(id, errorId, "");
+    });
+    el.addEventListener("blur", () => {
+      commitTextSetting(id, false);
+    });
+    el.addEventListener("keydown", (ev) => {
+      if (ev && ev.key === "Enter") {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        commitTextSetting(id, true);
+      }
+    });
   });
   const btnExportDiagnostics = document.getElementById("btn-export-diagnostics");
   if (btnExportDiagnostics) {
