@@ -2342,10 +2342,11 @@ const PRODUCTION_TOOLBAR_PILL_LABELS: &[&str] = &[
 #[cfg(windows)]
 mod win32 {
     use super::{
-        HeldRemoteInputState, MediaPushOutcome, MediaStatsMsg, MediaWorkerState, ShortcutDispatch,
-        UnlockBarFocusField, ViewerActiveSlotSummary, ViewerControlMsg, ViewerLockUiState,
-        ViewerMediaCmd, ViewerMediaQueue, ViewerSessionCoordinator, build_ctrl_alt_del_messages,
-        flush_held_input_to_outgoing_slot, format_remote_lock_banner_text,
+        FileTransferDirection, HeldRemoteInputState, MediaPushOutcome, MediaStatsMsg,
+        MediaWorkerState, ShortcutDispatch, UnlockBarFocusField, ViewerActiveSlotSummary,
+        ViewerControlMsg, ViewerFileTransferState, ViewerLockUiState, ViewerMediaCmd,
+        ViewerMediaQueue, ViewerSessionCoordinator, build_ctrl_alt_del_messages,
+        flush_held_input_to_outgoing_slot, format_file_size, format_remote_lock_banner_text,
         handle_viewer_lock_or_file_control_i18n, is_remote_lock_live_unlock_available, scale_px,
         should_show_viewer_canvas, toolbar_pill_text_inset_x, toolbar_pill_width,
     };
@@ -5615,7 +5616,7 @@ mod win32 {
                         unsafe {
                             SelectObject(hdc, HGDIOBJ(font.0));
                         }
-                        let tw = measure_text_w(hdc, label);
+                        let tw = measure_text_width(hdc, label);
                         let w =
                             (tw + scale_px(20, dpi)).clamp(scale_px(56, dpi), scale_px(160, dpi));
                         let left = frx - w;
@@ -5625,7 +5626,7 @@ mod win32 {
                             right: frx,
                             bottom: f_y + f_btn_h,
                         };
-                        draw_round_rect(hdc, rc, scale_px(6, dpi), bg, border);
+                        draw_pill(hdc, rc, bg, border, scale_px(6, dpi));
                         draw_text_aligned(
                             hdc,
                             label,
@@ -5666,11 +5667,12 @@ mod win32 {
                     };
                     (msg, rgb(0xE2, 0xE8, 0xF0))
                 } else if let Some(ref active) = ft_state.active_transfer {
-                    let pct = if active.total_bytes > 0 {
-                        ((active.bytes_done.saturating_mul(100)) / active.total_bytes).min(100)
-                    } else {
-                        0
-                    };
+                    let pct = active
+                        .bytes_done
+                        .saturating_mul(100)
+                        .checked_div(active.total_bytes)
+                        .unwrap_or(0)
+                        .min(100);
                     let verb = match active.direction {
                         FileTransferDirection::Sending => {
                             if zh {
