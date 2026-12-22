@@ -1779,6 +1779,68 @@ impl ActiveVideoHandles {
     }
 }
 
+struct VideoRestartContext<'a> {
+    session: &'a Arc<VelaSession>,
+    platform: &'a Arc<dyn HostPlatform>,
+    telemetry: &'a Option<Arc<SessionTelemetry>>,
+    latest_abr: &'a Arc<Mutex<AbrAction>>,
+    capture_target_tx: &'a mpsc::UnboundedSender<CaptureTargetEvent>,
+}
+
+struct VideoRestartParams {
+    width: u16,
+    height: u16,
+    fps: u8,
+    bitrate_kbps: u32,
+    codec: VideoCodec,
+    hide_cursor: bool,
+    color_mode: VideoColorMode,
+    target_device_name: Option<String>,
+    display_scale: u8,
+    color_profile: CaptureColorProfile,
+    skip_if_matching: bool,
+}
+
+fn clamped_latest_abr_bitrate_kbps(latest_abr: &Mutex<AbrAction>) -> u32 {
+    latest_abr
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .target_bitrate_kbps
+        .max(2_000)
+}
+
+async fn restart_video_session(
+    video_handles: &mut ActiveVideoHandles,
+    ctx: &VideoRestartContext<'_>,
+    params: VideoRestartParams,
+) {
+    let req = VideoSessionRequest {
+        width: params.width,
+        height: params.height,
+        fps: params.fps,
+        bitrate_kbps: params.bitrate_kbps,
+        codec: params.codec,
+        hide_cursor: params.hide_cursor,
+        color_mode: params.color_mode,
+        target_device_name: params.target_device_name,
+    };
+    if params.skip_if_matching && video_handles.matches_request(&req) {
+        return;
+    }
+    video_handles
+        .restart(
+            ctx.session,
+            ctx.platform,
+            req,
+            params.display_scale,
+            params.color_profile,
+            ctx.telemetry.clone(),
+            Arc::clone(ctx.latest_abr),
+            Some(ctx.capture_target_tx.clone()),
+        )
+        .await;
+}
+
 /// Runs the QUIC accept loop for `server`, serving one active Android client session at a time.
 pub async fn run_server_loop(
     server: Arc<VelaServer>,
@@ -2554,6 +2616,13 @@ async fn handle_session_with_options(
 
     let (capture_target_tx, mut capture_target_rx) =
         mpsc::unbounded_channel::<CaptureTargetEvent>();
+    let video_restart_ctx = VideoRestartContext {
+        session: &session,
+        platform: &platform,
+        telemetry: &telemetry,
+        latest_abr: &latest_abr,
+        capture_target_tx: &capture_target_tx,
+    };
     let rtc_caps_task = {
         let sess_rtc = Arc::clone(&session);
         tokio::spawn(async move {
@@ -2670,28 +2739,24 @@ async fn handle_session_with_options(
                                     })
                                     .await;
                                 let cur_action = session.current_abr_action();
-                                let req = VideoSessionRequest {
-                                    width: new_w,
-                                    height: new_h,
-                                    fps: cur_action.target_fps.min(session.abr_caps().1).max(30),
-                                    bitrate_kbps: cur_action.target_bitrate_kbps.max(2_000),
-                                    codec: current_codec,
-                                    hide_cursor: client_cursor_enabled,
-                                    color_mode: effective_color,
-                                    target_device_name: active_device_name.clone(),
-                                };
-                                video_handles
-                                    .restart(
-                                        &session,
-                                        &platform,
-                                        req,
-                                        current_enc_scale,
-                                        profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
-                                    )
-                                    .await;
+                                restart_video_session(
+                                    &mut video_handles,
+                                    &video_restart_ctx,
+                                    VideoRestartParams {
+                                        width: new_w,
+                                        height: new_h,
+                                        fps: cur_action.target_fps.min(session.abr_caps().1).max(30),
+                                        bitrate_kbps: cur_action.target_bitrate_kbps.max(2_000),
+                                        codec: current_codec,
+                                        hide_cursor: client_cursor_enabled,
+                                        color_mode: effective_color,
+                                        target_device_name: active_device_name.clone(),
+                                        display_scale: current_enc_scale,
+                                        color_profile: profile,
+                                        skip_if_matching: false,
+                                    },
+                                )
+                                .await;
                                 status_tx.send_modify(|s| {
                                     s.encode_width = Some(new_w);
                                     s.encode_height = Some(new_h);
@@ -3009,33 +3074,26 @@ async fn handle_session_with_options(
                                     }
                                     if !video_paused {
                                         let abr_max_fps = session.abr_caps().1;
-                                        let target_kbps = latest_abr
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .target_bitrate_kbps
-                                            .max(2_000);
-                                        let req = VideoSessionRequest {
-                                            width: current_enc_width,
-                                            height: current_enc_height,
-                                            fps: abr_max_fps,
-                                            bitrate_kbps: target_kbps,
-                                            codec: current_codec,
-                                            hide_cursor: client_cursor_enabled,
-                                            color_mode: effective_color,
-                                            target_device_name: active_device_name.clone(),
-                                        };
-                                        video_handles
-                                            .restart(
-                                                &session,
-                                                &platform,
-                                                req,
-                                                current_enc_scale,
-                                                profile,
-                                                telemetry.clone(),
-                                                Arc::clone(&latest_abr),
-                                                Some(capture_target_tx.clone()),
-                                            )
-                                            .await;
+                                        restart_video_session(
+                                            &mut video_handles,
+                                            &video_restart_ctx,
+                                            VideoRestartParams {
+                                                width: current_enc_width,
+                                                height: current_enc_height,
+                                                fps: abr_max_fps,
+                                                bitrate_kbps: clamped_latest_abr_bitrate_kbps(
+                                                    &latest_abr,
+                                                ),
+                                                codec: current_codec,
+                                                hide_cursor: client_cursor_enabled,
+                                                color_mode: effective_color,
+                                                target_device_name: active_device_name.clone(),
+                                                display_scale: current_enc_scale,
+                                                color_profile: profile,
+                                                skip_if_matching: false,
+                                            },
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -3826,28 +3884,24 @@ async fn handle_session_with_options(
                     if !video_paused && hello_is_interactive {
                         let abr_max_fps = session.abr_caps().1;
                         let auth_action = session.current_abr_action();
-                        let req = VideoSessionRequest {
-                            width: enc_w,
-                            height: enc_h,
-                            fps: auth_action.target_fps.min(abr_max_fps).max(30),
-                            bitrate_kbps: auth_action.target_bitrate_kbps.max(2_000),
-                            codec: prefer_codec,
-                            hide_cursor: client_cursor_enabled,
-                            color_mode: effective_color,
-                            target_device_name: active_device_name.clone(),
-                        };
-                        video_handles
-                            .restart(
-                                &session,
-                                &platform,
-                                req,
-                                resolved_scale,
-                                resolved_profile,
-                                telemetry.clone(),
-                                Arc::clone(&latest_abr),
-                                Some(capture_target_tx.clone()),
-                            )
-                            .await;
+                        restart_video_session(
+                            &mut video_handles,
+                            &video_restart_ctx,
+                            VideoRestartParams {
+                                width: enc_w,
+                                height: enc_h,
+                                fps: auth_action.target_fps.min(abr_max_fps).max(30),
+                                bitrate_kbps: auth_action.target_bitrate_kbps.max(2_000),
+                                codec: prefer_codec,
+                                hide_cursor: client_cursor_enabled,
+                                color_mode: effective_color,
+                                target_device_name: active_device_name.clone(),
+                                display_scale: resolved_scale,
+                                color_profile: resolved_profile,
+                                skip_if_matching: false,
+                            },
+                        )
+                        .await;
                     }
                     has_completed_hello = true;
                     status.hello_completed = true;
@@ -3971,35 +4025,24 @@ async fn handle_session_with_options(
                             })
                             .await?;
                         if !video_paused {
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
-                            let req = VideoSessionRequest {
-                                width: current_enc_width,
-                                height: current_enc_height,
-                                fps: effective_fps,
-                                bitrate_kbps: target_kbps,
-                                codec: current_codec,
-                                hide_cursor: client_cursor_enabled,
-                                color_mode: new_effective_color,
-                                target_device_name: active_device_name.clone(),
-                            };
-                            if !video_handles.matches_request(&req) {
-                                video_handles
-                                    .restart(
-                                        &session,
-                                        &platform,
-                                        req,
-                                        current_enc_scale,
-                                        new_profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
-                                    )
-                                    .await;
-                            }
+                            restart_video_session(
+                                &mut video_handles,
+                                &video_restart_ctx,
+                                VideoRestartParams {
+                                    width: current_enc_width,
+                                    height: current_enc_height,
+                                    fps: effective_fps,
+                                    bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
+                                    codec: current_codec,
+                                    hide_cursor: client_cursor_enabled,
+                                    color_mode: new_effective_color,
+                                    target_device_name: active_device_name.clone(),
+                                    display_scale: current_enc_scale,
+                                    color_profile: new_profile,
+                                    skip_if_matching: true,
+                                },
+                            )
+                            .await;
                         } else {
                             video_handles.stop().await;
                         }
@@ -4271,11 +4314,6 @@ async fn handle_session_with_options(
                         }
 
                         if !video_paused {
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
                             let eff_color = effective_video_color_mode(
                                 current_color_mode,
                                 client_supports_hevc_10bit,
@@ -4287,28 +4325,24 @@ async fn handle_session_with_options(
                                 eff_color,
                                 desktop_is_hdr,
                             );
-                            let req = VideoSessionRequest {
-                                width: current_enc_width,
-                                height: current_enc_height,
-                                fps: cap_fps,
-                                bitrate_kbps: target_kbps,
-                                codec: current_codec,
-                                hide_cursor: client_cursor_enabled,
-                                color_mode: eff_color,
-                                target_device_name: active_device_name.clone(),
-                            };
-                            video_handles
-                                .restart(
-                                    &session,
-                                    &platform,
-                                    req,
-                                    current_enc_scale,
-                                    profile,
-                                    telemetry.clone(),
-                                    Arc::clone(&latest_abr),
-                                    Some(capture_target_tx.clone()),
-                                )
-                                .await;
+                            restart_video_session(
+                                &mut video_handles,
+                                &video_restart_ctx,
+                                VideoRestartParams {
+                                    width: current_enc_width,
+                                    height: current_enc_height,
+                                    fps: cap_fps,
+                                    bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
+                                    codec: current_codec,
+                                    hide_cursor: client_cursor_enabled,
+                                    color_mode: eff_color,
+                                    target_device_name: active_device_name.clone(),
+                                    display_scale: current_enc_scale,
+                                    color_profile: profile,
+                                    skip_if_matching: false,
+                                },
+                            )
+                            .await;
                         }
                     }
 
@@ -4368,35 +4402,24 @@ async fn handle_session_with_options(
                             })
                             .await?;
                         if !video_paused {
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
-                            let req = VideoSessionRequest {
-                                width: current_enc_width,
-                                height: current_enc_height,
-                                fps: abr_max_fps,
-                                bitrate_kbps: target_kbps,
-                                codec: current_codec,
-                                hide_cursor: client_cursor_enabled,
-                                color_mode: effective_color,
-                                target_device_name: active_device_name.clone(),
-                            };
-                            if !video_handles.matches_request(&req) {
-                                video_handles
-                                    .restart(
-                                        &session,
-                                        &platform,
-                                        req,
-                                        current_enc_scale,
-                                        profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
-                                    )
-                                    .await;
-                            }
+                            restart_video_session(
+                                &mut video_handles,
+                                &video_restart_ctx,
+                                VideoRestartParams {
+                                    width: current_enc_width,
+                                    height: current_enc_height,
+                                    fps: abr_max_fps,
+                                    bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
+                                    codec: current_codec,
+                                    hide_cursor: client_cursor_enabled,
+                                    color_mode: effective_color,
+                                    target_device_name: active_device_name.clone(),
+                                    display_scale: current_enc_scale,
+                                    color_profile: profile,
+                                    skip_if_matching: true,
+                                },
+                            )
+                            .await;
                         } else {
                             video_handles.stop().await;
                         }
@@ -5187,33 +5210,26 @@ async fn handle_session_with_options(
                             if !video_paused {
                                 if geom_changed || video_handles.control().is_none() {
                                     let abr_max_fps = session.abr_caps().1;
-                                    let target_kbps = latest_abr
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .target_bitrate_kbps
-                                        .max(2_000);
-                                    let req = VideoSessionRequest {
-                                        width: enc_w,
-                                        height: enc_h,
-                                        fps: abr_max_fps,
-                                        bitrate_kbps: target_kbps,
-                                        codec: current_codec,
-                                        hide_cursor: client_cursor_enabled,
-                                        color_mode: effective_color,
-                                        target_device_name: active_device_name.clone(),
-                                    };
-                                    video_handles
-                                        .restart(
-                                            &session,
-                                            &platform,
-                                            req,
-                                            resolved_scale,
-                                            profile,
-                                            telemetry.clone(),
-                                            Arc::clone(&latest_abr),
-                                            Some(capture_target_tx.clone()),
-                                        )
-                                        .await;
+                                    restart_video_session(
+                                        &mut video_handles,
+                                        &video_restart_ctx,
+                                        VideoRestartParams {
+                                            width: enc_w,
+                                            height: enc_h,
+                                            fps: abr_max_fps,
+                                            bitrate_kbps: clamped_latest_abr_bitrate_kbps(
+                                                &latest_abr,
+                                            ),
+                                            codec: current_codec,
+                                            hide_cursor: client_cursor_enabled,
+                                            color_mode: effective_color,
+                                            target_device_name: active_device_name.clone(),
+                                            display_scale: resolved_scale,
+                                            color_profile: profile,
+                                            skip_if_matching: false,
+                                        },
+                                    )
+                                    .await;
                                 } else if let Some(ctrl) = video_handles.control() {
                                     ctrl.request_keyframe();
                                 }
@@ -5355,33 +5371,24 @@ async fn handle_session_with_options(
 
                         if has_completed_hello && !video_paused {
                             let abr_max_fps = session.abr_caps().1;
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
-                            let req = VideoSessionRequest {
-                                width: enc_w,
-                                height: enc_h,
-                                fps: abr_max_fps,
-                                bitrate_kbps: target_kbps,
-                                codec: current_codec,
-                                hide_cursor: client_cursor_enabled,
-                                color_mode: effective_color,
-                                target_device_name: active_device_name.clone(),
-                            };
-                            video_handles
-                                .restart(
-                                    &session,
-                                    &platform,
-                                    req,
-                                    resolved_scale,
-                                    profile,
-                                    telemetry.clone(),
-                                    Arc::clone(&latest_abr),
-                                    Some(capture_target_tx.clone()),
-                                )
-                                .await;
+                            restart_video_session(
+                                &mut video_handles,
+                                &video_restart_ctx,
+                                VideoRestartParams {
+                                    width: enc_w,
+                                    height: enc_h,
+                                    fps: abr_max_fps,
+                                    bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
+                                    codec: current_codec,
+                                    hide_cursor: client_cursor_enabled,
+                                    color_mode: effective_color,
+                                    target_device_name: active_device_name.clone(),
+                                    display_scale: resolved_scale,
+                                    color_profile: profile,
+                                    skip_if_matching: false,
+                                },
+                            )
+                            .await;
                         }
 
                         if desktop_coordinator.allows_normal_input() {
@@ -5626,33 +5633,24 @@ async fn handle_session_with_options(
 
                     if !video_paused {
                         let abr_max_fps = session.abr_caps().1;
-                        let target_kbps = latest_abr
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .target_bitrate_kbps
-                            .max(2_000);
-                        let req = VideoSessionRequest {
-                            width: current_enc_width,
-                            height: current_enc_height,
-                            fps: abr_max_fps,
-                            bitrate_kbps: target_kbps,
-                            codec: current_codec,
-                            hide_cursor: client_cursor_enabled,
-                            color_mode: effective_color,
-                            target_device_name: active_device_name.clone(),
-                        };
-                        video_handles
-                            .restart(
-                                &session,
-                                &platform,
-                                req,
-                                current_enc_scale,
-                                profile,
-                                telemetry.clone(),
-                                Arc::clone(&latest_abr),
-                                Some(capture_target_tx.clone()),
-                            )
-                            .await;
+                        restart_video_session(
+                            &mut video_handles,
+                            &video_restart_ctx,
+                            VideoRestartParams {
+                                width: current_enc_width,
+                                height: current_enc_height,
+                                fps: abr_max_fps,
+                                bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
+                                codec: current_codec,
+                                hide_cursor: client_cursor_enabled,
+                                color_mode: effective_color,
+                                target_device_name: active_device_name.clone(),
+                                display_scale: current_enc_scale,
+                                color_profile: profile,
+                                skip_if_matching: false,
+                            },
+                        )
+                        .await;
                     }
 
                     if desktop_coordinator.allows_normal_input() {
@@ -5728,28 +5726,24 @@ async fn handle_session_with_options(
                                         effective_color,
                                         desktop_is_hdr,
                                     );
-                                    let req = VideoSessionRequest {
-                                        width: current_enc_width,
-                                        height: current_enc_height,
-                                        fps: abr_max_fps,
-                                        bitrate_kbps: resume_kbps,
-                                        codec: current_codec,
-                                        hide_cursor: client_cursor_enabled,
-                                        color_mode: effective_color,
-                                        target_device_name: active_device_name.clone(),
-                                    };
-                                    video_handles
-                                        .restart(
-                                            &session,
-                                            &platform,
-                                            req,
-                                            current_enc_scale,
-                                            profile,
-                                            telemetry.clone(),
-                                            Arc::clone(&latest_abr),
-                                            Some(capture_target_tx.clone()),
-                                        )
-                                        .await;
+                                    restart_video_session(
+                                        &mut video_handles,
+                                        &video_restart_ctx,
+                                        VideoRestartParams {
+                                            width: current_enc_width,
+                                            height: current_enc_height,
+                                            fps: abr_max_fps,
+                                            bitrate_kbps: resume_kbps,
+                                            codec: current_codec,
+                                            hide_cursor: client_cursor_enabled,
+                                            color_mode: effective_color,
+                                            target_device_name: active_device_name.clone(),
+                                            display_scale: current_enc_scale,
+                                            color_profile: profile,
+                                            skip_if_matching: false,
+                                        },
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -13707,6 +13701,132 @@ mod tests {
         srv_task.await.unwrap();
         assert!(platform.release_all_keys_count.load(Ordering::SeqCst) >= 1);
         assert!(platform.emergency_stop_stops.load(Ordering::SeqCst) >= 1);
+        server.close();
+    }
+
+    #[test]
+    fn clamped_latest_abr_bitrate_kbps_clamps_floor_and_recovers_poisoned_lock() {
+        let low = Mutex::new(AbrAction {
+            target_bitrate_kbps: 750,
+            target_fps: 60,
+        });
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&low), 2_000);
+
+        let high = Mutex::new(AbrAction {
+            target_bitrate_kbps: 14_500,
+            target_fps: 120,
+        });
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&high), 14_500);
+
+        let poisoned = Arc::new(Mutex::new(AbrAction {
+            target_bitrate_kbps: 1_200,
+            target_fps: 60,
+        }));
+        let poisoned_clone = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_clone.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(poisoned.is_poisoned());
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&poisoned), 2_000);
+    }
+
+    #[tokio::test]
+    async fn restart_video_session_respects_skip_if_matching_flag() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let token = server.active_pairing_token();
+
+        let srv = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move { Arc::new(srv.accept().await.unwrap()) });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "RestartHelperTest".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: token,
+                client_id: Some("restart-helper-test".into()),
+            })
+            .await
+            .unwrap();
+        let session = accept_task.await.unwrap();
+
+        let mock_platform = Arc::new(MockPlatform::new());
+        let platform: Arc<dyn HostPlatform> = mock_platform.clone();
+        let telemetry: Option<Arc<SessionTelemetry>> = None;
+        let latest_abr = Arc::new(Mutex::new(AbrAction {
+            target_bitrate_kbps: 12_000,
+            target_fps: 60,
+        }));
+        let (capture_target_tx, _capture_target_rx) =
+            mpsc::unbounded_channel::<CaptureTargetEvent>();
+        let (keyframe_unfrozen_tx, _keyframe_unfrozen_rx) = mpsc::channel::<u64>(4);
+
+        let initial_lock = platform.probe_lock_state();
+        let mut video_handles = ActiveVideoHandles::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(DesktopCoordinator::new(
+                1,
+                &initial_lock,
+                DesktopCapabilities::from_system_privilege(initial_lock.service_unlock_available),
+            )),
+            keyframe_unfrozen_tx,
+            Arc::new(Mutex::new((0, false, false))),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let ctx = VideoRestartContext {
+            session: &session,
+            platform: &platform,
+            telemetry: &telemetry,
+            latest_abr: &latest_abr,
+            capture_target_tx: &capture_target_tx,
+        };
+
+        let make_params = |fps: u8, skip_if_matching: bool| VideoRestartParams {
+            width: 1920,
+            height: 1080,
+            fps,
+            bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
+            codec: VideoCodec::Hevc,
+            hide_cursor: true,
+            color_mode: VideoColorMode::Sdr8Bit420,
+            target_device_name: Some("\\\\.\\DISPLAY1".to_string()),
+            display_scale: 2,
+            color_profile: CaptureColorProfile::Sdr8Bit420Bt709,
+            skip_if_matching,
+        };
+
+        // Initial start.
+        restart_video_session(&mut video_handles, &ctx, make_params(60, true)).await;
+        assert_eq!(mock_platform.video_requests.lock().unwrap().len(), 1);
+
+        // Identical request with skip_if_matching=true must skip restart.
+        restart_video_session(&mut video_handles, &ctx, make_params(60, true)).await;
+        assert_eq!(mock_platform.video_requests.lock().unwrap().len(), 1);
+
+        // Identical request with skip_if_matching=false must restart unconditionally.
+        restart_video_session(&mut video_handles, &ctx, make_params(60, false)).await;
+        assert_eq!(mock_platform.video_requests.lock().unwrap().len(), 2);
+
+        // Changed parameter with skip_if_matching=true must restart.
+        restart_video_session(&mut video_handles, &ctx, make_params(120, true)).await;
+        {
+            let reqs = mock_platform.video_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+            assert_eq!(reqs[2].fps, 120);
+            assert_eq!(reqs[2].bitrate_kbps, 12_000);
+        }
+
+        video_handles.stop().await;
         server.close();
     }
 }
