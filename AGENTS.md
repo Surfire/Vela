@@ -30,3 +30,72 @@ Vela is a tiered open-source (v0.8+ `AGPL-3.0-or-later` core with `MIT`-licensed
 4. **Survive All 6 Lifecycle Transitions**: Every new feature or hardware path must survive: (1) cold start / cold plug, (2) >=3 min sustained load or idle, (3) background / display sleep / wake, (4) transport roaming (`LAN <-> USB <-> P2P`), (5) abrupt disconnect & reconnect, and (6) in-place upgrade.
 5. **Ship-What-You-Test & Artifact Verification**: Validate packaged release artifacts (`scripts/verify-artifact-metadata.py`) and UI command routing (`scripts/test-windows-ui-ipc.mjs`), not just unit-tested internals.
 6. **Observability-Driven Regression**: Every field diagnostic log turns into both missing telemetry coverage and an L2/L3 automated regression test.
+
+## Verification Gates
+
+Run all relevant checks before opening a PR (aligned with `.github/workflows/ci.yml`).
+
+### Local Git Hooks (One-Time Setup)
+
+Enable the tracked `.githooks/pre-commit` hook once per clone so formatting, Clippy, FFI header parity, script syntax, version sync, design token, and privacy checks run automatically on staged changes:
+
+```sh
+scripts/install-hooks.sh
+```
+
+### Shared Rust Core (`core/`)
+
+```sh
+cargo fmt --manifest-path core/Cargo.toml --all --check
+cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
+cargo test --manifest-path core/Cargo.toml --locked --workspace
+```
+
+### Windows Host (`windows/`)
+
+```sh
+cargo fmt --manifest-path windows/Cargo.toml --check
+cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path windows/Cargo.toml --locked
+cargo build --manifest-path windows/Cargo.toml --locked
+```
+
+### macOS Host (`macos/`)
+
+```sh
+./scripts/build-rust-macos.sh
+(cd macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors)
+```
+
+### Android Client (`android/`)
+
+```sh
+cargo clippy --manifest-path core/Cargo.toml -p vela-ffi --locked --target aarch64-linux-android -- -D warnings
+./scripts/build-rust-android.sh
+(cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug)
+```
+
+### Scripts, FFI Header Parity, Version Sync, Design Tokens & Privacy Gates
+
+```sh
+diff -u core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
+cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
+sh -n .githooks/pre-commit scripts/install-hooks.sh scripts/package-macos-release.sh
+bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh scripts/e2e-android-adb.sh scripts/e2e-windows-remote-smoke.sh
+scripts/e2e-android-adb.sh --self-test
+scripts/e2e-windows-remote-smoke.sh --self-test
+python3 -B -m py_compile scripts/*.py benchmarks/vela-bench/*.py
+python3 -B scripts/check-ci-scope.py --self-test
+python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+python3 -B -m unittest discover -s benchmarks/vela-bench -p 'test_*.py' -v
+python3 -B scripts/publish-update-feed.py --self-test
+python3 -B scripts/render-release-notes.py --self-test
+python3 -B scripts/check-version-sync.py --self-test
+python3 -B scripts/check-version-sync.py --strict
+python3 -B scripts/check-design-tokens.py --self-test
+python3 -B scripts/check-design-tokens.py
+python3 -B scripts/check-site-and-ui.py --require-node
+python3 -B scripts/collect-baseline.py --self-test
+python3 -B scripts/verify-artifact-metadata.py --self-test
+scripts/privacy-scan.sh
+```

@@ -56,7 +56,7 @@ jobs:
         run: |
           diff -u core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
           cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
-          sh -n scripts/package-macos-release.sh
+          sh -n .githooks/pre-commit scripts/install-hooks.sh scripts/package-macos-release.sh
           bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh scripts/e2e-android-adb.sh scripts/e2e-windows-remote-smoke.sh
           scripts/e2e-android-adb.sh --self-test
           scripts/e2e-windows-remote-smoke.sh --self-test
