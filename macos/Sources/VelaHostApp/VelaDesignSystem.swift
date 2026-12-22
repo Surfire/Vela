@@ -397,7 +397,7 @@ struct VelaSwitch: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .accessibilityAddTraits(.isButton)
-        .accessibilityValue(isOn ? "已开启" : "已关闭")
+        .accessibilityValue(isOn ? L10n.tr("common.on") : L10n.tr("common.off"))
     }
 }
 
@@ -449,12 +449,13 @@ struct VelaSegmentedPicker<Option: Hashable & Identifiable>: View {
 struct VelaLoveGeminiColophon: View {
     @Environment(\.colorScheme) private var colorScheme
 
-    static let colophonText = "用爱和 Gemini 打造"
+    static var colophonText: String { L10n.tr("common.colophon.full") }
     private static let heartRose = Color(red: 0.86, green: 0.33, blue: 0.40)
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
     var body: some View {
+        let suffix = L10n.tr("common.colophon.suffix")
         HStack {
             Spacer(minLength: 0)
             HStack(spacing: 6) {
@@ -462,13 +463,15 @@ struct VelaLoveGeminiColophon: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Self.heartRose)
                 HStack(spacing: 3.5) {
-                    Text("用爱和")
+                    Text(L10n.tr("common.colophon.prefix"))
                         .foregroundStyle(palette.inkSecondary)
                     Text("Gemini")
                         .fontWeight(.semibold)
                         .foregroundStyle(palette.amber)
-                    Text("打造")
-                        .foregroundStyle(palette.inkSecondary)
+                    if !suffix.isEmpty {
+                        Text(suffix)
+                            .foregroundStyle(palette.inkSecondary)
+                    }
                 }
                 Image(systemName: "sparkles")
                     .font(.system(size: 10, weight: .medium))

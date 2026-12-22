@@ -32,7 +32,8 @@ data class HomePreferencesSnapshot(
     val videoColorMode: String = VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE,
     val clientCursorEnabled: Boolean = VelaAppPrefs.DEFAULT_CLIENT_CURSOR_ENABLED,
     val telemetryHudEnabled: Boolean = VelaAppPrefs.DEFAULT_TELEMETRY_HUD_ENABLED,
-    val touchpadConfig: TouchpadTuningConfig = TouchpadTuningConfig()
+    val touchpadConfig: TouchpadTuningConfig = TouchpadTuningConfig(),
+    val appLanguage: String = VelaAppPrefs.DEFAULT_APP_LANGUAGE
 )
 
 /**
@@ -78,6 +79,11 @@ object VelaAppPrefs {
     private const val KEY_GAMEPAD_RUMBLE_INTENSITY = "gamepad_rumble_intensity"
     private const val KEY_GAMEPAD_PHONE_RUMBLE_FALLBACK = "gamepad_phone_rumble_fallback"
     private const val KEY_VIRTUAL_GAMEPAD_CONFIG = "virtual_gamepad_config"
+    private const val KEY_APP_LANGUAGE = "app_language"
+    const val APP_LANGUAGE_SYSTEM: String = ""
+    const val APP_LANGUAGE_ENGLISH: String = "en"
+    const val APP_LANGUAGE_CHINESE_SIMPLIFIED: String = "zh-Hans"
+    const val DEFAULT_APP_LANGUAGE: String = APP_LANGUAGE_SYSTEM
     const val DEFAULT_REMOTE_AUDIO_ENABLED: Boolean = true
     const val DEFAULT_CLIPBOARD_SYNC_ENABLED: Boolean = true
     const val DEFAULT_P2P_ENABLED: Boolean = true
@@ -547,6 +553,34 @@ object VelaAppPrefs {
     fun saveVirtualGamepadConfig(context: Context, config: VirtualGamepadConfig) =
         saveVirtualGamepadConfig(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), config)
 
+    fun normalizeAppLanguage(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.equals("system", ignoreCase = true)) {
+            return APP_LANGUAGE_SYSTEM
+        }
+        val lower = trimmed.lowercase().replace('_', '-')
+        return when {
+            lower == "en" || lower.startsWith("en-") -> APP_LANGUAGE_ENGLISH
+            lower == "zh" || lower == "zh-hans" || lower == "zh-cn" ||
+                lower.startsWith("zh-hans-") || lower.startsWith("zh-cn-") ->
+                APP_LANGUAGE_CHINESE_SIMPLIFIED
+            else -> APP_LANGUAGE_SYSTEM
+        }
+    }
+
+    internal fun getAppLanguage(prefs: SharedPreferences): String =
+        normalizeAppLanguage(prefs.getString(KEY_APP_LANGUAGE, DEFAULT_APP_LANGUAGE))
+
+    internal fun setAppLanguage(prefs: SharedPreferences, languageTag: String) {
+        prefs.edit().putString(KEY_APP_LANGUAGE, normalizeAppLanguage(languageTag)).apply()
+    }
+
+    fun getAppLanguage(context: Context): String =
+        getAppLanguage(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setAppLanguage(context: Context, languageTag: String) =
+        setAppLanguage(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), languageTag)
+
     internal fun loadHomeSnapshot(prefs: SharedPreferences): HomePreferencesSnapshot =
         HomePreferencesSnapshot(
             zoomPreset = DisplayZoomPreset.fromKey(
@@ -566,7 +600,8 @@ object VelaAppPrefs {
             videoColorMode = getVideoColorMode(prefs),
             clientCursorEnabled = isClientCursorEnabled(prefs),
             telemetryHudEnabled = isTelemetryHudEnabled(prefs),
-            touchpadConfig = loadTouchpadTuningConfig(prefs)
+            touchpadConfig = loadTouchpadTuningConfig(prefs),
+            appLanguage = getAppLanguage(prefs)
         )
 
     fun loadHomeSnapshot(context: Context): HomePreferencesSnapshot =

@@ -13,17 +13,17 @@ enum VelaSettingsTab: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .general: return "通用"
-        case .network: return "网络与配对"
-        case .about: return "关于 Vela"
+        case .general: return L10n.tr("settings.tab.general.title")
+        case .network: return L10n.tr("settings.tab.network.title")
+        case .about: return L10n.tr("settings.tab.about.title")
         }
     }
 
     var subtitle: String {
         switch self {
-        case .general: return "启动、窗口与更新"
-        case .network: return "mDNS、异地与配对"
-        case .about: return "版本与开源许可"
+        case .general: return L10n.tr("settings.tab.general.subtitle")
+        case .network: return L10n.tr("settings.tab.network.subtitle")
+        case .about: return L10n.tr("settings.tab.about.subtitle")
         }
     }
 
@@ -69,7 +69,7 @@ final class VelaSettingsWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "Vela 设置"
+        win.title = L10n.tr("settings.window.title")
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
@@ -163,7 +163,7 @@ struct VelaSettingsRootView: View {
                 Circle()
                     .fill(model.connectedClient != nil ? palette.green : palette.accent)
                     .frame(width: 6.5, height: 6.5)
-                Text(model.connectedClient != nil ? "客户端已连接" : "UDP :\(String(model.port))")
+                Text(model.connectedClient != nil ? L10n.tr("settings.sidebar.connected") : "UDP :\(String(model.port))")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(palette.inkSecondary)
                     .lineLimit(1)
@@ -295,23 +295,23 @@ private struct VelaGeneralSettingsTab: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VelaSectionHeader(
-                kicker: "General",
-                title: "通用",
-                description: "设置开机启动、窗口归位、剪贴板和更新。"
+                kicker: L10n.tr("settings.general.kicker"),
+                title: L10n.tr("settings.general.title"),
+                description: L10n.tr("settings.general.description")
             )
 
             // Startup & Window Behavior Card
-            VelaEditorialCard(title: "启动与窗口行为", icon: "macwindow", padding: 12) {
+            VelaEditorialCard(title: L10n.tr("settings.general.card.behavior"), icon: "macwindow", padding: 12) {
                 VStack(spacing: 10) {
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("登录时自动启动 Vela")
+                            Text(L10n.tr("settings.general.launch_at_login.title"))
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
                             Text(
                                 model.isRunningFromAppBundle
-                                    ? "开机后静默常驻菜单栏，随时可连。"
-                                    : "仅在 .app 安装包中支持开机自启。"
+                                    ? L10n.tr("settings.general.launch_at_login.desc_bundle")
+                                    : L10n.tr("settings.general.launch_at_login.desc_non_bundle")
                             )
                             .font(.system(size: 11))
                             .foregroundStyle(palette.inkSecondary)
@@ -331,10 +331,10 @@ private struct VelaGeneralSettingsTab: View {
 
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("断开连接后自动归位窗口")
+                            Text(L10n.tr("settings.general.auto_return.title"))
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text("主动断开立即归位；意外断网后等 15 秒再归位。")
+                            Text(L10n.tr("settings.general.auto_return.desc"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.inkSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -347,10 +347,10 @@ private struct VelaGeneralSettingsTab: View {
 
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("双向剪贴板同步")
+                            Text(L10n.tr("settings.general.clipboard.title"))
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text("仅在连接期间同步文本和图片，不写入剪贴板历史。")
+                            Text(L10n.tr("settings.general.clipboard.desc"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.inkSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -363,26 +363,26 @@ private struct VelaGeneralSettingsTab: View {
 
             // Software Update Card
             VelaEditorialCard(
-                title: "软件更新",
+                title: L10n.tr("settings.updates.card.title"),
                 icon: "arrow.triangle.2.circlepath",
                 padding: 12,
                 trailing: {
                     if updateStore.isPendingIdleInstall {
-                        VelaStatusPill(text: "空闲后自动更新", tone: .amber, icon: "clock.arrow.circlepath")
+                        VelaStatusPill(text: L10n.tr("settings.updates.pill.pending_idle"), tone: .amber, icon: "clock.arrow.circlepath")
                     } else if let release = updateStore.availableRelease {
-                        VelaStatusPill(text: "新版本 v\(release.version)", tone: .amber, icon: "sparkles")
+                        VelaStatusPill(text: L10n.tr("settings.updates.pill.new_version", release.version), tone: .amber, icon: "sparkles")
                     } else if updateStore.hasChecked && updateStore.errorMessage == nil {
-                        VelaStatusPill(text: "已是最新", tone: .green, icon: "checkmark")
+                        VelaStatusPill(text: L10n.tr("settings.updates.pill.up_to_date"), tone: .green, icon: "checkmark")
                     }
                 }
             ) {
                 VStack(alignment: .leading, spacing: 10) {
                     VStack(alignment: .leading, spacing: 7) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("更新渠道")
+                            Text(L10n.tr("settings.updates.channel.title"))
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text("每 24 小时后台自动检查更新。")
+                            Text(L10n.tr("settings.updates.channel.desc"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.inkSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -398,10 +398,10 @@ private struct VelaGeneralSettingsTab: View {
 
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("空闲时自动更新")
+                            Text(L10n.tr("settings.updates.auto_install.title"))
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text("无远程连接且本机空闲 1 分钟后自动原位更新并保留权限")
+                            Text(L10n.tr("settings.updates.auto_install.desc"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.inkSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -423,7 +423,7 @@ private struct VelaGeneralSettingsTab: View {
                                     Image(systemName: "arrow.clockwise")
                                         .font(.system(size: 10.5, weight: .semibold))
                                 }
-                                Text(updateStore.isChecking ? "检查中…" : "检查更新")
+                                Text(updateStore.isChecking ? L10n.tr("settings.updates.button.checking") : L10n.tr("settings.updates.button.check"))
                                     .font(.system(size: 11.5, weight: .semibold))
                             }
                             .foregroundStyle(palette.primaryCtaInk)
@@ -443,8 +443,8 @@ private struct VelaGeneralSettingsTab: View {
                                         .font(.system(size: 11))
                                     Text(
                                         updateStore.installableInPlace
-                                            ? "安装 v\(release.version) 并重启"
-                                            : "下载 v\(release.version)"
+                                            ? L10n.tr("settings.updates.button.install_restart", release.version)
+                                            : L10n.tr("settings.updates.button.download_version", release.version)
                                     )
                                     .font(.system(size: 11.5, weight: .semibold))
                                 }
@@ -486,11 +486,11 @@ private struct VelaGeneralSettingsTab: View {
                             Image(systemName: "wrench.and.screwdriver")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(palette.inkTertiary)
-                            Text("技术细节")
+                            Text(L10n.tr("settings.technical.title"))
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
                             Spacer(minLength: 4)
-                            Text(showTechnicalDetails ? "收起" : "启动服务、剪贴板隔离与签名")
+                            Text(showTechnicalDetails ? L10n.tr("common.collapse") : L10n.tr("settings.technical.summary"))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(palette.inkTertiary)
                             Image(systemName: showTechnicalDetails ? "chevron.up" : "chevron.down")
@@ -505,27 +505,27 @@ private struct VelaGeneralSettingsTab: View {
                         VelaHairline()
                         VStack(alignment: .leading, spacing: 6) {
                             technicalDetailRow(
-                                label: "开机自启",
-                                detail: "使用 macOS ServiceManagement (SMAppService) 注册登录项。"
+                                label: L10n.tr("settings.technical.launch.label"),
+                                detail: L10n.tr("settings.technical.launch.detail")
                             )
                             technicalDetailRow(
-                                label: "剪贴板隔离",
-                                detail: "写入剪贴板时附带 org.nspasteboard.TransientType 标记，避免污染第三方剪贴板历史管理器。"
+                                label: L10n.tr("settings.technical.clipboard.label"),
+                                detail: L10n.tr("settings.technical.clipboard.detail")
                             )
                             if updateStore.isAdHocBuild {
                                 technicalDetailRow(
-                                    label: "签名与更新",
-                                    detail: "当前为社区 Ad-hoc 构建，发现更新将打开 GitHub Releases；运行 scripts/setup-local-signing.sh 绑定本机证书后可原位更新并保留系统权限。"
+                                    label: L10n.tr("settings.technical.signing.label"),
+                                    detail: L10n.tr("settings.technical.signing.adhoc")
                                 )
                             } else if updateStore.isLocalSignerBuild {
                                 technicalDetailRow(
-                                    label: "签名与更新",
-                                    detail: "已绑定本机签名证书（\(VelaUpdater.localSignerCommonName)），原位更新将自动重签并保留辅助功能与录屏权限。"
+                                    label: L10n.tr("settings.technical.signing.label"),
+                                    detail: L10n.tr("settings.technical.signing.local", VelaUpdater.localSignerCommonName)
                                 )
                             } else {
                                 technicalDetailRow(
-                                    label: "签名与更新",
-                                    detail: "已签名发布构建支持原位更新并保留系统权限。"
+                                    label: L10n.tr("settings.technical.signing.label"),
+                                    detail: L10n.tr("settings.technical.signing.signed")
                                 )
                             }
                         }
@@ -563,47 +563,47 @@ private struct VelaNetworkSettingsTab: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VelaSectionHeader(
-                kicker: "Network & Pairing",
-                title: "网络与配对",
-                description: "局域网通过 Bonjour mDNS 自动发现，异地网络优先 Tailscale 或公网 P2P 直连。"
+                kicker: L10n.tr("settings.network.kicker"),
+                title: L10n.tr("settings.network.title"),
+                description: L10n.tr("settings.network.description")
             )
 
             // Discovery & Endpoints Card
             VelaEditorialCard(
-                title: "主机与网络发现",
+                title: L10n.tr("settings.network.card.discovery"),
                 icon: "network",
                 trailing: {
                     VelaStatusPill(
-                        text: model.isBonjourPublished ? "mDNS 已广播" : "mDNS 待就绪",
+                        text: model.isBonjourPublished ? L10n.tr("settings.network.mdns.published") : L10n.tr("settings.network.mdns.pending"),
                         tone: model.isBonjourPublished ? .green : .neutral,
                         showDot: true
                     )
                 }
             ) {
                 VStack(spacing: 8) {
-                    infoRow(label: "主机名称", value: model.hostName)
+                    infoRow(label: L10n.tr("settings.network.row.hostname"), value: model.hostName)
                     VelaHairline()
-                    infoRow(label: "Bonjour 服务", value: "\(VelaBonjourAdvertiser.serviceType) · UDP :\(model.port)")
+                    infoRow(label: L10n.tr("settings.network.row.bonjour"), value: "\(VelaBonjourAdvertiser.serviceType) · UDP :\(model.port)")
                     VelaHairline()
                     infoRow(
-                        label: "局域网 IP",
-                        value: model.lanIp.isEmpty ? "未检测到物理局域网" : model.lanIp,
-                        badge: model.lanIp.isEmpty ? nil : ("局域网", .green)
+                        label: L10n.tr("settings.network.row.lan_ip"),
+                        value: model.lanIp.isEmpty ? L10n.tr("settings.network.lan.none") : model.lanIp,
+                        badge: model.lanIp.isEmpty ? nil : (L10n.tr("settings.network.lan.badge"), .green)
                     )
                     VelaHairline()
                     infoRow(
-                        label: "Tailscale IP",
+                        label: L10n.tr("settings.network.row.tailscale"),
                         value: model.tailscaleIp.isEmpty
-                            ? "未检测到"
+                            ? L10n.tr("common.not_detected")
                             : (model.magicDNSSuffix.map { "\(model.tailscaleIp) · \($0)" } ?? model.tailscaleIp),
-                        badge: model.tailscaleIp.isEmpty ? ("仅限局域网", .neutral) : ("异地就绪", .accent)
+                        badge: model.tailscaleIp.isEmpty ? (L10n.tr("settings.network.tailscale.lan_only"), .neutral) : (L10n.tr("settings.network.tailscale.ready"), .accent)
                     )
                     if !model.p2pEndpointId.isEmpty {
                         VelaHairline()
                         infoRow(
-                            label: "P2P 节点",
+                            label: L10n.tr("settings.network.row.p2p_node"),
                             value: model.p2pEndpointId,
-                            badge: ("P2P 就绪", .accent)
+                            badge: (L10n.tr("settings.network.p2p.badge"), .accent)
                         )
                     }
                 }
@@ -621,12 +621,12 @@ private struct VelaNetworkSettingsTab: View {
                             Image(systemName: "point.3.connected.trianglepath.dotted")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.accent)
-                            Text("网络与 P2P 打洞（高级）")
+                            Text(L10n.tr("settings.network.p2p.advanced_title"))
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
                             Spacer(minLength: 4)
                             VelaStatusPill(
-                                text: model.p2pEnabled ? "已开启" : "已关闭",
+                                text: model.p2pEnabled ? L10n.tr("common.on") : L10n.tr("common.off"),
                                 tone: model.p2pEnabled ? .green : .neutral,
                                 showDot: model.p2pEnabled
                             )
@@ -643,10 +643,10 @@ private struct VelaNetworkSettingsTab: View {
 
                         HStack(alignment: .center, spacing: 12) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("启用公网 P2P 打洞（默认开启，不与 Tailscale 冲突）")
+                                Text(L10n.tr("settings.network.p2p.enable_title"))
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(palette.inkPrimary)
-                                Text("在局域网和 Tailscale 不可达时自动尝试端到端 NAT 穿透；修改后下次重启生效。")
+                                Text(L10n.tr("settings.network.p2p.enable_desc"))
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(palette.inkSecondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -658,10 +658,10 @@ private struct VelaNetworkSettingsTab: View {
                         VelaHairline()
 
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("自定义 Relay 中继地址")
+                            Text(L10n.tr("settings.network.p2p.relay_title"))
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
-                            TextField("留空使用默认全球 Relay 中继节点", text: $model.customRelayURL)
+                            TextField(L10n.tr("settings.network.p2p.relay_placeholder"), text: $model.customRelayURL)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundStyle(palette.inkPrimary)
@@ -674,7 +674,7 @@ private struct VelaNetworkSettingsTab: View {
                                 )
                                 .disabled(!model.p2pEnabled)
                                 .opacity(model.p2pEnabled ? 1.0 : 0.55)
-                            Text("可选：填写自建中继 HTTPS URL（留空则使用默认全球 Relay）。")
+                            Text(L10n.tr("settings.network.p2p.relay_desc"))
                                 .font(.system(size: 10))
                                 .foregroundStyle(palette.inkTertiary)
                         }
@@ -695,7 +695,7 @@ private struct VelaNetworkSettingsTab: View {
                                 Image(systemName: "globe.asia.australia.fill")
                                     .font(.system(size: 12))
                                     .foregroundStyle(palette.accent)
-                                Text("需要外出或跨网访问 Mac？查看 Tailscale 异地直连指南")
+                                Text(L10n.tr("settings.network.tailscale_guide.title"))
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundStyle(palette.inkPrimary)
                                 Spacer(minLength: 4)
@@ -710,9 +710,9 @@ private struct VelaNetworkSettingsTab: View {
                         if showTailscaleGuide {
                             VelaHairline()
                             VStack(alignment: .leading, spacing: 6) {
-                                guideStep("1", "在 Mac 与 Android 端安装 Tailscale 并登录同一账号。")
-                                guideStep("2", "开启 Tailscale 后点击刷新，Vela 将自动识别 100.64.x.x 地址并写入配对码。")
-                                guideStep("3", "外出时 Android 端将优先尝试直连，无感切换至加密 UDP 隧道。")
+                                guideStep("1", L10n.tr("settings.network.tailscale_guide.step1"))
+                                guideStep("2", L10n.tr("settings.network.tailscale_guide.step2"))
+                                guideStep("3", L10n.tr("settings.network.tailscale_guide.step3"))
                             }
                             .padding(.top, 2)
                         }
@@ -722,13 +722,13 @@ private struct VelaNetworkSettingsTab: View {
 
             // QR & TLS Fingerprint Card
             pairingSecurityCard
-                .alert("确认撤销全部已授权设备？", isPresented: $showRevokeConfirm) {
-                    Button("取消", role: .cancel) {}
-                    Button("立即撤销并刷新配对码", role: .destructive) {
+                .alert(L10n.tr("settings.pairing.revoke.alert_title"), isPresented: $showRevokeConfirm) {
+                    Button(L10n.tr("common.cancel"), role: .cancel) {}
+                    Button(L10n.tr("settings.pairing.revoke.alert_confirm"), role: .destructive) {
                         model.revokeAllAuthorizedPeers()
                     }
                 } message: {
-                    Text("将立即断开当前连接、清空全部 \(model.authorizedPeerCount) 台已配对设备凭证，并生成新的配对二维码。之后您的设备需重新扫码配对。")
+                    Text(L10n.tr("settings.pairing.revoke.alert_message", model.authorizedPeerCount))
                 }
         }
     }
@@ -737,11 +737,11 @@ private struct VelaNetworkSettingsTab: View {
     private var pairingSecurityCard: some View {
         let isShielded = model.authorizedPeerCount > 0 && !model.isSettingsQRRevealed
         VelaEditorialCard(
-            title: "mTLS 1.3 一次性证书配对",
+            title: L10n.tr("settings.pairing.card.title"),
             icon: "qrcode",
             trailing: {
                 VelaStatusPill(
-                    text: "已授权 \(model.authorizedPeerCount) 台",
+                    text: L10n.tr("settings.pairing.authorized_count", model.authorizedPeerCount),
                     tone: model.authorizedPeerCount > 0 ? .green : .neutral
                 )
             }
@@ -775,10 +775,10 @@ private struct VelaNetworkSettingsTab: View {
                     Image(systemName: "lock.shield.fill")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text("已防截屏保护")
+                    Text(L10n.tr("settings.pairing.qr.shielded"))
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.white)
-                    Button("点击显示") {
+                    Button(L10n.tr("settings.pairing.qr.reveal")) {
                         model.revealSettingsQRTemporarily()
                     }
                     .buttonStyle(.plain)
@@ -796,7 +796,7 @@ private struct VelaNetworkSettingsTab: View {
 
     private var pairingSecurityDetails: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("SHA-256 证书指纹")
+            Text(L10n.tr("settings.pairing.fingerprint.title"))
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(palette.inkTertiary)
 
@@ -808,7 +808,7 @@ private struct VelaNetworkSettingsTab: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
-            Text("一次性配对码在配对成功后自动刷新；若误将二维码截屏发群，可立即刷新配对码或撤销全部已授权设备。")
+            Text(L10n.tr("settings.pairing.security_hint"))
                 .font(.system(size: 10.5))
                 .foregroundStyle(palette.amber)
 
@@ -819,7 +819,7 @@ private struct VelaNetworkSettingsTab: View {
                     HStack(spacing: 5) {
                         Image(systemName: "doc.on.doc")
                             .font(.system(size: 10.5))
-                        Text("复制配对码")
+                        Text(L10n.tr("settings.pairing.copy_code"))
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(palette.primaryCtaInk)
@@ -835,7 +835,7 @@ private struct VelaNetworkSettingsTab: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.system(size: 10))
-                        Text("刷新配对码")
+                        Text(L10n.tr("settings.pairing.refresh_code"))
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundStyle(palette.inkPrimary)
@@ -853,7 +853,7 @@ private struct VelaNetworkSettingsTab: View {
                     Button {
                         showRevokeConfirm = true
                     } label: {
-                        Text("撤销全部授权")
+                        Text(L10n.tr("settings.pairing.revoke_all"))
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.red)
                             .padding(.horizontal, 10)
@@ -940,7 +940,7 @@ struct VelaAboutSettingsTab: View {
                         .background(palette.accentSoft, in: Capsule(style: .continuous))
                 }
 
-                Text("轻量、无打扰的 macOS 虚拟副屏宿主")
+                Text(L10n.tr("settings.about.tagline"))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.inkSecondary)
                     .multilineTextAlignment(.center)
@@ -960,7 +960,7 @@ struct VelaAboutSettingsTab: View {
                                 Image(systemName: "arrow.triangle.2.circlepath")
                                     .font(.system(size: 11, weight: .semibold))
                             }
-                            Text(updateStore.isChecking ? "检查中…" : "检查更新")
+                            Text(updateStore.isChecking ? L10n.tr("settings.updates.button.checking") : L10n.tr("settings.updates.button.check"))
                                 .font(.system(size: 11.5, weight: .semibold))
                         }
                         .foregroundStyle(palette.primaryCtaInk)
@@ -984,7 +984,7 @@ struct VelaAboutSettingsTab: View {
                         HStack(spacing: 5) {
                             Image(systemName: "doc.text.magnifyingglass")
                                 .font(.system(size: 10.5))
-                            Text("导出诊断日志")
+                            Text(L10n.tr("settings.about.export_diagnostics"))
                                 .font(.system(size: 11.5, weight: .medium))
                         }
                         .foregroundStyle(palette.inkPrimary)
@@ -1026,11 +1026,11 @@ struct VelaAboutSettingsTab: View {
         if updateStore.isInstalling {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.mini)
-                Text(updateStore.statusMessage ?? "正在下载更新…")
+                Text(updateStore.statusMessage ?? L10n.tr("settings.about.downloading_update"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(palette.inkPrimary)
                     .lineLimit(1)
-                Button("换源") {
+                Button(L10n.tr("settings.about.switch_mirror")) {
                     updateStore.switchDownloadSource()
                 }
                 .buttonStyle(.plain)
@@ -1047,12 +1047,12 @@ struct VelaAboutSettingsTab: View {
                     .foregroundStyle(palette.amber)
                 Text(
                     release.build.isEmpty
-                        ? "发现新版本 v\(release.version)"
-                        : "发现新版本 v\(release.version) (build \(release.build))"
+                        ? L10n.tr("settings.about.new_version", release.version)
+                        : L10n.tr("settings.about.new_version_build", release.version, release.build)
                 )
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(palette.inkPrimary)
-                Button(updateStore.installableInPlace ? "立即更新" : "下载") {
+                Button(updateStore.installableInPlace ? L10n.tr("settings.about.update_now") : L10n.tr("settings.about.download")) {
                     updateStore.installOrOpenDownload()
                 }
                 .buttonStyle(.plain)
@@ -1096,7 +1096,7 @@ struct VelaAboutSettingsTab: View {
             )
             NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
         } catch {
-            diagnosticExportError = "导出诊断日志失败：\(error.localizedDescription)"
+            diagnosticExportError = L10n.tr("settings.about.export_failed", error.localizedDescription)
         }
     }
 

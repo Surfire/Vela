@@ -140,6 +140,7 @@ import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VelaDisplayProfile
 import app.vela.android.prefs.VelaHardwareCapabilities
 import app.vela.android.prefs.VelaHostStore
+import app.vela.android.prefs.VelaLocaleHelper
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
 import app.vela.android.session.BackgroundResumeProbeTracker
@@ -1197,6 +1198,10 @@ internal fun flushActiveGamepadsToNeutralDirect(
 }
 
 class SessionActivity : FragmentActivity() {
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(VelaLocaleHelper.wrapContext(newBase))
+    }
+
     companion object {
         const val EXTRA_EPHEMERAL_LAN_HINTS = "ephemeral_lan_hints"
         const val EXTRA_GLOBAL_IPV6S = "global_ipv6s"

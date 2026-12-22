@@ -1,0 +1,287 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Vela</string>
+
+    <!-- Common -->
+    <string name="common_cancel">Cancel</string>
+    <string name="common_close">Close</string>
+    <string name="common_got_it">Got it</string>
+    <string name="common_add">Add</string>
+    <string name="common_retry">Retry</string>
+    <string name="common_resume">Resume</string>
+    <string name="common_unlock">Unlock</string>
+    <string name="common_repair">Re-pair</string>
+    <string name="common_reconnect">Reconnect</string>
+    <string name="common_default_computer_name">My Computer</string>
+
+    <!-- Colophon -->
+    <string name="colophon_prefix">Made with love &amp;</string>
+    <string name="colophon_suffix">.</string>
+    <string name="colophon_accessibility">Made with love and Gemini</string>
+
+    <!-- Home Header & Navigation -->
+    <string name="home_title_computers">Computers</string>
+    <string name="home_cd_settings">Settings</string>
+    <string name="home_cd_scan_qr">Scan QR to pair</string>
+    <string name="home_cd_add_computer">Add new computer</string>
+    <string name="home_cd_edit_host">Edit host configuration</string>
+    <string name="home_cd_host_action">%1$s: %2$s</string>
+
+    <!-- Home Network Summary -->
+    <string name="home_net_lan_remote_p2p">LAN · Remote · P2P</string>
+    <string name="home_net_lan_remote">LAN · Remote</string>
+    <string name="home_net_lan_p2p">LAN · P2P</string>
+    <string name="home_net_lan_addr">LAN · %1$s</string>
+    <string name="home_net_remote_p2p">Remote · P2P</string>
+    <string name="home_net_remote_addr">Remote · %1$s</string>
+    <string name="home_net_p2p_addr">P2P · %1$s…</string>
+    <string name="home_net_empty_hint">Scan QR or tap + above to add a computer</string>
+
+    <!-- Home Host Status & Cards -->
+    <string name="home_status_online_lan">LAN Online</string>
+    <string name="home_status_host_locked">Locked</string>
+    <string name="home_status_offline">Offline</string>
+    <string name="home_status_needs_repair">Needs Re-pairing</string>
+    <string name="home_status_standby_paired">Paired</string>
+    <string name="home_preview_badge_cached">Cached snapshot</string>
+    <string name="home_preview_cd_cached">Cached snapshot preview</string>
+    <string name="home_last_display_prefix">%1$s · Last screen: %2$s</string>
+    <string name="home_primary_resume">Resume %1$s</string>
+    <string name="home_primary_resume_with_screen">Resume %1$s · %2$s</string>
+    <string name="home_primary_unlock">Unlock %1$s</string>
+    <string name="home_primary_retry">Retry %1$s</string>
+    <string name="home_primary_repair">Scan QR to Re-pair</string>
+    <string name="home_secondary_edit_host">Edit Host</string>
+    <string name="home_remaining_hosts_title">Other Saved Computers (Recent)</string>
+    <string name="home_discovered_default_title">Computers on LAN</string>
+    <string name="home_discovered_new_needs_pair">New Computers on LAN · QR Pairing Required</string>
+    <string name="home_discovered_needs_pair">Computers on LAN · QR Pairing Required</string>
+    <string name="home_discovered_fill_title">Computers on LAN (Tap to Fill)</string>
+    <string name="home_discovered_requires_qr_badge">QR pairing required</string>
+    <string name="home_placeholder_ready">Secondary Display Ready</string>
+    <string name="home_placeholder_hint">Desktop preview appears after connecting</string>
+
+    <!-- First-Run Onboarding -->
+    <string name="onboarding_headline">Turn your phone into an ultra-fast secondary display</string>
+    <string name="onboarding_subtitle">Open Vela on your computer to show the pairing QR code, then scan to pair securely. Devices on the same LAN also require QR pairing.</string>
+    <string name="onboarding_scan_qr">Scan QR to Pair</string>
+    <string name="onboarding_cd_scan_qr">Scan QR code to pair computer</string>
+    <string name="onboarding_paste_code">Paste Code</string>
+    <string name="onboarding_manual_add">Manual Setup</string>
+
+    <!-- Host Config Sheet -->
+    <string name="host_sheet_edit_title">Edit Computer</string>
+    <string name="host_sheet_add_title">Add Computer</string>
+    <string name="host_sheet_subtitle">Pair multiple Macs and Windows PCs simultaneously. Scanning or pasting a pairing code automatically adds while preserving existing computers.</string>
+    <string name="host_sheet_manual_toggle">Manual IP / Port &amp; Advanced Parameters</string>
+    <string name="host_sheet_cd_collapse_manual">Collapse manual setup</string>
+    <string name="host_sheet_cd_expand_manual">Expand manual setup</string>
+    <string name="host_sheet_field_name">Computer Name</string>
+    <string name="host_sheet_field_name_placeholder">e.g. MacBook Pro or Windows PC</string>
+    <string name="host_sheet_field_lan_ip">LAN IP</string>
+    <string name="host_sheet_field_lan_ip_placeholder">e.g. 192.168.1.100</string>
+    <string name="host_sheet_field_remote_ip">Remote / Tailscale IP</string>
+    <string name="host_sheet_field_remote_ip_placeholder">e.g. 100.64.x.x</string>
+    <string name="host_sheet_field_port">Port</string>
+    <string name="host_sheet_field_fingerprint">Security Fingerprint (auto-bound on first connect)</string>
+    <string name="host_sheet_field_fingerprint_placeholder">64-character hex fingerprint</string>
+    <string name="host_sheet_field_p2p">P2P Endpoint ID (optional, auto-filled by QR)</string>
+    <string name="host_sheet_field_p2p_placeholder">Used for P2P hole-punching fallback without public IP</string>
+    <string name="host_sheet_clear_fingerprint">Clear Fingerprint</string>
+    <string name="host_sheet_clear_password">Clear Saved Unlock Password</string>
+    <string name="host_sheet_delete_computer">Delete Computer</string>
+    <string name="host_sheet_save_only">Save Only</string>
+    <string name="host_sheet_save_and_connect">Save &amp; Connect</string>
+    <string name="host_sheet_feedback_parsed">Pairing code parsed and added to computer list</string>
+    <string name="host_sheet_feedback_invalid_clipboard">No valid pairing code found in clipboard</string>
+    <string name="host_sheet_feedback_filled_lan">Filled details for %1$s from LAN</string>
+    <string name="host_sheet_feedback_cleared_password">Cleared saved unlock password</string>
+    <string name="host_sheet_feedback_endpoint_required">Enter at least a LAN IP, Remote IP, or P2P Endpoint ID</string>
+
+    <!-- Settings Sheet -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_language">Language</string>
+    <string name="settings_language_system">System</string>
+    <string name="settings_language_en">English</string>
+    <string name="settings_language_zh">简体中文</string>
+    <string name="settings_display_zoom">Secondary Display Text Size</string>
+    <string name="settings_zoom_comfort">Large</string>
+    <string name="settings_zoom_standard">Standard</string>
+    <string name="settings_zoom_compact">Compact</string>
+    <string name="settings_default_control">Default Input Mode</string>
+    <string name="settings_control_trackpad">Trackpad</string>
+    <string name="settings_control_direct_touch">Direct Touch</string>
+    <string name="settings_gesture_preset">Trackpad Gesture Preset</string>
+    <string name="settings_gesture_mac_native">macOS Native</string>
+    <string name="settings_gesture_mac_native_sub">Standard macOS multi-finger gestures (3-finger swipe &amp; Mission Control)</string>
+    <string name="settings_gesture_android_compat">Android Compatible</string>
+    <string name="settings_gesture_android_compat_sub">Avoids Android system 3-finger screenshot gestures</string>
+    <string name="settings_gesture_one_handed">One-Handed Capsule</string>
+    <string name="settings_gesture_one_handed_sub">Optimized for thumb reach with quick capsule triggers</string>
+    <string name="settings_auto_keyboard">Auto-show keyboard on text fields</string>
+    <string name="settings_remote_audio_title">Remote Audio (On by default)</string>
+    <string name="settings_remote_audio_sub">Phone volume keys directly adjust remote playback volume in session</string>
+    <string name="settings_clipboard_sync_title">Bidirectional Clipboard Sync</string>
+    <string name="settings_clipboard_sync_sub">Automatically syncs text and images only while connected</string>
+    <string name="settings_swap_ctrl_cmd_title">External Keyboard Ctrl ↔ ⌘ Swap</string>
+    <string name="settings_swap_ctrl_cmd_sub">Maps external keyboard Ctrl to Command (⌘) when connected to Mac</string>
+    <string name="settings_auto_accept_files_title">Auto-accept Files from Computer</string>
+    <string name="settings_auto_accept_files_sub">When off, prompts before receiving each file (512 MB max per file)</string>
+    <string name="settings_keepalive_title">Background Keepalive (Notifications &amp; Battery)</string>
+    <string name="settings_keepalive_optimal">Optimal: Notifications allowed &amp; battery unrestricted</string>
+    <string name="settings_keepalive_no_notif">Notifications disabled: background keepalive may be interrupted</string>
+    <string name="settings_keepalive_battery_restricted">Battery restricted: disable optimization for stable background sessions</string>
+    <string name="settings_keepalive_enable_notif">Enable Notifications</string>
+    <string name="settings_keepalive_open_settings">Configure</string>
+    <string name="settings_keepalive_optimize">Optimize</string>
+    <string name="settings_keepalive_cd_battery">Open battery optimization settings</string>
+    <string name="settings_keepalive_cd_view">View background keepalive settings</string>
+
+    <!-- Advanced Network -->
+    <string name="settings_network_title">Network &amp; P2P Hole-Punching (Advanced)</string>
+    <string name="settings_network_usb_only_summary">USB Wired Only (ADB) · No Wi-Fi / P2P</string>
+    <string name="settings_network_p2p_auto">P2P On · Auto Global Relay</string>
+    <string name="settings_network_p2p_custom">P2P On · Custom Relay</string>
+    <string name="settings_network_lan_only">LAN &amp; Tailscale Direct Only</string>
+    <string name="settings_network_cd_collapse">Collapse advanced network settings</string>
+    <string name="settings_network_cd_expand">Expand advanced network settings</string>
+    <string name="settings_usb_title">USB Wired Transport (ADB)</string>
+    <string name="usb_mode_auto_short">Prefer USB</string>
+    <string name="usb_mode_auto_sub">Uses USB wired automatically when plugged in with USB debugging; falls back seamlessly to Wi-Fi / P2P</string>
+    <string name="usb_mode_only_short">USB Only</string>
+    <string name="usb_mode_only_sub">Forces ADB wired cable channel only; never uses Wi-Fi, cellular, or P2P</string>
+    <string name="usb_mode_wireless_short">Prefer Wireless</string>
+    <string name="usb_mode_wireless_sub">Prefers Wi-Fi / LAN direct; uses USB as fallback when wireless is unavailable</string>
+    <string name="settings_p2p_enable_title">Enable Public P2P Fallback</string>
+    <string name="settings_p2p_enable_sub">Uses zero VPN slots; coexists with Clash / Tailscale</string>
+    <string name="settings_custom_relay_label">Custom Relay URL (Optional)</string>
+    <string name="settings_custom_relay_placeholder">Leave blank for automatic global relay</string>
+
+    <!-- Updates & Diagnostics -->
+    <string name="settings_diag_version_title">Diagnostics &amp; Version</string>
+    <string name="update_channel_stable">Stable</string>
+    <string name="update_channel_beta">Beta</string>
+    <string name="update_found_version">New version available v%1$s</string>
+    <string name="update_current_version">Current version v%1$s</string>
+    <string name="update_up_to_date">Up to date (v%1$s)</string>
+    <string name="update_check_failed">Update check failed: %1$s</string>
+    <string name="update_error_network">Network error</string>
+    <string name="update_default_notes">Includes performance improvements and bug fixes</string>
+    <string name="update_source_github">Source: GitHub Releases (%1$s)</string>
+    <string name="update_probing_mirror">Selecting fastest download mirror…</string>
+    <string name="update_switching_mirror">Switching to a faster mirror…</string>
+    <string name="update_verified_with_source">Verified (%1$s), tap to install</string>
+    <string name="update_verified">Verified, tap to install</string>
+    <string name="update_download_failed">Download or verification failed</string>
+    <string name="update_apk_expired">Installer expired, please download again</string>
+    <string name="update_allow_unknown_sources">Allow Vela to install apps in System Settings, then return and retry</string>
+    <string name="update_installer_failed">Unable to open installer: %1$s</string>
+    <string name="update_btn_switch_mirror">Mirror</string>
+    <string name="update_btn_install">Install</string>
+    <string name="update_btn_download">Download</string>
+    <string name="update_btn_checking">Checking…</string>
+    <string name="update_btn_check">Check Updates</string>
+    <string name="diag_logs_title">Diagnostic Logs</string>
+    <string name="diag_logs_default_sub">IPs and pairing tokens are automatically redacted</string>
+    <string name="diag_logs_generating">Generating redacted logs…</string>
+    <string name="diag_logs_exported">Exported %1$s</string>
+    <string name="diag_logs_share_failed">Unable to open share sheet: %1$s</string>
+    <string name="diag_logs_export_failed">Export failed: %1$s</string>
+    <string name="diag_logs_unknown_error">Unknown error</string>
+    <string name="diag_logs_storage_error">Storage error</string>
+    <string name="diag_logs_exporting">Exporting…</string>
+    <string name="diag_logs_export_btn">Export Logs</string>
+
+    <!-- Session Overlays -->
+    <string name="session_connecting_host">Connecting to %1$s…</string>
+    <string name="session_preparing_virtual_display">Preparing virtual display…</string>
+    <string name="session_return_scan">Back to QR</string>
+    <string name="session_manual_rfb_unlock">Screen Sharing Unlock</string>
+    <string name="session_mic_streaming_cd">Phone microphone streaming</string>
+    <string name="session_mic_label">Mic</string>
+    <string name="session_focus_borrow">Borrow Focus</string>
+    <string name="session_hud_thermal">Thermal</string>
+    <string name="session_refresh_frame">Refresh Frame</string>
+    <string name="session_ax_default_title">Accessibility Node</string>
+    <string name="session_ax_copy_text">Copy Semantic Text</string>
+    <string name="session_file_unknown_size">Unknown size</string>
+    <string name="session_file_offer_title">Incoming file from %1$s</string>
+    <string name="session_file_reject">Decline</string>
+    <string name="session_file_auto_accept_session">Auto-accept this session</string>
+    <string name="session_file_accept">Accept</string>
+    <string name="session_voice_preview_label">Voice Preview (Enter-safe for terminals)</string>
+    <string name="session_voice_insert_only">Insert Only</string>
+    <string name="session_voice_insert_enter">Insert &amp; Enter ↵</string>
+
+    <!-- Session More Sheet -->
+    <string name="session_orientation_portrait">Portrait</string>
+    <string name="session_orientation_landscape">Landscape</string>
+    <string name="session_switch_screen">Switch Screen</string>
+    <string name="session_add_multi_host">+ Multi-Host</string>
+    <string name="session_low_fps_fallback">Frame rate anomaly detected</string>
+    <string name="session_display_target">Display Target</string>
+    <string name="session_virtual_display_unavailable">Virtual display unavailable: install a virtual display driver on the host (e.g. MTT VDD / SudoVDA)</string>
+    <string name="session_orientation_lock">Lock</string>
+    <string name="session_orientation_locked">Locked</string>
+    <string name="session_orientation_follow_system">Auto Rotate</string>
+    <string name="session_audio_on">Audio On</string>
+    <string name="session_audio_muted">Muted</string>
+    <string name="session_rotate_landscape">Landscape</string>
+    <string name="session_rotate_portrait">Portrait</string>
+    <string name="session_send_file">Send File</string>
+    <string name="session_voice_stop">Stop Voice</string>
+    <string name="session_voice_input">Voice</string>
+    <string name="session_windows_overview">Windows</string>
+    <string name="session_return_windows">Return All</string>
+    <string name="session_shortcut_hide">Hide Keys</string>
+    <string name="session_shortcut_show">Shortcuts</string>
+    <string name="session_trackpad_gestures">Trackpad &amp; Gestures</string>
+    <string name="session_three_finger_conflict">3-Finger Conflict</string>
+    <string name="session_cd_open_gestures">Open trackpad and gesture settings</string>
+    <string name="session_gamepad_title">Gamepad</string>
+    <string name="session_gamepad_physical_count">%1$d Physical</string>
+    <string name="session_gamepad_no_driver">No Driver</string>
+    <string name="session_gamepad_virtual_off">Hide Pad</string>
+    <string name="session_gamepad_virtual_on">Virtual Pad</string>
+    <string name="session_cd_open_gamepad">Open gamepad settings</string>
+    <string name="session_keepalive_status">Background Keepalive</string>
+    <string name="session_advanced_settings">Advanced Settings</string>
+    <string name="session_cd_collapse_advanced">Collapse advanced settings</string>
+    <string name="session_cd_expand_advanced">Expand advanced settings</string>
+    <string name="session_refresh_rate">Refresh Rate</string>
+    <string name="session_refresh_auto">Auto (%1$dHz)</string>
+    <string name="session_color_quality">Color Quality</string>
+    <string name="session_color_auto">Auto</string>
+    <string name="session_display_placement">Display Placement</string>
+    <string name="session_placement_right">Right Edge</string>
+    <string name="session_placement_left">Left Edge</string>
+    <string name="session_placement_corner">Isolated Corner</string>
+    <string name="session_client_cursor">Local Low-Latency Cursor</string>
+    <string name="session_relative_mouse">Relative Mouse (FPS)</string>
+    <string name="session_telemetry_hud">Performance Telemetry HUD (RTT / FPS)</string>
+    <string name="session_ax_inspect_title">Inspect Focused Element (AX)</string>
+    <string name="session_ax_inspect_sub">Debug: read current macOS accessibility node</string>
+    <string name="session_disconnect_current_host">Disconnect Current Host</string>
+    <string name="session_disconnect">Disconnect</string>
+    <string name="session_standby_hosts_kept">%1$d standby host(s) remain connected</string>
+    <string name="session_multi_host_online">Multi-Host (%1$d online)</string>
+    <string name="session_host_switcher">Switch Host</string>
+    <string name="session_connect_other_host">+ Connect Host</string>
+    <string name="session_host_active">Active</string>
+    <string name="session_host_standby_displays">Standby · Instant · %1$d displays</string>
+    <string name="session_host_standby">Standby · Instant</string>
+    <string name="session_host_connecting">Connecting…</string>
+    <string name="session_host_reconnecting">Reconnecting…</string>
+    <string name="session_host_disconnected">Disconnected</string>
+    <string name="session_host_tap_connect">Tap to connect</string>
+    <string name="session_cd_disconnect_host">Disconnect %1$s</string>
+    <string name="session_dock_cd_edit_shortcuts">Edit custom shortcuts</string>
+    <string name="session_dock_add_custom">+ Custom</string>
+
+    <!-- QR Scanner & Shortcut Editor -->
+    <string name="qr_permission_denied">Camera permission denied. Cannot scan QR code.</string>
+    <string name="qr_invalid_code">Not a Vela pairing code. Point at the Vela QR code on your computer.</string>
+    <string name="shortcut_editor_title">Custom Shortcuts</string>
+    <string name="shortcut_editor_reset">Reset Defaults</string>
+    <string name="shortcut_editor_placeholder">Custom label (auto: %1$s, e.g. Spotlight)</string>
+</resources>

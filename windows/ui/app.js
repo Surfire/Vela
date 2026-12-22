@@ -417,10 +417,20 @@
 
   function applyLocale() {
     const zh = isZh();
+    if (document.documentElement) {
+      document.documentElement.setAttribute("lang", zh ? "zh-CN" : "en");
+    }
     document.querySelectorAll("[data-zh]").forEach((el) => {
       const txt = zh ? el.getAttribute("data-zh") : el.getAttribute("data-en");
       if (txt !== null) {
         el.textContent = txt;
+      }
+    });
+    document.querySelectorAll("[data-zh-placeholder]").forEach((el) => {
+      const ph = zh ? el.getAttribute("data-zh-placeholder") : el.getAttribute("data-en-placeholder");
+      if (ph !== null) {
+        el.placeholder = ph;
+        el.setAttribute("placeholder", ph);
       }
     });
     const suffix = document.getElementById("about-colophon-suffix");
@@ -1697,7 +1707,16 @@
     const el = document.getElementById(id);
     if (el) {
       el.addEventListener("change", () => {
-        postToHost({ type: "save_config", config: collectConfig() });
+        const cfg = collectConfig();
+        if (id === "opt-lang") {
+          if (!currentState) {
+            currentState = { config: { language: cfg.language } };
+          } else {
+            currentState.config = { ...(currentState.config || {}), language: cfg.language };
+          }
+          applyLocale();
+        }
+        postToHost({ type: "save_config", config: cfg });
       });
     }
   });

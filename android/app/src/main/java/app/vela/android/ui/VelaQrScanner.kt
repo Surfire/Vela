@@ -65,6 +65,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import app.vela.android.R
 import app.vela.android.prefs.VelaHardwareCapabilities
 import app.vela.android.transport.VelaPairingPayload
 import com.google.zxing.BarcodeFormat
@@ -192,7 +193,7 @@ fun VelaQrScannerOverlay(
     ) { granted ->
         hasCameraPermission = granted
         if (!granted) {
-            cameraError = "未授予相机权限，无法扫描二维码"
+            cameraError = context.getString(R.string.qr_permission_denied)
         } else {
             cameraError = null
         }
@@ -239,7 +240,7 @@ fun VelaQrScannerOverlay(
                     VelaHaptics.confirm(hostView)
                     latestOnScanned(payload)
                 },
-                onInvalidQrDetected = { invalidQrHint = "非 Vela 配对码，请对准电脑端 Vela 二维码" },
+                onInvalidQrDetected = { invalidQrHint = context.getString(R.string.qr_invalid_code) },
                 onCameraError = { err -> cameraError = err }
             )
 
