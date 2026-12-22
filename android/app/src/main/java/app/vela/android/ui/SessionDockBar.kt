@@ -1,5 +1,7 @@
 package app.vela.android.ui
 
+import app.vela.android.R
+import androidx.compose.ui.res.stringResource
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -314,11 +316,12 @@ fun BoxScope.SessionBottomDockBar(
                                 .height(18.dp)
                                 .background(VelaColors.Divider)
                         )
+                        val editShortcutsCd = stringResource(R.string.dock_cd_edit_shortcuts)
                         Box(
                             modifier = Modifier
                                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .semantics {
-                                    contentDescription = "编辑自定义快捷键"
+                                    contentDescription = editShortcutsCd
                                     role = Role.Button
                                 }
                                 .clickable { onOpenShortcutEditor() },
@@ -330,7 +333,7 @@ fun BoxScope.SessionBottomDockBar(
                                 border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
                             ) {
                                 Text(
-                                    text = "+ 自定义",
+                                    text = stringResource(R.string.dock_custom_shortcut_btn),
                                     color = VelaColors.AccentCyan,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
@@ -495,9 +498,9 @@ fun BoxScope.SessionBottomDockBar(
                                         DockActionSlot.DIRECT_TOUCH -> SessionCapsuleIconButton(
                                             icon = if (uiState.directTouchMode) VelaIcons.DirectTouch else VelaIcons.PointerArrow,
                                             contentDescription = if (uiState.directTouchMode) {
-                                                "当前直触模式，点击切换为触控板"
+                                                stringResource(R.string.dock_cd_mode_direct)
                                             } else {
-                                                "当前触控板模式，点击切换为直触"
+                                                stringResource(R.string.dock_cd_mode_trackpad)
                                             },
                                             active = uiState.directTouchMode,
                                             buttonSize = dockButtonSize,
@@ -510,9 +513,9 @@ fun BoxScope.SessionBottomDockBar(
                                         DockActionSlot.KEYBOARD -> SessionCapsuleIconButton(
                                             icon = VelaIcons.Keyboard,
                                             contentDescription = if (autoImeLocked) {
-                                                "键盘（已锁定禁止自动弹出，长按解锁）"
+                                                stringResource(R.string.dock_cd_keyboard_locked)
                                             } else {
-                                                "键盘（长按可锁定禁止自动弹出）"
+                                                stringResource(R.string.dock_cd_keyboard_unlocked)
                                             },
                                             buttonSize = dockButtonSize,
                                             iconSize = dockIconSize,
@@ -520,9 +523,9 @@ fun BoxScope.SessionBottomDockBar(
                                             badgeIcon = if (autoImeLocked) VelaIcons.Lock else null,
                                             badgeColor = VelaColors.WarningAmber,
                                             onLongClickLabel = if (autoImeLocked) {
-                                                "解锁键盘自动弹出"
+                                                stringResource(R.string.dock_cd_keyboard_unlock_action)
                                             } else {
-                                                "锁定禁止键盘自动弹出"
+                                                stringResource(R.string.dock_cd_keyboard_lock_action)
                                             },
                                             onLongClick = {
                                                 VelaHaptics.longPress(composeView)
@@ -536,9 +539,9 @@ fun BoxScope.SessionBottomDockBar(
                                         DockActionSlot.VOICE -> SessionCapsuleIconButton(
                                             icon = VelaIcons.Waveform,
                                             contentDescription = if (uiState.isListeningVoice) {
-                                                "停止语音输入"
+                                                stringResource(R.string.dock_cd_voice_stop)
                                             } else {
-                                                "语音输入"
+                                                stringResource(R.string.dock_cd_voice_start)
                                             },
                                             active = uiState.isListeningVoice,
                                             buttonSize = dockButtonSize,
@@ -561,7 +564,7 @@ fun BoxScope.SessionBottomDockBar(
                                         )
                                         DockActionSlot.SCREEN_SWITCHER -> SessionCapsuleIconButton(
                                             icon = VelaIcons.MacMonitor,
-                                            contentDescription = "切换主机与屏幕",
+                                            contentDescription = stringResource(R.string.dock_cd_switch_host_display),
                                             active = showTapSwitcher,
                                             buttonSize = dockButtonSize,
                                             iconSize = dockIconSize,
@@ -572,7 +575,7 @@ fun BoxScope.SessionBottomDockBar(
                                         )
                                         DockActionSlot.SHORTCUT_STRIP -> SessionCapsuleIconButton(
                                             icon = VelaIcons.CommandKey,
-                                            contentDescription = if (uiState.showShortcutStrip) "收起快捷键栏" else "展开快捷键栏",
+                                            contentDescription = stringResource(if (uiState.showShortcutStrip) R.string.dock_cd_collapse_shortcuts else R.string.dock_cd_expand_shortcuts),
                                             active = uiState.showShortcutStrip,
                                             buttonSize = dockButtonSize,
                                             iconSize = dockIconSize,
@@ -583,7 +586,7 @@ fun BoxScope.SessionBottomDockBar(
                                         )
                                         DockActionSlot.MORE -> SessionCapsuleIconButton(
                                             icon = VelaIcons.MoreHorizontal,
-                                            contentDescription = "更多设置与连接状态",
+                                            contentDescription = stringResource(R.string.dock_cd_more_settings),
                                             buttonSize = dockButtonSize,
                                             iconSize = dockIconSize,
                                             onClick = {
@@ -632,11 +635,12 @@ fun BoxScope.SessionBottomDockBar(
                     }
 
                     // Detached circular collapse handle: >= 48dp hit target with compact visual chrome
+                    val collapseBarCd = stringResource(R.string.dock_cd_collapse_bar)
                     Box(
                         modifier = Modifier
                             .sizeIn(minWidth = minTouchSize, minHeight = minTouchSize)
                             .semantics {
-                                contentDescription = "收起底部工具栏"
+                                contentDescription = collapseBarCd
                                 role = Role.Button
                             }
                             .clickable {
@@ -810,11 +814,12 @@ internal fun SessionKeycapChip(
     smartIndicator: Boolean = false,
     onClick: () -> Unit
 ) {
+    val sendShortcutCd = stringResource(R.string.dock_cd_send_shortcut_format, label)
     Box(
         modifier = Modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .semantics {
-                contentDescription = "发送快捷键 $label"
+                contentDescription = sendShortcutCd
                 role = Role.Button
             }
             .clickable(onClick = onClick),

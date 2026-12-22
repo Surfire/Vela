@@ -7472,7 +7472,7 @@ final class VelaHostCoreTests: XCTestCase {
         // After warmup, 90 KB in 4.5s (20 KB/s < 100 KB/s) triggers abort.
         let slowReason = wd.onChunk(now: 104.5, bytesRead: 30 * 1024)
         XCTAssertNotNil(slowReason)
-        XCTAssertTrue(slowReason?.contains("速度过慢") == true)
+        XCTAssertEqual(slowReason, VelaCoreL10n.format("updater.download.too_slow_format", VelaUpdater.formatTransferSpeed(20 * 1024)))
 
         // Final candidate disables low-speed cutoff, only tripping on full stall.
         var lastWd = VelaDownloadSpeedWatchdog(

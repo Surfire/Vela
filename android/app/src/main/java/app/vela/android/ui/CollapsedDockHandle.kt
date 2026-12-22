@@ -1,5 +1,7 @@
 package app.vela.android.ui
 
+import app.vela.android.R
+import androidx.compose.ui.res.stringResource
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
@@ -197,6 +199,7 @@ fun CollapsedDockHandleLayer(
             )
         }
         val scrubStepPx = thresholds.scrubStepPx(isLandscape)
+        val expandHandleCd = stringResource(R.string.dock_cd_expand_handle)
 
         Box(
             modifier = Modifier
@@ -214,7 +217,7 @@ fun CollapsedDockHandleLayer(
                 .size(width = hitW, height = hitH)
                 .alpha(handleAlpha)
                 .scale(handleScale)
-                .semantics { contentDescription = "展开工具栏或快速切换" }
+                .semantics { contentDescription = expandHandleCd }
                 .pointerInput(containerW, containerH, thresholds, scrubStepPx, gestureStateMachine) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)

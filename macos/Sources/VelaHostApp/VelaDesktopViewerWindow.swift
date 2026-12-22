@@ -46,7 +46,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @Published var activeFailureMessage: String?
     @Published var activeHostName: String = ""
     @Published var activeHostOs: String = "unknown"
-    @Published var statusText: String = "选择已保存电脑、局域网设备，或粘贴配对码一键连接"
+    @Published var statusText: String = VelaAppL10n.string("viewer.status.onboarding")
     @Published var remoteResolutionText: String = ""
     @Published var liveFps: Int = 0
     @Published var liveRttMs: Int?
@@ -388,13 +388,13 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     func saveCurrentFormWithoutConnecting() {
         let draft = buildDraftHostFromForm()
         guard draft.candidatesCSV != nil || !draft.p2pEndpointId.isEmpty else {
-            statusText = "请先填写目标电脑 IP:端口 或粘贴配对码"
+            statusText = VelaAppL10n.string("viewer.status.enter_address_or_code")
             return
         }
         let saved = hostsStore.upsert(draft)
         editingHostId = nil
         reloadSavedHosts()
-        statusText = "已保存「\(saved.name)」"
+        statusText = VelaAppL10n.format("viewer.status.saved_host_format", saved.name)
     }
 
     func beginRename(_ host: VelaSavedHost) {
@@ -435,7 +435,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     func pastePairingFromClipboard() {
         guard let raw = NSPasteboard.general.string(forType: .string),
               let info = VelaPairingInfo.parseQRJSON(raw) else {
-            statusText = "剪贴板中未检测到有效的 Vela 配对码 JSON"
+            statusText = VelaAppL10n.string("viewer.status.invalid_clipboard_json")
             return
         }
 
@@ -443,7 +443,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         let displayName = !info.hostName.isEmpty ? info.hostName : (existing?.name ?? info.lanIp)
         let draft = VelaSavedHost(
             id: existing?.id ?? UUID().uuidString,
-            name: displayName.isEmpty ? "远程电脑" : displayName,
+            name: displayName.isEmpty ? VelaAppL10n.string("common.remote_computer") : displayName,
             hostOs: existing?.hostOs ?? "unknown",
             lanIp: info.lanIp,
             tailscaleIp: info.tailscaleIp,
@@ -465,7 +465,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         displayMode = draft.displayMode
         preferredRefreshHz = draft.preferredRefreshHz
         audioEnabled = draft.audioEnabled
-        statusText = "已导入「\(draft.name)」，正在验证连接…"
+        statusText = VelaAppL10n.format("viewer.status.imported_verifying_format", draft.name)
         startSlotConnection(for: draft)
     }
 
@@ -475,7 +475,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         let trimmedAddr = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedP2P = p2pEndpointId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAddr.isEmpty || !trimmedP2P.isEmpty else {
-            statusText = "请输入目标电脑 IP:端口 或粘贴配对码"
+            statusText = VelaAppL10n.string("viewer.status.enter_address_or_code")
             return
         }
         let draft = buildDraftHostFromForm()
@@ -487,7 +487,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         let candidatesCSV = host.candidatesCSV
         let trimmedP2P = host.p2pEndpointId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard candidatesCSV != nil || !trimmedP2P.isEmpty else {
-            statusText = "请输入目标电脑 IP:端口 或粘贴配对码"
+            statusText = VelaAppL10n.string("viewer.status.enter_address_or_code")
             return
         }
 
@@ -495,7 +495,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             self?.sendReleasedInput(release, toSlotId: outgoingId)
         }
         if openRes.atCapacity {
-            statusText = "最多同时连接 \(VelaViewerSessionPool.maxConcurrentHosts) 台主机，请先断开其中一台"
+            statusText = VelaAppL10n.format("viewer.status.max_hosts_format", VelaViewerSessionPool.maxConcurrentHosts)
             return
         }
         showAddHostSheet = false
@@ -530,7 +530,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             stopSessionSidecars()
             resetSharedDecoderAndCanvas(removingDisplayedImage: true)
             syncPublishedFromPool()
-            statusText = "已取消连接"
+            statusText = VelaAppL10n.string("viewer.status.cancelled")
         } else if rem.wasActive {
             handlePostSlotRemoval(rem, failureBanner: nil)
         } else {
@@ -559,8 +559,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         let delay = Self.autoReconnectDelaysSec[attempt - 1]
         let total = Self.autoReconnectDelaysSec.count
         let status = attempt == 1
-            ? "正在切换远程桌面会话…"
-            : "正在重连远程桌面会话（第 \(attempt)/\(total) 次）…"
+            ? VelaAppL10n.string("viewer.status.switching_session")
+            : VelaAppL10n.format("viewer.status.reconnecting_format", attempt, total)
         sessionPool.updateSlot(slotId) { slot in
             if slot.isConnecting && !slot.isConnected {
                 slot.statusText = status
@@ -724,7 +724,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                         return
                     }
                     self.cancelAutoReconnect(forSlotId: currentSlotId)
-                    let msg = "连接「\(host.name)」失败：请确认网络可达、端口放行及首次配对码"
+                    let msg = VelaAppL10n.format("viewer.status.connect_failed_format", host.name)
                     VelaDiagnosticLog.log("viewer", level: "WARN", "Dial failed host=\(host.name) epoch=\(epoch)")
                     guard let failed = self.sessionPool.markSlotFailed(forEpoch: epoch, message: msg) else { return }
                     if failed.wasActive {
@@ -819,7 +819,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         let password = unlockPasswordInput
         guard !password.isEmpty else {
             unlockStatusIsError = true
-            unlockStatusMessage = "请输入解锁密码"
+            unlockStatusMessage = VelaAppL10n.string("viewer.unlock.enter_password")
             return
         }
         let username = unlockUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -835,7 +835,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         ) else { return }
         isSubmittingUnlock = true
         unlockStatusIsError = false
-        unlockStatusMessage = "正在发送解锁请求…"
+        unlockStatusMessage = VelaAppL10n.string("viewer.unlock.sending")
         _ = bridge.sendControlJSON(payload)
     }
 
@@ -850,7 +850,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             _ = bridge.sendControlJSON(up)
         }
         unlockStatusIsError = false
-        unlockStatusMessage = "已发送 Ctrl+Alt+Del"
+        unlockStatusMessage = VelaAppL10n.string("viewer.unlock.sent_cad")
     }
 
     private func sendReleasedInput(_ release: VelaViewerReleasedInput, toSlotId slotId: String) {
@@ -922,7 +922,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         if sessionPool.slotOrder.isEmpty {
             resetSharedDecoderAndCanvas(removingDisplayedImage: true)
             syncPublishedFromPool()
-            statusText = "已断开连接"
+            statusText = VelaAppL10n.string("viewer.status.disconnected")
         } else if rem.wasActive {
             handlePostSlotRemoval(rem, failureBanner: nil)
         } else {
@@ -963,7 +963,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         bridges.removeAll()
         resetSharedDecoderAndCanvas(removingDisplayedImage: true)
         syncPublishedFromPool()
-        statusText = "选择已保存电脑、局域网设备，或粘贴配对码一键连接"
+        statusText = VelaAppL10n.string("viewer.status.onboarding")
     }
 
     func restoreCanvasFocusIfNeeded() {
@@ -1477,7 +1477,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 wasConnected: liveSlot.isConnected
             ), let reconnect = sessionPool.beginAutoReconnect(
                 forEpoch: epoch,
-                statusMessage: "正在切换远程桌面会话…"
+                statusMessage: VelaAppL10n.string("viewer.status.switching_session")
             ) {
                 bridges.removeValue(forKey: reconnect.slotId)?.cancel()
                 if reconnect.wasActive {
@@ -1825,17 +1825,17 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 if accepted {
                     unlockPasswordInput = ""
                     unlockStatusIsError = false
-                    unlockStatusMessage = message.isEmpty ? "已提交解锁请求，正在恢复桌面…" : message
+                    unlockStatusMessage = message.isEmpty ? VelaAppL10n.string("viewer.unlock.submitted") : message
                 } else {
                     unlockStatusIsError = true
                     if errorCode == "SCREEN_SHARING_DISABLED" {
                         unlockStatusMessage = message.isEmpty
-                            ? "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」"
+                            ? VelaAppL10n.string("viewer.unlock.enable_screen_sharing_mac")
                             : message
                     } else if errorCode == "AUTH_FAILED" {
-                        unlockStatusMessage = "用户名或密码不正确，请重试"
+                        unlockStatusMessage = VelaAppL10n.string("viewer.unlock.bad_credentials")
                     } else {
-                        unlockStatusMessage = message.isEmpty ? "远程解锁失败（\(errorCode ?? "UNKNOWN")）" : message
+                        unlockStatusMessage = message.isEmpty ? VelaAppL10n.format("viewer.unlock.failed_format", errorCode ?? "UNKNOWN") : message
                     }
                 }
             }
@@ -1854,7 +1854,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             }
             if isActive {
                 let safeName = ProtocolCodec.sanitizeFilename(filename)
-                statusText = "桌面端暂不支持接收文件（已自动拒收「\(safeName)」）"
+                statusText = VelaAppL10n.format("viewer.status.file_receive_unsupported_format", safeName)
             }
 
         case let .gamepadStatus(gpSlot, _, driverReady, _, message):
@@ -2220,7 +2220,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             if !explicit.isEmpty { return explicit }
             if !lanIp.isEmpty { return lanIp }
             if !tsIp.isEmpty { return tsIp }
-            return "远程电脑"
+            return VelaAppL10n.string("common.remote_computer")
         }()
 
         let existing = editingHostId.flatMap { id in savedHosts.first(where: { $0.id == id }) }
@@ -2361,14 +2361,14 @@ struct VelaDesktopViewerView: View {
                     VStack(spacing: 12) {
                         ProgressView()
                             .controlSize(.regular)
-                        Text("正在连接「\(model.activeHostName.isEmpty ? "远程电脑" : model.activeHostName)」…")
+                        Text(VelaAppL10n.format("viewer.overlay.connecting_format", model.activeHostName.isEmpty ? VelaAppL10n.string("common.remote_computer") : model.activeHostName))
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white)
                         Text(model.statusText)
                             .font(.system(size: 11.5))
                             .foregroundStyle(.white.opacity(0.75))
                         if let activeId = model.activeHostId {
-                            Button("取消连接") {
+                            Button(VelaAppL10n.string("viewer.overlay.cancel_connect")) {
                                 model.cancelConnectingSlot(activeId)
                             }
                             .buttonStyle(.plain)
@@ -2390,7 +2390,7 @@ struct VelaDesktopViewerView: View {
                         Image(systemName: "wifi.exclamationmark")
                             .font(.system(size: 22, weight: .semibold))
                             .foregroundStyle(palette.amber)
-                        Text("无法连接「\(model.activeHostName.isEmpty ? "远程电脑" : model.activeHostName)」")
+                        Text(VelaAppL10n.format("viewer.overlay.failed_format", model.activeHostName.isEmpty ? VelaAppL10n.string("common.remote_computer") : model.activeHostName))
                             .font(.system(size: 13.5, weight: .bold))
                             .foregroundStyle(.white)
                         Text(failureMsg)
@@ -2405,7 +2405,7 @@ struct VelaDesktopViewerView: View {
                                 HStack(spacing: 5) {
                                     Image(systemName: "arrow.clockwise")
                                         .font(.system(size: 11, weight: .semibold))
-                                    Text("重试连接")
+                                    Text(VelaAppL10n.string("viewer.overlay.retry_connect"))
                                         .font(.system(size: 12, weight: .semibold))
                                 }
                                 .foregroundStyle(palette.primaryCtaInk)
@@ -2418,7 +2418,7 @@ struct VelaDesktopViewerView: View {
                             Button {
                                 model.disconnectSlot(activeId)
                             } label: {
-                                Text(model.connectedSlots.count > 1 ? "关闭标签" : "返回主机列表")
+                                Text(model.connectedSlots.count > 1 ? VelaAppL10n.string("viewer.overlay.close_tab") : VelaAppL10n.string("viewer.overlay.back_to_hosts"))
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.88))
                                     .padding(.horizontal, 12)
@@ -2459,7 +2459,7 @@ struct VelaDesktopViewerView: View {
                             Text(notice)
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.white)
-                            Button("临时接管") {
+                            Button(VelaAppL10n.string("viewer.overlay.borrow_focus")) {
                                 model.confirmFocusBorrow()
                             }
                             .buttonStyle(.plain)
@@ -2484,7 +2484,7 @@ struct VelaDesktopViewerView: View {
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.white)
                                 .lineLimit(2)
-                            Button("重试接管") {
+                            Button(VelaAppL10n.string("viewer.overlay.retry_claim")) {
                                 model.retryConflictedGamepads()
                             }
                             .buttonStyle(.plain)
@@ -2508,7 +2508,7 @@ struct VelaDesktopViewerView: View {
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.95))
                                 .lineLimit(2)
-                            Button("重新检测") {
+                            Button(VelaAppL10n.string("viewer.overlay.redetect")) {
                                 model.retryRemoteGamepadAttach()
                             }
                             .buttonStyle(.plain)
@@ -2609,7 +2609,7 @@ struct VelaDesktopViewerView: View {
                                         .font(.system(size: 11.5, weight: .semibold))
                                         .foregroundStyle(.white.opacity(0.95))
                                     if unlockState.showUsernameField {
-                                        TextField("用户名", text: $model.unlockUsernameInput)
+                                        TextField(VelaAppL10n.string("viewer.unlock.username_placeholder"), text: $model.unlockUsernameInput)
                                             .textFieldStyle(.plain)
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(.white)
@@ -2618,7 +2618,7 @@ struct VelaDesktopViewerView: View {
                                             .frame(width: 110)
                                             .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     }
-                                    SecureField("输入密码解锁", text: $model.unlockPasswordInput)
+                                    SecureField(VelaAppL10n.string("viewer.unlock.password_placeholder"), text: $model.unlockPasswordInput)
                                         .textFieldStyle(.plain)
                                         .font(.system(size: 11.5))
                                         .foregroundStyle(.white)
@@ -2637,7 +2637,7 @@ struct VelaDesktopViewerView: View {
                                                 .controlSize(.small)
                                                 .frame(width: 36, height: 16)
                                         } else {
-                                            Text("解锁")
+                                            Text(VelaAppL10n.string("viewer.unlock.button"))
                                                 .font(.system(size: 11.5, weight: .semibold))
                                                 .foregroundStyle(palette.primaryCtaInk)
                                                 .padding(.horizontal, 10)
@@ -2705,7 +2705,7 @@ struct VelaDesktopViewerView: View {
             toolbarIconButton(
                 icon: model.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
                 active: model.audioEnabled,
-                help: model.audioEnabled ? "静音远程声音" : "开启远程声音"
+                help: model.audioEnabled ? VelaAppL10n.string("viewer.toolbar.mute_audio") : VelaAppL10n.string("viewer.toolbar.unmute_audio")
             ) {
                 model.toggleAudio()
             }
@@ -2713,7 +2713,7 @@ struct VelaDesktopViewerView: View {
             toolbarIconButton(
                 icon: "doc.on.clipboard",
                 active: model.clipboardSyncEnabled,
-                help: model.clipboardSyncEnabled ? "双向剪贴板已开启" : "双向剪贴板已暂停"
+                help: model.clipboardSyncEnabled ? VelaAppL10n.string("viewer.toolbar.clipboard_on") : VelaAppL10n.string("viewer.toolbar.clipboard_off")
             ) {
                 model.toggleClipboardSync()
             }
@@ -2721,7 +2721,7 @@ struct VelaDesktopViewerView: View {
             toolbarIconButton(
                 icon: "arrow.up.left.and.arrow.down.right",
                 active: false,
-                help: "进入全屏 (⌃⌘F)"
+                help: VelaAppL10n.string("viewer.toolbar.enter_fullscreen")
             ) {
                 model.onRequestToggleFullScreen?()
             }
@@ -2737,7 +2737,7 @@ struct VelaDesktopViewerView: View {
                     model.disconnect()
                 }
             } label: {
-                Text(model.isConnecting && !model.isConnected ? "取消" : (model.isActiveSlotFailed ? "关闭" : "断开"))
+                Text(model.isConnecting && !model.isConnected ? VelaAppL10n.string("common.cancel") : (model.isActiveSlotFailed ? VelaAppL10n.string("common.close") : VelaAppL10n.string("common.disconnect")))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(palette.red)
                     .padding(.horizontal, 11)
@@ -2788,7 +2788,7 @@ struct VelaDesktopViewerView: View {
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
-            .help(model.audioEnabled ? "静音远程声音" : "开启远程声音")
+            .help(model.audioEnabled ? VelaAppL10n.string("viewer.toolbar.mute_audio") : VelaAppL10n.string("viewer.toolbar.unmute_audio"))
 
             Button {
                 model.canvasView.releaseHeldRemoteModifiers()
@@ -2797,7 +2797,7 @@ struct VelaDesktopViewerView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.down.right.and.arrow.up.left")
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text("退出全屏 ⌃⌘F")
+                    Text(VelaAppL10n.string("viewer.toolbar.exit_fullscreen"))
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .foregroundStyle(.white)
@@ -2806,7 +2806,7 @@ struct VelaDesktopViewerView: View {
                 .background(Color.white.opacity(0.14), in: Capsule())
             }
             .buttonStyle(.plain)
-            .help("按 ⌃⌘F 退出全屏（Esc 键仍透传至远程主机）")
+            .help(VelaAppL10n.string("viewer.toolbar.exit_fullscreen_help"))
 
             Button {
                 if let activeId = model.activeHostId {
@@ -2819,7 +2819,7 @@ struct VelaDesktopViewerView: View {
                     model.disconnect()
                 }
             } label: {
-                Text(model.isConnecting && !model.isConnected ? "取消" : (model.isActiveSlotFailed ? "关闭" : "断开"))
+                Text(model.isConnecting && !model.isConnected ? VelaAppL10n.string("common.cancel") : (model.isActiveSlotFailed ? VelaAppL10n.string("common.close") : VelaAppL10n.string("common.disconnect")))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Color(hex: 0xFF8A80))
                     .padding(.horizontal, 9)
@@ -2843,24 +2843,24 @@ struct VelaDesktopViewerView: View {
 
         let labelText: String
         if let first = attached.first {
-            labelText = attached.count > 1 ? "手柄 ×\(attached.count)" : first.device.name
+            labelText = attached.count > 1 ? VelaAppL10n.format("viewer.gamepad.count_format", attached.count) : first.device.name
         } else if let conflict = conflicts.first {
-            labelText = conflict.ownerAppName.isEmpty ? "手柄被占用" : "被 \(conflict.ownerAppName) 占用"
+            labelText = conflict.ownerAppName.isEmpty ? VelaAppL10n.string("viewer.gamepad.occupied") : VelaAppL10n.format("viewer.gamepad.occupied_by_format", conflict.ownerAppName)
         } else {
-            labelText = "手柄"
+            labelText = VelaAppL10n.string("viewer.gamepad.label")
         }
 
         let helpText: String = {
             if let conflict = conflicts.first {
-                return "\(conflict.userMessage)（点击重试接管）"
+                return VelaAppL10n.format("viewer.gamepad.conflict_retry_format", conflict.userMessage)
             }
             if isMacTarget {
-                return "已连接本地手柄，但仅在连接 Windows 主机时支持虚拟手柄透传"
+                return VelaAppL10n.string("viewer.gamepad.windows_only_hint")
             }
             let lines = attached.map { item -> String in
-                let via = item.device.transport == .usbGip ? "USB GIP" : "系统/蓝牙"
+                let via = item.device.transport == .usbGip ? VelaAppL10n.string("viewer.gamepad.transport_usb") : VelaAppL10n.string("viewer.gamepad.transport_system")
                 let target = item.device.targetKind == .dualShock4 ? "DualShock 4" : "Xbox 360"
-                let rumble = item.device.supportsRumble ? "支持震动" : "无震动"
+                let rumble = item.device.supportsRumble ? VelaAppL10n.string("viewer.gamepad.rumble_supported") : VelaAppL10n.string("viewer.gamepad.rumble_none")
                 return "P\(item.slot + 1): \(item.device.name) · \(via) → \(target) (\(rumble))"
             }
             return lines.joined(separator: "\n")
@@ -2915,7 +2915,7 @@ struct VelaDesktopViewerView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help("添加并同时连接另一台电脑（最多 \(VelaViewerSessionPool.maxConcurrentHosts) 台）")
+                .help(VelaAppL10n.format("viewer.tabs.add_host_help_format", VelaViewerSessionPool.maxConcurrentHosts))
             }
         }
     }
@@ -2933,7 +2933,7 @@ struct VelaDesktopViewerView: View {
             if isActive { return palette.green }
             return Color(hex: 0x3B82F6)
         }()
-        let titleText = slot.hostName.isEmpty ? "远程桌面" : slot.hostName
+        let titleText = slot.hostName.isEmpty ? VelaAppL10n.string("common.remote_desktop") : slot.hostName
         let textColor: Color = {
             if compact { return isActive ? .white : Color.white.opacity(0.74) }
             return isActive ? palette.inkPrimary : palette.inkSecondary
@@ -2988,7 +2988,7 @@ struct VelaDesktopViewerView: View {
                     .frame(width: 15, height: 15)
             }
             .buttonStyle(.plain)
-            .help(slot.isConnecting ? "取消连接「\(titleText)」" : "断开「\(titleText)」")
+            .help(slot.isConnecting ? VelaAppL10n.format("viewer.tabs.cancel_host_format", titleText) : VelaAppL10n.format("viewer.tabs.disconnect_host_format", titleText))
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
@@ -3003,10 +3003,10 @@ struct VelaDesktopViewerView: View {
         let activeDisplay = model.activeHostDisplays.first { $0.id == model.activeDisplayTargetId }
         let badgeText: String = {
             guard let activeDisplay else {
-                return model.activeDisplayTargetId == "virtual" ? "虚拟副屏" : "实体主屏"
+                return model.activeDisplayTargetId == "virtual" ? VelaAppL10n.string("common.virtual_display") : VelaAppL10n.string("common.physical_primary_display")
             }
-            if activeDisplay.isVirtual { return "虚拟副屏" }
-            if activeDisplay.isPrimary { return "实体主屏" }
+            if activeDisplay.isVirtual { return VelaAppL10n.string("common.virtual_display") }
+            if activeDisplay.isPrimary { return VelaAppL10n.string("common.physical_primary_display") }
             return activeDisplay.name
         }()
 
@@ -3026,7 +3026,7 @@ struct VelaDesktopViewerView: View {
             }
             if !model.activeHostVirtualSupported && !model.activeHostDisplays.contains(where: \.isVirtual) {
                 Divider()
-                Text("虚拟副屏（需在主机安装虚拟屏驱动）")
+                Text(VelaAppL10n.string("viewer.display.virtual_driver_needed"))
                     .foregroundStyle(.secondary)
             }
         } label: {
@@ -3047,15 +3047,15 @@ struct VelaDesktopViewerView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("切换目标显示器（虚拟副屏 / 实体屏幕）")
+        .help(VelaAppL10n.string("viewer.display.switch_help"))
     }
 
     private func displayTargetMenuLabel(_ display: VelaHostDisplayInfo) -> String {
         let baseName: String
         if display.isVirtual {
-            baseName = "虚拟副屏"
+            baseName = VelaAppL10n.string("common.virtual_display")
         } else if display.isPrimary {
-            baseName = "实体主屏 · \(display.name)"
+            baseName = VelaAppL10n.format("viewer.display.primary_named_format", display.name)
         } else {
             baseName = display.name
         }
@@ -3093,7 +3093,7 @@ struct VelaDesktopViewerView: View {
                 }
             }
             Divider()
-            Button("立即适配当前窗口尺寸") {
+            Button(VelaAppL10n.string("viewer.display.fit_window_now")) {
                 model.applyCurrentDisplayTargetToRemote(force: true)
             }
         } label: {
@@ -3113,40 +3113,40 @@ struct VelaDesktopViewerView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("分辨率与缩放模式")
+        .help(VelaAppL10n.string("viewer.display.resolution_help"))
     }
 
     private func refreshRateMenu(compact: Bool) -> some View {
         let autoHz = model.effectiveTargetRefreshHz()
         let label = model.preferredRefreshHz == 0
-            ? "自动 \(autoHz)Hz"
+            ? VelaAppL10n.format("viewer.fps.auto_format", autoHz)
             : "\(model.preferredRefreshHz)Hz"
         return Menu {
             Button {
                 model.setPreferredRefreshHz(0)
             } label: {
                 if model.preferredRefreshHz == 0 {
-                    Label("自动（局域网高刷 / 远程 60Hz）", systemImage: "checkmark")
+                    Label(VelaAppL10n.string("viewer.fps.auto_option"), systemImage: "checkmark")
                 } else {
-                    Text("自动（局域网高刷 / 远程 60Hz）")
+                    Text(VelaAppL10n.string("viewer.fps.auto_option"))
                 }
             }
             Button {
                 model.setPreferredRefreshHz(60)
             } label: {
                 if model.preferredRefreshHz == 60 {
-                    Label("60 Hz（省电稳定）", systemImage: "checkmark")
+                    Label(VelaAppL10n.string("viewer.fps.60_option"), systemImage: "checkmark")
                 } else {
-                    Text("60 Hz（省电稳定）")
+                    Text(VelaAppL10n.string("viewer.fps.60_option"))
                 }
             }
             Button {
                 model.setPreferredRefreshHz(120)
             } label: {
                 if model.preferredRefreshHz == 120 {
-                    Label("120 Hz（极速顺滑）", systemImage: "checkmark")
+                    Label(VelaAppL10n.string("viewer.fps.120_option"), systemImage: "checkmark")
                 } else {
-                    Text("120 Hz（极速顺滑）")
+                    Text(VelaAppL10n.string("viewer.fps.120_option"))
                 }
             }
         } label: {
@@ -3166,7 +3166,7 @@ struct VelaDesktopViewerView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("目标帧率上限")
+        .help(VelaAppL10n.string("viewer.fps.help"))
     }
 
     private func toolbarIconButton(
@@ -3233,10 +3233,10 @@ struct VelaDesktopViewerView: View {
         HStack(spacing: 10) {
             VelaEmblemView(size: 24)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Vela 桌面控制")
+                Text(VelaAppL10n.string("viewer.window.title"))
                     .font(.system(size: 13.5, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
-                Text("支持原生全屏 (⌃⌘F) · 硬件低延迟解码 · 自动保存主机")
+                Text(VelaAppL10n.string("viewer.home.subtitle"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(palette.inkTertiary)
             }
@@ -3249,7 +3249,7 @@ struct VelaDesktopViewerView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.on.clipboard")
                         .font(.system(size: 11.5, weight: .semibold))
-                    Text("粘贴配对码并连接")
+                    Text(VelaAppL10n.string("viewer.home.paste_and_connect"))
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .foregroundStyle(palette.primaryCtaInk)
@@ -3271,7 +3271,7 @@ struct VelaDesktopViewerView: View {
                 HStack(spacing: 5) {
                     Image(systemName: model.showManualForm ? "chevron.up" : "plus")
                         .font(.system(size: 11, weight: .semibold))
-                    Text(model.showManualForm ? "收起手动连接" : "手动添加")
+                    Text(model.showManualForm ? VelaAppL10n.string("viewer.home.hide_manual") : VelaAppL10n.string("viewer.home.add_manual"))
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .foregroundStyle(palette.inkPrimary)
@@ -3294,7 +3294,7 @@ struct VelaDesktopViewerView: View {
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(palette.inkPrimary)
             Spacer()
-            Button("取消") {
+            Button(VelaAppL10n.string("common.cancel")) {
                 model.disconnect()
             }
             .buttonStyle(.plain)
@@ -3307,11 +3307,11 @@ struct VelaDesktopViewerView: View {
 
     private var savedHostsSection: some View {
         VelaEditorialCard(
-            title: "已保存的电脑",
+            title: VelaAppL10n.string("viewer.home.saved_hosts"),
             icon: "bookmark.fill",
             trailing: {
                 if !model.savedHosts.isEmpty {
-                    VelaStatusPill(text: "\(model.savedHosts.count) 台", tone: .neutral)
+                    VelaStatusPill(text: VelaAppL10n.format("viewer.home.host_count_format", model.savedHosts.count), tone: .neutral)
                 }
             }
         ) {
@@ -3321,10 +3321,10 @@ struct VelaDesktopViewerView: View {
                         .font(.system(size: 22))
                         .foregroundStyle(palette.inkTertiary)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("还没有已保存的远程电脑")
+                        Text(VelaAppL10n.string("viewer.home.no_saved_hosts"))
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(palette.inkPrimary)
-                        Text("在 Windows 或另一台 Mac 的 Vela 中点击「复制配对码」，再点右上角「粘贴配对码并连接」，连接后会自动保存。")
+                        Text(VelaAppL10n.string("viewer.home.no_saved_hosts_hint"))
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.inkSecondary)
                     }
@@ -3375,10 +3375,10 @@ struct VelaDesktopViewerView: View {
                 Spacer(minLength: 4)
 
                 Menu {
-                    Button("编辑连接信息") { model.loadHostForEditing(host) }
-                    Button("重命名") { model.beginRename(host) }
+                    Button(VelaAppL10n.string("viewer.home.edit_host")) { model.loadHostForEditing(host) }
+                    Button(VelaAppL10n.string("viewer.home.rename")) { model.beginRename(host) }
                     Divider()
-                    Button("删除", role: .destructive) { model.deleteSavedHost(host) }
+                    Button(VelaAppL10n.string("common.delete"), role: .destructive) { model.deleteSavedHost(host) }
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 12, weight: .semibold))
@@ -3393,7 +3393,7 @@ struct VelaDesktopViewerView: View {
             HStack(spacing: 6) {
                 VelaStatusPill(text: host.displayMode.shortBadge, tone: .neutral, icon: "display")
                 VelaStatusPill(
-                    text: host.audioEnabled ? "声音开" : "静音",
+                    text: host.audioEnabled ? VelaAppL10n.string("viewer.home.audio_on") : VelaAppL10n.string("viewer.home.audio_muted"),
                     tone: .neutral,
                     icon: host.audioEnabled ? "speaker.wave.2" : "speaker.slash"
                 )
@@ -3404,7 +3404,7 @@ struct VelaDesktopViewerView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "play.fill")
                             .font(.system(size: 9.5))
-                        Text("连接")
+                        Text(VelaAppL10n.string("common.connect"))
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(palette.primaryCtaInk)
@@ -3426,18 +3426,18 @@ struct VelaDesktopViewerView: View {
 
     private var discoveredHostsSection: some View {
         VelaEditorialCard(
-            title: "局域网发现 (Bonjour)",
+            title: VelaAppL10n.string("viewer.home.lan_discovery"),
             icon: "dot.radiowaves.left.and.right",
             trailing: {
                 VelaStatusPill(
-                    text: model.discoveredHosts.isEmpty ? "扫描中" : "\(model.discoveredHosts.count) 台在线",
+                    text: model.discoveredHosts.isEmpty ? VelaAppL10n.string("viewer.home.scanning") : VelaAppL10n.format("viewer.home.online_count_format", model.discoveredHosts.count),
                     tone: model.discoveredHosts.isEmpty ? .neutral : .green,
                     showDot: !model.discoveredHosts.isEmpty
                 )
             }
         ) {
             if model.discoveredHosts.isEmpty {
-                Text("正在监听同一局域网内运行的 Vela Windows / macOS 主机…")
+                Text(VelaAppL10n.string("viewer.home.listening_lan"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.inkTertiary)
             } else {
@@ -3462,7 +3462,7 @@ struct VelaDesktopViewerView: View {
                             Button {
                                 model.connectToDiscoveredHost(host)
                             } label: {
-                                Text("连接")
+                                Text(VelaAppL10n.string("common.connect"))
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundStyle(palette.accent)
                                     .padding(.horizontal, 12)
@@ -3482,20 +3482,20 @@ struct VelaDesktopViewerView: View {
 
     private var manualConnectCard: some View {
         VelaEditorialCard(
-            title: model.editingHostId == nil ? "手动连接与保存" : "编辑已保存主机",
+            title: model.editingHostId == nil ? VelaAppL10n.string("viewer.form.title_new") : VelaAppL10n.string("viewer.form.title_edit"),
             icon: "network"
         ) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    labeledField("备注名称", placeholder: "例如：书房 Windows 台式机", text: $model.hostNameInput)
-                    labeledField("地址 (IP:端口)", placeholder: "192.168.1.62:47890", text: $model.hostAddress, monospaced: true)
+                    labeledField(VelaAppL10n.string("viewer.form.name_label"), placeholder: VelaAppL10n.string("viewer.form.name_placeholder"), text: $model.hostNameInput)
+                    labeledField(VelaAppL10n.string("viewer.form.address_label"), placeholder: "192.168.1.62:47890", text: $model.hostAddress, monospaced: true)
                 }
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("配对码（首次配对必填，已配对可留空）")
+                        Text(VelaAppL10n.string("viewer.form.pairing_label"))
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(palette.inkTertiary)
-                        SecureField("输入目标电脑显示的配对码", text: $model.pairingToken)
+                        SecureField(VelaAppL10n.string("viewer.form.pairing_placeholder"), text: $model.pairingToken)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(palette.inkPrimary)
@@ -3503,11 +3503,11 @@ struct VelaDesktopViewerView: View {
                             .padding(.vertical, 7)
                             .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    labeledField("P2P Endpoint ID（可选）", placeholder: "跨网直连 ID", text: $model.p2pEndpointId, monospaced: true)
+                    labeledField(VelaAppL10n.string("viewer.form.p2p_label"), placeholder: VelaAppL10n.string("viewer.form.p2p_placeholder"), text: $model.p2pEndpointId, monospaced: true)
                 }
 
                 HStack(spacing: 10) {
-                    Picker("分辨率模式", selection: $model.displayMode) {
+                    Picker(VelaAppL10n.string("viewer.form.display_mode"), selection: $model.displayMode) {
                         ForEach(VelaViewerDisplayMode.allCases, id: \.self) { mode in
                             Text(mode.label).tag(mode)
                         }
@@ -3516,7 +3516,7 @@ struct VelaDesktopViewerView: View {
 
                     Spacer()
 
-                    Button("仅保存") {
+                    Button(VelaAppL10n.string("viewer.form.save_only")) {
                         model.saveCurrentFormWithoutConnecting()
                     }
                     .buttonStyle(.plain)
@@ -3529,7 +3529,7 @@ struct VelaDesktopViewerView: View {
                     Button {
                         model.connect()
                     } label: {
-                        Text("保存并连接")
+                        Text(VelaAppL10n.string("viewer.form.save_and_connect"))
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(palette.primaryCtaInk)
                             .padding(.horizontal, 15)
@@ -3567,15 +3567,15 @@ struct VelaDesktopViewerView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("添加并发连接主机")
+                    Text(VelaAppL10n.string("viewer.sheet.add_concurrent_title"))
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
-                    Text("最多同时保持 \(VelaViewerSessionPool.maxConcurrentHosts) 台主机温备连接，⌘1~⌘4 / ⌃Tab 瞬切")
+                    Text(VelaAppL10n.format("viewer.sheet.add_concurrent_subtitle_format", VelaViewerSessionPool.maxConcurrentHosts))
                         .font(.system(size: 11))
                         .foregroundStyle(palette.inkSecondary)
                 }
                 Spacer()
-                Button("粘贴配对码") {
+                Button(VelaAppL10n.string("viewer.sheet.paste_code")) {
                     model.pastePairingFromClipboard()
                 }
                 .buttonStyle(.plain)
@@ -3585,7 +3585,7 @@ struct VelaDesktopViewerView: View {
                 .padding(.vertical, 5.5)
                 .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
-                Button("关闭") {
+                Button(VelaAppL10n.string("common.close")) {
                     model.showAddHostSheet = false
                 }
                 .buttonStyle(.plain)
@@ -3601,7 +3601,7 @@ struct VelaDesktopViewerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if !model.savedHosts.isEmpty {
-                        Text("已保存的电脑")
+                        Text(VelaAppL10n.string("viewer.home.saved_hosts"))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.inkTertiary)
                         ForEach(model.savedHosts) { host in
@@ -3610,7 +3610,7 @@ struct VelaDesktopViewerView: View {
                     }
 
                     if !model.discoveredHosts.isEmpty {
-                        Text("局域网在线设备 (Bonjour)")
+                        Text(VelaAppL10n.string("viewer.sheet.lan_online"))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.inkTertiary)
                             .padding(.top, 4)
@@ -3649,7 +3649,7 @@ struct VelaDesktopViewerView: View {
             }
             Spacer()
             if let openSlot {
-                Button(isActive ? "当前活跃" : "切换到此主机") {
+                Button(isActive ? VelaAppL10n.string("viewer.sheet.active_now") : VelaAppL10n.string("viewer.sheet.switch_to_host")) {
                     model.showAddHostSheet = false
                     model.switchToSlot(openSlot.id)
                 }
@@ -3660,7 +3660,7 @@ struct VelaDesktopViewerView: View {
                 .padding(.vertical, 5)
                 .background(isActive ? palette.greenSoft : palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             } else {
-                Button("连接") {
+                Button(VelaAppL10n.string("common.connect")) {
                     model.connectToSavedHost(host)
                 }
                 .buttonStyle(.plain)
@@ -3693,7 +3693,7 @@ struct VelaDesktopViewerView: View {
                     .foregroundStyle(palette.inkSecondary)
             }
             Spacer()
-            Button("连接") {
+            Button(VelaAppL10n.string("common.connect")) {
                 model.connectToDiscoveredHost(host)
             }
             .buttonStyle(.plain)
@@ -3710,18 +3710,18 @@ struct VelaDesktopViewerView: View {
 
     private func renameHostSheet(target: VelaSavedHost) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("重命名电脑")
+            Text(VelaAppL10n.string("viewer.rename.title"))
                 .font(.system(size: 15, weight: .bold))
                 .foregroundStyle(palette.inkPrimary)
-            TextField("输入新名称", text: $model.renameDraft)
+            TextField(VelaAppL10n.string("viewer.rename.placeholder"), text: $model.renameDraft)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { model.commitRename() }
             HStack {
                 Spacer()
-                Button("取消") {
+                Button(VelaAppL10n.string("common.cancel")) {
                     model.renameTargetHost = nil
                 }
-                Button("保存") {
+                Button(VelaAppL10n.string("common.save")) {
                     model.commitRename()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -3814,7 +3814,7 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
         win.onBeforeToggleFullScreen = { [weak vm] in
             vm?.canvasView.releaseHeldRemoteModifiers()
         }
-        win.title = "Vela 桌面控制"
+        win.title = VelaAppL10n.string("viewer.window.title")
         win.backgroundColor = NSColor.black
         win.collectionBehavior = [.fullScreenPrimary, .managed]
         win.contentViewController = hosting
@@ -3928,27 +3928,27 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
         // App menu
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "Vela")
-        appMenu.addItem(withTitle: "隐藏 Vela", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: VelaAppL10n.string("menu.app.hide"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出 Vela", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: VelaAppL10n.string("menu.app.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
         // Edit menu (enables Cmd+C/V/X/A inside host address & pairing fields)
         let editItem = NSMenuItem()
-        let editMenu = NSMenu(title: "编辑")
-        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editMenu = NSMenu(title: VelaAppL10n.string("menu.edit.title"))
+        editMenu.addItem(withTitle: VelaAppL10n.string("menu.edit.cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: VelaAppL10n.string("menu.edit.copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: VelaAppL10n.string("menu.edit.paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: VelaAppL10n.string("menu.edit.select_all"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
 
         // View menu (native Full Screen Ctrl+Cmd+F)
         let viewItem = NSMenuItem()
-        let viewMenu = NSMenu(title: "显示")
+        let viewMenu = NSMenu(title: VelaAppL10n.string("menu.view.title"))
         let fsItem = NSMenuItem(
-            title: "进入/退出全屏",
+            title: VelaAppL10n.string("menu.view.toggle_fullscreen"),
             action: #selector(NSWindow.toggleFullScreen(_:)),
             keyEquivalent: "f"
         )
@@ -3959,7 +3959,7 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
 
         // Hosts switching menu (Cmd+1..Cmd+4 & Ctrl+Tab)
         let hostsItem = NSMenuItem()
-        let hostsMenu = NSMenu(title: "主机")
+        let hostsMenu = NSMenu(title: VelaAppL10n.string("menu.hosts.title"))
         for idx in 1...4 {
             let sel: Selector
             switch idx {
@@ -3968,17 +3968,17 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
             case 3: sel = #selector(switchToHostTab3(_:))
             default: sel = #selector(switchToHostTab4(_:))
             }
-            let item = NSMenuItem(title: "切换到主机 \(idx)", action: sel, keyEquivalent: "\(idx)")
+            let item = NSMenuItem(title: VelaAppL10n.format("menu.hosts.switch_format", idx), action: sel, keyEquivalent: "\(idx)")
             item.keyEquivalentModifierMask = [.command]
             item.target = self
             hostsMenu.addItem(item)
         }
         hostsMenu.addItem(.separator())
-        let nextItem = NSMenuItem(title: "下一个主机", action: #selector(cycleNextHostTab(_:)), keyEquivalent: "\t")
+        let nextItem = NSMenuItem(title: VelaAppL10n.string("menu.hosts.next"), action: #selector(cycleNextHostTab(_:)), keyEquivalent: "\t")
         nextItem.keyEquivalentModifierMask = [.control]
         nextItem.target = self
         hostsMenu.addItem(nextItem)
-        let prevItem = NSMenuItem(title: "上一个主机", action: #selector(cyclePrevHostTab(_:)), keyEquivalent: "\t")
+        let prevItem = NSMenuItem(title: VelaAppL10n.string("menu.hosts.previous"), action: #selector(cyclePrevHostTab(_:)), keyEquivalent: "\t")
         prevItem.keyEquivalentModifierMask = [.control, .shift]
         prevItem.target = self
         hostsMenu.addItem(prevItem)
@@ -3987,9 +3987,9 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
 
         // Window menu
         let winItem = NSMenuItem()
-        let winMenu = NSMenu(title: "窗口")
-        winMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        winMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        let winMenu = NSMenu(title: VelaAppL10n.string("menu.window.title"))
+        winMenu.addItem(withTitle: VelaAppL10n.string("menu.window.close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        winMenu.addItem(withTitle: VelaAppL10n.string("menu.window.minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         winItem.submenu = winMenu
         mainMenu.addItem(winItem)
 

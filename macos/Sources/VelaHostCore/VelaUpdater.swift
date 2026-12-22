@@ -153,8 +153,8 @@ public enum VelaUpdateChannel: String, CaseIterable, Codable, Sendable, Identifi
 
     public var displayName: String {
         switch self {
-        case .stable: return "正式版 Stable"
-        case .prerelease: return "抢先测试版 RC"
+        case .stable: return VelaCoreL10n.string("updater.channel.stable")
+        case .prerelease: return VelaCoreL10n.string("updater.channel.prerelease")
         }
     }
 }
@@ -276,13 +276,13 @@ public struct VelaDownloadProgress: Equatable, Sendable {
 
     public func formatStatusLine() -> String {
         if sourceLabel.isEmpty {
-            return "正在测速优选下载节点…"
+            return VelaCoreL10n.string("updater.download.selecting_mirror")
         }
         var parts = [sourceLabel]
         if bytesPerSecond > 0 {
             parts.append(VelaUpdater.formatTransferSpeed(bytesPerSecond))
         } else if downloadedBytes == 0 {
-            parts.append("连接中…")
+            parts.append(VelaCoreL10n.string("updater.download.connecting"))
         }
         if totalBytes > 0 {
             let pct = Int(min(100, max(0, (Double(downloadedBytes) / Double(totalBytes)) * 100.0)))
@@ -335,7 +335,7 @@ public struct VelaDownloadSpeedWatchdog: Sendable {
     public mutating func evaluate(now: Double) -> String? {
         let stalled = max(0.0, now - lastByteAt)
         if stalled >= stallTimeoutSeconds {
-            return "下载停滞超过 \(Int(stallTimeoutSeconds))s"
+            return VelaCoreL10n.format("updater.download.stalled_format", Int(stallTimeoutSeconds))
         }
         guard enforceMinThroughput else { return nil }
         let elapsedTotal = max(0.0, now - startedAt)
@@ -345,7 +345,7 @@ public struct VelaDownloadSpeedWatchdog: Sendable {
         if windowElapsed >= warmupSeconds {
             let rate = Int64(Double(windowBytes) / windowElapsed)
             if rate < minThroughputBytesPerSec {
-                return "下载速度过慢 (\(VelaUpdater.formatTransferSpeed(rate)))"
+                return VelaCoreL10n.format("updater.download.too_slow_format", VelaUpdater.formatTransferSpeed(rate))
             }
             if windowElapsed >= windowResetSeconds {
                 let halfWarmup = warmupSeconds * 0.5
@@ -859,10 +859,10 @@ public final class VelaUpdater: Sendable {
         requiredPublicKeyHex: String = pinnedManifestPublicKeyHex
     ) throws {
         guard isPinnedOfficialReleaseURL(release.url) else {
-            throw VelaUpdateError("本地签名模式的原位更新仅允许从官方 GitHub Releases 下载。", isSecurityFailure: true)
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.local_signing_github_only"), isSecurityFailure: true)
         }
         guard release.isEd25519Verified(by: requiredPublicKeyHex) else {
-            throw VelaUpdateError("本地签名模式的原位更新必须通过官方 Ed25519 签名校验，已拒绝未验签清单。", isSecurityFailure: true)
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.local_signing_ed25519_required"), isSecurityFailure: true)
         }
     }
 
@@ -1072,7 +1072,7 @@ public final class VelaUpdater: Sendable {
     ) -> [VelaDownloadCandidate] {
         let direct = VelaDownloadCandidate(
             id: "direct",
-            label: "GitHub 直连",
+            label: VelaCoreL10n.string("updater.source.github_direct"),
             url: releaseURL,
             isDirect: true,
             mirrorPrefix: nil
@@ -1343,7 +1343,7 @@ public final class VelaUpdater: Sendable {
               ),
               manifest.sha256.range(of: #"\A[0-9a-fA-F]{64}\z"#, options: .regularExpression) != nil,
               urlIsAllowed else {
-            throw VelaUpdateError("更新清单格式无效、下载地址不受信任或缺少有效 SHA-256 校验。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.invalid_manifest"))
         }
 
         // Fail-closed detached `.sig` Ed25519 signature verification via `vela_domain_verify_manifest_ed25519`:
@@ -1354,14 +1354,14 @@ public final class VelaUpdater: Sendable {
         if !trimmedKey.isEmpty {
             if let detached = detachedSignature?.trimmingCharacters(in: .whitespacesAndNewlines), !detached.isEmpty {
                 guard verifyManifestEd25519(publicKey: trimmedKey, message: data, signature: detached) else {
-                    throw VelaUpdateError("更新清单 Ed25519 签名校验失败。", isSecurityFailure: true)
+                    throw VelaUpdateError(VelaCoreL10n.string("updater.error.ed25519_verify_failed"), isSecurityFailure: true)
                 }
                 manifest.verifiedPublicKeyHex = trimmedKey.lowercased()
             } else if mustRequireSig {
-                throw VelaUpdateError("更新清单缺少必需的 Ed25519 签名。", isSecurityFailure: true)
+                throw VelaUpdateError(VelaCoreL10n.string("updater.error.ed25519_signature_missing"), isSecurityFailure: true)
             }
         } else if mustRequireSig {
-            throw VelaUpdateError("更新清单缺少必需的 Ed25519 签名公钥。", isSecurityFailure: true)
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.ed25519_pubkey_missing"), isSecurityFailure: true)
         }
 
         if channel == .stable && candidateSemVer.isPrerelease {
@@ -1589,7 +1589,7 @@ public final class VelaUpdater: Sendable {
             if anyCdnSucceeded {
                 return RacedManifestOutcome(candidate: bestCandidate, viaDirect: false)
             }
-            throw lastError ?? VelaUpdateError("无法获取已签名的更新清单。")
+            throw lastError ?? VelaUpdateError(VelaCoreL10n.string("updater.error.fetch_signed_manifest_failed"))
         }
     }
 
@@ -1616,7 +1616,7 @@ public final class VelaUpdater: Sendable {
             ) else {
                 // Throw a non-security failover error so checkForUpdates falls over to signed
                 // Tier-2 CDN / Tier-3 mirrors instead of falsely reporting up-to-date.
-                throw VelaUpdateError("GitHub Releases 暂未找到对应 macOS 预发布清单。", isSecurityFailure: false)
+                throw VelaUpdateError(VelaCoreL10n.string("updater.error.prerelease_manifest_not_found"), isSecurityFailure: false)
             }
             manifestURL = foundURL
         }
@@ -1632,7 +1632,7 @@ public final class VelaUpdater: Sendable {
         var detachedSig: String?
         if !pinnedKey.isEmpty {
             guard let sigURL = URL(string: "\(manifestURL.absoluteString).sig") else {
-                throw VelaUpdateError("无法构造更新清单签名地址。", isSecurityFailure: true)
+                throw VelaUpdateError(VelaCoreL10n.string("updater.error.signature_url_invalid"), isSecurityFailure: true)
             }
             let sigData = try await downloadBytes(
                 sigURL,
@@ -1643,7 +1643,7 @@ public final class VelaUpdater: Sendable {
             )
             guard let sigText = String(data: sigData, encoding: .utf8),
                   !sigText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw VelaUpdateError("更新清单签名内容无效。", isSecurityFailure: true)
+                throw VelaUpdateError(VelaCoreL10n.string("updater.error.signature_content_invalid"), isSecurityFailure: true)
             }
             detachedSig = sigText
         }
@@ -1663,7 +1663,7 @@ public final class VelaUpdater: Sendable {
         let ua = ["User-Agent": "VelaHost/\(effectiveCurrentVersion())"]
         guard let manifestURL = URL(string: "\(base)\(fileName)"),
               let sigURL = URL(string: "\(base)\(fileName).sig") else {
-            throw VelaUpdateError("无效的 CDN 更新地址。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.invalid_cdn_url"))
         }
         let manifestData = try await downloadBytes(
             manifestURL,
@@ -1680,7 +1680,7 @@ public final class VelaUpdater: Sendable {
             validator: Self.isAllowedCDNFeedURL
         )
         guard let sigText = String(data: sigData, encoding: .utf8) else {
-            throw VelaUpdateError("CDN 签名编码无效。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.invalid_cdn_signature_encoding"))
         }
         let candidate = try Self.parseAndCompareManifest(
             manifestData,
@@ -1692,7 +1692,7 @@ public final class VelaUpdater: Sendable {
             requireSignature: true
         )
         if let candidate, !Self.isPinnedOfficialReleaseURL(candidate.url) {
-            throw VelaUpdateError("CDN 清单下载地址不在官方白名单内。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.cdn_url_not_allowlisted"))
         }
         return candidate
     }
@@ -1755,7 +1755,7 @@ public final class VelaUpdater: Sendable {
             if anyCdnSucceeded {
                 return bestCandidate
             }
-            throw lastError ?? VelaUpdateError("无法从 CDN 获取已签名的更新清单。")
+            throw lastError ?? VelaUpdateError(VelaCoreL10n.string("updater.error.cdn_fetch_failed"))
         }
     }
 
@@ -1865,7 +1865,7 @@ public final class VelaUpdater: Sendable {
                 lastError = error
             }
         }
-        throw lastError ?? VelaUpdateError("所有镜像源均未能返回通过 Ed25519 验签的更新清单。")
+        throw lastError ?? VelaUpdateError(VelaCoreL10n.string("updater.error.all_mirrors_failed_ed25519"))
     }
 
     // MARK: - Verified Atomic In-Place Install (Release-Signed or Local-Signer .app)
@@ -1880,7 +1880,7 @@ public final class VelaUpdater: Sendable {
         onProgress: (@Sendable (VelaDownloadProgress) -> Void)? = nil
     ) async throws -> URL {
         guard bundleURL.pathExtension == "app" else {
-            throw VelaUpdateError("当前非 .app 安装包运行，请前往 GitHub Releases 手动下载更新。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.not_running_from_app_bundle"))
         }
         let requirement: SecRequirement
         let expectedBundleId: String?
@@ -1896,11 +1896,11 @@ public final class VelaUpdater: Sendable {
             expectedBundleId = bundleId
             localSignerName = signerName
         case .adHoc:
-            throw VelaUpdateError("当前为 Ad-hoc 签名版本，请先运行 scripts/setup-local-signing.sh 绑定本机证书，或前往 GitHub Releases 手动下载更新。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.adhoc_signing_not_supported"))
         }
 
         guard Self.isAllowedDownloadURL(release.url) else {
-            throw VelaUpdateError("更新下载地址不在允许的 GitHub 域名白名单内。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.download_url_not_allowlisted"))
         }
         let archiveURL = try await downloadVerifiedArchive(
             for: release,
@@ -1922,7 +1922,7 @@ public final class VelaUpdater: Sendable {
         guard lockFd >= 0 else { throw Self.posixError() }
         defer { close(lockFd) }
         guard flock(lockFd, LOCK_EX | LOCK_NB) == 0 else {
-            throw VelaUpdateError("另一个更新任务正在进行中。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.update_already_in_progress"))
         }
 
         let backupPrefix = ".\(destination.deletingPathExtension().lastPathComponent)-backup-XXXXXX"
@@ -1941,7 +1941,7 @@ public final class VelaUpdater: Sendable {
         try Self.extractZipArchive(archiveURL, into: workDir)
 
         guard let stagedApp = try Self.findExtractedAppBundle(in: workDir) else {
-            throw VelaUpdateError("更新压缩包内未找到有效的 .app 应用包。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.no_valid_app_in_archive"))
         }
 
         Self.clearQuarantine(at: stagedApp)
@@ -1979,10 +1979,10 @@ public final class VelaUpdater: Sendable {
             do {
                 try Self.atomicSwap(stagedApp, destination)
             } catch {
-                throw VelaUpdateError("更新验证与回滚均失败，原应用备份位于：\(stagedApp.path)")
+                throw VelaUpdateError(VelaCoreL10n.format("updater.error.verify_and_rollback_failed_format", stagedApp.path))
             }
             keepBackup = false
-            throw VelaUpdateError("新版本签名校验失败，已自动恢复原应用。\(error.localizedDescription)")
+            throw VelaUpdateError(VelaCoreL10n.format("updater.error.signature_verify_rolled_back_format", error.localizedDescription))
         }
 
         return stagedApp
@@ -2103,10 +2103,10 @@ public final class VelaUpdater: Sendable {
                 try? FileManager.default.removeItem(at: fileURL)
                 if candidate.isDirect {
                     VelaDiagnosticLog.log("updater", level: "ERROR", "Direct update archive SHA-256 mismatch version=\(release.version)")
-                    throw VelaUpdateError("安装包 SHA-256 校验失败，已中止更新。", isSecurityFailure: true)
+                    throw VelaUpdateError(VelaCoreL10n.string("updater.error.sha256_mismatch"), isSecurityFailure: true)
                 }
                 VelaDiagnosticLog.log("updater", level: "WARN", "Mirror archive SHA-256 mismatch source=\(candidate.label); failing over to next candidate")
-                lastErr = VelaUpdateError("镜像下载校验失败，已自动切换备用镜像。")
+                lastErr = VelaUpdateError(VelaCoreL10n.string("updater.error.mirror_checksum_failed"))
             } catch is CancellationError {
                 throw CancellationError()
             } catch let updErr as VelaUpdateError where updErr.isSecurityFailure && candidate.isDirect {
@@ -2118,7 +2118,7 @@ public final class VelaUpdater: Sendable {
             }
         }
         VelaDiagnosticLog.log("updater", level: "ERROR", "All update download candidates exhausted for version=\(release.version)")
-        throw lastErr ?? VelaUpdateError("所有更新下载源均不可用，请稍后重试。")
+        throw lastErr ?? VelaUpdateError(VelaCoreL10n.string("updater.error.all_download_sources_unavailable"))
     }
 
     private func probeSingleCandidate(
@@ -2219,7 +2219,7 @@ public final class VelaUpdater: Sendable {
         validator: @escaping @Sendable (URL) -> Bool = VelaUpdater.isAllowedMetadataURL
     ) async throws -> Data {
         guard validator(url) else {
-            throw VelaUpdateError("更新元数据地址不在允许的域名白名单内。", isSecurityFailure: true)
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.metadata_url_not_allowlisted"), isSecurityFailure: true)
         }
         if let customByteFetcher {
             return try await customByteFetcher(url, limit, headers, validator)
@@ -2232,21 +2232,21 @@ public final class VelaUpdater: Sendable {
         let delegate = VelaPinnedRedirectDelegate(validator: validator)
         let (asyncBytes, response) = try await session.bytes(for: request, delegate: delegate)
         if delegate.didRejectRedirect {
-            throw VelaUpdateError("更新请求被重定向至不受信任的地址，已中止。", isSecurityFailure: true)
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.redirect_untrusted"), isSecurityFailure: true)
         }
         guard let http = response as? HTTPURLResponse,
               let finalURL = http.url,
               validator(finalURL) else {
-            throw VelaUpdateError("无法验证更新服务器响应。", isSecurityFailure: true)
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.invalid_server_response"), isSecurityFailure: true)
         }
         guard http.statusCode == 200 else {
             if http.statusCode == 404 {
-                throw VelaUpdateError("暂未发布对应渠道的更新清单。")
+                throw VelaUpdateError(VelaCoreL10n.string("updater.error.channel_manifest_not_published"))
             }
-            throw VelaUpdateError("更新服务器返回状态码 \(http.statusCode)。")
+            throw VelaUpdateError(VelaCoreL10n.format("updater.error.server_status_code_format", http.statusCode))
         }
         if http.expectedContentLength > 0 && http.expectedContentLength > Int64(limit) {
-            throw VelaUpdateError("更新元数据体积超出限制。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.metadata_too_large"))
         }
 
         var buffer = Data()
@@ -2254,7 +2254,7 @@ public final class VelaUpdater: Sendable {
         buffer.reserveCapacity(initialCap)
         for try await byte in asyncBytes {
             if buffer.count >= limit {
-                throw VelaUpdateError("更新元数据体积超出限制。")
+                throw VelaUpdateError(VelaCoreL10n.string("updater.error.metadata_too_large"))
             }
             buffer.append(byte)
         }
@@ -2359,7 +2359,7 @@ public final class VelaUpdater: Sendable {
                 completionHandler(request)
             } else {
                 lock.withLock {
-                    customError = VelaUpdateError("已拦截跳转到非允许域名的更新地址。", isSecurityFailure: true)
+                    customError = VelaUpdateError(VelaCoreL10n.string("updater.error.redirect_blocked"), isSecurityFailure: true)
                 }
                 completionHandler(nil)
             }
@@ -2374,21 +2374,21 @@ public final class VelaUpdater: Sendable {
             guard let http = response as? HTTPURLResponse,
                   let finalURL = http.url,
                   validator(finalURL) else {
-                lock.withLock { customError = VelaUpdateError("无法验证更新服务器响应。", isSecurityFailure: true) }
+                lock.withLock { customError = VelaUpdateError(VelaCoreL10n.string("updater.error.invalid_server_response"), isSecurityFailure: true) }
                 completionHandler(.cancel)
                 return
             }
             guard http.statusCode == 200 else {
                 let msg = http.statusCode == 404
-                    ? "暂未发布对应渠道的更新清单。"
-                    : "更新服务器返回状态码 \(http.statusCode)。"
+                    ? VelaCoreL10n.string("updater.error.channel_manifest_not_published")
+                    : VelaCoreL10n.format("updater.error.server_status_code_format", http.statusCode)
                 lock.withLock { customError = VelaUpdateError(msg) }
                 completionHandler(.cancel)
                 return
             }
             FileManager.default.createFile(atPath: fileURL.path, contents: nil)
             guard let fh = try? FileHandle(forWritingTo: fileURL) else {
-                lock.withLock { customError = VelaUpdateError("无法创建临时下载文件。") }
+                lock.withLock { customError = VelaUpdateError(VelaCoreL10n.string("updater.error.temp_file_create_failed")) }
                 completionHandler(.cancel)
                 return
             }
@@ -2421,7 +2421,7 @@ public final class VelaUpdater: Sendable {
                 hasher.update(data: data)
                 downloadedBytes += Int64(data.count)
                 if let reason = watchdog.onChunk(now: now, bytesRead: data.count) {
-                    slowMessage = "\(sourceLabel) \(reason)，自动切换更快的源"
+                    slowMessage = VelaCoreL10n.format("updater.download.slow_switch_format", sourceLabel, reason)
                     customError = VelaUpdateError(slowMessage!, isSlowSource: true)
                     return
                 }
@@ -2481,7 +2481,7 @@ public final class VelaUpdater: Sendable {
         onProgress: (@Sendable (VelaDownloadProgress) -> Void)?
     ) async throws -> (URL, String) {
         guard validator(url) else {
-            throw VelaUpdateError("更新下载地址不在允许的域名白名单内。", isSecurityFailure: true)
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.download_url_not_allowlisted"), isSecurityFailure: true)
         }
         onProgress?(VelaDownloadProgress(
             fraction: nil,
@@ -2552,7 +2552,7 @@ public final class VelaUpdater: Sendable {
         var info: CFDictionary?
         guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
               let dict = info as? [String: Any] else {
-            throw VelaUpdateError("无法解析应用代码签名元数据。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.codesign_metadata_parse_failed"))
         }
         return dict
     }
@@ -2561,10 +2561,10 @@ public final class VelaUpdater: Sendable {
     /// (`CFBundleShortVersionString`) and `release.build` (`CFBundleVersion`).
     public static func verifyBundlePlist(_ plist: [String: Any]?, matches release: VelaReleaseManifest) throws {
         guard plist?["CFBundleShortVersionString"] as? String == release.version else {
-            throw VelaUpdateError("下载的应用版本号与清单不一致。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.version_mismatch"))
         }
         guard plist?["CFBundleVersion"] as? String == release.build else {
-            throw VelaUpdateError("下载的应用构建号（CFBundleVersion）与清单不一致。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.build_mismatch"))
         }
     }
 
@@ -2578,16 +2578,16 @@ public final class VelaUpdater: Sendable {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
               SecStaticCodeCheckValidity(code, validationFlags, nil) == errSecSuccess else {
-            throw VelaUpdateError("下载的 VelaHost.app 未通过 macOS 代码完整性校验。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.code_integrity_failed"))
         }
         let info = try signingInfo(code)
         let plist = info[kSecCodeInfoPList as String] as? [String: Any]
         guard plist?["CFBundleIdentifier"] as? String == expectedBundleId else {
-            throw VelaUpdateError("下载的应用 Bundle Identifier 与预期不一致。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.bundle_id_mismatch"))
         }
         if let actualId = info[kSecCodeInfoIdentifier as String] as? String,
            actualId != expectedBundleId {
-            throw VelaUpdateError("下载的应用代码签名 Identifier 与预期不一致。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.codesign_id_mismatch"))
         }
         try verifyBundlePlist(plist, matches: release)
     }
@@ -2616,7 +2616,7 @@ public final class VelaUpdater: Sendable {
         proc.waitUntilExit()
         guard proc.terminationStatus == 0 else {
             let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            throw VelaUpdateError("本地证书自动重签失败：\(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
+            throw VelaUpdateError(VelaCoreL10n.format("updater.error.local_resign_failed_format", msg.trimmingCharacters(in: .whitespacesAndNewlines)))
         }
     }
 
@@ -2629,13 +2629,13 @@ public final class VelaUpdater: Sendable {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
               SecStaticCodeCheckValidity(code, validationFlags, requirement) == errSecSuccess else {
-            throw VelaUpdateError("下载的应用签名与当前安装签名不匹配。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.signature_mismatch"))
         }
         let info = try signingInfo(code)
         if let expectedBundleId,
            let actualId = info[kSecCodeInfoIdentifier as String] as? String,
            actualId != expectedBundleId {
-            throw VelaUpdateError("下载的应用 Bundle Identifier 不匹配。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.bundle_id_mismatch_current"))
         }
         let plist = info[kSecCodeInfoPList as String] as? [String: Any]
         try verifyBundlePlist(plist, matches: release)
@@ -2650,7 +2650,7 @@ public final class VelaUpdater: Sendable {
               let refCode,
               SecCodeCopyDesignatedRequirement(refCode, [], &requirement) == errSecSuccess,
               let requirement else {
-            throw VelaUpdateError("无法读取参考应用包的签名要求。")
+            throw VelaUpdateError(VelaCoreL10n.string("updater.error.reference_requirement_failed"))
         }
         let refInfo = try signingInfo(refCode)
         let expectedBundleId = refInfo[kSecCodeInfoIdentifier as String] as? String
@@ -2674,7 +2674,7 @@ public final class VelaUpdater: Sendable {
         proc.waitUntilExit()
         guard proc.terminationStatus == 0 else {
             let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            throw VelaUpdateError("解压更新包失败：\(errText.trimmingCharacters(in: .whitespacesAndNewlines))")
+            throw VelaUpdateError(VelaCoreL10n.format("updater.error.unzip_failed_format", errText.trimmingCharacters(in: .whitespacesAndNewlines)))
         }
     }
 
@@ -2907,11 +2907,11 @@ public final class VelaUpdateStore: ObservableObject {
             performInstall(release: release, excludeSources: [], isAutoInstall: true)
         case .waitForIdle:
             isPendingIdleInstall = true
-            statusMessage = "已发现 v\(release.version)，等待空闲后自动更新"
+            statusMessage = VelaCoreL10n.format("updater.status.found_wait_idle_format", release.version)
             startIdleWaitLoopIfNeeded()
         case .skipParentNotWritable:
             cancelIdleWait()
-            statusMessage = "发现新版本 v\(release.version)（应用目录无写权限，请手动更新）"
+            statusMessage = VelaCoreL10n.format("updater.status.found_not_writable_format", release.version)
         case .skipNotInstallable, .skipDisabled, .skipUpToDate:
             cancelIdleWait()
         }
@@ -2969,12 +2969,12 @@ public final class VelaUpdateStore: ObservableObject {
                 self.errorMessage = nil
                 if let rel = result.release {
                     let buildSuffix = rel.build.isEmpty ? "" : " (build \(rel.build))"
-                    self.statusMessage = "发现新版本 v\(rel.version)\(buildSuffix)"
+                    self.statusMessage = VelaCoreL10n.format("updater.status.found_version_format", rel.version, buildSuffix)
                     self.evaluatePendingAutoInstall()
                 } else {
                     self.cancelIdleWait()
                     self.lastAutoInstallAttemptKey = nil
-                    self.statusMessage = "已是最新版本 v\(self.currentVersion) (build \(self.currentBuild))"
+                    self.statusMessage = VelaCoreL10n.format("updater.status.up_to_date_format", self.currentVersion, self.currentBuild)
                 }
             } catch {
                 guard let self else { return }
@@ -3012,13 +3012,13 @@ public final class VelaUpdateStore: ObservableObject {
         downloadProgress = nil
         errorMessage = nil
         if let autoInstallActionForTest, isAutoInstall {
-            statusMessage = "正在静默安装更新…"
+            statusMessage = VelaCoreL10n.string("updater.status.installing_silently")
             let bundleURL = updater.bundleURL
             activeTask = Task { @MainActor [weak self] in
                 do {
                     try await autoInstallActionForTest(release)
                     guard let self else { return }
-                    self.statusMessage = "更新完成，正在重新启动…"
+                    self.statusMessage = VelaCoreL10n.string("updater.status.complete_relaunching")
                     self.isInstalling = false
                     self.relaunchHandler(bundleURL)
                 } catch is CancellationError {
@@ -3034,8 +3034,8 @@ public final class VelaUpdateStore: ObservableObject {
         }
 
         statusMessage = excludeSources.isEmpty
-            ? "正在测速优选下载节点…"
-            : "正在切换更快的下载节点…"
+            ? VelaCoreL10n.string("updater.download.selecting_mirror")
+            : VelaCoreL10n.string("updater.download.switching_mirror")
 
         let updater = self.updater
         activeTask = Task { @MainActor [weak self] in
@@ -3052,7 +3052,7 @@ public final class VelaUpdateStore: ObservableObject {
                     }
                 )
                 guard let self else { return }
-                self.statusMessage = "更新完成，正在重新启动…"
+                self.statusMessage = VelaCoreL10n.string("updater.status.complete_relaunching")
                 self.isInstalling = false
                 self.relaunchHandler(updater.bundleURL)
             } catch is CancellationError {
@@ -3084,7 +3084,7 @@ public final class VelaUpdateStore: ObservableObject {
         version: String = VelaUpdater.defaultVersion,
         build: String = VelaUpdater.defaultBuild,
         availableRelease: VelaReleaseManifest? = nil,
-        statusMessage: String? = "已是最新版本 v\(VelaUpdater.defaultVersion) (build \(VelaUpdater.defaultBuild))"
+        statusMessage: String? = VelaCoreL10n.format("updater.status.up_to_date_format", VelaUpdater.defaultVersion, VelaUpdater.defaultBuild)
     ) -> VelaUpdateStore {
         let suite = UserDefaults(suiteName: "app.vela.preview.\(UUID().uuidString)") ?? .standard
         let store = VelaUpdateStore(defaults: suite, currentVersion: version, currentBuild: build)

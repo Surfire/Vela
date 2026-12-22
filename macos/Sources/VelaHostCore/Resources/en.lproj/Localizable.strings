@@ -1,0 +1,64 @@
+/* VelaHostCore — English (Default) */
+
+"updater.channel.stable" = "Stable";
+"updater.channel.prerelease" = "Prerelease RC";
+
+"updater.download.selecting_mirror" = "Selecting fastest download mirror…";
+"updater.download.switching_mirror" = "Switching to a faster download mirror…";
+"updater.download.connecting" = "Connecting…";
+"updater.download.stalled_format" = "Download stalled for over %1$ds";
+"updater.download.too_slow_format" = "Download too slow (%1$@)";
+"updater.download.slow_switch_format" = "%1$@ %2$@, switching to a faster mirror";
+"updater.source.github_direct" = "GitHub Direct";
+
+"updater.error.local_signing_github_only" = "In-place updates in local-signing mode are only allowed from official GitHub Releases.";
+"updater.error.local_signing_ed25519_required" = "In-place updates in local-signing mode require an official Ed25519 signature; unsigned manifest rejected.";
+"updater.error.invalid_manifest" = "Invalid update manifest format, untrusted download URL, or missing SHA-256 checksum.";
+"updater.error.ed25519_verify_failed" = "Update manifest Ed25519 signature verification failed.";
+"updater.error.ed25519_signature_missing" = "Update manifest is missing the required Ed25519 signature.";
+"updater.error.ed25519_pubkey_missing" = "Update manifest is missing the required Ed25519 public key.";
+"updater.error.fetch_signed_manifest_failed" = "Unable to fetch signed update manifest.";
+"updater.error.prerelease_manifest_not_found" = "No matching macOS prerelease manifest found on GitHub Releases.";
+"updater.error.signature_url_invalid" = "Unable to construct update manifest signature URL.";
+"updater.error.signature_content_invalid" = "Update manifest signature content is invalid.";
+"updater.error.invalid_cdn_url" = "Invalid CDN update URL.";
+"updater.error.invalid_cdn_signature_encoding" = "Invalid CDN signature encoding.";
+"updater.error.cdn_url_not_allowlisted" = "CDN manifest download URL is not in the official allowlist.";
+"updater.error.cdn_fetch_failed" = "Unable to fetch signed update manifest from CDN.";
+"updater.error.all_mirrors_failed_ed25519" = "None of the mirrors returned an Ed25519-verified update manifest.";
+"updater.error.not_running_from_app_bundle" = "Not running from a .app bundle. Please download updates manually from GitHub Releases.";
+"updater.error.adhoc_signing_not_supported" = "This build uses ad-hoc signing. Run scripts/setup-local-signing.sh to bind a local certificate, or download updates manually from GitHub Releases.";
+"updater.error.download_url_not_allowlisted" = "Update download URL is not in the allowed GitHub domain allowlist.";
+"updater.error.update_already_in_progress" = "Another update is already in progress.";
+"updater.error.no_valid_app_in_archive" = "No valid .app bundle found inside the update archive.";
+"updater.error.verify_and_rollback_failed_format" = "Update verification and rollback both failed. Original app backup is at: %1$@";
+"updater.error.signature_verify_rolled_back_format" = "New version signature verification failed; original app restored. %1$@";
+"updater.error.sha256_mismatch" = "Installer SHA-256 checksum mismatch; update aborted.";
+"updater.error.mirror_checksum_failed" = "Mirror download verification failed; switched to backup mirror.";
+"updater.error.all_download_sources_unavailable" = "All update download sources are unavailable. Please try again later.";
+"updater.error.metadata_url_not_allowlisted" = "Update metadata URL is not in the allowed domain allowlist.";
+"updater.error.redirect_untrusted" = "Update request redirected to an untrusted address; aborted.";
+"updater.error.invalid_server_response" = "Unable to verify update server response.";
+"updater.error.channel_manifest_not_published" = "No update manifest has been published for this channel yet.";
+"updater.error.server_status_code_format" = "Update server returned status code %1$d.";
+"updater.error.metadata_too_large" = "Update metadata size exceeds limit.";
+"updater.error.redirect_blocked" = "Blocked redirect to a non-allowlisted update domain.";
+"updater.error.temp_file_create_failed" = "Unable to create temporary download file.";
+"updater.error.codesign_metadata_parse_failed" = "Unable to parse app code-signing metadata.";
+"updater.error.version_mismatch" = "Downloaded app version does not match the manifest.";
+"updater.error.build_mismatch" = "Downloaded app build number (CFBundleVersion) does not match the manifest.";
+"updater.error.code_integrity_failed" = "Downloaded VelaHost.app failed macOS code integrity verification.";
+"updater.error.bundle_id_mismatch" = "Downloaded app Bundle Identifier does not match expected value.";
+"updater.error.codesign_id_mismatch" = "Downloaded app code-signing Identifier does not match expected value.";
+"updater.error.local_resign_failed_format" = "Local certificate automatic re-signing failed: %1$@";
+"updater.error.signature_mismatch" = "Downloaded app signature does not match the current installation.";
+"updater.error.bundle_id_mismatch_current" = "Downloaded app Bundle Identifier does not match the current installation.";
+"updater.error.reference_requirement_failed" = "Unable to read signing requirement from the reference app bundle.";
+"updater.error.unzip_failed_format" = "Failed to extract update archive: %1$@";
+
+"updater.status.found_wait_idle_format" = "Found v%1$@, waiting for idle to auto-update";
+"updater.status.found_not_writable_format" = "New version v%1$@ available (app folder is not writable; please update manually)";
+"updater.status.found_version_format" = "New version v%1$@%2$@ available";
+"updater.status.up_to_date_format" = "Up to date: v%1$@ (build %2$@)";
+"updater.status.installing_silently" = "Installing update silently…";
+"updater.status.complete_relaunching" = "Update complete, relaunching…";

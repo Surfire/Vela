@@ -1,0 +1,331 @@
+/* VelaHostApp — Simplified Chinese */
+
+/* Common */
+"common.on" = "已开启";
+"common.off" = "已关闭";
+"common.cancel" = "取消";
+"common.close" = "关闭";
+"common.save" = "保存";
+"common.delete" = "删除";
+"common.connect" = "连接";
+"common.disconnect" = "断开";
+"common.collapse" = "收起";
+"common.settings" = "设置";
+"common.about" = "关于";
+"common.quit" = "退出";
+"common.not_detected" = "未检测到";
+"common.ready" = "已就绪";
+"common.enabled" = "已开启";
+"common.remote_computer" = "远程电脑";
+"common.remote_desktop" = "远程桌面";
+"common.virtual_display" = "虚拟副屏";
+"common.physical_primary_display" = "实体主屏";
+
+/* Design System */
+"design.colophon.full" = "用爱和 Gemini 打造";
+
+/* Settings Window */
+"settings.window.title" = "Vela 设置";
+"settings.tab.general.title" = "通用";
+"settings.tab.general.subtitle" = "启动、窗口与更新";
+"settings.tab.network.title" = "网络与配对";
+"settings.tab.network.subtitle" = "mDNS、异地与配对";
+"settings.tab.about.title" = "关于 Vela";
+"settings.tab.about.subtitle" = "版本与开源许可";
+"settings.sidebar.client_connected" = "客户端已连接";
+
+"settings.general.description" = "设置开机启动、窗口归位、剪贴板和更新。";
+"settings.general.startup_card_title" = "启动与窗口行为";
+"settings.general.launch_at_login" = "登录时自动启动 Vela";
+"settings.general.launch_at_login.supported" = "开机后静默常驻菜单栏，随时可连。";
+"settings.general.launch_at_login.app_only" = "仅在 .app 安装包中支持开机自启。";
+"settings.general.restore_windows" = "断开连接后自动归位窗口";
+"settings.general.restore_windows.desc" = "主动断开立即归位；意外断网后等 15 秒再归位。";
+"settings.general.clipboard_sync" = "双向剪贴板同步";
+"settings.general.clipboard_sync.desc" = "仅在连接期间同步文本和图片，不写入剪贴板历史。";
+
+"settings.updates.card_title" = "软件更新";
+"settings.updates.pill.auto_idle" = "空闲后自动更新";
+"settings.updates.pill.new_version_format" = "新版本 v%1$@";
+"settings.updates.pill.up_to_date" = "已是最新";
+"settings.updates.channel" = "更新渠道";
+"settings.updates.channel.desc" = "每 24 小时后台自动检查更新。";
+"settings.updates.auto_idle" = "空闲时自动更新";
+"settings.updates.auto_idle.desc" = "无远程连接且本机空闲 1 分钟后自动原位更新并保留权限";
+"settings.updates.checking" = "检查中…";
+"settings.updates.check_now" = "检查更新";
+"settings.updates.install_and_relaunch_format" = "安装 v%1$@ 并重启";
+"settings.updates.download_version_format" = "下载 v%1$@";
+"settings.updates.downloading" = "正在下载更新…";
+"settings.updates.switch_mirror" = "换源";
+"settings.updates.found_version_format" = "发现新版本 v%1$@";
+"settings.updates.found_version_build_format" = "发现新版本 v%1$@ (build %2$@)";
+"settings.updates.update_now" = "立即更新";
+"settings.updates.download" = "下载";
+
+"settings.tech.title" = "技术细节";
+"settings.tech.subtitle" = "启动服务、剪贴板隔离与签名";
+"settings.tech.launch_at_login.label" = "开机自启";
+"settings.tech.launch_at_login.detail" = "使用 macOS ServiceManagement (SMAppService) 注册登录项。";
+"settings.tech.clipboard.label" = "剪贴板隔离";
+"settings.tech.clipboard.detail" = "写入剪贴板时附带 org.nspasteboard.TransientType 标记，避免污染第三方剪贴板历史管理器。";
+"settings.tech.signing.label" = "签名与更新";
+"settings.tech.signing.adhoc" = "当前为社区 Ad-hoc 构建，发现更新将打开 GitHub Releases；运行 scripts/setup-local-signing.sh 绑定本机证书后可原位更新并保留系统权限。";
+"settings.tech.signing.local_format" = "已绑定本机签名证书（%1$@），原位更新将自动重签并保留辅助功能与录屏权限。";
+"settings.tech.signing.release" = "已签名发布构建支持原位更新并保留系统权限。";
+
+"settings.network.description" = "局域网通过 Bonjour mDNS 自动发现，异地网络优先 Tailscale 或公网 P2P 直连。";
+"settings.network.discovery_card_title" = "主机与网络发现";
+"settings.network.mdns_published" = "mDNS 已广播";
+"settings.network.mdns_pending" = "mDNS 待就绪";
+"settings.network.host_name" = "主机名称";
+"settings.network.bonjour_service" = "Bonjour 服务";
+"settings.network.lan_ip" = "局域网 IP";
+"settings.network.lan_not_detected" = "未检测到物理局域网";
+"settings.network.badge.lan" = "局域网";
+"settings.network.badge.lan_only" = "仅限局域网";
+"settings.network.badge.remote_ready" = "异地就绪";
+"settings.network.p2p_node" = "P2P 节点";
+"settings.network.badge.p2p_ready" = "P2P 就绪";
+"settings.network.p2p_advanced" = "网络与 P2P 打洞（高级）";
+"settings.network.p2p_toggle" = "启用公网 P2P 打洞（默认开启，不与 Tailscale 冲突）";
+"settings.network.p2p_toggle.desc" = "在局域网和 Tailscale 不可达时自动尝试端到端 NAT 穿透；修改后下次重启生效。";
+"settings.network.custom_relay" = "自定义 Relay 中继地址";
+"settings.network.custom_relay.placeholder" = "留空使用默认全球 Relay 中继节点";
+"settings.network.custom_relay.desc" = "可选：填写自建中继 HTTPS URL（留空则使用默认全球 Relay）。";
+"settings.network.tailscale_guide" = "需要外出或跨网访问 Mac？查看 Tailscale 异地直连指南";
+"settings.network.tailscale_step1" = "在 Mac 与 Android 端安装 Tailscale 并登录同一账号。";
+"settings.network.tailscale_step2" = "开启 Tailscale 后点击刷新，Vela 将自动识别 100.64.x.x 地址并写入配对码。";
+"settings.network.tailscale_step3" = "外出时 Android 端将优先尝试直连，无感切换至加密 UDP 隧道。";
+
+"settings.pairing.revoke_alert.title" = "确认撤销全部已授权设备？";
+"settings.pairing.revoke_alert.confirm" = "立即撤销并刷新配对码";
+"settings.pairing.revoke_alert.message_format" = "将立即断开当前连接、清空全部 %1$d 台已配对设备凭证，并生成新的配对二维码。之后您的设备需重新扫码配对。";
+"settings.pairing.card_title" = "mTLS 1.3 一次性证书配对";
+"settings.pairing.authorized_count_format" = "已授权 %1$d 台";
+"settings.pairing.screen_protected" = "已防截屏保护";
+"settings.pairing.click_to_reveal" = "点击显示";
+"settings.pairing.sha256_fingerprint" = "SHA-256 证书指纹";
+"settings.pairing.one_time_hint" = "一次性配对码在配对成功后自动刷新；若误将二维码截屏发群，可立即刷新配对码或撤销全部已授权设备。";
+"settings.pairing.copy_code" = "复制配对码";
+"settings.pairing.refresh_code" = "刷新配对码";
+"settings.pairing.revoke_all" = "撤销全部授权";
+
+"settings.about.tagline" = "轻量、无打扰的 macOS 虚拟副屏宿主";
+"settings.about.export_logs" = "导出诊断日志";
+"settings.about.export_logs_failed_format" = "导出诊断日志失败：%1$@";
+
+/* Menu Bar App */
+"menubar.status.up_to_date_short_format" = "已是最新版本 v%1$@";
+"menubar.status.waiting_accessibility" = "等待开启辅助功能";
+"menubar.status.connected_format" = "已连接 · %1$@";
+"menubar.status.waiting_scan" = "等待扫码连接";
+"menubar.status.needs_accessibility" = "需开启辅助功能";
+"menubar.status.needs_screen_recording" = "需开启屏幕录制";
+"menubar.status.agent_connected_format" = "AI 代理已接入 · %1$@";
+"menubar.status.controlling" = "远程控制中";
+
+"menubar.feedback.relaunch_terminal_screen_recording" = "请在终端重新启动 vela-host 以使屏幕录制权限生效";
+"menubar.feedback.launch_at_login_failed" = "开机自启状态更新失败";
+"menubar.feedback.pairing_code_expired" = "配对码已过期或不可用，请点击「刷新配对码」重新生成";
+"menubar.feedback.pairing_code_copied" = "已复制配对码";
+"menubar.feedback.fingerprint_copied" = "已复制证书指纹";
+"menubar.feedback.refresh_code_failed" = "刷新配对码失败";
+"menubar.feedback.refresh_code_success" = "配对码已刷新，旧二维码立即失效（已配对设备不受影响）";
+"menubar.feedback.revoke_all_failed" = "撤销全部授权失败";
+"menubar.feedback.revoke_all_success" = "已撤销所有授权设备、断开当前连接并刷新配对码";
+"menubar.feedback.remote_stopped" = "已停止远程控制";
+"menubar.feedback.esc_stopped_both" = "已通过双击 Esc 紧急停止本机与远端 AI 会话";
+"menubar.feedback.esc_stopped_agent" = "已通过双击 Esc 紧急断开 AI 代理";
+"menubar.feedback.esc_stopped_local" = "已通过双击 Esc 紧急停止本机交互会话";
+"menubar.feedback.tier_switched_format" = "已切换 AI 权限为：%1$@";
+"menubar.feedback.tier_unsupported" = "当前连接暂不支持修改权限等级";
+"menubar.feedback.windows_restored" = "已归位所有拉入窗口";
+"menubar.feedback.virtual_display_reclaimed" = "已回收虚拟副屏";
+"menubar.feedback.connect_phone_first" = "请先连接手机客户端";
+"menubar.feedback.preparing_file_format" = "正在准备发送：%1$@…";
+"menubar.feedback.sending_file_format" = "已发起发送：%1$@";
+"menubar.feedback.send_file_failed_format" = "发送失败：%1$@";
+
+"menubar.file_panel.title" = "选择要发送到手机的文件";
+"menubar.file_panel.prompt" = "发送";
+
+"menubar.help.refresh_status" = "刷新网络与权限状态";
+"menubar.connected.default_device" = "已连接设备";
+"menubar.connected.agent_prefix_format" = "AI 代理 · %1$@";
+"menubar.connected.esc_hint" = "双击 Esc 可随时紧急断开";
+"menubar.connected.ready_hint" = "画面与键鼠控制已就绪";
+"menubar.connected.current_device" = "当前连接设备";
+"menubar.connected.emergency_disconnect" = "紧急断开";
+"menubar.connected.stop_control" = "停止控制";
+"menubar.connected.ai_tier_title" = "AI 权限分级（实时生效）";
+
+"menubar.perm.connected_need_accessibility" = "画面已连接，开启辅助功能后可控制";
+"menubar.perm.auto_detect_hint" = "授权后返回此窗口将自动检测并生效。";
+"menubar.perm.enable_accessibility" = "开启辅助功能";
+"menubar.perm.also_need_screen_recording" = "同时需要开启「屏幕录制」";
+"menubar.perm.connected_need_screen_recording" = "设备已连接，开启屏幕录制后即可传输画面";
+"menubar.perm.enable_screen_recording" = "开启屏幕录制";
+"menubar.file.sending" = "正在校验并发送…";
+"menubar.file.send_to_phone" = "发送文件到手机…";
+
+"menubar.pairing.section_toggle" = "配对新设备与连接详情";
+"menubar.pairing.card_title" = "配对设备";
+"menubar.pairing.lan_ready" = "局域网就绪";
+"menubar.pairing.qr_unavailable" = "二维码不可用";
+"menubar.pairing.scan_prompt" = "用手机上的 Vela 扫码";
+"menubar.pairing.one_time_note" = "一次性配对凭证，配对后自动刷新；请勿截屏分享。";
+"menubar.pairing.refresh_help" = "刷新配对码，旧二维码立即失效（已配对设备不受影响）";
+"menubar.pairing.collapse_qr" = "收起二维码";
+"menubar.pairing.expand_qr" = "展开二维码";
+
+"menubar.details.title" = "连接详情";
+"menubar.details.summary" = "端口、IP 与指纹";
+"menubar.details.mdns_suffix" = " · mDNS 已广播";
+"menubar.details.fingerprint_label" = "指纹";
+"menubar.details.copy_fingerprint_help" = "复制完整 SHA-256 证书指纹";
+
+"menubar.perms.ready_title" = "系统权限已就绪";
+"menubar.perms.screen_recording" = "屏幕录制";
+"menubar.perms.accessibility" = "辅助功能";
+"menubar.perms.missing_title" = "核心权限待开启";
+"menubar.perms.missing_count_format" = "缺 %1$d 项";
+"menubar.perms.screen_sharing_optional" = "屏幕共享（按需）";
+"menubar.perms.screen_sharing_hint" = "仅锁屏后远程解锁时需要";
+"menubar.perms.relaunch_needed" = "开启屏幕录制后需重启生效";
+"menubar.perms.relaunch_now" = "立即重启";
+"menubar.perms.go_enable" = "前往开启";
+
+"menubar.actions.restore_windows" = "归位已拉入窗口";
+"menubar.actions.reclaim_virtual_display" = "回收虚拟副屏";
+"menubar.actions.connect_other" = "连接其他电脑…";
+"menubar.footer.settings" = "设置…";
+"menubar.preview.new_version_sample" = "发现新版本 v0.6.2";
+
+/* Desktop Viewer Window */
+"viewer.window.title" = "Vela 桌面控制";
+"viewer.status.onboarding" = "选择已保存电脑、局域网设备，或粘贴配对码一键连接";
+"viewer.status.enter_address_or_code" = "请输入目标电脑 IP:端口 或粘贴配对码";
+"viewer.status.saved_host_format" = "已保存「%1$@」";
+"viewer.status.invalid_clipboard_json" = "剪贴板中未检测到有效的 Vela 配对码 JSON";
+"viewer.status.imported_verifying_format" = "已导入「%1$@」，正在验证连接…";
+"viewer.status.max_hosts_format" = "最多同时连接 %1$d 台主机，请先断开其中一台";
+"viewer.status.cancelled" = "已取消连接";
+"viewer.status.switching_session" = "正在切换远程桌面会话…";
+"viewer.status.reconnecting_format" = "正在重连远程桌面会话（第 %1$d/%2$d 次）…";
+"viewer.status.connect_failed_format" = "连接「%1$@」失败：请确认网络可达、端口放行及首次配对码";
+"viewer.status.disconnected" = "已断开连接";
+"viewer.status.file_receive_unsupported_format" = "桌面端暂不支持接收文件（已自动拒收「%1$@」）";
+
+"viewer.unlock.enter_password" = "请输入解锁密码";
+"viewer.unlock.sending" = "正在发送解锁请求…";
+"viewer.unlock.sent_cad" = "已发送 Ctrl+Alt+Del";
+"viewer.unlock.submitted" = "已提交解锁请求，正在恢复桌面…";
+"viewer.unlock.enable_screen_sharing_mac" = "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」";
+"viewer.unlock.bad_credentials" = "用户名或密码不正确，请重试";
+"viewer.unlock.failed_format" = "远程解锁失败（%1$@）";
+"viewer.unlock.username_placeholder" = "用户名";
+"viewer.unlock.password_placeholder" = "输入密码解锁";
+"viewer.unlock.button" = "解锁";
+
+"viewer.overlay.connecting_format" = "正在连接「%1$@」…";
+"viewer.overlay.cancel_connect" = "取消连接";
+"viewer.overlay.failed_format" = "无法连接「%1$@」";
+"viewer.overlay.retry_connect" = "重试连接";
+"viewer.overlay.close_tab" = "关闭标签";
+"viewer.overlay.back_to_hosts" = "返回主机列表";
+"viewer.overlay.borrow_focus" = "临时接管";
+"viewer.overlay.retry_claim" = "重试接管";
+"viewer.overlay.redetect" = "重新检测";
+
+"viewer.toolbar.mute_audio" = "静音远程声音";
+"viewer.toolbar.unmute_audio" = "开启远程声音";
+"viewer.toolbar.clipboard_on" = "双向剪贴板已开启";
+"viewer.toolbar.clipboard_off" = "双向剪贴板已暂停";
+"viewer.toolbar.enter_fullscreen" = "进入全屏 (⌃⌘F)";
+"viewer.toolbar.exit_fullscreen" = "退出全屏 ⌃⌘F";
+"viewer.toolbar.exit_fullscreen_help" = "按 ⌃⌘F 退出全屏（Esc 键仍透传至远程主机）";
+
+"viewer.gamepad.count_format" = "手柄 ×%1$d";
+"viewer.gamepad.occupied" = "手柄被占用";
+"viewer.gamepad.occupied_by_format" = "被 %1$@ 占用";
+"viewer.gamepad.label" = "手柄";
+"viewer.gamepad.conflict_retry_format" = "%1$@（点击重试接管）";
+"viewer.gamepad.windows_only_hint" = "已连接本地手柄，但仅在连接 Windows 主机时支持虚拟手柄透传";
+"viewer.gamepad.transport_usb" = "USB GIP";
+"viewer.gamepad.transport_system" = "系统/蓝牙";
+"viewer.gamepad.rumble_supported" = "支持震动";
+"viewer.gamepad.rumble_none" = "无震动";
+
+"viewer.tabs.add_host_help_format" = "添加并同时连接另一台电脑（最多 %1$d 台）";
+"viewer.tabs.cancel_host_format" = "取消连接「%1$@」";
+"viewer.tabs.disconnect_host_format" = "断开「%1$@」";
+
+"viewer.display.virtual_driver_needed" = "虚拟副屏（需在主机安装虚拟屏驱动）";
+"viewer.display.switch_help" = "切换目标显示器（虚拟副屏 / 实体屏幕）";
+"viewer.display.primary_named_format" = "实体主屏 · %1$@";
+"viewer.display.fit_window_now" = "立即适配当前窗口尺寸";
+"viewer.display.resolution_help" = "分辨率与缩放模式";
+"viewer.fps.auto_format" = "自动 %1$dHz";
+"viewer.fps.auto_option" = "自动（局域网高刷 / 远程 60Hz）";
+"viewer.fps.60_option" = "60 Hz（省电稳定）";
+"viewer.fps.120_option" = "120 Hz（极速顺滑）";
+"viewer.fps.help" = "目标帧率上限";
+
+"viewer.home.subtitle" = "支持原生全屏 (⌃⌘F) · 硬件低延迟解码 · 自动保存主机";
+"viewer.home.paste_and_connect" = "粘贴配对码并连接";
+"viewer.home.hide_manual" = "收起手动连接";
+"viewer.home.add_manual" = "手动添加";
+"viewer.home.saved_hosts" = "已保存的电脑";
+"viewer.home.host_count_format" = "%1$d 台";
+"viewer.home.no_saved_hosts" = "还没有已保存的远程电脑";
+"viewer.home.no_saved_hosts_hint" = "在 Windows 或另一台 Mac 的 Vela 中点击「复制配对码」，再点右上角「粘贴配对码并连接」，连接后会自动保存。";
+"viewer.home.edit_host" = "编辑连接信息";
+"viewer.home.rename" = "重命名";
+"viewer.home.audio_on" = "声音开";
+"viewer.home.audio_muted" = "静音";
+"viewer.home.lan_discovery" = "局域网发现 (Bonjour)";
+"viewer.home.scanning" = "扫描中";
+"viewer.home.online_count_format" = "%1$d 台在线";
+"viewer.home.listening_lan" = "正在监听同一局域网内运行的 Vela Windows / macOS 主机…";
+
+"viewer.form.title_new" = "手动连接与保存";
+"viewer.form.title_edit" = "编辑已保存主机";
+"viewer.form.name_label" = "备注名称";
+"viewer.form.name_placeholder" = "例如：书房 Windows 台式机";
+"viewer.form.address_label" = "地址 (IP:端口)";
+"viewer.form.pairing_label" = "配对码（首次配对必填，已配对可留空）";
+"viewer.form.pairing_placeholder" = "输入目标电脑显示的配对码";
+"viewer.form.p2p_label" = "P2P Endpoint ID（可选）";
+"viewer.form.p2p_placeholder" = "跨网直连 ID";
+"viewer.form.display_mode" = "分辨率模式";
+"viewer.form.save_only" = "仅保存";
+"viewer.form.save_and_connect" = "保存并连接";
+
+"viewer.sheet.add_concurrent_title" = "添加并发连接主机";
+"viewer.sheet.add_concurrent_subtitle_format" = "最多同时保持 %1$d 台主机温备连接，⌘1~⌘4 / ⌃Tab 瞬切";
+"viewer.sheet.paste_code" = "粘贴配对码";
+"viewer.sheet.lan_online" = "局域网在线设备 (Bonjour)";
+"viewer.sheet.active_now" = "当前活跃";
+"viewer.sheet.switch_to_host" = "切换到此主机";
+
+"viewer.rename.title" = "重命名电脑";
+"viewer.rename.placeholder" = "输入新名称";
+
+/* macOS Main Menu */
+"menu.app.hide" = "隐藏 Vela";
+"menu.app.quit" = "退出 Vela";
+"menu.edit.title" = "编辑";
+"menu.edit.cut" = "剪切";
+"menu.edit.copy" = "拷贝";
+"menu.edit.paste" = "粘贴";
+"menu.edit.select_all" = "全选";
+"menu.view.title" = "显示";
+"menu.view.toggle_fullscreen" = "进入/退出全屏";
+"menu.hosts.title" = "主机";
+"menu.hosts.switch_format" = "切换到主机 %1$d";
+"menu.hosts.next" = "下一个主机";
+"menu.hosts.previous" = "上一个主机";
+"menu.window.title" = "窗口";
+"menu.window.close" = "关闭窗口";
+"menu.window.minimize" = "最小化";

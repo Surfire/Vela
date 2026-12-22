@@ -1,5 +1,8 @@
 package app.vela.android.ui
 
+import app.vela.android.R
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -120,9 +123,9 @@ fun CapsuleAppSwitcherButton(
     val displayIcon = activeIcon ?: featuredPulled?.let { appIcons[it.bundleId] }
     val showAppBadge = pulledWindows.isNotEmpty() || displayIcon != null
     val accessibilityLabel = if (pulledWindows.isNotEmpty()) {
-        "窗口全览，当前副屏有 ${pulledWindows.size} 个窗口"
+        stringResource(R.string.switcher_cd_with_count_format, pulledWindows.size)
     } else {
-        "打开窗口全览"
+        stringResource(R.string.switcher_cd_open)
     }
 
     Box(
@@ -207,12 +210,13 @@ fun EmptyVirtualDesktopPrompt(
     val previewApps = windowsList
         .distinctBy { it.bundleId.ifBlank { it.appName } }
         .take(3)
+    val emptyOpenCd = stringResource(R.string.switcher_cd_empty_open)
 
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
             .semantics {
-                contentDescription = "副屏为空，点击打开窗口全览"
+                contentDescription = emptyOpenCd
                 role = Role.Button
             }
             .clickable(onClick = onClick),
@@ -257,7 +261,7 @@ fun EmptyVirtualDesktopPrompt(
                     }
                 }
                 Text(
-                    text = "副屏为空 · 打开窗口全览",
+                    text = stringResource(R.string.switcher_empty_cta),
                     color = VelaColors.TextPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
@@ -344,6 +348,7 @@ fun VelaAppSwitcherSheetContent(
     }
 
     val config = LocalConfiguration.current
+    val context = LocalContext.current
     val isNarrowScreen = config.screenWidthDp < 380
 
     Column(
@@ -360,7 +365,7 @@ fun VelaAppSwitcherSheetContent(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "窗口全览",
+                text = stringResource(R.string.switcher_title),
                 fontSize = if (isNarrowScreen) 17.sp else 19.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = VelaColors.TextPrimary
@@ -374,21 +379,21 @@ fun VelaAppSwitcherSheetContent(
                         onClick = onReturnAll,
                         modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                     ) {
-                        Text("全部归位", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                        Text(stringResource(R.string.switcher_restore_all), color = VelaColors.DestructiveRed, fontSize = 13.sp)
                     }
                 }
                 TextButton(
                     onClick = onRefresh,
                     modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                 ) {
-                    Text("刷新", color = VelaColors.AccentBlue, fontSize = 13.sp)
+                    Text(stringResource(R.string.common_refresh), color = VelaColors.AccentBlue, fontSize = 13.sp)
                 }
             }
         }
 
         if (windowsList.isEmpty()) {
             Text(
-                text = "正在读取窗口列表…",
+                text = stringResource(R.string.switcher_loading),
                 fontSize = 14.sp,
                 color = VelaColors.TextSecondary,
                 modifier = Modifier.padding(vertical = 24.dp)
@@ -398,12 +403,12 @@ fun VelaAppSwitcherSheetContent(
 
         // Top horizontal Screen Filter Pills
         val filters = buildList {
-            add(ScreenFilter.All to "全部")
+            add(ScreenFilter.All to context.getString(R.string.common_all))
             if (pulledCount > 0) {
-                add(ScreenFilter.Virtual to "手机副屏")
+                add(ScreenFilter.Virtual to context.getString(R.string.switcher_filter_virtual))
             }
             physicalDisplayIndices.forEach { idx ->
-                add(ScreenFilter.Physical(idx) to "屏 $idx")
+                add(ScreenFilter.Physical(idx) to context.getString(R.string.switcher_filter_screen_format, idx))
             }
         }
         LazyRow(
@@ -416,7 +421,7 @@ fun VelaAppSwitcherSheetContent(
                     modifier = Modifier
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .semantics {
-                            contentDescription = "按屏幕筛选：$label"
+                            contentDescription = context.getString(R.string.switcher_cd_filter_format, label)
                             role = Role.Tab
                             selected = isSelected
                         }
@@ -456,7 +461,7 @@ fun VelaAppSwitcherSheetContent(
 
             if (filteredWindows.isEmpty()) {
                 Text(
-                    text = "当前屏幕暂无窗口",
+                    text = stringResource(R.string.switcher_empty_screen),
                     fontSize = 13.sp,
                     color = VelaColors.TextTertiary,
                     modifier = Modifier.padding(vertical = 20.dp)
@@ -500,6 +505,7 @@ private fun MissionControlWindowCard(
     onCardClick: () -> Unit,
     onReturnClick: () -> Unit
 ) {
+    val context = LocalContext.current
     val cardShape = RoundedCornerShape(14.dp)
     val borderColor = when {
         isActive -> VelaColors.AccentBlue
@@ -508,12 +514,12 @@ private fun MissionControlWindowCard(
     }
 
     val cardDescription = buildString {
-        append(window.appName.ifBlank { "窗口" })
+        append(window.appName.ifBlank { context.getString(R.string.switcher_default_window) })
         if (window.title.isNotBlank() && window.title != window.appName) {
             append("，")
             append(window.title)
         }
-        append(if (window.onVirtual) "，当前在副屏，点击聚焦" else "，当前在屏 ${window.displayIndex}，点击拉入副屏")
+        append(if (window.onVirtual) context.getString(R.string.switcher_cd_on_virtual) else context.getString(R.string.switcher_cd_on_screen_format, window.displayIndex))
     }
 
     Surface(
@@ -575,7 +581,7 @@ private fun MissionControlWindowCard(
                         .padding(6.dp)
                 ) {
                     Text(
-                        text = if (window.onVirtual) "副屏" else "屏 ${window.displayIndex}",
+                        text = if (window.onVirtual) stringResource(R.string.switcher_badge_virtual) else stringResource(R.string.switcher_filter_screen_format, window.displayIndex),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = if (window.onVirtual) Color(0xFF04140A) else VelaColors.TextPrimary,
@@ -590,7 +596,7 @@ private fun MissionControlWindowCard(
                             .align(Alignment.TopEnd)
                             .size(48.dp)
                             .semantics {
-                                contentDescription = "将 ${window.title.ifBlank { window.appName }} 归位到主屏"
+                                contentDescription = context.getString(R.string.switcher_cd_restore_window_format, window.title.ifBlank { window.appName })
                                 role = Role.Button
                             }
                             .clickable(onClick = onReturnClick)

@@ -1,0 +1,331 @@
+/* VelaHostApp — English (Default) */
+
+/* Common */
+"common.on" = "On";
+"common.off" = "Off";
+"common.cancel" = "Cancel";
+"common.close" = "Close";
+"common.save" = "Save";
+"common.delete" = "Delete";
+"common.connect" = "Connect";
+"common.disconnect" = "Disconnect";
+"common.collapse" = "Collapse";
+"common.settings" = "Settings";
+"common.about" = "About";
+"common.quit" = "Quit";
+"common.not_detected" = "Not detected";
+"common.ready" = "Ready";
+"common.enabled" = "Enabled";
+"common.remote_computer" = "Remote Computer";
+"common.remote_desktop" = "Remote Desktop";
+"common.virtual_display" = "Virtual Display";
+"common.physical_primary_display" = "Primary Display";
+
+/* Design System */
+"design.colophon.full" = "Crafted with love and Gemini";
+
+/* Settings Window */
+"settings.window.title" = "Vela Settings";
+"settings.tab.general.title" = "General";
+"settings.tab.general.subtitle" = "Startup, windows & updates";
+"settings.tab.network.title" = "Network & Pairing";
+"settings.tab.network.subtitle" = "mDNS, remote & pairing";
+"settings.tab.about.title" = "About Vela";
+"settings.tab.about.subtitle" = "Version & open-source licenses";
+"settings.sidebar.client_connected" = "Client connected";
+
+"settings.general.description" = "Configure launch at login, window restoration, clipboard sync, and updates.";
+"settings.general.startup_card_title" = "Startup & Window Behavior";
+"settings.general.launch_at_login" = "Launch Vela at login";
+"settings.general.launch_at_login.supported" = "Runs silently in the menu bar at startup, ready to connect anytime.";
+"settings.general.launch_at_login.app_only" = "Launch at login is only supported when running from a .app bundle.";
+"settings.general.restore_windows" = "Restore windows on disconnect";
+"settings.general.restore_windows.desc" = "Restores immediately on manual disconnect, or after 15s on unexpected drop.";
+"settings.general.clipboard_sync" = "Two-way clipboard sync";
+"settings.general.clipboard_sync.desc" = "Syncs text and images only while connected, without polluting clipboard history.";
+
+"settings.updates.card_title" = "Software Updates";
+"settings.updates.pill.auto_idle" = "Auto-update when idle";
+"settings.updates.pill.new_version_format" = "New v%1$@";
+"settings.updates.pill.up_to_date" = "Up to date";
+"settings.updates.channel" = "Update channel";
+"settings.updates.channel.desc" = "Checks for updates automatically every 24 hours in the background.";
+"settings.updates.auto_idle" = "Auto-update when idle";
+"settings.updates.auto_idle.desc" = "Automatically updates in place and preserves permissions when no session is active and Mac is idle for 1 minute.";
+"settings.updates.checking" = "Checking…";
+"settings.updates.check_now" = "Check for Updates";
+"settings.updates.install_and_relaunch_format" = "Install v%1$@ & Relaunch";
+"settings.updates.download_version_format" = "Download v%1$@";
+"settings.updates.downloading" = "Downloading update…";
+"settings.updates.switch_mirror" = "Switch Mirror";
+"settings.updates.found_version_format" = "New version v%1$@ available";
+"settings.updates.found_version_build_format" = "New version v%1$@ (build %2$@) available";
+"settings.updates.update_now" = "Update Now";
+"settings.updates.download" = "Download";
+
+"settings.tech.title" = "Technical Details";
+"settings.tech.subtitle" = "Launch service, clipboard isolation & signing";
+"settings.tech.launch_at_login.label" = "Launch at login";
+"settings.tech.launch_at_login.detail" = "Registers a login item using macOS ServiceManagement (SMAppService).";
+"settings.tech.clipboard.label" = "Clipboard isolation";
+"settings.tech.clipboard.detail" = "Marks writes with org.nspasteboard.TransientType to avoid polluting third-party clipboard history managers.";
+"settings.tech.signing.label" = "Signing & updates";
+"settings.tech.signing.adhoc" = "Community ad-hoc build: updates open GitHub Releases. Run scripts/setup-local-signing.sh to bind a local certificate for in-place updates that preserve permissions.";
+"settings.tech.signing.local_format" = "Bound to local signing certificate (%1$@): in-place updates re-sign automatically and preserve Accessibility and Screen Recording permissions.";
+"settings.tech.signing.release" = "Signed release build supports in-place updates while preserving system permissions.";
+
+"settings.network.description" = "Auto-discovered on LAN via Bonjour mDNS; prefers Tailscale or direct P2P over remote networks.";
+"settings.network.discovery_card_title" = "Host & Network Discovery";
+"settings.network.mdns_published" = "mDNS Published";
+"settings.network.mdns_pending" = "mDNS Pending";
+"settings.network.host_name" = "Host Name";
+"settings.network.bonjour_service" = "Bonjour Service";
+"settings.network.lan_ip" = "LAN IP";
+"settings.network.lan_not_detected" = "No physical LAN detected";
+"settings.network.badge.lan" = "LAN";
+"settings.network.badge.lan_only" = "LAN Only";
+"settings.network.badge.remote_ready" = "Remote Ready";
+"settings.network.p2p_node" = "P2P Node";
+"settings.network.badge.p2p_ready" = "P2P Ready";
+"settings.network.p2p_advanced" = "Network & P2P NAT Traversal (Advanced)";
+"settings.network.p2p_toggle" = "Enable public P2P traversal (on by default, coexists with Tailscale)";
+"settings.network.p2p_toggle.desc" = "Automatically attempts end-to-end NAT traversal when LAN and Tailscale are unreachable; takes effect on next restart.";
+"settings.network.custom_relay" = "Custom Relay URL";
+"settings.network.custom_relay.placeholder" = "Leave blank to use default global Relay";
+"settings.network.custom_relay.desc" = "Optional: self-hosted Relay HTTPS URL (leave blank for default global Relay).";
+"settings.network.tailscale_guide" = "Need remote access away from home? View Tailscale direct guide";
+"settings.network.tailscale_step1" = "Install Tailscale on both Mac and Android and sign in to the same account.";
+"settings.network.tailscale_step2" = "Enable Tailscale and tap Refresh; Vela automatically detects the 100.64.x.x address and embeds it in the pairing code.";
+"settings.network.tailscale_step3" = "When away, Android prefers direct connection and seamlessly switches to an encrypted UDP tunnel.";
+
+"settings.pairing.revoke_alert.title" = "Revoke all authorized devices?";
+"settings.pairing.revoke_alert.confirm" = "Revoke & Refresh Code";
+"settings.pairing.revoke_alert.message_format" = "This will immediately disconnect the active session, revoke credentials for all %1$d paired devices, and generate a new pairing QR code. Devices will need to scan again to pair.";
+"settings.pairing.card_title" = "mTLS 1.3 One-Time Certificate Pairing";
+"settings.pairing.authorized_count_format" = "%1$d authorized";
+"settings.pairing.screen_protected" = "Screen capture protected";
+"settings.pairing.click_to_reveal" = "Click to reveal";
+"settings.pairing.sha256_fingerprint" = "SHA-256 Certificate Fingerprint";
+"settings.pairing.one_time_hint" = "One-time pairing codes refresh automatically after pairing. If accidentally shared, refresh immediately or revoke all authorized devices.";
+"settings.pairing.copy_code" = "Copy Pairing Code";
+"settings.pairing.refresh_code" = "Refresh Code";
+"settings.pairing.revoke_all" = "Revoke All";
+
+"settings.about.tagline" = "Lightweight, non-intrusive macOS virtual display host";
+"settings.about.export_logs" = "Export Diagnostic Logs";
+"settings.about.export_logs_failed_format" = "Failed to export diagnostic logs: %1$@";
+
+/* Menu Bar App */
+"menubar.status.up_to_date_short_format" = "Up to date v%1$@";
+"menubar.status.waiting_accessibility" = "Waiting for Accessibility";
+"menubar.status.connected_format" = "Connected · %1$@";
+"menubar.status.waiting_scan" = "Ready to Pair";
+"menubar.status.needs_accessibility" = "Needs Accessibility";
+"menubar.status.needs_screen_recording" = "Needs Screen Recording";
+"menubar.status.agent_connected_format" = "AI Agent Connected · %1$@";
+"menubar.status.controlling" = "Remote Controlling";
+
+"menubar.feedback.relaunch_terminal_screen_recording" = "Please restart vela-host in Terminal for Screen Recording permission to take effect";
+"menubar.feedback.launch_at_login_failed" = "Failed to update Launch at Login state";
+"menubar.feedback.pairing_code_expired" = "Pairing code expired or unavailable. Click \"Refresh Code\" to generate a new one";
+"menubar.feedback.pairing_code_copied" = "Pairing code copied";
+"menubar.feedback.fingerprint_copied" = "Certificate fingerprint copied";
+"menubar.feedback.refresh_code_failed" = "Failed to refresh pairing code";
+"menubar.feedback.refresh_code_success" = "Pairing code refreshed; old QR code invalidated (paired devices unaffected)";
+"menubar.feedback.revoke_all_failed" = "Failed to revoke authorized devices";
+"menubar.feedback.revoke_all_success" = "Revoked all authorized devices, disconnected session, and refreshed pairing code";
+"menubar.feedback.remote_stopped" = "Remote control stopped";
+"menubar.feedback.esc_stopped_both" = "Emergency stopped local and remote AI sessions via double-Esc";
+"menubar.feedback.esc_stopped_agent" = "Emergency disconnected AI agent via double-Esc";
+"menubar.feedback.esc_stopped_local" = "Emergency stopped local interactive session via double-Esc";
+"menubar.feedback.tier_switched_format" = "Switched AI permission tier to: %1$@";
+"menubar.feedback.tier_unsupported" = "Current connection does not support changing permission tier";
+"menubar.feedback.windows_restored" = "Restored all pulled-in windows";
+"menubar.feedback.virtual_display_reclaimed" = "Reclaimed virtual display";
+"menubar.feedback.connect_phone_first" = "Please connect a phone client first";
+"menubar.feedback.preparing_file_format" = "Preparing to send: %1$@…";
+"menubar.feedback.sending_file_format" = "Started sending: %1$@";
+"menubar.feedback.send_file_failed_format" = "Send failed: %1$@";
+
+"menubar.file_panel.title" = "Choose a file to send to phone";
+"menubar.file_panel.prompt" = "Send";
+
+"menubar.help.refresh_status" = "Refresh network and permission status";
+"menubar.connected.default_device" = "Connected Device";
+"menubar.connected.agent_prefix_format" = "AI Agent · %1$@";
+"menubar.connected.esc_hint" = "Double-press Esc anytime to emergency disconnect";
+"menubar.connected.ready_hint" = "Display and input control ready";
+"menubar.connected.current_device" = "Connected device";
+"menubar.connected.emergency_disconnect" = "Emergency Stop";
+"menubar.connected.stop_control" = "Stop Control";
+"menubar.connected.ai_tier_title" = "AI Permission Tier (Live)";
+
+"menubar.perm.connected_need_accessibility" = "Display connected — enable Accessibility to control";
+"menubar.perm.auto_detect_hint" = "Returns to this window after granting to auto-detect and activate.";
+"menubar.perm.enable_accessibility" = "Enable Accessibility";
+"menubar.perm.also_need_screen_recording" = "Also enable \"Screen Recording\"";
+"menubar.perm.connected_need_screen_recording" = "Device connected — enable Screen Recording to stream";
+"menubar.perm.enable_screen_recording" = "Enable Screen Recording";
+"menubar.file.sending" = "Verifying & sending…";
+"menubar.file.send_to_phone" = "Send File to Phone…";
+
+"menubar.pairing.section_toggle" = "Pair New Device & Connection Details";
+"menubar.pairing.card_title" = "Pair Device";
+"menubar.pairing.lan_ready" = "LAN Ready";
+"menubar.pairing.qr_unavailable" = "QR code unavailable";
+"menubar.pairing.scan_prompt" = "Scan with Vela on your phone";
+"menubar.pairing.one_time_note" = "One-time credential refreshes after pairing; do not share screenshots.";
+"menubar.pairing.refresh_help" = "Refresh pairing code; old QR expires immediately (paired devices unaffected)";
+"menubar.pairing.collapse_qr" = "Hide QR Code";
+"menubar.pairing.expand_qr" = "Show QR Code";
+
+"menubar.details.title" = "Connection Details";
+"menubar.details.summary" = "Port, IP & Fingerprint";
+"menubar.details.mdns_suffix" = " · mDNS Published";
+"menubar.details.fingerprint_label" = "Fingerprint";
+"menubar.details.copy_fingerprint_help" = "Copy full SHA-256 certificate fingerprint";
+
+"menubar.perms.ready_title" = "System Permissions Ready";
+"menubar.perms.screen_recording" = "Screen Recording";
+"menubar.perms.accessibility" = "Accessibility";
+"menubar.perms.missing_title" = "Core Permissions Needed";
+"menubar.perms.missing_count_format" = "%1$d missing";
+"menubar.perms.screen_sharing_optional" = "Screen Sharing (Optional)";
+"menubar.perms.screen_sharing_hint" = "Only needed for remote unlock when locked";
+"menubar.perms.relaunch_needed" = "Relaunch required after enabling Screen Recording";
+"menubar.perms.relaunch_now" = "Relaunch Now";
+"menubar.perms.go_enable" = "Enable";
+
+"menubar.actions.restore_windows" = "Restore Pulled Windows";
+"menubar.actions.reclaim_virtual_display" = "Reclaim Virtual Display";
+"menubar.actions.connect_other" = "Connect to Another Computer…";
+"menubar.footer.settings" = "Settings…";
+"menubar.preview.new_version_sample" = "New version v0.6.2 available";
+
+/* Desktop Viewer Window */
+"viewer.window.title" = "Vela Desktop Control";
+"viewer.status.onboarding" = "Select a saved computer, LAN device, or paste a pairing code to connect";
+"viewer.status.enter_address_or_code" = "Please enter target IP:Port or paste a pairing code";
+"viewer.status.saved_host_format" = "Saved \"%1$@\"";
+"viewer.status.invalid_clipboard_json" = "No valid Vela pairing JSON found in clipboard";
+"viewer.status.imported_verifying_format" = "Imported \"%1$@\", verifying connection…";
+"viewer.status.max_hosts_format" = "Up to %1$d concurrent hosts allowed. Please disconnect one first";
+"viewer.status.cancelled" = "Connection cancelled";
+"viewer.status.switching_session" = "Switching remote desktop session…";
+"viewer.status.reconnecting_format" = "Reconnecting remote desktop session (%1$d/%2$d)…";
+"viewer.status.connect_failed_format" = "Failed to connect to \"%1$@\": verify network reachability, port access, and pairing code";
+"viewer.status.disconnected" = "Disconnected";
+"viewer.status.file_receive_unsupported_format" = "Desktop viewer does not support receiving files yet (auto-declined \"%1$@\")";
+
+"viewer.unlock.enter_password" = "Please enter unlock password";
+"viewer.unlock.sending" = "Sending unlock request…";
+"viewer.unlock.sent_cad" = "Sent Ctrl+Alt+Del";
+"viewer.unlock.submitted" = "Unlock request submitted, restoring desktop…";
+"viewer.unlock.enable_screen_sharing_mac" = "Enable \"Screen Sharing\" in Mac System Settings → General → Sharing first";
+"viewer.unlock.bad_credentials" = "Incorrect username or password. Please try again";
+"viewer.unlock.failed_format" = "Remote unlock failed (%1$@)";
+"viewer.unlock.username_placeholder" = "Username";
+"viewer.unlock.password_placeholder" = "Enter password to unlock";
+"viewer.unlock.button" = "Unlock";
+
+"viewer.overlay.connecting_format" = "Connecting to \"%1$@\"…";
+"viewer.overlay.cancel_connect" = "Cancel";
+"viewer.overlay.failed_format" = "Unable to connect to \"%1$@\"";
+"viewer.overlay.retry_connect" = "Retry";
+"viewer.overlay.close_tab" = "Close Tab";
+"viewer.overlay.back_to_hosts" = "Back to Hosts";
+"viewer.overlay.borrow_focus" = "Take Control";
+"viewer.overlay.retry_claim" = "Retry Claim";
+"viewer.overlay.redetect" = "Re-detect";
+
+"viewer.toolbar.mute_audio" = "Mute remote audio";
+"viewer.toolbar.unmute_audio" = "Enable remote audio";
+"viewer.toolbar.clipboard_on" = "Two-way clipboard enabled";
+"viewer.toolbar.clipboard_off" = "Two-way clipboard paused";
+"viewer.toolbar.enter_fullscreen" = "Enter Full Screen (⌃⌘F)";
+"viewer.toolbar.exit_fullscreen" = "Exit Full Screen ⌃⌘F";
+"viewer.toolbar.exit_fullscreen_help" = "Press ⌃⌘F to exit full screen (Esc still passes through to the remote host)";
+
+"viewer.gamepad.count_format" = "Gamepad ×%1$d";
+"viewer.gamepad.occupied" = "Gamepad busy";
+"viewer.gamepad.occupied_by_format" = "Busy (%1$@)";
+"viewer.gamepad.label" = "Gamepad";
+"viewer.gamepad.conflict_retry_format" = "%1$@ (Click to retry claim)";
+"viewer.gamepad.windows_only_hint" = "Local gamepad connected, but virtual gamepad passthrough is only supported on Windows hosts";
+"viewer.gamepad.transport_usb" = "USB GIP";
+"viewer.gamepad.transport_system" = "System/Bluetooth";
+"viewer.gamepad.rumble_supported" = "Rumble supported";
+"viewer.gamepad.rumble_none" = "No rumble";
+
+"viewer.tabs.add_host_help_format" = "Add and connect to another computer (up to %1$d)";
+"viewer.tabs.cancel_host_format" = "Cancel connecting to \"%1$@\"";
+"viewer.tabs.disconnect_host_format" = "Disconnect \"%1$@\"";
+
+"viewer.display.virtual_driver_needed" = "Virtual Display (requires host virtual display driver)";
+"viewer.display.switch_help" = "Switch target display (Virtual / Physical)";
+"viewer.display.primary_named_format" = "Primary Display · %1$@";
+"viewer.display.fit_window_now" = "Fit Current Window Now";
+"viewer.display.resolution_help" = "Resolution and scaling mode";
+"viewer.fps.auto_format" = "Auto %1$dHz";
+"viewer.fps.auto_option" = "Auto (High refresh on LAN / 60Hz remote)";
+"viewer.fps.60_option" = "60 Hz (Balanced & power saving)";
+"viewer.fps.120_option" = "120 Hz (Ultra smooth)";
+"viewer.fps.help" = "Target frame rate cap";
+
+"viewer.home.subtitle" = "Native full screen (⌃⌘F) · Low-latency hardware decode · Auto-saved hosts";
+"viewer.home.paste_and_connect" = "Paste Pairing Code & Connect";
+"viewer.home.hide_manual" = "Hide Manual Form";
+"viewer.home.add_manual" = "Add Manually";
+"viewer.home.saved_hosts" = "Saved Computers";
+"viewer.home.host_count_format" = "%1$d hosts";
+"viewer.home.no_saved_hosts" = "No saved remote computers yet";
+"viewer.home.no_saved_hosts_hint" = "Click \"Copy Pairing Code\" in Vela on Windows or another Mac, then click \"Paste Pairing Code & Connect\" above. Connected hosts are saved automatically.";
+"viewer.home.edit_host" = "Edit Connection";
+"viewer.home.rename" = "Rename";
+"viewer.home.audio_on" = "Audio On";
+"viewer.home.audio_muted" = "Muted";
+"viewer.home.lan_discovery" = "LAN Discovery (Bonjour)";
+"viewer.home.scanning" = "Scanning";
+"viewer.home.online_count_format" = "%1$d online";
+"viewer.home.listening_lan" = "Listening for Vela Windows / macOS hosts on the local network…";
+
+"viewer.form.title_new" = "Manual Connect & Save";
+"viewer.form.title_edit" = "Edit Saved Host";
+"viewer.form.name_label" = "Display Name";
+"viewer.form.name_placeholder" = "e.g. Office Windows Desktop";
+"viewer.form.address_label" = "Address (IP:Port)";
+"viewer.form.pairing_label" = "Pairing Code (required on first pair; optional if paired)";
+"viewer.form.pairing_placeholder" = "Enter the pairing code shown on the target computer";
+"viewer.form.p2p_label" = "P2P Endpoint ID (Optional)";
+"viewer.form.p2p_placeholder" = "Remote direct P2P ID";
+"viewer.form.display_mode" = "Display Mode";
+"viewer.form.save_only" = "Save Only";
+"viewer.form.save_and_connect" = "Save & Connect";
+
+"viewer.sheet.add_concurrent_title" = "Add Concurrent Host";
+"viewer.sheet.add_concurrent_subtitle_format" = "Keep up to %1$d hosts warm-connected; switch instantly with ⌘1–⌘4 / ⌃Tab";
+"viewer.sheet.paste_code" = "Paste Pairing Code";
+"viewer.sheet.lan_online" = "LAN Online Devices (Bonjour)";
+"viewer.sheet.active_now" = "Active";
+"viewer.sheet.switch_to_host" = "Switch Here";
+
+"viewer.rename.title" = "Rename Computer";
+"viewer.rename.placeholder" = "Enter new name";
+
+/* macOS Main Menu */
+"menu.app.hide" = "Hide Vela";
+"menu.app.quit" = "Quit Vela";
+"menu.edit.title" = "Edit";
+"menu.edit.cut" = "Cut";
+"menu.edit.copy" = "Copy";
+"menu.edit.paste" = "Paste";
+"menu.edit.select_all" = "Select All";
+"menu.view.title" = "View";
+"menu.view.toggle_fullscreen" = "Toggle Full Screen";
+"menu.hosts.title" = "Hosts";
+"menu.hosts.switch_format" = "Switch to Host %1$d";
+"menu.hosts.next" = "Next Host";
+"menu.hosts.previous" = "Previous Host";
+"menu.window.title" = "Window";
+"menu.window.close" = "Close Window";
+"menu.window.minimize" = "Minimize";

@@ -1,0 +1,64 @@
+/* VelaHostCore — Simplified Chinese */
+
+"updater.channel.stable" = "正式版 Stable";
+"updater.channel.prerelease" = "抢先测试版 RC";
+
+"updater.download.selecting_mirror" = "正在测速优选下载节点…";
+"updater.download.switching_mirror" = "正在切换更快的下载节点…";
+"updater.download.connecting" = "连接中…";
+"updater.download.stalled_format" = "下载停滞超过 %1$ds";
+"updater.download.too_slow_format" = "下载速度过慢 (%1$@)";
+"updater.download.slow_switch_format" = "%1$@ %2$@，自动切换更快的源";
+"updater.source.github_direct" = "GitHub 直连";
+
+"updater.error.local_signing_github_only" = "本地签名模式的原位更新仅允许从官方 GitHub Releases 下载。";
+"updater.error.local_signing_ed25519_required" = "本地签名模式的原位更新必须通过官方 Ed25519 签名校验，已拒绝未验签清单。";
+"updater.error.invalid_manifest" = "更新清单格式无效、下载地址不受信任或缺少有效 SHA-256 校验。";
+"updater.error.ed25519_verify_failed" = "更新清单 Ed25519 签名校验失败。";
+"updater.error.ed25519_signature_missing" = "更新清单缺少必需的 Ed25519 签名。";
+"updater.error.ed25519_pubkey_missing" = "更新清单缺少必需的 Ed25519 签名公钥。";
+"updater.error.fetch_signed_manifest_failed" = "无法获取已签名的更新清单。";
+"updater.error.prerelease_manifest_not_found" = "GitHub Releases 暂未找到对应 macOS 预发布清单。";
+"updater.error.signature_url_invalid" = "无法构造更新清单签名地址。";
+"updater.error.signature_content_invalid" = "更新清单签名内容无效。";
+"updater.error.invalid_cdn_url" = "无效的 CDN 更新地址。";
+"updater.error.invalid_cdn_signature_encoding" = "CDN 签名编码无效。";
+"updater.error.cdn_url_not_allowlisted" = "CDN 清单下载地址不在官方白名单内。";
+"updater.error.cdn_fetch_failed" = "无法从 CDN 获取已签名的更新清单。";
+"updater.error.all_mirrors_failed_ed25519" = "所有镜像源均未能返回通过 Ed25519 验签的更新清单。";
+"updater.error.not_running_from_app_bundle" = "当前非 .app 安装包运行，请前往 GitHub Releases 手动下载更新。";
+"updater.error.adhoc_signing_not_supported" = "当前为 Ad-hoc 签名版本，请先运行 scripts/setup-local-signing.sh 绑定本机证书，或前往 GitHub Releases 手动下载更新。";
+"updater.error.download_url_not_allowlisted" = "更新下载地址不在允许的 GitHub 域名白名单内。";
+"updater.error.update_already_in_progress" = "另一个更新任务正在进行中。";
+"updater.error.no_valid_app_in_archive" = "更新压缩包内未找到有效的 .app 应用包。";
+"updater.error.verify_and_rollback_failed_format" = "更新验证与回滚均失败，原应用备份位于：%1$@";
+"updater.error.signature_verify_rolled_back_format" = "新版本签名校验失败，已自动恢复原应用。%1$@";
+"updater.error.sha256_mismatch" = "安装包 SHA-256 校验失败，已中止更新。";
+"updater.error.mirror_checksum_failed" = "镜像下载校验失败，已自动切换备用镜像。";
+"updater.error.all_download_sources_unavailable" = "所有更新下载源均不可用，请稍后重试。";
+"updater.error.metadata_url_not_allowlisted" = "更新元数据地址不在允许的域名白名单内。";
+"updater.error.redirect_untrusted" = "更新请求被重定向至不受信任的地址，已中止。";
+"updater.error.invalid_server_response" = "无法验证更新服务器响应。";
+"updater.error.channel_manifest_not_published" = "暂未发布对应渠道的更新清单。";
+"updater.error.server_status_code_format" = "更新服务器返回状态码 %1$d。";
+"updater.error.metadata_too_large" = "更新元数据体积超出限制。";
+"updater.error.redirect_blocked" = "已拦截跳转到非允许域名的更新地址。";
+"updater.error.temp_file_create_failed" = "无法创建临时下载文件。";
+"updater.error.codesign_metadata_parse_failed" = "无法解析应用代码签名元数据。";
+"updater.error.version_mismatch" = "下载的应用版本号与清单不一致。";
+"updater.error.build_mismatch" = "下载的应用构建号（CFBundleVersion）与清单不一致。";
+"updater.error.code_integrity_failed" = "下载的 VelaHost.app 未通过 macOS 代码完整性校验。";
+"updater.error.bundle_id_mismatch" = "下载的应用 Bundle Identifier 与预期不一致。";
+"updater.error.codesign_id_mismatch" = "下载的应用代码签名 Identifier 与预期不一致。";
+"updater.error.local_resign_failed_format" = "本地证书自动重签失败：%1$@";
+"updater.error.signature_mismatch" = "下载的应用签名与当前安装签名不匹配。";
+"updater.error.bundle_id_mismatch_current" = "下载的应用 Bundle Identifier 不匹配。";
+"updater.error.reference_requirement_failed" = "无法读取参考应用包的签名要求。";
+"updater.error.unzip_failed_format" = "解压更新包失败：%1$@";
+
+"updater.status.found_wait_idle_format" = "已发现 v%1$@，等待空闲后自动更新";
+"updater.status.found_not_writable_format" = "发现新版本 v%1$@（应用目录无写权限，请手动更新）";
+"updater.status.found_version_format" = "发现新版本 v%1$@%2$@";
+"updater.status.up_to_date_format" = "已是最新版本 v%1$@ (build %2$@)";
+"updater.status.installing_silently" = "正在静默安装更新…";
+"updater.status.complete_relaunching" = "更新完成，正在重新启动…";
