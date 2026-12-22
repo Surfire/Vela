@@ -30,3 +30,11 @@ Vela is a tiered open-source (v0.8+ `AGPL-3.0-or-later` core with `MIT`-licensed
 4. **Survive All 6 Lifecycle Transitions**: Every new feature or hardware path must survive: (1) cold start / cold plug, (2) >=3 min sustained load or idle, (3) background / display sleep / wake, (4) transport roaming (`LAN <-> USB <-> P2P`), (5) abrupt disconnect & reconnect, and (6) in-place upgrade.
 5. **Ship-What-You-Test & Artifact Verification**: Validate packaged release artifacts (`scripts/verify-artifact-metadata.py`) and UI command routing (`scripts/test-windows-ui-ipc.mjs`), not just unit-tested internals.
 6. **Observability-Driven Regression**: Every field diagnostic log turns into both missing telemetry coverage and an L2/L3 automated regression test.
+
+## Workflow & Release Verification
+
+Run the local workflow permissions and release policy checks before opening a PR:
+
+```sh
+python3 -B -m unittest scripts/test_release_workflow.py -v
+```
