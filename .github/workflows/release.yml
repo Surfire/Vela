@@ -85,6 +85,10 @@ jobs:
           HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            printf 'error: invalid release tag %q (allowed characters: A-Za-z0-9._/-)\n' "$TAG" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
           DEFAULT_BUILD="$(python3 -c 'import pathlib, re; t = pathlib.Path("scripts/build-macos-app.sh").read_text(encoding="utf-8"); m = re.search(r"VELA_BUILD_NUMBER=\"\$\{VELA_BUILD_NUMBER:-(\d+)\}\"", t); assert m, "VELA_BUILD_NUMBER default not found"; print(m.group(1))')"
           RUN_NUM="${GITHUB_RUN_NUMBER:-0}"
@@ -159,8 +163,9 @@ jobs:
           VELA_VERSION: ${{ steps.meta.outputs.version }}
           VELA_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
           VELA_SIGN_IDENTITY: ${{ secrets.VELA_SIGN_IDENTITY }}
+          SIGNED: ${{ steps.meta.outputs.signed }}
         run: |
-          if [ "${{ steps.meta.outputs.signed }}" = "true" ]; then
+          if [ "$SIGNED" = "true" ]; then
             scripts/package-macos-release.sh dist /tmp/vela-notes.txt
           else
             VELA_ALLOW_UNSIGNED=1 scripts/package-macos-release.sh dist /tmp/vela-notes.txt
@@ -255,6 +260,10 @@ jobs:
           HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            printf 'error: invalid release tag %q (allowed characters: A-Za-z0-9._/-)\n' "$TAG" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
           python3 -B scripts/check-version-sync.py --strict --tag "$TAG"
           DEFAULT_VC="$(python3 -c 'import pathlib, re; t = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8"); m = re.search(r"\bversionCode\s*=\s*(\d+)", t); assert m, "versionCode not found"; print(m.group(1))')"
@@ -294,10 +303,11 @@ jobs:
           VELA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           VELA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           VELA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          SIGNED: ${{ steps.android_meta.outputs.signed }}
         run: |
           ./scripts/build-rust-android.sh
           (cd android && ./gradlew :app:testDebugUnitTest)
-          if [ "${{ steps.android_meta.outputs.signed }}" = "true" ]; then
+          if [ "$SIGNED" = "true" ]; then
             scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
           else
             VELA_ALLOW_UNSIGNED=1 scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
@@ -722,9 +732,12 @@ jobs:
 
       - name: Skip Homebrew tap sync on prerelease or unset credentials
         if: needs.build-macos.outputs.is_prerelease == 'true' || (needs.build-macos.outputs.has_homebrew_tap_deploy_key != 'true' && needs.build-macos.outputs.has_homebrew_tap_token != 'true')
+        env:
+          IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
+          RELEASE_TAG: ${{ needs.build-macos.outputs.tag }}
         run: |
-          if [ "${{ needs.build-macos.outputs.is_prerelease }}" = "true" ]; then
-            echo "::notice::Release ${{ needs.build-macos.outputs.tag }} is a prerelease; skipping Surfire/homebrew-tap Casks/vela.rb sync."
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "::notice::Release ${RELEASE_TAG} is a prerelease; skipping Surfire/homebrew-tap Casks/vela.rb sync."
           else
             echo "::notice::Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is set; skipping Surfire/homebrew-tap Casks/vela.rb sync."
           fi
@@ -749,6 +762,8 @@ jobs:
 
       - name: Sync Casks/vela.rb to Surfire/homebrew-tap
         if: needs.build-macos.outputs.is_prerelease != 'true' && (needs.build-macos.outputs.has_homebrew_tap_deploy_key == 'true' || needs.build-macos.outputs.has_homebrew_tap_token == 'true')
+        env:
+          RELEASE_VERSION: ${{ needs.build-macos.outputs.version }}
         run: |
           if [ ! -f homebrew-tap/Casks/vela.rb ]; then
             echo "::notice::homebrew-tap/Casks/vela.rb does not exist yet; skipping Homebrew tap sync."
@@ -779,7 +794,7 @@ jobs:
             ruby -c homebrew-tap/Casks/vela.rb
           fi
           if git -C homebrew-tap diff --quiet -- Casks/vela.rb; then
-            echo "::notice::Surfire/homebrew-tap Casks/vela.rb already matches v${{ needs.build-macos.outputs.version }}; skipping push."
+            echo "::notice::Surfire/homebrew-tap Casks/vela.rb already matches v${RELEASE_VERSION}; skipping push."
             exit 0
           fi
           VERSION="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("release-assets/vela-update-macos.json").read_text(encoding="utf-8"))["version"])')"
