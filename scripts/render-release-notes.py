@@ -184,10 +184,14 @@ def render_github_release_body(
     parts.extend(
         [
             "",
-            "##### 完整性校验 / Checksums & Signatures",
+            "##### 完整性校验 / Checksums & Provenance",
             "- 全量安装包 SHA-256 见 `SHA256SUMS.txt`，所有更新清单均附带独立 Ed25519 签名（`*.json.sig`）：",
             "  ```sh",
             "  shasum -a 256 -c SHA256SUMS.txt",
+            "  ```",
+            "- 构建溯源证明（SLSA Build Provenance）可通过 [GitHub CLI](https://cli.github.com/) 校验任意已发布安装包、压缩包或 `SHA256SUMS.txt`：",
+            "  ```sh",
+            f"  gh attestation verify <ARTIFACT_PATH> --repo {repo}",
             "  ```",
         ]
     )
@@ -248,6 +252,7 @@ def run_self_test() -> None:
     assert "修复点击立即检查更新" in rendered
     assert "brew install --cask --no-quarantine surfire/tap/vela" in rendered
     assert "Vela-0.7.1-win64-setup.exe" in rendered
+    assert "gh attestation verify <ARTIFACT_PATH> --repo Surfire/Vela" in rendered
 
     pre = render_github_release_body(
         tag="v0.7.0-rc.6",

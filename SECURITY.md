@@ -33,3 +33,17 @@ Vela handles screen capture, remote input injection, peer-to-peer encrypted tunn
 - **Windows SYSTEM service privilege boundary (`VelaHostService`)**: Privilege escalation, unsafe IPC between user-session UI and the `LocalSystem` service, or unsafe Winlogon desktop switching / `SendSAS` invocation.
 - **Clipboard & input privacy**: Unexpected clipboard leakage, terminal voice auto-execution bypasses, or unintended telemetry / outbound network traffic.
 - **Release & updater integrity**: SHA-256 verification bypasses, insecure update manifest handling, or packaging integrity issues.
+
+## Verifying Release Provenance
+
+Official release binaries, archives, and `SHA256SUMS.txt` are accompanied by GitHub Artifact Attestations (SLSA Build Provenance) signed via short-lived OIDC certificates during the official release workflow.
+
+1. Verify SHA-256 checksums against `SHA256SUMS.txt`:
+   ```sh
+   shasum -a 256 -c SHA256SUMS.txt
+   ```
+2. Verify build provenance with the [GitHub CLI](https://cli.github.com/):
+   ```sh
+   gh attestation verify <ARTIFACT_PATH> --repo Surfire/Vela
+   ```
+
