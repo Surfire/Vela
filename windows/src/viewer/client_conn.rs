@@ -5,6 +5,10 @@
 //! `connect_race_with_p2p`, runs concurrent control/video/still/audio/cursor receive tasks,
 //! and dispatches outbound control + 120Hz `FastInputPacket` (QUIC datagram-first).
 
+use crate::session::file_transfer::{
+    MAX_INCOMING_FILE_BYTES, PendingFileOffer, PendingFileOfferRegistry,
+    finalize_received_file_with_path,
+};
 use crate::viewer::display_planner::ViewerDisplayTarget;
 use crate::viewer::saved_hosts::SavedHost;
 use crate::viewer::video_decoder::preferred_client_video_codec;
@@ -21,7 +25,7 @@ use vela_protocol::{
     AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket, PROTOCOL_VERSION,
     StillFrameHeader, VideoFrameHeader,
 };
-use vela_transport::{ReceivedMedia, VelaSession};
+use vela_transport::{ReceivedMedia, TransportError, VelaSession};
 
 /// Semantic category for a Viewer client slot disconnect / handshake failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,11 +127,28 @@ pub enum ClientSlotEvent {
         header: CursorUpdateHeader,
         png: Bytes,
     },
+    FileReceived {
+        slot_id: String,
+        transfer_id: u64,
+        filename: String,
+        saved_path: Option<PathBuf>,
+        size_bytes: u64,
+        error: String,
+    },
 }
 
 enum OutboundCmd {
     Control(ControlMessage),
     FastInput(FastInputPacket),
+    AuthorizeIncomingFile {
+        transfer_id: u64,
+        offer: PendingFileOffer,
+    },
+    SendFile {
+        transfer_id: u64,
+        path: PathBuf,
+        total_bytes: u64,
+    },
     Disconnect,
 }
 
@@ -152,6 +173,38 @@ impl ViewerSlotHandle {
             return false;
         }
         self.tx.try_send(OutboundCmd::FastInput(pkt)).is_ok()
+    }
+
+    /// Authorizes an accepted incoming `FileOffer` in the session's `PendingFileOfferRegistry`
+    /// and sends `ControlMessage::FileResponse { accepted: true }` to the remote host.
+    pub fn authorize_incoming_file(&self, transfer_id: u64, offer: PendingFileOffer) -> bool {
+        if self.closed.load(Ordering::Relaxed)
+            || offer.size_bytes == 0
+            || offer.size_bytes > MAX_INCOMING_FILE_BYTES
+        {
+            return false;
+        }
+        self.tx
+            .try_send(OutboundCmd::AuthorizeIncomingFile { transfer_id, offer })
+            .is_ok()
+    }
+
+    /// Streams a local file to the remote host over QUIC `0x04` (`BIDI_STREAM_FILE_TRANSFER`)
+    /// at background priority, emitting throttled `ControlMessage::FileProgress` updates.
+    pub fn send_file(&self, transfer_id: u64, path: PathBuf, total_bytes: u64) -> bool {
+        if self.closed.load(Ordering::Relaxed)
+            || total_bytes == 0
+            || total_bytes > MAX_INCOMING_FILE_BYTES
+        {
+            return false;
+        }
+        self.tx
+            .try_send(OutboundCmd::SendFile {
+                transfer_id,
+                path,
+                total_bytes,
+            })
+            .is_ok()
     }
 
     pub fn disconnect(&self) {
@@ -242,6 +295,32 @@ pub fn spawn_viewer_slot<F>(
 where
     F: Fn(ClientSlotEvent) + Send + Sync + 'static,
 {
+    spawn_viewer_slot_with_downloads_dir(
+        rt_handle,
+        slot_id,
+        host,
+        initial_target,
+        initial_refresh_hz,
+        custom_relay_url,
+        crate::config::default_downloads_dir(),
+        on_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_viewer_slot_with_downloads_dir<F>(
+    rt_handle: &tokio::runtime::Handle,
+    slot_id: String,
+    host: SavedHost,
+    initial_target: ViewerDisplayTarget,
+    initial_refresh_hz: u16,
+    custom_relay_url: Option<String>,
+    downloads_dir: PathBuf,
+    on_event: F,
+) -> ViewerSlotHandle
+where
+    F: Fn(ClientSlotEvent) + Send + Sync + 'static,
+{
     ensure_client_identity_configured();
 
     let (tx, mut rx) = mpsc::channel::<OutboundCmd>(256);
@@ -310,6 +389,13 @@ where
         };
 
         let session = Arc::new(session);
+        let pending_file_offers = PendingFileOfferRegistry::new();
+        {
+            let auth_offers = pending_file_offers.clone();
+            session.set_file_transfer_authorizer(move |transfer_id, size_bytes| {
+                auth_offers.is_authorized(transfer_id, size_bytes)
+            });
+        }
         let local_name = crate::pairing::detect_host_name();
         let client_id = format!("windows-{local_name}");
         let prefer_codec = preferred_client_video_codec();
@@ -546,6 +632,44 @@ where
                         return;
                     }
                 }
+                OutboundCmd::AuthorizeIncomingFile { transfer_id, offer } => {
+                    let registered = pending_file_offers.register(transfer_id, offer);
+                    let resp = ControlMessage::FileResponse {
+                        transfer_id,
+                        accepted: registered,
+                        reason: if registered {
+                            String::new()
+                        } else {
+                            "too many pending file transfers".to_string()
+                        },
+                    };
+                    if let Err(err) = session.send_control(&resp).await {
+                        session.close();
+                        let reason = format!("{err}");
+                        let kind =
+                            classify_disconnect_reason(&reason, closed_bg.load(Ordering::Relaxed));
+                        cb(ClientSlotEvent::Disconnected {
+                            slot_id,
+                            kind,
+                            reason,
+                        });
+                        return;
+                    }
+                }
+                OutboundCmd::SendFile {
+                    transfer_id,
+                    path,
+                    total_bytes,
+                } => {
+                    spawn_outbound_file_transfer(
+                        Arc::clone(&session),
+                        slot_id.clone(),
+                        transfer_id,
+                        path,
+                        total_bytes,
+                        Arc::clone(&cb),
+                    );
+                }
                 OutboundCmd::Disconnect => {
                     closed_bg.store(true, Ordering::SeqCst);
                     let _ = session.send_control(&ControlMessage::Disconnect).await;
@@ -560,8 +684,17 @@ where
             }
         }
 
-        let (disconnect_kind, disconnect_reason) =
-            run_session_pumps(session, slot_id.clone(), &mut rx, closed_bg, cancel_bg, &cb).await;
+        let (disconnect_kind, disconnect_reason) = run_session_pumps(
+            session,
+            slot_id.clone(),
+            &mut rx,
+            closed_bg,
+            cancel_bg,
+            &cb,
+            pending_file_offers,
+            downloads_dir,
+        )
+        .await;
         cb(ClientSlotEvent::Disconnected {
             slot_id,
             kind: disconnect_kind,
@@ -576,6 +709,81 @@ where
     }
 }
 
+fn spawn_outbound_file_transfer<F>(
+    session: Arc<VelaSession>,
+    slot_id: String,
+    transfer_id: u64,
+    path: PathBuf,
+    total_bytes: u64,
+    cb: Arc<F>,
+) where
+    F: Fn(ClientSlotEvent) + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        let start_msg = ControlMessage::FileProgress {
+            transfer_id,
+            bytes_done: 0,
+            total_bytes,
+            done: false,
+            error: String::new(),
+        };
+        let _ = session.send_control(&start_msg).await;
+        cb(ClientSlotEvent::Control {
+            slot_id: slot_id.clone(),
+            msg: start_msg,
+        });
+
+        let prog_sess = Arc::clone(&session);
+        let prog_cb = Arc::clone(&cb);
+        let prog_slot = slot_id.clone();
+        let (prog_tx, mut prog_rx) = mpsc::channel::<ControlMessage>(32);
+        let prog_forward = tokio::spawn(async move {
+            while let Some(msg) = prog_rx.recv().await {
+                let _ = prog_sess.send_control(&msg).await;
+                prog_cb(ClientSlotEvent::Control {
+                    slot_id: prog_slot.clone(),
+                    msg,
+                });
+            }
+        });
+
+        let done_msg = match session
+            .send_file_stream_with_progress(transfer_id, &path, move |bytes_done, total| {
+                let _ = prog_tx.try_send(ControlMessage::FileProgress {
+                    transfer_id,
+                    bytes_done,
+                    total_bytes: total,
+                    done: false,
+                    error: String::new(),
+                });
+            })
+            .await
+        {
+            Ok((sent_bytes, _sha)) => ControlMessage::FileProgress {
+                transfer_id,
+                bytes_done: sent_bytes,
+                total_bytes: sent_bytes,
+                done: true,
+                error: String::new(),
+            },
+            Err(e) => ControlMessage::FileProgress {
+                transfer_id,
+                bytes_done: 0,
+                total_bytes,
+                done: true,
+                error: e.to_string(),
+            },
+        };
+        let _ = prog_forward.await;
+        let _ = session.send_control(&done_msg).await;
+        cb(ClientSlotEvent::Control {
+            slot_id,
+            msg: done_msg,
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_session_pumps<F>(
     session: Arc<VelaSession>,
     slot_id: String,
@@ -583,6 +791,8 @@ async fn run_session_pumps<F>(
     closed: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     cb: &Arc<F>,
+    pending_file_offers: PendingFileOfferRegistry,
+    downloads_dir: PathBuf,
 ) -> (DisconnectKind, String)
 where
     F: Fn(ClientSlotEvent) + Send + Sync + 'static,
@@ -628,6 +838,86 @@ where
                 header,
                 png,
             });
+        }
+    });
+
+    let sess_file = Arc::clone(&session);
+    let cb_file = Arc::clone(cb);
+    let id_file = slot_id.clone();
+    let offers_file = pending_file_offers.clone();
+    let dl_dir_file = downloads_dir;
+    let file_accept_task = tokio::spawn(async move {
+        loop {
+            if let Err(err) = crate::config::ensure_safe_directory_no_reparse(&dl_dir_file) {
+                tracing::warn!(
+                    "viewer refusing incoming file transfer into unsafe downloads dir {}: {err:#}",
+                    dl_dir_file.display()
+                );
+                if sess_file.is_closed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            match sess_file.accept_file_stream(&dl_dir_file).await {
+                Ok((rx_id, temp_path, received, actual_sha)) => {
+                    let dest_dir_commit = dl_dir_file.clone();
+                    let offers_commit = offers_file.clone();
+                    let temp_commit = temp_path.clone();
+                    let (progress, saved_path, filename) =
+                        match tokio::task::spawn_blocking(move || {
+                            finalize_received_file_with_path(
+                                rx_id,
+                                &temp_commit,
+                                received,
+                                &actual_sha,
+                                &dest_dir_commit,
+                                &offers_commit,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(tuple) => tuple,
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&temp_path);
+                                (
+                                    ControlMessage::FileProgress {
+                                        transfer_id: rx_id,
+                                        bytes_done: received,
+                                        total_bytes: received,
+                                        done: true,
+                                        error: format!("file save task failed: {e}"),
+                                    },
+                                    None,
+                                    String::new(),
+                                )
+                            }
+                        };
+                    let err_text = match &progress {
+                        ControlMessage::FileProgress { error, .. } => error.clone(),
+                        _ => String::new(),
+                    };
+                    let _ = sess_file.send_control(&progress).await;
+                    cb_file(ClientSlotEvent::FileReceived {
+                        slot_id: id_file.clone(),
+                        transfer_id: rx_id,
+                        filename,
+                        saved_path,
+                        size_bytes: received,
+                        error: err_text,
+                    });
+                }
+                Err(TransportError::FileTransfer(reason)) => {
+                    tracing::warn!(
+                        "viewer rejected incoming file stream at transport boundary: {reason}"
+                    );
+                    if sess_file.is_closed() {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => break,
+            }
         }
     });
 
@@ -685,6 +975,40 @@ where
                                 break 'pump (DisconnectKind::NetworkLost, "输入通道已关闭".to_string());
                             }
                         }
+                        Some(OutboundCmd::AuthorizeIncomingFile { transfer_id, offer }) => {
+                            let registered = pending_file_offers.register(transfer_id, offer);
+                            let resp = ControlMessage::FileResponse {
+                                transfer_id,
+                                accepted: registered,
+                                reason: if registered {
+                                    String::new()
+                                } else {
+                                    "too many pending file transfers".to_string()
+                                },
+                            };
+                            if let Err(err) = session.send_control(&resp).await {
+                                let reason = format!("{err}");
+                                let kind = classify_disconnect_reason(
+                                    &reason,
+                                    closed.load(Ordering::Relaxed),
+                                );
+                                break 'pump (kind, reason);
+                            }
+                        }
+                        Some(OutboundCmd::SendFile {
+                            transfer_id,
+                            path,
+                            total_bytes,
+                        }) => {
+                            spawn_outbound_file_transfer(
+                                Arc::clone(&session),
+                                slot_id.clone(),
+                                transfer_id,
+                                path,
+                                total_bytes,
+                                Arc::clone(cb),
+                            );
+                        }
                         Some(OutboundCmd::Disconnect) | None => {
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(250),
@@ -708,6 +1032,7 @@ where
     session.close();
     media_task.abort();
     cursor_task.abort();
+    file_accept_task.abort();
     (kind, reason)
 }
 
@@ -1251,5 +1576,310 @@ mod tests {
         );
         assert!(!saw_connected.load(Ordering::SeqCst));
         drop(blackhole);
+    }
+
+    #[tokio::test]
+    async fn viewer_slot_bidirectional_file_transfer_auth_sha256_and_progress() {
+        use sha2::{Digest, Sha256};
+        use vela_protocol::Orientation;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vela-win-viewer-xfer-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dl_dir = tmp.join("downloads");
+        let srv_dl_dir = tmp.join("srv_downloads");
+        let cert_dir = tmp.join("cert");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&srv_dl_dir).unwrap();
+        std::fs::create_dir_all(&cert_dir).unwrap();
+
+        let server = vela_transport::VelaServer::bind("127.0.0.1:0".parse().unwrap(), None)
+            .expect("bind local test server");
+        let port = server.local_addr().unwrap().port();
+        let fp = server.fingerprint_hex().to_string();
+
+        // Prepare host push file and expected SHA-256
+        let host_payload = b"hello from remote host over QUIC 0x04!".repeat(256);
+        let host_src = tmp.join("report.pdf");
+        std::fs::write(&host_src, &host_payload).unwrap();
+        let host_sha = format!("{:x}", Sha256::digest(&host_payload));
+
+        // Pre-create report.pdf in downloads dir to prove collision-safe `report (1).pdf` naming!
+        std::fs::write(dl_dir.join("report.pdf"), b"existing-do-not-overwrite").unwrap();
+
+        // Prepare client upload file (> 1 MiB for throttled intermediate FileProgress)
+        let cli_payload = vec![0xA5u8; 1_200_000];
+        let cli_src = tmp.join("upload.bin");
+        std::fs::write(&cli_src, &cli_payload).unwrap();
+        let cli_sha = format!("{:x}", Sha256::digest(&cli_payload));
+
+        let srv_dl_clone = srv_dl_dir.clone();
+        let host_src_clone = host_src.clone();
+        let host_src_bad = host_src.clone();
+        let (srv_got_upload_tx, srv_got_upload_rx) =
+            tokio::sync::oneshot::channel::<(u64, String)>();
+        let (srv_unauth_err_tx, srv_unauth_err_rx) = tokio::sync::oneshot::channel::<bool>();
+
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.expect("accept viewer");
+            let hello = sess.recv_control().await.expect("recv hello");
+            assert!(matches!(hello, ControlMessage::Hello { .. }));
+            sess.send_control(&ControlMessage::HelloAck {
+                protocol_version: PROTOCOL_VERSION,
+                host_name: "TestHost".into(),
+                display_width: 1280,
+                display_height: 720,
+                scale: 1,
+                orientation: Orientation::Landscape,
+                active_codec: vela_protocol::VideoCodec::Hevc,
+            })
+            .await
+            .unwrap();
+
+            // 1. Attempt unauthorized Host -> Viewer transfer (id 10): must be rejected!
+            let unauth_failed = sess.send_file_stream(10, &host_src_clone).await.is_err();
+            let _ = srv_unauth_err_tx.send(unauth_failed);
+
+            // Wait for FileResponse(accepted=true) for transfer 11 and 12
+            let mut got_11 = false;
+            let mut got_12 = false;
+            while !(got_11 && got_12) {
+                match sess.recv_control().await.unwrap() {
+                    ControlMessage::FileResponse {
+                        transfer_id: 11,
+                        accepted: true,
+                        ..
+                    } => {
+                        got_11 = true;
+                        sess.send_file_stream(11, &host_src_clone).await.unwrap();
+                    }
+                    ControlMessage::FileResponse {
+                        transfer_id: 12,
+                        accepted: true,
+                        ..
+                    } => {
+                        got_12 = true;
+                        sess.send_file_stream(12, &host_src_bad).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+
+            // Accept outbound upload (id 20) from viewer
+            let (rx_id, temp_path, size_bytes, actual_sha) =
+                sess.accept_file_stream(&srv_dl_clone).await.unwrap();
+            assert_eq!(rx_id, 20);
+            let _ = std::fs::remove_file(&temp_path);
+            let _ = srv_got_upload_tx.send((size_bytes, actual_sha));
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let host = SavedHost {
+            id: "test-host".into(),
+            name: "TestHost".into(),
+            host_os: "windows".into(),
+            lan_ip: "127.0.0.1".into(),
+            tailscale_ip: String::new(),
+            port,
+            fingerprint: fp,
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: false,
+            preferred_display_target: Some("primary".into()),
+            last_connected_at: 0,
+        };
+        let target = ViewerDisplayTarget {
+            width: 1280,
+            height: 720,
+            scale: 1,
+            orientation: Orientation::Landscape,
+        };
+
+        let (conn_tx, conn_rx) = tokio::sync::oneshot::channel::<()>();
+        let conn_tx = Arc::new(Mutex::new(Some(conn_tx)));
+        type ReceivedFileLog = Arc<Mutex<Vec<(u64, Option<PathBuf>, String)>>>;
+        type ProgressEventLog = Arc<Mutex<Vec<(u64, u64, u64, bool, String)>>>;
+        let received_files: ReceivedFileLog = Arc::new(Mutex::new(Vec::new()));
+        let received_files_cb = Arc::clone(&received_files);
+        let progress_events: ProgressEventLog = Arc::new(Mutex::new(Vec::new()));
+        let progress_cb = Arc::clone(&progress_events);
+
+        let handle = spawn_viewer_slot_with_downloads_dir(
+            &tokio::runtime::Handle::current(),
+            "xfer-slot".into(),
+            host,
+            target,
+            60,
+            None,
+            dl_dir.clone(),
+            move |ev| match ev {
+                ClientSlotEvent::Connected { .. } => {
+                    if let Some(tx) = conn_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+                ClientSlotEvent::FileReceived {
+                    transfer_id,
+                    saved_path,
+                    error,
+                    ..
+                } => {
+                    received_files_cb
+                        .lock()
+                        .unwrap()
+                        .push((transfer_id, saved_path, error));
+                }
+                ClientSlotEvent::Control {
+                    msg:
+                        ControlMessage::FileProgress {
+                            transfer_id,
+                            bytes_done,
+                            total_bytes,
+                            done,
+                            error,
+                        },
+                    ..
+                } => {
+                    progress_cb.lock().unwrap().push((
+                        transfer_id,
+                        bytes_done,
+                        total_bytes,
+                        done,
+                        error,
+                    ));
+                }
+                _ => {}
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), conn_rx)
+            .await
+            .expect("connected")
+            .unwrap();
+
+        // 1. Verify unauthorized push failed closed
+        let unauth_failed = tokio::time::timeout(Duration::from_secs(5), srv_unauth_err_rx)
+            .await
+            .expect("unauth result")
+            .unwrap();
+        assert!(unauth_failed, "unauthorized file stream must be rejected");
+
+        // 2. Verify 512 MiB and 0-byte guards
+        assert!(!handle.authorize_incoming_file(
+            99,
+            PendingFileOffer {
+                filename: "huge.bin".into(),
+                size_bytes: MAX_INCOMING_FILE_BYTES + 1,
+                expected_sha256: String::new(),
+            }
+        ));
+        assert!(!handle.send_file(98, cli_src.clone(), 0));
+        assert!(!handle.send_file(97, cli_src.clone(), MAX_INCOMING_FILE_BYTES + 1));
+
+        // 3. Authorize transfer 11 (valid SHA-256) and 12 (bad SHA-256)
+        assert!(handle.authorize_incoming_file(
+            11,
+            PendingFileOffer {
+                filename: "report.pdf".into(),
+                size_bytes: host_payload.len() as u64,
+                expected_sha256: host_sha.clone(),
+            }
+        ));
+        assert!(handle.authorize_incoming_file(
+            12,
+            PendingFileOffer {
+                filename: "corrupt.pdf".into(),
+                size_bytes: host_payload.len() as u64,
+                expected_sha256: "00".repeat(32),
+            }
+        ));
+
+        // Wait for both FileReceived events
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while received_files.lock().unwrap().len() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let files = received_files.lock().unwrap().clone();
+        assert_eq!(files.len(), 2);
+
+        let f11 = files.iter().find(|(id, _, _)| *id == 11).unwrap();
+        assert!(f11.2.is_empty(), "expected no error for 11, got {}", f11.2);
+        let saved_11 = f11.1.as_ref().expect("expected saved_path for 11");
+        assert_eq!(
+            saved_11.file_name().unwrap().to_str().unwrap(),
+            "report (1).pdf",
+            "must use collision-safe naming without overwriting existing report.pdf"
+        );
+        assert_eq!(std::fs::read(saved_11).unwrap(), host_payload);
+        assert_eq!(
+            std::fs::read(dl_dir.join("report.pdf")).unwrap(),
+            b"existing-do-not-overwrite"
+        );
+
+        let f12 = files.iter().find(|(id, _, _)| *id == 12).unwrap();
+        assert!(f12.1.is_none(), "corrupt file must not be committed");
+        assert!(
+            f12.2.contains("SHA-256 mismatch"),
+            "expected SHA-256 mismatch error, got {}",
+            f12.2
+        );
+        assert!(!dl_dir.join("corrupt.pdf").exists());
+
+        // 4. Outbound Viewer -> Host transfer (id 20) with throttled FileProgress
+        assert!(handle.send_file(20, cli_src.clone(), cli_payload.len() as u64));
+        let (rx_size, rx_sha) = tokio::time::timeout(Duration::from_secs(5), srv_got_upload_rx)
+            .await
+            .expect("server received upload")
+            .unwrap();
+        assert_eq!(rx_size, cli_payload.len() as u64);
+        assert_eq!(rx_sha, cli_sha);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !progress_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(tid, _, _, done, err)| *tid == 20 && *done && err.is_empty())
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let progs = progress_events.lock().unwrap().clone();
+        assert!(
+            progs.iter().any(|(tid, d, t, done, err)| *tid == 20
+                && !*done
+                && *d > 0
+                && *d < *t
+                && err.is_empty()),
+            "expected throttled intermediate FileProgress for 1.2 MiB upload: {progs:?}"
+        );
+        assert!(
+            progs
+                .iter()
+                .any(|(tid, d, t, done, err)| *tid == 20 && *done && *d == *t && err.is_empty()),
+            "expected terminal done=true FileProgress for upload: {progs:?}"
+        );
+
+        // 5. Disconnect cleans up and subsequent sends return false
+        handle.disconnect();
+        assert!(!handle.send_file(21, cli_src, 1024));
+        assert!(!handle.authorize_incoming_file(
+            22,
+            PendingFileOffer {
+                filename: "x.txt".into(),
+                size_bytes: 10,
+                expected_sha256: String::new(),
+            }
+        ));
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

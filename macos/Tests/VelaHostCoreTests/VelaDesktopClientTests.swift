@@ -2788,4 +2788,47 @@ final class VelaDesktopClientTests: XCTestCase {
             )
         )
     }
+
+    func testClientBridgeDecodesFileReceivedEventAndRejectsFileOpsWhenDisconnected() {
+        final class EventCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var received: [(UInt64, String, UInt64, String)] = []
+            func append(_ item: (UInt64, String, UInt64, String)) {
+                lock.withLock { received.append(item) }
+            }
+            func snapshot() -> [(UInt64, String, UInt64, String)] {
+                lock.withLock { received }
+            }
+        }
+        let collector = EventCollector()
+        let bridge = VelaClientBridge { ev in
+            if case let .fileReceived(transferId, path, sizeBytes, sha256Hex) = ev {
+                collector.append((transferId, path, sizeBytes, sha256Hex))
+            }
+        }
+
+        // Disconnected bridge must fail closed for all file-transfer methods.
+        XCTAssertFalse(bridge.setFileDownloadDir("/tmp"))
+        XCTAssertFalse(bridge.authorizeFileTransfer(transferId: 1, maxSizeBytes: 1024))
+        XCTAssertFalse(bridge.sendFile(transferId: 1, filePath: "/tmp/example.bin"))
+
+        // Dispatch a valid VELA_CLIENT_EVENT_FILE_RECEIVED payload and verify typed decoding.
+        let payload = Data(
+            #"{"transfer_id":77,"path":"/tmp/vela_file_77.tmp","size_bytes":4096,"sha256_hex":"deadbeef"}"#.utf8
+        )
+        bridge.testDispatchRawEvent(kind: UInt32(VELA_CLIENT_EVENT_FILE_RECEIVED), data: payload)
+
+        // Malformed payload (missing path) must be ignored cleanly.
+        bridge.testDispatchRawEvent(
+            kind: UInt32(VELA_CLIENT_EVENT_FILE_RECEIVED),
+            data: Data(#"{"transfer_id":78,"size_bytes":10}"#.utf8)
+        )
+
+        let items = collector.snapshot()
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items[0].0, 77)
+        XCTAssertEqual(items[0].1, "/tmp/vela_file_77.tmp")
+        XCTAssertEqual(items[0].2, 4096)
+        XCTAssertEqual(items[0].3, "deadbeef")
+    }
 }

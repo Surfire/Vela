@@ -1087,20 +1087,484 @@ impl ViewerLockUiState {
     }
 }
 
-/// Builds the honest rejection [`ControlMessage::FileResponse`] sent when a Host sends
-/// [`ControlMessage::FileOffer`] to Windows Desktop Viewer so Hosts immediately clear
-/// `outgoingFiles` instead of stranding pending transfers.
-pub fn reject_incoming_file_offer(transfer_id: u64) -> ControlMessage {
+/// Builds a [`ControlMessage::FileResponse`] rejecting an incoming [`ControlMessage::FileOffer`]
+/// with an explicit reason so Hosts immediately clear `outgoingFiles`.
+pub fn reject_incoming_file_offer_with_reason(transfer_id: u64, reason: &str) -> ControlMessage {
     ControlMessage::FileResponse {
         transfer_id,
         accepted: false,
-        reason: "Windows Desktop Viewer does not support receiving files yet".to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+/// Formats a byte count into a concise human-readable label (e.g. `1.5 MB`, `512 KB`, `42 B`).
+pub fn format_file_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncomingFileOfferUi {
+    pub transfer_id: u64,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub expected_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundFilePending {
+    pub transfer_id: u64,
+    pub path: std::path::PathBuf,
+    pub filename: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileTransferDirection {
+    Sending,
+    Receiving,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveFileTransferUi {
+    pub transfer_id: u64,
+    pub direction: FileTransferDirection,
+    pub filename: String,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTransferBannerUi {
+    pub message: String,
+    pub is_error: bool,
+    pub saved_path: Option<std::path::PathBuf>,
+}
+
+/// Per-slot bidirectional file-transfer UI state machine shared between the Win32 Desktop Viewer
+/// and cross-platform unit tests.
+#[derive(Clone, Debug)]
+pub struct ViewerFileTransferState {
+    pub pending_incoming: std::collections::VecDeque<IncomingFileOfferUi>,
+    pub accepted_incoming: std::collections::HashMap<u64, IncomingFileOfferUi>,
+    pub pending_outgoing: std::collections::HashMap<u64, OutboundFilePending>,
+    pub active_transfer: Option<ActiveFileTransferUi>,
+    pub banner: Option<FileTransferBannerUi>,
+    next_transfer_id: u64,
+}
+
+impl Default for ViewerFileTransferState {
+    fn default() -> Self {
+        Self {
+            pending_incoming: std::collections::VecDeque::new(),
+            accepted_incoming: std::collections::HashMap::new(),
+            pending_outgoing: std::collections::HashMap::new(),
+            active_transfer: None,
+            banner: None,
+            next_transfer_id: 1,
+        }
+    }
+}
+
+impl ViewerFileTransferState {
+    pub fn allocate_transfer_id(&mut self) -> u64 {
+        let id = self.next_transfer_id;
+        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn has_visible_bar(&self) -> bool {
+        !self.pending_incoming.is_empty() || self.active_transfer.is_some() || self.banner.is_some()
+    }
+
+    pub fn front_incoming_offer(&self) -> Option<&IncomingFileOfferUi> {
+        self.pending_incoming.front()
+    }
+
+    /// Validates an incoming `FileOffer`. Returns `Some(FileResponse(accepted=false))` ONLY for
+    /// invalid/empty/oversized (`> 512 MiB`) offers; valid offers are queued for explicit user
+    /// consent and return `None`.
+    pub fn on_incoming_offer(
+        &mut self,
+        transfer_id: u64,
+        raw_filename: &str,
+        size_bytes: u64,
+        sha256_hex: &str,
+        zh: bool,
+    ) -> Option<ControlMessage> {
+        let Some(safe_name) = crate::session::file_transfer::sanitize_offer_filename(raw_filename)
+        else {
+            return Some(reject_incoming_file_offer_with_reason(
+                transfer_id,
+                "invalid filename",
+            ));
+        };
+        if size_bytes == 0 {
+            return Some(reject_incoming_file_offer_with_reason(
+                transfer_id,
+                "empty file",
+            ));
+        }
+        if size_bytes > crate::session::file_transfer::MAX_INCOMING_FILE_BYTES {
+            self.banner = Some(FileTransferBannerUi {
+                message: if zh {
+                    format!("已拒收「{safe_name}」：超过 512 MiB 传输上限")
+                } else {
+                    format!("Rejected '{safe_name}': exceeds 512 MiB limit")
+                },
+                is_error: true,
+                saved_path: None,
+            });
+            return Some(reject_incoming_file_offer_with_reason(
+                transfer_id,
+                "file exceeds 512 MiB limit",
+            ));
+        }
+        if self.pending_incoming.len() >= crate::session::file_transfer::MAX_PENDING_FILE_OFFERS {
+            return Some(reject_incoming_file_offer_with_reason(
+                transfer_id,
+                "too many pending file offers",
+            ));
+        }
+        self.pending_incoming.push_back(IncomingFileOfferUi {
+            transfer_id,
+            filename: safe_name,
+            size_bytes,
+            expected_sha256: sha256_hex.trim().to_ascii_lowercase(),
+        });
+        None
+    }
+
+    /// Accepts a queued incoming offer by `transfer_id`, returning the `PendingFileOffer` to
+    /// authorize in `ViewerSlotHandle::authorize_incoming_file`.
+    pub fn accept_incoming_offer(
+        &mut self,
+        transfer_id: u64,
+    ) -> Option<crate::session::file_transfer::PendingFileOffer> {
+        let pos = self
+            .pending_incoming
+            .iter()
+            .position(|o| o.transfer_id == transfer_id)?;
+        let offer = self.pending_incoming.remove(pos)?;
+        let pending = crate::session::file_transfer::PendingFileOffer {
+            filename: offer.filename.clone(),
+            size_bytes: offer.size_bytes,
+            expected_sha256: offer.expected_sha256.clone(),
+        };
+        self.active_transfer = Some(ActiveFileTransferUi {
+            transfer_id,
+            direction: FileTransferDirection::Receiving,
+            filename: offer.filename.clone(),
+            bytes_done: 0,
+            total_bytes: offer.size_bytes,
+        });
+        self.banner = None;
+        self.accepted_incoming.insert(transfer_id, offer);
+        Some(pending)
+    }
+
+    /// Declines a queued incoming offer and returns `ControlMessage::FileResponse(accepted=false)`.
+    pub fn decline_incoming_offer(&mut self, transfer_id: u64) -> Option<ControlMessage> {
+        let pos = self
+            .pending_incoming
+            .iter()
+            .position(|o| o.transfer_id == transfer_id)?;
+        self.pending_incoming.remove(pos);
+        Some(reject_incoming_file_offer_with_reason(
+            transfer_id,
+            "user_declined",
+        ))
+    }
+
+    /// Validates a local file before computing SHA-256 or sending `FileOffer`.
+    pub fn validate_outbound_file(
+        path: &std::path::Path,
+        zh: bool,
+    ) -> Result<(String, u64), String> {
+        let meta = std::fs::metadata(path).map_err(|_| {
+            if zh {
+                "无法读取本地文件".to_string()
+            } else {
+                "Cannot read local file".to_string()
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(if zh {
+                "仅支持发送单个文件，暂不支持直接拖拽文件夹".to_string()
+            } else {
+                "Only regular files can be sent (folders are not supported)".to_string()
+            });
+        }
+        let size = meta.len();
+        if size == 0 {
+            return Err(if zh {
+                "无法发送空文件".to_string()
+            } else {
+                "Cannot send an empty file".to_string()
+            });
+        }
+        if size > crate::session::file_transfer::MAX_INCOMING_FILE_BYTES {
+            return Err(if zh {
+                "文件超过 512 MiB 传输上限".to_string()
+            } else {
+                "File exceeds 512 MiB transfer limit".to_string()
+            });
+        }
+        let raw_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+        let safe_name = crate::session::file_transfer::sanitize_offer_filename(raw_name)
+            .ok_or_else(|| {
+                if zh {
+                    "文件名无效".to_string()
+                } else {
+                    "Invalid filename".to_string()
+                }
+            })?;
+        Ok((safe_name, size))
+    }
+
+    pub fn register_outgoing_offer(
+        &mut self,
+        transfer_id: u64,
+        path: std::path::PathBuf,
+        filename: String,
+        size_bytes: u64,
+    ) {
+        self.pending_outgoing.insert(
+            transfer_id,
+            OutboundFilePending {
+                transfer_id,
+                path,
+                filename: filename.clone(),
+                size_bytes,
+            },
+        );
+        self.active_transfer = Some(ActiveFileTransferUi {
+            transfer_id,
+            direction: FileTransferDirection::Sending,
+            filename,
+            bytes_done: 0,
+            total_bytes: size_bytes,
+        });
+        self.banner = None;
+    }
+
+    pub fn set_error_banner(&mut self, msg: String) {
+        self.banner = Some(FileTransferBannerUi {
+            message: msg,
+            is_error: true,
+            saved_path: None,
+        });
+    }
+
+    /// Handles `ControlMessage::FileResponse` for an outbound file offer.
+    /// Returns `Some(OutboundFilePending)` when the remote host accepted and streaming should start.
+    pub fn on_file_response(
+        &mut self,
+        transfer_id: u64,
+        accepted: bool,
+        reason: &str,
+        zh: bool,
+    ) -> Option<OutboundFilePending> {
+        let pending = self.pending_outgoing.remove(&transfer_id)?;
+        if accepted {
+            self.active_transfer = Some(ActiveFileTransferUi {
+                transfer_id,
+                direction: FileTransferDirection::Sending,
+                filename: pending.filename.clone(),
+                bytes_done: 0,
+                total_bytes: pending.size_bytes,
+            });
+            self.banner = None;
+            Some(pending)
+        } else {
+            if self
+                .active_transfer
+                .as_ref()
+                .is_some_and(|a| a.transfer_id == transfer_id)
+            {
+                self.active_transfer = None;
+            }
+            let detail = reason.trim();
+            let message = if detail.is_empty() {
+                if zh {
+                    format!("对方已拒绝接收「{}」", pending.filename)
+                } else {
+                    format!("Remote host declined '{}'", pending.filename)
+                }
+            } else if zh {
+                format!("对方拒绝了「{}」：{detail}", pending.filename)
+            } else {
+                format!("Remote host declined '{}': {detail}", pending.filename)
+            };
+            self.banner = Some(FileTransferBannerUi {
+                message,
+                is_error: true,
+                saved_path: None,
+            });
+            None
+        }
+    }
+
+    /// Handles `ControlMessage::FileProgress` for both outbound and incoming transfers.
+    pub fn on_file_progress(
+        &mut self,
+        transfer_id: u64,
+        bytes_done: u64,
+        total_bytes: u64,
+        done: bool,
+        error: &str,
+        zh: bool,
+    ) {
+        let trimmed_err = error.trim();
+        if !trimmed_err.is_empty() {
+            let name = self
+                .active_transfer
+                .as_ref()
+                .filter(|a| a.transfer_id == transfer_id)
+                .map(|a| a.filename.clone())
+                .or_else(|| {
+                    self.accepted_incoming
+                        .remove(&transfer_id)
+                        .map(|o| o.filename)
+                })
+                .or_else(|| {
+                    self.pending_outgoing
+                        .remove(&transfer_id)
+                        .map(|o| o.filename)
+                })
+                .unwrap_or_else(|| format!("#{transfer_id}"));
+            if self
+                .active_transfer
+                .as_ref()
+                .is_some_and(|a| a.transfer_id == transfer_id)
+            {
+                self.active_transfer = None;
+            }
+            self.banner = Some(FileTransferBannerUi {
+                message: if zh {
+                    format!("文件「{name}」传输失败：{trimmed_err}")
+                } else {
+                    format!("Transfer failed for '{name}': {trimmed_err}")
+                },
+                is_error: true,
+                saved_path: None,
+            });
+            return;
+        }
+
+        if let Some(ref mut active) = self.active_transfer
+            && active.transfer_id == transfer_id
+        {
+            active.bytes_done = bytes_done;
+            if total_bytes > 0 {
+                active.total_bytes = total_bytes;
+            }
+            if done && active.direction == FileTransferDirection::Sending {
+                let sent_name = active.filename.clone();
+                self.active_transfer = None;
+                self.banner = Some(FileTransferBannerUi {
+                    message: if zh {
+                        format!("已发送「{sent_name}」")
+                    } else {
+                        format!("Sent '{sent_name}'")
+                    },
+                    is_error: false,
+                    saved_path: None,
+                });
+            }
+        }
+    }
+
+    /// Handles local completion of an incoming QUIC file stream after SHA-256 verification and
+    /// collision-safe commit into Downloads.
+    pub fn on_file_received(
+        &mut self,
+        transfer_id: u64,
+        filename: &str,
+        saved_path: Option<std::path::PathBuf>,
+        size_bytes: u64,
+        error: &str,
+        zh: bool,
+    ) {
+        let accepted = self.accepted_incoming.remove(&transfer_id);
+        if self
+            .active_transfer
+            .as_ref()
+            .is_some_and(|a| a.transfer_id == transfer_id)
+        {
+            self.active_transfer = None;
+        }
+        let display_name = if !filename.is_empty() {
+            filename.to_string()
+        } else if let Some(ref p) = saved_path {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_string()
+        } else {
+            accepted
+                .map(|o| o.filename)
+                .unwrap_or_else(|| format!("#{transfer_id}"))
+        };
+
+        let trimmed_err = error.trim();
+        if !trimmed_err.is_empty() || saved_path.is_none() {
+            self.banner = Some(FileTransferBannerUi {
+                message: if zh {
+                    format!("接收「{display_name}」失败：{trimmed_err}")
+                } else {
+                    format!("Failed to receive '{display_name}': {trimmed_err}")
+                },
+                is_error: true,
+                saved_path: None,
+            });
+        } else {
+            let final_name = saved_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(&display_name);
+            let size_label = format_file_size(size_bytes);
+            self.banner = Some(FileTransferBannerUi {
+                message: if zh {
+                    format!("已保存到下载：{final_name} ({size_label})")
+                } else {
+                    format!("Saved to Downloads: {final_name} ({size_label})")
+                },
+                is_error: false,
+                saved_path,
+            });
+        }
+    }
+
+    pub fn dismiss_banner(&mut self) {
+        self.banner = None;
+    }
+
+    pub fn reset_on_disconnect(&mut self) {
+        self.pending_incoming.clear();
+        self.accepted_incoming.clear();
+        self.pending_outgoing.clear();
+        self.active_transfer = None;
+        self.banner = None;
     }
 }
 
 /// Pure policy handler for `ProtocolExtensionCapabilities`, `DesktopStateV2`, `UnlockSessionResponse`,
-/// `ScreenLockState`, and `FileOffer` control messages shared between
-/// `win32::ViewerState::handle_host_control` and cross-platform unit tests.
+/// and `ScreenLockState` control messages shared between `win32::ViewerState::handle_host_control`
+/// and cross-platform unit tests. Incoming `FileOffer` messages are handled by
+/// [`ViewerFileTransferState`] for explicit user consent instead of auto-rejection.
 pub fn handle_viewer_lock_or_file_control(
     host_os: &str,
     lock_state: &mut ViewerLockUiState,
@@ -1168,9 +1632,6 @@ pub fn handle_viewer_lock_or_file_control_i18n(
                 suggested_username,
             );
             None
-        }
-        ControlMessage::FileOffer { transfer_id, .. } => {
-            Some(reject_incoming_file_offer(*transfer_id))
         }
         _ => None,
     }
@@ -1844,6 +2305,8 @@ const PRODUCTION_TOOLBAR_PILL_LABELS: &[&str] = &[
     "声音关",
     "静音",
     "剪贴板",
+    "传文件",
+    "Send",
     "窗口",
     "全屏",
     "全屏 F11",
@@ -1936,7 +2399,8 @@ mod win32 {
         SetTextColor, TRANSPARENT,
     };
     use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -1944,21 +2408,26 @@ mod win32 {
         GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
         VK_SHIFT,
     };
+    use windows::Win32::UI::Shell::{
+        DragAcceptFiles, DragFinish, DragQueryFileW, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
+        FOS_PATHMUSTEXIST, FileOpenDialog, HDROP, IFileOpenDialog, SIGDN_FILESYSPATH,
+        ShellExecuteW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetMessageW,
         GetWindowLongPtrW, GetWindowLongW, GetWindowRect, HCURSOR, HMENU, IDC_ARROW, IsIconic,
         KillTimer, LoadCursorW, MF_CHECKED, MF_GRAYED, MF_STRING, MSG, PostMessageW,
-        PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-        SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN,
-        TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
+        PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+        SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetForegroundWindow,
+        SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow,
+        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
         WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE,
-        WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-        WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+        WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+        WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -1974,6 +2443,7 @@ mod win32 {
 
     const TOOLBAR_BASE_H: i32 = 42;
     const UNLOCK_BAR_BASE_H: i32 = 38;
+    const FILE_BAR_BASE_H: i32 = 36;
     const ID_MENU_DISPLAY_BASE: u32 = 4000;
     const ID_MENU_MODE_BASE: u32 = 4100;
     const ID_MENU_REFRESH_AUTO: u32 = 4200;
@@ -2043,6 +2513,7 @@ mod win32 {
         RefreshMenu(RECT),
         ToggleAudio,
         ToggleClipboard,
+        SendFile,
         ToggleFullScreen,
         DisconnectActive,
         ConfirmFocusBorrow,
@@ -2050,6 +2521,10 @@ mod win32 {
         FocusUnlockPassword,
         SubmitRemoteUnlock,
         SendCtrlAltDel,
+        AcceptIncomingFile(u64),
+        DeclineIncomingFile(u64),
+        RevealReceivedFile,
+        DismissFileBanner,
     }
 
     struct ToolbarHitBox {
@@ -2081,6 +2556,29 @@ mod win32 {
             slot_id: String,
             conn_gen: u64,
             msg: ControlMessage,
+        },
+        FileReceived {
+            slot_id: String,
+            conn_gen: u64,
+            transfer_id: u64,
+            filename: String,
+            saved_path: Option<std::path::PathBuf>,
+            size_bytes: u64,
+            error: String,
+        },
+        OutboundOfferReady {
+            slot_id: String,
+            conn_gen: u64,
+            transfer_id: u64,
+            path: std::path::PathBuf,
+            filename: String,
+            size_bytes: u64,
+            sha256_hex: String,
+        },
+        OutboundOfferError {
+            slot_id: String,
+            conn_gen: u64,
+            message: String,
         },
     }
 
@@ -2319,6 +2817,7 @@ mod win32 {
         coordinator: RefCell<ViewerSessionCoordinator>,
         active_conn_gen: Arc<AtomicU64>,
         slot_lock_states: RefCell<HashMap<String, ViewerLockUiState>>,
+        slot_file_states: RefCell<HashMap<String, ViewerFileTransferState>>,
         pending_handoff_deadlines: RefCell<HashMap<String, Instant>>,
         active_kf_slot: Arc<Mutex<Option<ViewerSlotHandle>>>,
         media: RefCell<Option<MediaWorkerHandle>>,
@@ -2400,6 +2899,27 @@ mod win32 {
         fn unlock_bar_height(&self) -> i32 {
             if self.active_slot_shows_unlock_bar() {
                 scale_px(UNLOCK_BAR_BASE_H, self.dpi())
+            } else {
+                0
+            }
+        }
+
+        fn active_slot_shows_file_bar(&self) -> bool {
+            let Some(slot) = self.pool.active_slot() else {
+                return false;
+            };
+            if !slot.is_connected {
+                return false;
+            }
+            self.slot_file_states
+                .borrow()
+                .get(&slot.id)
+                .is_some_and(ViewerFileTransferState::has_visible_bar)
+        }
+
+        fn file_bar_height(&self) -> i32 {
+            if self.active_slot_shows_file_bar() {
+                scale_px(FILE_BAR_BASE_H, self.dpi())
             } else {
                 0
             }
@@ -2496,10 +3016,11 @@ mod win32 {
             let total_h = (rc.bottom - rc.top).max(2);
             let tb_h = self.toolbar_height();
             let ub_h = self.unlock_bar_height();
+            let fb_h = self.file_bar_height();
             let canvas_y = if self.is_fullscreen() {
-                ub_h
+                ub_h + fb_h
             } else {
-                tb_h + ub_h
+                tb_h + ub_h + fb_h
             };
             let canvas_h = (total_h - canvas_y).max(2);
 
@@ -2989,6 +3510,33 @@ mod win32 {
                             );
                         }
                     }
+                    ClientSlotEvent::FileReceived {
+                        slot_id,
+                        transfer_id,
+                        filename,
+                        saved_path,
+                        size_bytes,
+                        error,
+                    } => {
+                        let _ = net_tx_cb.send(NetUiMsg::FileReceived {
+                            slot_id,
+                            conn_gen,
+                            transfer_id,
+                            filename,
+                            saved_path,
+                            size_bytes,
+                            error,
+                        });
+                        let target = HWND(root_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_VIEWER_NET_EVENT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                 },
             );
 
@@ -3378,6 +3926,9 @@ mod win32 {
                         if let Some(mut st) = self.slot_lock_states.borrow_mut().remove(&slot_id) {
                             st.clear_secrets();
                         }
+                        if let Some(mut fst) = self.slot_file_states.borrow_mut().remove(&slot_id) {
+                            fst.reset_on_disconnect();
+                        }
                         if kind == DisconnectKind::UserRequested {
                             // Explicit local disconnect already removed the slot in disconnect_slot.
                             if self.pool.slot(&slot_id).is_some() {
@@ -3429,6 +3980,89 @@ mod win32 {
                             continue;
                         }
                         self.handle_host_control(&slot_id, msg);
+                    }
+                    NetUiMsg::FileReceived {
+                        slot_id,
+                        conn_gen,
+                        transfer_id,
+                        filename,
+                        saved_path,
+                        size_bytes,
+                        error,
+                    } => {
+                        if !self.coordinator.borrow().accepts_event(&slot_id, conn_gen) {
+                            continue;
+                        }
+                        let zh = self.is_zh();
+                        self.slot_file_states
+                            .borrow_mut()
+                            .entry(slot_id.clone())
+                            .or_default()
+                            .on_file_received(
+                                transfer_id,
+                                &filename,
+                                saved_path,
+                                size_bytes,
+                                &error,
+                                zh,
+                            );
+                        if self.pool.is_slot_active(&slot_id) {
+                            self.layout_children();
+                            self.repaint_toolbar();
+                        }
+                    }
+                    NetUiMsg::OutboundOfferReady {
+                        slot_id,
+                        conn_gen,
+                        transfer_id,
+                        path,
+                        filename,
+                        size_bytes,
+                        sha256_hex,
+                    } => {
+                        if !self.coordinator.borrow().accepts_event(&slot_id, conn_gen) {
+                            continue;
+                        }
+                        if let Some(h) = self.slots.borrow().get(&slot_id).cloned() {
+                            self.slot_file_states
+                                .borrow_mut()
+                                .entry(slot_id.clone())
+                                .or_default()
+                                .register_outgoing_offer(
+                                    transfer_id,
+                                    path,
+                                    filename.clone(),
+                                    size_bytes,
+                                );
+                            h.send_control(ControlMessage::FileOffer {
+                                transfer_id,
+                                filename,
+                                size_bytes,
+                                sha256_hex,
+                            });
+                            if self.pool.is_slot_active(&slot_id) {
+                                self.layout_children();
+                                self.repaint_toolbar();
+                            }
+                        }
+                    }
+                    NetUiMsg::OutboundOfferError {
+                        slot_id,
+                        conn_gen,
+                        message,
+                    } => {
+                        if !self.coordinator.borrow().accepts_event(&slot_id, conn_gen) {
+                            continue;
+                        }
+                        self.slot_file_states
+                            .borrow_mut()
+                            .entry(slot_id.clone())
+                            .or_default()
+                            .set_error_banner(message);
+                        if self.pool.is_slot_active(&slot_id) {
+                            self.layout_children();
+                            self.repaint_toolbar();
+                        }
                     }
                 }
             }
@@ -3748,16 +4382,67 @@ mod win32 {
                         self.repaint_toolbar();
                     }
                 }
-                msg @ ControlMessage::FileOffer { .. } => {
-                    let mut unused_lock = ViewerLockUiState::default();
-                    if let Some(reply) = handle_viewer_lock_or_file_control_i18n(
-                        "",
-                        &mut unused_lock,
-                        &msg,
-                        self.is_zh(),
-                    ) && let Some(h) = self.slots.borrow().get(slot_id)
+                ControlMessage::FileOffer {
+                    transfer_id,
+                    filename,
+                    size_bytes,
+                    sha256_hex,
+                } => {
+                    let zh = self.is_zh();
+                    let immediate_reject = self
+                        .slot_file_states
+                        .borrow_mut()
+                        .entry(slot_id.to_string())
+                        .or_default()
+                        .on_incoming_offer(transfer_id, &filename, size_bytes, &sha256_hex, zh);
+                    if let Some(reply) = immediate_reject
+                        && let Some(h) = self.slots.borrow().get(slot_id)
                     {
                         h.send_control(reply);
+                    }
+                    if is_active {
+                        self.layout_children();
+                        self.repaint_toolbar();
+                    }
+                }
+                ControlMessage::FileResponse {
+                    transfer_id,
+                    accepted,
+                    reason,
+                } => {
+                    let zh = self.is_zh();
+                    let accepted_pending = self
+                        .slot_file_states
+                        .borrow_mut()
+                        .entry(slot_id.to_string())
+                        .or_default()
+                        .on_file_response(transfer_id, accepted, &reason, zh);
+                    if let Some(pending) = accepted_pending
+                        && let Some(h) = self.slots.borrow().get(slot_id)
+                    {
+                        h.send_file(pending.transfer_id, pending.path, pending.size_bytes);
+                    }
+                    if is_active {
+                        self.layout_children();
+                        self.repaint_toolbar();
+                    }
+                }
+                ControlMessage::FileProgress {
+                    transfer_id,
+                    bytes_done,
+                    total_bytes,
+                    done,
+                    error,
+                } => {
+                    let zh = self.is_zh();
+                    self.slot_file_states
+                        .borrow_mut()
+                        .entry(slot_id.to_string())
+                        .or_default()
+                        .on_file_progress(transfer_id, bytes_done, total_bytes, done, &error, zh);
+                    if is_active {
+                        self.layout_children();
+                        self.repaint_toolbar();
                     }
                 }
                 _ => {}
@@ -4467,6 +5152,16 @@ mod win32 {
                 ToolbarHitAction::ToggleClipboard,
             );
 
+            if active_slot.as_ref().is_some_and(|s| s.is_connected) {
+                add_right_btn(
+                    if zh { "传文件" } else { "Send" },
+                    rgb(0x1E, 0x22, 0x2B),
+                    rgb(0x32, 0x37, 0x45),
+                    rgb(0xE2, 0xE8, 0xF0),
+                    ToolbarHitAction::SendFile,
+                );
+            }
+
             let audio_on = active_slot.as_ref().is_some_and(|s| s.audio_enabled);
             add_right_btn(
                 if audio_on {
@@ -4639,7 +5334,8 @@ mod win32 {
 
             // Compact inline Unlock Bar (shown for BOTH Windows AND macOS hosts on PreLogon/Locked):
             // Username (optional/pre-filled) + masked Password input + Unlock button + Windows Ctrl+Alt+Del button.
-            let chrome_bottom = tb_h.max(0) + ub_h;
+            let fb_h = self.file_bar_height();
+            let chrome_bottom = tb_h.max(0) + ub_h + fb_h;
             if ub_h > 0
                 && let Some(ref slot) = active_slot
             {
@@ -4875,6 +5571,175 @@ mod win32 {
                         } else {
                             rgb(0x7A, 0xF0, 0xFA)
                         },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+            }
+
+            // Compact inline File Transfer Bar (incoming consent / active progress / completed reveal or error).
+            if fb_h > 0
+                && let Some(ref slot) = active_slot
+                && let Some(ft_state) = self.slot_file_states.borrow().get(&slot.id).cloned()
+            {
+                let fb_top = tb_h.max(0) + ub_h;
+                let fb_rc = RECT {
+                    left: 0,
+                    top: fb_top,
+                    right: client_rc.right,
+                    bottom: fb_top + fb_h,
+                };
+                let fb_bg = unsafe { CreateSolidBrush(rgb(0x11, 0x18, 0x22)) };
+                let fb_border = unsafe { CreateSolidBrush(rgb(0x1E, 0x3A, 0x4A)) };
+                unsafe {
+                    FillRect(hdc, &fb_rc, fb_bg);
+                    let line_rc = RECT {
+                        left: 0,
+                        top: fb_rc.bottom - 1,
+                        right: client_rc.right,
+                        bottom: fb_rc.bottom,
+                    };
+                    FillRect(hdc, &line_rc, fb_border);
+                    let _ = DeleteObject(HGDIOBJ(fb_bg.0));
+                    let _ = DeleteObject(HGDIOBJ(fb_border.0));
+                }
+
+                let f_btn_h = scale_px(24, dpi);
+                let f_y = fb_top + (fb_h - f_btn_h) / 2;
+                let mut frx = client_rc.right - pad;
+                let mut add_file_btn =
+                    |label: &str,
+                     bg: COLORREF,
+                     border: COLORREF,
+                     fg: COLORREF,
+                     action: ToolbarHitAction| {
+                        unsafe {
+                            SelectObject(hdc, HGDIOBJ(font.0));
+                        }
+                        let tw = measure_text_w(hdc, label);
+                        let w =
+                            (tw + scale_px(20, dpi)).clamp(scale_px(56, dpi), scale_px(160, dpi));
+                        let left = frx - w;
+                        let rc = RECT {
+                            left,
+                            top: f_y,
+                            right: frx,
+                            bottom: f_y + f_btn_h,
+                        };
+                        draw_round_rect(hdc, rc, scale_px(6, dpi), bg, border);
+                        draw_text_aligned(
+                            hdc,
+                            label,
+                            rc,
+                            fg,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                        hit_boxes.push(ToolbarHitBox { rect: rc, action });
+                        frx = left - scale_px(6, dpi);
+                    };
+
+                let (text_msg, text_color) = if let Some(offer) = ft_state.front_incoming_offer() {
+                    add_file_btn(
+                        if zh { "拒绝" } else { "Decline" },
+                        rgb(0x3E, 0x1E, 0x22),
+                        rgb(0x7F, 0x2D, 0x34),
+                        rgb(0xFF, 0x8A, 0x80),
+                        ToolbarHitAction::DeclineIncomingFile(offer.transfer_id),
+                    );
+                    add_file_btn(
+                        if zh { "接收" } else { "Accept" },
+                        rgb(0x10, 0x3A, 0x44),
+                        rgb(0x17, 0xC2, 0xD6),
+                        rgb(0x7A, 0xF0, 0xFA),
+                        ToolbarHitAction::AcceptIncomingFile(offer.transfer_id),
+                    );
+                    let size_lbl = format_file_size(offer.size_bytes);
+                    let msg = if zh {
+                        format!(
+                            "收到来自 {} 的文件：{} ({size_lbl})",
+                            slot.host_name, offer.filename
+                        )
+                    } else {
+                        format!(
+                            "Incoming file from {}: {} ({size_lbl})",
+                            slot.host_name, offer.filename
+                        )
+                    };
+                    (msg, rgb(0xE2, 0xE8, 0xF0))
+                } else if let Some(ref active) = ft_state.active_transfer {
+                    let pct = if active.total_bytes > 0 {
+                        ((active.bytes_done.saturating_mul(100)) / active.total_bytes).min(100)
+                    } else {
+                        0
+                    };
+                    let verb = match active.direction {
+                        FileTransferDirection::Sending => {
+                            if zh {
+                                "正在发送"
+                            } else {
+                                "Sending"
+                            }
+                        }
+                        FileTransferDirection::Receiving => {
+                            if zh {
+                                "正在接收"
+                            } else {
+                                "Receiving"
+                            }
+                        }
+                    };
+                    let msg = format!(
+                        "{verb} {} · {pct}% ({} / {})",
+                        active.filename,
+                        format_file_size(active.bytes_done),
+                        format_file_size(active.total_bytes),
+                    );
+                    (msg, rgb(0x7A, 0xF0, 0xFA))
+                } else if let Some(ref banner) = ft_state.banner {
+                    add_file_btn(
+                        if zh { "关闭" } else { "Dismiss" },
+                        rgb(0x1E, 0x22, 0x2B),
+                        rgb(0x32, 0x37, 0x45),
+                        rgb(0x94, 0xA3, 0xB8),
+                        ToolbarHitAction::DismissFileBanner,
+                    );
+                    if banner.saved_path.is_some() {
+                        add_file_btn(
+                            if zh {
+                                "打开文件夹"
+                            } else {
+                                "Show in Folder"
+                            },
+                            rgb(0x10, 0x2E, 0x38),
+                            rgb(0x17, 0xC2, 0xD6),
+                            rgb(0x7A, 0xF0, 0xFA),
+                            ToolbarHitAction::RevealReceivedFile,
+                        );
+                    }
+                    let col = if banner.is_error {
+                        rgb(0xFF, 0x8A, 0x80)
+                    } else {
+                        rgb(0x86, 0xEF, 0xAC)
+                    };
+                    (banner.message.clone(), col)
+                } else {
+                    (String::new(), rgb(0xE2, 0xE8, 0xF0))
+                };
+
+                if !text_msg.is_empty() && frx > pad + scale_px(60, dpi) {
+                    unsafe {
+                        SelectObject(hdc, HGDIOBJ(font.0));
+                    }
+                    let txt_rc = RECT {
+                        left: pad + scale_px(4, dpi),
+                        top: f_y,
+                        right: frx - scale_px(8, dpi),
+                        bottom: f_y + f_btn_h,
+                    };
+                    draw_text_aligned(
+                        hdc,
+                        &text_msg,
+                        txt_rc,
+                        text_color,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
                 }
@@ -5260,6 +6125,63 @@ mod win32 {
                     drop(c);
                     self.repaint_toolbar();
                 }
+                ToolbarHitAction::SendFile => {
+                    self.open_send_file_dialog();
+                }
+                ToolbarHitAction::AcceptIncomingFile(transfer_id) => {
+                    if let Some(slot_id) = self.pool.active_slot_id() {
+                        let pending = self
+                            .slot_file_states
+                            .borrow_mut()
+                            .get_mut(&slot_id)
+                            .and_then(|st| st.accept_incoming_offer(transfer_id));
+                        if let Some(offer) = pending
+                            && let Some(h) = self.slots.borrow().get(&slot_id)
+                        {
+                            h.authorize_incoming_file(transfer_id, offer);
+                        }
+                        self.layout_children();
+                        self.repaint_toolbar();
+                    }
+                }
+                ToolbarHitAction::DeclineIncomingFile(transfer_id) => {
+                    if let Some(slot_id) = self.pool.active_slot_id() {
+                        let reply = self
+                            .slot_file_states
+                            .borrow_mut()
+                            .get_mut(&slot_id)
+                            .and_then(|st| st.decline_incoming_offer(transfer_id));
+                        if let Some(msg) = reply
+                            && let Some(h) = self.slots.borrow().get(&slot_id)
+                        {
+                            h.send_control(msg);
+                        }
+                        self.layout_children();
+                        self.repaint_toolbar();
+                    }
+                }
+                ToolbarHitAction::RevealReceivedFile => {
+                    if let Some(slot_id) = self.pool.active_slot_id() {
+                        let saved = self
+                            .slot_file_states
+                            .borrow()
+                            .get(&slot_id)
+                            .and_then(|st| st.banner.as_ref())
+                            .and_then(|b| b.saved_path.clone());
+                        if let Some(path) = saved {
+                            Self::reveal_file_in_explorer(&path);
+                        }
+                    }
+                }
+                ToolbarHitAction::DismissFileBanner => {
+                    if let Some(slot_id) = self.pool.active_slot_id() {
+                        if let Some(st) = self.slot_file_states.borrow_mut().get_mut(&slot_id) {
+                            st.dismiss_banner();
+                        }
+                        self.layout_children();
+                        self.repaint_toolbar();
+                    }
+                }
                 ToolbarHitAction::ToggleFullScreen => {
                     let next = !self.is_fullscreen();
                     self.set_fullscreen(next);
@@ -5314,6 +6236,180 @@ mod win32 {
                 ToolbarHitAction::SendCtrlAltDel => {
                     self.send_active_ctrl_alt_del();
                 }
+            }
+        }
+
+        fn open_send_file_dialog(&self) {
+            let Some(slot) = self.pool.active_slot() else {
+                return;
+            };
+            if !slot.is_connected {
+                return;
+            }
+            let picked: Vec<std::path::PathBuf> = unsafe {
+                let Ok(dialog): windows::core::Result<IFileOpenDialog> =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                else {
+                    return;
+                };
+                if let Ok(opts) = dialog.GetOptions() {
+                    let _ = dialog.SetOptions(
+                        opts | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST,
+                    );
+                }
+                if dialog.Show(Some(self.root_hwnd)).is_err() {
+                    return;
+                }
+                let Ok(results) = dialog.GetResults() else {
+                    return;
+                };
+                let count = results.GetCount().unwrap_or(0);
+                let mut paths = Vec::with_capacity(count as usize);
+                for idx in 0..count {
+                    if let Ok(item) = results.GetItemAt(idx)
+                        && let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH)
+                    {
+                        if let Ok(s) = pwstr.to_string()
+                            && !s.is_empty()
+                        {
+                            paths.push(std::path::PathBuf::from(s));
+                        }
+                        CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+                    }
+                }
+                paths
+            };
+            if !picked.is_empty() {
+                self.send_files_to_active_slot(picked);
+            }
+        }
+
+        fn handle_drop_files(&self, hdrop: HDROP) {
+            let mut paths = Vec::new();
+            unsafe {
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                for idx in 0..count {
+                    let len = DragQueryFileW(hdrop, idx, None);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len as usize) + 1];
+                    let copied = DragQueryFileW(hdrop, idx, Some(&mut buf));
+                    if copied > 0 {
+                        let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                        if !s.is_empty() {
+                            paths.push(std::path::PathBuf::from(s));
+                        }
+                    }
+                }
+                DragFinish(hdrop);
+            }
+            if !paths.is_empty() {
+                self.send_files_to_active_slot(paths);
+            }
+        }
+
+        fn send_files_to_active_slot(&self, paths: Vec<std::path::PathBuf>) {
+            let Some(slot) = self.pool.active_slot() else {
+                return;
+            };
+            if !slot.is_connected {
+                return;
+            }
+            let slot_id = slot.id;
+            let conn_gen = self.coordinator.borrow().active_generation(Some(&slot_id));
+            let zh = self.is_zh();
+            let root_raw = self.root_hwnd.0 as isize;
+            let net_tx = self.net_tx.clone();
+
+            for path in paths {
+                let (safe_name, size_bytes) =
+                    match ViewerFileTransferState::validate_outbound_file(&path, zh) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.slot_file_states
+                                .borrow_mut()
+                                .entry(slot_id.clone())
+                                .or_default()
+                                .set_error_banner(err);
+                            self.layout_children();
+                            self.repaint_toolbar();
+                            continue;
+                        }
+                    };
+                let transfer_id = self
+                    .slot_file_states
+                    .borrow_mut()
+                    .entry(slot_id.clone())
+                    .or_default()
+                    .allocate_transfer_id();
+                let slot_bg = slot_id.clone();
+                let tx_bg = net_tx.clone();
+                self.rt_handle.spawn_blocking(move || {
+                    use sha2::{Digest, Sha256};
+                    use std::io::Read;
+
+                    let hash_res: std::io::Result<String> = (|| {
+                        let mut file = std::fs::File::open(&path)?;
+                        let mut hasher = Sha256::new();
+                        let mut buf = vec![0u8; 256 * 1024];
+                        loop {
+                            let n = file.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                        let digest = hasher.finalize();
+                        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+                    })();
+
+                    match hash_res {
+                        Ok(sha256_hex) => {
+                            let _ = tx_bg.send(NetUiMsg::OutboundOfferReady {
+                                slot_id: slot_bg,
+                                conn_gen,
+                                transfer_id,
+                                path,
+                                filename: safe_name,
+                                size_bytes,
+                                sha256_hex,
+                            });
+                        }
+                        Err(err) => {
+                            let message = if zh {
+                                format!("读取文件失败：{err}")
+                            } else {
+                                format!("Failed to read file: {err}")
+                            };
+                            let _ = tx_bg.send(NetUiMsg::OutboundOfferError {
+                                slot_id: slot_bg,
+                                conn_gen,
+                                message,
+                            });
+                        }
+                    }
+                    let target = HWND(root_raw as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ =
+                            PostMessageW(Some(target), WM_VIEWER_NET_EVENT, WPARAM(0), LPARAM(0));
+                    }
+                });
+            }
+        }
+
+        fn reveal_file_in_explorer(path: &std::path::Path) {
+            let arg = format!("/select,\"{}\"", path.display());
+            let arg_h = HSTRING::from(arg.as_str());
+            unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("explorer.exe"),
+                    PCWSTR(arg_h.as_ptr()),
+                    None,
+                    SW_SHOWNORMAL,
+                );
             }
         }
 
@@ -5535,6 +6631,7 @@ mod win32 {
             coordinator: RefCell::new(ViewerSessionCoordinator::new()),
             active_conn_gen,
             slot_lock_states: RefCell::new(HashMap::new()),
+            slot_file_states: RefCell::new(HashMap::new()),
             pending_handoff_deadlines: RefCell::new(HashMap::new()),
             active_kf_slot,
             media: RefCell::new(Some(media)),
@@ -5556,6 +6653,8 @@ mod win32 {
         unsafe {
             SetWindowLongPtrW(root_hwnd, GWLP_USERDATA, raw_ptr);
             SetWindowLongPtrW(canvas_hwnd, GWLP_USERDATA, raw_ptr);
+            DragAcceptFiles(root_hwnd, true);
+            DragAcceptFiles(canvas_hwnd, true);
             let _ = clipboard::register_clipboard_listener(root_hwnd);
             let _ = SetTimer(Some(root_hwnd), TIMER_POINTER_FLUSH, 8, None);
         }
@@ -5812,6 +6911,10 @@ mod win32 {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_DROPFILES => {
+                state.handle_drop_files(HDROP(wparam.0 as *mut core::ffi::c_void));
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -5849,6 +6952,10 @@ mod win32 {
         }
         let state = unsafe { &*ptr };
         match msg {
+            WM_DROPFILES => {
+                state.handle_drop_files(HDROP(wparam.0 as *mut core::ffi::c_void));
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == 1 {
@@ -7683,8 +8790,8 @@ mod host_tests {
         assert!(!mac_lock.remote_lock_unlock_available);
         assert_eq!(mac_lock.status_banner("macos", false), None);
 
-        // 5. Incoming ControlMessage::FileOffer MUST immediately emit FileResponse(accepted=false)
-        //    with matching transfer_id and non-empty reason so Hosts clear outgoingFiles cleanly.
+        // 5. Incoming ControlMessage::FileOffer MUST NOT be auto-rejected by the lock helper;
+        //    it is queued in ViewerFileTransferState for explicit user consent.
         let mut lock_dummy = ViewerLockUiState::default();
         let response = handle_viewer_lock_or_file_control(
             "macos",
@@ -7695,20 +8802,11 @@ mod host_tests {
                 size_bytes: 123_456,
                 sha256_hex: "aa".repeat(32),
             },
-        )
-        .expect("FileOffer must emit immediate FileResponse rejection");
-        match response {
-            ControlMessage::FileResponse {
-                transfer_id,
-                accepted,
-                reason,
-            } => {
-                assert_eq!(transfer_id, 7742);
-                assert!(!accepted);
-                assert!(!reason.trim().is_empty());
-            }
-            other => panic!("expected FileResponse, got {other:?}"),
-        }
+        );
+        assert!(
+            response.is_none(),
+            "FileOffer should be routed to ViewerFileTransferState for explicit user consent, not auto-rejected"
+        );
     }
 
     #[test]
@@ -7724,6 +8822,8 @@ mod host_tests {
         assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"虚拟副屏"));
         assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"声音开"));
         assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"剪贴板"));
+        assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"传文件"));
+        assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"Send"));
         assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"退出全屏 F11"));
         assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"重新连接"));
 
@@ -7783,5 +8883,137 @@ mod host_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn viewer_file_transfer_state_consent_progress_and_limits() {
+        let mut state = ViewerFileTransferState::default();
+        assert!(!state.has_visible_bar());
+
+        // 1. Oversized (> 512 MiB) and 0-byte incoming offers are rejected immediately.
+        let oversized = state
+            .on_incoming_offer(
+                10,
+                "huge.bin",
+                crate::session::file_transfer::MAX_INCOMING_FILE_BYTES + 1,
+                &"aa".repeat(32),
+                true,
+            )
+            .expect("oversized offer must be rejected");
+        assert!(matches!(
+            oversized,
+            ControlMessage::FileResponse {
+                transfer_id: 10,
+                accepted: false,
+                ..
+            }
+        ));
+        assert!(state.banner.as_ref().is_some_and(|b| b.is_error));
+        state.dismiss_banner();
+
+        let empty = state
+            .on_incoming_offer(11, "empty.txt", 0, &"bb".repeat(32), false)
+            .expect("0-byte offer must be rejected");
+        assert!(matches!(
+            empty,
+            ControlMessage::FileResponse {
+                transfer_id: 11,
+                accepted: false,
+                ..
+            }
+        ));
+
+        // 2. Valid offer with traversal characters is sanitized and queued for explicit consent.
+        assert!(
+            state
+                .on_incoming_offer(42, "../../secret/report.pdf", 4096, &"CC".repeat(32), true)
+                .is_none()
+        );
+        assert!(state.has_visible_bar());
+        let front = state.front_incoming_offer().expect("queued offer");
+        assert_eq!(front.transfer_id, 42);
+        assert_eq!(front.filename, "report.pdf");
+        assert_eq!(front.expected_sha256, "cc".repeat(32));
+
+        // 3. Declining a queued offer emits FileResponse(accepted=false).
+        assert!(
+            state
+                .on_incoming_offer(43, "notes.txt", 128, &"dd".repeat(32), false)
+                .is_none()
+        );
+        let decline = state
+            .decline_incoming_offer(43)
+            .expect("decline must emit FileResponse");
+        assert!(matches!(
+            decline,
+            ControlMessage::FileResponse {
+                transfer_id: 43,
+                accepted: false,
+                ..
+            }
+        ));
+
+        // 4. Accepting offer #42 authorizes it and transitions active_transfer to Receiving.
+        let accepted = state
+            .accept_incoming_offer(42)
+            .expect("accept should return PendingFileOffer");
+        assert_eq!(accepted.filename, "report.pdf");
+        assert_eq!(accepted.size_bytes, 4096);
+        assert_eq!(
+            state.active_transfer.as_ref().map(|a| a.direction),
+            Some(FileTransferDirection::Receiving)
+        );
+
+        // 5. Completing receipt with a saved path clears active_transfer and sets a revealable banner.
+        let saved = std::path::PathBuf::from("/tmp/Downloads/report.pdf");
+        state.on_file_received(42, "report.pdf", Some(saved.clone()), 4096, "", false);
+        assert!(state.active_transfer.is_none());
+        let banner = state.banner.as_ref().expect("completion banner");
+        assert!(!banner.is_error);
+        assert_eq!(banner.saved_path.as_ref(), Some(&saved));
+
+        // 6. Outbound offer -> FileResponse(accepted=true) -> FileProgress(done=true).
+        let tid = state.allocate_transfer_id();
+        state.register_outgoing_offer(
+            tid,
+            std::path::PathBuf::from("/tmp/send.bin"),
+            "send.bin".into(),
+            2048,
+        );
+        let started = state
+            .on_file_response(tid, true, "", false)
+            .expect("accepted response should return pending outbound file");
+        assert_eq!(started.transfer_id, tid);
+        state.on_file_progress(tid, 1024, 2048, false, "", false);
+        assert_eq!(
+            state.active_transfer.as_ref().map(|a| a.bytes_done),
+            Some(1024)
+        );
+        state.on_file_progress(tid, 2048, 2048, true, "", false);
+        assert!(state.active_transfer.is_none());
+        assert!(state.banner.as_ref().is_some_and(|b| !b.is_error));
+
+        // 7. Outbound offer rejected by peer sets error banner and returns None.
+        let tid2 = state.allocate_transfer_id();
+        state.register_outgoing_offer(
+            tid2,
+            std::path::PathBuf::from("/tmp/blocked.bin"),
+            "blocked.bin".into(),
+            512,
+        );
+        assert!(
+            state
+                .on_file_response(tid2, false, "user_declined", true)
+                .is_none()
+        );
+        assert!(state.active_transfer.is_none());
+        assert!(state.banner.as_ref().is_some_and(|b| b.is_error));
+
+        // 8. Disconnect clears all transfer state.
+        state.reset_on_disconnect();
+        assert!(!state.has_visible_bar());
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2048), "2.0 KB");
+        assert_eq!(format_file_size(5 * 1024 * 1024), "5.0 MB");
     }
 }

@@ -313,6 +313,7 @@ pub const VELA_CLIENT_EVENT_STILL_FRAME: u32 = 5;
 pub const VELA_CLIENT_EVENT_AUDIO_FRAME: u32 = 6;
 pub const VELA_CLIENT_EVENT_CURSOR_UPDATE: u32 = 7;
 pub const VELA_CLIENT_EVENT_BINARY_ASSET: u32 = 8;
+pub const VELA_CLIENT_EVENT_FILE_RECEIVED: u32 = 9;
 
 pub const VELA_RFB_EVENT_CONNECTED: u32 = 1;
 pub const VELA_RFB_EVENT_FRAME_RGBA: u32 = 2;
@@ -2613,10 +2614,14 @@ pub unsafe extern "C" fn vela_domain_sanitize_filename(
 struct VelaClientInner {
     rt: SafeRuntime,
     session: Arc<VelaSession>,
+    cb: CallbackCtx,
     control_tx: mpsc::Sender<ControlMessage>,
     fast_input_tx: FastInputSender,
     client_audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
     asset_tx: mpsc::Sender<(AssetFrameHeader, Bytes)>,
+    download_dir: Arc<Mutex<Option<PathBuf>>>,
+    download_dir_notify: Arc<Notify>,
+    authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>>,
     barrier: Arc<CallbackBarrier>,
 }
 
@@ -2761,6 +2766,29 @@ pub unsafe extern "C" fn vela_client_connect(
         };
 
         let session = Arc::new(session);
+
+        // Fail-closed file transfer authorizer: every incoming `0x04` file stream MUST
+        // be explicitly authorized via `vela_client_authorize_file_transfer` first.
+        let authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let file_auth_map = authorized_file_transfers.clone();
+        session.set_file_transfer_authorizer(move |xfer_id, size_bytes| {
+            if size_bytes > MAX_INCOMING_FILE_BYTES {
+                return false;
+            }
+            let mut allowed = file_auth_map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&max_bytes) = allowed.get(&xfer_id)
+                && size_bytes <= max_bytes
+            {
+                allowed.remove(&xfer_id);
+                true
+            } else {
+                false
+            }
+        });
+        let download_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let download_dir_notify = Arc::new(Notify::new());
+
         let connected_json = serde_json::json!({
             "remote": remote_label,
             "fingerprint": host_fp,
@@ -2890,6 +2918,45 @@ pub unsafe extern "C" fn vela_client_connect(
             }
         });
 
+        // Background incoming file transfer loop (activates once download_dir is set)
+        let file_sess = session.clone();
+        let file_cb = cb_ctx.clone();
+        let dl_dir_slot = download_dir.clone();
+        let dl_notify = download_dir_notify.clone();
+        let file_handle = rt.spawn(async move {
+            loop {
+                let maybe_dir = dl_dir_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let Some(dir) = maybe_dir else {
+                    dl_notify.notified().await;
+                    if file_sess.is_closed() {
+                        break;
+                    }
+                    continue;
+                };
+                match file_sess.accept_file_stream(&dir).await {
+                    Ok((transfer_id, path, size_bytes, sha256_hex)) => {
+                        let payload = serde_json::json!({
+                            "transfer_id": transfer_id,
+                            "path": path.to_string_lossy(),
+                            "size_bytes": size_bytes,
+                            "sha256_hex": sha256_hex,
+                        });
+                        if let Ok(json) = serde_json::to_vec(&payload) {
+                            file_cb.emit(VELA_CLIENT_EVENT_FILE_RECEIVED, &json);
+                        }
+                    }
+                    Err(_) => {
+                        if file_sess.is_closed() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         // Control receive loop (drives session disconnect cleanup)
         let ctrl_recv_sess = session.clone();
         let ctrl_cb = cb_ctx.clone();
@@ -2949,16 +3016,21 @@ pub unsafe extern "C" fn vela_client_connect(
             media_handle.abort();
             cursor_handle.abort();
             asset_recv_handle.abort();
+            file_handle.abort();
             ctrl_cb.emit(VELA_CLIENT_EVENT_DISCONNECTED, reason.as_bytes());
         });
 
         register_client_c_handle(Arc::new(VelaClientInner {
             rt: SafeRuntime::new(rt),
             session,
+            cb: cb_ctx,
             control_tx,
             fast_input_tx,
             client_audio_tx,
             asset_tx,
+            download_dir,
+            download_dir_notify,
+            authorized_file_transfers,
             barrier,
         }))
     })
@@ -3162,6 +3234,161 @@ pub unsafe extern "C" fn vela_client_rebind_network(handle: *const VelaClientHan
         let sess = h.session.clone();
         rt_handle.spawn(async move {
             let _ = sess.rebind_network().await;
+        });
+        true
+    })
+}
+
+/// Sets the destination directory for incoming peer file transfers on this client handle.
+/// When set, authorized incoming file streams (bounded to 512 MiB) emit `VELA_CLIENT_EVENT_FILE_RECEIVED`.
+///
+/// # Safety
+/// `handle` must be null or a live client handle; `dir_path` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_client_set_file_download_dir(
+    handle: *const VelaClientHandle,
+    dir_path: *const c_char,
+) -> bool {
+    ffi_guard(false, || {
+        if dir_path.is_null() {
+            return false;
+        }
+        let Ok(path_str) = (unsafe { CStr::from_ptr(dir_path) }).to_str() else {
+            return false;
+        };
+        if path_str.is_empty() {
+            return false;
+        }
+        let Some(h) = lookup_client_c_handle(handle) else {
+            return false;
+        };
+        *h.download_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(path_str));
+        h.download_dir_notify.notify_waiters();
+        true
+    })
+}
+
+/// Authorizes an incoming file transfer (`transfer_id`, bounded to `max_size_bytes <= 512 MiB`)
+/// on this client session before `accept_file_stream` creates any temp file on disk.
+///
+/// # Safety
+/// `handle` must be null or a live client handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_client_authorize_file_transfer(
+    handle: *const VelaClientHandle,
+    transfer_id: u64,
+    max_size_bytes: u64,
+) -> bool {
+    ffi_guard(false, || {
+        if max_size_bytes == 0 || max_size_bytes > MAX_INCOMING_FILE_BYTES {
+            return false;
+        }
+        let Some(h) = lookup_client_c_handle(handle) else {
+            return false;
+        };
+        let mut allowed = h
+            .authorized_file_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        allowed.insert(transfer_id, max_size_bytes);
+        true
+    })
+}
+
+/// Streams a local file to the connected host over a secondary bidi QUIC stream (`0x04`),
+/// sending `ControlMessage::FileProgress` at start, throttled progress, and completion/failure
+/// both to the peer and locally via `VELA_CLIENT_EVENT_CONTROL_JSON`.
+///
+/// # Safety
+/// `handle` must be null or a live client handle; `file_path` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_client_send_file(
+    handle: *const VelaClientHandle,
+    transfer_id: u64,
+    file_path: *const c_char,
+) -> bool {
+    ffi_guard(false, || {
+        if file_path.is_null() {
+            return false;
+        }
+        let Ok(path_str) = (unsafe { CStr::from_ptr(file_path) }).to_str() else {
+            return false;
+        };
+        if path_str.is_empty() {
+            return false;
+        }
+        let path = PathBuf::from(path_str);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let total_bytes = meta.len();
+        if total_bytes == 0 || total_bytes > MAX_INCOMING_FILE_BYTES {
+            return false;
+        }
+
+        let Some(h) = lookup_client_c_handle(handle) else {
+            return false;
+        };
+        let Some(rt_handle) = h.rt.handle() else {
+            return false;
+        };
+        let sess = h.session.clone();
+        let control_tx = h.control_tx.clone();
+        let local_cb = h.cb.clone();
+
+        rt_handle.spawn(async move {
+            let start_msg = ControlMessage::FileProgress {
+                transfer_id,
+                bytes_done: 0,
+                total_bytes,
+                done: false,
+                error: String::new(),
+            };
+            let _ = control_tx.send(start_msg.clone()).await;
+            if let Ok(json) = serde_json::to_vec(&start_msg) {
+                local_cb.emit(VELA_CLIENT_EVENT_CONTROL_JSON, &json);
+            }
+
+            let progress_tx = control_tx.clone();
+            let progress_cb = local_cb.clone();
+            let done_msg = match sess
+                .send_file_stream_with_progress(transfer_id, &path, move |bytes_done, total| {
+                    let progress_msg = ControlMessage::FileProgress {
+                        transfer_id,
+                        bytes_done,
+                        total_bytes: total,
+                        done: false,
+                        error: String::new(),
+                    };
+                    let _ = progress_tx.try_send(progress_msg.clone());
+                    if let Ok(json) = serde_json::to_vec(&progress_msg) {
+                        progress_cb.emit(VELA_CLIENT_EVENT_CONTROL_JSON, &json);
+                    }
+                })
+                .await
+            {
+                Ok((sent_bytes, _sha)) => ControlMessage::FileProgress {
+                    transfer_id,
+                    bytes_done: sent_bytes,
+                    total_bytes: sent_bytes,
+                    done: true,
+                    error: String::new(),
+                },
+                Err(e) => ControlMessage::FileProgress {
+                    transfer_id,
+                    bytes_done: 0,
+                    total_bytes,
+                    done: true,
+                    error: e.to_string(),
+                },
+            };
+            let _ = control_tx.send(done_msg.clone()).await;
+            if let Ok(json) = serde_json::to_vec(&done_msg) {
+                local_cb.emit(VELA_CLIENT_EVENT_CONTROL_JSON, &json);
+            }
         });
         true
     })
@@ -8459,5 +8686,260 @@ mod tests {
             }),
             "expected VELA_RFB_EVENT_ERROR or DISCONNECTED with non-empty reason, got: {events:?}"
         );
+    }
+
+    #[test]
+    fn ffi_client_file_transfer_auth_progress_and_512mib_guard() {
+        use std::sync::atomic::AtomicBool;
+
+        type ProgressTuple = (u64, u64, u64, bool, String);
+        struct CliState {
+            connected: AtomicBool,
+            files_received: Mutex<Vec<serde_json::Value>>,
+            progress_events: Mutex<Vec<ProgressTuple>>,
+        }
+
+        extern "C" fn cli_cb(userdata: *mut c_void, event_kind: u32, data: *const u8, len: usize) {
+            let st = unsafe { &*(userdata as *const CliState) };
+            match event_kind {
+                VELA_CLIENT_EVENT_CONNECTED => {
+                    st.connected.store(true, Ordering::SeqCst);
+                }
+                VELA_CLIENT_EVENT_FILE_RECEIVED if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                        st.files_received
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(val);
+                    }
+                }
+                VELA_CLIENT_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(ControlMessage::FileProgress {
+                        transfer_id,
+                        bytes_done,
+                        total_bytes,
+                        done,
+                        error,
+                    }) = serde_json::from_slice::<ControlMessage>(bytes)
+                    {
+                        st.progress_events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((transfer_id, bytes_done, total_bytes, done, error));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        extern "C" fn srv_cb(
+            _userdata: *mut c_void,
+            _event_kind: u32,
+            _data: *const u8,
+            _len: usize,
+        ) {
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vela-ffi-client-xfer-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cert_dir = tmp.join("cert");
+        let srv_dl_dir = tmp.join("srv_dl");
+        let cli_dl_dir = tmp.join("cli_dl");
+        let _ = std::fs::create_dir_all(&cert_dir);
+        let _ = std::fs::create_dir_all(&srv_dl_dir);
+        let _ = std::fs::create_dir_all(&cli_dl_dir);
+
+        let bind_c = CString::new("127.0.0.1:0").unwrap();
+        let cert_c = CString::new(cert_dir.to_string_lossy().as_ref()).unwrap();
+        let srv_handle = unsafe {
+            vela_server_start(
+                bind_c.as_ptr(),
+                cert_c.as_ptr(),
+                Some(srv_cb),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!srv_handle.is_null());
+        assert!(unsafe { vela_server_set_auth_policy(srv_handle, false) });
+        let srv_dl_c = CString::new(srv_dl_dir.to_string_lossy().as_ref()).unwrap();
+        assert!(unsafe { vela_server_set_file_download_dir(srv_handle, srv_dl_c.as_ptr()) });
+
+        let port = unsafe { vela_server_port(srv_handle) };
+        let mut fp_buf = [0u8; 128];
+        let fp_len = unsafe {
+            vela_server_fingerprint(srv_handle, fp_buf.as_mut_ptr() as *mut c_char, fp_buf.len())
+        };
+        assert_eq!(fp_len, 64);
+        let fp_str = std::str::from_utf8(&fp_buf[..fp_len]).unwrap().to_string();
+
+        let state = Box::new(CliState {
+            connected: AtomicBool::new(false),
+            files_received: Mutex::new(Vec::new()),
+            progress_events: Mutex::new(Vec::new()),
+        });
+        let cand_c = CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let fp_c = CString::new(fp_str).unwrap();
+        let cli_handle = unsafe {
+            vela_client_connect(
+                cand_c.as_ptr(),
+                fp_c.as_ptr(),
+                std::ptr::null(),
+                Some(cli_cb),
+                (&*state as *const CliState) as *mut c_void,
+            )
+        };
+        assert!(!cli_handle.is_null());
+        assert!(state.connected.load(Ordering::SeqCst));
+
+        // 1. Validate 512 MiB and zero-byte guards on client authorization.
+        assert!(!unsafe { vela_client_authorize_file_transfer(cli_handle, 1, 0) });
+        assert!(!unsafe {
+            vela_client_authorize_file_transfer(cli_handle, 1, MAX_INCOMING_FILE_BYTES + 1)
+        });
+        assert!(!unsafe { vela_client_set_file_download_dir(cli_handle, std::ptr::null()) });
+
+        let cli_dl_c = CString::new(cli_dl_dir.to_string_lossy().as_ref()).unwrap();
+        assert!(unsafe { vela_client_set_file_download_dir(cli_handle, cli_dl_c.as_ptr()) });
+
+        // Send Hello so the server completes session registration.
+        let hello_json = serde_json::to_vec(&ControlMessage::Hello {
+            protocol_version: vela_protocol::PROTOCOL_VERSION,
+            client_name: "test-viewer".into(),
+            width: 1280,
+            height: 720,
+            scale: 1,
+            orientation: vela_protocol::Orientation::Landscape,
+            prefer_codec: vela_protocol::VideoCodec::Hevc,
+            pairing_token: None,
+            client_id: Some("test-viewer-id".into()),
+        })
+        .unwrap();
+        assert!(unsafe {
+            vela_client_send_control_json(cli_handle, hello_json.as_ptr(), hello_json.len())
+        });
+
+        // Wait briefly for server to register active_session after Hello.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let srv_src = tmp.join("host_push.bin");
+        let srv_payload = b"hello desktop viewer from vela host!".repeat(128);
+        std::fs::write(&srv_src, &srv_payload).unwrap();
+        let srv_src_c = CString::new(srv_src.to_string_lossy().as_ref()).unwrap();
+
+        // 2. Host -> Client transfer BEFORE client authorizes must fail closed (no FILE_RECEIVED).
+        let mut scheduled = false;
+        while std::time::Instant::now() < deadline {
+            if unsafe { vela_server_send_file(srv_handle, 501, srv_src_c.as_ptr()) } {
+                scheduled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            scheduled,
+            "server should accept send_file once session is active"
+        );
+
+        // Wait for error FileProgress from server rejecting unauthorized stream.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_unauth_err = false;
+        while std::time::Instant::now() < deadline {
+            if state
+                .progress_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tid, _, _, done, err)| *tid == 501 && *done && !err.is_empty())
+            {
+                saw_unauth_err = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_unauth_err,
+            "unauthorized Host->Client transfer must fail closed"
+        );
+        assert!(state.files_received.lock().unwrap().is_empty());
+
+        // 3. Authorize transfer 502 and verify client receives VELA_CLIENT_EVENT_FILE_RECEIVED.
+        assert!(unsafe {
+            vela_client_authorize_file_transfer(cli_handle, 502, srv_payload.len() as u64)
+        });
+        assert!(unsafe { vela_server_send_file(srv_handle, 502, srv_src_c.as_ptr()) });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut received_val = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(v) = state.files_received.lock().unwrap().first().cloned() {
+                received_val = Some(v);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let received = received_val.expect("expected VELA_CLIENT_EVENT_FILE_RECEIVED");
+        assert_eq!(received["transfer_id"].as_u64(), Some(502));
+        assert_eq!(
+            received["size_bytes"].as_u64(),
+            Some(srv_payload.len() as u64)
+        );
+        let recv_path = PathBuf::from(received["path"].as_str().unwrap());
+        assert_eq!(std::fs::read(&recv_path).unwrap(), srv_payload);
+        assert_eq!(received["sha256_hex"].as_str().unwrap().len(), 64);
+
+        // 4. Client -> Host transfer (> 1 MiB) emits throttled intermediate FileProgress + done=true.
+        let empty_src = tmp.join("empty.bin");
+        std::fs::write(&empty_src, b"").unwrap();
+        let empty_c = CString::new(empty_src.to_string_lossy().as_ref()).unwrap();
+        assert!(!unsafe { vela_client_send_file(cli_handle, 600, empty_c.as_ptr()) });
+
+        let cli_src = tmp.join("client_drop.bin");
+        let cli_payload = vec![0x5Au8; 1_200_000];
+        std::fs::write(&cli_src, &cli_payload).unwrap();
+        let cli_src_c = CString::new(cli_src.to_string_lossy().as_ref()).unwrap();
+        assert!(unsafe {
+            vela_server_authorize_file_transfer(srv_handle, 601, cli_payload.len() as u64)
+        });
+        assert!(unsafe { vela_client_send_file(cli_handle, 601, cli_src_c.as_ptr()) });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        let mut saw_done = false;
+        while std::time::Instant::now() < deadline {
+            if state.progress_events.lock().unwrap().iter().any(
+                |(tid, done_b, total_b, done, err)| {
+                    *tid == 601
+                        && *done
+                        && err.is_empty()
+                        && *done_b == cli_payload.len() as u64
+                        && *total_b == cli_payload.len() as u64
+                },
+            ) {
+                saw_done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_done, "expected terminal done=true FileProgress for 601");
+        let saw_intermediate = state.progress_events.lock().unwrap().iter().any(
+            |(tid, done_b, total_b, done, err)| {
+                *tid == 601 && !*done && *done_b > 0 && *done_b < *total_b && err.is_empty()
+            },
+        );
+        assert!(
+            saw_intermediate,
+            "expected throttled intermediate done=false FileProgress for 1.2MB upload"
+        );
+
+        // 5. Disconnect cleans up cleanly and subsequent calls fail safely.
+        unsafe { vela_client_disconnect(cli_handle) };
+        assert!(!unsafe { vela_client_authorize_file_transfer(cli_handle, 700, 1024) });
+        assert!(!unsafe { vela_client_send_file(cli_handle, 701, cli_src_c.as_ptr()) });
+        unsafe { vela_server_stop(srv_handle) };
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

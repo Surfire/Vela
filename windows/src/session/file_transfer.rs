@@ -178,27 +178,31 @@ pub fn commit_received_file_unique(
 
 /// Validates a received temporary file against its registered [`PendingFileOffer`], commits it
 /// atomically into `dest_dir` on success (or removes the temporary file on any rejection), and
-/// returns the terminal [`ControlMessage::FileProgress`] packet (`done: true` on BOTH success and
-/// terminal error so cross-platform senders always clear `outgoingFiles` cleanly).
-pub fn finalize_received_file_progress(
+/// returns `(terminal FileProgress, committed PathBuf if saved)`.
+pub fn finalize_received_file_with_path(
     transfer_id: u64,
     temp_path: &Path,
     received: u64,
     actual_sha: &str,
     dest_dir: &Path,
     offers: &PendingFileOfferRegistry,
-) -> ControlMessage {
+) -> (ControlMessage, Option<PathBuf>, String) {
     let Some(offer) = offers.take(transfer_id) else {
         let _ = std::fs::remove_file(temp_path);
-        return ControlMessage::FileProgress {
-            transfer_id,
-            bytes_done: received,
-            total_bytes: received,
-            done: true,
-            error: "unrecognized or unaccepted file transfer_id".into(),
-        };
+        return (
+            ControlMessage::FileProgress {
+                transfer_id,
+                bytes_done: received,
+                total_bytes: received,
+                done: true,
+                error: "unrecognized or unaccepted file transfer_id".into(),
+            },
+            None,
+            String::new(),
+        );
     };
 
+    let mut saved_path = None;
     let final_err = if received > MAX_INCOMING_FILE_BYTES {
         let _ = std::fs::remove_file(temp_path);
         "received file exceeds 512 MiB safety limit".to_string()
@@ -218,7 +222,10 @@ pub fn finalize_received_file_progress(
         )
     } else {
         match commit_received_file_unique(temp_path, dest_dir, &offer.filename) {
-            Ok(_saved_path) => String::new(),
+            Ok(path) => {
+                saved_path = Some(path);
+                String::new()
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(temp_path);
                 format!("failed to save file: {e}")
@@ -226,13 +233,40 @@ pub fn finalize_received_file_progress(
         }
     };
 
-    ControlMessage::FileProgress {
+    (
+        ControlMessage::FileProgress {
+            transfer_id,
+            bytes_done: received,
+            total_bytes: offer.size_bytes,
+            done: true,
+            error: final_err,
+        },
+        saved_path,
+        offer.filename,
+    )
+}
+
+/// Validates a received temporary file against its registered [`PendingFileOffer`], commits it
+/// atomically into `dest_dir` on success (or removes the temporary file on any rejection), and
+/// returns the terminal [`ControlMessage::FileProgress`] packet (`done: true` on BOTH success and
+/// terminal error so cross-platform senders always clear `outgoingFiles` cleanly).
+pub fn finalize_received_file_progress(
+    transfer_id: u64,
+    temp_path: &Path,
+    received: u64,
+    actual_sha: &str,
+    dest_dir: &Path,
+    offers: &PendingFileOfferRegistry,
+) -> ControlMessage {
+    finalize_received_file_with_path(
         transfer_id,
-        bytes_done: received,
-        total_bytes: offer.size_bytes,
-        done: true,
-        error: final_err,
-    }
+        temp_path,
+        received,
+        actual_sha,
+        dest_dir,
+        offers,
+    )
+    .0
 }
 
 /// Spawns the single serialized incoming QUIC bi-stream file acceptor for one `VelaSession`.
