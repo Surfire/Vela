@@ -2547,6 +2547,7 @@ mod windows_impl {
         }
 
         let mut marker = config::ServiceInstanceMarker {
+            edition: config::SERVICE_EDITION.into(),
             service_instance_id,
             service_version: service_version.clone(),
             service_build: service_build.clone(),

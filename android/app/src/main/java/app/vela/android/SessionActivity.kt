@@ -2412,9 +2412,13 @@ class SessionActivity : FragmentActivity() {
             )
         }
         refreshHostSummaries()
+        val scheduledGeneration = slot.connectGeneration
         val task = Runnable {
             slotReconnectRunnables.remove(hostId)
             val latestSlot = sessionHub.getSlot(hostId) ?: return@Runnable
+            if (latestSlot !== slot || latestSlot.connectGeneration != scheduledGeneration ||
+                (handoffMode && !sessionHub.isActive(hostId))
+            ) return@Runnable
             if (latestSlot.intentionalDisconnect || intentionalDisconnect || isDestroyed || isFinishing || latestSlot.reconnectBackoff.isCancelled) {
                 return@Runnable
             }
@@ -9112,7 +9116,7 @@ class SessionActivity : FragmentActivity() {
                 return@post
             }
             val isActive = sessionHub.isActive(hostId)
-            val disconnectKind = SessionDisconnectClassifier.classify(reason)
+            val disconnectKind = slot.consumeDisconnectKind(reason, SystemClock.elapsedRealtime())
             val isAuthRejected = disconnectKind == SessionDisconnectClassifier.DisconnectReasonKind.AUTH_REJECTED
             val isSessionHandoff = disconnectKind == SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF
             val authMsg = when {
@@ -9128,10 +9132,8 @@ class SessionActivity : FragmentActivity() {
                 else -> "连接已断开"
             }
             slot.lastDisconnectWasSessionHandoff = isSessionHandoff
-            if (isSessionHandoff) {
+            if (isSessionHandoff && slot.reconnectBackoff.mode != ReconnectBackoff.ReconnectMode.SESSION_HANDOFF) {
                 slot.reconnectBackoff.resetForMode(ReconnectBackoff.ReconnectMode.SESSION_HANDOFF)
-            } else if (!isAuthRejected && slot.reconnectBackoff.mode == ReconnectBackoff.ReconnectMode.SESSION_HANDOFF) {
-                slot.reconnectBackoff.resetForMode(ReconnectBackoff.ReconnectMode.STANDARD)
             }
             sessionHub.onSlotDisconnected(
                 hostId = hostId,
@@ -10390,6 +10392,7 @@ class SessionActivity : FragmentActivity() {
                             showWindowsPasswordDialog = false
                             showToast(resp.message.ifBlank { "已提交解锁，正在进入桌面…" }, 1800L)
                         } else {
+                            slot.clearUnlockHandoff()
                             val err = WindowsLockUnlockPolicy.formatUnlockErrorMessage(resp.errorCode, resp.message)
                             quicUnlockError = err
                             windowsUnlockError = err
@@ -11209,6 +11212,7 @@ class SessionActivity : FragmentActivity() {
         } finally {
             VelaCredentialVault.wipeChars(secretChars)
         }
+        targetSlot.onUnlockSubmission(sent, SystemClock.elapsedRealtime())
         if (!sent) {
             quicUnlockSubmitting = false
             val err = "发送加密解锁请求失败，请检查连接后重试"

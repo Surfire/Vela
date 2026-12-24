@@ -106,6 +106,7 @@ pub enum UiToHost {
     RevokeAllAuthorizedPeers,
     RefreshDisplays,
     RefreshUsb,
+    RepairService,
     CheckUpdates {
         #[serde(default)]
         channel: Option<UpdateChannel>,
@@ -266,6 +267,42 @@ pub fn decode_ui_message(raw_json: &str) -> anyhow::Result<UiToHost> {
 /// values `> 32` indicate success; values `<= 32` are Win32 Shell error codes.
 pub fn validate_shell_execute_result(code: isize) -> anyhow::Result<()> {
     anyhow::ensure!(code > 32, "ShellExecuteW failed with error code {code}");
+    Ok(())
+}
+
+/// Launch only this companion and a fixed operation. Never accept paths or arguments from WebView.
+#[cfg(windows)]
+pub fn run_service_repair() -> anyhow::Result<()> {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    let exe = std::env::current_exe()?;
+    crate::config::reject_if_reparse_point(&exe)?;
+    let target = HSTRING::from(exe.as_os_str());
+    let mut command = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(target.as_ptr()),
+        lpParameters: w!("--install-service"),
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut command) }?;
+    let process = command.hProcess;
+    anyhow::ensure!(!process.is_invalid(), "no installer process handle");
+    let mut code = 0;
+    let completed = unsafe {
+        let ok = WaitForSingleObject(process, 60_000) == WAIT_OBJECT_0
+            && GetExitCodeProcess(process, &mut code).is_ok();
+        let _ = CloseHandle(process);
+        ok
+    };
+    anyhow::ensure!(
+        completed && code == 0,
+        "service installer did not complete successfully"
+    );
     Ok(())
 }
 
@@ -1175,6 +1212,14 @@ mod windows_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_repair_is_a_parameterless_host_command() {
+        assert_eq!(
+            decode_ui_message(r#"{"type":"repair_service"}"#).unwrap(),
+            UiToHost::RepairService
+        );
+    }
 
     #[test]
     fn ui_origin_routing_and_security_lockdown() {
