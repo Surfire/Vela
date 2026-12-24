@@ -1308,14 +1308,16 @@ class SessionActivity : FragmentActivity() {
     private var collapsedHandleLandscapeAnchor by mutableStateOf(DockHandleAnchor())
 
     private inner class SlotNativeCallback(
-        private val hostId: String,
+        private val slot: HostSessionSlot<Surface>,
         private val generation: Int
     ) : VelaNativeCallback {
+        private val hostId = slot.hostId
+
         override fun onConnected(remoteAddr: String, fingerprintHex: String) =
             onSlotConnected(hostId, generation, remoteAddr, fingerprintHex)
 
         override fun onDisconnected(reason: String) =
-            onSlotDisconnected(hostId, generation, reason)
+            onSlotDisconnected(slot, generation, reason)
 
         override fun onError(error: String) =
             onSlotError(hostId, generation, error)
@@ -2380,7 +2382,7 @@ class SessionActivity : FragmentActivity() {
                 p2pEndpointId = effectiveP2pId,
                 p2pEnabled = effectiveP2pEnabled,
                 customRelayUrl = customRelayUrl,
-                callback = SlotNativeCallback(hostId, generation),
+                callback = SlotNativeCallback(slot, generation),
                 usbTransportMode = usbMode
             )
             if (!ok) {
@@ -2427,13 +2429,13 @@ class SessionActivity : FragmentActivity() {
 
     private fun scheduleAutoReconnectForSlot(
         hostId: String,
-        isSessionHandoff: Boolean = false
+        immediateFirstAttempt: Boolean = false
     ) {
         if (intentionalDisconnect || isDestroyed || isFinishing) return
         val slot = sessionHub.getSlot(hostId) ?: return
         if (slot.intentionalDisconnect) return
         slotReconnectRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
-        val handoffMode = isSessionHandoff || slot.reconnectBackoff.mode == ReconnectBackoff.ReconnectMode.SESSION_HANDOFF
+        val handoffMode = slot.reconnectBackoff.mode == ReconnectBackoff.ReconnectMode.SESSION_HANDOFF
         val delayMs = slot.reconnectBackoff.nextDelayMs()
         if (delayMs == null) {
             slot.lastDisconnectWasSessionHandoff = false
@@ -2483,7 +2485,9 @@ class SessionActivity : FragmentActivity() {
             initiateConnectForSlot(hostId, isAutoReconnect = true)
         }
         slotReconnectRunnables[hostId] = task
-        mainHandler.postDelayed(task, delayMs)
+        // Consume the normal attempt budget even when the probe already waited for a reply.
+        val immediate = immediateFirstAttempt && slot.reconnectBackoff.attemptCount == 1
+        mainHandler.postDelayed(task, if (immediate) 0L else delayMs)
     }
 
     private fun retryManualReconnect(bypassDebounce: Boolean = false) {
@@ -9166,19 +9170,22 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
-    private fun onSlotDisconnected(hostId: String, generation: Int, reason: String) {
-        if (!isCurrentSlotGeneration(hostId, generation)) return
+    private fun onSlotDisconnected(slot: HostSessionSlot<Surface>, generation: Int, reason: String) {
+        if (!SlotGenerationGate.isCurrent(slot, generation)) return
+        val hostId = slot.hostId
         android.util.Log.w("Vela", "onDisconnected host=$hostId gen=$generation reason=$reason")
         VelaDiagnosticLog.w("Session", "onDisconnected host=$hostId gen=$generation reason=$reason")
         mainHandler.post {
-            val slot = sessionHub.getSlot(hostId) ?: return@post
-            if (!isCurrentSlotGeneration(hostId, generation) || intentionalDisconnect || isDestroyed || isFinishing) {
-                return@post
-            }
+            // Reopening the same host creates a fresh slot whose generation can start at 1 again.
+            if (sessionHub.getSlot(hostId) !== slot || !SlotGenerationGate.isCurrent(slot, generation) ||
+                intentionalDisconnect || isDestroyed || isFinishing
+            ) return@post
             val isActive = sessionHub.isActive(hostId)
             val disconnectKind = slot.consumeDisconnectKind(reason, SystemClock.elapsedRealtime())
             val isAuthRejected = disconnectKind == SessionDisconnectClassifier.DisconnectReasonKind.AUTH_REJECTED
-            val isSessionHandoff = disconnectKind == SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF
+            val canRetry = !slot.reconnectBackoff.isCancelled
+            val isSessionHandoff = canRetry &&
+                disconnectKind == SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF
             val authMsg = when {
                 isAuthRejected -> SessionDisconnectClassifier.formatAuthRejectedMessage(
                     reason = reason,
@@ -9262,8 +9269,11 @@ class SessionActivity : FragmentActivity() {
                 sessionStore.onDisconnected(preserveFrameForHandoff = isSessionHandoff)
                 updateCanvasSystemGestureExclusion()
             }
-            if (slot.status != HostSlotStatus.RECONNECTING) {
-                scheduleAutoReconnectForSlot(hostId, isSessionHandoff = isSessionHandoff)
+            if (canRetry && slot.status != HostSlotStatus.RECONNECTING) {
+                scheduleAutoReconnectForSlot(
+                    hostId,
+                    immediateFirstAttempt = isSessionHandoff && reason == "unlock probe timeout"
+                )
             }
             refreshHostSummaries()
             updateForegroundServiceNotification()

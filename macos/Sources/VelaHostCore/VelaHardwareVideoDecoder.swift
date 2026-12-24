@@ -8,10 +8,9 @@ import VideoToolbox
 public enum VelaVideoDecodeOutcome {
     /// Successfully hardware-decoded into a zero-copy `IOSurface`-backed `CVPixelBuffer`.
     case decoded(CVPixelBuffer, isTenBit: Bool)
-    /// Frame was skipped cleanly (e.g. duplicate or waiting for IDR after a continuity gap);
-    /// caller should request a keyframe if `requestKeyframe` is true.
+    /// No usable picture. Request a new keyframe, subject to the viewer's cooldown.
     case needsKeyframe(reason: String)
-    /// Non-fatal ignorable frame (duplicate / parameter-only frame with no VCL slice).
+    /// Non-fatal ignorable frame (duplicate / standalone non-keyframe parameters).
     case ignored
     /// Hardware decoder reported an error (`OSStatus`, e.g. `-12909`); decoder has been armed
     /// to await the next IDR and caller should immediately request a keyframe.
@@ -117,7 +116,6 @@ public final class VelaHardwareVideoDecoder {
 
         // 2. Zero-copy Annex-B NAL scan and parameter-set extraction.
         let ranges = VelaAnnexBParser.nalUnitRanges(in: frame.annexB)
-        guard !ranges.isEmpty else { return .ignored }
 
         var vclRanges: [Range<Int>] = []
         vclRanges.reserveCapacity(ranges.count)
@@ -176,7 +174,12 @@ public final class VelaHardwareVideoDecoder {
             return .needsKeyframe(reason: "missing-param-sets")
         }
         guard !vclRanges.isEmpty else {
-            return .ignored
+            // A switch IDR truncated after its parameter sets cannot start a GOP.
+            // A static desktop may send no further frame to expose the gap.
+            guard frame.isKeyframe else { return .ignored }
+            awaitingKeyframe = true
+            hasDecodedFrame = false
+            return .needsKeyframe(reason: "missing-keyframe-picture")
         }
 
         // 3. Write 4-byte length-prefixed AVCC/HVCC directly into CMBlockBuffer memory.

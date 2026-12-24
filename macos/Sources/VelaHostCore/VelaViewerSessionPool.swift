@@ -174,15 +174,25 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
     public func shouldReconnectAfterDisconnect(
         _ reason: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
+        reconnectFirstDelay(afterDisconnect: reason, now: now) != nil
+    }
+
+    /// The first dial delay, or nil when this disconnect must end the session.
+    public func reconnectFirstDelay(
+        afterDisconnect reason: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> TimeInterval? {
         if VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(reason: reason, wasConnected: isConnected) {
-            return true
+            return VelaViewerSessionPool.autoReconnectDelaysSec.first
         }
         guard isConnected, let pendingUnlock, pendingUnlock.epoch == connectionEpoch,
               (0...30).contains(now - pendingUnlock.submittedAt),
-              !VelaViewerSessionPool.isTerminalDisconnect(reason) else { return false }
-        let lower = reason.lowercased()
-        return ["timed out", "timeout", "connection lost", "connection reset", "unexpected eof",
-                "closed by peer", "connection aborted", "control closed"].contains(where: lower.contains)
+              !VelaViewerSessionPool.isTerminalDisconnect(reason) else { return nil }
+        let lower = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "control closed: unlock probe timeout" { return 0 }
+        guard ["timed out", "timeout", "connection lost", "connection reset", "unexpected eof",
+               "closed by peer", "connection aborted", "control closed"].contains(where: lower.contains)
+        else { return nil }
+        return VelaViewerSessionPool.autoReconnectDelaysSec.first
     }
 
     public init(savedHost: VelaSavedHost, connectionEpoch: UInt64 = 0) {
@@ -642,6 +652,9 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
         if !wasConnected {
             if lower.contains("client_upgrade_required") {
                 return "连接\(hostPrefix)被拒绝：主机要求升级 Vela 客户端版本"
+            }
+            if lower.contains("fingerprint mismatch") {
+                return "连接\(hostPrefix)被拒绝：主机指纹与已保存的记录不符，请核对主机身份"
             }
             if isAuthRejection(lower) {
                 return "连接\(hostPrefix)被主机拒绝：配对码无效、已过期或尚未授权，请重新复制最新配对码"

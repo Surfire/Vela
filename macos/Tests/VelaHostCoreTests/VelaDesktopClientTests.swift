@@ -600,6 +600,31 @@ final class VelaDesktopClientTests: XCTestCase {
         }
         XCTAssertEqual(decoder.decodedFrameCount, 6)
         XCTAssertEqual(decoder.decodeErrorCount, 0)
+
+        func video(_ id: UInt32, _ data: Data, key: Bool = true) -> VelaDecodedVideoFrame {
+            VelaDecodedVideoFrame(
+                gopId: 3, frameId: id, ptsUs: UInt64(id) * 16_666,
+                width: UInt16(width), height: UInt16(height),
+                codec: .hevc, flags: key ? 0x01 : 0, annexB: data
+            )
+        }
+        let broken = Data([0, 0, 0, 1, 0x26, 1, 0])
+        let failure = decoder.decode(video(9, broken))
+        if case let .decodeError(status, _) = failure {
+            print("[hevc-recovery] Invalid slice rejected by VT status=\(status)")
+        } else {
+            XCTFail("Invalid slice did not produce a VT decode error")
+        }
+        guard case .needsKeyframe = decoder.decode(video(10, collector.frames[7].annexB, key: false)) else {
+            return XCTFail("Must discard dependent P after decode error")
+        }
+        guard case .decoded = decoder.decode(video(11, recovery)),
+              case .decoded = decoder.decode(video(12, collector.frames[7].annexB, key: false)) else {
+            return XCTFail("Failed to decode replacement IDR and P")
+        }
+        guard case .needsKeyframe = decoder.decode(video(13, Data([0, 0, 0, 1]))) else {
+            return XCTFail("Keyframe with empty NALs requires immediate recovery")
+        }
     }
 
     // MARK: - v0.6 Display Target, Video Stream Control & Multi-Host Warm Standby Tests
@@ -1325,6 +1350,31 @@ final class VelaDesktopClientTests: XCTestCase {
 
         // Post-reset fresh IDR frame MUST decode and emit presentation + stats cleanly
         let freshIdr = collector.frames[4]
+        // A truncated switch IDR can retain valid VPS/SPS/PPS but no picture. A static
+        // screen may send nothing else, so the pipeline must ask for recovery immediately.
+        var parameters = Data()
+        for range in VelaAnnexBParser.nalUnitRanges(in: freshIdr.annexB) {
+            let type = (freshIdr.annexB[range.lowerBound] >> 1) & 0x3f
+            if (32...34).contains(type) {
+                parameters.append(contentsOf: [0, 0, 0, 1])
+                parameters.append(freshIdr.annexB[range])
+            }
+        }
+        XCTAssertEqual(VelaAnnexBParser.nalUnitRanges(in: parameters).count, 3)
+        var requests = 0
+        pipeline.onRequestKeyframe = { requests += 1 }
+        pipeline.enqueueVideoFrame(VelaDecodedVideoFrame(
+            gopId: 1, frameId: 1, ptsUs: 90_000,
+            width: UInt16(width), height: UInt16(height),
+            codec: .hevc, flags: 0x01, annexB: parameters
+        ))
+        pipeline.drainBackgroundQueuesForTesting()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(requests, 1, "Missing picture must trigger an IDR without waiting for a P-frame")
+        XCTAssertEqual(presentedNonNilFrames, 0)
+
         pipeline.enqueueVideoFrame(
             VelaDecodedVideoFrame(
                 gopId: 2,
@@ -2125,6 +2175,30 @@ final class VelaDesktopClientTests: XCTestCase {
         let serverFp = String(decoding: fpBuf.prefix(fpLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
         XCTAssertEqual(serverFp.count, 64)
 
+        // A dial that never obtains a handle still needs to report the terminal TLS rejection.
+        let pinRejected = expectation(description: "pin rejection before dial commit")
+        let wrongFingerprint = String(serverFp.first == "a" ? "b" : "a") + serverFp.dropFirst()
+        let wrongPinBridge = VelaClientBridge { event in
+            switch event {
+            case .connected:
+                XCTFail("A mismatched host fingerprint must not connect")
+            case let .disconnected(reason):
+                XCTAssertTrue(reason.lowercased().contains("fingerprint"), reason)
+                XCTAssertTrue(VelaViewerSessionPool.isTerminalDisconnect(reason), reason)
+                XCTAssertTrue(VelaViewerSessionPool.formatDisconnectMessage(
+                    reason: reason, wasConnected: false
+                ).contains("主机指纹"), reason)
+                pinRejected.fulfill()
+            default:
+                break
+            }
+        }
+        XCTAssertFalse(wrongPinBridge.connect(
+            candidatesCSV: "127.0.0.1:\(port)",
+            pinnedFingerprintHex: wrongFingerprint
+        ))
+        wait(for: [pinRejected], timeout: 1)
+
         var tokBuf = [CChar](repeating: 0, count: 128)
         let tokLen = vela_server_pairing_token(serverHandle, &tokBuf, tokBuf.count)
         let validToken = String(decoding: tokBuf.prefix(tokLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
@@ -2700,14 +2774,18 @@ final class VelaDesktopClientTests: XCTestCase {
 
     func testUnlockHandoffTimeoutIsBoundToWindowsConnectionAndRequest() {
         let timeout = "control closed: QUIC read error: connection lost (timed out)"
+        let probeTimeout = "control closed: unlock probe timeout"
         for desktop: VelaDesktopStateKind in [.locked, .preLogon] {
             var slot = VelaViewerHostSlotState(savedHost: VelaSavedHost(id: "w", name: "desktop", hostOs: "windows", lanIp: ""), connectionEpoch: 1)
             slot.isConnected = true
             slot.remoteDesktopState = desktop
             XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 1))
+            XCTAssertNil(slot.reconnectFirstDelay(afterDisconnect: probeTimeout, now: 1))
             slot.recordUnlockSubmission(requestId: 9, now: 2)
             slot.rejectUnlock(requestId: 8)
-            XCTAssertTrue(slot.shouldReconnectAfterDisconnect(timeout, now: 22))
+            XCTAssertEqual(slot.reconnectFirstDelay(afterDisconnect: probeTimeout, now: 22), 0)
+            XCTAssertEqual(slot.reconnectFirstDelay(afterDisconnect: timeout, now: 22), 0.20)
+            XCTAssertEqual(slot.reconnectFirstDelay(afterDisconnect: "\(probeTimeout) (other)", now: 22), 0.20)
             XCTAssertTrue(slot.shouldReconnectAfterDisconnect("connection reset by peer", now: 30))
             for reason in [
                 "unauthorized", "401 pairing rejected", "cancelled", "locally closed",
@@ -2720,11 +2798,12 @@ final class VelaDesktopClientTests: XCTestCase {
                 XCTAssertFalse(VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(reason: reason, wasConnected: true), reason)
             }
             XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 32.1))
+            XCTAssertNil(slot.reconnectFirstDelay(afterDisconnect: probeTimeout, now: 32.1))
             slot.rejectUnlock(requestId: 9)
-            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 23))
+            XCTAssertNil(slot.reconnectFirstDelay(afterDisconnect: probeTimeout, now: 23))
             slot.recordUnlockSubmission(requestId: 10, now: 24)
             slot.connectionEpoch += 1
-            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 25))
+            XCTAssertNil(slot.reconnectFirstDelay(afterDisconnect: probeTimeout, now: 25))
             slot.hostOs = "macos"
             slot.recordUnlockSubmission(requestId: 11, now: 26)
             XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 27))
@@ -2732,7 +2811,10 @@ final class VelaDesktopClientTests: XCTestCase {
             slot.remoteDesktopState = .interactive
             slot.recordUnlockSubmission(requestId: 12, now: 28)
             XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 29))
-            XCTAssertTrue(slot.shouldReconnectAfterDisconnect("closed by peer: session handoff (code 0)", now: 50))
+            XCTAssertEqual(
+                slot.reconnectFirstDelay(afterDisconnect: "closed by peer: session handoff (code 0)", now: 50),
+                VelaViewerSessionPool.autoReconnectDelaysSec.first
+            )
         }
     }
 
@@ -2805,6 +2887,9 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertNotEqual(dial?.connectionEpoch, 0)
         XCTAssertNotEqual(dial?.connectionEpoch, opened.connectionEpoch)
         XCTAssertEqual(pool.slotId(forEpoch: dial!.connectionEpoch), "win-handoff")
+        _ = pool.removeSlot("win-handoff")
+        XCTAssertNil(pool.slotId(forEpoch: dial!.connectionEpoch))
+        XCTAssertNil(pool.beginScheduledReconnectDial("win-handoff", statusMessage: "正在重连…"))
     }
 
     func testGamepadDriverRetryPolicyBoundsAndGatesOnLocalGamepads() {
