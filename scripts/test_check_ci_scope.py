@@ -33,6 +33,11 @@ def _git(repo: Path, *args: str) -> str:
 
 
 class CheckCiScopeTests(unittest.TestCase):
+    def test_scope_checkout_includes_pr_merge_base(self) -> None:
+        workflow = (_SCRIPT_PATH.parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        scope = workflow.split("  scope:", 1)[1].split("  verify-scripts:", 1)[0]
+        self.assertIn("fetch-depth: 0", scope)
+
     def _assert_scope(
         self,
         files: list[str],

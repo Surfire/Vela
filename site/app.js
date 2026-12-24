@@ -206,7 +206,12 @@
       footSecurity: "安全策略",
       footLicense: "许可协议",
       footI18nLabel: "多语言 README：",
-      themeToggleAria: "切换浅色或深色外观"
+      themeToggleAria: "切换浅色或深色外观",
+      mobileMenuOpenAria: "打开导航菜单",
+      mobileMenuCloseAria: "关闭导航菜单",
+      mobileDrawerOtherLangs: "其他语言：",
+      mobileDrawerReadmes: "多语言 README",
+      noticeDismissAria: "关闭语言提示"
     },
     en: {
       pageTitle: "Vela — 120Hz Zero-VPN Second Display & Remote Desktop",
@@ -414,7 +419,12 @@
       footSecurity: "Security",
       footLicense: "License",
       footI18nLabel: "README Languages:",
-      themeToggleAria: "Toggle light or dark appearance"
+      themeToggleAria: "Toggle light or dark appearance",
+      mobileMenuOpenAria: "Open navigation menu",
+      mobileMenuCloseAria: "Close navigation menu",
+      mobileDrawerOtherLangs: "Other languages:",
+      mobileDrawerReadmes: "README translations",
+      noticeDismissAria: "Dismiss language notice"
     }
   };
 
@@ -457,11 +467,16 @@
   };
 
   var root = document.documentElement;
+  var siteHeader = document.querySelector(".site-header");
   var langSelect = document.getElementById("lang-select");
   var localeNotice = document.getElementById("locale-notice");
   var localeNoticeText = document.getElementById("locale-notice-text");
   var localeNoticeLink = document.getElementById("locale-notice-link");
+  var localeNoticeDismiss = document.getElementById("locale-notice-dismiss");
   var themeToggle = document.getElementById("theme-toggle");
+  var mobileMenuToggle = document.getElementById("mobile-menu-toggle");
+  var mobileNavDrawer = document.getElementById("mobile-nav-drawer");
+  var mobileNavBackdrop = document.getElementById("mobile-nav-backdrop");
   var roleTabs = document.querySelectorAll(".role-tab, .hero-tab");
   var rolePanel = document.getElementById("role-panel");
   var roleTitle = document.getElementById("role-title");
@@ -470,6 +485,8 @@
   var roleCond = document.getElementById("role-cond");
   var copyButtons = document.querySelectorAll(".copy-btn[data-copy-target]");
   var copyTimers = {};
+  var desktopNavQuery = window.matchMedia ? window.matchMedia("(min-width: 961px)") : null;
+  var noticeDismissed = false;
 
   var ua = (navigator.platform || "") + " " + (navigator.userAgent || "");
   var detectedOs = /Android/i.test(ua) ? "android" : (/Win/i.test(ua) ? "windows" : "macos");
@@ -477,13 +494,48 @@
 
   function resolveLocale() {
     var loc = root.dataset.locale || "en";
-    if (loc === "zh") return "zh-CN";
-    if (loc === "zh-CN" || loc === "en" || LOCALE_NOTICES[loc]) return loc;
+    if (loc === "zh" || loc === "zh-Hans" || loc === "zh-CN") return "zh-CN";
     return "en";
   }
 
   function resolveLang() {
     return resolveLocale() === "zh-CN" ? "zh" : "en";
+  }
+
+  function resolveNoticeLocale() {
+    var loc = root.dataset.noticeLocale || "";
+    if (loc === "zh-Hant") loc = "zh-TW";
+    return LOCALE_NOTICES[loc] ? loc : null;
+  }
+
+  function isMobileMenuOpen() {
+    return Boolean(mobileNavDrawer && !mobileNavDrawer.hidden);
+  }
+
+  function syncMobileMenuLabel() {
+    if (!mobileMenuToggle) return;
+    var dict = COPY[resolveLang()] || COPY.en;
+    mobileMenuToggle.setAttribute("aria-label", isMobileMenuOpen() ? dict.mobileMenuCloseAria : dict.mobileMenuOpenAria);
+  }
+
+  function syncMobileDrawerPosition() {
+    if (!siteHeader || !mobileNavDrawer) return;
+    var top = Math.max(0, Math.round(siteHeader.getBoundingClientRect().bottom));
+    mobileNavDrawer.style.top = top + "px";
+  }
+
+  function setMobileMenuOpen(open, restoreFocus) {
+    if (!mobileMenuToggle || !mobileNavDrawer || !mobileNavBackdrop) return;
+    if (open) {
+      syncMobileDrawerPosition();
+    }
+    mobileNavDrawer.hidden = !open;
+    mobileNavBackdrop.hidden = !open;
+    mobileMenuToggle.setAttribute("aria-expanded", open ? "true" : "false");
+    syncMobileMenuLabel();
+    if (!open && restoreFocus) {
+      mobileMenuToggle.focus();
+    }
   }
 
   function resolveTheme() {
@@ -513,14 +565,21 @@
 
   function syncLocaleNotice() {
     if (!localeNotice || !localeNoticeText || !localeNoticeLink) return;
-    var info = LOCALE_NOTICES[resolveLocale()];
-    if (!info) {
+    var noticeLocale = resolveNoticeLocale();
+    var info = noticeLocale ? LOCALE_NOTICES[noticeLocale] : null;
+    if (!info || noticeDismissed) {
       localeNotice.hidden = true;
+      localeNoticeText.removeAttribute("lang");
+      localeNoticeLink.removeAttribute("lang");
       return;
     }
+    var dict = COPY[resolveLang()] || COPY.en;
     localeNoticeText.textContent = info.text;
+    localeNoticeText.setAttribute("lang", noticeLocale);
     localeNoticeLink.textContent = info.linkLabel;
+    localeNoticeLink.setAttribute("lang", noticeLocale);
     localeNoticeLink.setAttribute("href", info.href);
+    if (localeNoticeDismiss) localeNoticeDismiss.setAttribute("aria-label", dict.noticeDismissAria);
     localeNotice.hidden = false;
   }
 
@@ -553,6 +612,9 @@
   function applyCopy() {
     var locale = resolveLocale();
     var dict = COPY[resolveLang()] || COPY.en;
+    root.dataset.locale = locale;
+    root.dataset.lang = locale === "zh-CN" ? "zh" : "en";
+    root.lang = locale;
     document.title = dict.pageTitle;
     var metaDesc = document.querySelector('meta[name="description"]');
     if (metaDesc) metaDesc.setAttribute("content", dict.pageDescription);
@@ -572,6 +634,7 @@
       }
     }
 
+    syncMobileMenuLabel();
     syncRolePanel();
     syncLocaleNotice();
   }
@@ -603,14 +666,59 @@
 
   if (langSelect) {
     langSelect.addEventListener("change", function () {
-      var next = langSelect.value || "en";
+      var next = langSelect.value === "zh-CN" ? "zh-CN" : "en";
+      noticeDismissed = false;
       root.dataset.locale = next;
       root.dataset.lang = next === "zh-CN" ? "zh" : "en";
       root.lang = next;
+      delete root.dataset.noticeLocale;
       try {
         localStorage.setItem("vela-lang", next);
       } catch (e) {}
       applyCopy();
+    });
+  }
+
+  if (localeNoticeDismiss && localeNotice) {
+    localeNoticeDismiss.addEventListener("click", function () {
+      noticeDismissed = true;
+      localeNotice.hidden = true;
+      if (localeNoticeText) localeNoticeText.removeAttribute("lang");
+      if (localeNoticeLink) localeNoticeLink.removeAttribute("lang");
+    });
+  }
+
+  if (mobileMenuToggle && mobileNavDrawer && mobileNavBackdrop) {
+    mobileMenuToggle.addEventListener("click", function () {
+      setMobileMenuOpen(!isMobileMenuOpen(), false);
+    });
+
+    mobileNavBackdrop.addEventListener("click", function () {
+      setMobileMenuOpen(false, true);
+    });
+
+    var drawerLinks = mobileNavDrawer.querySelectorAll("a");
+    for (var d = 0; d < drawerLinks.length; d++) {
+      drawerLinks[d].addEventListener("click", function () {
+        setMobileMenuOpen(false, false);
+      });
+    }
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && isMobileMenuOpen()) {
+        ev.preventDefault();
+        setMobileMenuOpen(false, true);
+      }
+    });
+
+    window.addEventListener("resize", function () {
+      if (isMobileMenuOpen()) {
+        if (desktopNavQuery && desktopNavQuery.matches) {
+          setMobileMenuOpen(false, false);
+        } else {
+          syncMobileDrawerPosition();
+        }
+      }
     });
   }
 
