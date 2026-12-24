@@ -798,7 +798,7 @@ impl WindowManager {
     pub fn pull_window(&self, window_id: u32, target_monitor: (i32, i32, i32, i32)) {
         #[cfg(windows)]
         {
-            let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only();
+            let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only_result();
             let displays = windows_impl::enumerate_display_placement_bounds_win32();
             if let Some((orig, was_iconic)) = windows_impl::snapshot_window_rect_win32(window_id) {
                 let origin_display_id = resolve_display_id_for_rect(orig, &displays);
@@ -1841,7 +1841,7 @@ mod windows_impl {
     /// process subject to Windows `ForegroundLockTimeout` (attaching thread input to the current
     /// foreground thread for the duration of the raise, and always detaching).
     fn bring_window_to_front_win32(hwnd: HWND) {
-        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only();
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only_result();
         if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
             return;
         }
@@ -1877,7 +1877,7 @@ mod windows_impl {
     }
 
     pub fn snapshot_window_rect_win32(window_id: u32) -> Option<(SavedWindowRect, bool)> {
-        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only();
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only_result();
         let hwnd = HWND(window_id as usize as *mut c_void);
         if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
             return None;
@@ -1919,7 +1919,7 @@ mod windows_impl {
         was_iconic: bool,
         was_maximized: bool,
     ) {
-        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only();
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only_result();
         let hwnd = HWND(window_id as usize as *mut c_void);
         if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
             return;
@@ -1947,7 +1947,7 @@ mod windows_impl {
     }
 
     pub fn restore_window_rect(window_id: u32, rect: SavedWindowRect) {
-        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only();
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only_result();
         let hwnd = HWND(window_id as usize as *mut c_void);
         if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
             return;
