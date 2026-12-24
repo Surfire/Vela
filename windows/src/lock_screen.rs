@@ -8,13 +8,21 @@ use crate::keymap::mac_modifiers;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vela_protocol::DesktopStateKind;
 
 /// Default background poll interval for `LockStateMonitor` (low CPU, zero GPU/hot-path cost).
 pub const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(350);
+
+/// Fast burst poll interval while `DesktopState::Transitioning` or immediately after an OS
+/// `WM_WTSSESSION_CHANGE` (`WTS_SESSION_UNLOCK` / `WTS_SESSION_LOCK`) wake signal.
+pub const LOCK_TRANSITION_POLL_INTERVAL: Duration = Duration::from_millis(40);
+
+/// Duration after an explicit [`LockStateMonitor::wake_now`] signal during which the monitor
+/// polls at [`LOCK_TRANSITION_POLL_INTERVAL`] if the desktop has not yet settled to `Interactive`.
+pub const LOCK_WAKE_BURST_WINDOW: Duration = Duration::from_millis(600);
 
 /// Hard ceiling (`1,500ms`) for any transient `DesktopState::Transitioning` ambiguity before
 /// deterministically promoting to `PreLogon`, `Locked`, or `Interactive` (zero infinite deadlock).
@@ -1286,10 +1294,19 @@ pub fn trigger_secure_attention_sequence() -> anyhow::Result<()> {
     }
 }
 
+#[derive(Debug, Default)]
+struct LockMonitorWakeState {
+    wake_seq: u64,
+    burst_until: Option<Instant>,
+    stopped: bool,
+}
+
 /// Lightweight background poller (350ms default interval, zero GPU/hot-path cost) that invokes
-/// a callback strictly when `LockStateSnapshot` transitions.
+/// a callback strictly when `LockStateSnapshot` transitions, and supports sub-millisecond
+/// event-driven wakeups via [`LockStateMonitor::wake_now`] (e.g. on `WTS_SESSION_UNLOCK`).
 pub struct LockStateMonitor {
     running: Arc<AtomicBool>,
+    wake: Arc<(Mutex<LockMonitorWakeState>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -1328,12 +1345,16 @@ impl LockStateMonitor {
     {
         let running = Arc::new(AtomicBool::new(true));
         let flag = Arc::clone(&running);
-        let sleep_slice = Duration::from_millis(50).min(interval.max(Duration::from_millis(1)));
+        let wake = Arc::new((Mutex::new(LockMonitorWakeState::default()), Condvar::new()));
+        let wake_bg = Arc::clone(&wake);
+        let fast_interval =
+            LOCK_TRANSITION_POLL_INTERVAL.min(interval.max(Duration::from_millis(1)));
 
         let handle = thread::Builder::new()
             .name("vela-lock-monitor".to_string())
             .spawn(move || {
                 let mut tracker = LockStateTracker::new();
+                let mut last_wake_seq = 0u64;
                 while flag.load(Ordering::Relaxed) {
                     let (snapshot, has_user) = probe();
                     let observed = snapshot.effective_state();
@@ -1350,17 +1371,52 @@ impl LockStateMonitor {
                         );
                         on_change(changed);
                     }
-                    let mut waited = Duration::ZERO;
-                    while waited < interval && flag.load(Ordering::Relaxed) {
-                        let step = (interval - waited).min(sleep_slice);
-                        thread::sleep(step);
-                        waited += step;
+                    let (lock, cvar) = &*wake_bg;
+                    let Ok(st) = lock.lock() else {
+                        break;
+                    };
+                    if st.stopped || !flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if st.wake_seq != last_wake_seq {
+                        last_wake_seq = st.wake_seq;
+                        continue;
+                    }
+                    let in_burst = st.burst_until.is_some_and(|until| Instant::now() < until)
+                        && !observed.is_interactive();
+                    let wait_dur = if observed == DesktopState::Transitioning || in_burst {
+                        fast_interval
+                    } else {
+                        interval
+                    };
+                    let (guard, _) = match cvar.wait_timeout(st, wait_dur) {
+                        Ok(res) => res,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if guard.wake_seq != last_wake_seq {
+                        last_wake_seq = guard.wake_seq;
                     }
                 }
             })
             .ok();
 
-        Self { running, handle }
+        Self {
+            running,
+            wake,
+            handle,
+        }
+    }
+
+    /// Immediately wakes the background monitor thread to probe OS lock state without waiting
+    /// for the next `LOCK_POLL_INTERVAL` tick, and arms a short burst poll window (`600ms` at
+    /// `40ms` cadence) in case Windows is still mid-transition between `Winlogon` and `Default`.
+    pub fn wake_now(&self) {
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut st) = lock.lock() {
+            st.wake_seq = st.wake_seq.wrapping_add(1);
+            st.burst_until = Some(Instant::now() + LOCK_WAKE_BURST_WINDOW);
+            cvar.notify_all();
+        }
     }
 
     /// Returns `true` while the background monitor thread is active.
@@ -1371,6 +1427,11 @@ impl LockStateMonitor {
     /// Stops the background monitor thread and waits for it to exit cleanly.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut st) = lock.lock() {
+            st.stopped = true;
+            cvar.notify_all();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -2762,6 +2823,64 @@ mod tests {
         assert_eq!(
             coord.required_input_policy_at(t0 + Duration::from_millis(2250)),
             Some(DesktopSwitchPolicy::WinlogonOnly)
+        );
+    }
+
+    #[test]
+    fn lock_state_monitor_wake_now_detects_unlock_immediately_without_full_poll_wait() {
+        use std::sync::mpsc;
+
+        let locked_flag = Arc::new(AtomicBool::new(true));
+        let probe_flag = Arc::clone(&locked_flag);
+        let (tx, rx) = mpsc::channel::<LockStateSnapshot>();
+
+        // Use a long 2s poll interval so a blind sleep would take ~2000ms to notice unlock.
+        let mut monitor = LockStateMonitor::start_with_probe(
+            Duration::from_secs(2),
+            move || {
+                if probe_flag.load(Ordering::SeqCst) {
+                    LockStateSnapshot {
+                        locked: true,
+                        state: DesktopState::Locked,
+                        desktop_name: "Winlogon".into(),
+                        service_unlock_available: true,
+                        ..LockStateSnapshot::default()
+                    }
+                } else {
+                    LockStateSnapshot::default()
+                }
+            },
+            move |snap| {
+                let _ = tx.send(snap);
+            },
+        );
+
+        let initial = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("initial locked snapshot");
+        assert_eq!(initial.effective_state(), DesktopState::Locked);
+
+        // Simulate WTS_SESSION_UNLOCK + wake_now(): transition MUST arrive well under 250ms.
+        let unlock_start = Instant::now();
+        locked_flag.store(false, Ordering::SeqCst);
+        monitor.wake_now();
+
+        let unlocked = rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("wake_now must trigger immediate unlock probe without waiting 2s");
+        assert_eq!(unlocked.effective_state(), DesktopState::Interactive);
+        assert!(
+            unlock_start.elapsed() < Duration::from_millis(250),
+            "expected sub-250ms unlock detection, got {:?}",
+            unlock_start.elapsed()
+        );
+
+        let stop_start = Instant::now();
+        monitor.stop();
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(150),
+            "Condvar stop should join promptly, got {:?}",
+            stop_start.elapsed()
         );
     }
 }

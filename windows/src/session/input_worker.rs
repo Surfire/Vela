@@ -174,6 +174,21 @@ impl SessionInputState {
         self.unlock_canceller.end_session();
     }
 
+    /// Returns `true` when the Winlogon lock curtain has not been recently woken within
+    /// [`LOCK_WAKE_COOLDOWN_MS`] and should be dismissed before typing credentials.
+    pub(crate) fn should_wake_lock_curtain_now(&self) -> bool {
+        let now_ms = elapsed_ms(self.session_start).max(1);
+        let prev_wake = self.last_lock_wake_ms.load(Ordering::Relaxed);
+        should_wake_lock_curtain(prev_wake, now_ms)
+    }
+
+    /// Clears the lock-curtain wake cooldown on desktop state transitions (entering `Locked` /
+    /// `PreLogon` or `Interactive`) so a quick re-lock within [`LOCK_WAKE_COOLDOWN_MS`] (`3.5s`)
+    /// never skips waking the new lock curtain.
+    pub(crate) fn reset_lock_wake_cooldown(&self) {
+        self.last_lock_wake_ms.store(0, Ordering::Relaxed);
+    }
+
     /// Launches a dedicated short-lived `"vela-win-unlock"` OS thread to type `secret` onto
     /// `"Winlogon"` (`PreLogon | Locked`) with zeroizing memory hygiene and instant cancellation
     /// on desktop transition or session teardown. Never logs `secret`.
@@ -1591,5 +1606,28 @@ mod tests {
         drop(client2);
         task2.abort();
         let _ = task2.await;
+    }
+
+    #[test]
+    fn reset_lock_wake_cooldown_forces_curtain_wake_on_quick_relock() {
+        let state = SessionInputState::new(Instant::now());
+        assert!(
+            state.should_wake_lock_curtain_now(),
+            "fresh session must wake lock curtain"
+        );
+        // Simulate recent SAS/unlock attempt stamping last_lock_wake_ms within 3.5s cooldown.
+        let now_ms = elapsed_ms(state.session_start).max(1);
+        state.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
+        assert!(
+            !state.should_wake_lock_curtain_now(),
+            "second attempt within 3.5s on the same lock screen skips redundant curtain wake"
+        );
+
+        // Desktop transitions (unlock -> quick re-lock within 3.5s) call reset_lock_wake_cooldown().
+        state.reset_lock_wake_cooldown();
+        assert!(
+            state.should_wake_lock_curtain_now(),
+            "after desktop transition reset, new lock screen must wake curtain immediately"
+        );
     }
 }

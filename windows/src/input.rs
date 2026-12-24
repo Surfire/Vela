@@ -2469,6 +2469,21 @@ pub enum UnlockInjectionOp {
     TapReturn,
 }
 
+/// Minimum settle wait after `SendSAS` + `Space` before polling credential UI readiness.
+pub const WINLOGON_WAKE_MIN_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
+/// Upper bound for waiting on the Winlogon lock curtain animation (down from 700ms blind sleep).
+pub const WINLOGON_WAKE_MAX_SLEEP: std::time::Duration = std::time::Duration::from_millis(350);
+/// Polling slice used during interruptible Winlogon unlock sleeps & readiness checks.
+pub const WINLOGON_WAKE_POLL_SLICE: std::time::Duration = std::time::Duration::from_millis(15);
+/// Inter-step delay between `CtrlDown`, `A`, `CtrlUp`, and `Backspace` (safe Win32 queue floor).
+pub const WINLOGON_CLEAR_STEP_SLEEP: std::time::Duration = std::time::Duration::from_millis(10);
+/// Post-clear settle before typing credential characters.
+pub const WINLOGON_POST_CLEAR_SLEEP: std::time::Duration = std::time::Duration::from_millis(30);
+/// Inter-character delay while typing credentials on Winlogon (down from 22ms).
+pub const WINLOGON_CHAR_SLEEP: std::time::Duration = std::time::Duration::from_millis(8);
+/// Pre-Return settle after typing the last credential character (down from 100ms).
+pub const WINLOGON_PRE_ENTER_SLEEP: std::time::Duration = std::time::Duration::from_millis(40);
+
 fn unlock_sleep_interruptible<V>(
     total: std::time::Duration,
     cancel: &std::sync::atomic::AtomicBool,
@@ -2478,15 +2493,16 @@ where
     V: FnMut() -> bool,
 {
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    let slice = Duration::from_millis(15);
     let start = Instant::now();
     while start.elapsed() < total {
         if cancel.load(Ordering::Acquire) || !verify_winlogon_desktop() {
             return false;
         }
-        let remain = total.saturating_sub(start.elapsed()).min(slice);
+        let remain = total
+            .saturating_sub(start.elapsed())
+            .min(WINLOGON_WAKE_POLL_SLICE);
         if !remain.is_zero() {
             std::thread::sleep(remain);
         }
@@ -2494,29 +2510,81 @@ where
     !cancel.load(Ordering::Acquire) && verify_winlogon_desktop()
 }
 
-/// Pure-Rust cancellable and desktop-verified Winlogon unlock driver used by Win32
-/// `dispatch_winlogon_unlock_text_win32` and host regression tests.
+/// Interruptible bounded wait after `TriggerSas` + `TapSpace`: enforces a short `min_settle`
+/// floor, then exits early as soon as `is_credential_ui_ready()` returns `true` (or at
+/// `max_wait`), verifying `!cancel && verify_winlogon_desktop()` on every slice.
+fn unlock_wake_wait_until_ready<V, R>(
+    min_settle: std::time::Duration,
+    max_wait: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    verify_winlogon_desktop: &mut V,
+    is_credential_ui_ready: &mut R,
+) -> bool
+where
+    V: FnMut() -> bool,
+    R: FnMut() -> bool,
+{
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let effective_min = min_settle.min(max_wait);
+    if !unlock_sleep_interruptible(effective_min, cancel, verify_winlogon_desktop) {
+        return false;
+    }
+    if max_wait <= effective_min {
+        return true;
+    }
+    let start = Instant::now();
+    let extra_budget = max_wait.saturating_sub(effective_min);
+    while start.elapsed() < extra_budget {
+        if cancel.load(Ordering::Acquire) || !verify_winlogon_desktop() {
+            return false;
+        }
+        if is_credential_ui_ready() {
+            return !cancel.load(Ordering::Acquire) && verify_winlogon_desktop();
+        }
+        let remain = extra_budget
+            .saturating_sub(start.elapsed())
+            .min(WINLOGON_WAKE_POLL_SLICE);
+        if !remain.is_zero() {
+            std::thread::sleep(remain);
+        }
+    }
+    !cancel.load(Ordering::Acquire) && verify_winlogon_desktop()
+}
+
+/// Pure-Rust cancellable and desktop-verified Winlogon unlock driver with live credential-UI
+/// readiness detection.
 ///
 /// Verifies `!cancel.load(Ordering::Acquire) && verify_winlogon_desktop()` immediately before
 /// EVERY operation (`SendSAS`, `Space`, `Ctrl+A`, `Backspace`, every password character, and
 /// `Return`) and during every sleep slice, aborting immediately with zero leakage onto `Default`.
+///
+/// When `wake_curtain_first` is `true`:
+/// - If `is_credential_ui_ready()` is ALREADY `true` on entry, skips redundant `TriggerSas` +
+///   `TapSpace` + curtain animation wait completely.
+/// - Otherwise emits `TriggerSas` + `TapSpace` and waits up to `wake_sleep`, exiting early once
+///   `is_credential_ui_ready()` becomes `true` after `min_wake_settle`.
 #[allow(clippy::too_many_arguments)]
-pub fn run_winlogon_unlock_sequence<V, K, E>(
+pub fn run_winlogon_unlock_sequence_with_readiness<V, R, K, E>(
     text: &str,
     wake_curtain_first: bool,
     press_enter: bool,
     cancel: &std::sync::atomic::AtomicBool,
+    min_wake_settle: std::time::Duration,
     wake_sleep: std::time::Duration,
     clear_step_sleep: std::time::Duration,
     post_clear_sleep: std::time::Duration,
     char_sleep: std::time::Duration,
     pre_enter_sleep: std::time::Duration,
     mut verify_winlogon_desktop: V,
+    mut is_credential_ui_ready: R,
     mut vk_scan_ex: K,
     mut emit: E,
 ) -> bool
 where
     V: FnMut() -> bool,
+    R: FnMut() -> bool,
     K: FnMut(u16) -> i16,
     E: FnMut(UnlockInjectionOp),
 {
@@ -2528,13 +2596,19 @@ where
         return false;
     }
 
-    if wake_curtain_first {
+    if wake_curtain_first && !is_credential_ui_ready() {
         emit(UnlockInjectionOp::TriggerSas);
         if !check(&mut verify_winlogon_desktop) {
             return false;
         }
         emit(UnlockInjectionOp::TapSpace);
-        if !unlock_sleep_interruptible(wake_sleep, cancel, &mut verify_winlogon_desktop) {
+        if !unlock_wake_wait_until_ready(
+            min_wake_settle,
+            wake_sleep,
+            cancel,
+            &mut verify_winlogon_desktop,
+            &mut is_credential_ui_ready,
+        ) {
             return false;
         }
     }
@@ -2598,6 +2672,46 @@ where
     }
 
     true
+}
+
+/// Pure-Rust cancellable and desktop-verified Winlogon unlock driver (fixed wake-wait variant
+/// delegating to [`run_winlogon_unlock_sequence_with_readiness`]).
+#[allow(clippy::too_many_arguments)]
+pub fn run_winlogon_unlock_sequence<V, K, E>(
+    text: &str,
+    wake_curtain_first: bool,
+    press_enter: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    wake_sleep: std::time::Duration,
+    clear_step_sleep: std::time::Duration,
+    post_clear_sleep: std::time::Duration,
+    char_sleep: std::time::Duration,
+    pre_enter_sleep: std::time::Duration,
+    verify_winlogon_desktop: V,
+    vk_scan_ex: K,
+    emit: E,
+) -> bool
+where
+    V: FnMut() -> bool,
+    K: FnMut(u16) -> i16,
+    E: FnMut(UnlockInjectionOp),
+{
+    run_winlogon_unlock_sequence_with_readiness(
+        text,
+        wake_curtain_first,
+        press_enter,
+        cancel,
+        wake_sleep,
+        wake_sleep,
+        clear_step_sleep,
+        post_clear_sleep,
+        char_sleep,
+        pre_enter_sleep,
+        verify_winlogon_desktop,
+        || false,
+        vk_scan_ex,
+        emit,
+    )
 }
 
 /// Cancellable Winlogon unlock typing bound to session liveness & lock state via `cancel`.
@@ -3338,12 +3452,14 @@ mod windows_impl {
         DesktopAttachCache, HeldPointerStateTracker, KeyAction, KeyboardStateTracker,
         PlannedMouseMove, PointerDeltaMode, PointerReleaseAction, RelativeMouseAccumulator,
         TerminalPasteShortcut, TextCommitPlan, UnlockCharPlan, UnlockInjectionOp,
-        VirtualCursorState, encode_unicode_units, is_cursor_clipped_to_foreground_window,
+        VirtualCursorState, WINLOGON_CHAR_SLEEP, WINLOGON_CLEAR_STEP_SLEEP,
+        WINLOGON_POST_CLEAR_SLEEP, WINLOGON_PRE_ENTER_SLEEP, WINLOGON_WAKE_MAX_SLEEP,
+        WINLOGON_WAKE_MIN_SETTLE, encode_unicode_units, is_cursor_clipped_to_foreground_window,
         map_norm_to_virtual_desktop, map_screen_px_to_virtual_desktop, map_stylus_to_pen_params,
         map_stylus_to_pen_params_with_geometry, norm_to_abs_f64,
         plan_pointer_delta_dispatch_with_mode, plan_text_commit,
         plan_use_current_pos_button_anchor, record_send_input_uipi_drop,
-        run_winlogon_unlock_sequence, should_restore_clipboard_seq,
+        run_winlogon_unlock_sequence_with_readiness, should_restore_clipboard_seq,
     };
     use crate::keymap::{TranslatedKeyChord, is_extended_vk, vk};
     use crate::lock_screen::DesktopSwitchPolicy;
@@ -3386,10 +3502,11 @@ mod windows_impl {
         POINTER_INFO, POINTER_PEN_INFO,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-        GetWindowThreadProcessId, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED,
-        PEN_FLAG_NONE, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
+        GUITHREADINFO, GetClipCursor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+        GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, PEN_FLAG_BARREL,
+        PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE, PEN_MASK_TILT_X,
+        PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SetCursorPos,
     };
     use windows_core::{PCWSTR, PWSTR};
 
@@ -3896,23 +4013,45 @@ mod windows_impl {
         true
     }
 
+    /// Returns `true` when the active Winlogon foreground thread already hosts a live text caret
+    /// (indicating the credential input box is open and ready for typing without curtain wait).
+    fn is_winlogon_credential_caret_ready() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return false;
+            }
+            let tid = GetWindowThreadProcessId(fg, None);
+            if tid == 0 {
+                return false;
+            }
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            GetGUIThreadInfo(tid, &mut info).is_ok() && !info.hwndCaret.0.is_null()
+        }
+    }
+
     pub fn dispatch_winlogon_unlock_text_win32(
         text: &str,
         wake_curtain_first: bool,
         press_enter: bool,
         cancel: &AtomicBool,
     ) -> bool {
-        run_winlogon_unlock_sequence(
+        run_winlogon_unlock_sequence_with_readiness(
             text,
             wake_curtain_first,
             press_enter,
             cancel,
-            Duration::from_millis(700),
-            Duration::from_millis(25),
-            Duration::from_millis(80),
-            Duration::from_millis(22),
-            Duration::from_millis(100),
+            WINLOGON_WAKE_MIN_SETTLE,
+            WINLOGON_WAKE_MAX_SLEEP,
+            WINLOGON_CLEAR_STEP_SLEEP,
+            WINLOGON_POST_CLEAR_SLEEP,
+            WINLOGON_CHAR_SLEEP,
+            WINLOGON_PRE_ENTER_SLEEP,
             crate::lock_screen::switch_current_thread_to_winlogon_desktop_only,
+            is_winlogon_credential_caret_ready,
             |ch_u16| {
                 let hkl = resolve_foreground_keyboard_layout();
                 unsafe { VkKeyScanExW(ch_u16, hkl) }
@@ -5073,6 +5212,136 @@ mod tests {
             .collect();
         assert_eq!(typed_chars, vec!['A']);
         assert!(!emitted2.contains(&UnlockInjectionOp::TapReturn));
+    }
+
+    #[test]
+    fn winlogon_unlock_readiness_skips_curtain_when_ready_and_exits_early_preserving_safety() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // 0. Guard timing constants against accidental regression back to 955ms+ fixed sleeps.
+        let worst_case_fixed_ms = WINLOGON_WAKE_MAX_SLEEP.as_millis()
+            + WINLOGON_CLEAR_STEP_SLEEP.as_millis() * 3
+            + WINLOGON_POST_CLEAR_SLEEP.as_millis()
+            + WINLOGON_PRE_ENTER_SLEEP.as_millis();
+        assert!(
+            worst_case_fixed_ms <= 500,
+            "worst-case fixed unlock overhead must stay <= 500ms (was 955ms), got {worst_case_fixed_ms}ms"
+        );
+        assert!(
+            WINLOGON_CHAR_SLEEP <= Duration::from_millis(12),
+            "per-char unlock delay must stay <= 12ms (was 22ms), got {:?}",
+            WINLOGON_CHAR_SLEEP
+        );
+
+        // 1. Credential UI already ready (caret present): skips TriggerSas + TapSpace + wake wait!
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut emitted = Vec::new();
+        let t0 = Instant::now();
+        let ok = run_winlogon_unlock_sequence_with_readiness(
+            "1234",
+            true,
+            true,
+            &cancel,
+            Duration::from_millis(80),
+            Duration::from_millis(500),
+            Duration::from_millis(2),
+            Duration::from_millis(2),
+            Duration::from_millis(2),
+            Duration::from_millis(2),
+            || true,
+            || true,
+            |c| c as i16,
+            |op| emitted.push(op),
+        );
+        assert!(ok);
+        assert!(
+            t0.elapsed() < Duration::from_millis(120),
+            "already-ready unlock must not wait 500ms wake sleep (took {:?})",
+            t0.elapsed()
+        );
+        assert!(
+            !emitted.contains(&UnlockInjectionOp::TriggerSas)
+                && !emitted.contains(&UnlockInjectionOp::TapSpace),
+            "must skip TriggerSas & TapSpace when credential UI is already ready: {emitted:?}"
+        );
+        assert!(emitted.contains(&UnlockInjectionOp::CtrlDown));
+        assert!(emitted.contains(&UnlockInjectionOp::TapBackspace));
+        assert!(emitted.contains(&UnlockInjectionOp::TapReturn));
+
+        // 2. Curtain initially up, becomes ready shortly after min_settle -> exits early!
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_poll = Arc::clone(&ready);
+        let ready_trigger = Arc::clone(&ready);
+        let mut emitted2 = Vec::new();
+        let t1 = Instant::now();
+        let ok2 = run_winlogon_unlock_sequence_with_readiness(
+            "ab",
+            true,
+            true,
+            &cancel,
+            Duration::from_millis(30),
+            Duration::from_millis(500),
+            Duration::from_millis(2),
+            Duration::from_millis(2),
+            Duration::from_millis(2),
+            Duration::from_millis(2),
+            || true,
+            move || ready_poll.load(Ordering::Acquire),
+            |c| c as i16,
+            |op| {
+                if matches!(op, UnlockInjectionOp::TapSpace) {
+                    ready_trigger.store(true, Ordering::Release);
+                }
+                emitted2.push(op);
+            },
+        );
+        assert!(ok2);
+        assert!(emitted2.contains(&UnlockInjectionOp::TriggerSas));
+        assert!(emitted2.contains(&UnlockInjectionOp::TapSpace));
+        assert!(
+            t1.elapsed() < Duration::from_millis(200),
+            "wake readiness poll must exit early well before 500ms max (took {:?})",
+            t1.elapsed()
+        );
+
+        // 3. Desktop leaves Winlogon during wake readiness poll -> immediate abort, ZERO Default leak!
+        let on_winlogon = Arc::new(AtomicBool::new(true));
+        let on_wl_check = Arc::clone(&on_winlogon);
+        let on_wl_flip = Arc::clone(&on_winlogon);
+        let mut emitted3 = Vec::new();
+        let ok3 = run_winlogon_unlock_sequence_with_readiness(
+            "Secret!",
+            true,
+            true,
+            &cancel,
+            Duration::from_millis(20),
+            Duration::from_millis(300),
+            Duration::from_millis(2),
+            Duration::from_millis(2),
+            Duration::from_millis(2),
+            Duration::from_millis(2),
+            move || on_wl_check.load(Ordering::SeqCst),
+            move || {
+                on_wl_flip.store(false, Ordering::SeqCst);
+                true
+            },
+            |c| c as i16,
+            |op| emitted3.push(op),
+        );
+        assert!(!ok3);
+        assert!(
+            !emitted3.iter().any(|op| matches!(
+                op,
+                UnlockInjectionOp::CtrlDown
+                    | UnlockInjectionOp::TapA
+                    | UnlockInjectionOp::TapBackspace
+                    | UnlockInjectionOp::TypeChar { .. }
+                    | UnlockInjectionOp::TapReturn
+            )),
+            "must emit ZERO credentials after leaving Winlogon during readiness poll: {emitted3:?}"
+        );
     }
 
     #[test]
