@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -17,6 +18,25 @@ PACKAGE_MACOS_SH = REPO_ROOT / "scripts" / "package-macos-release.sh"
 
 
 class ReleaseWorkflowRegressionTests(unittest.TestCase):
+    def test_release_notes_use_the_published_build_for_v084(self) -> None:
+        renderer = REPO_ROOT / "scripts" / "render-release-notes.py"
+        common_args = ["--changelog", str(REPO_ROOT / "CHANGELOG.md"), "--tag", "v0.8.4", "--strict"]
+        for mode, options in (("body", ["--build", "46"]), ("summary", [])):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, "-B", str(renderer), mode, *common_args, *options],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                notes = result.stdout
+                self.assertIn("跨版本鼠标不跟手/回跳与四角死区", notes)
+                self.assertNotIn("build 45", notes)
+                if mode == "body":
+                    self.assertIn("Vela v0.8.4（build 46", notes)
+                    self.assertIn("Screen & System Audio Recording", notes)
+                    self.assertLess(notes.index("Before upgrading on macOS"), notes.index("核心更新"))
+
     def test_release_yml_src_archive_uses_absolute_output_path(self) -> None:
         text = RELEASE_YML.read_text(encoding="utf-8")
         self.assertNotIn(
@@ -101,18 +121,20 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
             with tarfile.open(archive_path, "r:gz") as tf:
                 self.assertIn("Vela-v0.8.0/README.md", tf.getnames())
 
-    def test_release_yml_runs_perf_gate_sequentially(self) -> None:
-        text = RELEASE_YML.read_text(encoding="utf-8")
-        self.assertIn(
-            "cargo test --manifest-path core/Cargo.toml --locked --workspace "
-            "-- --skip wan_150ms_1pct_perf_gate --skip eu240_2pct_perf_gate --skip mobile_5g_60ms_spikes_perf_gate",
-            text,
-        )
-        self.assertIn(
-            "cargo test --manifest-path core/Cargo.toml --locked -p vela-transport "
-            "--test rtc_quic_e2e_perf_gate -- --test-threads=1",
-            text,
-        )
+    def test_ci_and_release_run_perf_gate_sequentially(self) -> None:
+        for workflow in (RELEASE_YML, RELEASE_YML.with_name("ci.yml")):
+            with self.subTest(workflow=workflow.name):
+                text = workflow.read_text(encoding="utf-8")
+                self.assertIn(
+                    "cargo test --manifest-path core/Cargo.toml --locked --workspace "
+                    "-- --skip wan_150ms_1pct_perf_gate --skip eu240_2pct_perf_gate --skip mobile_5g_60ms_spikes_perf_gate",
+                    text,
+                )
+                self.assertIn(
+                    "cargo test --manifest-path core/Cargo.toml --locked -p vela-transport "
+                    "--test rtc_quic_e2e_perf_gate -- --test-threads=1",
+                    text,
+                )
 
     def test_package_macos_script_syntax_and_hdiutil_retry(self) -> None:
         proc = subprocess.run(

@@ -48,11 +48,18 @@
             <span class="nav-title" data-zh="控制其他电脑" data-en="Remote Viewer">控制其他电脑</span>
             <span id="nav-viewer-badge" class="nav-update-badge" hidden>0</span>
           </span>
-          <span class="nav-sub" data-zh="直连 Windows / Mac 桌面" data-en="Control Windows & Mac">直连 Windows / Mac 桌面</span>
+          <span class="nav-sub" data-zh="直连 Windows / Mac 桌面" data-en="Control Windows &amp; Mac">直连 Windows / Mac 桌面</span>
+        </button>
+        <button class="nav-item" data-tab="drivers" type="button">
+          <span class="nav-title-row">
+            <span class="nav-title" data-zh="驱动与健康" data-en="Drivers &amp; Health">驱动与健康</span>
+            <span id="nav-drivers-badge" class="nav-update-badge is-warn" hidden data-zh="注意" data-en="Alert">注意</span>
+          </span>
+          <span class="nav-sub" data-zh="USB、虚拟副屏与手柄" data-en="USB, virtual display &amp; gamepad">USB、虚拟副屏与手柄</span>
         </button>
         <button class="nav-item" data-tab="settings" type="button">
           <span class="nav-title" data-zh="偏好设置" data-en="Settings">偏好设置</span>
-          <span class="nav-sub" data-zh="自启动、剪贴板与中继" data-en="Startup, clipboard & relay">自启动、剪贴板与中继</span>
+          <span class="nav-sub" data-zh="自启动、剪贴板与授权" data-en="Startup, clipboard &amp; authorization">自启动、剪贴板与授权</span>
         </button>
         <button class="nav-item" data-tab="about" type="button">
           <span class="nav-title-row">
@@ -106,6 +113,7 @@
               <button id="btn-disconnect-session" class="btn primary" type="button" data-zh="停止控制 · 断开当前连接" data-en="Stop Control · Disconnect">停止控制 · 断开当前连接</button>
               <button id="btn-return-windows" class="btn secondary" type="button" hidden data-zh="归还所有窗口" data-en="Return All Windows">归还所有窗口</button>
             </div>
+            <button id="btn-repair-service" class="btn primary" type="button" hidden data-zh="修复后台服务" data-en="Repair Background Service">修复后台服务</button>
           </div>
           <div id="live-telemetry-row" class="display-meta-row" hidden>
             <span id="tel-path-kind" class="badge subtle">—</span>
@@ -192,93 +200,15 @@
           </div>
         </details>
 
-        <!-- Unified Service & USB Transport Health Card -->
-        <article id="system-health-card" class="card pair-section" data-service-state="unknown" data-usb-state="no-device">
-          <div class="card-head">
-            <span class="card-title" data-zh="服务与 USB 传输健康" data-en="SERVICE &amp; USB HEALTH">服务与 USB 传输健康</span>
-            <div class="hero-badges">
-              <span id="service-health-badge" class="badge subtle" data-zh="检测中" data-en="Checking">检测中</span>
-              <span id="usb-health-badge" class="badge subtle" data-zh="未连接 USB" data-en="No USB Device">未连接 USB</span>
-            </div>
+        <!-- Compact System Readiness Summary Bar -->
+        <article id="readiness-summary-card" class="card pair-section readiness-bar" data-degraded="false">
+          <div class="readiness-pills">
+            <span id="readiness-warning-badge" class="badge amber" hidden data-zh="需要关注" data-en="Attention Needed">需要关注</span>
+            <span id="readiness-service-pill" class="badge subtle" data-zh="桌面模式" data-en="Desktop Mode">桌面模式</span>
+            <span id="readiness-display-pill" class="badge green">主显示器 1920 × 1080</span>
+            <span id="readiness-usb-pill" class="badge subtle" data-zh="未连接 USB" data-en="No USB Device">未连接 USB</span>
           </div>
-          <p id="service-health-hint" class="card-desc compact-desc" data-zh="正在核验后台服务状态与心跳…" data-en="Verifying background service status and heartbeat…">正在核验后台服务状态与心跳…</p>
-          <p id="usb-health-hint" class="card-desc compact-desc" data-zh="仅在 USB-C 桥接来源、Hello 握手与有效协议数据同时成立时才显示有线传输。" data-en="Wired streaming is reported only when bridge provenance, Hello handshake, and valid protocol data are all verified.">仅在 USB-C 桥接来源、Hello 握手与有效协议数据同时成立时才显示有线传输。</p>
-          <div class="inline-actions">
-            <button id="btn-refresh-usb" class="btn secondary" type="button" data-zh="重新检测 USB" data-en="Re-check USB">重新检测 USB</button>
-            <button id="btn-adb-guide" class="btn ghost" type="button" hidden data-zh="安装 Android Platform-Tools" data-en="Install Android Platform-Tools">安装 Android Platform-Tools</button>
-          </div>
-        </article>
-
-        <!-- Display Mode Clarity Card -->
-        <article id="vdd-health-card" class="card pair-section" data-vdd-state="unknown">
-          <div class="card-head">
-            <span class="card-title" data-zh="当前服务显示器" data-en="SERVING DISPLAY">当前服务显示器</span>
-            <div class="hero-badges">
-              <span id="vdd-health-state" class="badge subtle" data-zh="待检测" data-en="Pending Check">待检测</span>
-              <span id="vdd-badge" class="badge" data-zh="主显示器" data-en="Primary Display">主显示器</span>
-            </div>
-          </div>
-          <div class="display-summary">
-            <div id="display-name" class="display-name">Primary Display</div>
-            <div class="display-meta-row">
-              <span id="display-res" class="display-res">1920 × 1080 · 1×</span>
-              <span id="display-driver" class="badge subtle" data-zh="虚拟副屏驱动：未安装（可选）" data-en="Virtual Driver: Not Installed (Optional)">虚拟副屏驱动：未安装（可选）</span>
-            </div>
-          </div>
-          <p id="vdd-hint" class="card-desc" data-zh="当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。" data-en="Available now: ready to mirror and control your primary display without any extra driver. A virtual display driver is optional for an isolated phone/tablet canvas.">当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。</p>
-          <div id="vdd-remediation" class="vdd-remediation" hidden>
-            <span id="vdd-remediation-text"></span>
-          </div>
-          <div class="inline-actions">
-            <button id="btn-refresh-display" class="btn secondary" type="button" data-zh="重新检测显示器" data-en="Re-scan Displays">重新检测显示器</button>
-            <button id="btn-vdd-guide" class="btn ghost" type="button" data-zh="下载 MTT 虚拟副屏驱动（可选）" data-en="Get MTT Virtual Display Driver (Optional)">下载 MTT 虚拟副屏驱动（可选）</button>
-          </div>
-          <details id="vdd-evidence-disclosure" class="sub-disclosure vdd-evidence-disclosure" hidden>
-            <summary class="disclosure-summary compact">
-              <div class="disclosure-summary-left">
-                <span class="disclosure-chevron" aria-hidden="true"></span>
-                <span class="disclosure-title" data-zh="虚拟屏检测详情" data-en="Virtual Display Diagnostics">虚拟屏检测详情</span>
-              </div>
-              <code id="vdd-reason-code" class="kv-val">--</code>
-            </summary>
-            <div class="sub-disclosure-body">
-              <div id="vdd-evidence-list" class="vdd-evidence-list"></div>
-            </div>
-          </details>
-        </article>
-
-        <!-- Virtual Gamepad Driver (ViGEmBus) Card -->
-        <article class="card pair-section">
-          <div class="card-head">
-            <span class="card-title" data-zh="虚拟手柄驱动 (ViGEmBus)" data-en="VIRTUAL GAMEPAD DRIVER (VIGEMBUS)">虚拟手柄驱动 (ViGEmBus)</span>
-            <span id="vigem-badge" class="badge subtle" data-zh="未安装（可选）" data-en="Not Installed (Optional)">未安装（可选）</span>
-          </div>
-          <div class="display-meta-row">
-            <span id="vigem-active-pill" class="badge green" hidden>0 个虚拟手柄</span>
-          </div>
-          <p id="vigem-hint" class="card-desc" data-zh="未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。" data-en="ViGEmBus driver not detected (optional). Install ViGEmBus to emulate Xbox 360 / DualShock 4 controllers with rumble feedback from Android.">未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。</p>
-          <div class="inline-actions">
-            <button id="btn-refresh-vigem" class="btn secondary" type="button" data-zh="重新检测驱动" data-en="Re-check Driver">重新检测驱动</button>
-            <button id="btn-vigem-download" class="btn ghost" type="button" data-zh="下载驱动" data-en="Download Driver">下载驱动</button>
-          </div>
-        </article>
-
-        <!-- Action Safety Separation: Destructive Revoke-All Danger Zone -->
-        <article id="danger-zone-card" class="card danger-zone pair-section" hidden>
-          <div class="card-head">
-            <span class="card-title danger-title" data-zh="高风险操作 · 设备授权管理" data-en="DANGER ZONE · DEVICE AUTHORIZATION">高风险操作 · 设备授权管理</span>
-            <span id="kv-peer-count" class="badge subtle">0 台</span>
-          </div>
-          <div class="danger-zone-row">
-            <div class="danger-zone-copy">
-              <div class="row-title" data-zh="撤销全部已授权设备" data-en="Revoke All Authorized Devices">撤销全部已授权设备</div>
-              <p class="card-desc compact-desc" data-zh="此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。" data-en="Immediately disconnects any active session, clears all paired devices, and rotates the pairing code. All devices must pair again.">此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。</p>
-            </div>
-            <div class="inline-actions">
-              <button id="btn-revoke-cancel" class="btn ghost btn-xs" type="button" hidden data-zh="取消" data-en="Cancel">取消</button>
-              <button id="btn-revoke-all" class="btn danger" type="button" data-zh="撤销全部授权" data-en="Revoke All">撤销全部授权</button>
-            </div>
-          </div>
+          <button id="btn-open-drivers-health" class="btn ghost readiness-action" type="button" data-zh="打开驱动与健康 →" data-en="Open Drivers &amp; Health →">打开驱动与健康 →</button>
         </article>
       </section>
 
@@ -365,12 +295,92 @@
         </article>
       </section>
 
-      <!-- Panel 2: Settings -->
+      <!-- Panel 2: Drivers & Health -->
+      <section id="panel-drivers" class="panel" hidden>
+        <header class="section-header">
+          <div class="section-kicker" data-zh="服务健康与可选驱动" data-en="SYSTEM HEALTH &amp; OPTIONAL DRIVERS">服务健康与可选驱动</div>
+          <h1 data-zh="驱动与健康" data-en="Drivers &amp; Health">驱动与健康</h1>
+          <p data-zh="核验后台服务、USB 有线桥接、可选虚拟副屏驱动 (MTT VDD) 与虚拟手柄驱动 (ViGEmBus)。" data-en="Inspect background service status, USB wired transport, optional MTT Virtual Display Driver, and ViGEmBus gamepad driver.">核验后台服务、USB 有线桥接、可选虚拟副屏驱动 (MTT VDD) 与虚拟手柄驱动 (ViGEmBus)。</p>
+        </header>
+
+        <!-- Unified Service & USB Transport Health Card -->
+        <article id="system-health-card" class="card" data-service-state="unknown" data-usb-state="no-device">
+          <div class="card-head">
+            <span class="card-title" data-zh="服务与 USB 传输健康" data-en="SERVICE &amp; USB HEALTH">服务与 USB 传输健康</span>
+            <div class="hero-badges">
+              <span id="service-health-badge" class="badge subtle" data-zh="检测中" data-en="Checking">检测中</span>
+              <span id="usb-health-badge" class="badge subtle" data-zh="未连接 USB" data-en="No USB Device">未连接 USB</span>
+            </div>
+          </div>
+          <p id="service-health-hint" class="card-desc compact-desc" data-zh="正在核验后台服务状态与心跳…" data-en="Verifying background service status and heartbeat…">正在核验后台服务状态与心跳…</p>
+          <p id="usb-health-hint" class="card-desc compact-desc" data-zh="仅在 USB-C 桥接来源、Hello 握手与有效协议数据同时成立时才显示有线传输。" data-en="Wired streaming is reported only when bridge provenance, Hello handshake, and valid protocol data are all verified.">仅在 USB-C 桥接来源、Hello 握手与有效协议数据同时成立时才显示有线传输。</p>
+          <div class="inline-actions">
+            <button id="btn-refresh-usb" class="btn secondary" type="button" data-zh="重新检测 USB" data-en="Re-check USB">重新检测 USB</button>
+            <button id="btn-adb-guide" class="btn ghost" type="button" hidden data-zh="安装 Android Platform-Tools" data-en="Install Android Platform-Tools">安装 Android Platform-Tools</button>
+          </div>
+        </article>
+
+        <!-- Display Mode Clarity Card -->
+        <article id="vdd-health-card" class="card pair-section" data-vdd-state="unknown">
+          <div class="card-head">
+            <span class="card-title" data-zh="当前服务显示器" data-en="SERVING DISPLAY">当前服务显示器</span>
+            <div class="hero-badges">
+              <span id="vdd-health-state" class="badge subtle" data-zh="待检测" data-en="Pending Check">待检测</span>
+              <span id="vdd-badge" class="badge" data-zh="主显示器" data-en="Primary Display">主显示器</span>
+            </div>
+          </div>
+          <div class="display-summary">
+            <div id="display-name" class="display-name">Primary Display</div>
+            <div class="display-meta-row">
+              <span id="display-res" class="display-res">1920 × 1080 · 1×</span>
+              <span id="display-driver" class="badge subtle" data-zh="虚拟副屏驱动：未安装（可选）" data-en="Virtual Driver: Not Installed (Optional)">虚拟副屏驱动：未安装（可选）</span>
+            </div>
+          </div>
+          <p id="vdd-hint" class="card-desc" data-zh="当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。" data-en="Available now: ready to mirror and control your primary display without any extra driver. A virtual display driver is optional for an isolated phone/tablet canvas.">当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。</p>
+          <div id="vdd-remediation" class="vdd-remediation" hidden>
+            <span id="vdd-remediation-text"></span>
+          </div>
+          <div class="inline-actions">
+            <button id="btn-refresh-display" class="btn secondary" type="button" data-zh="重新检测显示器" data-en="Re-scan Displays">重新检测显示器</button>
+            <button id="btn-vdd-guide" class="btn ghost" type="button" data-zh="下载 MTT 虚拟副屏驱动（可选）" data-en="Get MTT Virtual Display Driver (Optional)">下载 MTT 虚拟副屏驱动（可选）</button>
+          </div>
+          <details id="vdd-evidence-disclosure" class="sub-disclosure vdd-evidence-disclosure" hidden>
+            <summary class="disclosure-summary compact">
+              <div class="disclosure-summary-left">
+                <span class="disclosure-chevron" aria-hidden="true"></span>
+                <span class="disclosure-title" data-zh="虚拟屏检测详情" data-en="Virtual Display Diagnostics">虚拟屏检测详情</span>
+              </div>
+              <code id="vdd-reason-code" class="kv-val">--</code>
+            </summary>
+            <div class="sub-disclosure-body">
+              <div id="vdd-evidence-list" class="vdd-evidence-list"></div>
+            </div>
+          </details>
+        </article>
+
+        <!-- Virtual Gamepad Driver (ViGEmBus) Card -->
+        <article id="vigem-driver-card" class="card pair-section">
+          <div class="card-head">
+            <span class="card-title" data-zh="虚拟手柄驱动 (ViGEmBus)" data-en="VIRTUAL GAMEPAD DRIVER (VIGEMBUS)">虚拟手柄驱动 (ViGEmBus)</span>
+            <span id="vigem-badge" class="badge subtle" data-zh="未安装（可选）" data-en="Not Installed (Optional)">未安装（可选）</span>
+          </div>
+          <div class="display-meta-row">
+            <span id="vigem-active-pill" class="badge green" hidden>0 个虚拟手柄</span>
+          </div>
+          <p id="vigem-hint" class="card-desc" data-zh="未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。" data-en="ViGEmBus driver not detected (optional). Install ViGEmBus to emulate Xbox 360 / DualShock 4 controllers with rumble feedback from Android.">未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。</p>
+          <div class="inline-actions">
+            <button id="btn-refresh-vigem" class="btn secondary" type="button" data-zh="重新检测驱动" data-en="Re-check Driver">重新检测驱动</button>
+            <button id="btn-vigem-download" class="btn ghost" type="button" data-zh="下载驱动" data-en="Download Driver">下载驱动</button>
+          </div>
+        </article>
+      </section>
+
+      <!-- Panel 3: Settings -->
       <section id="panel-settings" class="panel" hidden>
         <header class="section-header">
           <div class="section-kicker" data-zh="宿主机配置" data-en="HOST PREFERENCES">宿主机配置</div>
           <h1 data-zh="偏好设置" data-en="Preferences">偏好设置</h1>
-          <p data-zh="偏好设置会自动保存并在本机立即生效。" data-en="Preferences are saved automatically on this PC and applied immediately.">偏好设置会自动保存并在本机立即生效。</p>
+          <p data-zh="更改会自动保存到本机。" data-en="Changes are saved automatically on this PC.">更改会自动保存到本机。</p>
         </header>
 
         <article class="card settings-card">
@@ -424,15 +434,18 @@
 
           <div class="field-row">
             <label for="opt-relay" class="row-title" data-zh="自定义 Relay URL（可选，须 https://）" data-en="Custom Relay URL (Optional, https://)">自定义 Relay URL（可选，须 https://）</label>
-            <input id="opt-relay" type="url" class="text-input" placeholder="https://relay.example.com" />
+            <input id="opt-relay" type="url" class="text-input" placeholder="https://relay.example.com" aria-describedby="opt-relay-error" />
+            <div id="opt-relay-error" class="field-error" role="alert" hidden></div>
           </div>
 
           <div class="field-row split">
-            <div>
+            <div class="field-col">
               <label for="opt-port" class="row-title" data-zh="QUIC 监听端口" data-en="QUIC Listen Port">QUIC 监听端口</label>
-              <input id="opt-port" type="number" min="1024" max="65535" class="text-input short" value="47890" />
+              <input id="opt-port" type="number" min="1024" max="65535" class="text-input short" value="47890" aria-describedby="opt-port-error port-activation" />
+              <div id="port-activation" class="row-desc" hidden></div>
+              <div id="opt-port-error" class="field-error" role="alert" hidden></div>
             </div>
-            <div>
+            <div class="field-col">
               <label for="opt-lang" class="row-title" data-zh="界面语言" data-en="Interface Language">界面语言</label>
               <select id="opt-lang" class="text-input short">
                 <option value="zh-Hans">简体中文</option>
@@ -441,18 +454,33 @@
             </div>
           </div>
 
-          <div class="save-bar">
-            <button id="btn-save-config" class="btn primary" type="button" data-zh="保存设置" data-en="Save Settings">保存设置</button>
-          </div>
         </article>
 
-        <article class="card settings-card">
+        <article class="card settings-card pair-section">
           <div class="toggle-row">
             <div>
               <div class="row-title" data-zh="问题排查与诊断日志" data-en="Troubleshooting &amp; Diagnostics">问题排查与诊断日志</div>
               <div class="row-desc" data-zh="导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、配对码与密钥），方便反馈排查" data-en="Exports a redacted bundle with logs, display topology, and VDD status (IPs, tokens, and secrets are automatically stripped)">导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、配对码与密钥），方便反馈排查</div>
             </div>
             <button id="btn-export-diagnostics" class="btn secondary" type="button" data-zh="导出诊断日志" data-en="Export Diagnostics Log">导出诊断日志</button>
+          </div>
+        </article>
+
+        <!-- Action Safety Separation: Dedicated Device Authorization Card -->
+        <article id="danger-zone-card" class="card danger-zone pair-section" hidden>
+          <div class="card-head">
+            <span class="card-title danger-title" data-zh="高风险操作 · 设备授权管理" data-en="DANGER ZONE · DEVICE AUTHORIZATION">高风险操作 · 设备授权管理</span>
+            <span id="kv-peer-count" class="badge subtle">0 台</span>
+          </div>
+          <div class="danger-zone-row">
+            <div class="danger-zone-copy">
+              <div class="row-title" data-zh="撤销全部已授权设备" data-en="Revoke All Authorized Devices">撤销全部已授权设备</div>
+              <p class="card-desc compact-desc" data-zh="此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。" data-en="Immediately disconnects any active session, clears all paired devices, and rotates the pairing code. All devices must pair again.">此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。</p>
+            </div>
+            <div class="inline-actions">
+              <button id="btn-revoke-cancel" class="btn ghost btn-xs" type="button" hidden data-zh="取消" data-en="Cancel">取消</button>
+              <button id="btn-revoke-all" class="btn danger" type="button" data-zh="撤销全部授权" data-en="Revoke All">撤销全部授权</button>
+            </div>
           </div>
         </article>
       </section>
@@ -517,6 +545,10 @@
     </main>
   </div>
 
+  <div class="settings-status-row">
+    <span id="settings-save-status" class="settings-save-status" role="status" aria-live="polite" hidden></span>
+    <button id="btn-retry-settings" class="btn secondary" type="button" data-zh="重试" data-en="Retry" hidden>重试</button>
+  </div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="app.js"></script>
 </body>

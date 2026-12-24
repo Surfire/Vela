@@ -15,12 +15,21 @@ _HEADING_RE = re.compile(
 )
 
 
+# Older changelog summaries included the source-default build as a heading badge.
+# CI can raise the packaged build, so the release body uses its own build metadata.
+_SUMMARY_BUILD_BADGE_RE = re.compile(
+    r" ?(?:（build [0-9]+）|\(build [0-9]+\))(?=[：:]|\s*\*\*$)"
+    r"|[，,] *build [0-9]+(?=[）)]\s*\*\*$)",
+    re.IGNORECASE,
+)
+
+
 def normalize_version(tag_or_version: str) -> str:
     return tag_or_version.strip().lstrip("vV")
 
 
 def extract_changelog_section(changelog_text: str, tag_or_version: str) -> str | None:
-    """Return the exact markdown body under `## [<version>]` in CHANGELOG.md, or None if absent."""
+    """Return the release notes without the legacy build badge in the lead summary."""
     target = normalize_version(tag_or_version)
     lines = changelog_text.splitlines()
     collecting = False
@@ -45,6 +54,8 @@ def extract_changelog_section(changelog_text: str, tag_or_version: str) -> str |
         collected.pop(0)
     while collected and (not collected[-1].strip() or collected[-1].strip() == "---"):
         collected.pop()
+    if collected and collected[0].startswith(">"):
+        collected[0] = _SUMMARY_BUILD_BADGE_RE.sub("", collected[0], count=1)
     body = "\n".join(collected).strip()
     return body or None
 
@@ -104,6 +115,24 @@ def render_github_release_body(
         ),
     ]
 
+    if not macos_signed:
+        parts.extend(
+            [
+                "",
+                "> **macOS 升级前 / Before upgrading on macOS**",
+                "> 本版 macOS 社区发行件采用 ad-hoc 签名。升级可能需要重新授权，请在能直接操作 Mac 时更新。",
+                "> 更新后若 Vela 显示「核心权限待开启」，在「系统设置 → 隐私与安全性」中为新版 VelaHost 开启"
+                "「辅助功能」和「录屏与系统录音」。若旧条目已开启但 Vela 仍提示缺少权限，"
+                "移除对应的旧条目，再添加 `/Applications/VelaHost.app` 并开启权限。退出并重新打开 Vela。",
+                "> This community macOS release is ad-hoc signed. Update when you have local access to your Mac "
+                "in case macOS asks for permission again.",
+                "> If Vela shows permissions as pending after updating, enable **Accessibility** and "
+                "**Screen & System Audio Recording** for the updated VelaHost in **System Settings → Privacy & Security**. "
+                "If an enabled entry still does not work, remove the old entry, add `/Applications/VelaHost.app` again, "
+                "then grant access and reopen Vela.",
+            ]
+        )
+
     if input_notes.strip():
         parts.extend(["", input_notes.strip()])
 
@@ -153,7 +182,10 @@ def render_github_release_body(
                 "> ```sh",
                 "> xattr -dr com.apple.quarantine /Applications/VelaHost.app",
                 "> ```",
-                "> 若希望后续应用内更新自动保留辅助功能与录屏权限，运行一次仓库内 `./scripts/setup-local-signing.sh` 为本机创建持久签名证书即可。",
+                "> 如需使用本机签名后的应用内更新，参见 [macOS 安装与权限说明]"
+                f"(https://github.com/{repo}/blob/{tag}/docs/i18n/README.zh-CN.md)。",
+                "> See the [installation and permissions guide]"
+                f"(https://github.com/{repo}/blob/{tag}/README.md) for optional local signing and in-app updates.",
             ]
         )
 

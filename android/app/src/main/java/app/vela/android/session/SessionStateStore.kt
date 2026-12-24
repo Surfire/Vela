@@ -1027,6 +1027,14 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     }
 }
 
+/** A sticky first-frame flag and changes to input metadata are not output events.
+ * Old native libraries can report cold-start progress but cannot date the decoded GOP.
+ */
+internal fun ndkRenderedGopStartNs(stats: LongArray, lastDecoded: Long): Long? {
+    if (stats[0] <= lastDecoded) return null
+    return stats.getOrNull(7) ?: 0L
+}
+
 enum class SwitchTransitionKind {
     HOST_SWITCH,
     DISPLAY_SWITCH
@@ -1038,8 +1046,8 @@ data class SwitchTransitionSnapshot(
     val targetConnectGeneration: Int,
     val kind: SwitchTransitionKind,
     val armedAtMs: Long,
-    val baselineGopId: Int,
-    val baselineFrameId: Int,
+    val outputAfterNs: Long,
+    val awaitingDisplayId: String?,
     val baselineWidth: Int,
     val baselineHeight: Int,
     val active: Boolean,
@@ -1057,7 +1065,8 @@ data class SwitchTransitionSnapshot(
  * - Every switch transition receives a strictly monotonic `token`.
  * - A rendered-frame callback clears the transition ONLY when `helloAcked == true`,
  *   `hostId == targetHostId`, `connectGeneration == targetConnectGeneration`, AND
- *   `(callbackToken == null || callbackToken == activeToken)`.
+ *   `callbackToken == activeToken`. The rendered GOP must have entered the decoder after the switch
+ *   (and, for an explicit display request, after HostDisplaysUpdate confirms its target).
  * - On timeout, transitions into an explicit `timedOut = true` recovery state while keeping
  *   remote input blocked (never auto-clearing to operable or faking first-frame rendered).
  */
@@ -1088,8 +1097,8 @@ class SwitchTransitionCoordinator {
         targetConnectGeneration: Int,
         kind: SwitchTransitionKind,
         nowMs: Long,
-        baselineGopId: Int = -1,
-        baselineFrameId: Int = -1,
+        outputAfterNs: Long = System.nanoTime(),
+        awaitingDisplayId: String? = null,
         baselineWidth: Int = 0,
         baselineHeight: Int = 0
     ): SwitchTransitionSnapshot {
@@ -1100,8 +1109,8 @@ class SwitchTransitionCoordinator {
             targetConnectGeneration = targetConnectGeneration,
             kind = kind,
             armedAtMs = nowMs,
-            baselineGopId = baselineGopId,
-            baselineFrameId = baselineFrameId,
+            outputAfterNs = outputAfterNs,
+            awaitingDisplayId = awaitingDisplayId,
             baselineWidth = baselineWidth,
             baselineHeight = baselineHeight,
             active = true,
@@ -1123,44 +1132,38 @@ class SwitchTransitionCoordinator {
         return true
     }
 
-    /**
-     * Evaluates whether a real rendered output frame clears the active switch transition.
-     * Returns `true` ONLY when the frame matches the active `(hostId, connectGeneration, token)`
-     * AND `helloAcked == true` AND (for same-host display switches) represents post-switch output.
+    fun isWaitingForDisplayOutput(token: Long): Boolean {
+        val snap = current ?: return false
+        return snap.token == token && snap.kind == SwitchTransitionKind.DISPLAY_SWITCH &&
+            snap.awaitingDisplayId == null && !snap.timedOut
+    }
+
+    @Synchronized
+    fun confirmDisplay(hostId: String, generation: Int, displayId: String, nowNs: Long = System.nanoTime()): Boolean {
+        val snap = current ?: return false
+        if (hostId != snap.targetHostId || generation != snap.targetConnectGeneration ||
+            snap.awaitingDisplayId != displayId
+        ) return false
+        current = snap.copy(awaitingDisplayId = null, outputAfterNs = nowNs)
+        return true
+    }
+
+    /** CLOCK_MONOTONIC at keyframe ingress fences the feeder backlog, delayed codec output and
+     * outgoing P-frames arriving after HostDisplaysUpdate but before the host switches capture.
+     * A display switch can reuse resolution, GOP, frame ID and even the host's presentation time.
      */
     @Synchronized
     fun onRenderedFrame(
         hostId: String,
         connectGeneration: Int,
         helloAcked: Boolean,
-        nowMs: Long,
-        gopId: Int = -1,
-        frameId: Int = -1,
-        width: Int = 0,
-        height: Int = 0,
-        isFirstFrameEvent: Boolean = false,
-        isKeyframe: Boolean = false,
-        callbackToken: Long? = null
+        gopStartNs: Long,
+        callbackToken: Long
     ): Boolean {
         val snap = current ?: return false
-        if (!snap.active && !snap.timedOut) return false
-        if (!helloAcked) return false
-        if (hostId != snap.targetHostId) return false
-        if (connectGeneration != snap.targetConnectGeneration) return false
-        if (callbackToken != null && callbackToken != snap.token) return false
-
-        val qualifies = when (snap.kind) {
-            SwitchTransitionKind.HOST_SWITCH -> true
-            SwitchTransitionKind.DISPLAY_SWITCH -> {
-                val elapsedMs = nowMs - snap.armedAtMs
-                val gopOrSizeChanged =
-                    (gopId > 0 && gopId != snap.baselineGopId) ||
-                        (width > 0 && height > 0 && (width != snap.baselineWidth || height != snap.baselineHeight))
-                val progressedFrame = frameId >= 0 && frameId != snap.baselineFrameId && elapsedMs >= 80L
-                isFirstFrameEvent || isKeyframe || gopOrSizeChanged || progressedFrame
-            }
-        }
-        if (!qualifies) return false
+        if (!helloAcked || hostId != snap.targetHostId || connectGeneration != snap.targetConnectGeneration ||
+            callbackToken != snap.token || snap.awaitingDisplayId != null || gopStartNs <= snap.outputAfterNs
+        ) return false
         current = null
         return true
     }
@@ -1182,11 +1185,12 @@ class SwitchTransitionCoordinator {
      * Mints a fresh monotonic token for a user-initiated retry while keeping input frozen.
      */
     @Synchronized
-    fun onRetry(nowMs: Long): SwitchTransitionSnapshot? {
+    fun onRetry(nowMs: Long, nowNs: Long = System.nanoTime()): SwitchTransitionSnapshot? {
         val snap = current ?: return null
         val retried = snap.copy(
             token = ++nextToken,
             armedAtMs = nowMs,
+            outputAfterNs = nowNs,
             active = true,
             timedOut = false
         )

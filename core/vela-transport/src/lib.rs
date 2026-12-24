@@ -278,6 +278,8 @@ pub enum TransportError {
     AllEndpointsFailed(String),
     #[error("connection closed")]
     Closed,
+    #[error("closed by peer: {0} (code 0)")]
+    PeerShutdown(String),
 }
 
 fn close_p2p_endpoint(p2p_ep: &iroh::Endpoint, runtime: Option<&tokio::runtime::Handle>) {
@@ -2334,8 +2336,20 @@ impl VelaServer {
         }
     }
 
-    pub fn close(&self) {
+    /// The first QUIC close wins. Close the live sessions (including iroh) before
+    /// waking the accept loop or letting session destructors send a generic "bye".
+    fn begin_close(&self, reason: &[u8]) {
         self.closed.store(true, Ordering::SeqCst);
+        let active = std::mem::take(
+            &mut *self
+                .active_connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for entry in active {
+            entry.conn.close_with_code(0, reason);
+        }
+        self.endpoint.close(0u32.into(), reason);
         self.shutdown.notify_waiters();
         if let Some(pipeline) = self
             .accept_pipeline
@@ -2345,14 +2359,25 @@ impl VelaServer {
         {
             pipeline.pump_task.abort();
         }
+    }
+
+    /// Keep the runtime and USB relay alive long enough to forward CONNECTION_CLOSE.
+    /// This window is bounded and does not imply acknowledgement by the peer.
+    pub async fn close_gracefully(&self, reason: &[u8]) {
+        self.begin_close(reason);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        self.close_bridges();
+    }
+
+    pub fn close(&self) {
+        self.begin_close(b"server shutdown");
+        self.close_bridges();
+    }
+
+    fn close_bridges(&self) {
         if let Some(bridge) = &self.usb_bridge {
             bridge.close();
         }
-        self.active_connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.endpoint.close(0u32.into(), b"server shutdown");
         if let Some(p2p_ep) = &self.p2p_endpoint {
             close_p2p_endpoint(p2p_ep, self.p2p_runtime.as_ref());
         }
@@ -3694,6 +3719,10 @@ pub struct VelaSession {
     file_authorizer: std::sync::Mutex<Option<FileTransferAuthorizer>>,
     rtc_peer_capable: Arc<AtomicBool>,
     rtc_sender: Arc<std::sync::Mutex<rtc::RtcSenderEngine>>,
+    rtc_send_serial: Mutex<()>,
+    rtc_fec_offload_sem: Arc<tokio::sync::Semaphore>,
+    rtc_active_mode: Arc<AtomicBool>,
+    rtc_pacer_rate_bps: Arc<AtomicU64>,
     rtc_receiver: Arc<std::sync::Mutex<rtc::RtcReceiverEngine>>,
     rtc_pacer_notify: Arc<Notify>,
     rtc_pacer_queue_delay_ms: Arc<AtomicU32>,
@@ -3765,6 +3794,13 @@ impl VelaSession {
             rtc::RtcRoutingPolicy::Auto,
             rtc_epoch,
         )));
+        let rtc_active_mode = Arc::new(AtomicBool::new(false));
+        let rtc_pacer_rate_bps = Arc::new(AtomicU64::new(
+            rtc_sender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pacer_rate_bps(),
+        ));
         let rtc_receiver = Arc::new(std::sync::Mutex::new(rtc::RtcReceiverEngine::new(
             rtc_epoch,
         )));
@@ -4082,6 +4118,8 @@ impl VelaSession {
         // motion, position-only cursor updates, and `vela-rtc` FEC video shards / TWCC+NACK feedback.
         let dgram_conn = conn.clone();
         let dgram_rtc_sender = rtc_sender.clone();
+        let dgram_rtc_active_mode = rtc_active_mode.clone();
+        let dgram_rtc_pacer_rate_bps = rtc_pacer_rate_bps.clone();
         let dgram_rtc_receiver = rtc_receiver.clone();
         let dgram_pacer_notify = rtc_pacer_notify.clone();
         let dgram_fb_notify = rtc_feedback_notify.clone();
@@ -4169,7 +4207,7 @@ impl VelaSession {
                     Ok(DatagramKind::VideoFeedback) => {
                         if let Ok(fb) = VideoFeedbackDatagram::decode(&dgram) {
                             let fb_epoch = dgram_path_epoch.load(Ordering::Acquire);
-                            let has_pending = {
+                            let (has_pending, active_rtc, pacing_bps) = {
                                 let mut sender =
                                     dgram_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                                 let _ = sender.on_feedback_for_epoch(
@@ -4178,8 +4216,15 @@ impl VelaSession {
                                     Instant::now(),
                                     dgram_conn.rtt(),
                                 );
-                                sender.next_send_deadline().is_some()
+                                (
+                                    sender.next_send_deadline().is_some(),
+                                    sender.video_transport_mode()
+                                        == rtc::VideoTransportMode::VelaRtc,
+                                    sender.pacer_rate_bps(),
+                                )
                             };
+                            dgram_rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+                            dgram_rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
                             if has_pending {
                                 dgram_pacer_notify.notify_one();
                             }
@@ -4194,6 +4239,8 @@ impl VelaSession {
         // `StreamPerFrame` sessions, waking only when `VelaRtc` enqueues video shards or urgent NACKs.
         let pacer_conn = conn.clone();
         let pacer_sender = rtc_sender.clone();
+        let pacer_active_mode = rtc_active_mode.clone();
+        let pacer_rate_bps_atomic = rtc_pacer_rate_bps.clone();
         let pacer_notify = rtc_pacer_notify.clone();
         let pacer_delay_ms = rtc_pacer_queue_delay_ms.clone();
         let pacer_cwnd_floor = rtc_cwnd_floor.clone();
@@ -4204,34 +4251,31 @@ impl VelaSession {
                     pacer_cwnd_floor.store(0, Ordering::Relaxed);
                     break;
                 }
-                let (active_rtc, pacing_bps) = {
-                    let sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
-                    (
-                        sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
-                        sender.pacer_rate_bps(),
-                    )
-                };
-                pacer_cwnd_floor.store(
-                    if active_rtc {
-                        compute_rtc_cwnd_floor_bytes(pacing_bps, pacer_conn.rtt())
-                    } else {
-                        0
-                    },
-                    Ordering::Relaxed,
-                );
                 // Protect `FastInput (0x15)` / `CursorPosition (0x16)` / `VideoFeedback (0x18)`
                 // AND prevent `noq-proto` 12 KB bursts inside QUIC's raw FIFO datagram buffer.
                 let queue_cap = compute_video_datagram_queue_cap_bytes(pacer_conn.cwnd_bytes());
                 let min_free = QUIC_DATAGRAM_BUFFER_BYTES.saturating_sub(queue_cap);
                 let free_space = pacer_conn.datagram_send_buffer_space();
                 if free_space < min_free {
+                    let active_rtc = pacer_active_mode.load(Ordering::Relaxed);
+                    let pacing_bps = pacer_rate_bps_atomic.load(Ordering::Relaxed);
+                    pacer_cwnd_floor.store(
+                        if active_rtc {
+                            compute_rtc_cwnd_floor_bytes(pacing_bps, pacer_conn.rtt())
+                        } else {
+                            0
+                        },
+                        Ordering::Relaxed,
+                    );
                     tokio::time::sleep(Duration::from_millis(1)).await;
                     continue;
                 }
                 let max_batch =
                     ((free_space - min_free) / vela_protocol::RTC_MAX_DATAGRAM_BYTES).clamp(1, 8);
-                let (ready_dgrams, next_deadline, queued_delay_ms) = {
+                let (active_rtc, pacing_bps, ready_dgrams, next_deadline, queued_delay_ms) = {
                     let mut sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
+                    let active = sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc;
+                    let bps = sender.pacer_rate_bps();
                     let now = Instant::now();
                     let mut batch = Vec::new();
                     while batch.len() < max_batch {
@@ -4242,8 +4286,18 @@ impl VelaSession {
                     }
                     let deadline = sender.next_send_deadline();
                     let delay_ms = sender.pacer_queue_delay_ms();
-                    (batch, deadline, delay_ms)
+                    (active, bps, batch, deadline, delay_ms)
                 };
+                pacer_active_mode.store(active_rtc, Ordering::Relaxed);
+                pacer_rate_bps_atomic.store(pacing_bps, Ordering::Relaxed);
+                pacer_cwnd_floor.store(
+                    if active_rtc {
+                        compute_rtc_cwnd_floor_bytes(pacing_bps, pacer_conn.rtt())
+                    } else {
+                        0
+                    },
+                    Ordering::Relaxed,
+                );
                 pacer_delay_ms.store(queued_delay_ms, Ordering::Relaxed);
 
                 for dg in ready_dgrams {
@@ -4349,6 +4403,10 @@ impl VelaSession {
             file_authorizer: std::sync::Mutex::new(None),
             rtc_peer_capable,
             rtc_sender,
+            rtc_send_serial: Mutex::new(()),
+            rtc_fec_offload_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            rtc_active_mode,
+            rtc_pacer_rate_bps,
             rtc_receiver,
             rtc_pacer_notify,
             rtc_pacer_queue_delay_ms,
@@ -4372,12 +4430,19 @@ impl VelaSession {
         let conn = self.conn.clone();
         let mut eof_fut = Box::pin(bridge.eof_notify().notified_owned());
         eof_fut.as_mut().enable();
+        // Quinn's explicit close overwrites a previously received ApplicationClosed
+        // with LocallyClosed. Keep the peer reason when EOF follows a graceful exit.
+        let close_if_open = move || {
+            if !conn.is_closed() {
+                conn.close_with_code(0, b"usb_bridge_eof");
+            }
+        };
         if bridge.is_eof() {
-            conn.close_with_code(0, b"usb_bridge_eof");
+            close_if_open();
         } else {
             let watcher = tokio::spawn(async move {
                 eof_fut.await;
-                conn.close_with_code(0, b"usb_bridge_eof");
+                close_if_open();
             });
             self.usb_eof_task = Some(watcher.abort_handle());
         }
@@ -4481,10 +4546,12 @@ impl VelaSession {
             .last_path_identity
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = identity;
-        self.rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .seed_cold_start(kbps, fps, now);
+        let pacing_bps = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            sender.seed_cold_start(kbps, fps, now);
+            sender.pacer_rate_bps()
+        };
+        self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
     }
 
     /// Host-friendly path-change reset entry point that does **not** force a UDP socket rebind.
@@ -4501,16 +4568,22 @@ impl VelaSession {
             .last_path_identity
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = new_identity;
-        let reset = self
-            .rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_path_changed(
+        let (reset, active_rtc, pacing_bps) = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            let reset = sender.on_path_changed(
                 new_epoch,
                 policy.initial_bitrate_kbps,
                 policy.initial_fps,
                 now,
             );
+            (
+                reset,
+                sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
+                sender.pacer_rate_bps(),
+            )
+        };
+        self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+        self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
         if !reset {
             return None;
         }
@@ -4711,10 +4784,12 @@ impl VelaSession {
 
     /// Explicitly seeds the unified rate controller and pacer to `(kbps, fps)` immediately.
     pub fn seed_abr_rate(&self, kbps: u32, fps: u8) {
-        self.rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .seed_rate(kbps, fps, Instant::now());
+        let pacing_bps = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            sender.seed_rate(kbps, fps, Instant::now());
+            sender.pacer_rate_bps()
+        };
+        self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
     }
 
     /// Compatibility alias forwarding to [`Self::set_abr_caps`].
@@ -4820,15 +4895,21 @@ impl VelaSession {
                 max_fps,
             },
         );
-        self.rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_path_changed(
+        let (active_rtc, pacing_bps) = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            sender.on_path_changed(
                 new_epoch,
                 policy.initial_bitrate_kbps,
                 policy.initial_fps,
                 now,
             );
+            (
+                sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
+                sender.pacer_rate_bps(),
+            )
+        };
+        self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+        self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
         self.rtc_receiver
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4899,6 +4980,10 @@ impl VelaSession {
                             "host rejected connection (401: {reason})"
                         )));
                     }
+                    if code == 0 && matches!(reason.as_str(), "session handoff" | "server shutdown")
+                    {
+                        return Err(TransportError::PeerShutdown(reason));
+                    }
                     if code != 0 {
                         return Err(TransportError::Tls(format!(
                             "peer closed connection ({code}: {reason})"
@@ -4920,44 +5005,161 @@ impl VelaSession {
         payload: Bytes,
     ) -> Result<bool, TransportError> {
         if self.rtc_peer_capable.load(Ordering::Acquire) {
+            enum RtcSnapshotStep {
+                UseStream,
+                Skip {
+                    needs_idr: bool,
+                    pacer_delay_ms: u32,
+                    cwnd_floor: u64,
+                    entered_rtc: bool,
+                },
+                Prepare {
+                    snapshot: rtc::FramePrepareSnapshot,
+                    entered_rtc: bool,
+                },
+            }
+
+            // Serialize concurrent `VelaRtc` frame sends so an offloaded keyframe never commits
+            // after a newer P-frame from the same GOP and backpressure bounds in-flight work.
+            let serial_guard = self.rtc_send_serial.lock().await;
             let now = Instant::now();
             let rtt = self.conn.rtt();
             let conn_max_dgram = self.conn.max_datagram_size();
             let quic_loss_rate = self.sample_quic_loss_rate(now);
-            let (rtc_result, pacer_delay_ms, cwnd_floor, entered_rtc) = {
+            let (step, active_rtc, pacing_bps) = {
                 let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                 let prev_mode = sender.video_transport_mode();
                 let mode =
                     sender.evaluate_mode_with_seed(now, rtt, quic_loss_rate, conn_max_dgram, None);
-                let entered = prev_mode == rtc::VideoTransportMode::StreamPerFrame
+                let entered_rtc = prev_mode == rtc::VideoTransportMode::StreamPerFrame
                     && mode == rtc::VideoTransportMode::VelaRtc;
-                if mode == rtc::VideoTransportMode::VelaRtc {
-                    let res = sender.enqueue_video_frame(&header, &payload, now);
-                    let floor = compute_rtc_cwnd_floor_bytes(sender.pacer_rate_bps(), rtt);
-                    (Some(res), sender.pacer_queue_delay_ms(), floor, entered)
+                let active = mode == rtc::VideoTransportMode::VelaRtc;
+                let bps = sender.pacer_rate_bps();
+                let step = if active {
+                    match sender.prepare_frame_snapshot(&header, payload.len(), now) {
+                        rtc::FramePrepareDecision::Skip { needs_idr } => RtcSnapshotStep::Skip {
+                            needs_idr,
+                            pacer_delay_ms: sender.pacer_queue_delay_ms(),
+                            cwnd_floor: compute_rtc_cwnd_floor_bytes(bps, rtt),
+                            entered_rtc,
+                        },
+                        rtc::FramePrepareDecision::Prepare(snapshot) => RtcSnapshotStep::Prepare {
+                            snapshot,
+                            entered_rtc,
+                        },
+                    }
                 } else {
-                    (None, 0, 0, false)
-                }
+                    RtcSnapshotStep::UseStream
+                };
+                (step, active, bps)
             };
-            self.rtc_pacer_queue_delay_ms
-                .store(pacer_delay_ms, Ordering::Relaxed);
-            self.rtc_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
-            if entered_rtc {
-                let mut state = self.send_video_state.lock().await;
-                state.abort_all_for_rtc_handoff();
-            }
-            if let Some(res) = rtc_result {
-                let mut needs_idr = res?;
-                if header.is_keyframe() {
-                    self.pending_stream_roam_idr.store(false, Ordering::Release);
+            self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+            self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+
+            match step {
+                RtcSnapshotStep::UseStream => {
+                    self.rtc_pacer_queue_delay_ms.store(0, Ordering::Relaxed);
+                    self.rtc_cwnd_floor.store(0, Ordering::Relaxed);
+                    drop(serial_guard);
                 }
-                if entered_rtc && !header.is_keyframe() {
-                    needs_idr = true;
+                RtcSnapshotStep::Skip {
+                    mut needs_idr,
+                    pacer_delay_ms,
+                    cwnd_floor,
+                    entered_rtc,
+                } => {
+                    self.rtc_pacer_queue_delay_ms
+                        .store(pacer_delay_ms, Ordering::Relaxed);
+                    self.rtc_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
+                    if entered_rtc {
+                        let mut state = self.send_video_state.lock().await;
+                        state.abort_all_for_rtc_handoff();
+                        if !header.is_keyframe() {
+                            needs_idr = true;
+                        }
+                    }
+                    return Ok(needs_idr);
                 }
-                self.rtc_pacer_notify.notify_one();
-                return Ok(needs_idr);
+                RtcSnapshotStep::Prepare {
+                    snapshot,
+                    entered_rtc,
+                } => {
+                    if entered_rtc {
+                        let mut state = self.send_video_state.lock().await;
+                        state.abort_all_for_rtc_handoff();
+                    }
+
+                    // Run `shard_frame_with_fec` completely outside `self.rtc_sender`.
+                    // Offload heavy FEC parity blocks to `spawn_blocking` with a bounded
+                    // per-session permit; keep zero-parity and small P-frames inline.
+                    let prepared = if rtc::should_offload_fec_sharding(
+                        &header,
+                        payload.len(),
+                        snapshot.fec_loss,
+                    ) {
+                        let permit = self
+                            .rtc_fec_offload_sem
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| TransportError::Closed)?;
+                        let payload_owned = payload.clone();
+                        let header_copy = header;
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            rtc::RtcSenderEngine::prepare_frame_shards(
+                                header_copy,
+                                &payload_owned,
+                                snapshot,
+                            )
+                        })
+                        .await
+                        .map_err(|_| TransportError::Closed)??
+                    } else {
+                        rtc::RtcSenderEngine::prepare_frame_shards(header, &payload, snapshot)?
+                    };
+
+                    let commit_now = Instant::now();
+                    let commit_rtt = self.conn.rtt();
+                    let (outcome, pacer_delay_ms, cwnd_floor, active_rtc, pacing_bps) = {
+                        let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+                        let outcome = sender.commit_prepared_frame(prepared, commit_now);
+                        let active =
+                            sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc;
+                        let bps = sender.pacer_rate_bps();
+                        let floor = if active {
+                            compute_rtc_cwnd_floor_bytes(bps, commit_rtt)
+                        } else {
+                            0
+                        };
+                        let delay_ms = if active {
+                            sender.pacer_queue_delay_ms()
+                        } else {
+                            0
+                        };
+                        (outcome, delay_ms, floor, active, bps)
+                    };
+                    self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+                    self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+                    self.rtc_pacer_queue_delay_ms
+                        .store(pacer_delay_ms, Ordering::Relaxed);
+                    self.rtc_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
+
+                    let mut needs_idr = outcome.needs_idr();
+                    if outcome.is_committed() {
+                        if header.is_keyframe() {
+                            self.pending_stream_roam_idr.store(false, Ordering::Release);
+                        }
+                        self.rtc_pacer_notify.notify_one();
+                    }
+                    if entered_rtc && !header.is_keyframe() {
+                        needs_idr = true;
+                    }
+                    return Ok(needs_idr);
+                }
             }
         } else {
+            self.rtc_active_mode.store(false, Ordering::Relaxed);
             self.rtc_pacer_queue_delay_ms.store(0, Ordering::Relaxed);
             self.rtc_cwnd_floor.store(0, Ordering::Relaxed);
         }
@@ -6688,8 +6890,11 @@ mod tests {
                 )
                 .await
                 .expect("send video over usb bridge");
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            server.close();
+            assert!(matches!(
+                session.recv_control().await.unwrap(),
+                ControlMessage::Ping { ts_us: 9091 }
+            ));
+            server.close_gracefully(b"server shutdown").await;
         });
 
         let (client, label, observed_fp) = connect_race_with_p2p_and_usb(
@@ -6730,8 +6935,24 @@ mod tests {
             other => panic!("expected video over usb bridge, got {other:?}"),
         }
 
-        client.close();
-        server_task.await.unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 9091 })
+            .await
+            .unwrap();
+        // Read only after the bridge EOF watcher has run, so local cleanup cannot
+        // silently replace the peer's previously delivered close reason.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            server_task.await.unwrap();
+            while !client.usb_eof_task.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+            assert!(matches!(
+                client.recv_control().await,
+                Err(TransportError::PeerShutdown(reason)) if reason == "server shutdown"
+            ));
+        })
+        .await
+        .expect("USB bridge should close promptly");
     }
 
     #[tokio::test]
