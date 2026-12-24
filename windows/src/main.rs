@@ -234,6 +234,15 @@ fn acquire_single_instance_guard(
     }
 }
 
+// Only a confirmed absence of the service permits the desktop's separate pairing store.
+fn needs_service_companion(status: health::ScmServiceStatus, agent_running: bool) -> bool {
+    agent_running
+        || !matches!(
+            status,
+            health::ScmServiceStatus::NotInstalled | health::ScmServiceStatus::Unsupported
+        )
+}
+
 /// Checks whether a live `VelaHostService` `--session-agent` currently holds the global mutex.
 ///
 /// Treats both an opened handle and `ERROR_ACCESS_DENIED` as active because a `LocalSystem`-owned
@@ -2382,7 +2391,11 @@ fn main() -> Result<()> {
         None
     };
 
-    let is_companion_only = is_normal_gui && is_session_agent_running();
+    let is_companion_only = is_normal_gui
+        && needs_service_companion(
+            service::query_service_scm_status(),
+            is_session_agent_running(),
+        );
     if !is_companion_only {
         // Elevate active host processes (`--session-agent`, interactive host, `--headless`) to
         // `HIGH_PRIORITY_CLASS` and disable Windows 11 EcoQoS/timer throttling so high-priority
@@ -2399,12 +2412,11 @@ fn main() -> Result<()> {
     }
     let rt = rt_builder.build()?;
 
-    // When `VelaHostService` (`--session-agent`) is already active, launch the desktop GUI in
-    // read-only Service Companion Viewer mode instead of crashing with UDP AddrInUse.
+    // A stopped or inaccessible service still owns the device pairing identity.
     if is_companion_only {
         let svc_state = wait_for_initial_service_state(cfg.port, cfg.prefer_virtual_display);
         info!(
-            "Active VelaHostService session agent detected; opening Service Companion Viewer (port={}).",
+            "Opening Service Companion Viewer (port={}).",
             svc_state.port
         );
         return run_service_companion_ui(rt, cfg, svc_state, opts.start_hidden, opts.open_viewer);
@@ -2612,6 +2624,7 @@ fn main() -> Result<()> {
                 let listener_bound = listener_port.is_some_and(|p| p > 0);
                 let accept_loop_alive = server_for_state.is_accept_loop_alive();
                 config::ServiceRuntimeState {
+                    edition: config::SERVICE_EDITION.into(),
                     schema_version: SERVICE_STATE_SCHEMA_VERSION,
                     app_version: APP_VERSION.to_string(),
                     app_build: APP_BUILD.to_string(),
@@ -2966,6 +2979,7 @@ mod windows_shell {
     const WM_VELA_VDD_HEALTH_RESULT: u32 = WM_APP + 8;
     const WM_VELA_UI_ACTIVATED: u32 = WM_APP + 9;
     const WM_VELA_COMPANION_SELF_SYNC: u32 = WM_APP + 10;
+    const WM_VELA_REPAIR_RESULT: u32 = WM_APP + 11;
 
     enum PendingInstallOutcome {
         LaunchInstaller(std::path::PathBuf),
@@ -3024,6 +3038,7 @@ mod windows_shell {
         companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
         service_health: Arc<RwLock<ServiceHealthSnapshot>>,
         companion_refresh_notify: Arc<tokio::sync::Notify>,
+        repair_pending: Cell<bool>,
         usb_watcher: Arc<UsbAdbBridgeWatcher>,
         usb_evidence: Arc<Mutex<UsbWatcherEvidence>>,
         status_changed_pending: Arc<AtomicBool>,
@@ -3061,6 +3076,35 @@ mod windows_shell {
         viewer_is_zh: Arc<AtomicBool>,
         viewer: ViewerWindowController,
         _mdns_browser: Option<MdnsHostBrowser>,
+    }
+
+    fn companion_health(
+        scm_status: health::ScmServiceStatus,
+        marker: Option<&config::ServiceInstanceMarker>,
+    ) -> (ServiceHealthSnapshot, Option<ServiceRuntimeState>) {
+        let raw = config::read_service_state_raw();
+        let cur_sid = service::current_windows_session_id();
+        let (state_opt, parse_err) = match raw {
+            config::ServiceStateReadResult::Loaded(s) => (Some(*s), false),
+            config::ServiceStateReadResult::ParseError => (None, true),
+            config::ServiceStateReadResult::Missing => (None, false),
+        };
+        let ev = ServiceRuntimeEvidence {
+            is_companion_mode: true,
+            scm_status,
+            expected_service_instance_id: marker.map(|m| m.service_instance_id.clone()),
+            expected_agent_pid: marker.and_then(|m| m.agent_pid),
+            current_session_id: cur_sid,
+            desktop_version: APP_VERSION.to_string(),
+            desktop_build: APP_BUILD.to_string(),
+            now_unix_ms: config::current_unix_ms(),
+            max_age_ms: SERVICE_STATE_MAX_AGE_MS,
+            state_parse_error: parse_err,
+            service_state: state_opt.clone(),
+            ..Default::default()
+        };
+        let next_health = evaluate_service_health(&ev);
+        (next_health, state_opt)
     }
 
     impl ShellState {
@@ -3921,6 +3965,47 @@ mod windows_shell {
                     self.trigger_vdd_probe(true);
                     self.ui_window.send_to_ui(&self.build_snapshot());
                 }
+                UiToHost::RepairService => {
+                    if self.companion_state.is_none() || self.repair_pending.get() {
+                        return;
+                    }
+                    let hwnd = self.host_hwnd.get();
+                    self.repair_pending.set(true);
+                    let launch = std::thread::Builder::new()
+                        .name("service-repair".into())
+                        .spawn(move || {
+                            let (health, session) = companion_health(
+                                service::query_service_scm_status(),
+                                config::read_service_instance_marker().as_ref(),
+                            );
+                            // A stale snapshot or a forged UI command cannot initiate an upgrade.
+                            let busy = session.is_some_and(|s| {
+                                s.connected
+                                    && s.is_fresh_at(
+                                        config::current_unix_ms(),
+                                        SERVICE_STATE_MAX_AGE_MS,
+                                    )
+                            });
+                            let ok = health.can_repair()
+                                && !busy
+                                && vela_win::ui_window::run_service_repair().is_ok();
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd as *mut core::ffi::c_void)),
+                                    WM_VELA_REPAIR_RESULT,
+                                    WPARAM(usize::from(ok)),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                    if launch.is_err() {
+                        self.repair_pending.set(false);
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            is_error: true,
+                            message: "无法启动服务修复 / Could not start service repair".into(),
+                        });
+                    }
+                }
                 UiToHost::RefreshUsb => {
                     self.usb_watcher.trigger_recheck();
                     self.request_companion_refresh_async();
@@ -4641,6 +4726,7 @@ mod windows_shell {
             companion_state,
             service_health: Arc::clone(&service_health_arc),
             companion_refresh_notify: Arc::clone(&companion_refresh_notify),
+            repair_pending: Cell::new(false),
             usb_watcher,
             usb_evidence,
             status_changed_pending: Arc::clone(&status_changed_pending),
@@ -4710,9 +4796,7 @@ mod windows_shell {
                 let mut last_tick_instant = std::time::Instant::now();
                 let eval_once = || {
                     let scm_status = service::query_service_scm_status();
-                    let raw = config::read_service_state_raw();
                     let marker = config::read_service_instance_marker();
-                    let cur_sid = service::current_windows_session_id();
 
                     // Live Companion self-sync: when VelaHostService silently upgrades to a strictly
                     // newer release, trigger zero-UAC companion binary swap + relaunch automatically!
@@ -4758,28 +4842,7 @@ mod windows_shell {
                         changed = true;
                     }
 
-                    let (state_opt, parse_err) = match raw {
-                        config::ServiceStateReadResult::Loaded(s) => (Some(*s), false),
-                        config::ServiceStateReadResult::ParseError => (None, true),
-                        config::ServiceStateReadResult::Missing => (None, false),
-                    };
-                    let ev = ServiceRuntimeEvidence {
-                        is_companion_mode: true,
-                        scm_status,
-                        expected_service_instance_id: marker
-                            .as_ref()
-                            .map(|m| m.service_instance_id.clone()),
-                        expected_agent_pid: marker.as_ref().and_then(|m| m.agent_pid),
-                        current_session_id: cur_sid,
-                        desktop_version: APP_VERSION.to_string(),
-                        desktop_build: APP_BUILD.to_string(),
-                        now_unix_ms: config::current_unix_ms(),
-                        max_age_ms: SERVICE_STATE_MAX_AGE_MS,
-                        state_parse_error: parse_err,
-                        service_state: state_opt.clone(),
-                        ..Default::default()
-                    };
-                    let next_health = evaluate_service_health(&ev);
+                    let (next_health, state_opt) = companion_health(scm_status, marker.as_ref());
                     if let Ok(mut hg) = svc_health_bg.write()
                         && *hg != next_health
                     {
@@ -5017,6 +5080,20 @@ mod windows_shell {
             }
             WM_VELA_UI_ACTIVATED => {
                 state.handle_ui_activated();
+                LRESULT(0)
+            }
+            WM_VELA_REPAIR_RESULT => {
+                state.repair_pending.set(false);
+                state.request_companion_refresh_async();
+                let message = if wparam.0 != 0 {
+                    "正在检查服务状态 / Checking service health"
+                } else {
+                    "未完成修复，请检查服务状态和管理员授权 / Repair did not complete. Check service status and administrator approval."
+                };
+                state.ui_window.send_to_ui(&HostToUi::Toast {
+                    is_error: wparam.0 == 0,
+                    message: message.into(),
+                });
                 LRESULT(0)
             }
             WM_VELA_COMPANION_SELF_SYNC => {
@@ -5435,6 +5512,25 @@ mod tests {
         let json_part = printed.strip_prefix("PAIRING_JSON=").unwrap();
         let parsed = PairingPayload::from_json(json_part).unwrap();
         assert_eq!(parsed.pairing_token.as_deref(), Some(secret_token));
+    }
+
+    #[test]
+    fn installed_service_never_falls_back_to_a_different_pairing_store() {
+        use health::ScmServiceStatus::*;
+        for status in [
+            Running,
+            StartPending,
+            StopPending,
+            Stopped,
+            Paused,
+            AccessDenied,
+            QueryError,
+        ] {
+            assert!(needs_service_companion(status, false), "{status:?}");
+        }
+        assert!(needs_service_companion(NotInstalled, true));
+        assert!(!needs_service_companion(NotInstalled, false));
+        assert!(!needs_service_companion(Unsupported, false));
     }
 
     #[test]

@@ -989,9 +989,18 @@ pub fn service_instance_marker_path() -> PathBuf {
     program_data_dir().join("service-instance.json")
 }
 
+/// The original service-state schema did not identify the distribution.
+pub const SERVICE_EDITION: &str = "oss";
+
+fn legacy_service_edition() -> String {
+    "oss".to_string()
+}
+
 /// Non-secret supervisor marker identifying the currently running `VelaHostService` instance.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceInstanceMarker {
+    #[serde(default = "legacy_service_edition")]
+    pub edition: String,
     pub service_instance_id: String,
     pub service_version: String,
     pub service_build: String,
@@ -1016,6 +1025,8 @@ pub enum ServiceStateReadResult {
 /// Live runtime state published by `VelaHostService --session-agent` for the desktop GUI companion viewer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceRuntimeState {
+    #[serde(default = "legacy_service_edition")]
+    pub edition: String,
     #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]
@@ -1094,7 +1105,8 @@ impl ServiceRuntimeState {
 
     /// Compares all UI-visible and health-relevant fields while ignoring heartbeat timestamp refreshes.
     pub fn same_visible_state(&self, other: &Self) -> bool {
-        self.schema_version == other.schema_version
+        self.edition == other.edition
+            && self.schema_version == other.schema_version
             && self.app_version == other.app_version
             && self.app_build == other.app_build
             && self.service_version == other.service_version
@@ -2068,6 +2080,39 @@ mod tests {
     }
 
     #[test]
+    fn service_edition_legacy_and_explicit_round_trip() {
+        for (is_marker, mut json) in [
+            (
+                true,
+                serde_json::to_value(ServiceInstanceMarker::default()).unwrap(),
+            ),
+            (
+                false,
+                serde_json::to_value(ServiceRuntimeState::default()).unwrap(),
+            ),
+        ] {
+            json.as_object_mut().unwrap().remove("edition");
+            for expected in ["oss", "alternate"] {
+                if expected != "oss" {
+                    json["edition"] = expected.into();
+                }
+                let encoded = if is_marker {
+                    serde_json::to_value(
+                        serde_json::from_value::<ServiceInstanceMarker>(json.clone()).unwrap(),
+                    )
+                    .unwrap()
+                } else {
+                    serde_json::to_value(
+                        serde_json::from_value::<ServiceRuntimeState>(json.clone()).unwrap(),
+                    )
+                    .unwrap()
+                };
+                assert_eq!(encoded["edition"], expected);
+            }
+        }
+    }
+
+    #[test]
     fn service_runtime_state_json_roundtrip_and_freshness_check() {
         let dir = temp_config_path("service-state")
             .parent()
@@ -2078,6 +2123,7 @@ mod tests {
 
         let now = current_unix_ms();
         let fresh = ServiceRuntimeState {
+            edition: SERVICE_EDITION.into(),
             schema_version: crate::health::SERVICE_STATE_SCHEMA_VERSION,
             app_version: "0.8.0".into(),
             app_build: "38".into(),
