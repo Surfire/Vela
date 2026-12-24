@@ -103,7 +103,7 @@ Reproducible with [`scripts/run-vela-rtc-rdbench.py`](scripts/run-vela-rtc-rdben
 - **No iOS / iPadOS viewer yet** — pick TailRemote (browser), Moonlight, RustDesk, or AnyDesk if you need iPad or iPhone today.
 - **No Linux host yet** — hosts currently cover macOS 15+ (Apple Silicon) and Windows 10 (2004+) / 11 (x64).
 - **Windows virtual display & rumble use free third-party drivers** — open-source [MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) or SudoVDA for virtual screens, and `ViGEmBus` for gamepad rumble.
-- **Ad-hoc community macOS builds** — clear Gatekeeper quarantine once on manual DMG install, and run `./scripts/setup-local-signing.sh` to keep permissions across updates.
+- **Ad-hoc community macOS builds** — manual upgrades may require granting Accessibility and screen recording access again.
 
 ---
 
@@ -125,12 +125,15 @@ All release artifacts ship with `SHA256SUMS.txt`, license notices, corresponding
 | **Windows** (Host + Desktop Viewer) | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.4-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-0.8.4-win64-setup.exe) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-windows-x64-portable.zip) | [`Latest Stable Release Page`](https://github.com/Surfire/Vela/releases/latest) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
 | **Android** (Phone / Tablet / Fold) | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-android-arm64.apk) | [`Latest Stable (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
 
-> **macOS Gatekeeper & Persistent Permissions:**  
+> **macOS installation and upgrade permissions**
 > After dragging `VelaHost.app` into `/Applications` from `.dmg` (when not using Homebrew `--no-quarantine`), clear quarantine once:
 > ```sh
 > xattr -dr com.apple.quarantine /Applications/VelaHost.app
 > ```
-> To keep **Screen Recording** and **Accessibility** intact across in-app updates, run `./scripts/setup-local-signing.sh` once on your Mac.
+>
+> Community builds are ad-hoc signed. Upgrade when you have local access to the Mac. If Vela shows permissions as pending, open **System Settings → Privacy & Security** and grant the updated VelaHost **Accessibility** and **Screen & System Audio Recording**. If an enabled entry still does not work, remove the old entry in the affected list and add `/Applications/VelaHost.app` again. Quit and reopen Vela after granting access.
+>
+> For optional in-app updates with a persistent local signing identity, run `./scripts/setup-local-signing.sh` from a repository checkout on the Mac. The first switch to local signing may require granting access again.
 
 **3 steps to connect:**
 1. Launch **Vela** on macOS or Windows and grant Screen Recording / Accessibility (on Windows, optionally check `VelaHostService` for Lock Screen / UAC control, and install [MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) or SudoVDA for an adaptive virtual display).
