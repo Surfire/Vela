@@ -1991,3 +1991,9 @@ html[data-theme="dark"] .mobile-nav-drawer {
     transition: none !important;
   }
 }
+
+@media (max-width: 355px) {
+  .header-inner .brand-name {
+    display: none;
+  }
+}
