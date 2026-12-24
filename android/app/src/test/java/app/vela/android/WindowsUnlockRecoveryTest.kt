@@ -12,6 +12,7 @@ import app.vela.android.transport.VelaNativeClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -36,7 +37,8 @@ class WindowsUnlockRecoveryTest {
         val client = VelaNativeClient(bridge)
         VelaNativeClientTransport(client) to client
     })
-    private val spec = HostSessionSpec("win", "PC", "windows")
+    private val spec = HostSessionSpec("win", "PC", "windows", lanIp = "192.0.2.1")
+    private val direct = "${spec.lanIp}:${spec.port}"
     private val timeout = "unlock probe timeout"
     private val owner = ActiveSessionOwnership.default.claim {}
 
@@ -56,7 +58,7 @@ class WindowsUnlockRecoveryTest {
     // advance the paused looper clock or trigger a delayed reconnect.
     private fun handshake(): VelaNativeCallback {
         val callback = checkNotNull(dials.poll(2, TimeUnit.SECONDS))
-        callback.onConnected("direct", "")
+        callback.onConnected(direct, "")
         callback.onControlJson("""{"HelloAck":{"display_width":1280,"display_height":720}}""")
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         do {
@@ -66,26 +68,58 @@ class WindowsUnlockRecoveryTest {
         return callback
     }
 
-    private fun connectAndUnlock(): VelaNativeCallback {
-        hub.openOrGetSlot(spec, makeActive = true)
+    private fun connect(hostOs: String = "windows"): VelaNativeCallback {
+        hub.openOrGetSlot(spec.copy(hostOs = hostOs), makeActive = true)
         ReflectionHelpers.callInstanceMethod<Unit>(
-            activity, "initiateConnectForSlot",
-            ClassParameter.from(String::class.java, spec.hostId),
+            activity, "initiateConnect",
             ClassParameter.from(Boolean::class.javaPrimitiveType!!, true)
         )
         main.idle()
         val callback = handshake()
-        callback.onControlJson("""{"HostCapabilities":{"host_os":"windows"}}""")
-        callback.onControlJson("""{"DesktopStateV2":{"state":"pre_logon","can_send_sas":true}}""")
+        callback.onControlJson("""{"HostCapabilities":{"host_os":"$hostOs"}}""")
+        callback.onControlJson("""{"ProtocolExtensionCapabilities":{"version":2,"supports_desktop_state_v2":true}}""")
         callback.onNdkFirstFrame(1280, 720)
         main.idle()
+        return callback
+    }
+
+    private fun submitUnlock() {
         ReflectionHelpers.callInstanceMethod<Unit>(
             activity, "submitQuicUnlockRequest",
             ClassParameter.from(String::class.java, ""),
             ClassParameter.from(String::class.java, "fixture"),
             ClassParameter.from(Boolean::class.javaPrimitiveType!!, true)
         )
+    }
+
+    private fun connectAndUnlock(): VelaNativeCallback {
+        val callback = connect()
+        callback.onControlJson("""{"DesktopStateV2":{"state":"pre_logon","desktop_name":"Winlogon","can_send_sas":true}}""")
+        main.idle()
+        submitUnlock()
         return callback
+    }
+
+    @Test
+    fun lockedDefaultAllowsOnlyManualSasUntilWinlogon() {
+        val callback = connect()
+        fun desktop(name: String, sas: Boolean) {
+            callback.onControlJson("""{"DesktopStateV2":{"state":"locked","desktop_name":"$name","can_capture_secure_desktop":true,"can_send_sas":$sas}}""")
+            main.idle()
+        }
+        desktop("Default", false)
+        ReflectionHelpers.callInstanceMethod<Unit>(activity, "sendWindowsSas")
+        desktop("Default", true)
+        submitUnlock()
+        assertEquals(0, bridge.unlockRequests.get())
+        assertTrue(bridge.sasTransitions.isEmpty())
+        ReflectionHelpers.callInstanceMethod<Unit>(activity, "sendWindowsSas")
+        assertEquals(listOf(true, false), bridge.sasTransitions)
+        submitUnlock()
+        assertEquals(0, bridge.unlockRequests.get())
+        desktop("Winlogon", true)
+        submitUnlock()
+        assertEquals(1, bridge.unlockRequests.get())
     }
 
     @Test
@@ -101,6 +135,7 @@ class WindowsUnlockRecoveryTest {
         assertTrue(state.current.hasFirstFrame)
         assertFalse(state.current.isConnected)
         val callback = handshake()
+        assertNull(bridge.handoffAddr)
         previous.onNdkFirstFrame(1280, 720)
         main.idle()
         assertTrue(state.current.isSessionHandoffReconnecting)
@@ -118,6 +153,22 @@ class WindowsUnlockRecoveryTest {
         assertTrue(state.current.isSessionHandoffReconnecting)
         assertEquals(1, hub.activeSlot!!.connectGeneration)
         assertEquals(1, hub.activeSlot!!.reconnectBackoff.attemptCount)
+        main.idleFor(250, TimeUnit.MILLISECONDS)
+        handshake()
+        assertEquals(direct, bridge.handoffAddr)
+    }
+
+    @Test
+    fun ordinaryCloseAndMacHandoffDoNotPassWindowsHandoffAddress() {
+        connect().onDisconnected("closed")
+        main.idleFor(1200, TimeUnit.MILLISECONDS)
+        handshake()
+        assertNull(bridge.handoffAddr)
+        hub.closeSlot(spec.hostId)
+        connect("macos").onDisconnected("session handoff")
+        main.idleFor(250, TimeUnit.MILLISECONDS)
+        handshake()
+        assertNull(bridge.handoffAddr)
     }
 
     @Test

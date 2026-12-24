@@ -345,6 +345,18 @@ internal object SlotGenerationGate {
  * the password `CharArray` whenever delivery is rejected.
  */
 internal object BiometricUnlockGate {
+    class PromptTarget(private val slot: HostSessionSlot<*>) {
+        private val generation = slot.connectGeneration
+        private val desktop = slot.desktopStateV2
+
+        fun isCurrent(active: HostSessionSlot<*>?): Boolean {
+            if (active !== slot || !SlotGenerationGate.isCurrent(slot, generation)) return false
+            if (!WindowsLockUnlockPolicy.isWindowsHost(slot.spec.hostOs)) return true
+            val current = slot.desktopStateV2
+            return desktop?.sessionId == current?.sessionId && desktop?.desktopEpoch == current?.desktopEpoch
+        }
+    }
+
     fun canDeliverUnlockedCredential(
         targetHostId: String,
         targetSlot: HostSessionSlot<*>?,
@@ -359,6 +371,10 @@ internal object BiometricUnlockGate {
         if (!isRemoteLockedUi) return false
         if (targetSlot == null || currentSlotForTarget !== targetSlot) return false
         if (!targetSlot.remoteLocked) return false
+        if (targetSlot.supportsDesktopStateV2 && targetSlot.protocolExtensionVersion >= 2 &&
+            WindowsLockUnlockPolicy.isWindowsHost(targetSlot.spec.hostOs) &&
+            !WindowsLockUnlockPolicy.isWinlogonReady(targetSlot.desktopStateV2)
+        ) return false
         return activeHostId == targetHostId
     }
 
@@ -2248,7 +2264,11 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
-    private fun initiateConnectForSlot(hostId: String, isAutoReconnect: Boolean) {
+    private fun initiateConnectForSlot(
+        hostId: String,
+        isAutoReconnect: Boolean,
+        handoffAddr: String? = null
+    ) {
         if (intentionalDisconnect || isDestroyed || isFinishing ||
             !ActiveSessionOwnership.default.isOwner(sessionOwnershipToken)
         ) return
@@ -2356,7 +2376,8 @@ class SessionActivity : FragmentActivity() {
                 p2pEnabled = effectiveP2pEnabled,
                 customRelayUrl = customRelayUrl,
                 callback = SlotNativeCallback(slot, generation),
-                usbTransportMode = usbMode
+                usbTransportMode = usbMode,
+                handoffAddr = handoffAddr
             )
             if (!ok) {
                 mainHandler.post {
@@ -2402,7 +2423,8 @@ class SessionActivity : FragmentActivity() {
 
     private fun scheduleAutoReconnectForSlot(
         hostId: String,
-        immediateFirstAttempt: Boolean = false
+        immediateFirstAttempt: Boolean = false,
+        handoffAddr: String? = null
     ) {
         if (intentionalDisconnect || isDestroyed || isFinishing) return
         val slot = sessionHub.getSlot(hostId) ?: return
@@ -2455,7 +2477,7 @@ class SessionActivity : FragmentActivity() {
             if (latestSlot.intentionalDisconnect || intentionalDisconnect || isDestroyed || isFinishing || latestSlot.reconnectBackoff.isCancelled) {
                 return@Runnable
             }
-            initiateConnectForSlot(hostId, isAutoReconnect = true)
+            initiateConnectForSlot(hostId, isAutoReconnect = true, handoffAddr = handoffAddr)
         }
         slotReconnectRunnables[hostId] = task
         // Consume the normal attempt budget even when the probe already waited for a reply.
@@ -7736,7 +7758,7 @@ class SessionActivity : FragmentActivity() {
 
         // 5. Unified Floating Lock/PreLogon Unlock Bar (Windows live Winlogon OR macOS QUIC live StillFrame)
         val showFloatingUnlockBar = allowConnectedLockOverlay &&
-            lockDecision.showUnlockBar &&
+            (lockDecision.showUnlockBar || lockDecision.mode == LockScreenMode.WINDOWS_LIVE_SERVICE) &&
             !showMacQuicUnlockCard
         if (showFloatingUnlockBar) {
             val isWindows = WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)
@@ -7761,7 +7783,9 @@ class SessionActivity : FragmentActivity() {
                             .background(VelaColors.AccentBlue, CircleShape)
                     )
                     Text(
-                        text = WindowsLockUnlockPolicy.unlockBarLabel(uiState.hostOs, lockDecision.isPreLogon),
+                        text = if (lockDecision.showUnlockBar) {
+                            WindowsLockUnlockPolicy.unlockBarLabel(uiState.hostOs, lockDecision.isPreLogon)
+                        } else "等待 Windows 登录界面",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextSecondary
@@ -7776,7 +7800,7 @@ class SessionActivity : FragmentActivity() {
                                 .clickable { sendWindowsSas() }
                         ) {
                             Text(
-                                text = "Ctrl+Alt+Del",
+                                text = if (lockDecision.showUnlockBar) "Ctrl+Alt+Del" else "唤醒登录界面 · Ctrl+Alt+Del",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = VelaColors.TextPrimary,
@@ -7784,6 +7808,7 @@ class SessionActivity : FragmentActivity() {
                             )
                         }
                     }
+                    if (!lockDecision.showUnlockBar) return@Row
                     if (biometricAvailable && hasSavedBiometricCredential) {
                         Surface(
                             color = VelaColors.AccentCyan,
@@ -7844,11 +7869,11 @@ class SessionActivity : FragmentActivity() {
         }
 
         // 6. Compact In-Window Password / PIN & Biometric Vault Modal (Windows & macOS QUIC Unlock)
-        if (showFloatingUnlockBar && showWindowsPasswordDialog) {
+        if (showFloatingUnlockBar && lockDecision.showUnlockBar && showWindowsPasswordDialog) {
             val isWindows = WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)
             val showUsernameField = !isWindows || lockDecision.isPreLogon || rfbSuggestedUsername.isNotBlank()
             var unlockUsername by remember(rfbSuggestedUsername) { mutableStateOf(rfbSuggestedUsername) }
-            var winPassword by remember { mutableStateOf("") }
+            var winPassword by remember(activeDesktopStateV2?.sessionId, activeDesktopStateV2?.desktopEpoch) { mutableStateOf("") }
             var rememberBiometric by remember(hasSavedBiometricCredential) { mutableStateOf(false) }
             val activeModalError = quicUnlockError.ifBlank { windowsUnlockError }
             DisposableEffect(Unit) {
@@ -9169,6 +9194,12 @@ class SessionActivity : FragmentActivity() {
                 }
                 else -> "连接已断开"
             }
+            // Snapshot before onSlotDisconnected clears the address. Only this generation's
+            // scheduled redial inherits it, never a manual retry or a network change.
+            val handoffAddr = slot.connectedAddr.takeIf {
+                isSessionHandoff && WindowsLockUnlockPolicy.isWindowsHost(slot.spec.hostOs) &&
+                    SessionDisconnectClassifier.isSessionHandoff(reason)
+            }
             slot.lastDisconnectWasSessionHandoff = isSessionHandoff
             if (isSessionHandoff && slot.reconnectBackoff.mode != ReconnectBackoff.ReconnectMode.SESSION_HANDOFF) {
                 slot.reconnectBackoff.resetForMode(ReconnectBackoff.ReconnectMode.SESSION_HANDOFF)
@@ -9243,7 +9274,8 @@ class SessionActivity : FragmentActivity() {
             if (canRetry && slot.status != HostSlotStatus.RECONNECTING) {
                 scheduleAutoReconnectForSlot(
                     hostId,
-                    immediateFirstAttempt = isSessionHandoff && reason == "unlock probe timeout"
+                    immediateFirstAttempt = isSessionHandoff && reason == "unlock probe timeout",
+                    handoffAddr = handoffAddr
                 )
             }
             refreshHostSummaries()
@@ -10319,6 +10351,7 @@ class SessionActivity : FragmentActivity() {
                                 it.state == DesktopStateKind.PRE_LOGON ||
                                 it.state == DesktopStateKind.ACCESS_DENIED
                         } == true
+                        val previousDesktop = activeDesktopStateV2
                         activeDesktopStateV2 = payload
                         if (payload.suggestedUsername.isNotBlank()) {
                             rfbSuggestedUsername = payload.suggestedUsername
@@ -10328,6 +10361,14 @@ class SessionActivity : FragmentActivity() {
                         when (payload.state) {
                             DesktopStateKind.LOCKED,
                             DesktopStateKind.PRE_LOGON -> {
+                                if (WindowsLockUnlockPolicy.isWindowsHost(activeHostOs) &&
+                                    (!decision.showUnlockBar || previousDesktop?.sessionId != payload.sessionId ||
+                                        previousDesktop.desktopEpoch != payload.desktopEpoch)
+                                ) {
+                                    showWindowsPasswordDialog = false
+                                    cancelActiveBiometricPrompt()
+                                    clearPendingUnlockRetry()
+                                }
                                 isMacLocked = true
                                 remoteLockedFlag.set(true)
                                 windowsUnlockError = ""
@@ -10621,7 +10662,7 @@ class SessionActivity : FragmentActivity() {
     private fun maybeTriggerAutoBiometricUnlock() {
         if (isFinishing || isDestroyed || intentionalDisconnect) return
         val decision = currentLockDecision()
-        if (!decision.useMacRfb && !decision.canSendSas && !decision.useQuicUnlockSession) return
+        if (!decision.useMacRfb && !decision.showUnlockBar) return
         val hostKey = currentVaultHostKey()
         val slot = sessionHub.activeSlot
         val isResumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
@@ -10658,6 +10699,14 @@ class SessionActivity : FragmentActivity() {
         if (prompt != null) {
             runCatching { prompt.cancelAuthentication() }
         }
+    }
+
+    // Cancellation is asynchronous. A late result must not finish a newer prompt or cross a reconnect.
+    private fun finishUnlockPrompt(prompt: BiometricPrompt, target: BiometricUnlockGate.PromptTarget): Boolean {
+        if (activeBiometricPrompt !== prompt) return false
+        activeBiometricPrompt = null
+        biometricPromptInFlight = false
+        return target.isCurrent(sessionHub.activeSlot)
     }
 
     private fun clearPendingUnlockRetry() {
@@ -10754,8 +10803,7 @@ class SessionActivity : FragmentActivity() {
             val decision = currentLockDecision()
             if (
                 isMacLocked &&
-                !decision.useMacRfb &&
-                decision.canSendSas &&
+                decision.showWindowsUnlockBar && !decision.useQuicUnlockSession &&
                 hasSavedBiometricCredential &&
                 biometricAvailable &&
                 !biometricPromptInFlight &&
@@ -11287,8 +11335,9 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun triggerQuicBiometricDecryptUnlock() {
-        if (biometricPromptInFlight || quicUnlockSubmitting || isFinishing || isDestroyed || !currentLockDecision().isLocked) return
+        if (biometricPromptInFlight || quicUnlockSubmitting || isFinishing || isDestroyed || !currentLockDecision().useQuicUnlockSession) return
         val targetSlot = sessionHub.activeSlot ?: return
+        val target = BiometricUnlockGate.PromptTarget(targetSlot)
         val targetHostId = targetSlot.hostId
         val hostKey = currentVaultHostKey()
         val cipher = VelaCredentialVault.createDecryptCipher(this, hostKey)
@@ -11303,13 +11352,13 @@ class SessionActivity : FragmentActivity() {
         quicUnlockError = ""
         windowsUnlockError = ""
         val executor = ContextCompat.getMainExecutor(this)
-        val prompt = BiometricPrompt(
+        lateinit var prompt: BiometricPrompt
+        prompt = BiometricPrompt(
             this,
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    activeBiometricPrompt = null
-                    biometricPromptInFlight = false
+                    if (!finishUnlockPrompt(prompt, target)) return
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
                         quicUnlockError = "生物识别校验失败，请手动输入密码"
@@ -11353,8 +11402,7 @@ class SessionActivity : FragmentActivity() {
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    activeBiometricPrompt = null
-                    biometricPromptInFlight = false
+                    if (!finishUnlockPrompt(prompt, target)) return
                     if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
                         errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
                         errorCode != BiometricPrompt.ERROR_CANCELED
@@ -11389,8 +11437,9 @@ class SessionActivity : FragmentActivity() {
         secret: String,
         autoSubmit: Boolean
     ) {
-        if (biometricPromptInFlight || quicUnlockSubmitting || isFinishing || isDestroyed || !currentLockDecision().isLocked) return
+        if (biometricPromptInFlight || quicUnlockSubmitting || isFinishing || isDestroyed || !currentLockDecision().useQuicUnlockSession) return
         val targetSlot = sessionHub.activeSlot ?: return
+        val target = BiometricUnlockGate.PromptTarget(targetSlot)
         val targetHostId = targetSlot.hostId
         val hostKey = currentVaultHostKey()
         val passChars = secret.toCharArray()
@@ -11406,13 +11455,16 @@ class SessionActivity : FragmentActivity() {
         quicUnlockError = ""
         windowsUnlockError = ""
         val executor = ContextCompat.getMainExecutor(this)
-        val prompt = BiometricPrompt(
+        lateinit var prompt: BiometricPrompt
+        prompt = BiometricPrompt(
             this,
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    activeBiometricPrompt = null
-                    biometricPromptInFlight = false
+                    if (!finishUnlockPrompt(prompt, target)) {
+                        VelaCredentialVault.wipeChars(passChars)
+                        return
+                    }
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
                         VelaCredentialVault.wipeChars(passChars)
@@ -11460,9 +11512,8 @@ class SessionActivity : FragmentActivity() {
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    activeBiometricPrompt = null
-                    biometricPromptInFlight = false
                     VelaCredentialVault.wipeChars(passChars)
+                    if (!finishUnlockPrompt(prompt, target)) return
                     if (errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
                         errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
                         errorCode == BiometricPrompt.ERROR_CANCELED
@@ -11494,15 +11545,10 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun sendWindowsSas() {
-        client.sendKey(
+        if (!currentLockDecision().canSendSas) return
+        client.sendKeyTap(
             macKeycode = WindowsLockUnlockPolicy.SAS_MAC_KEYCODE,
-            modifiers = WindowsLockUnlockPolicy.SAS_MODIFIERS,
-            down = true
-        )
-        client.sendKey(
-            macKeycode = WindowsLockUnlockPolicy.SAS_MAC_KEYCODE,
-            modifiers = WindowsLockUnlockPolicy.SAS_MODIFIERS,
-            down = false
+            modifiers = WindowsLockUnlockPolicy.SAS_MODIFIERS
         )
         showToast("已发送 Ctrl+Alt+Del", 1500L)
     }
@@ -11699,8 +11745,9 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun triggerWindowsBiometricDecryptUnlock() {
-        if (biometricPromptInFlight || isFinishing || isDestroyed || !isMacLocked) return
+        if (biometricPromptInFlight || isFinishing || isDestroyed || !currentLockDecision().showWindowsUnlockBar) return
         val targetSlot = sessionHub.activeSlot ?: return
+        val target = BiometricUnlockGate.PromptTarget(targetSlot)
         val targetHostId = targetSlot.hostId
         val hostKey = currentVaultHostKey()
         val cipher = VelaCredentialVault.createDecryptCipher(this, hostKey)
@@ -11714,13 +11761,13 @@ class SessionActivity : FragmentActivity() {
         biometricPromptInFlight = true
         windowsUnlockError = ""
         val executor = ContextCompat.getMainExecutor(this)
-        val prompt = BiometricPrompt(
+        lateinit var prompt: BiometricPrompt
+        prompt = BiometricPrompt(
             this,
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    activeBiometricPrompt = null
-                    biometricPromptInFlight = false
+                    if (!finishUnlockPrompt(prompt, target)) return
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
                         windowsUnlockError = "生物识别校验失败，请手动输入密码/PIN"
@@ -11755,8 +11802,7 @@ class SessionActivity : FragmentActivity() {
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    activeBiometricPrompt = null
-                    biometricPromptInFlight = false
+                    if (!finishUnlockPrompt(prompt, target)) return
                     if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
                         errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
                         errorCode != BiometricPrompt.ERROR_CANCELED
@@ -11787,8 +11833,9 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun triggerWindowsBiometricEncryptAndUnlock(password: String) {
-        if (biometricPromptInFlight || isFinishing || isDestroyed || !isMacLocked) return
+        if (biometricPromptInFlight || isFinishing || isDestroyed || !currentLockDecision().showWindowsUnlockBar) return
         val targetSlot = sessionHub.activeSlot ?: return
+        val target = BiometricUnlockGate.PromptTarget(targetSlot)
         val targetHostId = targetSlot.hostId
         val hostKey = currentVaultHostKey()
         val passChars = password.toCharArray()
@@ -11803,13 +11850,16 @@ class SessionActivity : FragmentActivity() {
         biometricPromptInFlight = true
         windowsUnlockError = ""
         val executor = ContextCompat.getMainExecutor(this)
-        val prompt = BiometricPrompt(
+        lateinit var prompt: BiometricPrompt
+        prompt = BiometricPrompt(
             this,
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    activeBiometricPrompt = null
-                    biometricPromptInFlight = false
+                    if (!finishUnlockPrompt(prompt, target)) {
+                        VelaCredentialVault.wipeChars(passChars)
+                        return
+                    }
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
                         VelaCredentialVault.wipeChars(passChars)
@@ -11849,9 +11899,8 @@ class SessionActivity : FragmentActivity() {
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    activeBiometricPrompt = null
-                    biometricPromptInFlight = false
                     VelaCredentialVault.wipeChars(passChars)
+                    if (!finishUnlockPrompt(prompt, target)) return
                     if (errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
                         errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
                         errorCode == BiometricPrompt.ERROR_CANCELED

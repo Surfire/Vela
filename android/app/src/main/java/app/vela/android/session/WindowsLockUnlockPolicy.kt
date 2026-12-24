@@ -73,6 +73,11 @@ object WindowsLockUnlockPolicy {
     fun isWindowsHost(hostOs: String?): Boolean =
         hostOs?.trim().equals("windows", ignoreCase = true)
 
+    // WTS can report a locked session before the input desktop switches from Default.
+    fun isWinlogonReady(desktop: DesktopStateV2Payload?): Boolean =
+        desktop != null && (desktop.state == DesktopStateKind.LOCKED || desktop.state == DesktopStateKind.PRE_LOGON) &&
+            desktop.desktopName.equals("Winlogon", ignoreCase = true)
+
     fun hostDisplayLabel(hostOs: String?): String =
         if (isWindowsHost(hostOs)) "Windows" else "Mac"
 
@@ -211,7 +216,8 @@ object WindowsLockUnlockPolicy {
                 screenSharingAvailable = screenSharingAvailable
             )
             return if (isWin && useQuicUnlock && legacy.showWindowsUnlockBar) {
-                legacy.copy(useQuicUnlockSession = true)
+                // The legacy lock bit can precede the authoritative V2 desktop/capabilities.
+                legacy.copy(canSendSas = false, showWindowsUnlockBar = false, showUnlockBar = false)
             } else {
                 legacy
             }
@@ -272,16 +278,16 @@ object WindowsLockUnlockPolicy {
                         desktopState.canSendSas ||
                         screenSharingAvailable
                     if (canOperate) {
+                        val ready = !useQuicUnlock || isWinlogonReady(desktopState)
                         LockScreenDecision(
                             mode = LockScreenMode.WINDOWS_LIVE_SERVICE,
                             isLocked = true,
                             useMacRfb = false,
                             keepLiveStream = true,
-                            canSendSas = desktopState.canSendSas || screenSharingAvailable,
-                            showWindowsUnlockBar = true,
+                            canSendSas = desktopState.canSendSas || (!useQuicUnlock && screenSharingAvailable),
+                            showWindowsUnlockBar = ready,
                             showWindowsUserModeCard = false,
-                            useQuicUnlockSession = useQuicUnlock,
-                            showUnlockBar = true,
+                            useQuicUnlockSession = useQuicUnlock && ready,
                             isPreLogon = isPreLogon
                         )
                     } else {
