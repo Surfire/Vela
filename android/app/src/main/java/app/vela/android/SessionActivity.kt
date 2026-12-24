@@ -804,7 +804,8 @@ internal data class PendingOutgoingFile(
     val transferId: Long,
     val filename: String,
     val tempFile: File,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    var accepted: Boolean = false
 )
 
 internal class FileSizeLimitExceededException(val maxBytes: Long) :
@@ -858,7 +859,7 @@ internal fun formatReceivedFileToast(
     return if (exportedToPublicDownloads) {
         "已接收：$displayName$sizeLabel · Downloads/Vela"
     } else {
-        "已接收：$displayName$sizeLabel · 已保存至 $fallbackPath"
+        "保存到下载目录失败：$displayName$sizeLabel · 暂存于 $fallbackPath"
     }
 }
 
@@ -880,6 +881,14 @@ internal class MultiHostFileTransferRegistry {
     private val acceptedIncoming = ConcurrentHashMap<HostTransferKey, PendingIncomingFileOffer>()
     private val pendingIncomingOfferByHost = ConcurrentHashMap<String, PendingIncomingFileOffer>()
     private val bannerByHost = ConcurrentHashMap<String, String>()
+    private val autoAcceptGenerationByHost = ConcurrentHashMap<String, Int>()
+
+    fun allowSessionAutoAccept(hostId: String, generation: Int) {
+        autoAcceptGenerationByHost[hostId] = generation
+    }
+
+    fun shouldAutoAccept(hostId: String, generation: Int, globallyEnabled: Boolean): Boolean =
+        globallyEnabled || autoAcceptGenerationByHost[hostId] == generation
 
     fun registerOutgoing(entry: PendingOutgoingFile) {
         pendingOutgoing[HostTransferKey(entry.hostId, entry.transferId)] = entry
@@ -892,6 +901,12 @@ internal class MultiHostFileTransferRegistry {
         val removed = pendingOutgoing.remove(HostTransferKey(hostId, transferId))
         removed?.tempFile?.delete()
         return removed
+    }
+
+    fun hasTransfer(hostId: String, transferId: Long): Boolean {
+        val key = HostTransferKey(hostId, transferId)
+        return pendingOutgoing.containsKey(key) || acceptedIncoming.containsKey(key) ||
+            pendingIncomingOfferByHost[hostId]?.transferId == transferId
     }
 
     fun putAcceptedIncoming(hostId: String, offer: PendingIncomingFileOffer) {
@@ -912,11 +927,9 @@ internal class MultiHostFileTransferRegistry {
     fun getPendingIncomingOffer(hostId: String): PendingIncomingFileOffer? =
         pendingIncomingOfferByHost[hostId]
 
-    fun clearPendingIncomingOffer(hostId: String, transferId: Long? = null) {
-        val current = pendingIncomingOfferByHost[hostId] ?: return
-        if (transferId == null || current.transferId == transferId) {
-            pendingIncomingOfferByHost.remove(hostId, current)
-        }
+    fun claimPendingIncomingOffer(hostId: String, offer: PendingIncomingFileOffer): Boolean {
+        val pending = pendingIncomingOfferByHost[hostId]
+        return pending === offer && pendingIncomingOfferByHost.remove(hostId, offer)
     }
 
     fun setBanner(hostId: String, banner: String?) {
@@ -946,35 +959,49 @@ internal class MultiHostFileTransferRegistry {
         error: String
     ): FileProgressOutcome {
         val key = HostTransferKey(hostId, transferId)
-        if (error.isNotBlank()) {
+        val outgoing = pendingOutgoing[key]?.takeIf { it.accepted }
+        val incoming = acceptedIncoming[key]
+        if (outgoing == null && incoming == null) return FileProgressOutcome.NoOp
+        if (error.isNotEmpty()) {
             pendingOutgoing.remove(key)?.tempFile?.delete()
             acceptedIncoming.remove(key)
             bannerByHost.remove(hostId)
             return FileProgressOutcome.Failed(error)
         }
-        if (done) {
-            val removed = pendingOutgoing.remove(key)
-            removed?.tempFile?.delete()
-            bannerByHost.remove(hostId)
-            return FileProgressOutcome.Completed(removed)
+        // Legacy senders report done before the receiver commits the file.
+        if (done && outgoing == null) return FileProgressOutcome.NoOp
+        if (outgoing != null && (done || bytesDone == totalBytes)) {
+            outgoing.tempFile.delete()
+            if (bytesDone != outgoing.sizeBytes || totalBytes != outgoing.sizeBytes) {
+                pendingOutgoing.remove(key)
+                bannerByHost.remove(hostId)
+                return FileProgressOutcome.Failed("回执大小不符")
+            }
+            if (done) {
+                pendingOutgoing.remove(key)
+                bannerByHost.remove(hostId)
+                return FileProgressOutcome.Completed(outgoing)
+            }
+            val banner = "对方保存未确认：${outgoing.filename}"
+            bannerByHost[hostId] = banner
+            return FileProgressOutcome.InProgress(banner)
         }
         if (totalBytes > 0L) {
             val pct = ((bytesDone * 100L) / totalBytes).coerceIn(0L, 100L)
-            val label = pendingOutgoing[key]?.filename
-                ?: acceptedIncoming[key]?.filename
-                ?: "文件"
-            val banner = "传输中 $label · $pct%"
+            val banner = "传输中 ${outgoing?.filename ?: incoming?.filename} · $pct%"
             bannerByHost[hostId] = banner
             return FileProgressOutcome.InProgress(banner)
         }
         return FileProgressOutcome.NoOp
     }
 
-    fun cleanupHost(hostId: String) {
+    fun cleanupHost(hostId: String): Boolean {
+        var interrupted = false
         val outIter = pendingOutgoing.entries.iterator()
         while (outIter.hasNext()) {
             val entry = outIter.next()
             if (entry.key.hostId == hostId) {
+                interrupted = true
                 entry.value.tempFile.delete()
                 outIter.remove()
             }
@@ -983,11 +1010,14 @@ internal class MultiHostFileTransferRegistry {
         while (inIter.hasNext()) {
             val entry = inIter.next()
             if (entry.key.hostId == hostId) {
+                interrupted = true
                 inIter.remove()
             }
         }
         pendingIncomingOfferByHost.remove(hostId)
         bannerByHost.remove(hostId)
+        autoAcceptGenerationByHost.remove(hostId)
+        return interrupted
     }
 
     fun cleanupAll() {
@@ -998,6 +1028,7 @@ internal class MultiHostFileTransferRegistry {
         acceptedIncoming.clear()
         pendingIncomingOfferByHost.clear()
         bannerByHost.clear()
+        autoAcceptGenerationByHost.clear()
     }
 }
 
@@ -1719,7 +1750,6 @@ class SessionActivity : FragmentActivity() {
         val initialClientCursor = VelaAppPrefs.isClientCursorEnabled(this)
         val initialColorMode = VelaAppPrefs.getVideoColorMode(this)
         val initialSwapCtrlCmd = VelaAppPrefs.isSwapCtrlCmdEnabled(this)
-        val initialAutoAcceptFiles = VelaAppPrefs.isAutoAcceptFilesEnabled(this)
         val initialTelemetryHud = VelaAppPrefs.isTelemetryHudEnabled(this)
         val initialTouchpadConfig = VelaAppPrefs.loadTouchpadTuningConfig(this)
         val initialAutoImeLocked = !VelaAppPrefs.loadAutoShowKeyboard(this)
@@ -1773,7 +1803,6 @@ class SessionActivity : FragmentActivity() {
             clientCursorEnabled = initialClientCursor,
             videoColorMode = initialColorMode,
             swapCtrlAndCmd = initialSwapCtrlCmd,
-            sessionAutoAcceptFiles = initialAutoAcceptFiles,
             telemetryHudEnabled = initialTelemetryHud,
             isPortrait = initialPortrait,
             touchpadConfig = initialTouchpadConfig,
@@ -2034,13 +2063,14 @@ class SessionActivity : FragmentActivity() {
         val activeConnected = activeSlot?.isConnected == true && activeSlot.helloAcked
         val lastPongMs = activeSlot?.lastPongAtMs ?: sessionStore.current.lastPongAtMs
         val slotGen = activeSlot?.connectGeneration?.toLong() ?: connectGeneration.toLong()
-        when (val probe = backgroundResumeProbe.onResume(nowMs, activeConnected, lastPongMs, slotGen)) {
+        val probeTimestampUs = SystemClock.elapsedRealtimeNanos() / 1000L
+        when (val probe = backgroundResumeProbe.onResume(nowMs, activeConnected, lastPongMs, slotGen, probeTimestampUs)) {
             is ResumeProbeDecision.ProbeNow -> {
                 cancelResumeProbeTimeout()
                 val probeId = probe.probeId
                 val targetClient = activeSlot?.nativeClient ?: client
                 lifecycleScope.launch(Dispatchers.IO) {
-                    targetClient.sendPing(SystemClock.elapsedRealtimeNanos() / 1000L)
+                    targetClient.sendPing(probeTimestampUs)
                 }
                 val timeoutTask = Runnable {
                     resumeProbeTimeoutRunnable = null
@@ -2224,6 +2254,7 @@ class SessionActivity : FragmentActivity() {
         if (slot.intentionalDisconnect) return
         val nativeClient = slot.nativeClient ?: return
         val generation = ++slot.connectGeneration
+        clearInterruptedFileTransfers(hostId)
         thumbnailBudgeter.invalidateHost(hostId)
         slot.isTransportConnected = false
         slot.helloAcked = false
@@ -6909,15 +6940,15 @@ class SessionActivity : FragmentActivity() {
 
         SessionOverlayLayerModifierAnchor()
 
+        val incomingFileHostId = uiState.activeHostId
         SessionIncomingFileOfferOverlay(
             hostName = uiState.hostName,
             offer = uiState.pendingIncomingFileOffer,
-            onReject = { offer -> rejectIncomingFileOffer(offer, "用户已拒绝") },
+            onReject = { offer -> respondToDisplayedFileOffer(incomingFileHostId, offer, accept = false) },
             onAcceptAndAutoAcceptSession = { offer ->
-                sessionStore.setSessionAutoAcceptFiles(true)
-                acceptIncomingFileOffer(offer)
+                respondToDisplayedFileOffer(incomingFileHostId, offer, accept = true, autoAcceptSession = true)
             },
-            onAccept = { offer -> acceptIncomingFileOffer(offer) }
+            onAccept = { offer -> respondToDisplayedFileOffer(incomingFileHostId, offer, accept = true) }
         )
 
         val activeHandleAnchor = if (uiState.isPortrait) {
@@ -9144,7 +9175,7 @@ class SessionActivity : FragmentActivity() {
             thumbnailBudgeter.invalidateHost(hostId)
             clearPendingDisplaySwitch(hostId)
             displayThumbnailWarmupRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
-            fileTransferRegistry.cleanupHost(hostId)
+            clearInterruptedFileTransfers(hostId)
 
             if (isActive) {
                 ndkFallbackLatchedForConnection = false
@@ -9229,7 +9260,7 @@ class SessionActivity : FragmentActivity() {
             slot.hasFirstFrame = false
             slot.remoteLocked = false
             displayThumbnailWarmupRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
-            fileTransferRegistry.cleanupHost(hostId)
+            clearInterruptedFileTransfers(hostId)
             val usbOnlyMode = VelaAppPrefs.getUsbTransportMode(this@SessionActivity) == UsbTransportMode.USB_ONLY
             val displayError = if (usbOnlyMode) {
                 UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage(error)
@@ -9916,8 +9947,9 @@ class SessionActivity : FragmentActivity() {
                                 nowUs = nowUs,
                                 receivedAtMs = nowMs
                             )
-                            backgroundResumeProbe.onPongReceived(nowMs)
-                            cancelResumeProbeTimeout()
+                            if (backgroundResumeProbe.onPongReceived(sample.tsUs)) {
+                                cancelResumeProbeTimeout()
+                            }
                             if (awaitingSurfaceResumeFrame && slot.helloAcked) {
                                 slot.transport.requestKeyframe()
                             }
@@ -9970,7 +10002,11 @@ class SessionActivity : FragmentActivity() {
                         val sha256Hex = o.optString("sha256_hex", "").trim().lowercase()
                         if (transferId > 0L) {
                             val offer = PendingIncomingFileOffer(transferId, safeName, sizeBytes, sha256Hex)
-                            if (sizeBytes < 0L || sizeBytes > MAX_INCOMING_FILE_BYTES) {
+                            if (fileTransferRegistry.hasTransfer(hostId, transferId)) {
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    slotClient.sendFileResponse(transferId, accepted = false, reason = "duplicate transfer ID")
+                                }
+                            } else if (sizeBytes < 0L || sizeBytes > MAX_INCOMING_FILE_BYTES) {
                                 lifecycleScope.launch(Dispatchers.IO) {
                                     slotClient.sendFileResponse(
                                         transferId = transferId,
@@ -9981,8 +10017,11 @@ class SessionActivity : FragmentActivity() {
                                 if (isActive) {
                                     showToast("已拒绝超大文件：$safeName（上限 512 MB）", 2600L)
                                 }
-                            } else if (sessionStore.current.sessionAutoAcceptFiles || VelaAppPrefs.isAutoAcceptFilesEnabled(this@SessionActivity)) {
-                                acceptIncomingFileOffer(offer, hostId = hostId, targetClient = slotClient)
+                            } else if (fileTransferRegistry.shouldAutoAccept(
+                                    hostId, generation, VelaAppPrefs.isAutoAcceptFilesEnabled(this@SessionActivity)
+                                )
+                            ) {
+                                acceptIncomingFileOffer(offer, hostId, generation, slotClient)
                             } else {
                                 val replaced = fileTransferRegistry.setPendingIncomingOffer(hostId, offer)
                                 if (replaced != null && replaced.transferId != transferId) {
@@ -10004,8 +10043,9 @@ class SessionActivity : FragmentActivity() {
                         val accepted = o.optBoolean("accepted", false)
                         val reason = o.optString("reason")
                         val pending = fileTransferRegistry.getOutgoing(hostId, transferId)
-                        if (pending != null) {
+                        if (pending != null && !pending.accepted) {
                             if (accepted) {
+                                pending.accepted = true
                                 val banner = "正在发送 ${pending.filename}…"
                                 fileTransferRegistry.setBanner(hostId, banner)
                                 if (isActive) {
@@ -10062,7 +10102,7 @@ class SessionActivity : FragmentActivity() {
                                     sessionStore.setFileTransferBanner(null)
                                 }
                                 if (outcome.outgoing != null) {
-                                    showToast("已发送：${outcome.outgoing.filename}", 2200L)
+                                    showToast("对方已保存：${outcome.outgoing.filename}", 2200L)
                                 }
                             }
                             is FileProgressOutcome.InProgress -> {
@@ -12033,6 +12073,13 @@ class SessionActivity : FragmentActivity() {
         showToast(if (nextEnabled) "声音已开启" else "已静音", 1400L)
     }
 
+    private fun clearInterruptedFileTransfers(hostId: String) {
+        if (fileTransferRegistry.cleanupHost(hostId)) {
+            if (sessionHub.isActive(hostId)) sessionStore.setFileTransferBanner(null)
+            showToast("连接中断，文件保存未确认", 2800L)
+        }
+    }
+
     private fun resolveDownloadDir(): File {
         val base = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
         return File(base, "Vela").apply { mkdirs() }
@@ -12077,6 +12124,7 @@ class SessionActivity : FragmentActivity() {
             return
         }
         val targetHostId = activeSlot.hostId
+        val targetGeneration = activeSlot.connectGeneration
         val (filename, reportedSize) = resolvePickedFileMeta(uri)
         if (reportedSize > MAX_INCOMING_FILE_BYTES) {
             showToast("文件超过 512 MB 限制，无法发送", 2600L)
@@ -12108,7 +12156,8 @@ class SessionActivity : FragmentActivity() {
                     return@launch
                 }
 
-                if (sessionHub.getSlot(targetHostId)?.isConnected != true) {
+                if (!SlotGenerationGate.isCurrent(sessionHub.getSlot(targetHostId), targetGeneration) ||
+                    activeSlot.nativeClient !== targetClient || !activeSlot.isConnected) {
                     tempFile.delete()
                     fileTransferRegistry.setBanner(targetHostId, null)
                     withContext(Dispatchers.Main) {
@@ -12132,6 +12181,7 @@ class SessionActivity : FragmentActivity() {
                 val offered = targetClient.sendFileOffer(transferId, filename, sizeBytes, sha256Hex)
                 withContext(Dispatchers.Main) {
                     if (offered) {
+                        if (fileTransferRegistry.getOutgoing(targetHostId, transferId)?.accepted != false) return@withContext
                         val waitingBanner = "等待电脑接收 $filename (${VelaFileTransferUtils.formatByteSize(sizeBytes)})…"
                         fileTransferRegistry.setBanner(targetHostId, waitingBanner)
                         if (sessionHub.isActive(targetHostId)) {
@@ -12168,23 +12218,61 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
+    private fun respondToDisplayedFileOffer(
+        hostId: String,
+        offer: PendingIncomingFileOffer,
+        accept: Boolean,
+        autoAcceptSession: Boolean = false
+    ) {
+        val slot = sessionHub.activeSlot ?: return
+        val targetClient = slot.nativeClient ?: return
+        if (slot.hostId != hostId || !slot.isConnected ||
+            !fileTransferRegistry.claimPendingIncomingOffer(hostId, offer)
+        ) return
+
+        val generation = slot.connectGeneration
+        if (accept) {
+            if (autoAcceptSession) fileTransferRegistry.allowSessionAutoAccept(hostId, generation)
+            acceptIncomingFileOffer(offer, hostId, generation, targetClient)
+        } else {
+            sessionStore.clearIncomingFileOffer(offer.transferId)
+            lifecycleScope.launch(Dispatchers.IO) {
+                if (isCurrentSlotGeneration(hostId, generation)) {
+                    targetClient.sendFileResponse(offer.transferId, accepted = false, reason = "用户已拒绝")
+                }
+            }
+            showToast("已拒绝接收 ${offer.filename}", 1600L)
+        }
+    }
+
     private fun acceptIncomingFileOffer(
         offer: PendingIncomingFileOffer,
-        hostId: String = sessionHub.activeHostId ?: connectHostId,
-        targetClient: VelaNativeClient = sessionHub.getSlot(hostId)?.nativeClient ?: client
+        hostId: String,
+        generation: Int,
+        targetClient: VelaNativeClient
     ) {
-        fileTransferRegistry.clearPendingIncomingOffer(hostId, offer.transferId)
         if (sessionHub.isActive(hostId)) {
             sessionStore.clearIncomingFileOffer(offer.transferId)
         }
         fileTransferRegistry.putAcceptedIncoming(hostId, offer)
         lifecycleScope.launch(Dispatchers.IO) {
-            targetClient.setDownloadDir(resolveDownloadDir().absolutePath)
-            targetClient.authorizeFileTransfer(
-                transferId = offer.transferId,
-                maxSizeBytes = offer.sizeBytes.coerceIn(0L, MAX_INCOMING_FILE_BYTES)
+            val destination = resolveDownloadDir()
+            if (!isCurrentSlotGeneration(hostId, generation)) return@launch
+            val ready = destination.isDirectory && targetClient.setDownloadDir(destination.absolutePath) &&
+                targetClient.authorizeFileTransfer(offer.transferId, offer.sizeBytes)
+            val sent = targetClient.sendFileResponse(
+                offer.transferId, accepted = ready, reason = if (ready) "" else "download_dir_unavailable"
             )
-            targetClient.sendFileResponse(offer.transferId, accepted = true, reason = "")
+            if (!ready || !sent) {
+                withContext(Dispatchers.Main) {
+                    if (!isCurrentSlotGeneration(hostId, generation) ||
+                        fileTransferRegistry.removeAcceptedIncoming(hostId, offer.transferId) == null
+                    ) return@withContext
+                    fileTransferRegistry.setBanner(hostId, null)
+                    if (sessionHub.isActive(hostId)) sessionStore.setFileTransferBanner(null)
+                    showToast("无法接收文件，请检查连接或下载目录", 2400L)
+                }
+            }
         }
         val sizeLabel = if (offer.sizeBytes > 0L) {
             " (${VelaFileTransferUtils.formatByteSize(offer.sizeBytes)})"
@@ -12199,27 +12287,7 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
-    private fun rejectIncomingFileOffer(
-        offer: PendingIncomingFileOffer,
-        reason: String,
-        silent: Boolean = false,
-        hostId: String = sessionHub.activeHostId ?: connectHostId,
-        targetClient: VelaNativeClient = sessionHub.getSlot(hostId)?.nativeClient ?: client
-    ) {
-        fileTransferRegistry.clearPendingIncomingOffer(hostId, offer.transferId)
-        fileTransferRegistry.removeAcceptedIncoming(hostId, offer.transferId)
-        if (sessionHub.isActive(hostId)) {
-            sessionStore.clearIncomingFileOffer(offer.transferId)
-        }
-        lifecycleScope.launch(Dispatchers.IO) {
-            targetClient.sendFileResponse(offer.transferId, accepted = false, reason = reason)
-        }
-        if (!silent) {
-            showToast("已拒绝接收 ${offer.filename}", 1600L)
-        }
-    }
-
-    private fun exportToPublicDownloads(sourceFile: File, displayName: String): Boolean {
+    private fun exportToPublicDownloads(sourceFile: File, displayName: String, sizeBytes: Long): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !sourceFile.isFile) return false
         return try {
             val safeName = VelaFileTransferUtils.sanitizeFilename(displayName)
@@ -12230,17 +12298,18 @@ class SessionActivity : FragmentActivity() {
             }
             val resolver = contentResolver
             val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
-            val stream = resolver.openOutputStream(itemUri)
-            if (stream == null) {
-                resolver.delete(itemUri, null, null)
+            try {
+                val copied = checkNotNull(resolver.openOutputStream(itemUri)).use { out ->
+                    sourceFile.inputStream().use { input -> input.copyTo(out) }
+                }
+                check(copied == sizeBytes)
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                check(resolver.update(itemUri, values, null, null) == 1)
+            } catch (e: Exception) {
+                runCatching { resolver.delete(itemUri, null, null) }
                 return false
             }
-            stream.use { out ->
-                sourceFile.inputStream().use { input -> input.copyTo(out) }
-            }
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(itemUri, values, null, null)
             // Delete internal staging file immediately after verified MediaStore export (prevents 2x disk bloat).
             runCatching { sourceFile.delete() }
             true
@@ -12299,7 +12368,7 @@ class SessionActivity : FragmentActivity() {
             android.util.Log.w("Vela", "Discarded unexpected incoming file #$transferId from $hostId without accepted FileOffer")
             return
         }
-        if (!VelaFileTransferUtils.verifyIncomingFileSha256(offer.sha256Hex, sha256Hex)) {
+        if (sizeBytes != offer.sizeBytes || !VelaFileTransferUtils.verifyIncomingFileSha256(offer.sha256Hex, sha256Hex)) {
             runCatching { file.delete() }
             fileTransferRegistry.setBanner(hostId, null)
             if (slotClient != null) {
@@ -12309,7 +12378,7 @@ class SessionActivity : FragmentActivity() {
                         bytesDone = sizeBytes.coerceAtLeast(0L),
                         totalBytes = offer.sizeBytes.coerceAtLeast(sizeBytes).coerceAtLeast(0L),
                         done = true,
-                        error = "SHA-256 verification failed"
+                        error = "size or SHA-256 verification failed"
                     )
                 }
             }
@@ -12324,10 +12393,17 @@ class SessionActivity : FragmentActivity() {
         }
         val displayName = VelaFileTransferUtils.sanitizeFilename(offer.filename)
         lifecycleScope.launch(Dispatchers.IO) {
-            val exported = exportToPublicDownloads(file, displayName)
-            fileTransferRegistry.setBanner(hostId, null)
+            val exported = exportToPublicDownloads(file, displayName, sizeBytes)
+            val current = SlotGenerationGate.isCurrent(sessionHub.getSlot(hostId), generation)
+            if (current) {
+                slotClient?.sendFileProgress(
+                    transferId = transferId, bytesDone = sizeBytes, totalBytes = offer.sizeBytes,
+                    done = true, error = if (exported) "" else "commit_failed"
+                )
+                fileTransferRegistry.setBanner(hostId, null)
+            }
             withContext(Dispatchers.Main) {
-                if (sessionHub.isActive(hostId)) {
+                if (current && sessionHub.isActive(hostId)) {
                     sessionStore.setFileTransferBanner(null)
                 }
                 showToast(

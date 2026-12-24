@@ -386,7 +386,6 @@ data class SessionUiState(
     val clientCursorEnabled: Boolean = VelaAppPrefs.DEFAULT_CLIENT_CURSOR_ENABLED,
     val videoColorMode: String = VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE,
     val swapCtrlAndCmd: Boolean = VelaAppPrefs.DEFAULT_SWAP_CTRL_CMD,
-    val sessionAutoAcceptFiles: Boolean = VelaAppPrefs.DEFAULT_AUTO_ACCEPT_FILES,
     val remoteAudioEnabled: Boolean = VelaAppPrefs.DEFAULT_REMOTE_AUDIO_ENABLED,
     val usbTransportMode: UsbTransportMode = VelaAppPrefs.DEFAULT_USB_TRANSPORT_MODE,
     val micStreamingEnabled: Boolean = false,

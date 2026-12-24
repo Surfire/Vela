@@ -1925,10 +1925,10 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        // Force strictly closed-GOP IDR keyframes (prevent Apple Silicon HEVC from emitting Open-GOP
+        // Request closed-GOP IDR keyframes (prevent Apple Silicon HEVC from emitting Open-GOP
         // CRA frames whose pictures can reference across GOP resets and cause brief visual artifacts
         // on Tailscale/WAN recovery — Issue #16).
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
+        let gopStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: Self.maxFrameDelayCount as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
@@ -1965,6 +1965,17 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             throw NSError(domain: "VelaCapture", code: Int(prepStatus), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionPrepareToEncodeFrames failed for \(codec.rawValue)/\(colorMode.rawValue): \(prepStatus)"])
         }
 
+        // Check the prepared encoder once, after profile selection. Some encoders
+        // reject the option or cannot report it. Do not claim a closed GOP in either case.
+        var actual: Unmanaged<CFTypeRef>?
+        let readStatus = VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP,
+                                               allocator: nil, valueOut: &actual)
+        let reported = actual?.takeRetainedValue() as? Bool
+        let isOpen = readStatus == noErr ? reported : nil
+        let level = gopStatus == noErr && isOpen == false ? "INFO" : "WARN"
+        let openGop = isOpen.map { String($0) } ?? "unknown"
+        VelaDiagnosticLog.log("capture", level: level,
+                              "VideoToolbox GOP codec=\(codec.rawValue) size=\(width)x\(height) set=\(gopStatus) read=\(readStatus) open=\(openGop)")
         return (session, boxPtr)
     }
 

@@ -77,7 +77,6 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         clientCursorEnabled: Boolean,
         videoColorMode: String,
         swapCtrlAndCmd: Boolean,
-        sessionAutoAcceptFiles: Boolean,
         telemetryHudEnabled: Boolean,
         isPortrait: Boolean,
         touchpadConfig: TouchpadTuningConfig = TouchpadTuningConfig(),
@@ -109,7 +108,6 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 clientCursorEnabled = clientCursorEnabled,
                 videoColorMode = videoColorMode,
                 swapCtrlAndCmd = swapCtrlAndCmd,
-                sessionAutoAcceptFiles = sessionAutoAcceptFiles,
                 telemetryHudEnabled = telemetryHudEnabled,
                 isPortrait = isPortrait,
                 touchpadConfig = touchpadConfig.sanitized(),
@@ -715,10 +713,6 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
 
     fun setSwapCtrlAndCmd(enabled: Boolean) {
         _state.update { it.copy(swapCtrlAndCmd = enabled) }
-    }
-
-    fun setSessionAutoAcceptFiles(enabled: Boolean) {
-        _state.update { it.copy(sessionAutoAcceptFiles = enabled) }
     }
 
     fun setRemoteAudioEnabled(enabled: Boolean) {
