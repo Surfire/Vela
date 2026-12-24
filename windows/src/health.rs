@@ -1054,6 +1054,25 @@ mod tests {
     }
 
     #[test]
+    fn legacy_marker_still_binds_the_current_agent_without_an_edition() {
+        let marker: crate::config::ServiceInstanceMarker =
+            serde_json::from_value(serde_json::json!({
+                "service_instance_id": "svc-100-1000",
+                "service_version": "0.8.0",
+                "service_build": "38",
+                "service_pid": 100,
+                "active_session_id": 1,
+                "agent_pid": 200,
+                "updated_unix_ms": 12000
+            }))
+            .unwrap();
+        let mut ev = base_companion_evidence(12_000);
+        ev.expected_service_instance_id = Some(marker.service_instance_id);
+        ev.expected_agent_pid = marker.agent_pid;
+        assert!(evaluate_service_health(&ev).identity_trusted);
+    }
+
+    #[test]
     fn service_ready_requires_every_invariant() {
         let now = 100_000;
         let ready = evaluate_service_health(&base_companion_evidence(now));
