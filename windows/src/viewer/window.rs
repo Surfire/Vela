@@ -2094,8 +2094,7 @@ pub struct InPlaceRetryPlan {
     pub switch_commands: Vec<ViewerSlotCommand>,
 }
 
-/// Scheduled auto-reconnect attempt produced when a remote host closes QUIC for a session switch
-/// (`"session handoff"` or `"server shutdown (code 0)"`).
+/// Scheduled auto-reconnect for a host session switch or silent loss after Windows unlock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandoffReconnectSchedule {
     pub delay_ms: u64,
@@ -2177,7 +2176,7 @@ impl ViewerSessionCoordinator {
 
     /// Evaluates whether a disconnect on `slot_id` should trigger frame-preserving &
     /// fullscreen-preserving auto-reconnect (`[200, 450, 900, 1800, 3500, 6000]` ms) with subtle
-    /// status `"正在切换远程会话…"`.
+    /// status `"正在切换远程会话…"`. A confirmed unlock probe timeout consumes the first attempt immediately.
     pub fn evaluate_handoff_disconnect(
         &mut self,
         pool: &ViewerSessionPool,
@@ -2201,9 +2200,19 @@ impl ViewerSessionCoordinator {
             return None;
         }
         let attempt_idx = self.handoff_retries.get(slot_id).copied().unwrap_or(0);
-        let Some(&delay_ms) = SESSION_HANDOFF_RETRY_DELAYS_MS.get(attempt_idx) else {
+        let Some(&scheduled_delay) = SESSION_HANDOFF_RETRY_DELAYS_MS.get(attempt_idx) else {
             self.handoff_retries.remove(slot_id);
             return None;
+        };
+        // The transport already waited for the unlocked host. Spend the usual first
+        // attempt immediately, preserving the remaining retry budget and backoff.
+        let delay_ms = if attempt_idx == 0
+            && recent_windows_unlock
+            && reason == vela_transport::TransportError::UnlockProbeTimeout.to_string()
+        {
+            0
+        } else {
+            scheduled_delay
         };
         let status = if zh {
             "正在切换远程会话…"
@@ -4013,7 +4022,11 @@ mod win32 {
                                 slot_id.clone(),
                                 Instant::now() + Duration::from_millis(sched.delay_ms),
                             );
-                            self.arm_next_handoff_timer();
+                            if sched.delay_ms == 0 {
+                                self.process_due_handoff_reconnects();
+                            } else {
+                                self.arm_next_handoff_timer();
+                            }
                             self.layout_children();
                             self.sync_canvas_visibility();
                             self.repaint_toolbar();
@@ -7433,8 +7446,10 @@ mod win32 {
 mod cross_platform_tests {
     use super::*;
     use crate::keymap::vk;
-    use crate::viewer::client_conn::DisconnectKind;
+    use crate::viewer::client_conn::{ClientSlotEvent, DisconnectKind, ViewerSlotHandle};
     use crate::viewer::display_planner::ViewerDisplayMode;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use vela_transport::{VelaServer, VelaSession};
 
     fn sample_host(id: &str, name: &str) -> SavedHost {
         SavedHost {
@@ -7573,23 +7588,20 @@ mod cross_platform_tests {
         assert!(!coord.hud_visible());
     }
 
-    #[tokio::test]
-    async fn windows_unlock_handoff_recovers_after_quic_timeout() {
-        use crate::viewer::client_conn::{classify_disconnect_reason, spawn_viewer_slot};
+    async fn open_unlock_slot(
+        server: &VelaServer,
+        host: SavedHost,
+        pool: &ViewerSessionPool,
+    ) -> (
+        ViewerSlotHandle,
+        VelaSession,
+        UnboundedReceiver<ClientSlotEvent>,
+    ) {
+        use crate::viewer::client_conn::spawn_viewer_slot;
         use crate::viewer::display_planner::ViewerDisplayTarget;
         use vela_protocol::{Orientation, PROTOCOL_VERSION};
-        use vela_transport::VelaServer;
 
-        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
-        let mut host = sample_host("win", "WinStation");
-        host.lan_ip = "127.0.0.1".into();
-        host.port = server.local_addr().unwrap().port();
-        host.fingerprint = server.fingerprint_hex();
-        host.pairing_token = server.pairing_token();
-        let pool = ViewerSessionPool::new();
-        let mut coord = ViewerSessionCoordinator::new();
-        pool.open_slot(host.clone());
-        let conn_gen = coord.allocate_generation("win");
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         let handle = spawn_viewer_slot(
             &tokio::runtime::Handle::current(),
             "win".into(),
@@ -7602,31 +7614,304 @@ mod cross_platform_tests {
             },
             60,
             None,
-            |_| {},
+            move |event| {
+                let _ = tx.send(event);
+            },
         );
-        let mut lock = ViewerLockUiState::default();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let sess = server.accept().await.unwrap();
-            let ControlMessage::Hello { prefer_codec, .. } = sess.recv_control().await.unwrap()
-            else {
-                panic!("missing Hello")
-            };
-            sess.send_control(&ControlMessage::HelloAck {
-                protocol_version: PROTOCOL_VERSION,
-                host_name: "WinStation".into(),
-                display_width: 1920,
-                display_height: 1080,
-                scale: 1,
-                orientation: Orientation::Landscape,
-                active_codec: prefer_codec,
+        let sess = server.accept().await.unwrap();
+        let ControlMessage::Hello {
+            prefer_codec,
+            pairing_token,
+            ..
+        } = sess.recv_control().await.unwrap()
+        else {
+            panic!("missing Hello")
+        };
+        if pool.slot("win").unwrap().is_handoff_reconnecting {
+            assert!(pairing_token.is_none(), "pairing token was replayed");
+        }
+        sess.send_control(&ControlMessage::HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            host_name: "WinStation".into(),
+            display_width: 1920,
+            display_height: 1080,
+            scale: 1,
+            orientation: Orientation::Landscape,
+            active_codec: prefer_codec,
+        })
+        .await
+        .unwrap();
+        sess.send_control(&ControlMessage::HostCapabilities {
+            host_os: "windows".into(),
+            audio_supported: true,
+            file_transfer_supported: true,
+            p2p_endpoint_id: String::new(),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            sess.recv_control().await.unwrap(),
+            ControlMessage::ClientCapabilities { .. }
+        ));
+        assert!(matches!(
+            sess.recv_control().await.unwrap(),
+            ControlMessage::ProtocolExtensionCapabilities {
+                supports_desktop_state_v2: true,
+                ..
+            }
+        ));
+        let Some(ClientSlotEvent::Connected {
+            fingerprint,
+            remote_label,
+            ..
+        }) = events.recv().await
+        else {
+            panic!("missing Connected")
+        };
+        assert!(fingerprint == server.fingerprint_hex());
+        pool.mark_slot_connected("win", &remote_label, false)
+            .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(ClientSlotEvent::Control {
+                msg: ControlMessage::HelloAck { .. },
+                ..
+            })
+        ));
+        let Some(ClientSlotEvent::Control {
+            msg: ControlMessage::HostCapabilities { host_os, .. },
+            ..
+        }) = events.recv().await
+        else {
+            panic!("missing HostCapabilities")
+        };
+        assert_eq!(host_os, "windows");
+        pool.update_slot("win", |slot| slot.host_os = host_os);
+        (handle, sess, events)
+    }
+
+    async fn echo_ping(session: &VelaSession, ts_us: u64) {
+        session
+            .send_control(&ControlMessage::Pong {
+                ts_us,
+                rtt_us: 0,
+                fps: 60,
+                bitrate_kbps: 0,
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn windows_unlock_silent_loss_before_response() {
+        verify_silent_unlock_recovery(None).await;
+    }
+
+    #[tokio::test]
+    async fn windows_unlock_silent_loss_after_acceptance() {
+        verify_silent_unlock_recovery(Some(Duration::ZERO)).await;
+    }
+
+    #[tokio::test]
+    async fn windows_unlock_silent_loss_after_healthy_probes() {
+        // Remain connected longer than the recovery deadline before cutting the link.
+        verify_silent_unlock_recovery(Some(Duration::from_millis(1150))).await;
+    }
+
+    async fn verify_silent_unlock_recovery(delay: Option<Duration>) {
+        use tokio::net::UdpSocket;
+        let local = "127.0.0.1:0".parse().unwrap();
+        let server = VelaServer::bind_with_auth_policy(local, None, true).unwrap();
+        let dest = server.local_addr().unwrap();
+        let relay = UdpSocket::bind(local).await.unwrap();
+        let mut host = sample_host("win", "WinStation");
+        host.lan_ip = "127.0.0.1".into();
+        host.port = relay.local_addr().unwrap().port();
+        host.fingerprint = server.fingerprint_hex();
+        host.pairing_token = server.pairing_token();
+        let pool = ViewerSessionPool::new();
+        pool.open_slot(host.clone());
+        let mut coord = ViewerSessionCoordinator::new();
+        let generation = coord.allocate_generation("win");
+        let mut lock = ViewerLockUiState::default();
+
+        // Keep both UDP endpoints open. Drop packets in both directions without sending
+        // a close, handoff notice or ICMP error to the viewer.
+        let cut = Arc::new(AtomicBool::new(false));
+        let blocked = cut.clone();
+        let proxy = tokio::spawn(async move {
+            let mut buf = [0; 65536];
+            let mut client = None;
+            loop {
+                let (len, src) = relay.recv_from(&mut buf).await.unwrap();
+                if blocked.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let dst = if src == dest {
+                    client.unwrap()
+                } else {
+                    client = Some(src);
+                    dest
+                };
+                relay.send_to(&buf[..len], dst).await.unwrap();
+            }
+        });
+
+        let (handle, old, mut events) = tokio::time::timeout(Duration::from_secs(5), async {
+            let (handle, old, mut events) = open_unlock_slot(&server, host.clone(), &pool).await;
+            host.pairing_token.clear();
+            pool.reconcile_persisted_host("win", host);
+            let host_os = pool.slot("win").unwrap().host_os;
+            let state = if delay.is_some() {
+                DesktopStateKind::PreLogon
+            } else {
+                DesktopStateKind::Locked
+            };
+            old.send_control(&ControlMessage::DesktopStateV2 {
+                session_id: 1,
+                desktop_epoch: 1,
+                state,
+                desktop_name: "Winlogon".into(),
+                can_capture_secure_desktop: true,
+                can_send_sas: true,
+                input_frozen: false,
+                suggested_username: "alice".into(),
+            })
+            .await
+            .unwrap();
+            let Some(ClientSlotEvent::Control { msg, .. }) = events.recv().await else {
+                panic!("missing desktop state")
+            };
+            handle_viewer_lock_or_file_control(&host_os, &mut lock, &msg);
+            assert_eq!(lock.desktop_state, state);
+            assert!(lock.push_text("test"));
+            assert!(lock.submit_unlock(&host_os, &handle));
+            let request_id = loop {
+                if let ControlMessage::UnlockSessionRequest { request_id, .. } =
+                    old.recv_control().await.unwrap()
+                {
+                    break request_id;
+                }
+            };
+            if let Some(delay) = delay {
+                old.send_control(&ControlMessage::UnlockSessionResponse {
+                    request_id,
+                    accepted: true,
+                    error_code: None,
+                    message: String::new(),
+                })
+                .await
+                .unwrap();
+                let Some(ClientSlotEvent::Control { msg, .. }) = events.recv().await else {
+                    panic!("missing unlock response")
+                };
+                handle_viewer_lock_or_file_control(&host_os, &mut lock, &msg);
+                assert!(lock.unlock_in_flight_req_id.is_none());
+                // If the old desktop stays reachable for a while, answer its probes normally.
+                if !delay.is_zero() {
+                    let until = tokio::time::sleep(delay);
+                    tokio::pin!(until);
+                    loop {
+                        tokio::select! {
+                            _ = &mut until => break,
+                            msg = old.recv_control() => {
+                                let ControlMessage::Ping { ts_us } = msg.unwrap() else {
+                                    panic!("unexpected command after unlock")
+                                };
+                                echo_ping(&old, ts_us).await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            (handle, old, events)
+        })
+        .await
+        .expect("unlock on original authenticated connection");
+
+        assert!(
+            !handle.is_closed(),
+            "viewer disconnected before the silent cut"
+        );
+        let start = Instant::now();
+        cut.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (kind, reason) = loop {
+                match events.recv().await.unwrap() {
+                    ClientSlotEvent::Control {
+                        msg: ControlMessage::Pong { .. },
+                        ..
+                    } => continue,
+                    ClientSlotEvent::Disconnected { kind, reason, .. } => break (kind, reason),
+                    _ => panic!("unexpected event during loss"),
+                }
+            };
+            let detection = start.elapsed();
+            assert!(handle.is_closed());
+            assert_eq!(kind, DisconnectKind::NetworkLost);
+            assert_eq!(reason, "unlock probe timeout");
+            let schedule = coord
+                .evaluate_handoff_disconnect(
+                    &pool,
+                    "win",
+                    kind,
+                    &reason,
+                    lock.take_recent_windows_unlock(Instant::now()),
+                    true,
+                )
+                .expect("a recent unlock must trigger recovery on silent loss");
+            assert_eq!(schedule.delay_ms, 0);
+            assert!(!coord.accepts_event("win", generation));
+            let plan = coord.begin_scheduled_handoff_attempt(&pool, "win").unwrap();
+            assert!(coord.accepts_event("win", plan.conn_gen));
+            assert!(plan.host.pairing_token.is_empty());
+            assert!(lock.build_submit_unlock_message("windows").is_none());
+            cut.store(false, Ordering::Relaxed);
+            let (handle, fresh, mut events) = open_unlock_slot(&server, plan.host, &pool).await;
+            assert!(old.peer_auth_id().is_some() && old.peer_auth_id() == fresh.peer_auth_id());
+            assert!(handle.send_control(ControlMessage::Ping { ts_us: 12345 }));
+            loop {
+                match fresh.recv_control().await.unwrap() {
+                    ControlMessage::UnlockSessionRequest { .. } => panic!("replayed unlock"),
+                    ControlMessage::Ping { ts_us: 12345 } => break,
+                    _ => {}
+                }
+            }
+            echo_ping(&fresh, 12345).await;
             assert!(matches!(
-                sess.recv_control().await.unwrap(),
-                ControlMessage::ClientCapabilities { .. }
+                events.recv().await,
+                Some(ClientSlotEvent::Control {
+                    msg: ControlMessage::Pong { ts_us: 12345, .. },
+                    ..
+                })
             ));
-            pool.mark_slot_connected("win", "127.0.0.1", false);
+            let total = start.elapsed();
+            eprintln!("unlock recovery delay={delay:?} detection={detection:?} total={total:?}");
+            assert!(total < Duration::from_secs(1));
+        })
+        .await
+        .expect("silent cut to authenticated Pong in under one second");
+        proxy.abort();
+    }
+
+    #[tokio::test]
+    async fn windows_unlock_handoff_recovers_after_quic_timeout() {
+        use crate::viewer::client_conn::classify_disconnect_reason;
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let mut host = sample_host("win", "WinStation");
+        host.lan_ip = "127.0.0.1".into();
+        host.port = server.local_addr().unwrap().port();
+        host.fingerprint = server.fingerprint_hex();
+        host.pairing_token = server.pairing_token();
+        let pool = ViewerSessionPool::new();
+        let mut coord = ViewerSessionCoordinator::new();
+        pool.open_slot(host.clone());
+        let conn_gen = coord.allocate_generation("win");
+        let mut lock = ViewerLockUiState::default();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (handle, sess, _events) = open_unlock_slot(&server, host, &pool).await;
             for (os, state) in [
                 ("macos", DesktopStateKind::Locked),
                 ("windows", DesktopStateKind::Locked),
@@ -7701,8 +7986,35 @@ mod cross_platform_tests {
                 .begin_scheduled_handoff_attempt(&pool, "win")
                 .is_none()
         );
-        handle.disconnect();
         server.close();
+    }
+
+    #[test]
+    fn windows_unlock_probe_only_accelerates_the_first_valid_attempt() {
+        let pool = ViewerSessionPool::new();
+        let mut coord = ViewerSessionCoordinator::new();
+        pool.open_slot(sample_host("win", "WinStation"));
+        coord.allocate_generation("win");
+        pool.mark_slot_connected("win", "127.0.0.1", false);
+        let reason = "unlock probe timeout";
+        let mut next = |recent| {
+            coord
+                .evaluate_handoff_disconnect(
+                    &pool,
+                    "win",
+                    DisconnectKind::NetworkLost,
+                    reason,
+                    recent,
+                    true,
+                )
+                .map(|s| s.delay_ms)
+        };
+        assert_eq!(next(false), None);
+        assert_eq!(next(true), Some(0));
+        for delay in [450, 900, 1800, 3500, 6000] {
+            assert_eq!(next(false), Some(delay));
+        }
+        assert_eq!(next(false), None);
     }
 
     #[test]
@@ -7710,6 +8022,7 @@ mod cross_platform_tests {
         use crate::viewer::client_conn::classify_disconnect_reason;
         for (reason, user_closed) in [
             ("connection closed", true),
+            ("unlock probe timeout", true),
             ("remote host disconnected", false),
             ("error 401", false),
             ("cancelled", false),
