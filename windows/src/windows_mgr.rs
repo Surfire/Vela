@@ -577,6 +577,69 @@ pub fn resolve_window_id_in_locations(
         .map(|e| e.window_id)
 }
 
+/// Planned action for [`WindowManager::pull_window`] so physical displays handle both
+/// single-monitor bring-to-front/unminimize and multi-monitor cross-display pulls cleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PullWindowAction {
+    /// Window is already visible on the active physical monitor — raise & focus in place
+    /// without needlessly shrinking/centering or polluting cross-display return tracking.
+    BringToFrontOnly,
+    /// Move (or unminimize) the window onto `target_monitor` at `dst` and record the move
+    /// against `target_display_id` (`"virtual"`, `"primary"`, or `"physical:..."`).
+    MoveAndRecord {
+        dst: SavedWindowRect,
+        target_display_id: String,
+    },
+}
+
+/// Resolves the canonical display ID (`"virtual"`, `"primary"`, or `"physical:..."`) matching
+/// `bounds` `(left, top, width, height)` in `displays`.
+pub fn resolve_display_id_for_bounds(
+    bounds: (i32, i32, i32, i32),
+    displays: &[DisplayPlacementBounds],
+) -> String {
+    if let Some(exact) = displays.iter().find(|d| d.monitor_rect == bounds) {
+        return exact.display_id.clone();
+    }
+    let cx = bounds.0 + bounds.2 / 2;
+    let cy = bounds.1 + bounds.3 / 2;
+    if let Some(containing) = displays
+        .iter()
+        .find(|d| is_center_in_monitor(cx, cy, d.monitor_rect))
+    {
+        return containing.display_id.clone();
+    }
+    "primary".to_string()
+}
+
+/// Resolves the canonical display ID containing the center of `rect`.
+pub fn resolve_display_id_for_rect(
+    rect: SavedWindowRect,
+    displays: &[DisplayPlacementBounds],
+) -> String {
+    resolve_display_id_for_bounds((rect.left, rect.top, rect.width, rect.height), displays)
+}
+
+/// Pure testable planner for `PullWindow` across both virtual and physical displays.
+pub fn plan_pull_window_action(
+    orig: SavedWindowRect,
+    was_iconic: bool,
+    origin_display_id: &str,
+    target_monitor: (i32, i32, i32, i32),
+    displays: &[DisplayPlacementBounds],
+) -> PullWindowAction {
+    let target_display_id = resolve_display_id_for_bounds(target_monitor, displays);
+    let already_on_target = origin_display_id.eq_ignore_ascii_case(&target_display_id);
+    if !was_iconic && already_on_target && !target_display_id.eq_ignore_ascii_case("virtual") {
+        return PullWindowAction::BringToFrontOnly;
+    }
+    let dst = compute_pulled_rect(orig, target_monitor);
+    PullWindowAction::MoveAndRecord {
+        dst,
+        target_display_id,
+    }
+}
+
 /// Manages window enumeration, cross-display spatial moves, pull/return state, app icons, and thumbnails.
 #[derive(Default)]
 pub struct WindowManager {
@@ -735,21 +798,47 @@ impl WindowManager {
     pub fn pull_window(&self, window_id: u32, target_monitor: (i32, i32, i32, i32)) {
         #[cfg(windows)]
         {
+            let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only();
             let displays = windows_impl::enumerate_display_placement_bounds_win32();
-            let origin_display_id = windows_impl::window_display_id_win32(window_id, &displays);
-            if let Some(prev) = windows_impl::move_window_to_monitor(window_id, target_monitor)
-                && let Ok(mut tracker) = self.spatial.lock()
-            {
-                let (pid, app_name, bundle_id) = windows_impl::window_identity_win32(window_id);
-                tracker.record_move(
-                    window_id,
-                    pid,
-                    app_name,
-                    bundle_id,
-                    origin_display_id,
-                    "virtual".to_string(),
-                    prev,
-                );
+            if let Some((orig, was_iconic)) = windows_impl::snapshot_window_rect_win32(window_id) {
+                let origin_display_id = resolve_display_id_for_rect(orig, &displays);
+                match plan_pull_window_action(
+                    orig,
+                    was_iconic,
+                    &origin_display_id,
+                    target_monitor,
+                    &displays,
+                ) {
+                    PullWindowAction::BringToFrontOnly => {
+                        windows_impl::focus_window_win32(window_id);
+                    }
+                    PullWindowAction::MoveAndRecord {
+                        dst,
+                        target_display_id,
+                    } => {
+                        windows_impl::apply_pulled_window_rect_win32(
+                            window_id,
+                            dst,
+                            was_iconic,
+                            orig.was_maximized,
+                        );
+                        if !origin_display_id.eq_ignore_ascii_case(&target_display_id)
+                            && let Ok(mut tracker) = self.spatial.lock()
+                        {
+                            let (pid, app_name, bundle_id) =
+                                windows_impl::window_identity_win32(window_id);
+                            tracker.record_move(
+                                window_id,
+                                pid,
+                                app_name,
+                                bundle_id,
+                                origin_display_id,
+                                target_display_id,
+                                orig,
+                            );
+                        }
+                    }
+                }
             }
         }
         #[cfg(not(windows))]
@@ -1486,19 +1575,20 @@ mod windows_impl {
     };
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyIcon, EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE,
-        GetAncestor, GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetIconInfo,
-        GetShellWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic,
-        IsWindow, IsWindowVisible, IsZoomed, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SW_MAXIMIZE,
-        SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW,
-        SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT,
-        WM_GETICON, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        BringWindowToTop, DestroyIcon, EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM,
+        GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassLongPtrW, GetClassNameW, GetForegroundWindow,
+        GetIconInfo, GetShellWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+        GetWindowTextW, GetWindowThreadProcessId, HICON, HWND_TOP, ICON_BIG, ICON_SMALL,
+        ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PW_RENDERFULLCONTENT,
+        SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
+        SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_GETICON, WS_CHILD,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     use windows_core::{BOOL, PCWSTR, PWSTR};
 
@@ -1748,12 +1838,49 @@ mod windows_impl {
         if id == 0 { None } else { Some(id) }
     }
 
-    pub fn move_window_to_monitor(
-        window_id: u32,
-        target_monitor: (i32, i32, i32, i32),
-    ) -> Option<SavedWindowRect> {
+    /// Reliably raises and focuses `hwnd` even when invoked from a background session-agent
+    /// process subject to Windows `ForegroundLockTimeout` (attaching thread input to the current
+    /// foreground thread for the duration of the raise, and always detaching).
+    fn bring_window_to_front_win32(hwnd: HWND) {
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only();
+        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+            return;
+        }
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let cur_tid = GetCurrentThreadId();
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if !fg_hwnd.0.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+    }
+
+    pub fn snapshot_window_rect_win32(window_id: u32) -> Option<(SavedWindowRect, bool)> {
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only();
         let hwnd = HWND(window_id as usize as *mut c_void);
-        if hwnd.0.is_null() {
+        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
             return None;
         }
         let was_iconic = unsafe { IsIconic(hwnd).as_bool() };
@@ -1775,38 +1902,63 @@ mod windows_impl {
             unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
             r
         };
-        let orig = SavedWindowRect {
-            left: rect.left,
-            top: rect.top,
-            width: (rect.right - rect.left).max(320),
-            height: (rect.bottom - rect.top).max(240),
-            was_maximized,
-        };
+        Some((
+            SavedWindowRect {
+                left: rect.left,
+                top: rect.top,
+                width: (rect.right - rect.left).max(320),
+                height: (rect.bottom - rect.top).max(240),
+                was_maximized,
+            },
+            was_iconic,
+        ))
+    }
+
+    pub fn apply_pulled_window_rect_win32(
+        window_id: u32,
+        dst: SavedWindowRect,
+        was_iconic: bool,
+        was_maximized: bool,
+    ) {
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only();
+        let hwnd = HWND(window_id as usize as *mut c_void);
+        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+            return;
+        }
         if was_iconic || was_maximized {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
         }
-        let dst = compute_pulled_rect(orig, target_monitor);
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
-                None,
+                Some(HWND_TOP),
                 dst.left,
                 dst.top,
                 dst.width,
                 dst.height,
-                SWP_NOZORDER,
+                SWP_SHOWWINDOW,
             );
             if was_maximized {
                 let _ = ShowWindow(hwnd, SW_MAXIMIZE);
             }
-            let _ = SetForegroundWindow(hwnd);
         }
+        bring_window_to_front_win32(hwnd);
+    }
+
+    pub fn move_window_to_monitor(
+        window_id: u32,
+        target_monitor: (i32, i32, i32, i32),
+    ) -> Option<SavedWindowRect> {
+        let (orig, was_iconic) = snapshot_window_rect_win32(window_id)?;
+        let dst = compute_pulled_rect(orig, target_monitor);
+        apply_pulled_window_rect_win32(window_id, dst, was_iconic, orig.was_maximized);
         Some(orig)
     }
 
     pub fn restore_window_rect(window_id: u32, rect: SavedWindowRect) {
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only();
         let hwnd = HWND(window_id as usize as *mut c_void);
         if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
             return;
@@ -1987,15 +2139,7 @@ mod windows_impl {
 
     pub fn focus_window_win32(window_id: u32) {
         let hwnd = HWND(window_id as usize as *mut c_void);
-        if hwnd.0.is_null() {
-            return;
-        }
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
-        }
+        bring_window_to_front_win32(hwnd);
     }
 
     // ---- App Icon Extraction (`WM_GETICON` -> `GetClassLongPtrW` -> `SHGetFileInfoW`) ----
@@ -3514,6 +3658,119 @@ mod tests {
             (-4000, -4000, 800, 600),
             vdd,
             primary_work
+        ));
+    }
+
+    #[test]
+    fn pull_window_planner_handles_single_and_multi_monitor_physical_and_virtual_displays() {
+        let primary = DisplayPlacementBounds {
+            display_id: "primary".into(),
+            label: "Primary".into(),
+            device_name: r"\\.\DISPLAY1".into(),
+            is_virtual: false,
+            is_primary: true,
+            monitor_rect: (0, 0, 1920, 1080),
+            work_area: (0, 0, 1920, 1040),
+        };
+        let secondary = DisplayPlacementBounds {
+            display_id: r"physical:\\.\DISPLAY2".into(),
+            label: "Secondary".into(),
+            device_name: r"\\.\DISPLAY2".into(),
+            is_virtual: false,
+            is_primary: false,
+            monitor_rect: (1920, 0, 2560, 1440),
+            work_area: (1920, 0, 2560, 1400),
+        };
+        let vdd = DisplayPlacementBounds {
+            display_id: "virtual".into(),
+            label: "Vela Virtual".into(),
+            device_name: r"\\.\DISPLAY3".into(),
+            is_virtual: true,
+            is_primary: false,
+            monitor_rect: (-1200, 0, 1200, 2000),
+            work_area: (-1200, 0, 1200, 2000),
+        };
+        let displays = vec![primary.clone(), secondary.clone(), vdd.clone()];
+
+        // 1. Single-monitor / same physical monitor visible window -> BringToFrontOnly (no resize/tracker pollution).
+        let on_primary = SavedWindowRect {
+            left: 100,
+            top: 100,
+            width: 900,
+            height: 600,
+            was_maximized: false,
+        };
+        assert_eq!(
+            resolve_display_id_for_rect(on_primary, &displays),
+            "primary"
+        );
+        assert_eq!(
+            plan_pull_window_action(on_primary, false, "primary", (0, 0, 1920, 1080), &displays),
+            PullWindowAction::BringToFrontOnly
+        );
+
+        // 2. Minimized window whose normal rect is on the same physical monitor -> restores & fits cleanly.
+        assert!(matches!(
+            plan_pull_window_action(on_primary, true, "primary", (0, 0, 1920, 1080), &displays),
+            PullWindowAction::MoveAndRecord {
+                ref target_display_id,
+                ..
+            } if target_display_id == "primary"
+        ));
+
+        // 3. Multi-monitor physical pull (Secondary -> Primary): moves onto Primary, records actual
+        //    "primary" target_display_id (NOT hardcoded "virtual"), and returns cleanly to Secondary!
+        let on_secondary = SavedWindowRect {
+            left: 2100,
+            top: 120,
+            width: 1200,
+            height: 800,
+            was_maximized: false,
+        };
+        let origin = resolve_display_id_for_rect(on_secondary, &displays);
+        assert_eq!(origin, r"physical:\\.\DISPLAY2");
+        let action =
+            plan_pull_window_action(on_secondary, false, &origin, (0, 0, 1920, 1080), &displays);
+        let (dst, target_id) = match action {
+            PullWindowAction::MoveAndRecord {
+                dst,
+                target_display_id,
+            } => (dst, target_display_id),
+            other => panic!("expected MoveAndRecord, got {other:?}"),
+        };
+        assert_eq!(target_id, "primary");
+        assert!(
+            is_center_in_monitor(
+                dst.left + dst.width / 2,
+                dst.top + dst.height / 2,
+                (0, 0, 1920, 1080)
+            ),
+            "pulled rect must land inside active physical monitor: {dst:?}"
+        );
+
+        let mut tracker = WindowSpatialTracker::new();
+        tracker.record_move(
+            777,
+            4242,
+            "Code".into(),
+            "code.exe".into(),
+            origin.clone(),
+            target_id,
+            on_secondary,
+        );
+        let returned = tracker
+            .remove_return(777)
+            .expect("tracked physical pull must return");
+        assert_eq!(returned.original_display_id, r"physical:\\.\DISPLAY2");
+        assert_eq!(returned.original_rect, on_secondary);
+
+        // 4. Virtual display pull still targets "virtual".
+        assert!(matches!(
+            plan_pull_window_action(on_primary, false, "primary", (-1200, 0, 1200, 2000), &displays),
+            PullWindowAction::MoveAndRecord {
+                ref target_display_id,
+                ..
+            } if target_display_id == "virtual"
         ));
     }
 }

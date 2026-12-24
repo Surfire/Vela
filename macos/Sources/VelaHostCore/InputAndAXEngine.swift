@@ -3946,22 +3946,40 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return (outData as Data).base64EncodedString()
     }
 
-    public func pullWindowToVirtualDisplay(windowId: UInt32, virtualBounds: CGRect) {
+    public func pullWindowToVirtualDisplay(
+        windowId: UInt32,
+        virtualBounds: CGRect,
+        targetDisplayId: String = "virtual"
+    ) {
         guard AXIsProcessTrusted() else { return }
         axQueue.async {
-            self.pullWindowOnAxQueue(windowId: windowId, virtualBounds: virtualBounds, forceRefit: false)
+            self.pullWindowOnAxQueue(
+                windowId: windowId,
+                virtualBounds: virtualBounds,
+                forceRefit: false,
+                targetDisplayId: targetDisplayId
+            )
         }
     }
 
-    public func focusWindow(windowId: UInt32, virtualBounds: CGRect) {
+    public func focusWindow(
+        windowId: UInt32,
+        virtualBounds: CGRect,
+        targetDisplayId: String = "virtual"
+    ) {
         guard AXIsProcessTrusted() else { return }
         axQueue.async {
             guard let info = self.windowInfoSnapshot(windowId: windowId) else { return }
             guard !Self.shouldSkipSelfProcessAX(targetPid: info.pid) else { return }
-            let isInsideVirtual = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
+            let isInsideTarget = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
 
-            if !isInsideVirtual {
-                self.pullWindowOnAxQueue(windowId: windowId, virtualBounds: virtualBounds, forceRefit: false)
+            if !isInsideTarget {
+                self.pullWindowOnAxQueue(
+                    windowId: windowId,
+                    virtualBounds: virtualBounds,
+                    forceRefit: false,
+                    targetDisplayId: targetDisplayId
+                )
                 return
             }
 
@@ -4578,7 +4596,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// `AXSize` is written immediately or overflows the target display's visible height.
     /// Uses `WindowPlacementLedger` + per-window generation tokens so repeated or mid-return pulls
     /// preserve the exact physical-display anchor and avoid redundant jitter when already fitted.
-    internal func pullWindowOnAxQueue(windowId: UInt32, virtualBounds: CGRect, forceRefit: Bool) {
+    internal func pullWindowOnAxQueue(
+        windowId: UInt32,
+        virtualBounds: CGRect,
+        forceRefit: Bool,
+        targetDisplayId: String = "virtual"
+    ) {
         guard let info = windowInfoSnapshot(windowId: windowId) else { return }
         guard !Self.shouldSkipSelfProcessAX(targetPid: info.pid) else {
             VelaDiagnosticLog.log("window", level: "WARN", "Skipping pull/refit for self-process windowId=\(windowId) pid=\(info.pid)")
@@ -4587,9 +4610,24 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard let axWin = findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame),
               !Self.isSelfProcessAXElement(axWin) else { return }
 
+        var minRef: CFTypeRef?
+        let isMinimized = (AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success)
+            && ((minRef as? Bool) == true)
+        var fsRef: CFTypeRef?
+        let isFullScreen = (AXUIElementCopyAttributeValue(axWin, "AXFullScreen" as CFString, &fsRef) == .success)
+            && ((fsRef as? Bool) == true)
+
+        // Physical display same-monitor fast path: if already visible on the active physical
+        // display, raise & focus cleanly without shrinking/centering or recording a fake move.
+        if targetDisplayId != "virtual" && !forceRefit && !isMinimized && !isFullScreen &&
+            Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds) {
+            bringWindowToFront(pid: info.pid, axWin: axWin, checkMinimized: false)
+            return
+        }
+
         let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: virtualBounds)
         let descriptors = Self.enumerateDisplayDescriptors(virtualDisplayID: nil, screenNames: [:])
-        let currentDisplayId = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
+        let currentDisplayId = (targetDisplayId == "virtual" && Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds))
             ? "virtual"
             : (Self.resolveDisplayDescriptor(forWindowFrame: info.frame, displays: descriptors)?.displayId ?? "primary")
         stateLock.lock()
@@ -4601,7 +4639,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             physicalDisplayBounds: phys.all,
             primaryDisplayBounds: phys.primary,
             originalDisplayId: currentDisplayId,
-            targetDisplayId: "virtual"
+            targetDisplayId: targetDisplayId
         )
         stateLock.unlock()
 
@@ -4610,13 +4648,6 @@ public final class InputAndAXEngine: @unchecked Sendable {
         case let .proceed(_, wasPulled):
             alreadyPulled = wasPulled
         }
-
-        var minRef: CFTypeRef?
-        let isMinimized = (AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success)
-            && ((minRef as? Bool) == true)
-        var fsRef: CFTypeRef?
-        let isFullScreen = (AXUIElementCopyAttributeValue(axWin, "AXFullScreen" as CFString, &fsRef) == .success)
-            && ((fsRef as? Bool) == true)
 
         let topInset: CGFloat = 34
         let targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + topInset)
