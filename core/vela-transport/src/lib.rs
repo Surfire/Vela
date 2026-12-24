@@ -4397,12 +4397,19 @@ impl VelaSession {
         let conn = self.conn.clone();
         let mut eof_fut = Box::pin(bridge.eof_notify().notified_owned());
         eof_fut.as_mut().enable();
+        // Quinn's explicit close overwrites a previously received ApplicationClosed
+        // with LocallyClosed. Keep the peer reason when EOF follows a graceful exit.
+        let close_if_open = move || {
+            if !conn.is_closed() {
+                conn.close_with_code(0, b"usb_bridge_eof");
+            }
+        };
         if bridge.is_eof() {
-            conn.close_with_code(0, b"usb_bridge_eof");
+            close_if_open();
         } else {
             let watcher = tokio::spawn(async move {
                 eof_fut.await;
-                conn.close_with_code(0, b"usb_bridge_eof");
+                close_if_open();
             });
             self.usb_eof_task = Some(watcher.abort_handle());
         }
@@ -6717,8 +6724,11 @@ mod tests {
                 )
                 .await
                 .expect("send video over usb bridge");
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            server.close();
+            assert!(matches!(
+                session.recv_control().await.unwrap(),
+                ControlMessage::Ping { ts_us: 9091 }
+            ));
+            server.close_gracefully(b"server shutdown").await;
         });
 
         let (client, label, observed_fp) = connect_race_with_p2p_and_usb(
@@ -6759,8 +6769,24 @@ mod tests {
             other => panic!("expected video over usb bridge, got {other:?}"),
         }
 
-        client.close();
-        server_task.await.unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 9091 })
+            .await
+            .unwrap();
+        // Read only after the bridge EOF watcher has run, so local cleanup cannot
+        // silently replace the peer's previously delivered close reason.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            server_task.await.unwrap();
+            while !client.usb_eof_task.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+            assert!(matches!(
+                client.recv_control().await,
+                Err(TransportError::PeerShutdown(reason)) if reason == "server shutdown"
+            ));
+        })
+        .await
+        .expect("USB bridge should close promptly");
     }
 
     #[tokio::test]
