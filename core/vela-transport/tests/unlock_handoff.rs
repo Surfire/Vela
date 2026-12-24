@@ -364,12 +364,17 @@ async fn responsive_quic_stays_live_without_app_reply_then_detects_a_later_cut()
 
 #[tokio::test]
 async fn wan_unlock_survives_brief_loss_then_detects_blackhole_within_550ms() {
-    timeout(TEST_LIMIT, async {
-        let pair = SessionPair::connect_with_delay("windows", true, WAN_ONE_WAY).await;
+    let check = async |one_way| {
+        let pair = SessionPair::connect_with_delay("windows", true, one_way).await;
         pair.submit_unlock(1).await;
         pair.expect_short_cut_recovered().await;
         pair.expect_no_false_close().await;
         pair.expect_cut_detected(WAN_RECOVERY_LIMIT).await;
+    };
+    timeout(TEST_LIMIT, async {
+        // At 174 ms RTT, the outbound half-trip and the return ACK after
+        // a 150 ms interruption already account for more than 400 ms.
+        tokio::join!(check(WAN_ONE_WAY), check(Duration::from_millis(87)));
     })
     .await
     .expect("test deadline");

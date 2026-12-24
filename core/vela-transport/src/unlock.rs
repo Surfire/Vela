@@ -3,12 +3,15 @@
 use super::{ControlMessage, Duration, QuicConn};
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep_until, timeout};
 use vela_protocol::DesktopStateKind;
 
 const HANDOFF_WINDOW: Duration = Duration::from_secs(30);
-const PROBE_INTERVAL: Duration = Duration::from_millis(100);
+// Leave room for the replacement handshake and control round trip. Sampling
+// every 25 ms lets probes sent after a short loss return inside that budget.
+const PROBE_INTERVAL: Duration = Duration::from_millis(25);
 const ACK_BUDGET: Duration = Duration::from_millis(400);
+const MIN_PROBES: u32 = 3;
 
 #[derive(Default)]
 pub(super) struct UnlockWatch {
@@ -117,28 +120,45 @@ fn acknowledgements(conn: &QuicConn) -> u64 {
 
 async fn lost_path(conn: &QuicConn) -> bool {
     let mut acks = acknowledgements(conn);
+    // Start at the estimated arrival of the unlock request. If the first
+    // reply is lost, its outbound flight must not consume the outage budget.
+    // Any actual ACK below supersedes this initial estimate.
+    let mut last_progress = Instant::now() + conn.rtt() / 2;
+    let mut probes = 0;
     loop {
-        sleep(PROBE_INTERVAL).await;
+        // One sliding budget for all probes. An ACK for earlier data can arrive
+        // during a later probe. Waiting a full timeout for each FIN in sequence
+        // would charge the viewer twice for the same outage on high-RTT links.
+        let deadline =
+            last_progress + ACK_BUDGET.max(conn.rtt().saturating_mul(2) + PROBE_INTERVAL);
+        let next = Instant::now() + PROBE_INTERVAL;
+        sleep_until(if probes >= MIN_PROBES {
+            next.min(deadline)
+        } else {
+            next
+        })
+        .await;
         if conn.is_closed() {
             return false;
         }
         let current = acknowledgements(conn);
         if current != acks {
             acks = current;
+            last_progress = Instant::now();
+            probes = 0;
             continue;
+        }
+        // A delayed scheduler tick or lack of stream credit is not path loss.
+        if probes >= MIN_PROBES && Instant::now() >= deadline {
+            return true;
         }
 
         // A zero-length FIN is ACK-eliciting. The peer reads EOF before any
         // stream kind, so even a busy Winlogon worker need not handle a Ping.
-        // Lack of stream credit alone is not evidence of a failed path.
         let Ok(mut stream) = conn.open_uni().await else {
             return false;
         };
         stream.finish();
-        let budget = ACK_BUDGET.max(conn.rtt().saturating_mul(4));
-        if timeout(budget, stream.stopped()).await.is_err() && acknowledgements(conn) == current {
-            return true;
-        }
-        acks = acknowledgements(conn);
+        probes += 1;
     }
 }
