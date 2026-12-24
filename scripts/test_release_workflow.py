@@ -101,18 +101,20 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
             with tarfile.open(archive_path, "r:gz") as tf:
                 self.assertIn("Vela-v0.8.0/README.md", tf.getnames())
 
-    def test_release_yml_runs_perf_gate_sequentially(self) -> None:
-        text = RELEASE_YML.read_text(encoding="utf-8")
-        self.assertIn(
-            "cargo test --manifest-path core/Cargo.toml --locked --workspace "
-            "-- --skip wan_150ms_1pct_perf_gate --skip eu240_2pct_perf_gate --skip mobile_5g_60ms_spikes_perf_gate",
-            text,
-        )
-        self.assertIn(
-            "cargo test --manifest-path core/Cargo.toml --locked -p vela-transport "
-            "--test rtc_quic_e2e_perf_gate -- --test-threads=1",
-            text,
-        )
+    def test_ci_and_release_run_perf_gate_sequentially(self) -> None:
+        for workflow in (RELEASE_YML, RELEASE_YML.with_name("ci.yml")):
+            with self.subTest(workflow=workflow.name):
+                text = workflow.read_text(encoding="utf-8")
+                self.assertIn(
+                    "cargo test --manifest-path core/Cargo.toml --locked --workspace "
+                    "-- --skip wan_150ms_1pct_perf_gate --skip eu240_2pct_perf_gate --skip mobile_5g_60ms_spikes_perf_gate",
+                    text,
+                )
+                self.assertIn(
+                    "cargo test --manifest-path core/Cargo.toml --locked -p vela-transport "
+                    "--test rtc_quic_e2e_perf_gate -- --test-threads=1",
+                    text,
+                )
 
     def test_package_macos_script_syntax_and_hdiutil_retry(self) -> None:
         proc = subprocess.run(
