@@ -399,6 +399,63 @@ class SessionStateStoreTest {
     }
 
     @Test
+    fun sameResolutionSwitchWaitsForRenderedOutputAfterTargetConfirmation() {
+        val coord = SwitchTransitionCoordinator()
+        val snap = coord.arm(
+            "mac", 3, SwitchTransitionKind.DISPLAY_SWITCH, nowMs = 1L,
+            outputAfterNs = 100L, awaitingDisplayId = "B", baselineWidth = 1920, baselineHeight = 1080
+        )
+        val a = longArrayOf(12, 5, 10, 1, 1920, 1080, 0, 90)
+        assertEquals(90L, ndkRenderedGopStartNs(a, lastDecoded = 0L)) // Cold start.
+        assertNull(ndkRenderedGopStartNs(a, lastDecoded = 12L))
+        val submittedOnly = longArrayOf(12, 6, 11, 1, 1920, 1080, 0, 140)
+        assertNull(ndkRenderedGopStartNs(submittedOnly, lastDecoded = 12L))
+
+        // Additional outgoing frames may arrive after sending DisplayTargetControl.
+        assertFalse(coord.onRenderedFrame("mac", 3, true, 110L, snap.token))
+        assertFalse(coord.isWaitingForDisplayOutput(snap.token))
+        assertFalse(coord.confirmDisplay("mac", 3, "A", nowNs = 115L))
+        assertTrue(coord.confirmDisplay("mac", 3, "B", nowNs = 120L))
+        assertFalse(coord.confirmDisplay("mac", 3, "B", nowNs = 130L))
+        assertTrue(coord.isWaitingForDisplayOutput(snap.token))
+        val delayedA = longArrayOf(13, 5, 11, 1, 1920, 1080, 0, 110)
+        assertFalse(coord.onRenderedFrame("mac", 3, true, ndkRenderedGopStartNs(delayedA, 12L)!!, snap.token))
+        assertTrue(coord.isBlockingInput)
+        val freshB = longArrayOf(14, 5, 10, 1, 1920, 1080, 0, 130)
+        assertTrue(coord.onRenderedFrame("mac", 3, true, ndkRenderedGopStartNs(freshB, 13L)!!, snap.token))
+        assertFalse(coord.isWaitingForDisplayOutput(snap.token))
+        assertFalse(coord.isBlockingInput)
+    }
+
+    @Test
+    fun sameResolutionRetryRejectsAnEarlierOutputEvenWhenPollingRestarts() {
+        val coord = SwitchTransitionCoordinator()
+        val snap = coord.arm(
+            "mac", 3, SwitchTransitionKind.DISPLAY_SWITCH, nowMs = 1L,
+            outputAfterNs = 100L, baselineWidth = 1920, baselineHeight = 1080
+        )
+        val old = longArrayOf(12, 5, 10, 1, 1920, 1080, 0, 90)
+        assertTrue(coord.onTimeout("mac", 3, snap.token))
+        assertFalse(coord.isWaitingForDisplayOutput(snap.token))
+        assertFalse(coord.onRenderedFrame("mac", 3, true, ndkRenderedGopStartNs(old, 0L)!!, snap.token))
+        assertFalse(coord.onRenderedFrame("mac", 3, true, ndkRenderedGopStartNs(old.copyOf(7), 0L)!!, snap.token))
+        assertTrue(coord.isTimedOut)
+        assertTrue(coord.isBlockingInput)
+
+        val retry = coord.onRetry(nowMs = 2L, nowNs = 150L)!!
+        assertFalse(coord.isWaitingForDisplayOutput(snap.token))
+        assertTrue(coord.isWaitingForDisplayOutput(retry.token))
+        assertFalse(coord.onRenderedFrame("mac", 3, true, 160L, snap.token))
+        assertFalse(coord.onRenderedFrame("mac", 3, true, 150L, retry.token))
+        assertTrue(coord.isBlockingInput)
+        // Identical size and GOP/frame IDs are valid when a new buffer actually reaches the Surface.
+        val b = longArrayOf(14, 5, 10, 1, 1920, 1080, 0, 160)
+        assertTrue(coord.onRenderedFrame("mac", 3, true, ndkRenderedGopStartNs(b, 13L)!!, retry.token))
+        assertFalse(coord.isBlockingInput)
+        assertNull(coord.activeSnapshot)
+    }
+
+    @Test
     fun switchTransitionTokenIsolationAndSameResolutionABASwitchSafety() {
         val coord = SwitchTransitionCoordinator()
 
@@ -408,8 +465,7 @@ class SessionStateStoreTest {
             targetConnectGeneration = 2,
             kind = SwitchTransitionKind.HOST_SWITCH,
             nowMs = 1_000L,
-            baselineGopId = 5,
-            baselineFrameId = 10,
+            outputAfterNs = 1_000L * 1_000_000,
             baselineWidth = 1920,
             baselineHeight = 1080
         )
@@ -422,11 +478,7 @@ class SessionStateStoreTest {
                 hostId = "host-a",
                 connectGeneration = 1,
                 helloAcked = true,
-                nowMs = 1_050L,
-                gopId = 5,
-                frameId = 11,
-                width = 1920,
-                height = 1080,
+                gopStartNs = 1_050L * 1_000_000,
                 callbackToken = sw1.token
             )
         )
@@ -435,7 +487,7 @@ class SessionStateStoreTest {
                 hostId = "host-b",
                 connectGeneration = 1, // stale generation
                 helloAcked = true,
-                nowMs = 1_060L,
+                gopStartNs = 1_060L * 1_000_000,
                 callbackToken = sw1.token
             )
         )
@@ -444,7 +496,7 @@ class SessionStateStoreTest {
                 hostId = "host-b",
                 connectGeneration = 2,
                 helloAcked = false, // pre-HelloAck!
-                nowMs = 1_070L,
+                gopStartNs = 1_070L * 1_000_000,
                 callbackToken = sw1.token
             )
         )
@@ -456,8 +508,7 @@ class SessionStateStoreTest {
             targetConnectGeneration = 1,
             kind = SwitchTransitionKind.HOST_SWITCH,
             nowMs = 1_100L,
-            baselineGopId = 5,
-            baselineFrameId = 10,
+            outputAfterNs = 1_100L * 1_000_000,
             baselineWidth = 1920,
             baselineHeight = 1080
         )
@@ -469,7 +520,7 @@ class SessionStateStoreTest {
                 hostId = "host-b",
                 connectGeneration = 2,
                 helloAcked = true,
-                nowMs = 1_110L,
+                gopStartNs = 1_110L * 1_000_000,
                 callbackToken = sw1.token
             )
         )
@@ -478,11 +529,7 @@ class SessionStateStoreTest {
                 hostId = "host-a",
                 connectGeneration = 1,
                 helloAcked = true,
-                nowMs = 1_115L,
-                gopId = 5,
-                frameId = 10,
-                width = 1920,
-                height = 1080,
+                gopStartNs = 1_115L * 1_000_000,
                 callbackToken = sw1.token // stale callback from before Switch #2!
             )
         )
@@ -491,18 +538,14 @@ class SessionStateStoreTest {
         assertFalse(coord.isTimedOut)
         assertTrue(coord.isBlockingInput)
 
-        // 3. Same resolution (1920x1080) & same frameId (gop=5, frame=10) on A->B->A:
+        // 3. Same resolution (1920x1080) on A->B->A:
         //    Fresh rendered output matching (host-a, gen=1, token=2, helloAcked=true) cleanly clears Switch #2!
         assertTrue(
             coord.onRenderedFrame(
                 hostId = "host-a",
                 connectGeneration = 1,
                 helloAcked = true,
-                nowMs = 1_130L,
-                gopId = 5,
-                frameId = 10,
-                width = 1920,
-                height = 1080,
+                gopStartNs = 1_130L * 1_000_000,
                 callbackToken = sw2.token
             )
         )
@@ -514,14 +557,15 @@ class SessionStateStoreTest {
             targetHostId = "host-b",
             targetConnectGeneration = 3,
             kind = SwitchTransitionKind.HOST_SWITCH,
-            nowMs = 2_000L
+            nowMs = 2_000L,
+            outputAfterNs = 2_000L * 1_000_000
         )
         assertTrue(coord.onTimeout("host-b", 3, sw3.token))
         assertTrue(coord.isTimedOut)
         assertTrue("Timeout must NEVER auto-clear to operable; remote input stays frozen", coord.isBlockingInput)
 
         // User retry mints a fresh token while keeping input frozen until real rendered output lands
-        val retried = coord.onRetry(nowMs = 5_100L)
+        val retried = coord.onRetry(nowMs = 5_100L, nowNs = 5_100_000_000L)
         assertNotNull(retried)
         assertTrue(retried!!.token > sw3.token)
         assertFalse(coord.isTimedOut)
@@ -532,7 +576,7 @@ class SessionStateStoreTest {
                 hostId = "host-b",
                 connectGeneration = 3,
                 helloAcked = true,
-                nowMs = 5_200L,
+                gopStartNs = 5_200L * 1_000_000,
                 callbackToken = retried.token
             )
         )
