@@ -6322,6 +6322,13 @@ final class VelaHostCoreTests: XCTestCase {
         engine.syntheticEventInterceptorForTest = { collector.append($0) }
         let bounds = CGRect(x: 100, y: 50, width: 1920, height: 1080)
 
+        // An idle stop must not inject a global key event or open another event source.
+        let initialGeneration = engine.syntheticEventSourceGenerationForTest
+        engine.resetPressedButtons()
+        XCTAssertTrue(collector.snapshot().isEmpty)
+        XCTAssertEqual(engine.syntheticEventSourceGenerationForTest, initialGeneration)
+        collector.clear()
+
         // 1. Hold Shift (56) + A (0) AND concurrent Left + Right mouse buttons, then resetPressedButtons()
         XCTAssertTrue(engine.handleKey(macKeycode: 56, modifiers: 0x01, down: true))
         XCTAssertTrue(engine.handleKey(macKeycode: 0, modifiers: 0x01, down: true))
@@ -6370,6 +6377,10 @@ final class VelaHostCoreTests: XCTestCase {
             resetEvents.contains(.flagsChanged(keycode: 0, flagsRaw: 0)),
             "resetPressedButtons must flush empty .flagsChanged"
         )
+
+        collector.clear()
+        engine.resetPressedButtons()
+        XCTAssertTrue(collector.snapshot().isEmpty, "Releasing held keys must not re-arm the modifier flush")
 
         // 2. Concurrent multi-button independent release: releasing Left leaves Right held until reset
         XCTAssertEqual(
@@ -7895,13 +7906,16 @@ final class VelaHostCoreTests: XCTestCase {
         engine.pinchZoom(scaleDelta: 0.2, xNorm: 0.5, yNorm: 0.5, displayBounds: bounds)
         XCTAssertEqual(collector.snapshot().last, .flagsChanged(keycode: 0, flagsRaw: 0))
 
-        // 5. resetPressedButtons() unconditionally flushes empty .flagsChanged AND recreates
+        // 5. After a synthetic shortcut, resetPressedButtons() flushes empty .flagsChanged AND recreates
         //    syntheticEventSource even when pressedKeycodes is already empty.
         collector.clear()
         let genBefore = engine.syntheticEventSourceGenerationForTest
         engine.resetPressedButtons()
         XCTAssertEqual(engine.syntheticEventSourceGenerationForTest, genBefore + 1)
         XCTAssertEqual(collector.snapshot(), [.flagsChanged(keycode: 0, flagsRaw: 0)])
+        collector.clear()
+        engine.resetPressedButtons()
+        XCTAssertTrue(collector.snapshot().isEmpty, "Repeated teardown must not generate additional keyboard input")
     }
 
     func testResolveReturnFrameMultiDisplayAndUntrackedFallback() {
