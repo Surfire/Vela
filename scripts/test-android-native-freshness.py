@@ -53,12 +53,6 @@ def main() -> None:
         transport_source.parent.mkdir(parents=True)
         transport_source.write_text("// Previous transport input\n", encoding="utf-8")
 
-        run_check(android, strict=False, message="Missing or empty Android JNI library")
-        run_check(android, strict=True, message="Missing or empty Android JNI library", fails=True)
-
-        native.touch()
-        run_check(android, strict=True, message="Missing or empty Android JNI library", fails=True)
-
         # The task checks timestamps and existence. This fixture never enters an APK.
         native.write_bytes(b"nonempty test fixture")
         os.utime(transport_source, (1_700_000_000, 1_700_000_000))
@@ -68,6 +62,12 @@ def main() -> None:
         transport_source.write_text("// Changed transport input\n", encoding="utf-8")
         os.utime(transport_source, (1_700_000_002, 1_700_000_002))
         run_check(android, strict=True, message="vela-transport/src/abr.rs", fails=True)
+
+        native.write_bytes(b"")
+        run_check(android, strict=True, message="Missing or empty Android JNI library", fails=True)
+        native.unlink()
+        run_check(android, strict=False, message="Missing or empty Android JNI library")
+        run_check(android, strict=True, message="Missing or empty Android JNI library", fails=True)
     print("[vela] Android JNI freshness regression passed.")
 
 
