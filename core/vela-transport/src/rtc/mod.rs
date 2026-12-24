@@ -383,7 +383,8 @@ impl RtcSenderEngine {
             last_proven_acked_kbps: None,
             last_acked_packet_sent_at: None,
             last_feedback_seq: None,
-            tx_wire_slab: BytesMut::with_capacity(TX_WIRE_SLAB_CAPACITY),
+            // Stream-only peers never need a wire slab. Reserve on the first paced datagram.
+            tx_wire_slab: BytesMut::new(),
         }
     }
 
@@ -2622,7 +2623,20 @@ mod tests {
             pts_us: 16_667,
         };
         let payload = vec![0xABu8; 32 * 1024];
-        sender.enqueue_video_frame(&hdr, &payload, t0).unwrap();
+        sender.set_peer_capabilities(1, 1080, 0x03, true);
+        sender.evaluate_mode(t0, Duration::from_millis(20), 0.0, Some(1200));
+        let enqueue = |sender: &mut RtcSenderEngine, header, now| {
+            let FramePrepareDecision::Prepare(snapshot) =
+                sender.prepare_frame_snapshot(&header, payload.len(), now)
+            else {
+                panic!("missing frame snapshot");
+            };
+            let frame = RtcSenderEngine::prepare_frame_shards(header, &payload, snapshot).unwrap();
+            let probe = frame.shards[0].payload.clone();
+            assert!(sender.commit_prepared_frame(frame, now).is_committed());
+            probe
+        };
+        let acked = enqueue(&mut sender, hdr, t0);
 
         let mut now = t0;
         let mut sent = 0usize;
@@ -2632,6 +2646,7 @@ mod tests {
             now += Duration::from_millis(1);
         }
         assert!(sent > 1);
+        assert!(!acked.is_unique());
         assert!(
             sender.telemetry().nack_ring_bytes > 0,
             "transmitted non-disposable shards should be retained in NackRing until ACKed"
@@ -2661,6 +2676,11 @@ mod tests {
             "on_ack_decoded must drop all PreparedShard references so shared envelope Bytes buffers are freed"
         );
 
+        assert!(
+            acked.is_unique(),
+            "ACK must release the actual backing buffer"
+        );
+
         // Also verify expiration pruning drops un-ACKed shards once retention expires.
         let hdr2 = VideoFrameHeader {
             frame_id: 2,
@@ -2669,7 +2689,7 @@ mod tests {
             ..hdr
         };
         let t2 = now + Duration::from_millis(30);
-        sender.enqueue_video_frame(&hdr2, &payload, t2).unwrap();
+        let expired = enqueue(&mut sender, hdr2, t2);
         let mut t_poll = t2;
         while let Some(dgram) = sender.poll_next_datagram(t_poll).unwrap() {
             drop(dgram);
@@ -2677,6 +2697,7 @@ mod tests {
         }
         assert!(sender.telemetry().nack_ring_bytes > 0);
 
+        assert!(!expired.is_unique());
         let fb_stale = VideoFeedbackDatagram {
             feedback_seq: 2,
             ..fb
@@ -2690,6 +2711,10 @@ mod tests {
             sender.telemetry().nack_ring_bytes,
             0,
             "prune_expired must drop expired PreparedShard references so shared envelope Bytes buffers are freed"
+        );
+        assert!(
+            expired.is_unique(),
+            "expiry must release the actual backing buffer"
         );
     }
 }

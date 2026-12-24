@@ -279,6 +279,45 @@ fn rtc_allocation_budget_clean_and_lossy_paths() {
 }
 
 #[test]
+fn stream_sessions_avoid_wire_slab_and_inflight_datagrams_survive_reuse() {
+    let mut now = Instant::now();
+    let (mut sender, startup) = measure_allocs(|| {
+        RtcSenderEngine::new(
+            100_000,
+            100_000,
+            120,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            now,
+        )
+    });
+    assert!(
+        startup.bytes < 64 * 1024,
+        "stream-only sessions must not preallocate a 64 KiB datagram slab: {startup:?}"
+    );
+    sender.set_peer_capabilities(1, 1080, 0x03, true);
+    sender.evaluate_mode(now, Duration::from_millis(60), 0.0, Some(1200));
+    let payload = deterministic_payload(192 * 1024, 0xBEEF);
+    let hdr = make_header(1, true);
+    sender.enqueue_video_frame(&hdr, &payload, now).unwrap();
+    // Keep every datagram live past several slab refills and sender teardown, as a
+    // backpressured QUIC socket can do. Reassemble from those bytes only afterwards.
+    let mut held = Vec::new();
+    while let Some(d) = sender.poll_next_datagram(now).unwrap() {
+        held.push(d);
+        now += Duration::from_millis(1);
+    }
+    drop(sender);
+    let mut rx = FrameReassembler::new();
+    let mut frame = None;
+    for d in held {
+        let (header, _) = VideoShardHeader::decode_datagram(&d).unwrap();
+        let body = d.slice(VideoShardHeader::WIRE_LEN..);
+        frame = rx.on_shard(header, body, now, header.send_ts_us).unwrap();
+    }
+    assert_eq!(frame.expect("complete frame").payload.as_ref(), payload);
+}
+
+#[test]
 fn encode_for_tx_into_reuses_slab_with_zero_allocations() {
     let hdr = make_header(1, false);
     let payload = deterministic_payload(64 * 1024, 0xCAFE);
