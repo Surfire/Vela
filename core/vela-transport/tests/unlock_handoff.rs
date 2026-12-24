@@ -1,6 +1,8 @@
+use std::collections::VecDeque;
+use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
@@ -12,10 +14,13 @@ use vela_transport::{ClientIdentity, VelaServer, VelaSession, connect_direct_wit
 const TEST_LIMIT: Duration = Duration::from_secs(5);
 const RECOVERY_LIMIT: Duration = Duration::from_millis(750);
 const HEALTHY_WAIT: Duration = Duration::from_millis(1_100);
+const WAN_ONE_WAY: Duration = Duration::from_millis(75);
+const WAN_RECOVERY_LIMIT: Duration = Duration::from_millis(550);
 
 #[derive(Default)]
 struct RelayState {
-    blackhole: AtomicBool,
+    // Odd generations drop arriving packets. Advancing this also discards in-flight packets.
+    generation: AtomicUsize,
     host_packets_forwarded: AtomicUsize,
 }
 
@@ -27,7 +32,7 @@ struct Relay {
 }
 
 impl Relay {
-    async fn start(host: SocketAddr) -> Self {
+    async fn start(host: SocketAddr, one_way: Duration) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let state = Arc::new(RelayState::default());
@@ -35,23 +40,42 @@ impl Relay {
         let forward = tokio::spawn(async move {
             let mut packet = [0; 65_536];
             let mut client = None;
+            let mut queue = VecDeque::<(Instant, SocketAddr, Vec<u8>, usize)>::new();
             loop {
-                let (len, from) = socket.recv_from(&mut packet).await.unwrap();
-                if forwarding.blackhole.load(Ordering::SeqCst) {
-                    continue;
-                }
-                let dest = if from == host {
-                    let Some(client) = client else { continue };
-                    client
-                } else {
-                    client.get_or_insert(from);
-                    host
-                };
-                socket.send_to(&packet[..len], dest).await.unwrap();
-                if from == host {
-                    forwarding
-                        .host_packets_forwarded
-                        .fetch_add(1, Ordering::Relaxed);
+                let next_due = queue.front().map(|&(due, ..)| due);
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        if let Some(due) = next_due {
+                            sleep_until(due).await;
+                        } else {
+                            pending::<()>().await;
+                        }
+                    } => {
+                        let (_, dest, bytes, generation) = queue.pop_front().unwrap();
+                        if forwarding.generation.load(Ordering::SeqCst) == generation {
+                            socket.send_to(&bytes, dest).await.unwrap();
+                            if dest != host {
+                                forwarding.host_packets_forwarded.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    incoming = socket.recv_from(&mut packet) => {
+                        let (len, from) = incoming.unwrap();
+                        let generation = forwarding.generation.load(Ordering::SeqCst);
+                        if !generation.is_multiple_of(2) {
+                            continue;
+                        }
+                        let dest = if from == host {
+                            let Some(client) = client else { continue };
+                            client
+                        } else {
+                            client.get_or_insert(from);
+                            host
+                        };
+                        // A packet's delay never pauses reception of packets in either direction.
+                        queue.push_back((Instant::now() + one_way, dest, packet[..len].to_vec(), generation));
+                    }
                 }
             }
         });
@@ -64,12 +88,12 @@ impl Relay {
 
     fn cut(&self) -> Instant {
         let now = Instant::now();
-        self.state.blackhole.store(true, Ordering::SeqCst);
+        self.state.generation.fetch_add(1, Ordering::SeqCst);
         now
     }
 
     fn restore(&self) {
-        self.state.blackhole.store(false, Ordering::SeqCst);
+        self.state.generation.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -88,8 +112,12 @@ struct SessionPair {
 
 impl SessionPair {
     async fn connect(host_os: &str, locked: bool) -> Self {
+        Self::connect_with_delay(host_os, locked, Duration::ZERO).await
+    }
+
+    async fn connect_with_delay(host_os: &str, locked: bool, one_way: Duration) -> Self {
         let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
-        let relay = Relay::start(server.local_addr().unwrap()).await;
+        let relay = Relay::start(server.local_addr().unwrap(), one_way).await;
         let identity = ClientIdentity::generate_ephemeral().unwrap();
         let dial = async {
             let (client, _, _) = connect_direct_with_identity(
@@ -163,15 +191,18 @@ impl SessionPair {
         assert_eq!(self.client.recv_control().await.unwrap(), rejection);
     }
 
-    async fn expect_cut_detected(&self) {
+    async fn expect_cut_detected(&self, limit: Duration) {
+        let rtt = self.client.rtt();
         let cut_at = self.relay.cut();
-        let result = timeout_at(cut_at + RECOVERY_LIMIT, self.client.recv_control())
+        let result = timeout_at(cut_at + limit, self.client.recv_control())
             .await
-            .expect("Windows unlock blackhole was not detected within 750 ms");
+            .unwrap_or_else(|_| {
+                panic!("Windows unlock blackhole undetected after {limit:?} (QUIC RTT {rtt:?})")
+            });
         let elapsed = cut_at.elapsed();
         assert!(
-            elapsed <= RECOVERY_LIMIT,
-            "Windows unlock blackhole detection exceeded 750 ms: {elapsed:?}"
+            elapsed < limit,
+            "Windows unlock blackhole detection exceeded {limit:?}: {elapsed:?}"
         );
         assert_eq!(
             result.expect_err("blackhole must fail").to_string(),
@@ -199,6 +230,27 @@ impl SessionPair {
         self.host.send_control(&ping).await.unwrap();
         assert_eq!(self.client.recv_control().await.unwrap(), ping);
     }
+
+    async fn expect_short_cut_recovered(&self) {
+        let cut_at = self.relay.cut();
+        let ping = ControlMessage::Ping { ts_us: 1 };
+        let pong = ControlMessage::Pong {
+            ts_us: 1,
+            rtt_us: 0,
+            fps: 0,
+            bitrate_kbps: 0,
+        };
+        let restore = async {
+            self.client.send_control(&ping).await.unwrap();
+            self.host.send_control(&pong).await.unwrap();
+            sleep_until(cut_at + Duration::from_millis(150)).await;
+            self.relay.restore();
+        };
+        let ((), received) = tokio::join!(restore, self.client.recv_control());
+        assert_eq!(received.unwrap(), pong);
+        assert_eq!(self.host.recv_control().await.unwrap(), ping);
+        assert!(!self.client.is_closed());
+    }
 }
 
 #[tokio::test]
@@ -206,7 +258,7 @@ async fn windows_unlock_detects_bidirectional_blackhole_within_750ms() {
     timeout(TEST_LIMIT, async {
         let pair = SessionPair::connect("windows", true).await;
         pair.submit_unlock(1).await;
-        pair.expect_cut_detected().await;
+        pair.expect_cut_detected(RECOVERY_LIMIT).await;
     })
     .await
     .expect("test deadline");
@@ -219,7 +271,7 @@ async fn delayed_rejection_does_not_cancel_the_newer_unlock() {
         pair.submit_unlock(1).await;
         pair.submit_unlock(2).await;
         pair.reject_unlock(1).await;
-        pair.expect_cut_detected().await;
+        pair.expect_cut_detected(RECOVERY_LIMIT).await;
     })
     .await
     .expect("test deadline");
@@ -274,24 +326,7 @@ async fn short_bidirectional_loss_does_not_close_windows_unlock_connection() {
     timeout(TEST_LIMIT, async {
         let pair = SessionPair::connect("windows", true).await;
         pair.submit_unlock(1).await;
-        let cut_at = pair.relay.cut();
-        let ping = ControlMessage::Ping { ts_us: 1 };
-        let pong = ControlMessage::Pong {
-            ts_us: 1,
-            rtt_us: 0,
-            fps: 0,
-            bitrate_kbps: 0,
-        };
-        let restore = async {
-            pair.client.send_control(&ping).await.unwrap();
-            pair.host.send_control(&pong).await.unwrap();
-            sleep_until(cut_at + Duration::from_millis(150)).await;
-            pair.relay.restore();
-        };
-        let ((), received) = tokio::join!(restore, pair.client.recv_control());
-        assert_eq!(received.unwrap(), pong);
-        assert_eq!(pair.host.recv_control().await.unwrap(), ping);
-        assert!(!pair.client.is_closed());
+        pair.expect_short_cut_recovered().await;
     })
     .await
     .expect("test deadline");
@@ -321,7 +356,31 @@ async fn responsive_quic_stays_live_without_app_reply_then_detects_a_later_cut()
                 > before,
             "relay did not observe return QUIC traffic while the host app was idle"
         );
-        pair.expect_cut_detected().await;
+        pair.expect_cut_detected(RECOVERY_LIMIT).await;
+    })
+    .await
+    .expect("test deadline");
+}
+
+#[tokio::test]
+async fn wan_unlock_survives_brief_loss_then_detects_blackhole_within_550ms() {
+    timeout(TEST_LIMIT, async {
+        let pair = SessionPair::connect_with_delay("windows", true, WAN_ONE_WAY).await;
+        pair.submit_unlock(1).await;
+        pair.expect_short_cut_recovered().await;
+        pair.expect_no_false_close().await;
+        pair.expect_cut_detected(WAN_RECOVERY_LIMIT).await;
+    })
+    .await
+    .expect("test deadline");
+}
+
+#[tokio::test]
+async fn wan_unlock_detects_blackhole_immediately_after_submission_within_550ms() {
+    timeout(TEST_LIMIT, async {
+        let pair = SessionPair::connect_with_delay("windows", true, WAN_ONE_WAY).await;
+        pair.submit_unlock(1).await;
+        pair.expect_cut_detected(WAN_RECOVERY_LIMIT).await;
     })
     .await
     .expect("test deadline");
