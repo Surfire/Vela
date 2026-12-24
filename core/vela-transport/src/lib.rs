@@ -121,6 +121,8 @@ const MAX_CONCURRENT_CURSOR_UPDATE_STREAMS: usize = 4;
 /// Max out-of-order video frames buffered within a GOP to heal Wi-Fi/Tailscale 120fps stream
 /// reordering without ever feeding out-of-order IPPP frames to the hardware decoder.
 pub const MAX_VIDEO_REORDER_FRAMES: usize = 32;
+/// Decoder hints are optional. Keep two Android continuity windows even if never drained.
+const MAX_SKIPPED_DISPOSABLE_IDS: usize = 128;
 /// Minimum & maximum reorder gap timeout for unconfirmed/reference video frames.
 /// Confirmed disposable drops skip in 0ms via `disposable_skip_rx`; reference frames are
 /// allowed `3 * RTT` clamped to `[80ms, 200ms]` so normal 1-RTT QUIC retransmissions on
@@ -3432,9 +3434,9 @@ impl VideoReorderBuffer {
             .map(|(_, (arrived_at, _, _))| *arrived_at);
     }
 
-    fn mark_disposable_dropped(&mut self, gop_id: u32, frame_id: u32) {
+    fn mark_disposable_dropped(&mut self, gop_id: u32, frame_id: u32) -> bool {
         if gop_id < self.latest_gop {
-            return;
+            return false;
         }
         if self.dropped_disposable.len() >= 256 {
             self.dropped_disposable.pop_first();
@@ -3443,6 +3445,7 @@ impl VideoReorderBuffer {
         if gop_id == self.latest_gop {
             self.advance_over_dropped_disposable();
         }
+        true
     }
 
     fn pop_ready(&mut self) -> Option<(VideoFrameHeader, Bytes)> {
@@ -3755,7 +3758,7 @@ pub struct VelaSession {
     congestion_tracker: std::sync::Mutex<p2p::MonotonicCongestionAccumulator>,
     send_video_state: Mutex<SendVideoState>,
     recv_video_order: Mutex<VideoReorderBuffer>,
-    skipped_disposable_ids: std::sync::Mutex<Vec<(u32, u32)>>,
+    skipped_disposable_ids: std::sync::Mutex<VecDeque<(u32, u32)>>,
     latest_video_gop: Arc<AtomicU32>,
     media_rx: Mutex<MediaReceivers>,
     fast_input_rx: Mutex<FastInputRxState>,
@@ -4426,7 +4429,7 @@ impl VelaSession {
             congestion_tracker: std::sync::Mutex::new(p2p::MonotonicCongestionAccumulator::new()),
             send_video_state: Mutex::new(SendVideoState::default()),
             recv_video_order: Mutex::new(VideoReorderBuffer::default()),
-            skipped_disposable_ids: std::sync::Mutex::new(Vec::new()),
+            skipped_disposable_ids: std::sync::Mutex::new(VecDeque::new()),
             latest_video_gop,
             media_rx: Mutex::new(MediaReceivers {
                 audio_rx,
@@ -4982,8 +4985,8 @@ impl VelaSession {
             .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(authorizer));
     }
 
-    /// Drains any confirmed disposable `(gop_id, frame_id)` drops observed by the stream demuxer
-    /// so downstream hardware decoders (e.g. `NdkVideoDecoder`) skip them without requesting IDRs.
+    /// Drains up to 128 recent confirmed disposable `(gop_id, frame_id)` drops in arrival order.
+    /// Missing hints must be treated as unconfirmed gaps by downstream decoders.
     pub fn take_skipped_disposable_frames(&self) -> Vec<(u32, u32)> {
         std::mem::take(
             &mut *self
@@ -4991,6 +4994,7 @@ impl VelaSession {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         )
+        .into()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -6087,12 +6091,16 @@ impl VelaSession {
                 res = rx.disposable_skip_rx.recv(), if rx.disposable_skip_open => {
                     match res {
                         Some((gop_id, frame_id)) => {
-                            self.skipped_disposable_ids
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push((gop_id, frame_id));
                             let mut order = self.recv_video_order.lock().await;
-                            order.mark_disposable_dropped(gop_id, frame_id);
+                            if order.mark_disposable_dropped(gop_id, frame_id) {
+                                let mut ids = self.skipped_disposable_ids
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if ids.len() == MAX_SKIPPED_DISPOSABLE_IDS {
+                                    ids.pop_front();
+                                }
+                                ids.push_back((gop_id, frame_id));
+                            }
                             if let Some((ready_hdr, ready_payload)) = order.pop_ready() {
                                 self.latest_video_gop
                                     .store(order.latest_gop, Ordering::Release);
@@ -7824,6 +7832,93 @@ mod tests {
         server.close();
         srv_task.abort();
         let _ = std::fs::remove_dir_all(&cert_dir);
+    }
+
+    #[tokio::test]
+    async fn recv_media_bounds_unclaimed_disposable_resets_without_skipping_references() {
+        use vela_protocol::VIDEO_FLAG_DISPOSABLE;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let server = VelaServer::bind((Ipv4Addr::LOCALHOST, 0).into(), None).unwrap();
+            let connect = async {
+                let (client, _, _) = connect_race(
+                    &[server.local_addr().unwrap()],
+                    Some(&server.fingerprint_hex()),
+                    Duration::from_secs(3),
+                )
+                .await
+                .unwrap();
+                client
+                    .send_control(&ControlMessage::Ping { ts_us: 1 })
+                    .await
+                    .unwrap();
+                client
+            };
+            let (sender, client) = tokio::join!(server.accept(), connect);
+            let sender = sender.unwrap();
+            let header = |gop_id, frame_id, flags| VideoFrameHeader {
+                gop_id,
+                frame_id,
+                flags,
+                pts_us: u64::from(frame_id) * 8_333,
+                width: 1280,
+                height: 720,
+                codec: VideoCodec::Hevc,
+            };
+            let partial = async |gop, id| {
+                let mut stream = sender.conn.open_uni().await.unwrap();
+                let mut head = BytesMut::new();
+                header(gop, id, VIDEO_FLAG_DISPOSABLE).encode(&mut head);
+                stream.write_all(&head).await.unwrap();
+                stream
+            };
+            let receive = async |gop, id| {
+                let expected = header(gop, id, if id == 0 { VIDEO_FLAG_KEYFRAME } else { 0 });
+                sender
+                    .send_video_frame(expected, Bytes::from_static(b"video"))
+                    .await
+                    .unwrap();
+                let ReceivedMedia::Video { header, .. } = client.recv_media().await.unwrap() else {
+                    panic!("expected video");
+                };
+                assert_eq!(header, expected);
+            };
+
+            // Send the odd frame's header first, then reset it only after its preceding
+            // reference has crossed the real QUIC demux. Drain once like Android.
+            for id in (0..520).step_by(2) {
+                let mut stream = partial(1, id + 1).await;
+                receive(1, id).await;
+                if id == 2 {
+                    assert_eq!(client.take_skipped_disposable_frames(), [(1, 1)]);
+                    assert!(client.take_skipped_disposable_frames().is_empty());
+                }
+                stream.reset(1);
+            }
+            let mut stale = partial(1, 521).await;
+            receive(1, 520).await;
+            // Other viewers never drain the decoder hints. Only the most recent
+            // 128 actual resets may remain, in arrival order.
+            let skips = client.take_skipped_disposable_frames();
+            assert_eq!(skips.len(), 128);
+            assert!(
+                skips
+                    .into_iter()
+                    .eq((265..520).step_by(2).map(|id| (1, id)))
+            );
+
+            let mut next = partial(2, 1).await;
+            receive(2, 0).await;
+            stale.reset(1);
+            next.reset(1);
+            while client.media_rx.lock().await.disposable_skip_rx.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            receive(2, 2).await;
+            assert_eq!(client.take_skipped_disposable_frames(), [(2, 1)]);
+        })
+        .await
+        .expect("QUIC reset sequence must complete");
     }
 
     #[test]
