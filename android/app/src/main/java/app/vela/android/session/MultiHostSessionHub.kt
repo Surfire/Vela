@@ -207,6 +207,18 @@ class HostSessionSlot<S : Any>(
     var lastPongAtMs: Long = 0L
     @Volatile
     var lastInboundTrafficAtMs: Long = 0L
+
+    /**
+     * Records verified inbound wire traffic (control JSON, video, still, cursor, audio) ONLY when
+     * [generation] matches this slot's active [connectGeneration] and disconnect is not intentional.
+     */
+    fun recordInboundTraffic(generation: Int, nowMs: Long): Boolean {
+        if (intentionalDisconnect || connectGeneration != generation) return false
+        if (nowMs > lastInboundTrafficAtMs) {
+            lastInboundTrafficAtMs = nowMs
+        }
+        return true
+    }
     @Volatile
     var connectedAtMs: Long = 0L
     @Volatile

@@ -9369,7 +9369,7 @@ class SessionActivity : FragmentActivity() {
 
     private fun onSlotControlJson(hostId: String, generation: Int, json: String) {
         if (!isCurrentSlotGeneration(hostId, generation) || intentionalDisconnect || isDestroyed || isFinishing) return
-        sessionHub.getSlot(hostId)?.lastInboundTrafficAtMs = SystemClock.uptimeMillis()
+        sessionHub.getSlot(hostId)?.recordInboundTraffic(generation, SystemClock.uptimeMillis())
         // Detect heavy Base64-bearing messages in O(1) on the background tokio callback thread
         // BEFORE constructing JSONObject(json) so multi-hundred-KB payloads never touch Main.
         ControlMessageRouter.route(
@@ -11964,6 +11964,7 @@ class SessionActivity : FragmentActivity() {
 
     private fun onSlotNdkFirstFrame(hostId: String, generation: Int, width: Int, height: Int) {
         if (intentionalDisconnect || !isActiveSlotGeneration(hostId, generation)) return
+        sessionHub.getSlot(hostId)?.recordInboundTraffic(generation, SystemClock.uptimeMillis())
         val tokenSnapshot = switchTransitionCoordinator.currentToken
         mainHandler.post {
             onActiveHostFrameRendered(
@@ -12005,7 +12006,7 @@ class SessionActivity : FragmentActivity() {
         height: Int
     ) {
         val guard = activeVideoGuard(slot, generation) ?: return
-        slot.lastInboundTrafficAtMs = SystemClock.uptimeMillis()
+        slot.recordInboundTraffic(generation, SystemClock.uptimeMillis())
         presenter?.onExternalVideoFrameMeta(guard, gopId, frameId, width, height, renderedFramesDelta = 1)
     }
 
@@ -12022,7 +12023,7 @@ class SessionActivity : FragmentActivity() {
         payload: ByteArray
     ) {
         val guard = activeVideoGuard(slot, generation) ?: return
-        slot.lastInboundTrafficAtMs = SystemClock.uptimeMillis()
+        slot.recordInboundTraffic(generation, SystemClock.uptimeMillis())
         val hostId = slot.hostId
         val keyframeReceivedNs = if (flags and 0x01 != 0) System.nanoTime() else 0L
         if (videoDecodeRoute.ndkActive) {
@@ -12079,6 +12080,7 @@ class SessionActivity : FragmentActivity() {
         payload: ByteArray
     ) {
         val guard = activeVideoGuard(slot, generation) ?: return
+        slot.recordInboundTraffic(generation, SystemClock.uptimeMillis())
         // In NDK zero-GC mode, never cover the live HWC SurfaceView with 250ms-polled desktop
         // StillFrame PNGs (which caused stale-frame-over-motion and layer-composition flicker);
         // only render StillFrame in NDK mode while the remote host is locked (Winlogon GDI preview).
@@ -12105,6 +12107,7 @@ class SessionActivity : FragmentActivity() {
         pngBytes: ByteArray?
     ) {
         if (intentionalDisconnect || !isActiveSlotGeneration(hostId, generation)) return
+        sessionHub.getSlot(hostId)?.recordInboundTraffic(generation, SystemClock.uptimeMillis())
         val decoded: Bitmap? = if (pngBytes != null && pngBytes.isNotEmpty()) {
             try {
                 BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
@@ -12401,6 +12404,7 @@ class SessionActivity : FragmentActivity() {
         payload: ByteArray
     ) {
         if (intentionalDisconnect || !isActiveSlotGeneration(hostId, generation)) return
+        sessionHub.getSlot(hostId)?.recordInboundTraffic(generation, SystemClock.uptimeMillis())
         audioPlayer?.enqueueFrame(seq, ptsUs, sampleRate, channels, codec, payload)
     }
 

@@ -346,4 +346,39 @@ class StillFrameGuardTest {
         assertTrue(tracker.isEpochCurrent(epoch1))
         assertTrue(tracker.tryMarkRendered(epoch1, outputActuallyRendered = true))
     }
+
+    @Test
+    fun lockScreenStillFrameSurvivesReconnectAndResistsOldConnectionOverlayHide() {
+        // Connection 1 renders high GOP/frame desktop video before disconnect.
+        val conn1Guard = StillFrameGuard()
+        conn1Guard.onVideoFrame(gopId = 5, frameId = 42, width = 1920, height = 1080)
+
+        // Reconnect creates a brand-new per-connection guard (PR #111).
+        val conn2Guard = StillFrameGuard()
+        val activeGuard = conn2Guard
+
+        // Locked Windows host in NDK mode must accept gopId=1, frameId=1 login still on conn2.
+        assertTrue(shouldAcceptStillOverlay(ndkActive = true, isRemoteLocked = true))
+        val genSnapshot = conn2Guard.snapshotIfAccepted(gopId = 1, frameId = 1, width = 1920, height = 1080)
+        assertTrue("Fresh reconnect guard must accept gopId=1 login still", genSnapshot != null)
+        assertTrue(conn2Guard.isGenerationCurrent(genSnapshot!!, activeGuard))
+
+        // Display decoded login still on the overlay pool.
+        val pool = StillBitmapPoolTracker<String>(capacity = 3)
+        val slot = pool.selectSlotForDecode { true }
+        val seq = pool.commitDecodedPending(slot.slotIndex, "winlogon_still_1")
+        assertTrue(pool.tryMarkDisplayed(seq, "winlogon_still_1"))
+        org.junit.Assert.assertEquals(seq, pool.visibleSeq)
+
+        // Late video callback on old conn1Guard must not invalidate conn2Guard or hide conn2's overlay.
+        val oldGen = conn1Guard.onVideoFrame(gopId = 6, frameId = 1, width = 1920, height = 1080)
+        assertFalse(conn1Guard.isGenerationCurrent(oldGen, activeGuard))
+        assertTrue(conn2Guard.isGenerationCurrent(genSnapshot, activeGuard))
+        assertFalse(pool.tryHide(0L))
+        org.junit.Assert.assertEquals(seq, pool.visibleSeq)
+
+        // Once unlocked and conn2 renders real video, hiding the displayed seq succeeds cleanly.
+        assertTrue(pool.tryHide(seq))
+        org.junit.Assert.assertEquals(0L, pool.visibleSeq)
+    }
 }
