@@ -239,6 +239,7 @@ import app.vela.android.video.ImeViewportSyncState
 import app.vela.android.video.PreviewSnapshotTarget
 import app.vela.android.video.RemoteCursorOverlayView
 import app.vela.android.video.RemotePointerDeltaSpace
+import app.vela.android.video.StillFrameGuard
 import app.vela.android.video.VideoColorSpaceSpec
 import app.vela.android.video.VideoDecodeRouteState
 import app.vela.android.video.VideoViewportRect
@@ -1323,7 +1324,7 @@ class SessionActivity : FragmentActivity() {
             codec: Int,
             flags: Int,
             payload: ByteArray
-        ) = onSlotVideoFrame(hostId, generation, gopId, frameId, ptsUs, width, height, codec, flags, payload)
+        ) = onSlotVideoFrame(slot, generation, gopId, frameId, ptsUs, width, height, codec, flags, payload)
 
         override fun onStillFrame(
             gopId: Int,
@@ -1332,7 +1333,7 @@ class SessionActivity : FragmentActivity() {
             height: Int,
             format: Int,
             payload: ByteArray
-        ) = onSlotStillFrame(hostId, generation, gopId, frameId, width, height, format, payload)
+        ) = onSlotStillFrame(slot, generation, gopId, frameId, width, height, format, payload)
 
         override fun onAudioFrame(
             seq: Int,
@@ -1370,10 +1371,10 @@ class SessionActivity : FragmentActivity() {
             onSlotNdkFirstFrame(hostId, generation, width, height)
 
         override fun onNdkVideoStats(fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) =
-            onSlotNdkVideoStats(hostId, generation, fps, gopId, frameId, width, height)
+            onSlotNdkVideoStats(slot, generation, fps, gopId, frameId, width, height)
 
         override fun onNdkVideoFrameMeta(gopId: Int, frameId: Int, width: Int, height: Int) =
-            onSlotNdkVideoFrameMeta(hostId, generation, gopId, frameId, width, height)
+            onSlotNdkVideoFrameMeta(slot, generation, gopId, frameId, width, height)
     }
     private var presenter: FrameSurfacePresenter? = null
     private var audioPlayer: VelaAudioPlayer? = null
@@ -2285,6 +2286,7 @@ class SessionActivity : FragmentActivity() {
         }
         if (sessionHub.isActive(hostId)) {
             connectGeneration = generation
+            presenter?.activeStillGuard = slot.connection.stillFrameGuard
             helloAckedForCurrentConn = false
             cancelResumeProbeTimeout()
             backgroundResumeProbe.reset()
@@ -3193,6 +3195,7 @@ class SessionActivity : FragmentActivity() {
     private fun syncActiveHostFieldsFromSlot(slot: HostSessionSlot<Surface>) {
         connectHostId = slot.hostId
         connectGeneration = slot.connectGeneration
+        presenter?.activeStillGuard = slot.connection.stillFrameGuard
         connectHostName = slot.spec.hostName
         connectLanIp = slot.spec.lanIp
         connectRemoteIp = slot.spec.remoteIp
@@ -5754,7 +5757,8 @@ class SessionActivity : FragmentActivity() {
         ndkTelemetryPollJob?.cancel()
         val pollSlot = sessionHub.activeSlot ?: return
         val pollHostId = pollSlot.hostId
-        val pollGeneration = pollSlot.connectGeneration
+        val connection = pollSlot.connection
+        val pollGeneration = connection.generation
         val pollClient = pollSlot.nativeClient ?: return
         ndkTelemetryPollJob = lifecycleScope.launch(Dispatchers.Default) {
             var lastDecoded = 0L
@@ -5781,6 +5785,7 @@ class SessionActivity : FragmentActivity() {
                         // A poll racing an arm/retry must not consume the new token's only IDR.
                         if (!stillCurrent) continue
                         presenter?.onExternalVideoFrameMeta(
+                            guard = connection.stillFrameGuard,
                             gopId = stats[1].toInt(),
                             frameId = stats[2].toInt(),
                             width = w,
@@ -8346,6 +8351,7 @@ class SessionActivity : FragmentActivity() {
             },
             onVideoFrameRendered = ::onKotlinPresenterFrameRendered
         )
+        p.activeStillGuard = sessionHub.activeSlot?.connection?.stillFrameGuard
         this.presenter = p
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
@@ -11971,8 +11977,14 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
+    private fun activeVideoGuard(slot: HostSessionSlot<Surface>, generation: Int): StillFrameGuard? {
+        if (intentionalDisconnect || sessionHub.activeSlot !== slot || slot.intentionalDisconnect) return null
+        val connection = slot.connection
+        return connection.stillFrameGuard.takeIf { connection.generation == generation }
+    }
+
     private fun onSlotNdkVideoStats(
-        hostId: String,
+        slot: HostSessionSlot<Surface>,
         generation: Int,
         fps: Int,
         gopId: Int,
@@ -11980,25 +11992,25 @@ class SessionActivity : FragmentActivity() {
         width: Int,
         height: Int
     ) {
-        if (intentionalDisconnect || !isActiveSlotGeneration(hostId, generation)) return
-        presenter?.onExternalFpsReport(fps, gopId, frameId, width, height)
+        val guard = activeVideoGuard(slot, generation) ?: return
+        presenter?.onExternalFpsReport(guard, fps, gopId, frameId, width, height)
     }
 
     private fun onSlotNdkVideoFrameMeta(
-        hostId: String,
+        slot: HostSessionSlot<Surface>,
         generation: Int,
         gopId: Int,
         frameId: Int,
         width: Int,
         height: Int
     ) {
-        if (intentionalDisconnect || !isActiveSlotGeneration(hostId, generation)) return
-        sessionHub.getSlot(hostId)?.lastInboundTrafficAtMs = SystemClock.uptimeMillis()
-        presenter?.onExternalVideoFrameMeta(gopId, frameId, width, height, renderedFramesDelta = 1)
+        val guard = activeVideoGuard(slot, generation) ?: return
+        slot.lastInboundTrafficAtMs = SystemClock.uptimeMillis()
+        presenter?.onExternalVideoFrameMeta(guard, gopId, frameId, width, height, renderedFramesDelta = 1)
     }
 
     private fun onSlotVideoFrame(
-        hostId: String,
+        slot: HostSessionSlot<Surface>,
         generation: Int,
         gopId: Int,
         frameId: Int,
@@ -12009,11 +12021,12 @@ class SessionActivity : FragmentActivity() {
         flags: Int,
         payload: ByteArray
     ) {
-        if (intentionalDisconnect || !isActiveSlotGeneration(hostId, generation)) return
-        sessionHub.getSlot(hostId)?.lastInboundTrafficAtMs = SystemClock.uptimeMillis()
+        val guard = activeVideoGuard(slot, generation) ?: return
+        slot.lastInboundTrafficAtMs = SystemClock.uptimeMillis()
+        val hostId = slot.hostId
         val keyframeReceivedNs = if (flags and 0x01 != 0) System.nanoTime() else 0L
         if (videoDecodeRoute.ndkActive) {
-            val activeTelemetry = sessionHub.getSlot(hostId)?.nativeClient?.pollNdkTelemetry()
+            val activeTelemetry = slot.nativeClient?.pollNdkTelemetry()
             if (!NdkSurfaceFallbackGuard.shouldAcceptFallbackFromVideoFrame(
                     ndkActive = true,
                     ndkTelemetry = activeTelemetry
@@ -12052,11 +12065,11 @@ class SessionActivity : FragmentActivity() {
         // Do NOT mark hasFirstFrame or clear switch transition on packet arrival / enqueue:
         // FrameSurfacePresenter invokes onVideoFrameRendered strictly
         // AFTER MediaCodec.releaseOutputBuffer(index, true) renders a real decoded frame.
-        presenter?.submitVideoFrame(gopId, frameId, ptsUs, width, height, codec, flags, payload, keyframeReceivedNs)
+        presenter?.submitVideoFrame(guard, gopId, frameId, ptsUs, width, height, codec, flags, payload, keyframeReceivedNs)
     }
 
     private fun onSlotStillFrame(
-        hostId: String,
+        slot: HostSessionSlot<Surface>,
         generation: Int,
         gopId: Int,
         frameId: Int,
@@ -12065,14 +12078,14 @@ class SessionActivity : FragmentActivity() {
         format: Int,
         payload: ByteArray
     ) {
-        if (intentionalDisconnect || !isActiveSlotGeneration(hostId, generation)) return
+        val guard = activeVideoGuard(slot, generation) ?: return
         // In NDK zero-GC mode, never cover the live HWC SurfaceView with 250ms-polled desktop
         // StillFrame PNGs (which caused stale-frame-over-motion and layer-composition flicker);
         // only render StillFrame in NDK mode while the remote host is locked (Winlogon GDI preview).
         // First-frame notification fires inside FrameSurfacePresenter ONLY when accepted, decoded,
         // and bound visible onto stillOverlayView.
         if (shouldAcceptStillOverlay(videoDecodeRoute.ndkActive, remoteLockedFlag.get())) {
-            presenter?.submitStillFrame(gopId, frameId, width, height, payload)
+            presenter?.submitStillFrame(guard, gopId, frameId, width, height, payload)
         }
     }
 

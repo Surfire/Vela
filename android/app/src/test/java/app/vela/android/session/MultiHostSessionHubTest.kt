@@ -110,6 +110,34 @@ class MultiHostSessionHubTest {
     }
 
     @Test
+    fun reconnectAcceptsFirstWindowsLockStillEvenAfterLateOldConnectionVideo() {
+        val (hub, _) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "PC", "windows"), makeActive = true)!!
+        slot.connectGeneration++
+        val old = slot.connection.stillFrameGuard
+        old.onVideoFrame(gopId = 8, frameId = 90, width = 1920, height = 1080)
+        old.onCodecReleased()
+        old.onStillCleared()
+        assertNull(slot.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+        val other = hub.openOrGetSlot(HostSessionSpec("other", "Other", "windows"), makeActive = false)!!
+        other.connectGeneration = slot.connectGeneration
+        hub.switchToHost("other")
+        assertNotNull(hub.activeSlot!!.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+        hub.switchToHost("win")
+        assertNull(hub.activeSlot!!.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+
+        val pending = old.snapshotIfAccepted(8, 91, 1920, 1080)!!
+        assertTrue(old.isGenerationCurrent(pending, slot.connection.stillFrameGuard))
+
+        slot.connectGeneration++
+        assertFalse(old.isGenerationCurrent(pending, slot.connection.stillFrameGuard))
+        // A callback that passed the slot gate before reconnect can finish after it.
+        old.onVideoFrame(gopId = 9, frameId = 91, width = 1920, height = 1080)
+        assertNotNull(slot.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+        assertNotNull(slot.connection.stillFrameGuard.snapshotIfAccepted(1, 2, 1280, 720))
+    }
+
+    @Test
     fun windowsUnlockTimeoutIsAOneShotHandoffOnlyOnTheSendingConnection() {
         val (hub, _) = createHub()
         val slot = hub.openOrGetSlot(HostSessionSpec("win", "PC", "windows"), makeActive = true)!!
