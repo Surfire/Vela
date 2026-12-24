@@ -615,11 +615,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         autoReconnectAttemptBySlot.removeAll()
     }
 
-    private func scheduleAutoReconnectAttempt(slotId: String, attempt: Int) {
+    private func scheduleAutoReconnectAttempt(slotId: String, attempt: Int, firstDelay: TimeInterval? = nil) {
         guard attempt >= 1, attempt <= Self.autoReconnectDelaysSec.count else { return }
         autoReconnectTasksBySlot.removeValue(forKey: slotId)?.cancel()
         autoReconnectAttemptBySlot[slotId] = attempt
-        let delay = Self.autoReconnectDelaysSec[attempt - 1]
+        let delay = firstDelay ?? Self.autoReconnectDelaysSec[attempt - 1]
         let total = Self.autoReconnectDelaysSec.count
         let status = attempt == 1
             ? "正在切换远程桌面会话…"
@@ -768,40 +768,6 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                     colorTransfer: advertisedColorTransfer
                 ) {
                     _ = bridge.sendControlJSON(caps)
-                }
-            } else {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    let currentSlotId = route.slotId
-                    guard route.isValid, self.bridges[currentSlotId] === bridge else { return }
-                    route.invalidate()
-                    self.slotRoutes.removeValue(forKey: currentSlotId)
-                    self.bridges.removeValue(forKey: currentSlotId)?.cancel()
-                    if let attempt = self.autoReconnectAttemptBySlot[currentSlotId],
-                       attempt < Self.autoReconnectDelaysSec.count
-                    {
-                        VelaDiagnosticLog.log(
-                            "viewer",
-                            level: "INFO",
-                            "Auto-reconnect attempt \(attempt)/\(Self.autoReconnectDelaysSec.count) dial failed host=\(host.name) epoch=\(epoch); scheduling retry"
-                        )
-                        self.scheduleAutoReconnectAttempt(slotId: currentSlotId, attempt: attempt + 1)
-                        return
-                    }
-                    self.cancelAutoReconnect(forSlotId: currentSlotId)
-                    let msg = "连接「\(host.name)」失败：请确认网络可达、端口放行及首次配对码"
-                    VelaDiagnosticLog.log("viewer", level: "WARN", "Dial failed host=\(host.name) epoch=\(epoch)")
-                    guard let failed = self.sessionPool.markSlotFailed(forEpoch: epoch, message: msg) else { return }
-                    if failed.wasActive {
-                        self.resetSharedDecoderAndCanvas(removingDisplayedImage: true)
-                        self.syncPublishedFromPool()
-                        self.restoreCanvasFocusIfNeeded()
-                    } else {
-                        self.connectedSlots = self.sessionPool.orderedSlots
-                    }
-                    if !self.sessionPool.hasAnyConnectedSlot {
-                        self.stopSessionSidecars()
-                    }
                 }
             }
         }
@@ -1566,7 +1532,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             cancelGamepadDriverRetry(forSlotId: rawSlotId)
             lastLoggedViewerVideoKeyBySlot.removeValue(forKey: rawSlotId)
             lastLoggedViewerStatsAtBySlot.removeValue(forKey: rawSlotId)
-            if liveSlot.shouldReconnectAfterDisconnect(reason), let reconnect = sessionPool.beginAutoReconnect(
+            if let firstDelay = liveSlot.reconnectFirstDelay(afterDisconnect: reason),
+               let reconnect = sessionPool.beginAutoReconnect(
                 forEpoch: epoch,
                 statusMessage: "正在切换远程桌面会话…"
             ) {
@@ -1581,9 +1548,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 }
                 VelaDiagnosticLog.log(
                     "viewer",
-                    "Session handoff detected host=\(reconnect.hostName) epoch=\(epoch); starting silent auto-reconnect"
+                    "Starting silent auto-reconnect host=\(reconnect.hostName) epoch=\(epoch) firstDelayMs=\(Int(firstDelay * 1_000))"
                 )
-                scheduleAutoReconnectAttempt(slotId: reconnect.slotId, attempt: 1)
+                scheduleAutoReconnectAttempt(slotId: reconnect.slotId, attempt: 1, firstDelay: firstDelay)
                 return
             }
             if let attempt = autoReconnectAttemptBySlot[rawSlotId],

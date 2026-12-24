@@ -44,7 +44,10 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class SessionLifecycleAndSecurityTest {
 
-    private class CountingBridge : VelaNativeBridge {
+    internal class CountingBridge(
+        private val onConnect: (VelaNativeCallback) -> Unit = {}
+    ) : VelaNativeBridge {
+        val unlockRequests = AtomicInteger(0)
         val connectCalls = AtomicInteger(0)
         val liveHandles = AtomicInteger(0)
 
@@ -58,10 +61,14 @@ class SessionLifecycleAndSecurityTest {
         ): Long {
             connectCalls.incrementAndGet()
             liveHandles.incrementAndGet()
+            onConnect(callback)
             return 42L
         }
 
-        override fun sendControlJson(handle: Long, jsonBytes: ByteArray): Boolean = true
+        override fun sendControlJson(handle: Long, jsonBytes: ByteArray): Boolean {
+            if (jsonBytes.decodeToString().contains("UnlockSessionRequest")) unlockRequests.incrementAndGet()
+            return true
+        }
         override fun sendFile(handle: Long, transferId: Long, filePath: String): Boolean = true
         override fun setDownloadDir(handle: Long, dirPath: String): Boolean = true
         override fun attachVideoSurface(handle: Long, surface: Surface): Boolean = true

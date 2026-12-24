@@ -10,6 +10,7 @@ pub mod p2p;
 pub mod rate_control;
 pub mod rtc;
 pub mod tls;
+mod unlock;
 pub mod usb_bridge;
 
 use std::any::Any;
@@ -295,6 +296,8 @@ pub enum TransportError {
     P2p(String),
     #[error("all candidate endpoints failed: {0}")]
     AllEndpointsFailed(String),
+    #[error("unlock probe timeout")]
+    UnlockProbeTimeout,
     #[error("connection closed")]
     Closed,
     #[error("closed by peer: {0} (code 0)")]
@@ -3746,6 +3749,7 @@ pub struct VelaSession {
     prefetched_control: Mutex<Option<ControlMessage>>,
     ctrl_send: Mutex<QuicSendStream>,
     ctrl_recv: Mutex<ControlFrameReader>,
+    unlock_watch: Arc<std::sync::Mutex<unlock::UnlockWatch>>,
     fast_input_send: Mutex<Option<QuicSendStream>>,
     cursor_send: Mutex<Option<QuicSendStream>>,
     fast_input_dgram_seq: std::sync::Mutex<u32>,
@@ -3801,7 +3805,7 @@ impl Drop for VelaSession {
         if let Some(h) = self.usb_eof_task.take() {
             h.abort();
         }
-        self.conn.close();
+        self.close();
     }
 }
 
@@ -4419,6 +4423,7 @@ impl VelaSession {
             prefetched_control: Mutex::new(prefetched_control),
             ctrl_send: Mutex::new(ctrl_send),
             ctrl_recv: Mutex::new(ControlFrameReader::new(ctrl_recv)),
+            unlock_watch: Arc::default(),
             fast_input_send: Mutex::new(None),
             cursor_send: Mutex::new(None),
             fast_input_dgram_seq: std::sync::Mutex::new(1),
@@ -5002,14 +5007,20 @@ impl VelaSession {
     }
 
     pub fn close(&self) {
+        self.unlock_watch.lock().unwrap().cancel();
         self.conn.close();
     }
 
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), TransportError> {
         let encoded = encode_control(msg)?;
         let mut send = self.ctrl_send.lock().await;
-        send.write_all(&encoded).await?;
-        Ok(())
+        if let ControlMessage::UnlockSessionRequest { request_id, .. } = msg {
+            self.unlock_watch.lock().unwrap().prepare(*request_id);
+            send.write_all(&encoded).await?;
+            unlock::UnlockWatch::start(&self.unlock_watch, &self.conn);
+            return Ok(());
+        }
+        send.write_all(&encoded).await
     }
 
     /// Receives the next Stream-0 control message.
@@ -5023,7 +5034,10 @@ impl VelaSession {
         }
         let mut recv = self.ctrl_recv.lock().await;
         match recv.read_frame().await {
-            Ok(msg) => Ok(msg),
+            Ok(msg) => {
+                unlock::UnlockWatch::observe(&self.unlock_watch, &msg);
+                Ok(msg)
+            }
             Err(err) => {
                 if let Some((code, reason)) = self.conn.application_close_detail() {
                     if code == 401 {
@@ -5040,6 +5054,9 @@ impl VelaSession {
                             "peer closed connection ({code}: {reason})"
                         )));
                     }
+                }
+                if self.unlock_watch.lock().unwrap().timed_out {
+                    return Err(TransportError::UnlockProbeTimeout);
                 }
                 Err(err)
             }

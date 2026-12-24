@@ -282,11 +282,21 @@ public final class VelaClientBridge: @unchecked Sendable {
             }
         }
         guard let rawHandle else {
-            handleLock.withLock {
-                isDialing = false
-                pendingPreCommitEvents.removeAll()
+            let failure: VelaClientEvent? = handleLock.withLock {
+                defer {
+                    closed = true
+                    isDialing = false
+                    pendingPreCommitEvents.removeAll()
+                }
+                guard !closed, !permanentlyCancelled else { return nil }
+                // Rust can report a dial failure synchronously before returning a nil handle.
+                for case let .disconnected(reason) in pendingPreCommitEvents {
+                    return .disconnected(reason: reason)
+                }
+                return .disconnected(reason: "")
             }
             Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+            if let failure { onEvent(failure) }
             return false
         }
         let cancelledDuringDial: Bool = handleLock.withLock {
