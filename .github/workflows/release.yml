@@ -306,7 +306,7 @@ jobs:
           SIGNED: ${{ steps.android_meta.outputs.signed }}
         run: |
           ./scripts/build-rust-android.sh
-          (cd android && ./gradlew :app:testDebugUnitTest)
+          (cd android && ./gradlew :app:testDebugUnitTest :app:lintRelease)
           if [ "$SIGNED" = "true" ]; then
             scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
           else
