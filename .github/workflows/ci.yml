@@ -63,6 +63,7 @@ jobs:
           python3 -B -m py_compile scripts/*.py benchmarks/vela-bench/*.py
           python3 -B scripts/check-ci-scope.py --self-test
           python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+          ruby scripts/test-workflow-policy.rb
           python3 -B -m unittest discover -s benchmarks/vela-bench -p 'test_*.py' -v
           python3 -B scripts/publish-update-feed.py --self-test
           python3 -B scripts/render-release-notes.py --self-test
@@ -244,13 +245,13 @@ jobs:
           fi
           ./scripts/build-rust-android.sh
 
-      - name: Run Android unit tests and debug assembly (PR fast path)
+      - name: Run Android unit tests, lint, and debug assembly (PR fast path)
         if: needs.scope.outputs.full_release_check != 'true'
-        run: cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug
+        run: cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug -PVELA_STRICT_NATIVE_FRESHNESS=true
 
-      - name: Run Android unit tests and release assembly (full release check)
+      - name: Run Android unit tests, lint, and release assembly (full release check)
         if: needs.scope.outputs.full_release_check == 'true'
-        run: cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease
+        run: cd android && ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
 
       - name: Verify Android release APK metadata
         if: needs.scope.outputs.full_release_check == 'true'
