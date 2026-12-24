@@ -538,10 +538,8 @@ pub fn evaluate_service_health(ev: &ServiceRuntimeEvidence) -> ServiceHealthSnap
             };
         }
         let agent_inst_ok = !actual_agent_inst.is_empty()
-            && match ev.expected_agent_pid {
-                Some(expected_pid) => svc.agent_pid == Some(expected_pid),
-                None => svc.agent_pid.is_some(),
-            };
+            && ev.expected_agent_pid.is_some()
+            && ev.expected_agent_pid == svc.agent_pid;
         if !agent_inst_ok {
             evidence.push("agent_instance_match=false".to_string());
             return ServiceHealthSnapshot {
@@ -1146,6 +1144,14 @@ mod tests {
             evaluate_service_health(&agent_pid_mismatch).reason,
             ServiceHealthReason::AgentInstanceMismatch
         );
+
+        // A failed agent respawn clears the marker PID while the previous
+        // agent's last heartbeat can still be fresh.
+        let mut no_agent = base_companion_evidence(now);
+        no_agent.expected_agent_pid = None;
+        let snap = evaluate_service_health(&no_agent);
+        assert!(!snap.identity_trusted);
+        assert_eq!(snap.reason, ServiceHealthReason::AgentInstanceMismatch);
 
         // Dead listener or accept loop.
         let mut no_listener = base_companion_evidence(now);
