@@ -151,9 +151,13 @@ jobs:
           fi
           ./scripts/build-rust-macos.sh
 
-      - name: Build and test Swift packages (warnings as errors)
-        timeout-minutes: 10
-        run: cd macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors
+      - name: Build Swift packages (warnings as errors)
+        timeout-minutes: 5
+        run: cd macos && swift build -Xswiftc -warnings-as-errors
+
+      - name: Test Swift packages (warnings as errors)
+        timeout-minutes: 5
+        run: cd macos && swift test -Xswiftc -warnings-as-errors
 
       - name: Verify macOS DMG/ZIP/SHA256 packaging pipeline
         if: needs.scope.outputs.full_release_check == 'true'

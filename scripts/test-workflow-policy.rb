@@ -39,8 +39,11 @@ end
 
 def check_ci(workflow)
   mac = workflow.fetch("jobs").fetch("verify-macos")
-  swift = mac.fetch("steps").find { |step| step["run"].to_s.include?("swift test") }
-  [["macOS job", mac, 30], ["Swift build and tests", swift, 10]].each do |name, config, max|
+  steps = mac.fetch("steps")
+  build = steps.find { |step| step["run"].to_s.include?("swift build") }
+  tests = steps.find { |step| step["run"].to_s.include?("swift test") }
+  raise WorkflowPolicyError, "Report Swift build and test stalls separately" if build.equal?(tests)
+  [["macOS job", mac, 30], ["Swift build", build, 5], ["Swift tests", tests, 5]].each do |name, config, max|
     limit = config && config["timeout-minutes"]
     unless limit.is_a?(Integer) && (1..max).cover?(limit)
       raise WorkflowPolicyError, "#{name}: missing or excessive timeout (#{limit.inspect})"
