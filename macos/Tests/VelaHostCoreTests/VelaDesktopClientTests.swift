@@ -2175,6 +2175,30 @@ final class VelaDesktopClientTests: XCTestCase {
         let serverFp = String(decoding: fpBuf.prefix(fpLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
         XCTAssertEqual(serverFp.count, 64)
 
+        // A dial that never obtains a handle still needs to report the terminal TLS rejection.
+        let pinRejected = expectation(description: "pin rejection before dial commit")
+        let wrongFingerprint = String(serverFp.first == "a" ? "b" : "a") + serverFp.dropFirst()
+        let wrongPinBridge = VelaClientBridge { event in
+            switch event {
+            case .connected:
+                XCTFail("A mismatched host fingerprint must not connect")
+            case let .disconnected(reason):
+                XCTAssertTrue(reason.lowercased().contains("fingerprint"), reason)
+                XCTAssertTrue(VelaViewerSessionPool.isTerminalDisconnect(reason), reason)
+                XCTAssertTrue(VelaViewerSessionPool.formatDisconnectMessage(
+                    reason: reason, wasConnected: false
+                ).contains("主机指纹"), reason)
+                pinRejected.fulfill()
+            default:
+                break
+            }
+        }
+        XCTAssertFalse(wrongPinBridge.connect(
+            candidatesCSV: "127.0.0.1:\(port)",
+            pinnedFingerprintHex: wrongFingerprint
+        ))
+        wait(for: [pinRejected], timeout: 1)
+
         var tokBuf = [CChar](repeating: 0, count: 128)
         let tokLen = vela_server_pairing_token(serverHandle, &tokBuf, tokBuf.count)
         let validToken = String(decoding: tokBuf.prefix(tokLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
@@ -2750,14 +2774,18 @@ final class VelaDesktopClientTests: XCTestCase {
 
     func testUnlockHandoffTimeoutIsBoundToWindowsConnectionAndRequest() {
         let timeout = "control closed: QUIC read error: connection lost (timed out)"
+        let probeTimeout = "control closed: unlock probe timeout"
         for desktop: VelaDesktopStateKind in [.locked, .preLogon] {
             var slot = VelaViewerHostSlotState(savedHost: VelaSavedHost(id: "w", name: "desktop", hostOs: "windows", lanIp: ""), connectionEpoch: 1)
             slot.isConnected = true
             slot.remoteDesktopState = desktop
             XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 1))
+            XCTAssertNil(slot.reconnectFirstDelay(afterDisconnect: probeTimeout, now: 1))
             slot.recordUnlockSubmission(requestId: 9, now: 2)
             slot.rejectUnlock(requestId: 8)
-            XCTAssertTrue(slot.shouldReconnectAfterDisconnect(timeout, now: 22))
+            XCTAssertEqual(slot.reconnectFirstDelay(afterDisconnect: probeTimeout, now: 22), 0)
+            XCTAssertEqual(slot.reconnectFirstDelay(afterDisconnect: timeout, now: 22), 0.20)
+            XCTAssertEqual(slot.reconnectFirstDelay(afterDisconnect: "\(probeTimeout) (other)", now: 22), 0.20)
             XCTAssertTrue(slot.shouldReconnectAfterDisconnect("connection reset by peer", now: 30))
             for reason in [
                 "unauthorized", "401 pairing rejected", "cancelled", "locally closed",
@@ -2770,11 +2798,12 @@ final class VelaDesktopClientTests: XCTestCase {
                 XCTAssertFalse(VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(reason: reason, wasConnected: true), reason)
             }
             XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 32.1))
+            XCTAssertNil(slot.reconnectFirstDelay(afterDisconnect: probeTimeout, now: 32.1))
             slot.rejectUnlock(requestId: 9)
-            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 23))
+            XCTAssertNil(slot.reconnectFirstDelay(afterDisconnect: probeTimeout, now: 23))
             slot.recordUnlockSubmission(requestId: 10, now: 24)
             slot.connectionEpoch += 1
-            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 25))
+            XCTAssertNil(slot.reconnectFirstDelay(afterDisconnect: probeTimeout, now: 25))
             slot.hostOs = "macos"
             slot.recordUnlockSubmission(requestId: 11, now: 26)
             XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 27))
@@ -2782,7 +2811,10 @@ final class VelaDesktopClientTests: XCTestCase {
             slot.remoteDesktopState = .interactive
             slot.recordUnlockSubmission(requestId: 12, now: 28)
             XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 29))
-            XCTAssertTrue(slot.shouldReconnectAfterDisconnect("closed by peer: session handoff (code 0)", now: 50))
+            XCTAssertEqual(
+                slot.reconnectFirstDelay(afterDisconnect: "closed by peer: session handoff (code 0)", now: 50),
+                VelaViewerSessionPool.autoReconnectDelaysSec.first
+            )
         }
     }
 
@@ -2855,6 +2887,9 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertNotEqual(dial?.connectionEpoch, 0)
         XCTAssertNotEqual(dial?.connectionEpoch, opened.connectionEpoch)
         XCTAssertEqual(pool.slotId(forEpoch: dial!.connectionEpoch), "win-handoff")
+        _ = pool.removeSlot("win-handoff")
+        XCTAssertNil(pool.slotId(forEpoch: dial!.connectionEpoch))
+        XCTAssertNil(pool.beginScheduledReconnectDial("win-handoff", statusMessage: "正在重连…"))
     }
 
     func testGamepadDriverRetryPolicyBoundsAndGatesOnLocalGamepads() {
