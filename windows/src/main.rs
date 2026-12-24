@@ -5274,25 +5274,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn installed_service_never_falls_back_to_a_different_pairing_store() {
-        use health::ScmServiceStatus::*;
-        for status in [
-            Running,
-            StartPending,
-            StopPending,
-            Stopped,
-            Paused,
-            AccessDenied,
-            QueryError,
-        ] {
-            assert!(needs_service_companion(status, false), "{status:?}");
-        }
-        assert!(needs_service_companion(NotInstalled, true));
-        assert!(!needs_service_companion(NotInstalled, false));
-        assert!(!needs_service_companion(Unsupported, false));
-    }
-
-    #[test]
     fn parses_cli_flags_cleanly() {
         let args = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
         let default_opts = CliOptions {
@@ -5456,6 +5437,25 @@ mod tests {
         let json_part = printed.strip_prefix("PAIRING_JSON=").unwrap();
         let parsed = PairingPayload::from_json(json_part).unwrap();
         assert_eq!(parsed.pairing_token.as_deref(), Some(secret_token));
+    }
+
+    #[test]
+    fn installed_service_never_falls_back_to_a_different_pairing_store() {
+        use health::ScmServiceStatus::*;
+        for status in [
+            Running,
+            StartPending,
+            StopPending,
+            Stopped,
+            Paused,
+            AccessDenied,
+            QueryError,
+        ] {
+            assert!(needs_service_companion(status, false), "{status:?}");
+        }
+        assert!(needs_service_companion(NotInstalled, true));
+        assert!(!needs_service_companion(NotInstalled, false));
+        assert!(!needs_service_companion(Unsupported, false));
     }
 
     #[test]
