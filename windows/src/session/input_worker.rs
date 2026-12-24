@@ -174,6 +174,14 @@ impl SessionInputState {
         self.unlock_canceller.end_session();
     }
 
+    /// Returns `true` when the Winlogon lock curtain has not been recently woken within
+    /// [`LOCK_WAKE_COOLDOWN_MS`] and should be dismissed before typing credentials.
+    pub(crate) fn should_wake_lock_curtain_now(&self) -> bool {
+        let now_ms = elapsed_ms(self.session_start).max(1);
+        let prev_wake = self.last_lock_wake_ms.load(Ordering::Relaxed);
+        should_wake_lock_curtain(prev_wake, now_ms)
+    }
+
     /// Launches a dedicated short-lived `"vela-win-unlock"` OS thread to type `secret` onto
     /// `"Winlogon"` (`PreLogon | Locked`) with zeroizing memory hygiene and instant cancellation
     /// on desktop transition or session teardown. Never logs `secret`.

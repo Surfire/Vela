@@ -829,21 +829,21 @@ pub fn capture_gdi_still_frame(gop_id: u32, frame_id: u32) -> Result<EncodedStil
 }
 
 /// Captures the thread's active desktop via GDI (optionally compositing the cursor) and encodes
-/// a lossless crisp PNG [`EncodedStillFrame`].
+/// a compact 1080p-capped [`EncodedStillFrame`] (`StillFormat::Jpeg` via native WIC on Windows
+/// with automatic `StillFormat::Png` fallback).
 pub fn capture_gdi_still_frame_with_cursor(
     gop_id: u32,
     frame_id: u32,
     draw_cursor: bool,
 ) -> Result<EncodedStillFrame> {
     let (w, h, bgra) = capture_gdi_desktop_bgra_with_cursor(draw_cursor)?;
-    still_worker::build_still_frame_png(
+    still_worker::build_lock_screen_still_frame(
         gop_id,
         frame_id,
         &bgra,
         u32::from(w),
         u32::from(h),
         usize::from(w) * 4,
-        still_worker::STILL_MAX_LONG_EDGE,
     )
 }
 

@@ -1281,6 +1281,14 @@ impl HostPlatform for LiveWindowsPlatform {
         }
     }
 
+    fn wake_lock_monitor(&self) {
+        if let Ok(guard) = self.lock_monitor.lock()
+            && let Some(monitor) = guard.as_ref()
+        {
+            monitor.wake_now();
+        }
+    }
+
     fn capture_lock_screen_frame(&self, gop_id: u32, frame_id: u32) -> Option<EncodedStillFrame> {
         self.capture_lock_screen_frame_checked(gop_id, frame_id)
             .ok()
@@ -1703,8 +1711,8 @@ fn wait_session_agent_with_clipboard(
         GetWindowLongPtrW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
         PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetWindowLongPtrW, TranslateMessage,
         WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_QUIT, WM_WTSSESSION_CHANGE,
-        WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOGOFF,
-        WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+        WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
+        WTS_SESSION_LOGOFF, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
     };
     use windows::core::w;
 
@@ -1712,6 +1720,7 @@ fn wait_session_agent_with_clipboard(
         host_clip_tx: broadcast::Sender<String>,
         display_change_latched: AtomicBool,
         wts_unlock_latched: AtomicBool,
+        wts_lock_latched: AtomicBool,
         wts_logon_logoff_latched: AtomicBool,
     }
 
@@ -1748,6 +1757,9 @@ fn wait_session_agent_with_clipboard(
                     }
                     if evt == WTS_SESSION_UNLOCK {
                         ctx.wts_unlock_latched.store(true, Ordering::Release);
+                    }
+                    if evt == WTS_SESSION_LOCK {
+                        ctx.wts_lock_latched.store(true, Ordering::Release);
                     }
                 }
                 LRESULT(0)
@@ -1817,6 +1829,7 @@ fn wait_session_agent_with_clipboard(
         host_clip_tx,
         display_change_latched: AtomicBool::new(false),
         wts_unlock_latched: AtomicBool::new(false),
+        wts_lock_latched: AtomicBool::new(false),
         wts_logon_logoff_latched: AtomicBool::new(false),
     });
     let ctx_ptr = (&*ctx_box as *const AgentMsgWindowCtx) as isize;
@@ -1948,11 +1961,16 @@ fn wait_session_agent_with_clipboard(
                     info!(
                         "Session agent observed WM_WTSSESSION_CHANGE (event={evt}); refreshing event DACLs"
                     );
+                    platform.wake_lock_monitor();
+                }
+                if evt == WTS_SESSION_LOCK {
+                    platform.wake_lock_monitor();
                 }
                 if evt == WTS_SESSION_UNLOCK {
                     info!(
-                        "Session agent observed WTS_SESSION_UNLOCK; refreshing geometry and retrying pending VDD leases."
+                        "Session agent observed WTS_SESSION_UNLOCK; waking lock monitor, refreshing geometry, and retrying pending VDD leases."
                     );
+                    platform.wake_lock_monitor();
                     should_refresh_geometry = true;
                     should_retry_vdd_now = true;
                 }
@@ -1972,12 +1990,17 @@ fn wait_session_agent_with_clipboard(
             .swap(false, Ordering::AcqRel)
         {
             info!("Session agent observed WM_WTSSESSION_CHANGE (logon/logoff); refreshing DACLs");
+            platform.wake_lock_monitor();
             state_refresh_notify.notify_one();
+        }
+        if ctx_box.wts_lock_latched.swap(false, Ordering::AcqRel) {
+            platform.wake_lock_monitor();
         }
         if ctx_box.wts_unlock_latched.swap(false, Ordering::AcqRel) {
             info!(
-                "Session agent observed WTS_SESSION_UNLOCK; refreshing geometry and retrying pending VDD leases."
+                "Session agent observed WTS_SESSION_UNLOCK; waking lock monitor, refreshing geometry, and retrying pending VDD leases."
             );
+            platform.wake_lock_monitor();
             should_refresh_geometry = true;
             should_retry_vdd_now = true;
         }
