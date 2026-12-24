@@ -2969,7 +2969,9 @@ public final class VelaUpdateStore: ObservableObject {
                 self.errorMessage = nil
                 if let rel = result.release {
                     let buildSuffix = rel.build.isEmpty ? "" : " (build \(rel.build))"
-                    self.statusMessage = "发现新版本 v\(rel.version)\(buildSuffix)"
+                    self.statusMessage = result.installableInPlace
+                        ? "发现新版本 v\(rel.version)\(buildSuffix)"
+                        : "需手动下载 v\(rel.version)\(buildSuffix)"
                     self.evaluatePendingAutoInstall()
                 } else {
                     self.cancelIdleWait()
