@@ -50,6 +50,7 @@ pub const FEC_OFFLOAD_MIN_WORK_BYTE_OPS: usize = 65_536;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FramePrepareSnapshot {
     pub path_epoch: u64,
+    preparation_epoch: u64,
     pub fec_loss: f64,
 }
 
@@ -68,6 +69,7 @@ pub struct PreparedVideoFrame {
     pub header: VideoFrameHeader,
     pub payload_len: usize,
     pub path_epoch: u64,
+    preparation_epoch: u64,
     pub shards: Vec<PreparedShard>,
     pub parity_count: u64,
 }
@@ -294,6 +296,7 @@ pub struct RtcSenderEngine {
     recent_feedback_loss_rate: f64,
     last_feedback_at: Option<Instant>,
     latest_gop_id: u32,
+    preparation_epoch: u64,
     active_idr_gop_id: Option<u32>,
     active_idr_enqueued_at: Option<Instant>,
     active_idr_payload_bytes: usize,
@@ -346,6 +349,7 @@ impl RtcSenderEngine {
             recent_feedback_loss_rate: 0.0,
             last_feedback_at: None,
             latest_gop_id: 0,
+            preparation_epoch: 0,
             active_idr_gop_id: None,
             active_idr_enqueued_at: None,
             active_idr_payload_bytes: 0,
@@ -652,16 +656,20 @@ impl RtcSenderEngine {
         fec_schemes: u8,
         adaptive_enabled: bool,
     ) {
+        let prev_mode = self.router.current_mode();
         self.router.on_peer_capabilities(
             version,
             max_datagram_bytes,
             fec_schemes,
             adaptive_enabled,
         );
+        self.finish_rtc_exit(prev_mode, Instant::now());
     }
 
     pub fn set_routing_policy(&mut self, policy: RtcRoutingPolicy) {
+        let prev_mode = self.router.current_mode();
         self.router.set_policy(policy);
+        self.finish_rtc_exit(prev_mode, Instant::now());
     }
 
     pub fn set_target_caps(&mut self, max_kbps: u32, max_fps: u8) -> (u32, u8) {
@@ -934,9 +942,18 @@ impl RtcSenderEngine {
                 self.sync_pacer_rate(action.target_bitrate_kbps);
             }
         }
+        self.finish_rtc_exit(prev_mode, now);
+        next_mode
+    }
+
+    // Policy changes and capability withdrawal can leave RTC between snapshot and commit,
+    // before evaluate_mode runs again. Invalidate both queued and in-flight shards here.
+    fn finish_rtc_exit(&mut self, prev_mode: VideoTransportMode, now: Instant) {
+        let next_mode = self.router.current_mode();
         if prev_mode == VideoTransportMode::VelaRtc
             && next_mode == VideoTransportMode::StreamPerFrame
         {
+            self.preparation_epoch = self.preparation_epoch.wrapping_add(1);
             let proven_acked = self.effective_acked_kbps(now);
             self.rate_ctrl
                 .on_mode_transition(prev_mode, next_mode, now, proven_acked);
@@ -950,7 +967,6 @@ impl RtcSenderEngine {
             self.last_acked_packet_sent_at = None;
             self.last_feedback_seq = None;
         }
-        next_mode
     }
 
     pub fn video_transport_mode(&self) -> VideoTransportMode {
@@ -984,6 +1000,7 @@ impl RtcSenderEngine {
         }
         FramePrepareDecision::Prepare(FramePrepareSnapshot {
             path_epoch: self.path_epoch(),
+            preparation_epoch: self.preparation_epoch,
             fec_loss,
         })
     }
@@ -1000,6 +1017,7 @@ impl RtcSenderEngine {
             header,
             payload_len: payload.len(),
             path_epoch: snapshot.path_epoch,
+            preparation_epoch: snapshot.preparation_epoch,
             shards,
             parity_count,
         })
@@ -1023,9 +1041,14 @@ impl RtcSenderEngine {
         now: Instant,
         require_rtc_mode: bool,
     ) -> CommitPreparedOutcome {
-        if require_rtc_mode && self.router.current_mode() != VideoTransportMode::VelaRtc {
+        if require_rtc_mode
+            && (self.router.current_mode() != VideoTransportMode::VelaRtc
+                || self.preparation_epoch != prepared.preparation_epoch)
+        {
             return CommitPreparedOutcome::Discarded {
-                needs_idr: self.pending_roam_idr,
+                needs_idr: self.pending_roam_idr
+                    || (!prepared.header.is_disposable()
+                        && prepared.header.gop_id >= self.latest_gop_id),
             };
         }
         if prepared.path_epoch != self.path_epoch() {
@@ -1300,6 +1323,8 @@ impl RtcSenderEngine {
     }
 
     pub fn reset_on_roam(&mut self, now: Instant) {
+        // This legacy reset does not advance the rate controller's path epoch.
+        self.preparation_epoch = self.preparation_epoch.wrapping_add(1);
         self.pacer.reset_on_roam(now);
         self.nack_ring.clear();
         self.rate_ctrl.reset_on_roam(now);
@@ -2325,6 +2350,98 @@ mod tests {
             saw_overflow_idr_req,
             "normal_queue reference P-frame overflow must signal needs_idr=true to RtcSenderEngine"
         );
+    }
+
+    #[test]
+    fn rtc_exit_during_fec_resets_retransmits_and_requests_a_fresh_reference() {
+        let now = Instant::now();
+        for revoke_caps in [false, true] {
+            let mut sender = RtcSenderEngine::new(
+                20_000,
+                50_000,
+                120,
+                RtcRoutingPolicy::ForceRtcIfNegotiated,
+                now,
+            );
+            sender.set_peer_capabilities(1, 1080, 0x03, true);
+            sender.evaluate_mode(now, Duration::from_millis(60), 0.02, Some(1200));
+            let (idr, data) = make_frame(1, 0, true, 24_000);
+            sender.enqueue_video_frame(&idr, &data, now).unwrap();
+            assert!(sender.poll_next_datagram(now).unwrap().is_some());
+            assert!(sender.telemetry().nack_ring_bytes > 0);
+            assert!(sender.telemetry().pending_pacer_shards > 0);
+
+            sender.set_observed_loss_rate(0.02);
+            let (reference, data) = make_frame(1, 1, false, 32_000);
+            let FramePrepareDecision::Prepare(snapshot) =
+                sender.prepare_frame_snapshot(&reference, data.len(), now)
+            else {
+                panic!("missing FEC snapshot");
+            };
+            let frame = RtcSenderEngine::prepare_frame_shards(reference, &data, snapshot).unwrap();
+            assert!(frame.parity_count > 0);
+            if revoke_caps {
+                sender.set_peer_capabilities(1, 1080, 0x03, false);
+            } else {
+                sender.set_routing_policy(RtcRoutingPolicy::ForceStream);
+            }
+            let dropped = sender.commit_prepared_frame(frame, now);
+            assert!(!dropped.is_committed());
+            assert!(
+                dropped.needs_idr(),
+                "a skipped reference cannot silently break the GOP"
+            );
+            assert_eq!(sender.telemetry().pending_pacer_shards, 0);
+            assert_eq!(sender.telemetry().nack_ring_bytes, 0);
+            assert!(
+                sender
+                    .poll_next_datagram(now + Duration::from_secs(1))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn stale_prepared_idr_cannot_cross_a_reset_or_an_rtc_roundtrip() {
+        let now = Instant::now();
+        for roam in [true, false] {
+            let mut sender = RtcSenderEngine::new(
+                20_000,
+                50_000,
+                120,
+                RtcRoutingPolicy::ForceRtcIfNegotiated,
+                now,
+            );
+            sender.set_peer_capabilities(1, 1080, 0x03, true);
+            sender.evaluate_mode(now, Duration::from_millis(60), 0.02, Some(1200));
+            let (idr, data) = make_frame(1, 0, true, 32_000);
+            let FramePrepareDecision::Prepare(snapshot) =
+                sender.prepare_frame_snapshot(&idr, data.len(), now)
+            else {
+                panic!("missing IDR snapshot");
+            };
+            let frame = RtcSenderEngine::prepare_frame_shards(idr, &data, snapshot).unwrap();
+            if roam {
+                sender.reset_on_roam(now);
+            } else {
+                sender.set_routing_policy(RtcRoutingPolicy::ForceStream);
+                sender.set_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+                sender.evaluate_mode(now, Duration::from_millis(60), 0.02, Some(1200));
+            }
+            let dropped = sender.commit_prepared_frame(frame, now);
+            assert!(!dropped.is_committed(), "stale IDR after roam={roam}");
+            assert!(dropped.needs_idr());
+            assert_eq!(sender.telemetry().frames_enqueued, 0);
+            let (fresh, data) = make_frame(2, 1, true, 10_000);
+            sender.enqueue_video_frame(&fresh, &data, now).unwrap();
+            assert!(!sender.has_pending_roam_idr());
+            let wire = sender.poll_next_datagram(now).unwrap().unwrap();
+            assert_eq!(
+                VideoShardHeader::decode_datagram(&wire).unwrap().0.gop_id,
+                2
+            );
+        }
     }
 
     #[test]
