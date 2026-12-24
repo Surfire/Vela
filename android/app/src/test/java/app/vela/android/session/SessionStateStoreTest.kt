@@ -35,7 +35,6 @@ class SessionStateStoreTest {
             clientCursorEnabled = true,
             videoColorMode = "auto",
             swapCtrlAndCmd = true,
-            sessionAutoAcceptFiles = false,
             telemetryHudEnabled = true,
             isPortrait = false
         )
@@ -597,7 +596,6 @@ class SessionStateStoreTest {
             clientCursorEnabled = true,
             videoColorMode = "auto",
             swapCtrlAndCmd = false,
-            sessionAutoAcceptFiles = false,
             telemetryHudEnabled = false,
             isPortrait = false
         )
@@ -692,7 +690,6 @@ class SessionStateStoreTest {
             clientCursorEnabled = true,
             videoColorMode = "auto",
             swapCtrlAndCmd = false,
-            sessionAutoAcceptFiles = false,
             telemetryHudEnabled = false,
             isPortrait = false
         )
@@ -831,7 +828,6 @@ class SessionStateStoreTest {
             clientCursorEnabled = true,
             videoColorMode = "auto",
             swapCtrlAndCmd = false,
-            sessionAutoAcceptFiles = false,
             telemetryHudEnabled = false,
             isPortrait = true,
             touchpadConfig = initialConfig,

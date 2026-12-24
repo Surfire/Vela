@@ -269,7 +269,6 @@ class TabletPortraitOrientationTest {
             clientCursorEnabled = true,
             videoColorMode = "auto",
             swapCtrlAndCmd = false,
-            sessionAutoAcceptFiles = false,
             telemetryHudEnabled = false,
             isPortrait = false
         )
