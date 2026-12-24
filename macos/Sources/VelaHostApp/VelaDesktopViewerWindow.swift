@@ -815,7 +815,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     /// Submits `UnlockSessionRequest (64)` over mTLS 1.3 QUIC Stream 0 for both Windows and macOS hosts.
     /// NEVER logs `unlockPasswordInput`.
     func submitRemoteUnlock() {
-        guard let bridge = activeBridge, !isSubmittingUnlock else { return }
+        guard let slotId = activeHostId, let bridge = bridges[slotId], !isSubmittingUnlock else { return }
         let password = unlockPasswordInput
         guard !password.isEmpty else {
             unlockStatusIsError = true
@@ -833,10 +833,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             secret: password,
             autoSubmit: true
         ) else { return }
+        guard bridge.sendControlJSON(payload) else {
+            unlockStatusIsError = true
+            unlockStatusMessage = "连接已断开，解锁请求未发送"
+            return
+        }
+        sessionPool.updateSlot(slotId) { $0.recordUnlockSubmission(requestId: reqId) }
         isSubmittingUnlock = true
         unlockStatusIsError = false
         unlockStatusMessage = "正在发送解锁请求…"
-        _ = bridge.sendControlJSON(payload)
     }
 
     /// Sends Windows Secure Attention Sequence (`Ctrl + Alt + ForwardDelete (117)`) to trigger `SendSAS`.
@@ -1472,10 +1477,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             cancelGamepadDriverRetry(forSlotId: rawSlotId)
             lastLoggedViewerVideoKeyBySlot.removeValue(forKey: rawSlotId)
             lastLoggedViewerStatsAtBySlot.removeValue(forKey: rawSlotId)
-            if VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(
-                reason: reason,
-                wasConnected: liveSlot.isConnected
-            ), let reconnect = sessionPool.beginAutoReconnect(
+            if liveSlot.shouldReconnectAfterDisconnect(reason), let reconnect = sessionPool.beginAutoReconnect(
                 forEpoch: epoch,
                 statusMessage: "正在切换远程桌面会话…"
             ) {
@@ -1496,6 +1498,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 return
             }
             if let attempt = autoReconnectAttemptBySlot[rawSlotId],
+               !VelaViewerSessionPool.isTerminalDisconnect(reason),
                attempt < Self.autoReconnectDelaysSec.count
             {
                 bridges.removeValue(forKey: rawSlotId)?.cancel()
@@ -1819,7 +1822,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 }
             }
 
-        case let .unlockSessionResponse(_, accepted, errorCode, message):
+        case let .unlockSessionResponse(requestId, accepted, errorCode, message):
+            if !accepted {
+                sessionPool.updateSlot(initialSlotId) { $0.rejectUnlock(requestId: requestId) }
+            }
             if isActive {
                 isSubmittingUnlock = false
                 if accepted {
