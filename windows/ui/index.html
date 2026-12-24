@@ -380,7 +380,7 @@
         <header class="section-header">
           <div class="section-kicker" data-zh="宿主机配置" data-en="HOST PREFERENCES">宿主机配置</div>
           <h1 data-zh="偏好设置" data-en="Preferences">偏好设置</h1>
-          <p data-zh="偏好设置会自动保存并在本机立即生效。" data-en="Preferences are saved automatically on this PC and applied immediately.">偏好设置会自动保存并在本机立即生效。</p>
+          <p data-zh="更改会自动保存到本机。" data-en="Changes are saved automatically on this PC.">更改会自动保存到本机。</p>
         </header>
 
         <article class="card settings-card">
@@ -441,7 +441,8 @@
           <div class="field-row split">
             <div class="field-col">
               <label for="opt-port" class="row-title" data-zh="QUIC 监听端口" data-en="QUIC Listen Port">QUIC 监听端口</label>
-              <input id="opt-port" type="number" min="1024" max="65535" class="text-input short" value="47890" aria-describedby="opt-port-error" />
+              <input id="opt-port" type="number" min="1024" max="65535" class="text-input short" value="47890" aria-describedby="opt-port-error port-activation" />
+              <div id="port-activation" class="row-desc" hidden></div>
               <div id="opt-port-error" class="field-error" role="alert" hidden></div>
             </div>
             <div class="field-col">
@@ -453,9 +454,6 @@
             </div>
           </div>
 
-          <div class="settings-status-row">
-            <span id="settings-save-status" class="settings-save-status" role="status" aria-live="polite" hidden></span>
-          </div>
         </article>
 
         <article class="card settings-card pair-section">
@@ -547,6 +545,10 @@
     </main>
   </div>
 
+  <div class="settings-status-row">
+    <span id="settings-save-status" class="settings-save-status" role="status" aria-live="polite" hidden></span>
+    <button id="btn-retry-settings" class="btn secondary" type="button" data-zh="重试" data-en="Retry" hidden>重试</button>
+  </div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="app.js"></script>
 </body>

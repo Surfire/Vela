@@ -753,12 +753,15 @@ details[open] > .disclosure-summary .disclosure-chevron {
   color: var(--red);
 }
 .settings-status-row {
+  position: fixed;
+  right: 20px;
+  bottom: 58px;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  min-height: 20px;
+  gap: 8px;
 }
 .settings-save-status {
+  background: var(--well-bg);
   display: inline-flex;
   align-items: center;
   padding: 2.5px 9px;

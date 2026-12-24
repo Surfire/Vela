@@ -17,8 +17,9 @@
   let updateCheckInFlight = false;
   let lastUpdateOutcome = null;
   let settingsStatusTimer = null;
-  let lastSavedRelay = "";
-  let lastSavedPort = 47890;
+  let settingsRevision = 0;
+  let pendingSave = null;
+  const editedSettings = new Map();
 
   const DEGRADED_SERVICE_STATES = new Set([
     "starting",
@@ -969,11 +970,18 @@
     const kvTs = document.getElementById("kv-ts");
     if (kvTs) kvTs.textContent = s.tailscale_ip || (zh ? "未启用" : "Unavailable");
     const kvPort = document.getElementById("kv-port");
-    if (kvPort) kvPort.textContent = String(s.config.port);
+    const listeningPort = s.listening_port;
+    const serviceManaged = s.service_mode_active || listeningPort === null;
+    if (kvPort) kvPort.textContent = listeningPort ? String(listeningPort) : "—";
+    const activation = document.getElementById("port-activation");
+    activation.hidden = listeningPort === s.config.port && !serviceManaged;
+    activation.textContent = serviceManaged
+      ? (zh ? "仅用于独立运行，后台服务使用自己的端口" : "Standalone host only. The service uses its own port.")
+      : (zh ? "重启主机后生效" : "Applies after the host restarts.");
     const connPreview = document.getElementById("conn-details-preview");
     if (connPreview) {
       const hostHint = s.lan_ip || s.tailscale_ip || "UDP";
-      connPreview.textContent = `${hostHint}:${s.config.port}`;
+      connPreview.textContent = listeningPort ? `${hostHint}:${listeningPort}` : "—";
     }
     const kvFp = document.getElementById("kv-fp");
     if (kvFp) kvFp.textContent = s.fingerprint ? `${s.fingerprint.slice(0, 16)}…` : "--";
@@ -1213,16 +1221,14 @@
     }
 
     if (s.config) {
-      lastSavedRelay = s.config.custom_relay_url || "";
-      lastSavedPort = Number(s.config.port || 47890);
       const active = document.activeElement;
       const syncChecked = (id, val) => {
         const el = document.getElementById(id);
-        if (el && el !== active) el.checked = val;
+        if (el && el !== active && !editedSettings.has(id)) el.checked = val;
       };
       const syncValue = (id, val) => {
         const el = document.getElementById(id);
-        if (el && el !== active && !el.classList.contains("is-invalid")) el.value = val;
+        if (el && el !== active && !editedSettings.has(id)) el.value = val;
       };
       syncChecked("opt-launch", !!s.config.launch_at_login);
       syncChecked("opt-clipboard", !!s.config.clipboard_sync);
@@ -1687,7 +1693,7 @@
         return { ok: false, value: trimmed };
       }
     }
-    return { ok: true, value: trimmed };
+    return { ok: true, value: trimmed.replace(/^https:/i, "https:").replace(/\/+$/, "") };
   }
 
   function validatePort(raw) {
@@ -1720,6 +1726,7 @@
     const statusEl = document.getElementById("settings-save-status");
     if (!statusEl) return;
     clearTimeout(settingsStatusTimer);
+    document.getElementById("btn-retry-settings").hidden = kind !== "failed";
     if (kind === "clear") {
       statusEl.hidden = true;
       statusEl.textContent = "";
@@ -1727,9 +1734,9 @@
       return;
     }
     statusEl.textContent = message || "";
-    statusEl.className = kind === "error"
-      ? "settings-save-status is-error"
-      : "settings-save-status is-saved";
+    statusEl.className = "settings-save-status";
+    if (kind === "failed" || kind === "error") statusEl.classList.add("is-error");
+    if (kind === "saved") statusEl.classList.add("is-saved");
     statusEl.hidden = false;
     if (kind === "saved") {
       settingsStatusTimer = setTimeout(() => {
@@ -1741,12 +1748,13 @@
   function collectConfig() {
     const portCheck = validatePort(document.getElementById("opt-port").value);
     const relayCheck = validateRelayUrl(document.getElementById("opt-relay").value);
+    if (!portCheck.ok || !relayCheck.ok) return null;
     return {
-      port: portCheck.ok ? portCheck.value : lastSavedPort,
+      port: portCheck.value,
       launch_at_login: document.getElementById("opt-launch").checked,
       clipboard_sync: document.getElementById("opt-clipboard").checked,
       p2p_enabled: document.getElementById("opt-p2p").checked,
-      custom_relay_url: relayCheck.ok ? relayCheck.value : lastSavedRelay,
+      custom_relay_url: relayCheck.value,
       prefer_virtual_display: document.getElementById("opt-vdd").checked,
       auto_detach_virtual_display: !!(
         document.getElementById("opt-auto-detach-vdd")
@@ -1761,61 +1769,73 @@
     };
   }
 
-  function commitTextSetting(targetId, forceCommit) {
-    const zh = isZh();
-    if (targetId === "opt-relay") {
-      const inputEl = document.getElementById("opt-relay");
-      if (!inputEl) return false;
-      const check = validateRelayUrl(inputEl.value);
-      if (!check.ok) {
-        setFieldValidationError(
-          "opt-relay",
-          "opt-relay-error",
-          zh ? "Relay URL 必须以 https:// 开头且包含有效主机名" : "Relay URL must be a valid https:// URL"
-        );
-        showSettingsSaveStatus("error", zh ? "Relay URL 无效，未保存" : "Invalid Relay URL — not saved");
-        return false;
-      }
-      setFieldValidationError("opt-relay", "opt-relay-error", "");
-      inputEl.value = check.value;
-      if (!forceCommit && check.value === lastSavedRelay) {
-        const portErr = document.getElementById("opt-port-error");
-        if (!portErr || portErr.hidden) showSettingsSaveStatus("clear");
-        return true;
-      }
-      lastSavedRelay = check.value;
-      postToHost({ type: "save_config", config: collectConfig() });
-      showSettingsSaveStatus("saved", zh ? "已保存" : "Saved");
-      return true;
+  function saveSettings() {
+    if (!currentState?.config) {
+      showSettingsSaveStatus("failed", isZh() ? "正在读取主机设置，请稍后重试" : "Waiting for host settings. Try again shortly.");
+      return;
     }
-
-    if (targetId === "opt-port") {
-      const inputEl = document.getElementById("opt-port");
-      if (!inputEl) return false;
-      const check = validatePort(inputEl.value);
-      if (!check.ok) {
-        setFieldValidationError(
-          "opt-port",
-          "opt-port-error",
-          zh ? "端口必须是 1024–65535 之间的整数" : "Port must be an integer between 1024 and 65535"
-        );
-        showSettingsSaveStatus("error", zh ? "端口无效，未保存" : "Invalid port — not saved");
-        return false;
-      }
-      setFieldValidationError("opt-port", "opt-port-error", "");
-      inputEl.value = String(check.value);
-      if (!forceCommit && check.value === lastSavedPort) {
-        const relayErr = document.getElementById("opt-relay-error");
-        if (!relayErr || relayErr.hidden) showSettingsSaveStatus("clear");
-        return true;
-      }
-      lastSavedPort = check.value;
-      postToHost({ type: "save_config", config: collectConfig() });
-      showSettingsSaveStatus("saved", zh ? "已保存" : "Saved");
-      return true;
+    const config = collectConfig();
+    if (!config) {
+      showSettingsSaveStatus("error", isZh() ? "请检查端口和 Relay URL" : "Check the port and Relay URL");
+      return;
     }
-    return false;
+    const request_id = ++settingsRevision;
+    if (pendingSave) clearTimeout(pendingSave.timer);
+    // A lost WebView message must leave the draft retryable, never marked saved.
+    const timer = setTimeout(() => {
+      if (pendingSave?.request_id !== request_id) return;
+      pendingSave = null;
+      showSettingsSaveStatus("failed", isZh() ? "未收到保存确认" : "Save not confirmed");
+    }, 10000);
+    pendingSave = { request_id, config, timer };
+    showSettingsSaveStatus("pending", isZh() ? "正在保存…" : "Saving…");
+    postToHost({ type: "save_config", request_id, config });
   }
+
+  function finishSettingsSave(result) {
+    if (!pendingSave || result.request_id !== pendingSave.request_id) return;
+    clearTimeout(pendingSave.timer);
+    pendingSave = null;
+    if (!result.config) {
+      showSettingsSaveStatus("failed", isZh() ? "保存失败，已保留更改" : "Save failed. Changes retained.");
+      return;
+    }
+    for (const [id, revision] of editedSettings) {
+      if (revision <= result.request_id) editedSettings.delete(id);
+    }
+    renderState({ ...currentState, config: result.config });
+    if (!editedSettings.size) showSettingsSaveStatus("saved", isZh() ? "已保存" : "Saved");
+  }
+
+  function commitTextSetting(id) {
+    const el = document.getElementById(id);
+    const relay = id === "opt-relay";
+    const key = relay ? "custom_relay_url" : "port";
+    const check = relay ? validateRelayUrl(el.value) : validatePort(el.value);
+    if (!check.ok) {
+      editedSettings.set(id, ++settingsRevision);
+      const message = relay
+        ? (isZh() ? "Relay URL 必须以 https:// 开头且包含有效主机名" : "Relay URL must be a valid https:// URL")
+        : (isZh() ? "端口必须是 1024–65535 之间的整数" : "Port must be an integer between 1024 and 65535");
+      setFieldValidationError(id, id + "-error", message);
+      showSettingsSaveStatus("error", isZh() ? "输入无效，未保存" : "Invalid value. Changes not saved.");
+      return;
+    }
+    setFieldValidationError(id, id + "-error", "");
+    el.value = String(check.value);
+    if (pendingSave?.config[key] === check.value) {
+      editedSettings.set(id, pendingSave.request_id);
+      return;
+    }
+    if (!pendingSave && currentState?.config[key] === check.value) {
+      editedSettings.delete(id);
+      if (!editedSettings.size) return;
+    }
+    editedSettings.set(id, ++settingsRevision);
+    saveSettings();
+  }
+
+  document.getElementById("btn-retry-settings").addEventListener("click", saveSettings);
 
   // Tab navigation
   document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -2012,8 +2032,8 @@
     const el = document.getElementById(id);
     if (el) {
       el.addEventListener("change", () => {
-        postToHost({ type: "save_config", config: collectConfig() });
-        showSettingsSaveStatus("saved", isZh() ? "已保存" : "Saved");
+        editedSettings.set(id, ++settingsRevision);
+        saveSettings();
       });
     }
   });
@@ -2026,15 +2046,17 @@
     const el = document.getElementById(id);
     if (!el) return;
     el.addEventListener("input", () => {
+      editedSettings.set(id, ++settingsRevision);
+      showSettingsSaveStatus("clear");
       setFieldValidationError(id, errorId, "");
     });
     el.addEventListener("blur", () => {
-      commitTextSetting(id, false);
+      commitTextSetting(id);
     });
     el.addEventListener("keydown", (ev) => {
       if (ev && ev.key === "Enter") {
         if (typeof ev.preventDefault === "function") ev.preventDefault();
-        commitTextSetting(id, true);
+        commitTextSetting(id);
       }
     });
   });
@@ -2060,6 +2082,8 @@
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "state_snapshot") {
         renderState(msg);
+      } else if (msg.type === "config_save_result") {
+        finishSettingsSave(msg);
       } else if (msg.type === "switch_tab" && msg.tab) {
         switchTab(msg.tab);
       } else if (msg.type === "update_result") {

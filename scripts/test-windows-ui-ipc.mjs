@@ -324,6 +324,14 @@ function createUiHarness() {
     postedMessages,
     clearPosted,
     emitFromHost,
+    runTimer(ms) {
+      for (const [id, timer] of timers) {
+        if (timer.ms === ms) {
+          timers.delete(id);
+          timer.fn();
+        }
+      }
+    },
     emitWindowEvent,
   };
 }
@@ -358,6 +366,7 @@ function makeSnapshot(overrides = {}) {
     session_controls_available: true,
     can_return_windows: false,
     service_mode_active: false,
+    listening_port: 47890,
     silent_update_supported: false,
     update_status: null,
     serving_display_mode: "primary",
@@ -387,6 +396,10 @@ function makeSnapshot(overrides = {}) {
       ...(overrides.config || {}),
     },
   };
+}
+
+function saveResult(ui, request, config = request.config) {
+  ui.emitFromHost({ type: "config_save_result", request_id: request.request_id, config });
 }
 
 let assertionsRun = 0;
@@ -534,6 +547,8 @@ check("settings changes post save_config and snapshots never clobber document.ac
   assert.equal(ui.postedMessages.length, 1);
   assert.equal(ui.postedMessages[0].type, "save_config");
   assert.equal(ui.postedMessages[0].config.update_channel, "prerelease");
+
+  saveResult(ui, ui.postedMessages[0]);
 
   // 4c. Active text input must NOT be clobbered by a periodic host status snapshot.
   const optRelay = ui.byId.get("opt-relay");
@@ -1474,11 +1489,15 @@ check("opt-relay and opt-port validate on blur and Enter, rejecting invalid valu
   assert.equal(ui.postedMessages[0].type, "save_config");
   assert.equal(ui.postedMessages[0].config.custom_relay_url, "https://relay.example.com");
   assert.equal(saveStatus.hidden, false);
-  assert.ok(saveStatus.classList.contains("is-saved"));
-  assert.match(saveStatus.textContent, /Saved/i);
+  assert.ok(!saveStatus.classList.contains("is-saved"));
+  assert.match(saveStatus.textContent, /Saving/i);
 
   optRelay.dispatchEvent("blur");
   assert.equal(ui.postedMessages.length, 1, "blur after Enter must not double-post save_config");
+
+  saveResult(ui, ui.postedMessages[0]);
+  assert.ok(saveStatus.classList.contains("is-saved"));
+  assert.match(saveStatus.textContent, /Saved/i);
 
   // 10c. Clearing relay URL (optional field) saves empty string on blur.
   ui.clearPosted();
@@ -1486,6 +1505,8 @@ check("opt-relay and opt-port validate on blur and Enter, rejecting invalid valu
   optRelay.dispatchEvent("blur");
   assert.equal(ui.postedMessages.length, 1);
   assert.equal(ui.postedMessages[0].config.custom_relay_url, "");
+
+  saveResult(ui, ui.postedMessages[0]);
 
   // 10d. Invalid ports (out of range or non-integer) are rejected without calling save_config.
   for (const badPort of ["80", "1023", "65536", "abc", "47890.5", ""]) {
@@ -1507,7 +1528,95 @@ check("opt-relay and opt-port validate on blur and Enter, rejecting invalid valu
   assert.equal(ui.postedMessages[0].config.port, 48123);
   assert.equal(portErr.hidden, true);
   assert.equal(saveStatus.hidden, false);
+  assert.ok(!saveStatus.classList.contains("is-saved"));
+  saveResult(ui, ui.postedMessages[0]);
   assert.ok(saveStatus.classList.contains("is-saved"));
+});
+
+check("failed and superseded saves never overwrite newer drafts or claim success", () => {
+  const ui = createUiHarness();
+  const original = makeSnapshot({ config: { language: "en" }, listening_port: 47890 });
+  ui.emitFromHost(original);
+  ui.clearPosted();
+  const status = ui.byId.get("settings-save-status");
+  const launch = ui.byId.get("opt-launch");
+  const port = ui.byId.get("opt-port");
+  const retry = ui.byId.get("btn-retry-settings");
+  launch.checked = true;
+  launch.dispatchEvent("change");
+  const first = ui.postedMessages[0];
+  assert.ok(Number.isSafeInteger(first.request_id));
+  assert.ok(!status.classList.contains("is-saved"));
+  port.value = "49001";
+  port.dispatchEvent("input");
+  port.dispatchEvent("blur");
+  const second = ui.postedMessages[1];
+  assert.ok(second.request_id > first.request_id);
+  saveResult(ui, first);
+  ui.emitFromHost(original);
+  assert.equal(launch.checked, true);
+  assert.equal(port.value, "49001");
+  assert.ok(!status.classList.contains("is-saved"));
+  saveResult(ui, second, null);
+  assert.ok(status.classList.contains("is-error"));
+  assert.equal(retry.hidden, false);
+  ui.emitFromHost(original);
+  assert.equal(launch.checked, true);
+  assert.equal(port.value, "49001");
+  retry.click();
+  const third = ui.postedMessages[2];
+  assert.deepEqual(third.config, second.config);
+  assert.ok(third.request_id > second.request_id);
+  port.value = "49002";
+  port.dispatchEvent("input");
+  saveResult(ui, third);
+  assert.equal(port.value, "49002");
+  assert.ok(!status.classList.contains("is-saved"));
+  port.dispatchEvent("blur");
+  const latest = ui.postedMessages[3];
+  saveResult(ui, latest);
+  saveResult(ui, first, null);
+  assert.ok(status.classList.contains("is-saved"));
+  assert.equal(retry.hidden, true);
+  assert.equal(port.value, "49002");
+  assert.equal(ui.byId.get("kv-port").textContent, "47890");
+  assert.match(ui.byId.get("conn-details-preview").textContent, /:47890$/);
+  assert.match(ui.byId.get("port-activation").textContent, /restart/i);
+  ui.emitFromHost(makeSnapshot({ config: latest.config, listening_port: 49002 }));
+  assert.equal(ui.byId.get("kv-port").textContent, "49002");
+  assert.equal(ui.byId.get("port-activation").hidden, true);
+  ui.emitFromHost(makeSnapshot({ config: latest.config, listening_port: 47999, service_mode_active: true }));
+  assert.equal(port.value, "49002");
+  assert.equal(ui.byId.get("kv-port").textContent, "47999");
+  assert.match(ui.byId.get("port-activation").textContent, /service/i);
+});
+
+check("lost save result leaves the draft retryable and a late result cannot undo it", () => {
+  const ui = createUiHarness();
+  const original = makeSnapshot({ config: { language: "en" }, listening_port: null });
+  ui.emitFromHost(original);
+  assert.equal(ui.byId.get("kv-port").textContent, "—");
+  assert.match(ui.byId.get("port-activation").textContent, /service/i);
+  ui.clearPosted();
+  const relay = ui.byId.get("opt-relay");
+  relay.value = "HTTPS://relay.example.com/";
+  relay.dispatchEvent("input");
+  relay.dispatchEvent("keydown", { key: "Enter" });
+  const first = ui.postedMessages[0];
+  assert.equal(first.config.custom_relay_url, "https://relay.example.com");
+  ui.runTimer(10000);
+  const retry = ui.byId.get("btn-retry-settings");
+  assert.equal(retry.hidden, false);
+  ui.emitFromHost(original);
+  assert.equal(relay.value, first.config.custom_relay_url);
+  retry.click();
+  saveResult(ui, first);
+  const status = ui.byId.get("settings-save-status");
+  assert.ok(!status.classList.contains("is-saved"));
+  saveResult(ui, ui.postedMessages[1]);
+  assert.ok(status.classList.contains("is-saved"));
+  relay.dispatchEvent("blur");
+  assert.equal(ui.postedMessages.length, 2);
 });
 
 console.log(`[vela] Windows UI IPC contract passed (${assertionsRun} contract suites verified).`);

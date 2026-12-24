@@ -2288,10 +2288,13 @@ fn main() -> Result<()> {
         }
         loaded
     };
-    if let Some(p) = opts.port_override {
-        cfg.port = p;
-        cfg.normalize();
-    }
+    // A command-line override applies to this listener only. Editing another
+    // preference must not persist that override as the next startup port.
+    let bind_port = match opts.port_override {
+        Some(0) => vela_protocol::DEFAULT_PORT,
+        Some(port) => port,
+        None => cfg.port,
+    };
     cfg.apply_no_vdd_override(opts.no_vdd);
 
     if opts.smoke {
@@ -2300,7 +2303,7 @@ fn main() -> Result<()> {
         let disp = display::probe_displays(cfg.prefer_virtual_display);
         let smoke_token = vela_transport::tls::generate_pairing_token()
             .unwrap_or_else(|_| "vela-smoke-token".to_string());
-        let qr = PairingPayload::new(&host_name, &lan_ip, &ts_ip, cfg.port, "0".repeat(64), "")
+        let qr = PairingPayload::new(&host_name, &lan_ip, &ts_ip, bind_port, "0".repeat(64), "")
             .with_pairing_token(Some(smoke_token))
             .to_json();
         println!(
@@ -2414,7 +2417,7 @@ fn main() -> Result<()> {
 
     // A stopped or inaccessible service still owns the device pairing identity.
     if is_companion_only {
-        let svc_state = wait_for_initial_service_state(cfg.port, cfg.prefer_virtual_display);
+        let svc_state = wait_for_initial_service_state(bind_port, cfg.prefer_virtual_display);
         info!(
             "Opening Service Companion Viewer (port={}).",
             svc_state.port
@@ -2462,7 +2465,7 @@ fn main() -> Result<()> {
     let host_name = pairing::detect_host_name();
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
 
-    let bind_addr: SocketAddr = ([0, 0, 0, 0], cfg.port).into();
+    let bind_addr: SocketAddr = ([0, 0, 0, 0], bind_port).into();
     let cert_dir = config::active_cert_dir(is_service_agent);
     let relay_opt = {
         let trimmed = cfg.custom_relay_url.trim();
@@ -3275,11 +3278,11 @@ mod windows_shell {
         }
 
         fn build_snapshot(&self) -> HostToUi {
-            let mut cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
+            let cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
             let id = self.effective_identity();
-            if self.companion_state.is_some() && id.port != 0 {
-                cfg.port = id.port;
-            }
+            let listening_port = (id.port != 0
+                && (self.server.is_some() || id.health.service.identity_trusted))
+                .then_some(id.port);
             let (pairing_json, qr_svg) =
                 if id.can_copy_pairing && !id.fp.is_empty() && id.pairing_token.is_some() {
                     let pairing = PairingPayload::new(
@@ -3344,6 +3347,7 @@ mod windows_shell {
                 authorized_peer_count: id.authorized_peer_count,
                 pairing_json,
                 qr_svg,
+                listening_port,
                 config: cfg,
                 display: disp,
                 session: id.session,
@@ -3568,18 +3572,23 @@ mod windows_shell {
             }
         }
 
-        fn trigger_async_update_check(&self, notify_ui: bool) {
+        fn trigger_async_update_check(
+            &self,
+            notify_ui: bool,
+            channel: Option<config::UpdateChannel>,
+        ) {
             if notify_ui {
                 self.update_check_notify_ui.store(true, Ordering::SeqCst);
             }
             if self.update_check_in_flight.swap(true, Ordering::SeqCst) {
                 return;
             }
-            let channel = self
-                .config
-                .read()
-                .map(|c| c.update_channel)
-                .unwrap_or_default();
+            let channel = channel.unwrap_or_else(|| {
+                self.config
+                    .read()
+                    .map(|c| c.update_channel)
+                    .unwrap_or_default()
+            });
             let in_flight = Arc::clone(&self.update_check_in_flight);
             let notify_flag = Arc::clone(&self.update_check_notify_ui);
             let pending = Arc::clone(&self.pending_update_result);
@@ -4011,38 +4020,37 @@ mod windows_shell {
                     self.request_companion_refresh_async();
                     self.ui_window.send_to_ui(&self.build_snapshot());
                 }
-                UiToHost::SaveConfig { mut config } => {
-                    config.normalize();
-                    let launch_res = config::set_launch_at_login(config.launch_at_login);
-                    let save_res = config.save_default();
+                UiToHost::SaveConfig { request_id, config } => {
+                    // Keep file and registry I/O outside the lock used by live sessions.
+                    let mut saved = self
+                        .config
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Err(err) = saved.save_user_edit(config) {
+                        tracing::warn!("Settings save failed: {err}");
+                        self.ui_window.send_to_ui(&HostToUi::ConfigSaveResult {
+                            request_id,
+                            config: None,
+                        });
+                        return;
+                    }
                     self.prefer_virtual_flag
-                        .store(config.prefer_virtual_display, Ordering::Relaxed);
+                        .store(saved.prefer_virtual_display, Ordering::Relaxed);
                     if let Some(ref vdd) = self.vdd {
-                        vdd.set_auto_detach_virtual_display(config.auto_detach_virtual_display);
+                        vdd.set_auto_detach_virtual_display(saved.auto_detach_virtual_display);
                     }
                     self.viewer_is_zh
-                        .store(config.language != "en", Ordering::Relaxed);
-                    if let Ok(mut relay) = self.viewer_relay.write() {
-                        *relay = config.custom_relay_url.clone();
-                    }
-                    if let Ok(mut guard) = self.config.write() {
-                        *guard = config;
-                    }
-                    self.ui_window.send_to_ui(&self.build_snapshot());
-                    match (save_res, launch_res) {
-                        (Ok(()), Ok(())) => {
-                            self.ui_window.send_to_ui(&HostToUi::Toast {
-                                message: "设置已保存 / Settings saved".to_string(),
-                                is_error: false,
-                            });
-                        }
-                        (Err(e), _) | (_, Err(e)) => {
-                            self.ui_window.send_to_ui(&HostToUi::Toast {
-                                message: format!("保存失败: {e}"),
-                                is_error: true,
-                            });
-                        }
-                    }
+                        .store(saved.language != "en", Ordering::Relaxed);
+                    self.viewer_relay
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone_from(&saved.custom_relay_url);
+                    *self.config.write().unwrap_or_else(|e| e.into_inner()) = saved.clone();
+                    self.ui_window.send_to_ui(&HostToUi::ConfigSaveResult {
+                        request_id,
+                        config: Some(saved),
+                    });
                 }
                 UiToHost::CopyPairingJson => {
                     let id = self.effective_identity();
@@ -4154,20 +4162,8 @@ mod windows_shell {
                     }
                 }
                 UiToHost::CheckUpdates { channel } => {
-                    if let Some(ch) = channel {
-                        let mut changed = false;
-                        if let Ok(mut guard) = self.config.write()
-                            && guard.update_channel != ch
-                        {
-                            guard.update_channel = ch;
-                            let _ = guard.save_default();
-                            changed = true;
-                        }
-                        if changed {
-                            self.ui_window.send_to_ui(&self.build_snapshot());
-                        }
-                    }
-                    self.trigger_async_update_check(true);
+                    // A manual check must never persist an unconfirmed settings draft.
+                    self.trigger_async_update_check(true, channel);
                 }
                 UiToHost::InstallUpdate => {
                     self.trigger_async_update_install();
@@ -4975,7 +4971,7 @@ mod windows_shell {
         }
 
         // Kick off one silent background update check and one read-only VDD health probe off the UI thread.
-        state.trigger_async_update_check(false);
+        state.trigger_async_update_check(false, None);
         state.trigger_vdd_probe(false);
 
         let mut msg = MSG::default();
