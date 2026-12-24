@@ -50,8 +50,10 @@
 "settings.updates.pill.up_to_date" = "已是最新";
 "settings.updates.channel" = "更新渠道";
 "settings.updates.channel.desc" = "每 24 小时后台自动检查更新。";
+"settings.updates.manual" = "手动更新";
+"settings.updates.manual.desc" = "此版本需手动下载。更新后若无法看屏或控制，请从菜单栏打开 Vela，重新授权屏幕录制和辅助功能。";
 "settings.updates.auto_idle" = "空闲时自动更新";
-"settings.updates.auto_idle.desc" = "无远程连接且本机空闲 1 分钟后自动原位更新并保留权限";
+"settings.updates.auto_idle.desc" = "无远程连接且本机空闲 1 分钟后，自动安装支持原位更新的版本。";
 "settings.updates.checking" = "检查中…";
 "settings.updates.check_now" = "检查更新";
 "settings.updates.install_and_relaunch_format" = "安装 v%1$@ 并重启";
@@ -70,9 +72,9 @@
 "settings.tech.clipboard.label" = "剪贴板隔离";
 "settings.tech.clipboard.detail" = "写入剪贴板时附带 org.nspasteboard.TransientType 标记，避免污染第三方剪贴板历史管理器。";
 "settings.tech.signing.label" = "签名与更新";
-"settings.tech.signing.adhoc" = "当前为社区 Ad-hoc 构建，发现更新将打开 GitHub Releases；运行 scripts/setup-local-signing.sh 绑定本机证书后可原位更新并保留系统权限。";
-"settings.tech.signing.local_format" = "已绑定本机签名证书（%1$@），原位更新将自动重签并保留辅助功能与录屏权限。";
-"settings.tech.signing.release" = "已签名发布构建支持原位更新并保留系统权限。";
+"settings.tech.signing.adhoc" = "当前使用临时签名。可运行 scripts/setup-local-signing.sh 绑定本机证书，后续可原位更新。首次更换签名可能需要重新授权。";
+"settings.tech.signing.local_format" = "已绑定本机签名证书（%1$@），原位更新会用同一证书重新签名。";
+"settings.tech.signing.release" = "当前使用发布签名。原位更新时会验证新版本的签名身份。";
 
 "settings.network.description" = "局域网通过 Bonjour mDNS 自动发现，异地网络优先 Tailscale 或公网 P2P 直连。";
 "settings.network.discovery_card_title" = "主机与网络发现";

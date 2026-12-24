@@ -2969,7 +2969,9 @@ public final class VelaUpdateStore: ObservableObject {
                 self.errorMessage = nil
                 if let rel = result.release {
                     let buildSuffix = rel.build.isEmpty ? "" : " (build \(rel.build))"
-                    self.statusMessage = VelaCoreL10n.format("updater.status.found_version_format", rel.version, buildSuffix)
+                    self.statusMessage = result.installableInPlace
+                        ? VelaCoreL10n.format("updater.status.found_version_format", rel.version, buildSuffix)
+                        : VelaCoreL10n.format("updater.status.manual_download_format", rel.version, buildSuffix)
                     self.evaluatePendingAutoInstall()
                 } else {
                     self.cancelIdleWait()

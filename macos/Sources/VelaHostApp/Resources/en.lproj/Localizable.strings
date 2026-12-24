@@ -50,8 +50,10 @@
 "settings.updates.pill.up_to_date" = "Up to date";
 "settings.updates.channel" = "Update channel";
 "settings.updates.channel.desc" = "Checks for updates automatically every 24 hours in the background.";
+"settings.updates.manual" = "Manual updates";
+"settings.updates.manual.desc" = "This build requires manual downloads. If screen viewing or control stops working after updating, open Vela from the menu bar and re-grant Screen Recording and Accessibility permissions.";
 "settings.updates.auto_idle" = "Auto-update when idle";
-"settings.updates.auto_idle.desc" = "Automatically updates in place and preserves permissions when no session is active and Mac is idle for 1 minute.";
+"settings.updates.auto_idle.desc" = "Automatically installs builds that support in-place updates when no session is active and this Mac is idle for 1 minute.";
 "settings.updates.checking" = "Checking…";
 "settings.updates.check_now" = "Check for Updates";
 "settings.updates.install_and_relaunch_format" = "Install v%1$@ & Relaunch";
@@ -70,9 +72,9 @@
 "settings.tech.clipboard.label" = "Clipboard isolation";
 "settings.tech.clipboard.detail" = "Marks writes with org.nspasteboard.TransientType to avoid polluting third-party clipboard history managers.";
 "settings.tech.signing.label" = "Signing & updates";
-"settings.tech.signing.adhoc" = "Community ad-hoc build: updates open GitHub Releases. Run scripts/setup-local-signing.sh to bind a local certificate for in-place updates that preserve permissions.";
-"settings.tech.signing.local_format" = "Bound to local signing certificate (%1$@): in-place updates re-sign automatically and preserve Accessibility and Screen Recording permissions.";
-"settings.tech.signing.release" = "Signed release build supports in-place updates while preserving system permissions.";
+"settings.tech.signing.adhoc" = "Currently using ad-hoc signing. Run scripts/setup-local-signing.sh to bind a local certificate for future in-place updates. Changing signing for the first time may require re-granting permissions.";
+"settings.tech.signing.local_format" = "Bound to local signing certificate (%1$@). In-place updates re-sign with the same certificate.";
+"settings.tech.signing.release" = "Currently using release signing. In-place updates verify the new build's signing identity.";
 
 "settings.network.description" = "Auto-discovered on LAN via Bonjour mDNS; prefers Tailscale or direct P2P over remote networks.";
 "settings.network.discovery_card_title" = "Host & Network Discovery";

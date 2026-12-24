@@ -59,6 +59,7 @@
 "updater.status.found_wait_idle_format" = "已发现 v%1$@，等待空闲后自动更新";
 "updater.status.found_not_writable_format" = "发现新版本 v%1$@（应用目录无写权限，请手动更新）";
 "updater.status.found_version_format" = "发现新版本 v%1$@%2$@";
+"updater.status.manual_download_format" = "需手动下载 v%1$@%2$@";
 "updater.status.up_to_date_format" = "已是最新版本 v%1$@ (build %2$@)";
 "updater.status.installing_silently" = "正在静默安装更新…";
 "updater.status.complete_relaunching" = "更新完成，正在重新启动…";

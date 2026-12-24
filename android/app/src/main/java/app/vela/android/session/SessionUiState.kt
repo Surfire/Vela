@@ -386,7 +386,6 @@ data class SessionUiState(
     val clientCursorEnabled: Boolean = VelaAppPrefs.DEFAULT_CLIENT_CURSOR_ENABLED,
     val videoColorMode: String = VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE,
     val swapCtrlAndCmd: Boolean = VelaAppPrefs.DEFAULT_SWAP_CTRL_CMD,
-    val sessionAutoAcceptFiles: Boolean = VelaAppPrefs.DEFAULT_AUTO_ACCEPT_FILES,
     val remoteAudioEnabled: Boolean = VelaAppPrefs.DEFAULT_REMOTE_AUDIO_ENABLED,
     val usbTransportMode: UsbTransportMode = VelaAppPrefs.DEFAULT_USB_TRANSPORT_MODE,
     val micStreamingEnabled: Boolean = false,
@@ -737,9 +736,17 @@ object SessionDisconnectClassifier {
         STANDARD
     }
 
+    private val authCode = Regex("""(?:^|[\s(])401(?:$|[\s),:;])""")
+    private val handoffMessages = setOf("session handoff", "session_handoff", "server shutdown")
+    private val explicitClose = listOf(
+        "cancel", "locally closed", "closed locally", "client shutdown", "peer closed connection ("
+    )
+
     fun isAuthRejected(reason: String): Boolean {
         val lower = reason.lowercase(java.util.Locale.US)
-        return lower.contains("401") ||
+        return authCode.containsMatchIn(lower) ||
+            lower.contains("invalid peer certificate") ||
+            lower.contains("fingerprint mismatch") ||
             lower.contains("unauthorized") ||
             lower.contains("client_upgrade_required") ||
             lower.contains("auth_timeout") ||
@@ -748,10 +755,22 @@ object SessionDisconnectClassifier {
     }
 
     fun isSessionHandoff(reason: String): Boolean {
-        val lower = reason.lowercase(java.util.Locale.US)
-        return lower.contains("session handoff") ||
-            lower.contains("server shutdown") ||
-            lower.contains("session_handoff")
+        val detail = reason.trim().lowercase(java.util.Locale.US)
+            .removePrefix("control closed: ")
+            .removePrefix("connection closed: ")
+            .removePrefix("applicationclose: ")
+            .removeSurrounding("quic read error: connection lost (", ")")
+            .removePrefix("closed by peer: ")
+            .removeSuffix(" (code 0)")
+        return detail in handoffMessages
+    }
+
+    // Never promote an explicit close or a failed handoff to an unlock-time network drop.
+    fun isUnexpectedDisconnect(reason: String): Boolean {
+        val lower = reason.trim().lowercase(java.util.Locale.US)
+        return lower.isNotEmpty() && lower != "closed" && lower != "peer disconnected" &&
+            (!lower.contains("(code ") || lower.contains("(code 0)")) &&
+            explicitClose.none(lower::contains) && handoffMessages.none(lower::contains)
     }
 
     fun classify(reason: String): DisconnectReasonKind = when {

@@ -130,6 +130,16 @@ class MultiHostSessionHubTest {
         slot.desktopStateV2 = DesktopStateV2Payload(state = DesktopStateKind.LOCKED)
         slot.onUnlockSubmission(true, 100L)
         assertEquals(standard, slot.consumeDisconnectKind("closed", 101L))
+        for (reason in listOf(
+            "control closed: closed by peer: session handoff (code 503)",
+            "control closed: closed by peer: maintenance (code 503)",
+            "control closed: closed by peer: session handoff failed (code 0)",
+            "control closed: closed by peer: unexpected server shutdown (code 0)",
+            "cancelled", "closed locally", "peer disconnected"
+        )) {
+            slot.onUnlockSubmission(true, 100L)
+            assertEquals(reason, standard, slot.consumeDisconnectKind(reason, 101L))
+        }
         slot.onUnlockSubmission(true, 100L)
         slot.clearUnlockHandoff() // Explicit unlock rejection.
         assertEquals(standard, slot.consumeDisconnectKind(timeout, 101L))

@@ -265,6 +265,41 @@ final class VelaAutoUpgradeTests: XCTestCase {
     }
 
     @MainActor
+    func testCommunityUpdateShowsManualDownloadWithoutChangingIdlePreference() async throws {
+        let fixture = Self.makeManifest()
+        let updater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/tmp/VelaCommunityUpdateTest.app"),
+            pinnedPublicKeyHex: fixture.pubHex,
+            signingModeOverride: .adHoc,
+            byteFetcher: { url, _, _, _ in
+                url.path.hasSuffix(".sig") ? Data(fixture.sigB64.utf8) : fixture.data
+            },
+            preferCDNRaceOverride: false,
+            currentVersionOverride: "0.1.0",
+            currentBuildOverride: "1"
+        )
+        let (defaults, _) = makeIsolatedDefaults()
+        let store = VelaUpdateStore(defaults: defaults, updater: updater)
+        store.hasActiveSessionProvider = { false }
+        store.userIdleSecondsProvider = { 120 }
+        store.parentDirectoryWritableProvider = { _ in true }
+        store.autoInstallActionForTest = { _ in XCTFail("Ad-hoc updates require a manual download") }
+        store.checkForUpdates(userInitiated: true)
+        let settled = await waitUntil { !store.isChecking }
+        XCTAssertTrue(settled)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertEqual(store.availableRelease?.version, fixture.manifest.version)
+        XCTAssertFalse(store.installableInPlace)
+        XCTAssertFalse(store.isPendingIdleInstall)
+        XCTAssertTrue(store.autoInstallEnabled)
+        let expectedBuildSuffix = fixture.manifest.build.isEmpty ? "" : " (build \(fixture.manifest.build))"
+        XCTAssertEqual(
+            store.statusMessage,
+            VelaCoreL10n.format("updater.status.manual_download_format", fixture.manifest.version, expectedBuildSuffix)
+        )
+    }
+
+    @MainActor
     func testUpdateStoreFailedAutoInstallLatchesAntiLoopGuard() async throws {
         let fixture = Self.makeManifest(version: "8.8.8", build: "888")
         let signingMode = try Self.makeDummyReleaseSignedMode()

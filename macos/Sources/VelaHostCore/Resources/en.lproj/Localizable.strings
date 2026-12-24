@@ -59,6 +59,7 @@
 "updater.status.found_wait_idle_format" = "Found v%1$@, waiting for idle to auto-update";
 "updater.status.found_not_writable_format" = "New version v%1$@ available (app folder is not writable; please update manually)";
 "updater.status.found_version_format" = "New version v%1$@%2$@ available";
+"updater.status.manual_download_format" = "Manual download required for v%1$@%2$@";
 "updater.status.up_to_date_format" = "Up to date: v%1$@ (build %2$@)";
 "updater.status.installing_silently" = "Installing update silently…";
 "updater.status.complete_relaunching" = "Update complete, relaunching…";
