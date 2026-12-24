@@ -860,9 +860,9 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGe
     })
 }
 
-/// Returns a 7-element `LongArray` atomic snapshot of NDK zero-GC decoder telemetry:
+/// Returns an 8-element `LongArray` coherent snapshot of NDK zero-GC decoder telemetry:
 /// `[decoded_frames, latest_gop_id, latest_frame_id, first_frame_rendered (0/1),
-///   active_width, active_height, fallback_triggered (0/1)]`.
+///   active_width, active_height, fallback_triggered (0/1), rendered_gop_start_ns]`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGetNdkTelemetry(
     mut env: JNIEnv,
@@ -874,7 +874,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGe
             return std::ptr::null_mut();
         };
         let snap = h.ndk_telemetry.snapshot();
-        let vals: [jlong; 7] = [
+        let vals = [
             snap.decoded_frames as jlong,
             snap.latest_gop_id as jlong,
             snap.latest_frame_id as jlong,
@@ -882,8 +882,9 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGe
             snap.active_width as jlong,
             snap.active_height as jlong,
             jlong::from(snap.fallback_triggered),
+            snap.gop_start_ns,
         ];
-        let Ok(arr) = env.new_long_array(7) else {
+        let Ok(arr) = env.new_long_array(vals.len() as i32) else {
             clear_jni_exception(&mut env);
             return std::ptr::null_mut();
         };

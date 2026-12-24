@@ -720,6 +720,25 @@ pub fn run_windows_service() -> Result<()> {
     }
 }
 
+/// Keep the marker content and process identity intact during a same-session logon.
+/// Commit the observed SID only after the OS accepts the protected DACL.
+#[cfg(any(windows, test))]
+fn refresh_marker_acl(
+    applied: &mut Option<String>,
+    current: Option<String>,
+    force: bool,
+    apply: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    if force || current != *applied {
+        apply(&crate::config::service_state_sddl(current.as_deref()))?;
+        *applied = current;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) use windows_impl::enumerate_wts_sessions;
+
 #[cfg(windows)]
 mod windows_impl {
     use super::{
@@ -796,6 +815,7 @@ mod windows_impl {
     use windows::core::{HRESULT, PCWSTR, PWSTR};
 
     static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static MARKER_ACL_REFRESH: AtomicBool = AtomicBool::new(false);
     static SESSION_CHANGE_SIGNALED: AtomicBool = AtomicBool::new(false);
     static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
     static SERVICE_SUPERVISOR_WAKE_EVENT_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -1608,6 +1628,19 @@ mod windows_impl {
                 NO_ERROR.0
             }
             SERVICE_CONTROL_SESSIONCHANGE => {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+                };
+                // Keep the repair request latched through burst coalescing.
+                if matches!(
+                    event_type,
+                    WTS_CONSOLE_CONNECT
+                        | WTS_REMOTE_CONNECT
+                        | WTS_SESSION_LOGON
+                        | WTS_SESSION_UNLOCK
+                ) {
+                    MARKER_ACL_REFRESH.store(true, Ordering::Release);
+                }
                 SESSION_CHANGE_SIGNALED.store(true, Ordering::SeqCst);
                 signal_supervisor_wake_event();
                 info!("SCM session change event received (type={event_type})");
@@ -1620,6 +1653,10 @@ mod windows_impl {
 
     fn query_active_interactive_session() -> Option<u32> {
         let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        select_target_interactive_session(console_sid, &enumerate_wts_sessions())
+    }
+
+    pub(crate) fn enumerate_wts_sessions() -> Vec<WtsSessionCandidate> {
         let mut sessions_ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
         let mut count: u32 = 0;
         let mut candidates = Vec::new();
@@ -1651,7 +1688,7 @@ mod windows_impl {
             }
         }
 
-        select_target_interactive_session(console_sid, &candidates)
+        candidates
     }
 
     pub fn query_service_scm_status_win32() -> crate::health::ScmServiceStatus {
@@ -2441,6 +2478,7 @@ mod windows_impl {
     unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         SERVICE_STOP_REQUESTED.store(false, Ordering::SeqCst);
         SESSION_CHANGE_SIGNALED.store(false, Ordering::SeqCst);
+        MARKER_ACL_REFRESH.store(false, Ordering::Release);
 
         let name_wide = to_wide_null(VELA_SERVICE_NAME);
         let status_handle = match unsafe {
@@ -2508,22 +2546,46 @@ mod windows_impl {
             });
         }
 
-        let write_marker = |active_session_id: Option<u32>, agent_pid: Option<u32>| {
-            let marker = config::ServiceInstanceMarker {
-                service_instance_id: service_instance_id.clone(),
-                service_version: service_version.clone(),
-                service_build: service_build.clone(),
-                service_pid,
-                active_session_id,
-                agent_pid,
-                supports_silent_update: true,
-                updated_unix_ms: config::current_unix_ms(),
-            };
-            if let Err(err) = config::write_service_instance_marker(&marker) {
-                warn!("failed to write service-instance.json: {err:#}");
+        let mut marker = config::ServiceInstanceMarker {
+            edition: config::SERVICE_EDITION.into(),
+            service_instance_id,
+            service_version: service_version.clone(),
+            service_build: service_build.clone(),
+            service_pid,
+            active_session_id: None,
+            agent_pid: None,
+            supports_silent_update: true,
+            updated_unix_ms: 0,
+        };
+        let mut published_binding = None;
+        let mut applied_reader = None;
+        let mut publish_marker = |marker: &mut config::ServiceInstanceMarker| {
+            let force = MARKER_ACL_REFRESH.swap(false, Ordering::AcqRel);
+            let binding = (marker.active_session_id, marker.agent_pid);
+            if published_binding == Some(binding) {
+                let reader = config::service_instance_reader_sid(marker.active_session_id);
+                match super::refresh_marker_acl(&mut applied_reader, reader, force, |sddl| {
+                    config::harden_path_dacl(&config::service_instance_marker_path(), sddl)
+                }) {
+                    Ok(()) => return,
+                    Err(err) => {
+                        warn!("Failed to refresh service-instance.json DACL; republishing: {err:#}")
+                    }
+                }
+            }
+            marker.updated_unix_ms = config::current_unix_ms();
+            match config::write_service_instance_marker(marker, marker.active_session_id) {
+                Ok(reader) => {
+                    published_binding = Some(binding);
+                    applied_reader = reader;
+                }
+                Err(err) => {
+                    published_binding = None;
+                    warn!("failed to write service-instance.json: {err:#}");
+                }
             }
         };
-        write_marker(None, None);
+        publish_marker(&mut marker);
 
         let initial_user_sid = config::active_interactive_user_sid();
         let initial_trigger_sddl = config::service_command_event_sddl(initial_user_sid.as_deref());
@@ -2641,11 +2703,14 @@ mod windows_impl {
                 ServiceSessionDecision::WaitNoActiveSession { terminate_existing } => {
                     if terminate_existing || !agent_alive {
                         terminate_child(&mut running_child);
-                        write_marker(None, None);
+                        marker.active_session_id = None;
+                        marker.agent_pid = None;
+                        publish_marker(&mut marker);
                     }
                     sleep_interruptible(Duration::from_millis(500));
                 }
                 ServiceSessionDecision::KeepRunning { .. } => {
+                    publish_marker(&mut marker);
                     if let Some((_, guard, _)) = running_child.as_ref() {
                         wait_for_child_or_supervisor_wake(guard.0, 500);
                     } else {
@@ -2673,14 +2738,17 @@ mod windows_impl {
                         }
                     }
                     last_spawn_by_session = Some((session_id, Instant::now()));
+                    marker.active_session_id = Some(session_id);
                     match spawn_system_session_agent(&exe_path, session_id) {
                         Ok((guard, stop_evt, agent_pid)) => {
                             running_child = Some((session_id, guard, stop_evt));
-                            write_marker(Some(session_id), Some(agent_pid));
+                            marker.agent_pid = Some(agent_pid);
+                            publish_marker(&mut marker);
                         }
                         Err(err) => {
                             error!("Failed to launch session agent in session {session_id}: {err}");
-                            write_marker(Some(session_id), None);
+                            marker.agent_pid = None;
+                            publish_marker(&mut marker);
                             sleep_interruptible(SESSION_CRASH_THROTTLE_DELAY);
                         }
                     }
@@ -3005,6 +3073,48 @@ mod tests {
     fn finite_service_recovery_delays_restart_twice_then_stop() {
         assert_eq!(service_recovery_delays_ms(), [5_000, 30_000, 0]);
         assert_eq!(SERVICE_RECOVERY_RESET_PERIOD_SECS, 86_400);
+    }
+
+    #[test]
+    fn marker_acl_tracks_login_switch_logoff_and_repairs_on_unlock_or_reconnect() {
+        let user = "S-1-5-21-1-2-3-1002";
+        let other = "S-1-5-21-1-2-3-1003";
+        let mut applied = None;
+        let mut writes = Vec::new();
+        for (sid, force) in [
+            (None, false),
+            (Some(user), false), // token first appears while the same agent keeps running
+            (Some(user), false),
+            (Some(user), true), // unlock
+            (Some(user), true), // RDP reconnect
+            (Some(other), false),
+            (None, false),
+            (None, false),
+        ] {
+            refresh_marker_acl(&mut applied, sid.map(str::to_owned), force, |sddl| {
+                writes.push(sddl.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        }
+        let user_acl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{user})");
+        assert_eq!(
+            writes,
+            [
+                user_acl.clone(),
+                user_acl.clone(),
+                user_acl,
+                format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{other})"),
+                "D:P(A;;FA;;;SY)(A;;FA;;;BA)".to_string(),
+            ]
+        );
+        assert!(
+            refresh_marker_acl(&mut applied, Some(user.into()), false, |_| anyhow::bail!(
+                "access denied"
+            ))
+            .is_err()
+        );
+        assert_eq!(applied, None, "failed DACL update must not be cached");
     }
 
     #[test]
