@@ -600,6 +600,31 @@ final class VelaDesktopClientTests: XCTestCase {
         }
         XCTAssertEqual(decoder.decodedFrameCount, 6)
         XCTAssertEqual(decoder.decodeErrorCount, 0)
+
+        func video(_ id: UInt32, _ data: Data, key: Bool = true) -> VelaDecodedVideoFrame {
+            VelaDecodedVideoFrame(
+                gopId: 3, frameId: id, ptsUs: UInt64(id) * 16_666,
+                width: UInt16(width), height: UInt16(height),
+                codec: .hevc, flags: key ? 0x01 : 0, annexB: data
+            )
+        }
+        let broken = Data([0, 0, 0, 1, 0x26, 1, 0])
+        let failure = decoder.decode(video(9, broken))
+        if case let .decodeError(status, _) = failure {
+            print("[hevc-recovery] Invalid slice rejected by VT status=\(status)")
+        } else {
+            XCTFail("Invalid slice did not produce a VT decode error")
+        }
+        guard case .needsKeyframe = decoder.decode(video(10, collector.frames[7].annexB, key: false)) else {
+            return XCTFail("Must discard dependent P after decode error")
+        }
+        guard case .decoded = decoder.decode(video(11, recovery)),
+              case .decoded = decoder.decode(video(12, collector.frames[7].annexB, key: false)) else {
+            return XCTFail("Failed to decode replacement IDR and P")
+        }
+        guard case .needsKeyframe = decoder.decode(video(13, Data([0, 0, 0, 1]))) else {
+            return XCTFail("Keyframe with empty NALs requires immediate recovery")
+        }
     }
 
     // MARK: - v0.6 Display Target, Video Stream Control & Multi-Host Warm Standby Tests
@@ -1325,6 +1350,31 @@ final class VelaDesktopClientTests: XCTestCase {
 
         // Post-reset fresh IDR frame MUST decode and emit presentation + stats cleanly
         let freshIdr = collector.frames[4]
+        // A truncated switch IDR can retain valid VPS/SPS/PPS but no picture. A static
+        // screen may send nothing else, so the pipeline must ask for recovery immediately.
+        var parameters = Data()
+        for range in VelaAnnexBParser.nalUnitRanges(in: freshIdr.annexB) {
+            let type = (freshIdr.annexB[range.lowerBound] >> 1) & 0x3f
+            if (32...34).contains(type) {
+                parameters.append(contentsOf: [0, 0, 0, 1])
+                parameters.append(freshIdr.annexB[range])
+            }
+        }
+        XCTAssertEqual(VelaAnnexBParser.nalUnitRanges(in: parameters).count, 3)
+        var requests = 0
+        pipeline.onRequestKeyframe = { requests += 1 }
+        pipeline.enqueueVideoFrame(VelaDecodedVideoFrame(
+            gopId: 1, frameId: 1, ptsUs: 90_000,
+            width: UInt16(width), height: UInt16(height),
+            codec: .hevc, flags: 0x01, annexB: parameters
+        ))
+        pipeline.drainBackgroundQueuesForTesting()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(requests, 1, "Missing picture must trigger an IDR without waiting for a P-frame")
+        XCTAssertEqual(presentedNonNilFrames, 0)
+
         pipeline.enqueueVideoFrame(
             VelaDecodedVideoFrame(
                 gopId: 2,
