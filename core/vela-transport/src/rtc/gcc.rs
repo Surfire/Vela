@@ -120,6 +120,7 @@ pub struct GccController {
     rtt_window: VecDeque<(Instant, f64)>,
     baseline_rtt_ms: f64,
     standing_queue_since: Option<Instant>,
+    wan_deficit_since: Option<Instant>,
     // AIMD rate control state
     in_startup: bool,
     observed_loss_rate: f64,
@@ -160,6 +161,7 @@ impl GccController {
             rtt_window: VecDeque::with_capacity(64),
             baseline_rtt_ms: 0.0,
             standing_queue_since: None,
+            wan_deficit_since: None,
             in_startup: true,
             observed_loss_rate: 0.0,
             last_acked_receive_kbps: None,
@@ -217,6 +219,7 @@ impl GccController {
         self.rtt_window.clear();
         self.baseline_rtt_ms = 0.0;
         self.standing_queue_since = None;
+        self.wan_deficit_since = None;
         self.last_backoff_at = None;
         self.last_real_congestion_backoff_at = None;
         self.last_backoff_anchored_to_acked = false;
@@ -400,6 +403,7 @@ impl GccController {
         self.rtt_window.clear();
         self.baseline_rtt_ms = 0.0;
         self.standing_queue_since = None;
+        self.wan_deficit_since = None;
         self.in_startup = true;
         self.observed_loss_rate = 0.0;
         self.last_acked_receive_kbps = None;
@@ -683,6 +687,33 @@ impl GccController {
                         .is_some_and(|acked| u64::from(acked) * 100 < u64::from(send_kbps) * 75)
             });
 
+        // With normal delay and WAN random loss, one short ACK window between
+        // the bottleneck (<75%) and healthy (>=85%) bands can be timing jitter.
+        // Hold both cuts and probes for the existing overuse observation period.
+        // A persistent deficit still reaches the ACK and shallow-policer caps.
+        let no_recent_backoff = !self.is_recently_backed_off(now);
+        let wan_random_loss =
+            rtt >= crate::rtc::router::ROUTER_WAN_RTT_TRIGGER && loss_rate <= 0.045;
+        if wan_random_loss
+            && no_recent_backoff
+            && self.usage == BandwidthUsage::Normal
+            && standing_queue_ms < standing_queue_hold_ms
+            && !sustained_standing_queue
+            && actual_send_kbps.is_some_and(|send| send > 0)
+            && !wire_bottlenecked
+            && !delivery_uncongested
+        {
+            let since = *self.wan_deficit_since.get_or_insert(now);
+            if now.saturating_duration_since(since).as_secs_f64() * 1000.0
+                < GCC_OVERUSE_TIME_THRESHOLD_MS
+            {
+                self.last_increase_at = Some(now);
+                return;
+            }
+        } else {
+            self.wan_deficit_since = None;
+        }
+
         let app_limited_idle = actual_send_kbps.is_some_and(|send_kbps| {
             u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 55
         });
@@ -813,11 +844,9 @@ impl GccController {
         // - `3%..4.5%` binomial window jitter on uncongested high-RTT WAN links continues brisk
         //   recovery bounded by `1.25 * acked`.
         // - Otherwise `3%..8%` moderate loss holds bitrate steady until loss subsides.
-        let no_recent_backoff = !self.is_recently_backed_off(now);
         let uncongested_wan_random_loss = delivery_uncongested
             && no_recent_backoff
-            && ((rtt >= crate::rtc::router::ROUTER_WAN_RTT_TRIGGER && loss_rate <= 0.045)
-                || (rtt >= Duration::from_millis(50) && loss_rate <= 0.015));
+            && (wan_random_loss || (rtt >= Duration::from_millis(50) && loss_rate <= 0.015));
 
         // On a shallow policer experiencing sustained > 2.5% tail-drop without delay-gradient
         // overuse (`!uncongested_wan_random_loss`), converge smoothly down to `0.95 * acked` so
@@ -1636,6 +1665,44 @@ mod tests {
             after_bloat < pre_bloat,
             "genuine +45ms standing bloat sustained >= 350ms must back off smoothly: before={pre_bloat}, after={after_bloat}"
         );
+    }
+
+    #[test]
+    fn gcc_wan_delivery_deficit_holds_a_transient_sample_but_cuts_a_policer() {
+        // EU240 warmup trace: one early ACK estimate of 8,702 kbps against 10,601
+        // sent, 2.6% loss and 2.4ms queue. A later window delivered 10,173 kbps.
+        let t0 = Instant::now();
+        let mut gcc = GccController::new(20_000, 25_000, 60);
+        gcc.seed_rate(20_000, 60, t0);
+        let mut sample = |ms, acked, loss| {
+            gcc.on_feedback_with_rates(
+                &make_feedback(ms as u32, loss, Vec::new()),
+                t0 + Duration::from_millis(ms),
+                Duration::from_micros(if ms == 0 { 243_055 } else { 245_455 }),
+                Some(10_601),
+                acked,
+            )
+            .target_bitrate_kbps
+        };
+        sample(0, None, 0.02);
+        assert_eq!(sample(250, Some(8_702), 0.026), 20_000);
+        assert_eq!(sample(283, Some(10_173), 0.024), 20_000);
+        // A later independent dip starts a fresh observation. Sustained deficits
+        // must still back off even on a flat delay gradient.
+        assert_eq!(sample(500, Some(8_702), 0.026), 20_000);
+        assert!(sample(600, Some(8_702), 0.026) <= 8_267);
+
+        for (acked, loss) in [(6_000, 0.026), (8_702, 0.10)] {
+            let mut congested = GccController::new(20_000, 25_000, 60);
+            let action = congested.on_feedback_with_rates(
+                &make_feedback(1, loss, Vec::new()),
+                t0,
+                Duration::from_millis(245),
+                Some(10_601),
+                Some(acked),
+            );
+            assert!(action.target_bitrate_kbps < 20_000);
+        }
     }
 
     #[test]
