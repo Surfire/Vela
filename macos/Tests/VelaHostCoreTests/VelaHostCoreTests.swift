@@ -6116,6 +6116,27 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertNil(manager.displayID)
     }
 
+    func testCaptureReportsActualHEVCGopConfiguration() throws {
+        let pipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, _, _ in },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+        let prefix = "VideoToolbox GOP codec=\(VelaVideoCodec.hevc.rawValue) size=704x400 "
+        let log = VelaDiagnosticLog.shared
+        let previous = log.recentLinesSnapshot().last { $0.contains(prefix) }
+        let mode = try pipeline.configureEncoder(width: 704, height: 400, codec: .hevc,
+                                                 colorMode: .sdr8Bit420, expectedGen: pipeline.currentLifecycleGeneration)
+        XCTAssertNotNil(mode)
+        let line = try XCTUnwrap(log.recentLinesSnapshot().last { $0.contains(prefix) })
+        XCTAssertNotEqual(line, previous)
+        XCTAssertTrue(line.contains("set=") && line.contains("read="), line)
+        if line.contains("set=0 read=0 open=false") {
+            XCTAssertTrue(line.contains("INFO"), line)
+        } else {
+            XCTAssertTrue(line.contains("WARN"), line)
+        }
+    }
+
     func testMAC04CapturePipelineEncoderGenerationFenceAndDeinitInvalidation() async throws {
         let callbacks = EncodedVideoCallback(
             onVideo: { _, _, _, _, _, _, _, _ in },

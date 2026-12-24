@@ -234,6 +234,15 @@ fn acquire_single_instance_guard(
     }
 }
 
+// Only a confirmed absence of the service permits the desktop's separate pairing store.
+fn needs_service_companion(status: health::ScmServiceStatus, agent_running: bool) -> bool {
+    agent_running
+        || !matches!(
+            status,
+            health::ScmServiceStatus::NotInstalled | health::ScmServiceStatus::Unsupported
+        )
+}
+
 /// Checks whether a live `VelaHostService` `--session-agent` currently holds the global mutex.
 ///
 /// Treats both an opened handle and `ERROR_ACCESS_DENIED` as active because a `LocalSystem`-owned
@@ -2067,10 +2076,18 @@ fn wait_session_agent_with_clipboard(
     drop(ctx_box);
 }
 
-/// Coordinates clean host shutdown: closes QUIC (`"server shutdown"` / code 0) and drops all
-/// `Arc<VelaServer>` clones FIRST so UDP `:47890` unbinds in <100ms for incoming session-handoff
-/// agents, then awaits bounded session teardown, evacuates stranded virtual display windows,
-/// restores/detaches VDD topology strictly BEFORE window return, and cleans up `service-state.json`.
+fn close_host_transport(rt: &tokio::runtime::Runtime, server: &VelaServer, is_service_agent: bool) {
+    let reason: &[u8] = if is_service_agent {
+        b"session handoff"
+    } else {
+        b"server shutdown"
+    };
+    rt.block_on(server.close_gracefully(reason));
+}
+
+/// Send a reasoned QUIC close before dropping the endpoint or starting slow desktop teardown.
+/// Release the server for incoming agents, await bounded session teardown, evacuate virtual windows,
+/// restore VDD topology before window return, then clean up `service-state.json`.
 #[allow(clippy::too_many_arguments)]
 fn shutdown_host_cleanly(
     rt: &tokio::runtime::Runtime,
@@ -2082,7 +2099,7 @@ fn shutdown_host_cleanly(
     vdd: &VirtualDisplayManager,
     is_service_agent: bool,
 ) {
-    server.close();
+    close_host_transport(rt, &server, is_service_agent);
     if let Some(ref task) = service_state_task {
         task.abort();
     }
@@ -2092,12 +2109,6 @@ fn shutdown_host_cleanly(
             tokio::time::timeout(std::time::Duration::from_millis(50), task).await
         });
     }
-    // Allow `run_server_loop_with_control` to observe `server.accept() -> None` and drop its
-    // last `Arc<VelaServer>` immediately so UDP `:47890` releases before slow VDD teardown.
-    rt.block_on(async {
-        tokio::task::yield_now().await;
-        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-    });
     let _ = session_control.disconnect_and_wait_teardown(std::time::Duration::from_millis(1_800));
     accept_loop_task.abort();
     let _ = rt.block_on(async {
@@ -2277,10 +2288,13 @@ fn main() -> Result<()> {
         }
         loaded
     };
-    if let Some(p) = opts.port_override {
-        cfg.port = p;
-        cfg.normalize();
-    }
+    // A command-line override applies to this listener only. Editing another
+    // preference must not persist that override as the next startup port.
+    let bind_port = match opts.port_override {
+        Some(0) => vela_protocol::DEFAULT_PORT,
+        Some(port) => port,
+        None => cfg.port,
+    };
     cfg.apply_no_vdd_override(opts.no_vdd);
 
     if opts.smoke {
@@ -2289,7 +2303,7 @@ fn main() -> Result<()> {
         let disp = display::probe_displays(cfg.prefer_virtual_display);
         let smoke_token = vela_transport::tls::generate_pairing_token()
             .unwrap_or_else(|_| "vela-smoke-token".to_string());
-        let qr = PairingPayload::new(&host_name, &lan_ip, &ts_ip, cfg.port, "0".repeat(64), "")
+        let qr = PairingPayload::new(&host_name, &lan_ip, &ts_ip, bind_port, "0".repeat(64), "")
             .with_pairing_token(Some(smoke_token))
             .to_json();
         println!(
@@ -2380,7 +2394,11 @@ fn main() -> Result<()> {
         None
     };
 
-    let is_companion_only = is_normal_gui && is_session_agent_running();
+    let is_companion_only = is_normal_gui
+        && needs_service_companion(
+            service::query_service_scm_status(),
+            is_session_agent_running(),
+        );
     if !is_companion_only {
         // Elevate active host processes (`--session-agent`, interactive host, `--headless`) to
         // `HIGH_PRIORITY_CLASS` and disable Windows 11 EcoQoS/timer throttling so high-priority
@@ -2397,12 +2415,11 @@ fn main() -> Result<()> {
     }
     let rt = rt_builder.build()?;
 
-    // When `VelaHostService` (`--session-agent`) is already active, launch the desktop GUI in
-    // read-only Service Companion Viewer mode instead of crashing with UDP AddrInUse.
+    // A stopped or inaccessible service still owns the device pairing identity.
     if is_companion_only {
-        let svc_state = wait_for_initial_service_state(cfg.port, cfg.prefer_virtual_display);
+        let svc_state = wait_for_initial_service_state(bind_port, cfg.prefer_virtual_display);
         info!(
-            "Active VelaHostService session agent detected; opening Service Companion Viewer (port={}).",
+            "Opening Service Companion Viewer (port={}).",
             svc_state.port
         );
         return run_service_companion_ui(rt, cfg, svc_state, opts.start_hidden, opts.open_viewer);
@@ -2448,7 +2465,7 @@ fn main() -> Result<()> {
     let host_name = pairing::detect_host_name();
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
 
-    let bind_addr: SocketAddr = ([0, 0, 0, 0], cfg.port).into();
+    let bind_addr: SocketAddr = ([0, 0, 0, 0], bind_port).into();
     let cert_dir = config::active_cert_dir(is_service_agent);
     let relay_opt = {
         let trimmed = cfg.custom_relay_url.trim();
@@ -2610,6 +2627,7 @@ fn main() -> Result<()> {
                 let listener_bound = listener_port.is_some_and(|p| p > 0);
                 let accept_loop_alive = server_for_state.is_accept_loop_alive();
                 config::ServiceRuntimeState {
+                    edition: config::SERVICE_EDITION.into(),
                     schema_version: SERVICE_STATE_SCHEMA_VERSION,
                     app_version: APP_VERSION.to_string(),
                     app_build: APP_BUILD.to_string(),
@@ -2964,6 +2982,7 @@ mod windows_shell {
     const WM_VELA_VDD_HEALTH_RESULT: u32 = WM_APP + 8;
     const WM_VELA_UI_ACTIVATED: u32 = WM_APP + 9;
     const WM_VELA_COMPANION_SELF_SYNC: u32 = WM_APP + 10;
+    const WM_VELA_REPAIR_RESULT: u32 = WM_APP + 11;
 
     enum PendingInstallOutcome {
         LaunchInstaller(std::path::PathBuf),
@@ -3022,6 +3041,7 @@ mod windows_shell {
         companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
         service_health: Arc<RwLock<ServiceHealthSnapshot>>,
         companion_refresh_notify: Arc<tokio::sync::Notify>,
+        repair_pending: Cell<bool>,
         usb_watcher: Arc<UsbAdbBridgeWatcher>,
         usb_evidence: Arc<Mutex<UsbWatcherEvidence>>,
         status_changed_pending: Arc<AtomicBool>,
@@ -3059,6 +3079,35 @@ mod windows_shell {
         viewer_is_zh: Arc<AtomicBool>,
         viewer: ViewerWindowController,
         _mdns_browser: Option<MdnsHostBrowser>,
+    }
+
+    fn companion_health(
+        scm_status: health::ScmServiceStatus,
+        marker: Option<&config::ServiceInstanceMarker>,
+    ) -> (ServiceHealthSnapshot, Option<ServiceRuntimeState>) {
+        let raw = config::read_service_state_raw();
+        let cur_sid = service::current_windows_session_id();
+        let (state_opt, parse_err) = match raw {
+            config::ServiceStateReadResult::Loaded(s) => (Some(*s), false),
+            config::ServiceStateReadResult::ParseError => (None, true),
+            config::ServiceStateReadResult::Missing => (None, false),
+        };
+        let ev = ServiceRuntimeEvidence {
+            is_companion_mode: true,
+            scm_status,
+            expected_service_instance_id: marker.map(|m| m.service_instance_id.clone()),
+            expected_agent_pid: marker.and_then(|m| m.agent_pid),
+            current_session_id: cur_sid,
+            desktop_version: APP_VERSION.to_string(),
+            desktop_build: APP_BUILD.to_string(),
+            now_unix_ms: config::current_unix_ms(),
+            max_age_ms: SERVICE_STATE_MAX_AGE_MS,
+            state_parse_error: parse_err,
+            service_state: state_opt.clone(),
+            ..Default::default()
+        };
+        let next_health = evaluate_service_health(&ev);
+        (next_health, state_opt)
     }
 
     impl ShellState {
@@ -3229,11 +3278,11 @@ mod windows_shell {
         }
 
         fn build_snapshot(&self) -> HostToUi {
-            let mut cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
+            let cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
             let id = self.effective_identity();
-            if self.companion_state.is_some() && id.port != 0 {
-                cfg.port = id.port;
-            }
+            let listening_port = (id.port != 0
+                && (self.server.is_some() || id.health.service.identity_trusted))
+                .then_some(id.port);
             let (pairing_json, qr_svg) =
                 if id.can_copy_pairing && !id.fp.is_empty() && id.pairing_token.is_some() {
                     let pairing = PairingPayload::new(
@@ -3298,6 +3347,7 @@ mod windows_shell {
                 authorized_peer_count: id.authorized_peer_count,
                 pairing_json,
                 qr_svg,
+                listening_port,
                 config: cfg,
                 display: disp,
                 session: id.session,
@@ -3522,18 +3572,23 @@ mod windows_shell {
             }
         }
 
-        fn trigger_async_update_check(&self, notify_ui: bool) {
+        fn trigger_async_update_check(
+            &self,
+            notify_ui: bool,
+            channel: Option<config::UpdateChannel>,
+        ) {
             if notify_ui {
                 self.update_check_notify_ui.store(true, Ordering::SeqCst);
             }
             if self.update_check_in_flight.swap(true, Ordering::SeqCst) {
                 return;
             }
-            let channel = self
-                .config
-                .read()
-                .map(|c| c.update_channel)
-                .unwrap_or_default();
+            let channel = channel.unwrap_or_else(|| {
+                self.config
+                    .read()
+                    .map(|c| c.update_channel)
+                    .unwrap_or_default()
+            });
             let in_flight = Arc::clone(&self.update_check_in_flight);
             let notify_flag = Arc::clone(&self.update_check_notify_ui);
             let pending = Arc::clone(&self.pending_update_result);
@@ -3919,43 +3974,83 @@ mod windows_shell {
                     self.trigger_vdd_probe(true);
                     self.ui_window.send_to_ui(&self.build_snapshot());
                 }
+                UiToHost::RepairService => {
+                    if self.companion_state.is_none() || self.repair_pending.get() {
+                        return;
+                    }
+                    let hwnd = self.host_hwnd.get();
+                    self.repair_pending.set(true);
+                    let launch = std::thread::Builder::new()
+                        .name("service-repair".into())
+                        .spawn(move || {
+                            let (health, session) = companion_health(
+                                service::query_service_scm_status(),
+                                config::read_service_instance_marker().as_ref(),
+                            );
+                            // A stale snapshot or a forged UI command cannot initiate an upgrade.
+                            let busy = session.is_some_and(|s| {
+                                s.connected
+                                    && s.is_fresh_at(
+                                        config::current_unix_ms(),
+                                        SERVICE_STATE_MAX_AGE_MS,
+                                    )
+                            });
+                            let ok = health.can_repair()
+                                && !busy
+                                && vela_win::ui_window::run_service_repair().is_ok();
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd as *mut core::ffi::c_void)),
+                                    WM_VELA_REPAIR_RESULT,
+                                    WPARAM(usize::from(ok)),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                    if launch.is_err() {
+                        self.repair_pending.set(false);
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            is_error: true,
+                            message: "无法启动服务修复 / Could not start service repair".into(),
+                        });
+                    }
+                }
                 UiToHost::RefreshUsb => {
                     self.usb_watcher.trigger_recheck();
                     self.request_companion_refresh_async();
                     self.ui_window.send_to_ui(&self.build_snapshot());
                 }
-                UiToHost::SaveConfig { mut config } => {
-                    config.normalize();
-                    let launch_res = config::set_launch_at_login(config.launch_at_login);
-                    let save_res = config.save_default();
+                UiToHost::SaveConfig { request_id, config } => {
+                    // Keep file and registry I/O outside the lock used by live sessions.
+                    let mut saved = self
+                        .config
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Err(err) = saved.save_user_edit(config) {
+                        tracing::warn!("Settings save failed: {err}");
+                        self.ui_window.send_to_ui(&HostToUi::ConfigSaveResult {
+                            request_id,
+                            config: None,
+                        });
+                        return;
+                    }
                     self.prefer_virtual_flag
-                        .store(config.prefer_virtual_display, Ordering::Relaxed);
+                        .store(saved.prefer_virtual_display, Ordering::Relaxed);
                     if let Some(ref vdd) = self.vdd {
-                        vdd.set_auto_detach_virtual_display(config.auto_detach_virtual_display);
+                        vdd.set_auto_detach_virtual_display(saved.auto_detach_virtual_display);
                     }
                     self.viewer_is_zh
-                        .store(config.language != "en", Ordering::Relaxed);
-                    if let Ok(mut relay) = self.viewer_relay.write() {
-                        *relay = config.custom_relay_url.clone();
-                    }
-                    if let Ok(mut guard) = self.config.write() {
-                        *guard = config;
-                    }
-                    self.ui_window.send_to_ui(&self.build_snapshot());
-                    match (save_res, launch_res) {
-                        (Ok(()), Ok(())) => {
-                            self.ui_window.send_to_ui(&HostToUi::Toast {
-                                message: "设置已保存 / Settings saved".to_string(),
-                                is_error: false,
-                            });
-                        }
-                        (Err(e), _) | (_, Err(e)) => {
-                            self.ui_window.send_to_ui(&HostToUi::Toast {
-                                message: format!("保存失败: {e}"),
-                                is_error: true,
-                            });
-                        }
-                    }
+                        .store(saved.language != "en", Ordering::Relaxed);
+                    self.viewer_relay
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone_from(&saved.custom_relay_url);
+                    *self.config.write().unwrap_or_else(|e| e.into_inner()) = saved.clone();
+                    self.ui_window.send_to_ui(&HostToUi::ConfigSaveResult {
+                        request_id,
+                        config: Some(saved),
+                    });
                 }
                 UiToHost::CopyPairingJson => {
                     let id = self.effective_identity();
@@ -4067,20 +4162,8 @@ mod windows_shell {
                     }
                 }
                 UiToHost::CheckUpdates { channel } => {
-                    if let Some(ch) = channel {
-                        let mut changed = false;
-                        if let Ok(mut guard) = self.config.write()
-                            && guard.update_channel != ch
-                        {
-                            guard.update_channel = ch;
-                            let _ = guard.save_default();
-                            changed = true;
-                        }
-                        if changed {
-                            self.ui_window.send_to_ui(&self.build_snapshot());
-                        }
-                    }
-                    self.trigger_async_update_check(true);
+                    // A manual check must never persist an unconfirmed settings draft.
+                    self.trigger_async_update_check(true, channel);
                 }
                 UiToHost::InstallUpdate => {
                     self.trigger_async_update_install();
@@ -4639,6 +4722,7 @@ mod windows_shell {
             companion_state,
             service_health: Arc::clone(&service_health_arc),
             companion_refresh_notify: Arc::clone(&companion_refresh_notify),
+            repair_pending: Cell::new(false),
             usb_watcher,
             usb_evidence,
             status_changed_pending: Arc::clone(&status_changed_pending),
@@ -4708,9 +4792,7 @@ mod windows_shell {
                 let mut last_tick_instant = std::time::Instant::now();
                 let eval_once = || {
                     let scm_status = service::query_service_scm_status();
-                    let raw = config::read_service_state_raw();
                     let marker = config::read_service_instance_marker();
-                    let cur_sid = service::current_windows_session_id();
 
                     // Live Companion self-sync: when VelaHostService silently upgrades to a strictly
                     // newer release, trigger zero-UAC companion binary swap + relaunch automatically!
@@ -4756,28 +4838,7 @@ mod windows_shell {
                         changed = true;
                     }
 
-                    let (state_opt, parse_err) = match raw {
-                        config::ServiceStateReadResult::Loaded(s) => (Some(*s), false),
-                        config::ServiceStateReadResult::ParseError => (None, true),
-                        config::ServiceStateReadResult::Missing => (None, false),
-                    };
-                    let ev = ServiceRuntimeEvidence {
-                        is_companion_mode: true,
-                        scm_status,
-                        expected_service_instance_id: marker
-                            .as_ref()
-                            .map(|m| m.service_instance_id.clone()),
-                        expected_agent_pid: marker.as_ref().and_then(|m| m.agent_pid),
-                        current_session_id: cur_sid,
-                        desktop_version: APP_VERSION.to_string(),
-                        desktop_build: APP_BUILD.to_string(),
-                        now_unix_ms: config::current_unix_ms(),
-                        max_age_ms: SERVICE_STATE_MAX_AGE_MS,
-                        state_parse_error: parse_err,
-                        service_state: state_opt.clone(),
-                        ..Default::default()
-                    };
-                    let next_health = evaluate_service_health(&ev);
+                    let (next_health, state_opt) = companion_health(scm_status, marker.as_ref());
                     if let Ok(mut hg) = svc_health_bg.write()
                         && *hg != next_health
                     {
@@ -4910,7 +4971,7 @@ mod windows_shell {
         }
 
         // Kick off one silent background update check and one read-only VDD health probe off the UI thread.
-        state.trigger_async_update_check(false);
+        state.trigger_async_update_check(false, None);
         state.trigger_vdd_probe(false);
 
         let mut msg = MSG::default();
@@ -5015,6 +5076,20 @@ mod windows_shell {
             }
             WM_VELA_UI_ACTIVATED => {
                 state.handle_ui_activated();
+                LRESULT(0)
+            }
+            WM_VELA_REPAIR_RESULT => {
+                state.repair_pending.set(false);
+                state.request_companion_refresh_async();
+                let message = if wparam.0 != 0 {
+                    "正在检查服务状态 / Checking service health"
+                } else {
+                    "未完成修复，请检查服务状态和管理员授权 / Repair did not complete. Check service status and administrator approval."
+                };
+                state.ui_window.send_to_ui(&HostToUi::Toast {
+                    is_error: wparam.0 == 0,
+                    message: message.into(),
+                });
                 LRESULT(0)
             }
             WM_VELA_COMPANION_SELF_SYNC => {
@@ -5197,6 +5272,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn session_agent_shutdown_delivers_handoff_to_quic_peer_before_exit() {
+        use std::time::Duration;
+        use vela_protocol::ControlMessage;
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        for via_usb in [false, true] {
+            let agent_rt = runtime();
+            let peer_rt = runtime();
+            let server = agent_rt.block_on(async {
+                VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap()
+            });
+            let addr = server.local_addr().unwrap();
+            let bridge = server.usb_bridge_port().expect("loopback USB bridge");
+            let fp = server.fingerprint_hex();
+            let peer = peer_rt.spawn(async move {
+                let (client, _, _) = vela_transport::connect_race_with_p2p_and_usb(
+                    if via_usb {
+                        &[]
+                    } else {
+                        std::slice::from_ref(&addr)
+                    },
+                    Some(&fp),
+                    None,
+                    false,
+                    None,
+                    via_usb.then_some(bridge),
+                    Duration::from_secs(3),
+                )
+                .await
+                .unwrap();
+                client
+                    .send_control(&ControlMessage::Ping { ts_us: 85 })
+                    .await
+                    .unwrap();
+                client
+            });
+            let host = agent_rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    let host = server.accept().await.unwrap();
+                    assert_eq!(host.is_via_usb_bridge(), via_usb);
+                    assert!(matches!(
+                        host.recv_control().await.unwrap(),
+                        ControlMessage::Ping { ts_us: 85 }
+                    ));
+                    host
+                })
+                .await
+                .unwrap()
+            });
+            let client = peer_rt.block_on(peer).unwrap();
+            close_host_transport(&agent_rt, &server, true);
+            drop(host);
+            drop(server);
+            drop(agent_rt);
+            let err = peer_rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), client.recv_control())
+                    .await
+                    .expect("peer must not wait for QUIC idle timeout")
+                    .unwrap_err()
+            });
+            assert!(
+                matches!(&err, TransportError::PeerShutdown(reason) if reason == "session handoff"),
+                "via_usb={via_usb}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_cli_flags_cleanly() {
         let args = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
         let default_opts = CliOptions {
@@ -5360,6 +5508,25 @@ mod tests {
         let json_part = printed.strip_prefix("PAIRING_JSON=").unwrap();
         let parsed = PairingPayload::from_json(json_part).unwrap();
         assert_eq!(parsed.pairing_token.as_deref(), Some(secret_token));
+    }
+
+    #[test]
+    fn installed_service_never_falls_back_to_a_different_pairing_store() {
+        use health::ScmServiceStatus::*;
+        for status in [
+            Running,
+            StartPending,
+            StopPending,
+            Stopped,
+            Paused,
+            AccessDenied,
+            QueryError,
+        ] {
+            assert!(needs_service_companion(status, false), "{status:?}");
+        }
+        assert!(needs_service_companion(NotInstalled, true));
+        assert!(!needs_service_companion(NotInstalled, false));
+        assert!(!needs_service_companion(Unsupported, false));
     }
 
     #[test]

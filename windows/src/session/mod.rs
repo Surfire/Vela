@@ -11048,6 +11048,8 @@ mod tests {
 
     #[tokio::test]
     async fn win_l_lock_transition_zeroes_active_gamepads_without_unplugging() {
+        use vela_protocol::DesktopStateKind::{Interactive, Locked};
+
         let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
         let addr = server.local_addr().unwrap();
         let fp = server.fingerprint_hex();
@@ -11082,20 +11084,23 @@ mod tests {
             let _ = client.recv_control().await.unwrap();
         }
 
-        // Wait deterministically for handle_session to start lock monitor.
-        let lock_tx = {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if let Some(tx) = platform.lock_tx.lock().unwrap().clone() {
-                    break tx;
+        // Consume the initial IDR now. Control and media travel independently, so an
+        // unread pre-lock IDR could otherwise satisfy a wait after ScreenLockState(false).
+        let next_video = async || {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let ReceivedMedia::Video { header, .. } = client.recv_media().await.unwrap()
+                    {
+                        assert!(header.is_keyframe(), "capture must start with an IDR");
+                        break header;
+                    }
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for handle_session to start lock monitor"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            })
+            .await
+            .expect("missing interactive IDR")
         };
+        let initial = next_video().await;
+        let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
 
         // 1. Attach slot 0 (Xbox360) and slot 1 (DualShock4) and hold active buttons/sticks.
         client
@@ -11163,7 +11168,7 @@ mod tests {
         while platform.gamepad_backend.applied_states().len() < 2 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(platform.gamepad_backend.applied_states().len(), 2);
+        assert_eq!(platform.gamepad_backend.applied_states(), [held_0, held_1]);
 
         // 2. Simulate Win+L transition -> MUST zero both connected gamepads WITHOUT unplugging!
         lock_tx
@@ -11183,78 +11188,73 @@ mod tests {
         ));
         assert_eq!(platform.release_all_keys_count.load(Ordering::SeqCst), 1);
 
-        let applied_after_lock = platform.gamepad_backend.applied_states();
-        assert_eq!(applied_after_lock.len(), 4);
-        assert_eq!(
-            applied_after_lock[2],
-            GamepadState {
-                slot: 0,
-                ..Default::default()
-            }
-        );
-        assert_eq!(
-            applied_after_lock[3],
-            GamepadState {
-                slot: 1,
-                ..Default::default()
-            }
-        );
-        assert_eq!(
-            platform.gamepad_backend.connected_slots(),
-            vec![(0, GamepadKind::Xbox360), (1, GamepadKind::DualShock4)]
-        );
+        let neutral_0 = GamepadState::default();
+        let neutral_1 = GamepadState {
+            slot: 1,
+            ..neutral_0
+        };
+        let mut expected = vec![held_0, held_1, neutral_0, neutral_1];
+        let slots = [(0, GamepadKind::Xbox360), (1, GamepadKind::DualShock4)];
+        assert_eq!(platform.gamepad_backend.applied_states(), expected);
+        assert_eq!(platform.gamepad_backend.connected_slots(), slots);
         assert!(platform.gamepad_backend.zeroed_disconnects().is_empty());
 
-        // 3. Gamepad packets sent while locked remain blocked by FastInputStylusGate.
+        // 3. Locked input must not reach the backend. The gamepad edges all share
+        // the ordered fast-input stream, so check the complete history again after resume.
         client
             .send_fast_input(held_0.to_fast_packet(true))
             .await
             .unwrap();
         client
-            .send_control(&ControlMessage::Ping { ts_us: 1234 })
-            .await
-            .unwrap();
-        loop {
-            if matches!(
-                client.recv_control().await.unwrap(),
-                ControlMessage::Pong { ts_us: 1234, .. }
-            ) {
-                break;
-            }
-        }
-        assert_eq!(platform.gamepad_backend.applied_states().len(), 4);
-
-        // 4. After unlock, still-attached virtual controllers resume receiving input seamlessly.
-        lock_tx
-            .send(LockStateSnapshot {
-                state: crate::lock_screen::DesktopState::Interactive,
-                locked: false,
-                secure_desktop: false,
-                desktop_name: "Default".into(),
-                service_unlock_available: false,
-                suggested_username: String::new(),
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: 2,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: false,
             })
             .await
             .unwrap();
-        loop {
-            if matches!(
+        let wait_for_desktop = async |expected_state, frozen| {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let ControlMessage::DesktopStateV2 {
+                        state,
+                        input_frozen,
+                        desktop_epoch,
+                        ..
+                    } = client.recv_control().await.unwrap()
+                        && state == expected_state
+                        && input_frozen == frozen
+                    {
+                        break desktop_epoch;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing {expected_state:?} with input_frozen={frozen}"))
+        };
+        let locked_epoch = wait_for_desktop(Locked, true).await;
+        assert_eq!(platform.gamepad_backend.applied_states(), expected);
+
+        // 4. ScreenLockState(false) precedes capture rebuild. Require both the new
+        // capture's IDR and input unfreeze for this specific interactive desktop.
+        lock_tx.send(LockStateSnapshot::default()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(
                 client.recv_control().await.unwrap(),
                 ControlMessage::ScreenLockState { locked: false, .. }
-            ) {
-                break;
-            }
-        }
-        // Wait for the rebuilt interactive capture pipeline to deliver a fresh keyframe
-        // before expecting normal/gamepad input to unfreeze.
-        let kf_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < kf_deadline {
-            if let Ok(Ok(ReceivedMedia::Video { header, .. })) =
-                tokio::time::timeout(Duration::from_millis(200), client.recv_media()).await
-                && header.is_keyframe()
-            {
-                break;
-            }
-        }
+            ) {}
+        })
+        .await
+        .expect("missing unlock notification");
+        let interactive_epoch = wait_for_desktop(Interactive, true).await;
+        assert!(interactive_epoch > locked_epoch);
+        let fresh = next_video().await;
+        assert!(fresh.gop_id > initial.gop_id && fresh.frame_id > initial.frame_id);
+        assert_eq!(
+            wait_for_desktop(Interactive, false).await,
+            interactive_epoch
+        );
+
         let resumed = GamepadState {
             slot: 0,
             buttons: GAMEPAD_BTN_SOUTH,
@@ -11264,11 +11264,20 @@ mod tests {
             .send_fast_input(resumed.to_fast_packet(true))
             .await
             .unwrap();
+        client
+            .send_fast_input(held_1.to_fast_packet(true))
+            .await
+            .unwrap();
+        expected.extend([resumed, held_1]);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while platform.gamepad_backend.applied_states().len() < 5 && Instant::now() < deadline {
+        while platform.gamepad_backend.applied_states().len() < expected.len()
+            && Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(platform.gamepad_backend.applied_states()[4], resumed);
+        assert_eq!(platform.gamepad_backend.applied_states(), expected);
+        assert_eq!(platform.gamepad_backend.connected_slots(), slots);
+        assert!(platform.gamepad_backend.zeroed_disconnects().is_empty());
 
         client
             .send_control(&ControlMessage::Disconnect)

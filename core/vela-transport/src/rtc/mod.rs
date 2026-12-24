@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use vela_protocol::{
-    ProtocolError, RTC_MAX_FEEDBACK_TWCC_SAMPLES, VideoFeedbackDatagram, VideoFrameHeader,
-    VideoShardHeader,
+    ProtocolError, RTC_MAX_DATAGRAM_BYTES, RTC_MAX_FEEDBACK_TWCC_SAMPLES, VideoFeedbackDatagram,
+    VideoFrameHeader, VideoShardHeader,
 };
 
 use crate::abr::{AbrAction, TransportStatsSample};
@@ -35,10 +35,120 @@ pub use nack::{DEFAULT_NACK_RING_MAX_BYTES, ShardRingBuffer};
 pub use pacer::{FramePacer, PacedItem};
 pub use packet::{
     BlockGeometry, PreparedShard, compute_block_count, compute_block_geometry,
-    deserialize_frame_envelope, serialize_frame_envelope, shard_frame_with_fec,
+    deserialize_frame_envelope, deserialize_frame_envelope_bytes, serialize_frame_envelope,
+    shard_frame_with_fec,
 };
 pub use reassembler::{FrameReassembler, ReassembledFrame, ReassemblerStats};
 pub use router::{AdaptiveVideoRouter, RtcRoutingPolicy, VideoTransportMode};
+
+/// Minimum frame payload bytes for offloading non-zero FEC parity encoding to `spawn_blocking`.
+pub const FEC_OFFLOAD_MIN_PAYLOAD_BYTES: usize = 16_384;
+/// Minimum estimated `GF(2^8)` byte operations (`sum(K * R * shard_size)`) for offloading FEC
+/// parity encoding to `spawn_blocking`.
+pub const FEC_OFFLOAD_MIN_WORK_BYTE_OPS: usize = 65_536;
+
+/// Short locked snapshot captured before unlocked frame sharding and FEC parity encoding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FramePrepareSnapshot {
+    pub path_epoch: u64,
+    preparation_epoch: u64,
+    pub fec_loss: f64,
+}
+
+/// Fast-path decision returned by [`RtcSenderEngine::prepare_frame_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FramePrepareDecision {
+    /// Frame should be skipped without running FEC sharding (e.g., pending roam IDR or obsolete GOP).
+    Skip { needs_idr: bool },
+    /// Frame should be sharded outside the sender lock using the captured snapshot.
+    Prepare(FramePrepareSnapshot),
+}
+
+/// Result of unlocked frame sharding and FEC parity encoding, ready for short locked commit.
+#[derive(Debug, Clone)]
+pub struct PreparedVideoFrame {
+    pub header: VideoFrameHeader,
+    pub payload_len: usize,
+    pub path_epoch: u64,
+    preparation_epoch: u64,
+    pub shards: Vec<PreparedShard>,
+    pub parity_count: u64,
+}
+
+/// Result of committing a [`PreparedVideoFrame`] into [`RtcSenderEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitPreparedOutcome {
+    /// Prepared shards were committed into the pacer and sender counters.
+    Committed { needs_idr: bool },
+    /// Prepared shards were discarded because mode, `path_epoch`, roam state, or `latest_gop_id`
+    /// changed during unlocked preparation.
+    Discarded { needs_idr: bool },
+}
+
+impl CommitPreparedOutcome {
+    pub fn is_committed(self) -> bool {
+        matches!(self, Self::Committed { .. })
+    }
+
+    pub fn needs_idr(self) -> bool {
+        match self {
+            Self::Committed { needs_idr } | Self::Discarded { needs_idr } => needs_idr,
+        }
+    }
+}
+
+/// Estimates `(total_parity_shards, gf_byte_ops)` for a frame without allocating or encoding.
+pub fn estimate_fec_work_bytes(
+    header: &VideoFrameHeader,
+    payload_len: usize,
+    fec_loss: f64,
+) -> (usize, usize) {
+    if header.is_disposable() || !fec_loss.is_finite() || fec_loss <= 0.002 {
+        return (0, 0);
+    }
+    let Some(frame_len) = VideoFrameHeader::WIRE_LEN.checked_add(payload_len) else {
+        return (0, 0);
+    };
+    let Ok(block_count) = compute_block_count(frame_len) else {
+        return (0, 0);
+    };
+    let mut parity_shards_total = 0usize;
+    let mut work_byte_ops = 0usize;
+    for block_idx in 0..block_count {
+        let Ok(geom) = compute_block_geometry(frame_len, block_count, block_idx) else {
+            return (0, 0);
+        };
+        let r = compute_parity_shards(
+            geom.data_shards_k,
+            fec_loss,
+            header.is_keyframe(),
+            header.is_disposable(),
+        );
+        let r_usize = usize::from(r);
+        parity_shards_total = parity_shards_total.saturating_add(r_usize);
+        work_byte_ops = work_byte_ops.saturating_add(
+            usize::from(geom.data_shards_k)
+                .saturating_mul(r_usize)
+                .saturating_mul(geom.shard_size),
+        );
+    }
+    (parity_shards_total, work_byte_ops)
+}
+
+/// Returns `true` when FEC parity work is large enough to justify offloading
+/// [`RtcSenderEngine::prepare_frame_shards`] to `tokio::task::spawn_blocking`.
+/// Zero-parity frames and small P-frames stay inline to avoid thread-hop latency.
+pub fn should_offload_fec_sharding(
+    header: &VideoFrameHeader,
+    payload_len: usize,
+    fec_loss: f64,
+) -> bool {
+    let (parity_shards_total, work_byte_ops) =
+        estimate_fec_work_bytes(header, payload_len, fec_loss);
+    parity_shards_total > 0
+        && (payload_len >= FEC_OFFLOAD_MIN_PAYLOAD_BYTES
+            || work_byte_ops >= FEC_OFFLOAD_MIN_WORK_BYTE_OPS)
+}
 
 /// Point-in-time telemetry snapshot from [`RtcSenderEngine`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,6 +182,10 @@ const RATE_ESTIMATE_MIN_SPAN: Duration = Duration::from_millis(250);
 const ACKED_IDLE_GAP_MIN_RESET: Duration = Duration::from_millis(250);
 const SENT_PACKET_SIZE_HISTORY_TTL: Duration = Duration::from_secs(3);
 const SENT_PACKET_SIZE_HISTORY_CAP: usize = 4096;
+/// Bounded wire slab capacity (`64 KiB`) reused across paced datagram encodes in [`RtcSenderEngine`].
+/// Once QUIC drops outstanding `Bytes` slices from the slab, `BytesMut::reserve` reclaims the
+/// underlying allocation in place with zero heap churn.
+const TX_WIRE_SLAB_CAPACITY: usize = 64 * 1024;
 
 #[inline]
 fn wrapping_seq_gt(a: u32, b: u32) -> bool {
@@ -187,6 +301,7 @@ pub struct RtcSenderEngine {
     recent_feedback_loss_rate: f64,
     last_feedback_at: Option<Instant>,
     latest_gop_id: u32,
+    preparation_epoch: u64,
     active_idr_gop_id: Option<u32>,
     active_idr_enqueued_at: Option<Instant>,
     active_idr_payload_bytes: usize,
@@ -214,6 +329,7 @@ pub struct RtcSenderEngine {
     last_proven_acked_kbps: Option<(Instant, u32)>,
     last_acked_packet_sent_at: Option<Instant>,
     last_feedback_seq: Option<u32>,
+    tx_wire_slab: BytesMut,
 }
 
 impl RtcSenderEngine {
@@ -239,6 +355,7 @@ impl RtcSenderEngine {
             recent_feedback_loss_rate: 0.0,
             last_feedback_at: None,
             latest_gop_id: 0,
+            preparation_epoch: 0,
             active_idr_gop_id: None,
             active_idr_enqueued_at: None,
             active_idr_payload_bytes: 0,
@@ -266,6 +383,8 @@ impl RtcSenderEngine {
             last_proven_acked_kbps: None,
             last_acked_packet_sent_at: None,
             last_feedback_seq: None,
+            // Stream-only peers never need a wire slab. Reserve on the first paced datagram.
+            tx_wire_slab: BytesMut::new(),
         }
     }
 
@@ -545,16 +664,20 @@ impl RtcSenderEngine {
         fec_schemes: u8,
         adaptive_enabled: bool,
     ) {
+        let prev_mode = self.router.current_mode();
         self.router.on_peer_capabilities(
             version,
             max_datagram_bytes,
             fec_schemes,
             adaptive_enabled,
         );
+        self.finish_rtc_exit(prev_mode, Instant::now());
     }
 
     pub fn set_routing_policy(&mut self, policy: RtcRoutingPolicy) {
+        let prev_mode = self.router.current_mode();
         self.router.set_policy(policy);
+        self.finish_rtc_exit(prev_mode, Instant::now());
     }
 
     pub fn set_target_caps(&mut self, max_kbps: u32, max_fps: u8) -> (u32, u8) {
@@ -827,9 +950,18 @@ impl RtcSenderEngine {
                 self.sync_pacer_rate(action.target_bitrate_kbps);
             }
         }
+        self.finish_rtc_exit(prev_mode, now);
+        next_mode
+    }
+
+    // Policy changes and capability withdrawal can leave RTC between snapshot and commit,
+    // before evaluate_mode runs again. Invalidate both queued and in-flight shards here.
+    fn finish_rtc_exit(&mut self, prev_mode: VideoTransportMode, now: Instant) {
+        let next_mode = self.router.current_mode();
         if prev_mode == VideoTransportMode::VelaRtc
             && next_mode == VideoTransportMode::StreamPerFrame
         {
+            self.preparation_epoch = self.preparation_epoch.wrapping_add(1);
             let proven_acked = self.effective_acked_kbps(now);
             self.rate_ctrl
                 .on_mode_transition(prev_mode, next_mode, now, proven_acked);
@@ -843,29 +975,110 @@ impl RtcSenderEngine {
             self.last_acked_packet_sent_at = None;
             self.last_feedback_seq = None;
         }
-        next_mode
     }
 
     pub fn video_transport_mode(&self) -> VideoTransportMode {
         self.router.current_mode()
     }
 
-    /// Shards and enqueues one video frame into the Micro-Burst pacer with adaptive FEC.
-    /// Returns `Ok(true)` if a deduplicated PLI for the active GOP requests a fresh keyframe.
-    pub fn enqueue_video_frame(
+    /// Captures a short locked snapshot for unlocked frame sharding, checking `pending_roam_idr`
+    /// and obsolete `gop_id` fast paths without mutating frame/shard counters or pacer state.
+    pub fn prepare_frame_snapshot(
         &mut self,
         header: &VideoFrameHeader,
-        payload: &[u8],
+        payload_len: usize,
         now: Instant,
-    ) -> Result<bool, ProtocolError> {
+    ) -> FramePrepareDecision {
+        if self.pending_roam_idr && !header.is_keyframe() {
+            // Establish a clean new GOP IDR immediately after path roaming.
+            return FramePrepareDecision::Skip { needs_idr: true };
+        }
+        if header.gop_id < self.latest_gop_id {
+            return FramePrepareDecision::Skip {
+                needs_idr: self.take_needs_idr(now),
+            };
+        }
+
+        let mut fec_loss = self.effective_fec_loss_rate();
+        if !header.is_disposable()
+            && payload_len <= 2 * vela_protocol::RTC_MAX_SHARD_PAYLOAD_BYTES
+            && self.observed_loss_rate > 0.0
+        {
+            fec_loss = fec_loss.max(0.003);
+        }
+        FramePrepareDecision::Prepare(FramePrepareSnapshot {
+            path_epoch: self.path_epoch(),
+            preparation_epoch: self.preparation_epoch,
+            fec_loss,
+        })
+    }
+
+    /// Shards and FEC-encodes one video frame without holding any [`RtcSenderEngine`] lock.
+    pub fn prepare_frame_shards(
+        header: VideoFrameHeader,
+        payload: &[u8],
+        snapshot: FramePrepareSnapshot,
+    ) -> Result<PreparedVideoFrame, ProtocolError> {
+        let shards = shard_frame_with_fec(&header, payload, snapshot.fec_loss)?;
+        let parity_count = shards.iter().filter(|s| s.header.is_parity()).count() as u64;
+        Ok(PreparedVideoFrame {
+            header,
+            payload_len: payload.len(),
+            path_epoch: snapshot.path_epoch,
+            preparation_epoch: snapshot.preparation_epoch,
+            shards,
+            parity_count,
+        })
+    }
+
+    /// Commits a [`PreparedVideoFrame`] into the Micro-Burst pacer under a short lock.
+    /// Verifies that transport mode is still [`VideoTransportMode::VelaRtc`], `path_epoch` matches
+    /// the preparation snapshot, roam IDR gating is satisfied, and `gop_id` is not obsolete
+    /// relative to `latest_gop_id`. Stale prepared shards are safely discarded.
+    pub fn commit_prepared_frame(
+        &mut self,
+        prepared: PreparedVideoFrame,
+        now: Instant,
+    ) -> CommitPreparedOutcome {
+        self.commit_prepared_frame_inner(prepared, now, true)
+    }
+
+    fn commit_prepared_frame_inner(
+        &mut self,
+        prepared: PreparedVideoFrame,
+        now: Instant,
+        require_rtc_mode: bool,
+    ) -> CommitPreparedOutcome {
+        if require_rtc_mode
+            && (self.router.current_mode() != VideoTransportMode::VelaRtc
+                || self.preparation_epoch != prepared.preparation_epoch)
+        {
+            return CommitPreparedOutcome::Discarded {
+                needs_idr: self.pending_roam_idr
+                    || (!prepared.header.is_disposable()
+                        && prepared.header.gop_id >= self.latest_gop_id),
+            };
+        }
+        if prepared.path_epoch != self.path_epoch() {
+            return CommitPreparedOutcome::Discarded {
+                needs_idr: self.pending_roam_idr || self.take_needs_idr(now),
+            };
+        }
+        let header = &prepared.header;
         if self.pending_roam_idr {
             if header.is_keyframe() {
                 self.pending_roam_idr = false;
             } else {
                 // Establish a clean new GOP IDR immediately after path roaming.
-                return Ok(true);
+                return CommitPreparedOutcome::Discarded { needs_idr: true };
             }
         }
+        if header.gop_id < self.latest_gop_id {
+            return CommitPreparedOutcome::Discarded {
+                needs_idr: self.take_needs_idr(now),
+            };
+        }
+
         let mut drop_prior_gop = true;
         if header.is_keyframe() && header.gop_id >= self.latest_gop_id {
             if header.gop_id > self.latest_gop_id {
@@ -901,36 +1114,49 @@ impl RtcSenderEngine {
             self.pacer_overflow_needs_idr = false;
             self.active_idr_gop_id = Some(header.gop_id);
             self.active_idr_enqueued_at = Some(now);
-            self.active_idr_payload_bytes = payload.len();
+            self.active_idr_payload_bytes = prepared.payload_len;
             if self
                 .pli_pending_gop
                 .is_some_and(|pli_gop| header.gop_id > pli_gop)
             {
                 self.pli_pending_gop = None;
             }
-        } else if !header.is_keyframe() && header.gop_id < self.latest_gop_id {
-            return Ok(self.take_needs_idr(now));
         }
 
-        let mut fec_loss = self.effective_fec_loss_rate();
-        if !header.is_disposable()
-            && payload.len() <= 2 * vela_protocol::RTC_MAX_SHARD_PAYLOAD_BYTES
-            && self.observed_loss_rate > 0.0
-        {
-            fec_loss = fec_loss.max(0.003);
-        }
-        let shards = shard_frame_with_fec(header, payload, fec_loss)?;
-        let parity_count = shards.iter().filter(|s| s.header.is_parity()).count() as u64;
         self.frames_enqueued = self.frames_enqueued.saturating_add(1);
-        self.shards_enqueued = self.shards_enqueued.saturating_add(shards.len() as u64);
-        self.parity_shards_enqueued = self.parity_shards_enqueued.saturating_add(parity_count);
-        self.record_enqueued_bytes(payload.len(), now);
+        self.shards_enqueued = self
+            .shards_enqueued
+            .saturating_add(prepared.shards.len() as u64);
+        self.parity_shards_enqueued = self
+            .parity_shards_enqueued
+            .saturating_add(prepared.parity_count);
+        self.record_enqueued_bytes(prepared.payload_len, now);
         self.pacer
-            .enqueue_frame_with_policy(shards, now, drop_prior_gop);
+            .enqueue_frame_with_policy(prepared.shards, now, drop_prior_gop);
         if self.pacer.take_needs_idr() {
             self.pacer_overflow_needs_idr = true;
         }
-        Ok(self.take_needs_idr(now))
+        CommitPreparedOutcome::Committed {
+            needs_idr: self.take_needs_idr(now),
+        }
+    }
+
+    /// Shards and enqueues one video frame into the Micro-Burst pacer with adaptive FEC.
+    /// Returns `Ok(true)` if a deduplicated PLI for the active GOP requests a fresh keyframe.
+    pub fn enqueue_video_frame(
+        &mut self,
+        header: &VideoFrameHeader,
+        payload: &[u8],
+        now: Instant,
+    ) -> Result<bool, ProtocolError> {
+        let snapshot = match self.prepare_frame_snapshot(header, payload.len(), now) {
+            FramePrepareDecision::Skip { needs_idr } => return Ok(needs_idr),
+            FramePrepareDecision::Prepare(snapshot) => snapshot,
+        };
+        let prepared = Self::prepare_frame_shards(*header, payload, snapshot)?;
+        Ok(self
+            .commit_prepared_frame_inner(prepared, now, false)
+            .needs_idr())
     }
 
     /// Polls the next paced datagram ready at `now`, stamping monotonic `transport_seq` and live
@@ -942,9 +1168,15 @@ impl RtcSenderEngine {
         let transport_seq = self.next_transport_seq;
         self.next_transport_seq = self.next_transport_seq.wrapping_add(1);
         let send_ts_us = now.saturating_duration_since(self.epoch).as_micros() as u32;
-        let wire = item
-            .shard
-            .encode_for_tx(transport_seq, send_ts_us, item.is_retransmit)?;
+        if self.tx_wire_slab.capacity() < RTC_MAX_DATAGRAM_BYTES {
+            self.tx_wire_slab.reserve(TX_WIRE_SLAB_CAPACITY);
+        }
+        let wire = item.shard.encode_for_tx_into(
+            transport_seq,
+            send_ts_us,
+            item.is_retransmit,
+            &mut self.tx_wire_slab,
+        )?;
         self.record_sent_packet_size(transport_seq, wire.len(), now);
 
         if item.is_retransmit {
@@ -1105,6 +1337,8 @@ impl RtcSenderEngine {
     }
 
     pub fn reset_on_roam(&mut self, now: Instant) {
+        // This legacy reset does not advance the rate controller's path epoch.
+        self.preparation_epoch = self.preparation_epoch.wrapping_add(1);
         self.pacer.reset_on_roam(now);
         self.nack_ring.clear();
         self.rate_ctrl.reset_on_roam(now);
@@ -2129,6 +2363,358 @@ mod tests {
         assert!(
             saw_overflow_idr_req,
             "normal_queue reference P-frame overflow must signal needs_idr=true to RtcSenderEngine"
+        );
+    }
+
+    #[test]
+    fn rtc_exit_during_fec_resets_retransmits_and_requests_a_fresh_reference() {
+        let now = Instant::now();
+        for revoke_caps in [false, true] {
+            let mut sender = RtcSenderEngine::new(
+                20_000,
+                50_000,
+                120,
+                RtcRoutingPolicy::ForceRtcIfNegotiated,
+                now,
+            );
+            sender.set_peer_capabilities(1, 1080, 0x03, true);
+            sender.evaluate_mode(now, Duration::from_millis(60), 0.02, Some(1200));
+            let (idr, data) = make_frame(1, 0, true, 24_000);
+            sender.enqueue_video_frame(&idr, &data, now).unwrap();
+            assert!(sender.poll_next_datagram(now).unwrap().is_some());
+            assert!(sender.telemetry().nack_ring_bytes > 0);
+            assert!(sender.telemetry().pending_pacer_shards > 0);
+
+            sender.set_observed_loss_rate(0.02);
+            let (reference, data) = make_frame(1, 1, false, 32_000);
+            let FramePrepareDecision::Prepare(snapshot) =
+                sender.prepare_frame_snapshot(&reference, data.len(), now)
+            else {
+                panic!("missing FEC snapshot");
+            };
+            let frame = RtcSenderEngine::prepare_frame_shards(reference, &data, snapshot).unwrap();
+            assert!(frame.parity_count > 0);
+            if revoke_caps {
+                sender.set_peer_capabilities(1, 1080, 0x03, false);
+            } else {
+                sender.set_routing_policy(RtcRoutingPolicy::ForceStream);
+            }
+            let dropped = sender.commit_prepared_frame(frame, now);
+            assert!(!dropped.is_committed());
+            assert!(
+                dropped.needs_idr(),
+                "a skipped reference cannot silently break the GOP"
+            );
+            assert_eq!(sender.telemetry().pending_pacer_shards, 0);
+            assert_eq!(sender.telemetry().nack_ring_bytes, 0);
+            assert!(
+                sender
+                    .poll_next_datagram(now + Duration::from_secs(1))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn stale_prepared_idr_cannot_cross_a_reset_or_an_rtc_roundtrip() {
+        let now = Instant::now();
+        for roam in [true, false] {
+            let mut sender = RtcSenderEngine::new(
+                20_000,
+                50_000,
+                120,
+                RtcRoutingPolicy::ForceRtcIfNegotiated,
+                now,
+            );
+            sender.set_peer_capabilities(1, 1080, 0x03, true);
+            sender.evaluate_mode(now, Duration::from_millis(60), 0.02, Some(1200));
+            let (idr, data) = make_frame(1, 0, true, 32_000);
+            let FramePrepareDecision::Prepare(snapshot) =
+                sender.prepare_frame_snapshot(&idr, data.len(), now)
+            else {
+                panic!("missing IDR snapshot");
+            };
+            let frame = RtcSenderEngine::prepare_frame_shards(idr, &data, snapshot).unwrap();
+            if roam {
+                sender.reset_on_roam(now);
+            } else {
+                sender.set_routing_policy(RtcRoutingPolicy::ForceStream);
+                sender.set_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+                sender.evaluate_mode(now, Duration::from_millis(60), 0.02, Some(1200));
+            }
+            let dropped = sender.commit_prepared_frame(frame, now);
+            assert!(!dropped.is_committed(), "stale IDR after roam={roam}");
+            assert!(dropped.needs_idr());
+            assert_eq!(sender.telemetry().frames_enqueued, 0);
+            let (fresh, data) = make_frame(2, 1, true, 10_000);
+            sender.enqueue_video_frame(&fresh, &data, now).unwrap();
+            assert!(!sender.has_pending_roam_idr());
+            let wire = sender.poll_next_datagram(now).unwrap().unwrap();
+            assert_eq!(
+                VideoShardHeader::decode_datagram(&wire).unwrap().0.gop_id,
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn commit_prepared_frame_drops_stale_shards_on_path_epoch_advance_or_mode_switch() {
+        let t0 = Instant::now();
+        let mut sender = RtcSenderEngine::new(
+            12_000,
+            50_000,
+            120,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
+        sender.set_peer_capabilities(
+            1,
+            RTC_MAX_DATAGRAM_BYTES as u16,
+            vela_protocol::RTC_FEC_XOR | vela_protocol::RTC_FEC_RS_GF256,
+            true,
+        );
+        assert_eq!(
+            sender.evaluate_mode(t0, Duration::from_millis(60), 0.02, Some(1200)),
+            VideoTransportMode::VelaRtc
+        );
+        sender.set_observed_loss_rate(0.20);
+
+        // 1. Advance `path_epoch` while a frame is being prepared unlocked -> commit MUST drop.
+        let (hdr1, pay1) = make_frame(1, 0, true, 64_000);
+        let FramePrepareDecision::Prepare(snap1) =
+            sender.prepare_frame_snapshot(&hdr1, pay1.len(), t0)
+        else {
+            panic!("expected Prepare decision for GOP 1 IDR");
+        };
+        let prepared1 = RtcSenderEngine::prepare_frame_shards(hdr1, &pay1, snap1).unwrap();
+        assert!(prepared1.parity_count > 0);
+        assert!(sender.on_path_changed(snap1.path_epoch + 1, 8_000, 60, t0));
+        // Re-enter VelaRtc on the new epoch so only `path_epoch` differs.
+        assert_eq!(
+            sender.evaluate_mode(
+                t0 + Duration::from_millis(5),
+                Duration::from_millis(60),
+                0.02,
+                Some(1200),
+            ),
+            VideoTransportMode::VelaRtc
+        );
+        let outcome1 = sender.commit_prepared_frame(prepared1, t0 + Duration::from_millis(6));
+        assert!(
+            !outcome1.is_committed(),
+            "stale path_epoch prepared frame must be discarded"
+        );
+        assert!(
+            outcome1.needs_idr(),
+            "discarding stale frame after roam must preserve needs_idr"
+        );
+        assert_eq!(sender.telemetry().frames_enqueued, 0);
+        assert_eq!(sender.telemetry().shards_enqueued, 0);
+        assert_eq!(sender.telemetry().pending_pacer_shards, 0);
+
+        // 2. Switch mode to `StreamPerFrame` during unlocked preparation -> commit MUST drop.
+        let t1 = t0 + Duration::from_millis(10);
+        let (hdr2, pay2) = make_frame(2, 1, true, 64_000);
+        let FramePrepareDecision::Prepare(snap2) =
+            sender.prepare_frame_snapshot(&hdr2, pay2.len(), t1)
+        else {
+            panic!("expected Prepare decision for GOP 2 IDR");
+        };
+        let prepared2 = RtcSenderEngine::prepare_frame_shards(hdr2, &pay2, snap2).unwrap();
+        sender.set_routing_policy(RtcRoutingPolicy::ForceStream);
+        assert_eq!(
+            sender.evaluate_mode(
+                t1 + Duration::from_millis(2),
+                Duration::from_millis(2),
+                0.0,
+                Some(1200),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+        let outcome2 = sender.commit_prepared_frame(prepared2, t1 + Duration::from_millis(3));
+        assert!(
+            !outcome2.is_committed(),
+            "prepared frame must be discarded when mode switched to StreamPerFrame"
+        );
+        assert_eq!(sender.telemetry().frames_enqueued, 0);
+        assert_eq!(sender.telemetry().shards_enqueued, 0);
+        assert_eq!(sender.telemetry().pending_pacer_shards, 0);
+
+        // 3. Supersede `latest_gop_id` during unlocked preparation -> commit MUST drop obsolete frame.
+        sender.set_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+        let t2 = t1 + Duration::from_millis(10);
+        assert_eq!(
+            sender.evaluate_mode(t2, Duration::from_millis(60), 0.02, Some(1200)),
+            VideoTransportMode::VelaRtc
+        );
+        let (old_hdr, old_pay) = make_frame(2, 2, true, 32_000);
+        let FramePrepareDecision::Prepare(snap_old) =
+            sender.prepare_frame_snapshot(&old_hdr, old_pay.len(), t2)
+        else {
+            panic!("expected Prepare decision");
+        };
+        let prepared_old =
+            RtcSenderEngine::prepare_frame_shards(old_hdr, &old_pay, snap_old).unwrap();
+
+        let (new_hdr, new_pay) = make_frame(3, 3, true, 16_000);
+        let FramePrepareDecision::Prepare(snap_new) =
+            sender.prepare_frame_snapshot(&new_hdr, new_pay.len(), t2)
+        else {
+            panic!("expected Prepare decision for newer GOP 3");
+        };
+        let prepared_new =
+            RtcSenderEngine::prepare_frame_shards(new_hdr, &new_pay, snap_new).unwrap();
+        assert!(
+            sender
+                .commit_prepared_frame(prepared_new, t2 + Duration::from_millis(1))
+                .is_committed()
+        );
+        let frames_after_new = sender.telemetry().frames_enqueued;
+        let shards_after_new = sender.telemetry().shards_enqueued;
+
+        let outcome_old = sender.commit_prepared_frame(prepared_old, t2 + Duration::from_millis(2));
+        assert!(
+            !outcome_old.is_committed(),
+            "superseded GOP prepared frame must be discarded"
+        );
+        assert_eq!(sender.telemetry().frames_enqueued, frames_after_new);
+        assert_eq!(sender.telemetry().shards_enqueued, shards_after_new);
+    }
+
+    #[test]
+    fn fec_offload_threshold_keeps_zero_parity_and_small_p_frames_inline() {
+        let (zero_loss_idr, _) = make_frame(1, 0, true, 120_000);
+        assert!(
+            !should_offload_fec_sharding(&zero_loss_idr, 120_000, 0.0),
+            "zero-parity keyframes must stay inline"
+        );
+
+        let (small_p, _) = make_frame(1, 1, false, 4_000);
+        assert!(
+            !should_offload_fec_sharding(&small_p, 4_000, 0.022),
+            "small P-frames must stay inline to avoid thread-hop latency"
+        );
+
+        let (heavy_idr, _) = make_frame(1, 2, true, 120_000);
+        assert!(
+            should_offload_fec_sharding(&heavy_idr, 120_000, 0.022),
+            "large lossy keyframes must offload to spawn_blocking"
+        );
+    }
+
+    #[test]
+    fn nack_ring_pruning_releases_shared_envelope_bytes_promptly() {
+        let t0 = Instant::now();
+        let mut sender = RtcSenderEngine::new(
+            100_000,
+            100_000,
+            120,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
+        let hdr = VideoFrameHeader {
+            codec: vela_protocol::VideoCodec::Hevc,
+            flags: vela_protocol::VIDEO_FLAG_KEYFRAME,
+            gop_id: 1,
+            frame_id: 1,
+            width: 1920,
+            height: 1080,
+            pts_us: 16_667,
+        };
+        let payload = vec![0xABu8; 32 * 1024];
+        sender.set_peer_capabilities(1, 1080, 0x03, true);
+        sender.evaluate_mode(t0, Duration::from_millis(20), 0.0, Some(1200));
+        let enqueue = |sender: &mut RtcSenderEngine, header, now| {
+            let FramePrepareDecision::Prepare(snapshot) =
+                sender.prepare_frame_snapshot(&header, payload.len(), now)
+            else {
+                panic!("missing frame snapshot");
+            };
+            let frame = RtcSenderEngine::prepare_frame_shards(header, &payload, snapshot).unwrap();
+            let probe = frame.shards[0].payload.clone();
+            assert!(sender.commit_prepared_frame(frame, now).is_committed());
+            probe
+        };
+        let acked = enqueue(&mut sender, hdr, t0);
+
+        let mut now = t0;
+        let mut sent = 0usize;
+        while let Some(dgram) = sender.poll_next_datagram(now).unwrap() {
+            sent += 1;
+            drop(dgram);
+            now += Duration::from_millis(1);
+        }
+        assert!(sent > 1);
+        assert!(!acked.is_unique());
+        assert!(
+            sender.telemetry().nack_ring_bytes > 0,
+            "transmitted non-disposable shards should be retained in NackRing until ACKed"
+        );
+
+        // ACK frame (gop=1, frame=1): NackRing must drop all PreparedShards for that frame immediately.
+        let fb = VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: 1,
+            echo_send_ts_us: 1000,
+            hold_time_us: 500,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: 1,
+            pli_gop_id: 0,
+            loss_rate_q16: 0,
+            twcc_samples: Vec::new(),
+            nack_entries: Vec::new(),
+        };
+        sender.on_feedback(
+            &fb,
+            now + Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
+        assert_eq!(
+            sender.telemetry().nack_ring_bytes,
+            0,
+            "on_ack_decoded must drop all PreparedShard references so shared envelope Bytes buffers are freed"
+        );
+
+        assert!(
+            acked.is_unique(),
+            "ACK must release the actual backing buffer"
+        );
+
+        // Also verify expiration pruning drops un-ACKed shards once retention expires.
+        let hdr2 = VideoFrameHeader {
+            frame_id: 2,
+            flags: 0,
+            pts_us: 33_334,
+            ..hdr
+        };
+        let t2 = now + Duration::from_millis(30);
+        let expired = enqueue(&mut sender, hdr2, t2);
+        let mut t_poll = t2;
+        while let Some(dgram) = sender.poll_next_datagram(t_poll).unwrap() {
+            drop(dgram);
+            t_poll += Duration::from_millis(1);
+        }
+        assert!(sender.telemetry().nack_ring_bytes > 0);
+
+        assert!(!expired.is_unique());
+        let fb_stale = VideoFeedbackDatagram {
+            feedback_seq: 2,
+            ..fb
+        };
+        sender.on_feedback(
+            &fb_stale,
+            t_poll + Duration::from_secs(2),
+            Duration::from_millis(20),
+        );
+        assert_eq!(
+            sender.telemetry().nack_ring_bytes,
+            0,
+            "prune_expired must drop expired PreparedShard references so shared envelope Bytes buffers are freed"
+        );
+        assert!(
+            expired.is_unique(),
+            "expiry must release the actual backing buffer"
         );
     }
 }

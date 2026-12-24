@@ -570,7 +570,11 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(decoder.continuityGapCount, 1)
         XCTAssertEqual(decoder.decodeErrorCount, 0)
 
-        // Recovery on GOP 2 IDR (index 6) + subsequent P-frame (index 7) -> immediate clean decode!
+        // Also start a new receiver with no reference pictures from the first GOP.
+        let freshDecoder = VelaHardwareVideoDecoder()
+        let recovery = collector.frames[6].annexB
+        let types = VelaAnnexBParser.nalUnitRanges(in: recovery).map { (recovery[$0.lowerBound] >> 1) & 0x3f }
+        print("[hevc-recovery] Forced keyframe NAL types \(types)")
         for idx in 6..<8 {
             let f = collector.frames[idx]
             let frame = VelaDecodedVideoFrame(
@@ -583,6 +587,11 @@ final class VelaDesktopClientTests: XCTestCase {
                 flags: f.isKey ? 0x01 : 0x00,
                 annexB: f.annexB
             )
+            if case .decoded = freshDecoder.decode(frame) {
+                // A new receiver can also start at this point.
+            } else {
+                XCTFail("Cannot start decoding from forced keyframe, frame \(idx), NAL types \(types)")
+            }
             if case .decoded = decoder.decode(frame) {
                 // Cleanly recovered!
             } else {
@@ -2677,6 +2686,37 @@ final class VelaDesktopClientTests: XCTestCase {
             now: 1_071.0 // >= 30s elapsed and streak >= 5
         )
         XCTAssertEqual(upgraded?.desiredRefreshHzUpdate, 120)
+    }
+
+    func testUnlockHandoffTimeoutIsBoundToWindowsConnectionAndRequest() {
+        let timeout = "control closed: QUIC read error: connection lost (timed out)"
+        for desktop: VelaDesktopStateKind in [.locked, .preLogon] {
+            var slot = VelaViewerHostSlotState(savedHost: VelaSavedHost(id: "w", name: "desktop", hostOs: "windows", lanIp: ""), connectionEpoch: 1)
+            slot.isConnected = true
+            slot.remoteDesktopState = desktop
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 1))
+            slot.recordUnlockSubmission(requestId: 9, now: 2)
+            slot.rejectUnlock(requestId: 8)
+            XCTAssertTrue(slot.shouldReconnectAfterDisconnect(timeout, now: 22))
+            XCTAssertTrue(slot.shouldReconnectAfterDisconnect("connection reset by peer", now: 30))
+            for reason in ["unauthorized", "401 pairing rejected", "cancelled", "locally closed"] {
+                XCTAssertFalse(slot.shouldReconnectAfterDisconnect(reason, now: 22))
+            }
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 32.1))
+            slot.rejectUnlock(requestId: 9)
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 23))
+            slot.recordUnlockSubmission(requestId: 10, now: 24)
+            slot.connectionEpoch += 1
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 25))
+            slot.hostOs = "macos"
+            slot.recordUnlockSubmission(requestId: 11, now: 26)
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 27))
+            slot.hostOs = "windows"
+            slot.remoteDesktopState = .interactive
+            slot.recordUnlockSubmission(requestId: 12, now: 28)
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 29))
+            XCTAssertTrue(slot.shouldReconnectAfterDisconnect("closed by peer: session handoff (code 0)", now: 50))
+        }
     }
 
     func testSessionPoolAutoReconnectOnCleanPeerShutdown() {

@@ -43,7 +43,7 @@ abstract class CheckNativeLibFreshnessTask : DefaultTask() {
     @get:InputFiles
     @get:Optional
     @get:PathSensitive(PathSensitivity.RELATIVE)
-    abstract val rustSources: ConfigurableFileCollection
+    abstract val cargoInputs: ConfigurableFileCollection
 
     @get:Input
     abstract val strictFailure: Property<Boolean>
@@ -55,32 +55,21 @@ abstract class CheckNativeLibFreshnessTask : DefaultTask() {
 
     @TaskAction
     fun checkFreshness() {
-        val soFile = nativeLibFile.orNull?.asFile ?: return
-        if (!soFile.isFile) {
-            logger.warn(
-                "[Vela] WARNING: Native library ${soFile.path} not found. " +
-                    "Run cargo-ndk / scripts/build-android-ffi.sh before installing the APK."
-            )
-            return
+        val soFile = nativeLibFile.orNull?.asFile
+        val newestInput = cargoInputs.files.filter { it.isFile }.maxByOrNull { it.lastModified() }
+        val problem = when {
+            soFile == null || !soFile.isFile || soFile.length() == 0L ->
+                "Missing or empty Android JNI library: ${soFile?.path ?: "<unset>"}"
+            newestInput != null && newestInput.lastModified() > soFile.lastModified() ->
+                "Stale Android JNI library: ${soFile.path}; newer Cargo input: ${newestInput.path}"
+            else -> return
         }
-        val soMtime = soFile.lastModified()
-        val newestRust = rustSources.files
-            .filter { it.isFile && it.extension == "rs" }
-            .maxByOrNull { it.lastModified() }
-            ?: return
-        if (newestRust.lastModified() > soMtime) {
-            val msg = buildString {
-                appendLine("[Vela] WARNING: Prebuilt arm64-v8a/libvela_ffi.so is STALE!")
-                appendLine("  Newer Rust source : ${newestRust.path} (mtime=${newestRust.lastModified()})")
-                appendLine("  Prebuilt .so      : ${soFile.path} (mtime=$soMtime)")
-                append("  Rebuild with cargo-ndk (e.g. cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p vela-ffi).")
-            }
-            if (strictFailure.getOrElse(false)) {
-                throw GradleException(msg)
-            } else {
-                logger.warn(msg)
-            }
+
+        val message = "$problem. Run scripts/build-rust-android.sh to rebuild it."
+        if (strictFailure.get()) {
+            throw GradleException(message)
         }
+        logger.warn(message)
     }
 }
 
@@ -154,6 +143,10 @@ android {
     }
     kotlinOptions {
         jvmTarget = "17"
+        allWarningsAsErrors = true
+    }
+    lint {
+        abortOnError = true
     }
     buildFeatures {
         compose = true
@@ -199,10 +192,18 @@ androidComponents {
 
 val checkNativeLibFreshness = tasks.register<CheckNativeLibFreshnessTask>("checkNativeLibFreshness") {
     val repoRoot = rootProject.projectDir.parentFile
-    rustSources.from(
-        fileTree(repoRoot.resolve("core/vela-protocol/src")) { include("**/*.rs") },
-        fileTree(repoRoot.resolve("core/vela-ffi/src")) { include("**/*.rs") },
+    val core = repoRoot.resolve("core")
+    cargoInputs.from(
+        core.resolve("Cargo.toml"),
+        core.resolve("Cargo.lock"),
+        repoRoot.resolve("scripts/build-rust-android.sh"),
+        fileTree(repoRoot) { include(".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml") },
+        fileTree(core) { include(".cargo/config", ".cargo/config.toml") },
     )
+    // Local Cargo dependencies of the Android vela-ffi build, excluding the standalone CLI.
+    listOf("vela-domain", "vela-ffi", "vela-protocol", "vela-rfb", "vela-transport").forEach { crate ->
+        cargoInputs.from(fileTree(core.resolve(crate)) { include("Cargo.toml", "build.rs", "src/**", "include/**") })
+    }
     nativeLibFile.set(layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libvela_ffi.so"))
     strictFailure.set(
         (project.findProperty("VELA_STRICT_NATIVE_FRESHNESS") as String?)
@@ -210,7 +211,7 @@ val checkNativeLibFreshness = tasks.register<CheckNativeLibFreshnessTask>("check
     )
 }
 
-tasks.matching { it.name == "assembleDebug" || it.name == "assembleRelease" }.configureEach {
+tasks.matching { it.name == "mergeDebugJniLibFolders" || it.name == "mergeReleaseJniLibFolders" }.configureEach {
     dependsOn(checkNativeLibFreshness)
 }
 
