@@ -487,7 +487,7 @@ class VelaNativeClient internal constructor(
         withHandleReadLock(false) { h -> bridge.rebindNetwork(h) }
 
     /**
-     * Additive Wave 1 NDK telemetry poll returning `[decodedFrames, latestGopId, latestFrameId, firstFrameRendered, width, height, fallbackTriggered]`
+     * NDK output poll returning `[decodedFrames, gopId, frameId, firstFrameRendered, width, height, fallbackTriggered, gopStartNs]`
      * when supported by `libvela_ffi.so`, or `null` otherwise.
      */
     fun pollNdkTelemetry(): LongArray? =
