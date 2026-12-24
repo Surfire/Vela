@@ -319,10 +319,38 @@ internal data class PendingVideoFrame(
     val ptsUs: Long,
     val isKeyframe: Boolean,
     val payload: ByteArray,
-    val gopId: Int = 0,
-    val frameId: Int = 0,
-    val renderEpoch: Long = 0L
+    val renderEpoch: Long = 0L,
+    val keyframeReceivedNs: Long = 0L
 )
+
+/** Decode-thread only. Associate a release with its exact input even when the next display
+ * restarts presentation timestamps while the previous display still has buffers in flight.
+ */
+internal class KotlinCodecOutputs {
+    data class Frame(val ptsUs: Long, val gopStartNs: Long, val renderEpoch: Long)
+
+    private val inFlight = ArrayDeque<Frame>(32)
+    private var gopStartNs = 0L
+
+    fun register(frame: PendingVideoFrame): Long {
+        if (frame.isKeyframe) gopStartNs = frame.keyframeReceivedNs
+        var ptsUs = frame.ptsUs
+        while (inFlight.any { it.ptsUs == ptsUs }) ptsUs++
+        if (inFlight.size == 32) inFlight.removeFirst()
+        inFlight.addLast(Frame(ptsUs, gopStartNs, frame.renderEpoch))
+        return ptsUs
+    }
+
+    fun take(ptsUs: Long): Frame? {
+        val index = inFlight.indexOfFirst { it.ptsUs == ptsUs }
+        return if (index < 0) null else inFlight.removeAt(index)
+    }
+
+    fun clear() {
+        inFlight.clear()
+        gopStartNs = 0L
+    }
+}
 
 /**
  * Pure JVM-testable epoch gate ensuring `FrameSurfacePresenter.onFirstFrameRendered` fires ONLY
@@ -802,21 +830,12 @@ class FrameSurfacePresenter(
     private val previewTargetProvider: (() -> PreviewSnapshotTarget?)? = null,
     private val onScopedPreviewSnapshot: ((hostId: String, displayId: String, bitmap: Bitmap) -> Unit)? = null,
     private val onFirstFrameRendered: (() -> Unit)? = null,
-    private val onVideoFrameRendered: ((width: Int, height: Int, gopId: Int, frameId: Int, isKeyframe: Boolean) -> Unit)? = null
+    private val onVideoFrameRendered: ((width: Int, height: Int, gopStartNs: Long) -> Unit)? = null
 ) {
-    private data class InFlightFrameMeta(
-        val ptsUs: Long,
-        val gopId: Int,
-        val frameId: Int,
-        val isKeyframe: Boolean,
-        val renderEpoch: Long
-    )
-
     companion object {
         private const val PREVIEW_SNAPSHOT_INTERVAL_MS = 15_000L
         private const val PREVIEW_SNAPSHOT_MAX_WIDTH = 480
         internal const val SURFACE_DRAIN_TIMEOUT_MS = 500L
-        private const val MAX_IN_FLIGHT_META = 32
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -853,7 +872,7 @@ class FrameSurfacePresenter(
 
     private val pendingFrames = BoundedVideoFrameQueue(maxFrames = 8)
     private val availableInputIndices = ArrayDeque<Int>(8)
-    private val inFlightFrames = ArrayDeque<InFlightFrameMeta>(16)
+    private val codecOutputs = KotlinCodecOutputs()
 
     private val stillGuard = StillFrameGuard()
     private val firstFrameTracker = KotlinFirstFrameTracker()
@@ -928,17 +947,6 @@ class FrameSurfacePresenter(
                 }
             }
         }
-    }
-
-    private fun consumeInFlightMetaLocked(ptsUs: Long): InFlightFrameMeta? {
-        if (inFlightFrames.isEmpty()) return null
-        val exactIdx = inFlightFrames.indexOfFirst { it.ptsUs == ptsUs }
-        if (exactIdx >= 0) {
-            val found = inFlightFrames[exactIdx]
-            repeat(exactIdx + 1) { inFlightFrames.removeFirst() }
-            return found
-        }
-        return inFlightFrames.removeFirst()
     }
 
     fun detachSurface() {
@@ -1040,7 +1048,8 @@ class FrameSurfacePresenter(
         height: Int,
         codecId: Int,
         flags: Int,
-        payload: ByteArray
+        payload: ByteArray,
+        keyframeReceivedNs: Long
     ) {
         if (released.get()) return
         val submitEpoch = firstFrameTracker.currentEpoch
@@ -1085,9 +1094,8 @@ class FrameSurfacePresenter(
                     ptsUs = ptsUs,
                     isKeyframe = isKeyframe,
                     payload = payload,
-                    gopId = gopId,
-                    frameId = frameId,
-                    renderEpoch = submitEpoch
+                    renderEpoch = submitEpoch,
+                    keyframeReceivedNs = keyframeReceivedNs
                 )
             )
             if (enqueueResult == EnqueueResult.OVERFLOW_NEEDS_KEYFRAME) {
@@ -1128,6 +1136,7 @@ class FrameSurfacePresenter(
         payload: ByteArray
     ) {
         if (released.get()) return
+        val receivedNs = System.nanoTime()
         val originTarget = previewTargetProvider?.invoke()
         val submitEpoch = firstFrameTracker.currentEpoch
         try {
@@ -1197,7 +1206,7 @@ class FrameSurfacePresenter(
                     if (firstFrameTracker.tryMarkRendered(submitEpoch, outputActuallyRendered = true)) {
                         onFirstFrameRendered?.invoke()
                     }
-                    onVideoFrameRendered?.invoke(width, height, gopId, frameId, true)
+                    onVideoFrameRendered?.invoke(width, height, receivedNs)
                 }
             }
         } catch (_: RejectedExecutionException) {
@@ -1259,19 +1268,7 @@ class FrameSurfacePresenter(
                     buf.clear()
                     buf.put(frame.payload)
                     val mcFlags = if (frame.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                    mc.queueInputBuffer(inIdx, 0, frame.payload.size, frame.ptsUs, mcFlags)
-                    if (inFlightFrames.size >= MAX_IN_FLIGHT_META) {
-                        inFlightFrames.removeFirst()
-                    }
-                    inFlightFrames.addLast(
-                        InFlightFrameMeta(
-                            ptsUs = frame.ptsUs,
-                            gopId = frame.gopId,
-                            frameId = frame.frameId,
-                            isKeyframe = frame.isKeyframe,
-                            renderEpoch = frame.renderEpoch
-                        )
-                    )
+                    mc.queueInputBuffer(inIdx, 0, frame.payload.size, codecOutputs.register(frame), mcFlags)
                 } else {
                     mc.queueInputBuffer(inIdx, 0, 0, frame.ptsUs, 0)
                 }
@@ -1453,7 +1450,7 @@ class FrameSurfacePresenter(
                                             activeCodec.releaseOutputBuffer(index, false)
                                         }
                                         if (shouldRender) {
-                                            val meta = consumeInFlightMetaLocked(info.presentationTimeUs)
+                                            val meta = codecOutputs.take(info.presentationTimeUs)
                                             val cfg = configuredKey
                                             val w = cfg?.width ?: 0
                                             val h = cfg?.height ?: 0
@@ -1470,12 +1467,9 @@ class FrameSurfacePresenter(
                                                     }
                                                 }
                                                 onVideoFrameRendered?.let { cb ->
-                                                    val gop = meta?.gopId ?: -1
-                                                    val fid = meta?.frameId ?: -1
-                                                    val kf = meta?.isKeyframe ?: false
                                                     mainHandler.post {
                                                         if (!released.get() && firstFrameTracker.isEpochCurrent(renderedEpoch)) {
-                                                            cb(w, h, gop, fid, kf)
+                                                            cb(w, h, meta?.gopStartNs ?: 0L)
                                                         }
                                                     }
                                                 }
@@ -1594,7 +1588,7 @@ class FrameSurfacePresenter(
         availableInputIndices.clear()
         continuityGate.reset()
         playoutPacer.reset()
-        inFlightFrames.clear()
+        codecOutputs.clear()
         try {
             codec?.stop()
         } catch (_: Throwable) {

@@ -2679,6 +2679,37 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(upgraded?.desiredRefreshHzUpdate, 120)
     }
 
+    func testUnlockHandoffTimeoutIsBoundToWindowsConnectionAndRequest() {
+        let timeout = "control closed: QUIC read error: connection lost (timed out)"
+        for desktop: VelaDesktopStateKind in [.locked, .preLogon] {
+            var slot = VelaViewerHostSlotState(savedHost: VelaSavedHost(id: "w", name: "desktop", hostOs: "windows", lanIp: ""), connectionEpoch: 1)
+            slot.isConnected = true
+            slot.remoteDesktopState = desktop
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 1))
+            slot.recordUnlockSubmission(requestId: 9, now: 2)
+            slot.rejectUnlock(requestId: 8)
+            XCTAssertTrue(slot.shouldReconnectAfterDisconnect(timeout, now: 22))
+            XCTAssertTrue(slot.shouldReconnectAfterDisconnect("connection reset by peer", now: 30))
+            for reason in ["unauthorized", "401 pairing rejected", "cancelled", "locally closed"] {
+                XCTAssertFalse(slot.shouldReconnectAfterDisconnect(reason, now: 22))
+            }
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 32.1))
+            slot.rejectUnlock(requestId: 9)
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 23))
+            slot.recordUnlockSubmission(requestId: 10, now: 24)
+            slot.connectionEpoch += 1
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 25))
+            slot.hostOs = "macos"
+            slot.recordUnlockSubmission(requestId: 11, now: 26)
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 27))
+            slot.hostOs = "windows"
+            slot.remoteDesktopState = .interactive
+            slot.recordUnlockSubmission(requestId: 12, now: 28)
+            XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 29))
+            XCTAssertTrue(slot.shouldReconnectAfterDisconnect("closed by peer: session handoff (code 0)", now: 50))
+        }
+    }
+
     func testSessionPoolAutoReconnectOnCleanPeerShutdown() {
         // 1. Only already-connected sessions closed cleanly with `server shutdown (code 0)` qualify.
         XCTAssertTrue(

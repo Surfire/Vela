@@ -928,6 +928,84 @@ check("System health card renders service/USB states, clears stale QR, and wires
   assert.equal(btnAdbGuide.hidden, true);
 });
 
+check("Unavailable background service explains why pairing is blocked and routes repair", () => {
+  const cases = [
+    ["upgrade-required", "build_mismatch", "en", /Upgrade Required/, /builds do not match/],
+    ["upgrade-required", "version_mismatch", "en", /Upgrade Required/, /versions do not match/],
+    ["upgrade-required", "heartbeat_legacy_schema", "en", /Upgrade Required/, /older status format/],
+    ["session-mismatch", "service_instance_mismatch", "en", /Session Mismatch/, /current Windows session/],
+    ["stopped", "service_stopped", "zh-Hans", /服务已停止/, /后台服务停止/],
+    ["stopped", "service_paused", "zh-Hans", /服务已暂停/, /后台服务暂停/],
+    ["access-denied", "scm_access_denied", "en", /Access Denied/, /Permission to check the background service/],
+  ];
+
+  for (const [state, reason, language, title, hint] of cases) {
+    const ui = createUiHarness();
+    ui.emitFromHost(makeSnapshot({
+      config: { language },
+      pairing_json: '{"host":"PC"}',
+      health: { service: { state: "service-ready", reason: "ready", identity_trusted: true } },
+    }));
+
+    ui.emitFromHost(makeSnapshot({
+      config: { language },
+      pairing_token: null,
+      qr_svg: "",
+      pairing_json: "",
+      can_copy_pairing: false,
+      health: { service: { state, reason, identity_trusted: false } },
+    }));
+    assert.match(ui.byId.get("hero-peer-title").textContent, title, reason);
+    assert.match(ui.byId.get("hero-control-sentence").textContent, hint, reason);
+    assert.equal(ui.byId.get("qr-pairing-disclosure").hidden, true, reason);
+    assert.equal(ui.byId.get("qr-container").innerHTML, "", reason);
+    assert.equal(ui.byId.get("btn-copy-qr").disabled, true, reason);
+
+    const repair = ui.byId.get("btn-repair-service");
+    assert.equal(repair.hidden, false, reason);
+    assert.match(repair.textContent, language === "en" ? /Repair Background Service/ : /修复后台服务/);
+    ui.clearPosted();
+    repair.click();
+    assert.deepEqual(ui.postedMessages, [{ type: "repair_service" }]);
+    assert.equal(ui.byId.get("qr-pairing-disclosure").hidden, true, "requesting repair cannot restore pairing");
+    assert.match(ui.byId.get("hero-peer-title").textContent, title);
+
+    ui.emitFromHost(makeSnapshot({
+      config: { language },
+      pairing_json: '{"host":"PC"}',
+      health: { service: { state: "service-ready", reason: "ready", identity_trusted: true } },
+    }));
+    assert.equal(repair.hidden, true);
+    assert.equal(ui.byId.get("qr-pairing-disclosure").hidden, false);
+    assert.equal(ui.byId.get("btn-copy-qr").disabled, false);
+  }
+});
+
+check("Repair action is hidden while the service is stopping and for a standalone host", () => {
+  const ui = createUiHarness();
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "en" },
+    pairing_token: null,
+    qr_svg: "",
+    pairing_json: "",
+    can_copy_pairing: false,
+    health: { service: { state: "stopped", reason: "service_stopping", identity_trusted: false } },
+  }));
+  assert.match(ui.byId.get("hero-peer-title").textContent, /Stopping/);
+  const repair = ui.byId.get("btn-repair-service");
+  assert.equal(repair.hidden, true);
+  assert.equal(ui.byId.get("qr-pairing-disclosure").hidden, true);
+
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "en" },
+    pairing_json: '{"host":"PC"}',
+    health: { service: { state: "desktop-mode", reason: "desktop_host_running", identity_trusted: true } },
+  }));
+  assert.equal(repair.hidden, true);
+  assert.equal(ui.byId.get("qr-pairing-disclosure").hidden, false);
+  assert.equal(ui.byId.get("btn-copy-qr").disabled, false);
+});
+
 // 6c. Weak-network real-time telemetry never fabricates `1 ms` RTT and clears cleanly on disconnect.
 check("Weak-network telemetry renders honest em-dash placeholders and live metrics", () => {
   const ui = createUiHarness();
