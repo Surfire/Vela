@@ -2818,6 +2818,93 @@ final class VelaDesktopClientTests: XCTestCase {
         }
     }
 
+    func testUnlockFormResetsAfterLockedReconnectWithoutAResponse() throws {
+        let pool = VelaViewerSessionPool()
+        let host = VelaSavedHost(id: "windows", name: "Desktop", hostOs: "windows", lanIp: "")
+        let opened = pool.openSlot(for: host)
+        markViewerConnectedOnLockScreen(pool, id: host.id, epoch: opened.connectionEpoch, state: .locked)
+        var form = VelaViewerUnlockFormState()
+        form.synchronize(activeSlot: pool.activeSlot, suggestedUsername: "first-user")
+        form.password = "first-password"
+        form.recordQueuedSubmission(1)
+        XCTAssertTrue(form.isSubmitting)
+        XCTAssertTrue(form.password.isEmpty)
+
+        _ = pool.beginAutoReconnect(forEpoch: opened.connectionEpoch)
+        form.synchronize(activeSlot: pool.activeSlot)
+        XCTAssertFalse(form.isSubmitting)
+        XCTAssertTrue(form.username.isEmpty)
+        XCTAssertNil(form.statusMessage)
+        let retry = try XCTUnwrap(pool.beginScheduledReconnectDial(host.id, statusMessage: "正在重连"))
+        XCTAssertFalse(form.canSubmit(to: retry.slot))
+        markViewerConnectedOnLockScreen(pool, id: host.id, epoch: retry.connectionEpoch, state: .preLogon)
+        form.synchronize(activeSlot: pool.activeSlot, suggestedUsername: "new-user")
+        XCTAssertEqual(form.username, "new-user")
+        XCTAssertTrue(form.canSubmit(to: try XCTUnwrap(pool.activeSlot)))
+
+        form.recordQueuedSubmission(2)
+        form.receiveResponse(
+            slotId: host.id, epoch: opened.connectionEpoch, requestId: 2,
+            accepted: true, errorCode: nil, message: "stale"
+        )
+        XCTAssertTrue(form.isSubmitting)
+        XCTAssertNotEqual(form.statusMessage, "stale")
+    }
+
+    func testUnlockFormSwitchesBetweenLockedHostsAndIgnoresSupersededResponse() throws {
+        let pool = VelaViewerSessionPool()
+        let first = pool.openSlot(for: VelaSavedHost(id: "a", name: "A", hostOs: "windows", lanIp: ""))
+        markViewerConnectedOnLockScreen(pool, id: "a", epoch: first.connectionEpoch, state: .locked)
+        var form = VelaViewerUnlockFormState()
+        form.synchronize(activeSlot: pool.activeSlot)
+        form.username = "custom-a"
+        form.recordQueuedSubmission(1)
+        form.password = "draft-a"
+
+        let second = pool.openSlot(for: VelaSavedHost(id: "b", name: "B", hostOs: "windows", lanIp: ""))
+        markViewerConnectedOnLockScreen(pool, id: "b", epoch: second.connectionEpoch, state: .locked)
+        form.synchronize(activeSlot: pool.activeSlot, suggestedUsername: "suggested-b")
+        XCTAssertEqual(form.username, "suggested-b")
+        XCTAssertTrue(form.password.isEmpty)
+        XCTAssertFalse(form.isSubmitting)
+
+        XCTAssertTrue(pool.switchToSlot("a").switched)
+        let active = try XCTUnwrap(pool.activeSlot)
+        XCTAssertEqual(active.connectionEpoch, first.connectionEpoch)
+        form.synchronize(activeSlot: active, suggestedUsername: "suggested-a")
+        XCTAssertEqual(form.username, "suggested-a")
+        XCTAssertTrue(form.canSubmit(to: active))
+        form.recordQueuedSubmission(2)
+        form.password = "next-draft"
+        form.receiveResponse(
+            slotId: "a", epoch: first.connectionEpoch, requestId: 1,
+            accepted: true, errorCode: nil, message: "stale"
+        )
+        XCTAssertTrue(form.isSubmitting)
+        XCTAssertEqual(form.password, "next-draft")
+
+        form.receiveResponse(
+            slotId: "a", epoch: first.connectionEpoch, requestId: 2,
+            accepted: false, errorCode: "AUTH_FAILED", message: ""
+        )
+        XCTAssertFalse(form.isSubmitting)
+        XCTAssertEqual(form.password, "next-draft")
+        XCTAssertTrue(form.statusIsError)
+    }
+
+    private func markViewerConnectedOnLockScreen(
+        _ pool: VelaViewerSessionPool, id: String, epoch: UInt64, state: VelaDesktopStateKind
+    ) {
+        XCTAssertNotNil(pool.markSlotHelloAcked(
+            epoch: epoch, hostName: id, displayWidth: 640, displayHeight: 480,
+            scale: 1, codecLabel: "HEVC", screenMaxHz: 60
+        ))
+        pool.updateSlot(id) {
+            $0.remoteScreenLocked = true
+            $0.remoteDesktopState = state
+        }
+    }
+
     func testSessionPoolAutoReconnectOnCleanPeerShutdown() {
         // 1. Only already-connected sessions closed cleanly with `server shutdown (code 0)` qualify.
         XCTAssertTrue(
