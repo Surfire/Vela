@@ -63,6 +63,7 @@ jobs:
           python3 -B -m py_compile scripts/*.py benchmarks/vela-bench/*.py
           python3 -B scripts/check-ci-scope.py --self-test
           python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+          ruby scripts/test-workflow-policy.rb
           python3 -B -m unittest discover -s benchmarks/vela-bench -p 'test_*.py' -v
           python3 -B scripts/publish-update-feed.py --self-test
           python3 -B scripts/render-release-notes.py --self-test

@@ -37,4 +37,5 @@ Run the local workflow permissions and release policy checks before opening a PR
 
 ```sh
 python3 -B -m unittest scripts/test_release_workflow.py -v
+ruby scripts/test-workflow-policy.rb
 ```
