@@ -831,9 +831,30 @@ impl FrameReassembler {
             let elapsed_quiet = quiet_elapsed >= base_nack_grace;
             let quiet_past_reorder_and_pacing =
                 quiet_elapsed >= frame_nack_grace.max(reorder_grace);
-            let frame_aged_past_grace =
-                now.saturating_duration_since(frame.first_shard_at) >= base_nack_grace;
+            let age = now.saturating_duration_since(frame.first_shard_at);
+            let frame_aged_past_grace = age >= base_nack_grace;
             let newer_frame_seen = highest_seen.is_some_and(|highest| highest > (gop_id, frame_id));
+            // The two NACK attempts are shared across blocks. While the frame is
+            // still being paced, batch interior holes with later losses.
+            if frame.block_count > 1
+                && frame.nack_attempts == 0
+                && !newer_frame_seen
+                && !elapsed_quiet
+            {
+                // Wait at most one-way propagation, reserving the initial RTT,
+                // retry interval and jitter margin before the oldest shard expires.
+                let batch_until = super::nack::ShardRingBuffer::retention_for_rtt(rtt)
+                    .saturating_sub(rtt + repeat_interval + base_nack_grace)
+                    .min(rtt / 2);
+                if age < batch_until
+                    && !frame
+                        .blocks
+                        .iter()
+                        .all(|b| b.as_ref().is_some_and(|b| b.completed || b.saw_tail_shard))
+                {
+                    continue;
+                }
+            }
             let mut emitted_for_frame = false;
 
             for (block_idx, block_opt) in frame.blocks.iter().enumerate() {
@@ -1703,6 +1724,67 @@ mod tests {
             .expect("retry NACK after 1.1*RTT");
         assert_eq!(fb2.nack_entries.len(), 1);
         assert_eq!(fb2.nack_entries[0].missing_bitmap.count_ones(), 1);
+    }
+
+    #[test]
+    fn paced_idr_recovers_late_loss_even_if_its_first_retransmission_is_lost() {
+        // Cold RTC handoff at 240ms RTT, before feedback has enabled FEC.
+        let start = Instant::now();
+        let rtt = Duration::from_millis(240);
+        let mut rx = FrameReassembler::new();
+        let mut ring = ShardRingBuffer::new(DEFAULT_NACK_RING_MAX_BYTES);
+        let hdr = make_video_header(5, 0, true, false);
+        let payload = make_payload(120_000, 0x5a);
+        let shards = shard_frame_with_fec(&hdr, &payload, 0.0).unwrap();
+        let late = &shards[shards.len() - 6].header;
+        let late_key = (late.block_idx, late.shard_idx);
+        let mut arrivals = VecDeque::new();
+        let mut seq = 1;
+        // ~25 Mbps pacing: the second erasure only becomes visible after
+        // the first interior gap becomes eligible for a NACK.
+        for (idx, mut shard) in shards.into_iter().enumerate() {
+            let delay = Duration::from_micros(idx as u64 * 340);
+            shard.header.transport_seq = seq;
+            seq += 1;
+            shard.header.send_ts_us = delay.as_micros() as u32;
+            ring.record_sent(shard.clone(), start + delay);
+            if idx != 5 && (shard.header.block_idx, shard.header.shard_idx) != late_key {
+                arrivals.push_back((start + delay + rtt / 2, shard));
+            }
+        }
+        let mut lost_retry = false;
+        let mut retransmits = 0;
+        for ms in 120..1_000 {
+            let now = start + Duration::from_millis(ms);
+            while arrivals.front().is_some_and(|(at, _)| *at <= now) {
+                let (_, shard) = arrivals.pop_front().unwrap();
+                if let Some(frame) = rx
+                    .on_shard(shard.header, shard.payload, now, ms as u32 * 1000)
+                    .unwrap()
+                {
+                    assert!(lost_retry);
+                    assert_eq!(retransmits, 3, "only the lost retransmit needs a retry");
+                    assert_eq!(frame.payload.as_ref(), payload.as_slice());
+                    return;
+                }
+            }
+            if let Some(fb) = rx.poll_feedback(now, rtt) {
+                for mut shard in ring.handle_nack_entries(&fb.nack_entries, now + rtt / 2, rtt) {
+                    let key = (shard.header.block_idx, shard.header.shard_idx);
+                    retransmits += 1;
+                    if key == late_key && !lost_retry {
+                        lost_retry = true;
+                        continue;
+                    }
+                    shard.header.transport_seq = seq;
+                    seq += 1;
+                    shard.header.flags |= RTC_SHARD_FLAG_RETRANSMIT;
+                    shard.header.send_ts_us = (ms as u32 + 120) * 1000;
+                    arrivals.push_back((now + rtt, shard));
+                }
+            }
+        }
+        panic!("lost the entire GOP anchor: {:?}", rx.stats());
     }
 
     #[test]
