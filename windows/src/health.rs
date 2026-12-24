@@ -183,6 +183,20 @@ pub struct ServiceHealthSnapshot {
 }
 
 impl ServiceHealthSnapshot {
+    pub fn can_repair(&self) -> bool {
+        !self.identity_trusted
+            && match self.state {
+                ServiceHealthState::Stopped => matches!(
+                    self.reason,
+                    ServiceHealthReason::ServiceStopped | ServiceHealthReason::ServicePaused
+                ),
+                ServiceHealthState::AccessDenied
+                | ServiceHealthState::UpgradeRequired
+                | ServiceHealthState::SessionMismatch => true,
+                _ => false,
+            }
+    }
+
     pub fn is_service_ready(&self) -> bool {
         self.state == ServiceHealthState::ServiceReady
     }
@@ -958,6 +972,7 @@ mod tests {
 
     fn valid_service_state(now: u64) -> ServiceRuntimeState {
         ServiceRuntimeState {
+            edition: crate::config::SERVICE_EDITION.into(),
             schema_version: SERVICE_STATE_SCHEMA_VERSION,
             app_version: "0.8.0".into(),
             app_build: "38".into(),
@@ -1013,6 +1028,31 @@ mod tests {
             service_state: Some(valid_service_state(now)),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn repair_is_unavailable_during_transitions_or_while_ready() {
+        use ScmServiceStatus::*;
+        let mut ev = base_companion_evidence(12_000);
+        for (status, allowed) in [
+            (Running, false),
+            (StartPending, false),
+            (StopPending, false),
+            (Stopped, true),
+            (Paused, true),
+            (AccessDenied, true),
+            (NotInstalled, false),
+        ] {
+            ev.scm_status = status;
+            assert_eq!(
+                evaluate_service_health(&ev).can_repair(),
+                allowed,
+                "{status:?}"
+            );
+        }
+        ev.scm_status = Running;
+        ev.desktop_build = "1".into();
+        assert!(evaluate_service_health(&ev).can_repair());
     }
 
     #[test]

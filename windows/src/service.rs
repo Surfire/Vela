@@ -2510,6 +2510,7 @@ mod windows_impl {
 
         let write_marker = |active_session_id: Option<u32>, agent_pid: Option<u32>| {
             let marker = config::ServiceInstanceMarker {
+                edition: crate::config::SERVICE_EDITION.into(),
                 service_instance_id: service_instance_id.clone(),
                 service_version: service_version.clone(),
                 service_build: service_build.clone(),
