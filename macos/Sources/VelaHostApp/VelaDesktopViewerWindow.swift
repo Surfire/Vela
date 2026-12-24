@@ -97,11 +97,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @Published var remoteCanCaptureSecureDesktop: Bool = false
     @Published var remoteCanSendSas: Bool = false
     @Published var remoteDesktopName: String = ""
-    @Published var unlockUsernameInput: String = ""
-    @Published var unlockPasswordInput: String = ""
-    @Published var isSubmittingUnlock: Bool = false
-    @Published var unlockStatusMessage: String?
-    @Published var unlockStatusIsError: Bool = false
+    @Published var unlockForm = VelaViewerUnlockFormState()
     @Published var activeColorPrimaries: String?
     @Published var activeColorTransfer: String?
 
@@ -677,6 +673,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             slot.lastRequestedTarget = initialTarget
             slot.lastAppliedRefreshHz = targetHz
             slot.didAutoCorrectDpiForSession = false
+            slot.remoteSuggestedUsername = ""
         }
 
         // Route hot-path media frames strictly through both connection epoch and mutable `SlotRouteHandle`
@@ -844,35 +841,30 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     /// Submits `UnlockSessionRequest (64)` over mTLS 1.3 QUIC Stream 0 for both Windows and macOS hosts.
-    /// NEVER logs `unlockPasswordInput`.
+    /// Never logs the form password.
     func submitRemoteUnlock() {
-        guard let slotId = activeHostId, let bridge = bridges[slotId], !isSubmittingUnlock else { return }
-        let password = unlockPasswordInput
+        guard let slot = sessionPool.activeSlot, unlockForm.canSubmit(to: slot),
+              let bridge = bridges[slot.id] else { return }
+        let password = unlockForm.password
         guard !password.isEmpty else {
-            unlockStatusIsError = true
-            unlockStatusMessage = "请输入解锁密码"
+            unlockForm.setStatus("请输入解锁密码", isError: true)
             return
         }
-        let username = unlockUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? remoteLockSuggestedUsername
-            : unlockUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let username = unlockForm.username.trimmingCharacters(in: .whitespacesAndNewlines)
         let reqId = nextUnlockRequestId
         nextUnlockRequestId &+= 1
         guard let payload = ProtocolCodec.unlockSessionRequestJSON(
             requestId: reqId,
-            username: username,
+            username: username.isEmpty ? remoteLockSuggestedUsername : username,
             secret: password,
             autoSubmit: true
         ) else { return }
         guard bridge.sendControlJSON(payload) else {
-            unlockStatusIsError = true
-            unlockStatusMessage = "连接已断开，解锁请求未发送"
+            unlockForm.setStatus("连接已断开，解锁请求未发送", isError: true)
             return
         }
-        sessionPool.updateSlot(slotId) { $0.recordUnlockSubmission(requestId: reqId) }
-        isSubmittingUnlock = true
-        unlockStatusIsError = false
-        unlockStatusMessage = "正在发送解锁请求…"
+        sessionPool.updateSlot(slot.id) { $0.recordUnlockSubmission(requestId: reqId) }
+        unlockForm.recordQueuedSubmission(reqId)
     }
 
     /// Sends Windows Secure Attention Sequence (`Ctrl + Alt + ForwardDelete (117)`) to trigger `SendSAS`.
@@ -885,8 +877,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         if let up = ProtocolCodec.keyInput(macKeycode: 117, modifiers: mods, down: false) {
             _ = bridge.sendControlJSON(up)
         }
-        unlockStatusIsError = false
-        unlockStatusMessage = "已发送 Ctrl+Alt+Del"
+        unlockForm.setStatus("已发送 Ctrl+Alt+Del")
     }
 
     private func sendReleasedInput(_ release: VelaViewerReleasedInput, toSlotId slotId: String) {
@@ -1132,19 +1123,13 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             remoteDesktopName = active.remoteDesktopName
             let lockInfo = slotScreenLockInfo[active.id]
             remoteScreenSharingAvailable = lockInfo?.screenSharingAvailable ?? active.remoteCanCaptureSecureDesktop
-            let suggestedUser = !active.remoteSuggestedUsername.isEmpty
-                ? active.remoteSuggestedUsername
-                : (lockInfo?.suggestedUsername ?? "")
+            let connectionHint = lockInfo?.suggestedUsername ?? ""
+            let lastSuggestedUser = active.remoteSuggestedUsername.isEmpty ? connectionHint : active.remoteSuggestedUsername
+            let suggestedUser = active.isConnected ? lastSuggestedUser : ""
             remoteLockSuggestedUsername = suggestedUser
-            if unlockUsernameInput.isEmpty && !suggestedUser.isEmpty {
-                unlockUsernameInput = suggestedUser
-            }
-            if active.remoteDesktopState == .interactive && !active.remoteScreenLocked {
-                unlockPasswordInput = ""
-                isSubmittingUnlock = false
-                unlockStatusMessage = nil
-                unlockStatusIsError = false
-            }
+            var scopedForm = unlockForm
+            scopedForm.synchronize(activeSlot: active, suggestedUsername: suggestedUser)
+            if scopedForm != unlockForm { unlockForm = scopedForm }
             let colorInfo = slotColorMetadata[active.id]
             activeColorPrimaries = colorInfo?.primaries
             activeColorTransfer = colorInfo?.transfer
@@ -1181,11 +1166,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             remoteCanCaptureSecureDesktop = false
             remoteCanSendSas = false
             remoteDesktopName = ""
-            unlockUsernameInput = ""
-            unlockPasswordInput = ""
-            isSubmittingUnlock = false
-            unlockStatusMessage = nil
-            unlockStatusIsError = false
+            unlockForm = VelaViewerUnlockFormState()
             activeColorPrimaries = nil
             activeColorTransfer = nil
             activeHostDisplays = []
@@ -1892,23 +1873,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 sessionPool.updateSlot(initialSlotId) { $0.rejectUnlock(requestId: requestId) }
             }
             if isActive {
-                isSubmittingUnlock = false
-                if accepted {
-                    unlockPasswordInput = ""
-                    unlockStatusIsError = false
-                    unlockStatusMessage = message.isEmpty ? "已提交解锁请求，正在恢复桌面…" : message
-                } else {
-                    unlockStatusIsError = true
-                    if errorCode == "SCREEN_SHARING_DISABLED" {
-                        unlockStatusMessage = message.isEmpty
-                            ? "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」"
-                            : message
-                    } else if errorCode == "AUTH_FAILED" {
-                        unlockStatusMessage = "用户名或密码不正确，请重试"
-                    } else {
-                        unlockStatusMessage = message.isEmpty ? "远程解锁失败（\(errorCode ?? "UNKNOWN")）" : message
-                    }
-                }
+                unlockForm.receiveResponse(
+                    slotId: initialSlotId, epoch: epoch, requestId: requestId,
+                    accepted: accepted, errorCode: errorCode, message: message
+                )
             }
 
         case .displayGeometryV2, .protocolExtensionCapabilities:
@@ -3149,7 +3117,7 @@ struct VelaDesktopViewerView: View {
                                         .font(.system(size: 11.5, weight: .semibold))
                                         .foregroundStyle(.white.opacity(0.95))
                                     if unlockState.showUsernameField {
-                                        TextField("用户名", text: $model.unlockUsernameInput)
+                                        TextField("用户名", text: $model.unlockForm.username)
                                             .textFieldStyle(.plain)
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(.white)
@@ -3158,7 +3126,7 @@ struct VelaDesktopViewerView: View {
                                             .frame(width: 110)
                                             .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     }
-                                    SecureField("输入密码解锁", text: $model.unlockPasswordInput)
+                                    SecureField("输入密码解锁", text: $model.unlockForm.password)
                                         .textFieldStyle(.plain)
                                         .font(.system(size: 11.5))
                                         .foregroundStyle(.white)
@@ -3172,7 +3140,7 @@ struct VelaDesktopViewerView: View {
                                     Button {
                                         model.submitRemoteUnlock()
                                     } label: {
-                                        if model.isSubmittingUnlock {
+                                        if model.unlockForm.isSubmitting {
                                             ProgressView()
                                                 .controlSize(.small)
                                                 .frame(width: 36, height: 16)
@@ -3186,7 +3154,7 @@ struct VelaDesktopViewerView: View {
                                         }
                                     }
                                     .buttonStyle(.plain)
-                                    .disabled(model.isSubmittingUnlock)
+                                    .disabled(model.unlockForm.isSubmitting)
                                     if unlockState.showCtrlAltDelButton {
                                         Button("Ctrl+Alt+Del") {
                                             model.sendRemoteCtrlAltDel()
@@ -3199,10 +3167,10 @@ struct VelaDesktopViewerView: View {
                                         .background(Color.white.opacity(0.14), in: Capsule())
                                     }
                                 }
-                                if let status = model.unlockStatusMessage, !status.isEmpty {
+                                if let status = model.unlockForm.statusMessage, !status.isEmpty {
                                     Text(status)
                                         .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(model.unlockStatusIsError ? palette.amber : .white.opacity(0.82))
+                                        .foregroundStyle(model.unlockForm.statusIsError ? palette.amber : .white.opacity(0.82))
                                 }
                             }
                             .padding(.horizontal, 14)
