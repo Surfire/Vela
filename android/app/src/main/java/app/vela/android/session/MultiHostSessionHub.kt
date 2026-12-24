@@ -259,6 +259,42 @@ class HostSessionSlot<S : Any>(
     val isConnected: Boolean
         get() = helloAcked && (status == HostSlotStatus.ACTIVE || status == HostSlotStatus.WARM_STANDBY)
 
+    // Keep only timing and connection identity. Never retain the unlock credentials.
+    private var unlockSentAtMs: Long? = null
+    private var unlockGeneration: Int = 0
+
+    fun onUnlockSubmission(sent: Boolean, nowMs: Long) {
+        val locked = when (desktopStateV2?.state) {
+            DesktopStateKind.PRE_LOGON, DesktopStateKind.LOCKED -> true
+            null -> remoteLocked
+            else -> false
+        }
+        unlockSentAtMs = if (sent && locked && WindowsLockUnlockPolicy.isWindowsHost(spec.hostOs)) {
+            nowMs
+        } else null
+        unlockGeneration = connectGeneration
+    }
+
+    fun clearUnlockHandoff() {
+        unlockSentAtMs = null
+    }
+
+    fun consumeDisconnectKind(reason: String, nowMs: Long): SessionDisconnectClassifier.DisconnectReasonKind {
+        val sentAt = unlockSentAtMs
+        clearUnlockHandoff()
+        val kind = SessionDisconnectClassifier.classify(reason)
+        if (kind == SessionDisconnectClassifier.DisconnectReasonKind.AUTH_REJECTED) return kind
+        if (intentionalDisconnect || !helloAcked || status != HostSlotStatus.ACTIVE) {
+            return SessionDisconnectClassifier.DisconnectReasonKind.STANDARD
+        }
+        // An old Windows agent may exit before sending its close reason. The usual 20s
+        // QUIC idle timeout must still fall inside this one-shot window.
+        if (sentAt != null && unlockGeneration == connectGeneration && nowMs - sentAt in 0L..30_000L &&
+            reason != "closed" && reason != "peer disconnected"
+        ) return SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF
+        return kind
+    }
+
     val canAttachSurface: Boolean
         get() = isTransportConnected && (status == HostSlotStatus.ACTIVE || status == HostSlotStatus.HANDSHAKING)
 
@@ -1485,6 +1521,7 @@ class MultiHostSessionHub<S : Any>(
             hadSurface = slot.hasAnySurfaceAttached
             slot.surfaceAttachedGeneration = null
             wasConnected = slot.isConnected
+            slot.clearUnlockHandoff()
             if (wasConnected) {
                 slot.status = HostSlotStatus.WARM_STANDBY
                 shouldPauseVideo = slot.supportsV06Controls
