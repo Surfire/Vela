@@ -278,6 +278,8 @@ pub enum TransportError {
     AllEndpointsFailed(String),
     #[error("connection closed")]
     Closed,
+    #[error("closed by peer: {0} (code 0)")]
+    PeerShutdown(String),
 }
 
 fn close_p2p_endpoint(p2p_ep: &iroh::Endpoint, runtime: Option<&tokio::runtime::Handle>) {
@@ -2334,8 +2336,20 @@ impl VelaServer {
         }
     }
 
-    pub fn close(&self) {
+    /// The first QUIC close wins. Close the live sessions (including iroh) before
+    /// waking the accept loop or letting session destructors send a generic "bye".
+    fn begin_close(&self, reason: &[u8]) {
         self.closed.store(true, Ordering::SeqCst);
+        let active = std::mem::take(
+            &mut *self
+                .active_connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for entry in active {
+            entry.conn.close_with_code(0, reason);
+        }
+        self.endpoint.close(0u32.into(), reason);
         self.shutdown.notify_waiters();
         if let Some(pipeline) = self
             .accept_pipeline
@@ -2345,14 +2359,25 @@ impl VelaServer {
         {
             pipeline.pump_task.abort();
         }
+    }
+
+    /// Keep the runtime and USB relay alive long enough to forward CONNECTION_CLOSE.
+    /// This window is bounded and does not imply acknowledgement by the peer.
+    pub async fn close_gracefully(&self, reason: &[u8]) {
+        self.begin_close(reason);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        self.close_bridges();
+    }
+
+    pub fn close(&self) {
+        self.begin_close(b"server shutdown");
+        self.close_bridges();
+    }
+
+    fn close_bridges(&self) {
         if let Some(bridge) = &self.usb_bridge {
             bridge.close();
         }
-        self.active_connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.endpoint.close(0u32.into(), b"server shutdown");
         if let Some(p2p_ep) = &self.p2p_endpoint {
             close_p2p_endpoint(p2p_ep, self.p2p_runtime.as_ref());
         }
@@ -4898,6 +4923,10 @@ impl VelaSession {
                         return Err(TransportError::Unauthorized(format!(
                             "host rejected connection (401: {reason})"
                         )));
+                    }
+                    if code == 0 && matches!(reason.as_str(), "session handoff" | "server shutdown")
+                    {
+                        return Err(TransportError::PeerShutdown(reason));
                     }
                     if code != 0 {
                         return Err(TransportError::Tls(format!(

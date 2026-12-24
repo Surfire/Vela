@@ -750,7 +750,7 @@ object SessionDisconnectClassifier {
     fun isSessionHandoff(reason: String): Boolean {
         val lower = reason.lowercase(java.util.Locale.US)
         return lower.contains("session handoff") ||
-            lower.contains("server shutdown (code 0)") ||
+            lower.contains("server shutdown") ||
             lower.contains("session_handoff")
     }
 

@@ -110,6 +110,56 @@ class MultiHostSessionHubTest {
     }
 
     @Test
+    fun windowsUnlockTimeoutIsAOneShotHandoffOnlyOnTheSendingConnection() {
+        val (hub, _) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "PC", "windows"), makeActive = true)!!
+        hub.onSlotConnected("win", "direct", "connected", currentSurface = null)
+        hub.onSlotHelloAcked("win")
+        val timeout = "control closed: QUIC read error: connection lost (timed out)"
+        val standard = SessionDisconnectClassifier.DisconnectReasonKind.STANDARD
+        val handoff = SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF
+        for (state in listOf(DesktopStateKind.PRE_LOGON, DesktopStateKind.LOCKED)) {
+            slot.desktopStateV2 = DesktopStateV2Payload(state = state)
+            slot.onUnlockSubmission(true, 100L)
+            slot.desktopStateV2 = DesktopStateV2Payload(state = DesktopStateKind.TRANSITIONING)
+            assertEquals(handoff, slot.consumeDisconnectKind(timeout, 20_100L))
+            assertEquals(standard, slot.consumeDisconnectKind(timeout, 20_101L))
+        }
+        slot.onUnlockSubmission(true, 100L)
+        assertEquals(standard, slot.consumeDisconnectKind(timeout, 101L))
+        slot.desktopStateV2 = DesktopStateV2Payload(state = DesktopStateKind.LOCKED)
+        slot.onUnlockSubmission(true, 100L)
+        assertEquals(standard, slot.consumeDisconnectKind("closed", 101L))
+        slot.onUnlockSubmission(true, 100L)
+        slot.clearUnlockHandoff() // Explicit unlock rejection.
+        assertEquals(standard, slot.consumeDisconnectKind(timeout, 101L))
+        slot.onUnlockSubmission(false, 100L)
+        assertEquals(standard, slot.consumeDisconnectKind(timeout, 101L))
+        slot.onUnlockSubmission(true, 100L)
+        assertEquals(standard, slot.consumeDisconnectKind(timeout, 30_101L))
+        slot.onUnlockSubmission(true, 100L)
+        assertEquals(SessionDisconnectClassifier.DisconnectReasonKind.AUTH_REJECTED,
+            slot.consumeDisconnectKind("401 unauthorized", 101L))
+        slot.onUnlockSubmission(true, 100L)
+        slot.connectGeneration++
+        assertEquals(standard, slot.consumeDisconnectKind(timeout, 101L))
+        slot.onUnlockSubmission(true, 100L)
+        slot.intentionalDisconnect = true
+        assertEquals(standard, slot.consumeDisconnectKind(timeout, 101L))
+        slot.intentionalDisconnect = false
+        slot.onUnlockSubmission(true, 100L)
+        val mac = hub.openOrGetSlot(HostSessionSpec("mac", "Mac", "macos"), makeActive = true)!!
+        hub.onSlotConnected("mac", "direct", "connected", currentSurface = null)
+        hub.onSlotHelloAcked("mac")
+        mac.desktopStateV2 = DesktopStateV2Payload(state = DesktopStateKind.LOCKED)
+        mac.onUnlockSubmission(true, 100L)
+        assertEquals(standard, mac.consumeDisconnectKind(timeout, 101L))
+        hub.switchToHost("win", currentSurface = null)
+        assertEquals(standard, slot.consumeDisconnectKind(timeout, 101L))
+        assertEquals(handoff, slot.consumeDisconnectKind("session handoff", 102L))
+    }
+
+    @Test
     fun enforcesMaxFourConcurrentHostsAndSingleActiveSurfaceOwnership() {
         val (hub, transports) = createHub()
         val surface = "surface-main"
