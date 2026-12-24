@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 use vela_protocol::ControlMessage;
-use vela_transport::{TransportError, VelaSession};
+use vela_transport::{HostAuthManager, TransportError, VelaSession, tls::FileUploadPermit};
 
 /// Maximum incoming file transfer size accepted automatically (512 MiB).
 pub const MAX_INCOMING_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -21,10 +21,22 @@ pub struct PendingFileOffer {
     pub expected_sha256: String,
 }
 
+struct AcceptedOffer {
+    file: PendingFileOffer,
+    permit: Option<FileUploadPermit>,
+}
+
+impl AcceptedOffer {
+    fn valid(&self) -> bool {
+        self.permit.as_ref().is_none_or(FileUploadPermit::is_valid)
+    }
+}
+
 /// Thread-safe registry correlating accepted `FileOffer` metadata with incoming QUIC bi-streams.
 #[derive(Clone, Default)]
 pub struct PendingFileOfferRegistry {
-    inner: Arc<Mutex<HashMap<u64, PendingFileOffer>>>,
+    inner: Arc<Mutex<HashMap<u64, AcceptedOffer>>>,
+    peer: Option<(Arc<HostAuthManager>, String)>,
 }
 
 impl PendingFileOfferRegistry {
@@ -32,15 +44,37 @@ impl PendingFileOfferRegistry {
         Self::default()
     }
 
+    pub fn for_host_peer(auth: Option<Arc<HostAuthManager>>, id: Option<&str>) -> Self {
+        Self {
+            peer: auth.zip(id.map(str::to_owned)),
+            ..Self::default()
+        }
+    }
+
     /// Never replace an accepted offer, even when two files share a name or the peer reuses an ID.
     pub fn register(&self, transfer_id: u64, offer: PendingFileOffer) -> bool {
+        let permit = if let Some((auth, peer)) = &self.peer {
+            let Some(grant) = auth.file_upload_permit(peer) else {
+                return false;
+            };
+            Some(grant)
+        } else {
+            None
+        };
         self.inner
             .lock()
             .map(|mut map| {
+                map.retain(|_, entry| entry.valid());
                 if map.len() >= MAX_PENDING_FILE_OFFERS || map.contains_key(&transfer_id) {
                     false
                 } else {
-                    map.insert(transfer_id, offer);
+                    map.insert(
+                        transfer_id,
+                        AcceptedOffer {
+                            file: offer,
+                            permit,
+                        },
+                    );
                     true
                 }
             })
@@ -67,7 +101,7 @@ impl PendingFileOfferRegistry {
         }
     }
 
-    pub fn take(&self, transfer_id: u64) -> Option<PendingFileOffer> {
+    fn take(&self, transfer_id: u64) -> Option<AcceptedOffer> {
         self.inner
             .lock()
             .ok()
@@ -94,7 +128,7 @@ impl PendingFileOfferRegistry {
             .ok()
             .and_then(|map| {
                 map.get(&transfer_id)
-                    .map(|offer| size_bytes <= offer.size_bytes)
+                    .map(|entry| entry.valid() && size_bytes <= entry.file.size_bytes)
             })
             .unwrap_or(false)
     }
@@ -207,7 +241,7 @@ pub fn finalize_received_file_with_path(
     dest_dir: &Path,
     offers: &PendingFileOfferRegistry,
 ) -> (ControlMessage, Option<PathBuf>, String) {
-    let Some(offer) = offers.take(transfer_id) else {
+    let Some(accepted) = offers.take(transfer_id) else {
         let _ = std::fs::remove_file(temp_path);
         return (
             ControlMessage::FileProgress {
@@ -222,6 +256,7 @@ pub fn finalize_received_file_with_path(
         );
     };
 
+    let offer = &accepted.file;
     let mut saved_path = None;
     let final_err = if received > MAX_INCOMING_FILE_BYTES {
         let _ = std::fs::remove_file(temp_path);
@@ -240,6 +275,9 @@ pub fn finalize_received_file_with_path(
             "SHA-256 mismatch: expected {}, got {actual_sha}",
             offer.expected_sha256
         )
+    } else if !accepted.valid() {
+        let _ = std::fs::remove_file(temp_path);
+        "file transfer permission revoked".to_string()
     } else {
         match commit_received_file_unique(temp_path, dest_dir, &offer.filename) {
             Ok(path) => {
@@ -262,7 +300,7 @@ pub fn finalize_received_file_with_path(
             error: final_err,
         },
         saved_path,
-        offer.filename,
+        accepted.file.filename,
     )
 }
 
@@ -341,7 +379,8 @@ pub(crate) fn spawn_file_accept_task(
 
                     let _ = session.send_control(&progress).await;
                 }
-                Err(TransportError::FileTransfer(reason)) => {
+                Err(reason @ (TransportError::Io(_) | TransportError::FileTransfer(_))) => {
+                    // Both are per-stream failures. accept_bi connection errors exit below.
                     warn!("rejected incoming file stream at transport boundary: {reason}");
                     if session.is_closed() {
                         break;

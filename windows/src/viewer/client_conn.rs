@@ -957,7 +957,7 @@ where
                     });
                     let _ = sess_file.send_control(&progress).await;
                 }
-                Err(TransportError::FileTransfer(reason)) => {
+                Err(reason @ (TransportError::Io(_) | TransportError::FileTransfer(_))) => {
                     tracing::warn!(
                         "viewer rejected incoming file stream at transport boundary: {reason}"
                     );
@@ -991,6 +991,11 @@ where
                 ctrl_res = &mut recv_fut => {
                     match ctrl_res {
                         Ok(msg) => {
+                            if let ControlMessage::FileProgress { transfer_id, error, .. } = &msg
+                                && !error.is_empty()
+                            {
+                                pending_file_offers.remove(*transfer_id);
+                            }
                             let is_bye = matches!(msg, ControlMessage::Disconnect);
                             cb(ClientSlotEvent::Control {
                                 slot_id: slot_id.clone(),
@@ -1664,6 +1669,8 @@ mod tests {
         let (srv_got_upload_tx, srv_got_upload_rx) =
             tokio::sync::oneshot::channel::<(u64, String)>();
         let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+        let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+        let (revoked_tx, revoked_rx) = tokio::sync::oneshot::channel();
         let (srv_unauth_err_tx, srv_unauth_err_rx) = tokio::sync::oneshot::channel::<bool>();
 
         let srv_task = tokio::spawn(async move {
@@ -1710,6 +1717,28 @@ mod tests {
                     _ => {}
                 }
             }
+
+            while !matches!(
+                sess.recv_control().await.unwrap(),
+                ControlMessage::FileResponse {
+                    transfer_id: 13,
+                    accepted: true,
+                    ..
+                }
+            ) {}
+            sess.send_control(&ControlMessage::FileProgress {
+                transfer_id: 13,
+                bytes_done: 0,
+                total_bytes: 0,
+                done: true,
+                error: "source unavailable".into(),
+            })
+            .await
+            .unwrap();
+            failed_rx.await.unwrap();
+            revoked_tx
+                .send(sess.send_file_stream(13, &host_src_clone).await.is_err())
+                .unwrap();
 
             // Accept outbound upload (id 20) from viewer
             let (rx_id, temp_path, size_bytes, actual_sha) =
@@ -1890,6 +1919,36 @@ mod tests {
             f12.2
         );
         assert!(!dl_dir.join("corrupt.pdf").exists());
+
+        assert!(handle.authorize_incoming_file(
+            13,
+            PendingFileOffer {
+                filename: "cancelled.txt".into(),
+                size_bytes: host_payload.len() as u64,
+                expected_sha256: host_sha,
+            }
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !progress_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _, _, _, err)| *id == 13 && !err.is_empty())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        failed_tx.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), revoked_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            "remote failure must revoke receiver authorization"
+        );
+        assert!(!dl_dir.join("cancelled.txt").exists());
 
         // 4. Outbound Viewer -> Host transfer (id 20) with throttled FileProgress
         assert!(handle.send_file(20, cli_src.clone(), cli_payload.len() as u64));

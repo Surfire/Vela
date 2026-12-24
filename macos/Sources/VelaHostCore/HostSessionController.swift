@@ -726,14 +726,24 @@ public final class HostSessionController: @unchecked Sendable {
         guard let handle = currentServerHandle(), let peerId = activeClientPeerId() else {
             return false
         }
-        let ok = peerId.withCString { cPeer in
-            vela_server_set_peer_permission_tier(handle, cPeer, tier.rawValue)
+        // Serialize a live downgrade with final file commits on this same queue.
+        return workQueue.sync {
+            guard peerId == activeClientPeerId(),
+                  peerId.withCString({ vela_server_set_peer_permission_tier(handle, $0, tier.rawValue) })
+            else { return false }
+            if tier == .observeOnly {
+                for (id, file) in incomingFiles {
+                    if let denied = ProtocolCodec.fileProgress(
+                        transferId: id, bytesDone: 0, totalBytes: file.sizeBytes, done: true, error: "TIER_DENIED"
+                    ) {
+                        sendControl(denied)
+                    }
+                }
+                incomingFiles.removeAll()
+            }
+            onAgentSessionChanged?(clientFormFactor == "agent", tier, peerId)
+            return true
         }
-        if ok {
-            let isAgent = workQueue.sync { self.clientFormFactor == "agent" }
-            self.onAgentSessionChanged?(isAgent, tier, peerId)
-        }
-        return ok
     }
 
     /// Whether pulled windows automatically return to physical displays when the Android client disconnects.
@@ -2391,7 +2401,11 @@ public final class HostSessionController: @unchecked Sendable {
         if let denial = Self.checkPermissionTier(liveTier, for: msg, activeDisplayTargetId: activeDisplayTargetId) {
             let reqId = Self.requestId(for: msg)
             print("[vela-host] Permission tier \(liveTier.wireName) blocked control message: \(denial)")
-            if case .moveWindowToDisplay = msg {
+            if case let .fileOffer(id, _, _, _) = msg {
+                if let refusal = ProtocolCodec.fileResponse(transferId: id, accepted: false, reason: denial) {
+                    sendControl(refusal)
+                }
+            } else if case .moveWindowToDisplay = msg {
                 if let err = ProtocolCodec.axActionResponseJSON(
                     requestId: reqId,
                     ok: false,
@@ -2841,10 +2855,14 @@ public final class HostSessionController: @unchecked Sendable {
             let name = pending.url.lastPathComponent
             if !accepted {
                 onFileTransferNotice?("对方拒绝了「\(name)」\(reason.isEmpty ? "" : "：\(reason)")")
-            } else if let handle = currentServerHandle(),
-                      p2pBridge.sendFile(handle: handle, transferId: transferId, filePath: pending.url.path) {
+            } else if p2pBridge.sendFile(handle: currentServerHandle(), transferId: transferId, filePath: pending.url.path) {
                 deliveries.start(transferId, filename: name, sizeBytes: pending.size)
             } else {
+                if let failed = ProtocolCodec.fileProgress(
+                    transferId: transferId, bytesDone: 0, totalBytes: pending.size, done: true, error: "source_unavailable"
+                ) {
+                    sendControl(failed)
+                }
                 onFileTransferNotice?("文件发送失败：无法读取「\(name)」")
             }
 
@@ -4510,6 +4528,16 @@ public final class HostSessionController: @unchecked Sendable {
             return
         }
 
+        guard activeClientPermissionTier() != .observeOnly else {
+            try? FileManager.default.removeItem(at: sourceURL)
+            if let denied = ProtocolCodec.fileProgress(
+                transferId: transferId, bytesDone: 0, totalBytes: offered.sizeBytes, done: true, error: "TIER_DENIED"
+            ) {
+                sendControl(denied)
+            }
+            onFileTransferNotice?("文件接收权限已撤销")
+            return
+        }
         let directory = URL(fileURLWithPath: p2pBridge.downloadDirectory, isDirectory: true)
         let finalURL: URL?
         do {
@@ -5566,10 +5594,15 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    internal func testSeedOutgoingFile(transferId: UInt64, url: URL) {
+    internal func testSeedOutgoingFile(transferId: UInt64, url: URL, accepted: Bool = true) {
         workQueue.sync {
             let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-            self.deliveries.start(transferId, filename: url.lastPathComponent, sizeBytes: (attrs?[.size] as? NSNumber)?.uint64Value ?? 0)
+            let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+            if accepted {
+                self.deliveries.start(transferId, filename: url.lastPathComponent, sizeBytes: size)
+            } else {
+                self.outgoingFiles[transferId] = (url, size)
+            }
         }
     }
 

@@ -1982,7 +1982,8 @@ async fn handle_session_with_options(
         1920, 1080,
     )));
     let (res_change_tx, mut res_change_rx) = mpsc::channel::<(u16, u16, &'static str)>(4);
-    let pending_offers = PendingFileOfferRegistry::new();
+    let pending_offers =
+        PendingFileOfferRegistry::for_host_peer(host_auth.clone(), session.peer_auth_id());
     let sent_icon_bundles = Arc::new(Mutex::new(HashSet::<String>::new()));
     let session_start = Instant::now();
     let session_lease_gen = platform.begin_vdd_lease_generation();
@@ -3336,7 +3337,11 @@ async fn handle_session_with_options(
                     live_tier.as_str(),
                     denial
                 );
-                if matches!(msg, ControlMessage::UnlockSessionRequest { .. }) {
+                if let ControlMessage::FileOffer { transfer_id, .. } = msg {
+                    session.send_control(&ControlMessage::FileResponse {
+                        transfer_id, accepted: false, reason: denial.into(),
+                    }).await?;
+                } else if matches!(msg, ControlMessage::UnlockSessionRequest { .. }) {
                     session
                         .send_control(&ControlMessage::UnlockSessionResponse {
                             request_id: req_id,
@@ -7236,6 +7241,40 @@ mod tests {
             b"version-two-longer"
         );
         assert!(!dl_dir.join("bad.txt").exists());
+
+        // The directory can disappear between consent and the start of a stream.
+        let offer = |transfer_id| ControlMessage::FileOffer {
+            transfer_id,
+            filename: "recovered.txt".into(),
+            size_bytes: 11,
+            sha256_hex: sha256_hex_bytes(b"version-one"),
+        };
+        client.send_control(&offer(5)).await.unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileResponse { accepted: true, .. }
+        ));
+        let offline = dl_dir.with_extension("offline");
+        std::fs::rename(&dl_dir, &offline).unwrap();
+        std::fs::write(&dl_dir, b"blocked").unwrap();
+        let result = client
+            .send_file_stream(5, &offline.join("src/notes.txt"))
+            .await;
+        std::fs::remove_file(&dl_dir).unwrap();
+        std::fs::rename(&offline, &dl_dir).unwrap();
+        assert!(result.is_err());
+        client.send_control(&offer(6)).await.unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileResponse { accepted: true, .. }
+        ));
+        tokio::time::timeout(Duration::from_secs(3), client.send_file_stream(6, &f1))
+            .await
+            .expect("receiver must survive an IO error")
+            .unwrap();
+        assert!(
+            matches!(client.recv_control().await.unwrap(), ControlMessage::FileProgress { transfer_id: 6, done: true, ref error, .. } if error.is_empty())
+        );
 
         std::fs::remove_dir_all(&dl_dir).unwrap();
         std::fs::write(&dl_dir, b"not a downloads directory").unwrap();
@@ -11396,7 +11435,9 @@ mod tests {
         let fp = server.fingerprint_hex();
         let token = server.pairing_token();
 
-        let platform = Arc::new(MockPlatform::new());
+        let mut platform = MockPlatform::new();
+        platform.downloads = cert_dir.join("downloads");
+        let platform = Arc::new(platform);
         let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
         let srv_bg = Arc::clone(&server);
         let plat_bg = Arc::clone(&platform);
@@ -11554,8 +11595,49 @@ mod tests {
         };
         assert!(act_ok);
 
+        let upload = cert_dir.join("upload.txt");
+        std::fs::write(&upload, b"secret").unwrap();
+        let offer = |transfer_id| ControlMessage::FileOffer {
+            transfer_id,
+            filename: "upload.txt".into(),
+            size_bytes: 6,
+            sha256_hex: sha256_hex_bytes(b"secret"),
+        };
+        client.send_control(&offer(71)).await.unwrap();
+        loop {
+            if let ControlMessage::FileResponse {
+                transfer_id: 71,
+                accepted,
+                ..
+            } = tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                assert!(accepted);
+                break;
+            }
+        }
+
         // 4. Live-downgrade peer permission tier to ObserveOnly -> AxActionRequest MUST return TIER_DENIED.
         let enrolled_peer_id = format!("tls:{}", client_id.fingerprint_hex());
+        // A stream that already reached staging must still be denied at final commit.
+        let staged_offers = PendingFileOfferRegistry::for_host_peer(
+            Some(server.auth().clone()),
+            Some(&enrolled_peer_id),
+        );
+        let part = cert_dir.join("staged.part");
+        std::fs::write(&part, b"secret").unwrap();
+        let digest = sha256_hex_bytes(b"secret");
+        assert!(staged_offers.register(
+            73,
+            PendingFileOffer {
+                filename: "revoked.txt".into(),
+                size_bytes: 6,
+                expected_sha256: digest.clone()
+            }
+        ));
+        assert!(staged_offers.is_authorized(73, 6));
         server
             .auth()
             .set_permission_tier(
@@ -11588,6 +11670,45 @@ mod tests {
             }
         };
         assert_eq!(denied_code, "TIER_DENIED");
+
+        assert!(
+            client.send_file_stream(71, &upload).await.is_err(),
+            "downgrade must revoke pending offers"
+        );
+        let receipt = file_transfer::finalize_received_file_progress(
+            73,
+            &part,
+            6,
+            &digest,
+            &cert_dir,
+            &staged_offers,
+        );
+        assert!(
+            matches!(receipt, ControlMessage::FileProgress { transfer_id:73, done: true, ref error, .. } if !error.is_empty())
+        );
+        assert!(!part.exists() && !cert_dir.join("revoked.txt").exists());
+        client.send_control(&offer(72)).await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ControlMessage::FileResponse {
+                    transfer_id: 72,
+                    accepted: false,
+                    reason,
+                } => {
+                    assert!(!reason.is_empty());
+                    break;
+                }
+                ControlMessage::AgentError { request_id: 0, .. } => {
+                    panic!("file refusal requires transfer ID")
+                }
+                _ => {}
+            }
+        }
+        assert!(!cert_dir.join("downloads/upload.txt").exists());
 
         // SnapshotRequest remains allowed under ObserveOnly.
         client

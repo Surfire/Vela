@@ -463,6 +463,7 @@ fn connect_impl(
     });
 
     // Spawn control receive loop
+    let ctrl_files = authorized_file_transfers.clone();
     let ctrl_sess = session.clone();
     let ctrl_vm = vm.clone();
     let ctrl_cb = cb_ref.clone();
@@ -473,6 +474,7 @@ fn connect_impl(
             match ctrl_sess.recv_control().await {
                 Ok(ControlMessage::Disconnect) => break,
                 Ok(msg) => {
+                    crate::clear_failed_upload(&msg, &ctrl_files);
                     match &msg {
                         ControlMessage::HelloAck { .. } if !sent_rtc_caps => {
                             // Advertise vela-rtc over UniStreamKind::RtcCapabilities (0x09), NEVER

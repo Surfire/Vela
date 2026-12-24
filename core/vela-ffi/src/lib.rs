@@ -612,6 +612,21 @@ impl CallbackCtx {
     }
 }
 
+type AuthorizedUpload = (u64, Option<vela_transport::tls::FileUploadPermit>);
+
+fn clear_failed_upload<T>(msg: &ControlMessage, pending: &Mutex<HashMap<u64, T>>) {
+    if let ControlMessage::FileProgress {
+        transfer_id, error, ..
+    } = msg
+        && !error.is_empty()
+    {
+        pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(transfer_id);
+    }
+}
+
 #[derive(Clone)]
 struct ActiveSessionSlot {
     session: Arc<VelaSession>,
@@ -621,7 +636,7 @@ struct ActiveSessionSlot {
     still_tx: mpsc::Sender<(StillFrameHeader, Bytes)>,
     cursor_tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>,
     asset_tx: mpsc::Sender<(AssetFrameHeader, Bytes)>,
-    authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>>,
+    authorized_file_transfers: Arc<Mutex<HashMap<u64, AuthorizedUpload>>>,
     direct_endpoints_pushed: Arc<AtomicBool>,
 }
 
@@ -1108,13 +1123,14 @@ pub unsafe extern "C" fn vela_server_start_ex(
 
                     // Fail-closed file transfer authorizer: every incoming `0x04` file stream MUST
                     // be explicitly authorized via `vela_server_authorize_file_transfer` first.
-                    let authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>> =
+                    let authorized_file_transfers: Arc<Mutex<HashMap<u64, AuthorizedUpload>>> =
                         Arc::new(Mutex::new(HashMap::new()));
                     let file_auth_map = authorized_file_transfers.clone();
                     session.set_file_transfer_authorizer(move |xfer_id, size_bytes| {
                         let mut allowed = file_auth_map.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(&max_bytes) = allowed.get(&xfer_id)
-                            && size_bytes <= max_bytes
+                        if let Some((max_bytes, permit)) = allowed.get(&xfer_id)
+                            && size_bytes <= *max_bytes
+                            && permit.as_ref().is_none_or(|p| p.is_valid())
                         {
                             allowed.remove(&xfer_id);
                             true
@@ -1145,7 +1161,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                             still_tx,
                             cursor_tx,
                             asset_tx,
-                            authorized_file_transfers,
+                            authorized_file_transfers: authorized_file_transfers.clone(),
                             direct_endpoints_pushed: direct_endpoints_pushed.clone(),
                         });
                     }
@@ -1478,6 +1494,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                                 cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
                             }
                             Ok(msg) => {
+                                clear_failed_upload(&msg, &authorized_file_transfers);
                                 if let ControlMessage::RtcMediaCapabilities {
                                     version,
                                     max_datagram_bytes,
@@ -1882,17 +1899,24 @@ pub unsafe extern "C" fn vela_server_authorize_file_transfer(
         let Some(h) = lookup_server_handle(handle) else {
             return false;
         };
-        let Some(auth_map) = h
-            .active_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|s| s.authorized_file_transfers.clone())
-        else {
+        let active = h.active_session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = active.as_ref() else {
             return false;
         };
-        let mut allowed = auth_map.lock().unwrap_or_else(|e| e.into_inner());
-        allowed.insert(transfer_id, max_size_bytes);
+        let permit = if let Some(peer) = slot.session.peer_auth_id() {
+            let Some(permit) = h.server.auth().file_upload_permit(peer) else {
+                return false;
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let mut allowed = slot
+            .authorized_file_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        allowed.retain(|_, (_, grant)| grant.as_ref().is_none_or(|p| p.is_valid()));
+        allowed.insert(transfer_id, (max_size_bytes, permit));
         true
     })
 }
@@ -2958,6 +2982,7 @@ pub unsafe extern "C" fn vela_client_connect(
         });
 
         // Control receive loop (drives session disconnect cleanup)
+        let ctrl_files = authorized_file_transfers.clone();
         let ctrl_recv_sess = session.clone();
         let ctrl_cb = cb_ctx.clone();
         rt.spawn(async move {
@@ -2971,6 +2996,7 @@ pub unsafe extern "C" fn vela_client_connect(
                         break "peer disconnected".to_string();
                     }
                     Ok(msg) => {
+                        clear_failed_upload(&msg, &ctrl_files);
                         match &msg {
                             ControlMessage::HelloAck { .. } if !sent_rtc_caps => {
                                 // Advertise vela-rtc over UniStreamKind::RtcCapabilities (0x09),
@@ -4120,6 +4146,31 @@ mod tests {
                     ..
                 } if bytes_done == total_bytes && total_bytes == srv_payload.len() as u64
             ));
+
+            assert!(unsafe {
+                vela_server_authorize_file_transfer(handle, 303, cli_payload.len() as u64)
+            });
+            let peer = lookup_server_handle(handle)
+                .unwrap()
+                .active_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .session
+                .peer_auth_id()
+                .unwrap()
+                .to_owned();
+            let peer = CString::new(peer).unwrap();
+            assert!(unsafe { vela_server_set_peer_permission_tier(handle, peer.as_ptr(), 0) });
+            assert!(!unsafe {
+                vela_server_authorize_file_transfer(handle, 304, cli_payload.len() as u64)
+            });
+            assert!(unsafe { vela_server_set_peer_permission_tier(handle, peer.as_ptr(), 2) });
+            assert!(
+                client.send_file_stream(303, &cli_src).await.is_err(),
+                "upgrade cannot revive a revoked offer"
+            );
 
             client.close();
         });

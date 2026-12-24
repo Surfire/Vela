@@ -2684,6 +2684,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 state.banner = nil
             } else {
                 if state.activeTransfer?.transferId == transferId { state.activeTransfer = nil }
+                if let failed = ProtocolCodec.fileProgress(
+                    transferId: transferId, bytesDone: 0, totalBytes: pending.sizeBytes, done: true, error: "source_unavailable"
+                ) {
+                    bridges[slotId]?.sendControlJSON(failed)
+                }
                 state.banner = ViewerFileTransferBanner(
                     message: "发送「\(pending.filename)」失败：无法打开传输流", isError: true, savedURL: nil
                 )
