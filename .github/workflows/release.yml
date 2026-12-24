@@ -85,8 +85,8 @@ jobs:
           HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          if [[ ! "$TAG" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            printf 'error: invalid release tag %q (allowed characters: A-Za-z0-9._/-)\n' "$TAG" >&2
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9.+-]+$ ]]; then
+            printf 'error: invalid release tag %q (allowed characters: A-Za-z0-9.+-)\n' "$TAG" >&2
             exit 1
           fi
           VERSION="${TAG#v}"
@@ -260,8 +260,8 @@ jobs:
           HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          if [[ ! "$TAG" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            printf 'error: invalid release tag %q (allowed characters: A-Za-z0-9._/-)\n' "$TAG" >&2
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9.+-]+$ ]]; then
+            printf 'error: invalid release tag %q (allowed characters: A-Za-z0-9.+-)\n' "$TAG" >&2
             exit 1
           fi
           VERSION="${TAG#v}"
