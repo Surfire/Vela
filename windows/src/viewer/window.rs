@@ -7734,13 +7734,22 @@ mod cross_platform_tests {
 
     #[test]
     fn windows_explicit_handoff_reconnects_without_an_unlock() {
-        for reason in ["session handoff", "server shutdown"] {
+        for (reason, should_retry) in [
+            ("session handoff", true),
+            ("server shutdown", true),
+            ("closed by peer: session handoff (code 503)", false),
+            (
+                "QUIC read error: connection lost (closed by peer: session handoff failed (code 0))",
+                false,
+            ),
+            ("closed by peer: unexpected server shutdown (code 0)", false),
+        ] {
             let pool = ViewerSessionPool::new();
             let mut coord = ViewerSessionCoordinator::new();
             pool.open_slot(sample_host("win", "WinStation"));
             coord.allocate_generation("win");
             pool.mark_slot_connected("win", "127.0.0.1", false);
-            assert!(
+            assert_eq!(
                 coord
                     .evaluate_handoff_disconnect(
                         &pool,
@@ -7751,6 +7760,7 @@ mod cross_platform_tests {
                         true
                     )
                     .is_some(),
+                should_retry,
                 "{reason}"
             );
         }

@@ -59,10 +59,18 @@ pub const SESSION_HANDOFF_RETRY_DELAYS_MS: [u64; 6] = [200, 450, 900, 1_800, 3_5
 /// graceful daemon handoff (`"session handoff"` or `"server shutdown (code 0)"`).
 pub fn is_session_handoff_disconnect(reason: &str) -> bool {
     let lower = reason.trim().to_ascii_lowercase();
-    lower.contains("session handoff")
-        || lower.contains("session_handoff")
-        || lower.ends_with("server shutdown")
-        || (lower.contains("server shutdown") && lower.contains("code 0"))
+    // Match the complete peer reason, including when wrapped in a QUIC read error.
+    let detail = lower
+        .split_once("closed by peer: ")
+        .map_or(lower.as_str(), |(_, detail)| detail);
+    let message = detail
+        .strip_suffix(" (code 0)")
+        .or_else(|| detail.strip_suffix(" (code 0))"))
+        .unwrap_or(detail);
+    matches!(
+        message,
+        "session handoff" | "session_handoff" | "server shutdown"
+    )
 }
 
 /// Classifies a transport / handshake error string into a typed [`DisconnectKind`].
@@ -74,7 +82,11 @@ pub fn classify_disconnect_reason(reason: &str, user_closed: bool) -> Disconnect
     if lower.is_empty() {
         return DisconnectKind::UserRequested;
     }
-    if lower.contains("401")
+    // Dial failures include endpoint addresses. A port containing 401 is not a rejection.
+    if lower == "401"
+        || lower.starts_with("401:")
+        || lower.contains("(401:")
+        || lower.contains("(code 401)")
         || lower.contains("unauthorized")
         || lower.contains("fingerprint mismatch")
         || lower.contains("invalid peer certificate")
@@ -1117,6 +1129,17 @@ mod tests {
             DisconnectKind::NetworkLost
         );
         assert_eq!(
+            classify_disconnect_reason(
+                "all candidate endpoints failed: 127.0.0.1:54010: TLS error: QUIC handshake timed out",
+                false,
+            ),
+            DisconnectKind::NetworkLost
+        );
+        assert_eq!(
+            classify_disconnect_reason("closed by peer: revoked (code 401)", false),
+            DisconnectKind::PairingRejected
+        );
+        assert_eq!(
             classify_disconnect_reason("anything", true),
             DisconnectKind::UserRequested
         );
@@ -1125,6 +1148,9 @@ mod tests {
         ));
         assert!(is_session_handoff_disconnect(
             "closed by peer: session handoff (code 0)"
+        ));
+        assert!(is_session_handoff_disconnect(
+            "QUIC read error: connection lost (closed by peer: session handoff (code 0))"
         ));
         assert!(!is_session_handoff_disconnect(
             "connection lost: idle timeout"
