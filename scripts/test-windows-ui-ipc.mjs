@@ -324,6 +324,14 @@ function createUiHarness() {
     postedMessages,
     clearPosted,
     emitFromHost,
+    runTimer(ms) {
+      for (const [id, timer] of timers) {
+        if (timer.ms === ms) {
+          timers.delete(id);
+          timer.fn();
+        }
+      }
+    },
     emitWindowEvent,
   };
 }
@@ -358,6 +366,7 @@ function makeSnapshot(overrides = {}) {
     session_controls_available: true,
     can_return_windows: false,
     service_mode_active: false,
+    listening_port: 47890,
     silent_update_supported: false,
     update_status: null,
     serving_display_mode: "primary",
@@ -387,6 +396,10 @@ function makeSnapshot(overrides = {}) {
       ...(overrides.config || {}),
     },
   };
+}
+
+function saveResult(ui, request, config = request.config) {
+  ui.emitFromHost({ type: "config_save_result", request_id: request.request_id, config });
 }
 
 let assertionsRun = 0;
@@ -534,6 +547,8 @@ check("settings changes post save_config and snapshots never clobber document.ac
   assert.equal(ui.postedMessages.length, 1);
   assert.equal(ui.postedMessages[0].type, "save_config");
   assert.equal(ui.postedMessages[0].config.update_channel, "prerelease");
+
+  saveResult(ui, ui.postedMessages[0]);
 
   // 4c. Active text input must NOT be clobbered by a periodic host status snapshot.
   const optRelay = ui.byId.get("opt-relay");
@@ -1300,6 +1315,308 @@ check("Zero-UAC auto_update toggle, live update_status phases, and silent vs leg
   assert.equal(btnInstall.disabled, false);
   assert.ok(statusEl.classList.contains("is-warn"));
   assert.match(statusEl.textContent, /rolled back/i);
+});
+
+// 9. Focused #panel-pair layout, Drivers & Health tab, degraded warning badges, and Settings authorization card.
+check("Home tab focuses on pairing + readiness bar, Drivers & Health tab hosts driver cards, and danger zone lives in Settings", () => {
+  const ui = createUiHarness();
+
+  // Verify structural containment directly from windows/ui/index.html.
+  const extractSection = (id) => {
+    const re = new RegExp(`<section\\s+id="${id}"[\\s\\S]*?<\\/section>`);
+    const m = re.exec(indexHtml);
+    assert.ok(m, `expected <section id="${id}"> in windows/ui/index.html`);
+    return m[0];
+  };
+
+  const pairHtml = extractSection("panel-pair");
+  const driversHtml = extractSection("panel-drivers");
+  const settingsHtml = extractSection("panel-settings");
+
+  // #panel-pair must contain only session hero, QR pairing disclosure, and compact readiness bar.
+  assert.ok(pairHtml.includes('id="session-hero-card"'));
+  assert.ok(pairHtml.includes('id="qr-pairing-disclosure"'));
+  assert.ok(pairHtml.includes('id="readiness-summary-card"'));
+  assert.ok(!pairHtml.includes('id="system-health-card"'), "#system-health-card must not be in #panel-pair");
+  assert.ok(!pairHtml.includes('id="vdd-health-card"'), "#vdd-health-card must not be in #panel-pair");
+  assert.ok(!pairHtml.includes('id="vigem-badge"'), "ViGEmBus card must not be in #panel-pair");
+  assert.ok(!pairHtml.includes('id="danger-zone-card"'), "#danger-zone-card must not be in #panel-pair");
+
+  // #panel-drivers must host USB/service health, VDD, and ViGEmBus cards.
+  assert.ok(driversHtml.includes('id="system-health-card"'));
+  assert.ok(driversHtml.includes('id="vdd-health-card"'));
+  assert.ok(driversHtml.includes('id="vigem-badge"'));
+
+  // #panel-settings must host #danger-zone-card and must NOT render #btn-save-config.
+  assert.ok(settingsHtml.includes('id="danger-zone-card"'));
+  assert.ok(!settingsHtml.includes('id="btn-save-config"'), "#btn-save-config must be removed from #panel-settings");
+  assert.equal(ui.byId.has("btn-save-config"), false, "#btn-save-config must not exist in DOM");
+
+  // Clicking "Open Drivers & Health" button in readiness bar switches to #panel-drivers.
+  assert.equal(ui.byId.get("panel-pair").hidden, false);
+  assert.equal(ui.byId.get("panel-drivers").hidden, true);
+  ui.byId.get("btn-open-drivers-health").click();
+  assert.equal(ui.byId.get("panel-pair").hidden, true);
+  assert.equal(ui.byId.get("panel-drivers").hidden, false);
+
+  // Driver controls in #panel-drivers continue sending expected IPC messages.
+  ui.clearPosted();
+  ui.byId.get("btn-refresh-usb").click();
+  ui.byId.get("btn-refresh-vigem").click();
+  assert.deepEqual(ui.postedMessages, [
+    { type: "refresh_usb" },
+    { type: "request_state" },
+  ]);
+
+  // Degraded service or display health surfaces warning badges in sidebar and readiness bar.
+  const navDriversBadge = ui.byId.get("nav-drivers-badge");
+  const readinessWarn = ui.byId.get("readiness-warning-badge");
+  const readinessCard = ui.byId.get("readiness-summary-card");
+
+  // Healthy state hides warning badges.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "en" },
+    health: {
+      service: { state: "service-ready" },
+      usb: { state: "no-device" },
+    },
+    vdd_health: {
+      driver_kind: "none",
+      state: "missing",
+      reason_code: "no_driver_found",
+      checked_generation: 1,
+    },
+  }));
+  assert.equal(navDriversBadge.hidden, true);
+  assert.equal(readinessWarn.hidden, true);
+  assert.equal(readinessCard.getAttribute("data-degraded"), "false");
+
+  // Degraded service surfaces warning badges.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "en" },
+    health: {
+      service: { state: "stopped" },
+      usb: { state: "no-device" },
+    },
+    vdd_health: {
+      driver_kind: "none",
+      state: "missing",
+      reason_code: "no_driver_found",
+      checked_generation: 2,
+    },
+  }));
+  assert.equal(navDriversBadge.hidden, false);
+  assert.equal(readinessWarn.hidden, false);
+  assert.equal(readinessCard.getAttribute("data-degraded"), "true");
+
+  // Healthy service + degraded VDD display health still surfaces warning badges.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "zh-Hans" },
+    health: {
+      service: { state: "service-ready" },
+      usb: { state: "no-device" },
+    },
+    vdd_health: {
+      driver_kind: "mtt_vdd",
+      state: "need-reboot",
+      reason_code: "devnode_need_restart",
+      checked_generation: 3,
+    },
+  }));
+  assert.equal(navDriversBadge.hidden, false);
+  assert.equal(readinessWarn.hidden, false);
+  assert.equal(readinessCard.getAttribute("data-degraded"), "true");
+
+  // Two-click confirmation guard for Revoke All Authorized Devices still works in #panel-settings.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "en" },
+    authorized_peer_count: 2,
+    can_revoke_authorized_peers: true,
+  }));
+  const dangerCard = ui.byId.get("danger-zone-card");
+  const btnRevokeAll = ui.byId.get("btn-revoke-all");
+  const btnRevokeCancel = ui.byId.get("btn-revoke-cancel");
+  assert.equal(dangerCard.hidden, false);
+  ui.clearPosted();
+  btnRevokeAll.click();
+  assert.equal(ui.postedMessages.length, 0, "first click must only arm confirmation");
+  assert.equal(btnRevokeCancel.hidden, false);
+  assert.match(btnRevokeAll.textContent, /Click again/i);
+  btnRevokeAll.click();
+  assert.deepEqual(ui.postedMessages, [{ type: "revoke_all_authorized_peers" }]);
+});
+
+// 10. Validated auto-save on blur and Enter for opt-relay and opt-port with inline feedback.
+check("opt-relay and opt-port validate on blur and Enter, rejecting invalid values and auto-saving valid values", () => {
+  const ui = createUiHarness();
+  ui.emitFromHost(makeSnapshot({
+    config: {
+      language: "en",
+      custom_relay_url: "",
+      port: 47890,
+    },
+  }));
+  ui.clearPosted();
+
+  const optRelay = ui.byId.get("opt-relay");
+  const relayErr = ui.byId.get("opt-relay-error");
+  const optPort = ui.byId.get("opt-port");
+  const portErr = ui.byId.get("opt-port-error");
+  const saveStatus = ui.byId.get("settings-save-status");
+
+  // 10a. Non-HTTPS relay URL is rejected on blur without calling save_config.
+  optRelay.value = "http://insecure.relay.example";
+  optRelay.dispatchEvent("blur");
+  assert.equal(ui.postedMessages.length, 0, "non-HTTPS relay URL must not post save_config");
+  assert.equal(relayErr.hidden, false);
+  assert.match(relayErr.textContent, /https:\/\//i);
+  assert.ok(optRelay.classList.contains("is-invalid"));
+  assert.equal(saveStatus.hidden, false);
+  assert.ok(saveStatus.classList.contains("is-error"));
+
+  // Periodic snapshot must not silently wipe an invalid draft while error is shown.
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "en", custom_relay_url: "", port: 47890 },
+  }));
+  assert.equal(optRelay.value, "http://insecure.relay.example");
+
+  // 10b. Valid HTTPS relay URL saves on Enter and does not double-save on subsequent blur.
+  optRelay.value = "https://relay.example.com";
+  optRelay.dispatchEvent("input");
+  assert.equal(relayErr.hidden, true);
+  optRelay.dispatchEvent("keydown", { key: "Enter" });
+  assert.equal(ui.postedMessages.length, 1);
+  assert.equal(ui.postedMessages[0].type, "save_config");
+  assert.equal(ui.postedMessages[0].config.custom_relay_url, "https://relay.example.com");
+  assert.equal(saveStatus.hidden, false);
+  assert.ok(!saveStatus.classList.contains("is-saved"));
+  assert.match(saveStatus.textContent, /Saving/i);
+
+  optRelay.dispatchEvent("blur");
+  assert.equal(ui.postedMessages.length, 1, "blur after Enter must not double-post save_config");
+
+  saveResult(ui, ui.postedMessages[0]);
+  assert.ok(saveStatus.classList.contains("is-saved"));
+  assert.match(saveStatus.textContent, /Saved/i);
+
+  // 10c. Clearing relay URL (optional field) saves empty string on blur.
+  ui.clearPosted();
+  optRelay.value = "   ";
+  optRelay.dispatchEvent("blur");
+  assert.equal(ui.postedMessages.length, 1);
+  assert.equal(ui.postedMessages[0].config.custom_relay_url, "");
+
+  saveResult(ui, ui.postedMessages[0]);
+
+  // 10d. Invalid ports (out of range or non-integer) are rejected without calling save_config.
+  for (const badPort of ["80", "1023", "65536", "abc", "47890.5", ""]) {
+    ui.clearPosted();
+    optPort.value = badPort;
+    optPort.dispatchEvent("blur");
+    assert.equal(ui.postedMessages.length, 0, `invalid port '${badPort}' must not post save_config`);
+    assert.equal(portErr.hidden, false);
+    assert.ok(optPort.classList.contains("is-invalid"));
+  }
+
+  // 10e. Valid port saves on blur and shows inline Saved confirmation.
+  ui.clearPosted();
+  optPort.value = "48123";
+  optPort.dispatchEvent("input");
+  optPort.dispatchEvent("blur");
+  assert.equal(ui.postedMessages.length, 1);
+  assert.equal(ui.postedMessages[0].type, "save_config");
+  assert.equal(ui.postedMessages[0].config.port, 48123);
+  assert.equal(portErr.hidden, true);
+  assert.equal(saveStatus.hidden, false);
+  assert.ok(!saveStatus.classList.contains("is-saved"));
+  saveResult(ui, ui.postedMessages[0]);
+  assert.ok(saveStatus.classList.contains("is-saved"));
+});
+
+check("failed and superseded saves never overwrite newer drafts or claim success", () => {
+  const ui = createUiHarness();
+  const original = makeSnapshot({ config: { language: "en" }, listening_port: 47890 });
+  ui.emitFromHost(original);
+  ui.clearPosted();
+  const status = ui.byId.get("settings-save-status");
+  const launch = ui.byId.get("opt-launch");
+  const port = ui.byId.get("opt-port");
+  const retry = ui.byId.get("btn-retry-settings");
+  launch.checked = true;
+  launch.dispatchEvent("change");
+  const first = ui.postedMessages[0];
+  assert.ok(Number.isSafeInteger(first.request_id));
+  assert.ok(!status.classList.contains("is-saved"));
+  port.value = "49001";
+  port.dispatchEvent("input");
+  port.dispatchEvent("blur");
+  const second = ui.postedMessages[1];
+  assert.ok(second.request_id > first.request_id);
+  saveResult(ui, first);
+  ui.emitFromHost(original);
+  assert.equal(launch.checked, true);
+  assert.equal(port.value, "49001");
+  assert.ok(!status.classList.contains("is-saved"));
+  saveResult(ui, second, null);
+  assert.ok(status.classList.contains("is-error"));
+  assert.equal(retry.hidden, false);
+  ui.emitFromHost(original);
+  assert.equal(launch.checked, true);
+  assert.equal(port.value, "49001");
+  retry.click();
+  const third = ui.postedMessages[2];
+  assert.deepEqual(third.config, second.config);
+  assert.ok(third.request_id > second.request_id);
+  port.value = "49002";
+  port.dispatchEvent("input");
+  saveResult(ui, third);
+  assert.equal(port.value, "49002");
+  assert.ok(!status.classList.contains("is-saved"));
+  port.dispatchEvent("blur");
+  const latest = ui.postedMessages[3];
+  saveResult(ui, latest);
+  saveResult(ui, first, null);
+  assert.ok(status.classList.contains("is-saved"));
+  assert.equal(retry.hidden, true);
+  assert.equal(port.value, "49002");
+  assert.equal(ui.byId.get("kv-port").textContent, "47890");
+  assert.match(ui.byId.get("conn-details-preview").textContent, /:47890$/);
+  assert.match(ui.byId.get("port-activation").textContent, /restart/i);
+  ui.emitFromHost(makeSnapshot({ config: latest.config, listening_port: 49002 }));
+  assert.equal(ui.byId.get("kv-port").textContent, "49002");
+  assert.equal(ui.byId.get("port-activation").hidden, true);
+  ui.emitFromHost(makeSnapshot({ config: latest.config, listening_port: 47999, service_mode_active: true }));
+  assert.equal(port.value, "49002");
+  assert.equal(ui.byId.get("kv-port").textContent, "47999");
+  assert.match(ui.byId.get("port-activation").textContent, /service/i);
+});
+
+check("lost save result leaves the draft retryable and a late result cannot undo it", () => {
+  const ui = createUiHarness();
+  const original = makeSnapshot({ config: { language: "en" }, listening_port: null });
+  ui.emitFromHost(original);
+  assert.equal(ui.byId.get("kv-port").textContent, "—");
+  assert.match(ui.byId.get("port-activation").textContent, /service/i);
+  ui.clearPosted();
+  const relay = ui.byId.get("opt-relay");
+  relay.value = "HTTPS://relay.example.com/";
+  relay.dispatchEvent("input");
+  relay.dispatchEvent("keydown", { key: "Enter" });
+  const first = ui.postedMessages[0];
+  assert.equal(first.config.custom_relay_url, "https://relay.example.com");
+  ui.runTimer(10000);
+  const retry = ui.byId.get("btn-retry-settings");
+  assert.equal(retry.hidden, false);
+  ui.emitFromHost(original);
+  assert.equal(relay.value, first.config.custom_relay_url);
+  retry.click();
+  saveResult(ui, first);
+  const status = ui.byId.get("settings-save-status");
+  assert.ok(!status.classList.contains("is-saved"));
+  saveResult(ui, ui.postedMessages[1]);
+  assert.ok(status.classList.contains("is-saved"));
+  relay.dispatchEvent("blur");
+  assert.equal(ui.postedMessages.length, 2);
 });
 
 console.log(`[vela] Windows UI IPC contract passed (${assertionsRun} contract suites verified).`);

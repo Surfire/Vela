@@ -395,6 +395,61 @@ impl HostConfig {
         Self::load_for_service_agent_from(&sys_path, user_path.as_deref())
     }
 
+    pub fn save_user_edit(&mut self, edit: Self) -> Result<()> {
+        self.save_user_edit_to(edit, &active_user_config_path(), |enabled| {
+            let previous = query_launch_at_login().context("could not read launch at login")?;
+            if previous != enabled {
+                set_launch_at_login(enabled)?;
+                if query_launch_at_login() != Some(enabled) {
+                    set_launch_at_login(previous).context("could not restore launch at login")?;
+                    anyhow::bail!("could not confirm launch at login");
+                }
+            }
+            Ok(previous)
+        })
+    }
+
+    fn save_user_edit_to(
+        &mut self,
+        mut edit: Self,
+        path: &Path,
+        apply_login: impl Fn(bool) -> Result<bool>,
+    ) -> Result<()> {
+        ensure!(edit.port >= 1024, "invalid listen port");
+        let has_relay = !edit.custom_relay_url.trim().is_empty();
+        edit.normalize();
+        ensure!(
+            !has_relay
+                || edit
+                    .custom_relay_url
+                    .strip_prefix("https://")
+                    .is_some_and(|s| {
+                        !s.split(['/', '?', '#'])
+                            .next()
+                            .unwrap_or_default()
+                            .is_empty()
+                    }),
+            "invalid relay URL"
+        );
+        // The UI thread serializes edits. Do not publish any runtime settings until
+        // both stores have succeeded. Undo the HKCU change if atomic replace fails.
+        let previous_login = if edit.launch_at_login != self.launch_at_login {
+            Some(apply_login(edit.launch_at_login)?)
+        } else {
+            None
+        };
+        if let Err(err) = edit.save_to(path) {
+            if let Some(previous) = previous_login
+                && previous != edit.launch_at_login
+            {
+                apply_login(previous).context("could not restore launch at login")?;
+            }
+            return Err(err);
+        }
+        *self = edit;
+        Ok(())
+    }
+
     /// Saves to the default OS configuration path.
     pub fn save_default(&self) -> Result<()> {
         self.save_to(&active_user_config_path())
@@ -2017,6 +2072,84 @@ mod tests {
         std::env::temp_dir()
             .join(format!("vela-win-config-{tag}-{nanos}"))
             .join("config.json")
+    }
+
+    #[test]
+    fn user_edit_keeps_previous_settings_on_disk_and_login_failures_then_retries() {
+        let path = temp_config_path("save-edit");
+        let mut current = HostConfig::default();
+        current.save_to(&path).unwrap();
+        let previous = current.clone();
+        let edit = HostConfig {
+            port: 48123,
+            launch_at_login: true,
+            custom_relay_url: "https://relay.example/".into(),
+            ..previous.clone()
+        };
+
+        // The file is deliberately used as a directory, forcing a real atomic write failure.
+        let login = std::cell::Cell::new(false);
+        let apply_login = |enabled| Ok(login.replace(enabled));
+        assert!(
+            current
+                .save_user_edit_to(edit.clone(), &path.join("bad"), apply_login)
+                .is_err()
+        );
+        assert_eq!(current, previous);
+        assert!(!login.get());
+        assert_eq!(HostConfig::load_from(&path).unwrap(), previous);
+
+        // Another program enabled startup since our snapshot. A file failure
+        // must not undo a registry entry that this save never had to change.
+        login.set(true);
+        assert!(
+            current
+                .save_user_edit_to(edit.clone(), &path.join("bad"), apply_login)
+                .is_err()
+        );
+        assert!(login.get());
+        login.set(false);
+
+        assert!(
+            current
+                .save_user_edit_to(edit.clone(), &path, |_| anyhow::bail!("HKCU denied"))
+                .is_err()
+        );
+        assert_eq!(current, previous);
+        assert_eq!(HostConfig::load_from(&path).unwrap(), previous);
+
+        current.save_user_edit_to(edit, &path, apply_login).unwrap();
+        assert!(login.get());
+        assert_eq!(current.port, 48123);
+        assert_eq!(current.custom_relay_url, "https://relay.example");
+        assert_eq!(HostConfig::load_from(&path).unwrap(), current);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn user_edit_rejects_invalid_input_without_replacing_existing_settings() {
+        let path = temp_config_path("invalid-edit");
+        let mut current = HostConfig::default();
+        current.save_to(&path).unwrap();
+        for edit in [
+            HostConfig {
+                port: 80,
+                ..current.clone()
+            },
+            HostConfig {
+                custom_relay_url: "http://insecure.example".into(),
+                ..current.clone()
+            },
+        ] {
+            assert!(
+                current
+                    .save_user_edit_to(edit, &path, |_| Ok(false))
+                    .is_err()
+            );
+            assert_eq!(current, HostConfig::default());
+            assert_eq!(HostConfig::load_from(&path).unwrap(), current);
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

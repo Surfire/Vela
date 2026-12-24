@@ -55,6 +55,7 @@ pub enum HostToUi {
         authorized_peer_count: usize,
         pairing_json: String,
         qr_svg: String,
+        listening_port: Option<u16>,
         config: HostConfig,
         display: DisplayModeStatus,
         session: SessionStatusSnapshot,
@@ -81,6 +82,10 @@ pub enum HostToUi {
         discovered_hosts: Vec<DiscoveredHost>,
         active_viewer_slots: Vec<ViewerActiveSlotSummary>,
     },
+    ConfigSaveResult {
+        request_id: u64,
+        config: Option<HostConfig>,
+    },
     SwitchTab {
         tab: String,
     },
@@ -99,6 +104,7 @@ pub enum HostToUi {
 pub enum UiToHost {
     RequestState,
     SaveConfig {
+        request_id: u64,
         config: HostConfig,
     },
     CopyPairingJson,
@@ -1297,6 +1303,7 @@ mod tests {
             authorized_peer_count: 2,
             pairing_json: "{}".into(),
             qr_svg: String::new(),
+            listening_port: Some(47901),
             config: HostConfig::default(),
             display: DisplayModeStatus::default(),
             session: SessionStatusSnapshot::default(),
@@ -1353,6 +1360,7 @@ mod tests {
         assert!(json.contains("\"control_mode\":\"full_control\""));
         assert!(json.contains("\"serving_display_mode\":\"primary\""));
         assert!(json.contains("\"service_mode_active\":true"));
+        assert!(json.contains("\"listening_port\":47901"));
         assert!(json.contains("\"update_available_version\":\"0.5.0\""));
         assert!(json.contains("\"session_controls_available\":true"));
         assert!(json.contains("\"can_return_windows\":true"));
@@ -1369,6 +1377,7 @@ mod tests {
             authorized_peer_count: 0,
             pairing_json: "{}".into(),
             qr_svg: String::new(),
+            listening_port: Some(47901),
             config: HostConfig::default(),
             display: DisplayModeStatus::default(),
             session: SessionStatusSnapshot::default(),
@@ -1412,6 +1421,29 @@ mod tests {
     fn decodes_ui_messages_plain_and_double_encoded() {
         let msg = decode_ui_message(r#"{"type":"request_state"}"#).unwrap();
         assert_eq!(msg, UiToHost::RequestState);
+        let save =
+            decode_ui_message(r#"{"type":"save_config","request_id":42,"config":{"port":48123}}"#)
+                .unwrap();
+        let UiToHost::SaveConfig { request_id, config } = save else {
+            panic!("expected save_config");
+        };
+        assert_eq!(request_id, 42);
+        assert_eq!(config.port, 48123);
+        let failed = serde_json::to_value(HostToUi::ConfigSaveResult {
+            request_id,
+            config: None,
+        })
+        .unwrap();
+        assert_eq!(
+            failed,
+            serde_json::json!({"type":"config_save_result","request_id":42,"config":null})
+        );
+        let saved = serde_json::to_value(HostToUi::ConfigSaveResult {
+            request_id,
+            config: Some(config),
+        })
+        .unwrap();
+        assert_eq!(saved["config"]["port"], 48123);
         let nested = decode_ui_message(r#""{\"type\":\"check_updates\"}""#).unwrap();
         assert_eq!(nested, UiToHost::CheckUpdates { channel: None });
         let with_channel =
