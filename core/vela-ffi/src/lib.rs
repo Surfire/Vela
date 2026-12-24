@@ -5943,8 +5943,19 @@ mod tests {
             );
             assert_eq!(max_fps, 60);
 
-            // Also verify ABR ticks actually ramp above 25 Mbps all the way to 45 Mbps @ 60 fps.
-            for _ in 0..150 {
+            // Exercise actual loopback video traffic: idle timer ticks cannot establish bandwidth.
+            let payload = vec![0x42; 16 * 1024];
+            for fid in 0..150 {
+                assert!(unsafe {
+                    vela_server_send_video(
+                        handle, 1, fid, u64::from(fid) * 50_000, 1280, 720, VideoCodec::Hevc as u8,
+                        if fid == 0 { vela_protocol::VIDEO_FLAG_KEYFRAME } else { 0 },
+                        payload.as_ptr(), payload.len(),
+                    )
+                });
+                let media = tokio::time::timeout(Duration::from_secs(1), client.recv_media())
+                    .await.expect("video receive deadline").expect("loopback video");
+                assert!(matches!(media, ReceivedMedia::Video { header, .. } if header.frame_id == fid));
                 let hit_45m = state
                     .abr_updates
                     .lock()
