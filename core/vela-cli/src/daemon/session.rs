@@ -279,6 +279,14 @@ impl Drop for RemoteAgentSession {
     }
 }
 
+fn connection_failure(reason: String, fallback: &str) -> Box<ApiResponse> {
+    if vela_transport::is_auth_rejection(&reason) {
+        Box::new(ApiResponse::err("PAIRING_REJECTED", reason, false))
+    } else {
+        Box::new(ApiResponse::err(fallback, reason, true))
+    }
+}
+
 impl RemoteAgentSession {
     pub async fn connect(params: ConnectParams) -> Result<Self, Box<ApiResponse>> {
         let t_start = Instant::now();
@@ -313,15 +321,7 @@ impl RemoteAgentSession {
             Duration::from_secs(10),
         )
         .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            let code = if msg.contains("401") || msg.to_ascii_lowercase().contains("unauth") {
-                "PAIRING_REJECTED"
-            } else {
-                "CONNECT_FAILED"
-            };
-            Box::new(ApiResponse::err(code, msg, code != "PAIRING_REJECTED"))
-        })?;
+        .map_err(|e| connection_failure(e.to_string(), "CONNECT_FAILED"))?;
 
         let session = Arc::new(raw_session);
         let state = Arc::new(Mutex::new(SharedState {
@@ -492,17 +492,7 @@ impl RemoteAgentSession {
             Ok(Ok(Err(reason))) => {
                 ctrl_task.abort();
                 media_task.abort();
-                let code =
-                    if reason.contains("401") || reason.to_ascii_lowercase().contains("unauth") {
-                        "PAIRING_REJECTED"
-                    } else {
-                        "HANDSHAKE_FAILED"
-                    };
-                return Err(Box::new(ApiResponse::err(
-                    code,
-                    reason,
-                    code != "PAIRING_REJECTED",
-                )));
+                return Err(connection_failure(reason, "HANDSHAKE_FAILED"));
             }
             _ => {
                 ctrl_task.abort();
@@ -3396,4 +3386,28 @@ fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
         out.push_str(&format!("{b:02x}"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_auth_errors_stop_dial_or_handshake_retries() {
+        for fallback in ["CONNECT_FAILED", "HANDSHAKE_FAILED"] {
+            let timeout = "all candidate endpoints failed: 127.0.0.1:54010: TLS error: QUIC handshake timed out";
+            let error = connection_failure(timeout.into(), fallback).error.unwrap();
+            assert_eq!(error.code, fallback);
+            assert!(error.retryable);
+            for reason in [
+                "error 401",
+                "401 unauthorized",
+                "closed by peer: revoked (code 401)",
+            ] {
+                let error = connection_failure(reason.into(), fallback).error.unwrap();
+                assert_eq!(error.code, "PAIRING_REJECTED");
+                assert!(!error.retryable);
+            }
+        }
+    }
 }

@@ -59,10 +59,18 @@ pub const SESSION_HANDOFF_RETRY_DELAYS_MS: [u64; 6] = [200, 450, 900, 1_800, 3_5
 /// graceful daemon handoff (`"session handoff"` or `"server shutdown (code 0)"`).
 pub fn is_session_handoff_disconnect(reason: &str) -> bool {
     let lower = reason.trim().to_ascii_lowercase();
-    lower.contains("session handoff")
-        || lower.contains("session_handoff")
-        || lower.ends_with("server shutdown")
-        || (lower.contains("server shutdown") && lower.contains("code 0"))
+    // Match the complete peer reason, including when wrapped in a QUIC read error.
+    let detail = lower.strip_prefix("control closed: ").unwrap_or(&lower);
+    let detail = detail
+        .strip_prefix("quic read error: connection lost (")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(detail);
+    let detail = detail.strip_prefix("closed by peer: ").unwrap_or(detail);
+    let message = detail.strip_suffix(" (code 0)").unwrap_or(detail);
+    matches!(
+        message,
+        "session handoff" | "session_handoff" | "server shutdown"
+    )
 }
 
 /// Classifies a transport / handshake error string into a typed [`DisconnectKind`].
@@ -74,18 +82,28 @@ pub fn classify_disconnect_reason(reason: &str, user_closed: bool) -> Disconnect
     if lower.is_empty() {
         return DisconnectKind::UserRequested;
     }
-    if lower.contains("401")
-        || lower.contains("unauthorized")
-        || lower.contains("fingerprint mismatch")
-        || lower.contains("invalid peer certificate")
-        || lower.contains("pairing_token")
-        || lower.contains("pairing token")
-        || lower.contains("配对码")
-        || lower.contains("未授权")
+    if vela_transport::is_auth_rejection(reason)
+        || reason.contains("配对码")
+        || reason.contains("未授权")
     {
         return DisconnectKind::PairingRejected;
     }
-    if reason.contains("远程主机主动断开") || lower.contains("remote host disconnected") {
+    if lower.contains("cancel")
+        || lower.contains("closed locally")
+        || lower.contains("locally closed")
+    {
+        return DisconnectKind::UserRequested;
+    }
+    // A failed or rejected switch is an explicit close, even during the unlock grace period.
+    if reason.contains("远程主机主动断开")
+        || lower.contains("remote host disconnected")
+        || lower.contains("peer closed connection (")
+        || (lower.contains("(code ") && !lower.contains("(code 0)"))
+        || (["session handoff", "session_handoff", "server shutdown"]
+            .iter()
+            .any(|signal| lower.contains(signal))
+            && !is_session_handoff_disconnect(reason))
+    {
         return DisconnectKind::RemoteClosed;
     }
     DisconnectKind::NetworkLost
@@ -1117,6 +1135,24 @@ mod tests {
             DisconnectKind::NetworkLost
         );
         assert_eq!(
+            classify_disconnect_reason(
+                "all candidate endpoints failed: 127.0.0.1:54010: TLS error: QUIC handshake timed out",
+                false,
+            ),
+            DisconnectKind::NetworkLost
+        );
+        for reason in [
+            "closed by peer: revoked (code 401)",
+            "QUIC connection error: error 401",
+            "401 unauthorized",
+        ] {
+            assert_eq!(
+                classify_disconnect_reason(reason, false),
+                DisconnectKind::PairingRejected,
+                "{reason}"
+            );
+        }
+        assert_eq!(
             classify_disconnect_reason("anything", true),
             DisconnectKind::UserRequested
         );
@@ -1125,6 +1161,9 @@ mod tests {
         ));
         assert!(is_session_handoff_disconnect(
             "closed by peer: session handoff (code 0)"
+        ));
+        assert!(is_session_handoff_disconnect(
+            "QUIC read error: connection lost (closed by peer: session handoff (code 0))"
         ));
         assert!(!is_session_handoff_disconnect(
             "connection lost: idle timeout"

@@ -2688,6 +2688,16 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(upgraded?.desiredRefreshHzUpdate, 120)
     }
 
+    func testDisconnectClassifierSeparatesEndpointPortFromAuthStatus() {
+        let timeout = "all candidate endpoints failed: 127.0.0.1:54010: TLS error: QUIC handshake timed out"
+        XCTAssertFalse(VelaViewerSessionPool.isTerminalDisconnect(timeout))
+        XCTAssertTrue(VelaViewerSessionPool.formatDisconnectMessage(reason: timeout, wasConnected: false).contains(timeout))
+        for reason in ["error 401", "401 unauthorized", "closed by peer: revoked (code 401)"] {
+            XCTAssertTrue(VelaViewerSessionPool.isTerminalDisconnect(reason), reason)
+            XCTAssertTrue(VelaViewerSessionPool.formatDisconnectMessage(reason: reason, wasConnected: false).contains("被主机拒绝"), reason)
+        }
+    }
+
     func testUnlockHandoffTimeoutIsBoundToWindowsConnectionAndRequest() {
         let timeout = "control closed: QUIC read error: connection lost (timed out)"
         for desktop: VelaDesktopStateKind in [.locked, .preLogon] {
@@ -2699,8 +2709,15 @@ final class VelaDesktopClientTests: XCTestCase {
             slot.rejectUnlock(requestId: 8)
             XCTAssertTrue(slot.shouldReconnectAfterDisconnect(timeout, now: 22))
             XCTAssertTrue(slot.shouldReconnectAfterDisconnect("connection reset by peer", now: 30))
-            for reason in ["unauthorized", "401 pairing rejected", "cancelled", "locally closed"] {
-                XCTAssertFalse(slot.shouldReconnectAfterDisconnect(reason, now: 22))
+            for reason in [
+                "unauthorized", "401 pairing rejected", "cancelled", "locally closed",
+                "control closed: closed by peer: session handoff (code 503)",
+                "control closed: closed by peer: maintenance (code 503)",
+                "control closed: QUIC read error: connection lost (closed by peer: session handoff failed (code 0))",
+                "control closed: unexpected server shutdown (code 0)"
+            ] {
+                XCTAssertFalse(slot.shouldReconnectAfterDisconnect(reason, now: 22), reason)
+                XCTAssertFalse(VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(reason: reason, wasConnected: true), reason)
             }
             XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 32.1))
             slot.rejectUnlock(requestId: 9)

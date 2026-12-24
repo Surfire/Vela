@@ -7707,11 +7707,21 @@ mod cross_platform_tests {
 
     #[test]
     fn windows_unlock_does_not_override_intentional_close_or_auth_rejection() {
-        for kind in [
-            DisconnectKind::UserRequested,
-            DisconnectKind::RemoteClosed,
-            DisconnectKind::PairingRejected,
+        use crate::viewer::client_conn::classify_disconnect_reason;
+        for (reason, user_closed) in [
+            ("connection closed", true),
+            ("remote host disconnected", false),
+            ("error 401", false),
+            ("cancelled", false),
+            ("closed by peer: session handoff (code 503)", false),
+            ("closed by peer: maintenance (code 503)", false),
+            ("closed by peer: session handoff failed (code 0)", false),
+            (
+                "TLS error: peer closed connection (503: session handoff)",
+                false,
+            ),
         ] {
+            let kind = classify_disconnect_reason(reason, user_closed);
             let pool = ViewerSessionPool::new();
             let mut coord = ViewerSessionCoordinator::new();
             pool.open_slot(sample_host("win", "WinStation"));
@@ -7719,28 +7729,31 @@ mod cross_platform_tests {
             pool.mark_slot_connected("win", "127.0.0.1", false);
             assert!(
                 coord
-                    .evaluate_handoff_disconnect(
-                        &pool,
-                        "win",
-                        kind,
-                        "connection closed",
-                        true,
-                        true
-                    )
-                    .is_none()
+                    .evaluate_handoff_disconnect(&pool, "win", kind, reason, true, true)
+                    .is_none(),
+                "{reason}"
             );
         }
     }
 
     #[test]
     fn windows_explicit_handoff_reconnects_without_an_unlock() {
-        for reason in ["session handoff", "server shutdown"] {
+        for (reason, should_retry) in [
+            ("session handoff", true),
+            ("server shutdown", true),
+            ("closed by peer: session handoff (code 503)", false),
+            (
+                "QUIC read error: connection lost (closed by peer: session handoff failed (code 0))",
+                false,
+            ),
+            ("closed by peer: unexpected server shutdown (code 0)", false),
+        ] {
             let pool = ViewerSessionPool::new();
             let mut coord = ViewerSessionCoordinator::new();
             pool.open_slot(sample_host("win", "WinStation"));
             coord.allocate_generation("win");
             pool.mark_slot_connected("win", "127.0.0.1", false);
-            assert!(
+            assert_eq!(
                 coord
                     .evaluate_handoff_disconnect(
                         &pool,
@@ -7751,6 +7764,7 @@ mod cross_platform_tests {
                         true
                     )
                     .is_some(),
+                should_retry,
                 "{reason}"
             );
         }

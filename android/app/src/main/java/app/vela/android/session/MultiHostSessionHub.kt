@@ -290,7 +290,7 @@ class HostSessionSlot<S : Any>(
         // An old Windows agent may exit before sending its close reason. The usual 20s
         // QUIC idle timeout must still fall inside this one-shot window.
         if (sentAt != null && unlockGeneration == connectGeneration && nowMs - sentAt in 0L..30_000L &&
-            reason != "closed" && reason != "peer disconnected"
+            SessionDisconnectClassifier.isUnexpectedDisconnect(reason)
         ) return SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF
         return kind
     }
