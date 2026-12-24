@@ -12,6 +12,8 @@ struct CountingAllocator;
 
 thread_local! {
     static COUNTING_ENABLED: Cell<bool> = const { Cell::new(false) };
+    // A successful realloc moves or resizes one block without changing this count.
+    static LIVE_BLOCKS: Cell<isize> = const { Cell::new(0) };
     static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
     static ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
 }
@@ -21,6 +23,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         let ptr = unsafe { System.alloc(layout) };
         COUNTING_ENABLED.with(|enabled| {
             if enabled.get() {
+                LIVE_BLOCKS.set(LIVE_BLOCKS.get() + 1);
                 ALLOC_COUNT.with(|c| c.set(c.get() + 1));
                 ALLOC_BYTES.with(|b| b.set(b.get() + layout.size()));
             }
@@ -29,6 +32,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if COUNTING_ENABLED.get() {
+            LIVE_BLOCKS.set(LIVE_BLOCKS.get() - 1);
+        }
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -36,6 +42,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         let ptr = unsafe { System.alloc_zeroed(layout) };
         COUNTING_ENABLED.with(|enabled| {
             if enabled.get() {
+                LIVE_BLOCKS.set(LIVE_BLOCKS.get() + 1);
                 ALLOC_COUNT.with(|c| c.set(c.get() + 1));
                 ALLOC_BYTES.with(|b| b.set(b.get() + layout.size()));
             }
@@ -416,4 +423,82 @@ fn poll_feedback_retains_twcc_buf_without_reallocation() {
         "poll_feedback should not reallocate twcc_buf across cycles (got {} allocs)",
         fb_stats.allocs
     );
+}
+
+// Exercise real Stream-per-Frame cancellation on one runtime thread. Count live allocation
+// growth, not RSS: the OS and allocator may retain freed pages between bursts.
+#[tokio::test(flavor = "current_thread")]
+async fn obsolete_gop_delivery_waiters_do_not_accumulate_until_disconnect() {
+    use std::net::Ipv4Addr;
+    use vela_protocol::ControlMessage;
+    use vela_transport::{ReceivedMedia, VelaServer, connect_race};
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let server = VelaServer::bind((Ipv4Addr::LOCALHOST, 0).into(), None).unwrap();
+        let connect = async {
+            let (client, _, _) = connect_race(
+                &[server.local_addr().unwrap()],
+                Some(&server.fingerprint_hex()),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            client
+                .send_control(&ControlMessage::Ping { ts_us: 1 })
+                .await
+                .unwrap();
+            client
+        };
+        let (sender, client) = tokio::join!(server.accept(), connect);
+        let sender = sender.unwrap();
+        let (tx, mut rx) = tokio::sync::watch::channel(0);
+        let reader = tokio::spawn(async move {
+            while let Ok(ReceivedMedia::Video { header, .. }) = client.recv_media().await {
+                if header.is_keyframe() && tx.send(header.gop_id).is_err() {
+                    break;
+                }
+            }
+        });
+        let send = async |gop_id, frame_id| {
+            let header = VideoFrameHeader {
+                gop_id,
+                ..make_header(frame_id, frame_id == 0)
+            };
+            sender
+                .send_video_frame(header, Bytes::from_static(b"video"))
+                .await
+                .unwrap();
+        };
+        let mut gop = 1;
+        // Warm the same connection, then supersede 4096 P frames in short bursts.
+        for (groups, measure) in [(128, false), (512, true)] {
+            if measure {
+                LIVE_BLOCKS.set(0);
+                COUNTING_ENABLED.set(true);
+            }
+            for _ in 0..groups {
+                send(gop, 0).await;
+                for id in 1..=8 {
+                    send(gop, id).await;
+                }
+                // Poll the writers so FIN is queued and the peer ACK is still pending.
+                tokio::task::yield_now().await;
+                gop += 1;
+            }
+            send(gop, 0).await;
+            rx.wait_for(|id| *id == gop).await.unwrap();
+            gop += 1;
+        }
+        COUNTING_ENABLED.set(false);
+        let retained = LIVE_BLOCKS.get();
+        eprintln!("retained blocks after 4096 obsolete frames: {retained}");
+        // Allow bounded outstanding streams and channel blocks, never one per cancellation.
+        assert!(
+            retained < 512,
+            "obsolete delivery waiters retained {retained} blocks"
+        );
+        reader.abort();
+    })
+    .await
+    .expect("new IDRs must still be delivered after repeated GOP changes");
 }

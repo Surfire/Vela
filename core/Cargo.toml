@@ -19,7 +19,10 @@ authors = ["Surfire"]
 bytes = "1.10"
 iroh = "1.6"
 postcard = { version = "1.1", features = ["alloc"] }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# 0.11.x backport of quinn-rs/quinn#2961. Return both to crates.io together
+# once a release frees stopped() registrations on local stream cancellation.
+quinn-proto = { git = "https://github.com/quinn-rs/quinn", rev = "bae3f1fa1a610ddd06306e0bf0a325c5f3754f48", default-features = false }
+quinn = { git = "https://github.com/quinn-rs/quinn", rev = "bae3f1fa1a610ddd06306e0bf0a325c5f3754f48", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
