@@ -34,6 +34,7 @@ typedef struct VelaClientHandle VelaClientHandle;
 /// - AUDIO_FRAME: 18-byte big-endian `AudioFrameHeader` body + Opus/PCM16 bytes
 /// - CURSOR_UPDATE: 30-byte big-endian `CursorUpdateHeader` body + optional PNG bytes
 /// - BINARY_ASSET: 15-byte big-endian `AssetFrameHeader` body + raw asset bytes
+/// - FILE_RECEIVED: UTF-8 JSON `{"transfer_id":...,"path":"...","size_bytes":...,"sha256_hex":"..."}`
 #define VELA_CLIENT_EVENT_CONNECTED     1
 #define VELA_CLIENT_EVENT_DISCONNECTED  2
 #define VELA_CLIENT_EVENT_CONTROL_JSON  3
@@ -42,6 +43,7 @@ typedef struct VelaClientHandle VelaClientHandle;
 #define VELA_CLIENT_EVENT_AUDIO_FRAME   6
 #define VELA_CLIENT_EVENT_CURSOR_UPDATE 7
 #define VELA_CLIENT_EVENT_BINARY_ASSET  8
+#define VELA_CLIENT_EVENT_FILE_RECEIVED 9
 
 /// Event kinds pushed from Rust `vela-rfb` Apple Screen Sharing (RFB 3.8/3.889) client.
 /// - CONNECTED: `width`/`height` framebuffer size; `data`/`data_len` optional UTF-8 server name
@@ -177,7 +179,7 @@ bool vela_server_authorize_file_transfer(
 bool vela_server_set_file_download_dir(const VelaServerHandle *handle, const char *dir_path);
 
 /// Asynchronously streams a local file to the active connected client over a secondary bidi QUIC stream,
-/// emitting `FileProgress` control messages at start and completion. Returns true if transfer was scheduled.
+/// emitting `FileProgress` control messages through 100% (done=false) or failure. Only a receiver can confirm save.
 bool vela_server_send_file(
     const VelaServerHandle *handle,
     uint64_t transfer_id,
@@ -427,6 +429,30 @@ bool vela_client_send_binary_asset(
 /// Rebinds the client's underlying UDP socket / notifies `iroh` after a network interface switch
 /// (Wi-Fi <-> Ethernet / 5G roaming) for seamless QUIC migration.
 bool vela_client_rebind_network(const VelaClientHandle *handle);
+
+/// Sets the destination directory for incoming peer file transfers on this client handle.
+/// When set, authorized incoming file streams (bounded to 512 MiB) emit `VELA_CLIENT_EVENT_FILE_RECEIVED`.
+bool vela_client_set_file_download_dir(
+    const VelaClientHandle *handle,
+    const char *dir_path
+);
+
+/// Authorizes an incoming file transfer (`transfer_id`, up to `max_size_bytes <= 512 MiB`) for this
+/// client session before `accept_file_stream` writes any bytes to disk.
+bool vela_client_authorize_file_transfer(
+    const VelaClientHandle *handle,
+    uint64_t transfer_id,
+    uint64_t max_size_bytes
+);
+
+/// Asynchronously streams a local file to the connected host over a secondary bidi QUIC stream (`0x04`),
+/// emitting `FileProgress` control messages through 100% (done=false) or failure. Only a receiver can confirm save.
+/// Returns true if the transfer was scheduled.
+bool vela_client_send_file(
+    const VelaClientHandle *handle,
+    uint64_t transfer_id,
+    const char *file_path
+);
 
 // --- Cross-Platform `vela-rfb` Apple Screen Sharing (RFB 3.8/3.889) C-ABI ---
 

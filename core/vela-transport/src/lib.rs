@@ -171,6 +171,23 @@ pub type FileTransferAuthorizer = Arc<dyn Fn(u64, u64) -> bool + Send + Sync>;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Keep cleanup with the open file, including while a blocking task owns it.
+/// Field order closes the handle before deleting an abandoned part on Windows.
+struct IncomingPart {
+    file: std::fs::File,
+    path: StagedPath,
+}
+
+struct StagedPath(PathBuf);
+
+impl Drop for StagedPath {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     let is_symlink = meta.file_type().is_symlink();
     #[cfg(windows)]
@@ -5561,7 +5578,10 @@ impl VelaSession {
                                 "refusing to write to symlink or reparse point",
                             ));
                         }
-                        return Ok::<_, std::io::Error>((f, candidate));
+                        return Ok::<_, std::io::Error>(IncomingPart {
+                            file: f,
+                            path: StagedPath(candidate),
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(e),
@@ -5573,8 +5593,8 @@ impl VelaSession {
             ))
         })
         .await;
-        let (mut file, temp_path) = match create_res {
-            Ok(Ok(pair)) => pair,
+        let mut part = match create_res {
+            Ok(Ok(part)) => part,
             Ok(Err(io_err)) => {
                 let _ = send.write_all(&[0x00]).await;
                 send.finish();
@@ -5600,8 +5620,6 @@ impl VelaSession {
             let n = match recv.read(&mut buf[..want]).await {
                 Ok(Some(n)) if n > 0 => n,
                 Ok(_) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
                     send.finish();
                     return Err(TransportError::FileTransfer(format!(
@@ -5610,8 +5628,6 @@ impl VelaSession {
                     )));
                 }
                 Err(e) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(&temp_path);
                     return Err(TransportError::FileTransfer(format!(
                         "file stream read error: {e}"
                     )));
@@ -5619,24 +5635,22 @@ impl VelaSession {
             };
             hasher.update(&buf[..n]);
             let write_res = tokio::task::spawn_blocking(move || {
-                file.write_all(&buf[..n])?;
-                Ok::<_, std::io::Error>((file, buf))
+                part.file.write_all(&buf[..n])?;
+                Ok::<_, std::io::Error>((part, buf))
             })
             .await;
             match write_res {
-                Ok(Ok((f, b))) => {
-                    file = f;
+                Ok(Ok((p, b))) => {
+                    part = p;
                     buf = b;
                     received += n as u64;
                 }
                 Ok(Err(io_err)) => {
-                    let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
                     send.finish();
                     return Err(TransportError::Io(io_err));
                 }
                 Err(join_err) => {
-                    let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
                     send.finish();
                     return Err(TransportError::FileTransfer(format!(
@@ -5651,8 +5665,6 @@ impl VelaSession {
         match recv.read(&mut extra).await {
             Ok(None) => {}
             Ok(Some(_)) => {
-                drop(file);
-                let _ = std::fs::remove_file(&temp_path);
                 let _ = send.write_all(&[0x00]).await;
                 send.finish();
                 return Err(TransportError::FileTransfer(
@@ -5660,17 +5672,19 @@ impl VelaSession {
                 ));
             }
             Err(e) => {
-                drop(file);
-                let _ = std::fs::remove_file(&temp_path);
                 return Err(TransportError::FileTransfer(format!(
                     "file stream EOF check error: {e}"
                 )));
             }
         }
 
-        tokio::task::spawn_blocking(move || file.flush())
-            .await
-            .map_err(|e| TransportError::FileTransfer(format!("file flush task failed: {e}")))??;
+        let mut temp_path = tokio::task::spawn_blocking(move || {
+            part.file.flush()?;
+            drop(part.file);
+            Ok::<_, std::io::Error>(part.path)
+        })
+        .await
+        .map_err(|e| TransportError::FileTransfer(format!("file flush task failed: {e}")))??;
 
         send.write_all(&[FILE_STREAM_ACK_OK]).await?;
         send.finish();
@@ -5681,7 +5695,8 @@ impl VelaSession {
         let digest: [u8; 32] = hasher.finalize().into();
         Ok((
             header.transfer_id,
-            temp_path,
+            // Transfer ownership only after the staging ACK was written.
+            std::mem::take(&mut temp_path.0),
             received,
             format_fingerprint_hex(&digest),
         ))
@@ -7840,6 +7855,82 @@ mod tests {
         assert!(!is_newer_dgram_seq(1, Some(2)));
         assert!(is_newer_dgram_seq(0, Some(u32::MAX)));
         assert!(!is_newer_dgram_seq(u32::MAX, Some(0)));
+    }
+
+    #[tokio::test]
+    async fn file_receiver_cancellation_removes_incomplete_part() {
+        check_interrupted_receive(true).await;
+    }
+
+    #[tokio::test]
+    async fn file_receiver_failed_ack_removes_complete_part() {
+        check_interrupted_receive(false).await;
+    }
+
+    async fn check_interrupted_receive(cancel: bool) {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let dst = std::env::temp_dir().join(format!(
+            "vela_part_cancel_{}_{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dst).unwrap();
+        let dest = dst.clone();
+        let receiver = tokio::spawn(async move {
+            let session = server.accept().await.unwrap();
+            session.recv_control().await.unwrap();
+            session.accept_file_stream(&dest).await
+        });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        let (mut send, mut ack) = client.conn.open_bi().await.unwrap();
+        if !cancel {
+            // Refuse only the response stream. The full file still arrives and is flushed.
+            ack.stop(1);
+        }
+        let mut head = BytesMut::new();
+        FileStreamHeader {
+            transfer_id: 7,
+            size_bytes: 2,
+        }
+        .encode(&mut head);
+        head.extend_from_slice(b"x");
+        send.write_all(&head).await.unwrap();
+
+        // Hold back the last byte until the first one has reached the staging file.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if std::fs::read_dir(&dst)
+                    .unwrap()
+                    .flatten()
+                    .any(|p| std::fs::read(p.path()).unwrap() == b"x")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if cancel {
+            receiver.abort();
+            assert!(receiver.await.unwrap_err().is_cancelled());
+        } else {
+            send.write_all(b"y").await.unwrap();
+            send.finish();
+            let failure = receiver.await.unwrap().unwrap_err();
+            assert!(matches!(failure, TransportError::Write(_)), "{failure}");
+        }
+        let remaining = std::fs::read_dir(&dst).unwrap().count();
+        std::fs::remove_dir_all(dst).unwrap();
+        assert_eq!(remaining, 0, "interrupted transfer left a staging file");
     }
 
     #[tokio::test]

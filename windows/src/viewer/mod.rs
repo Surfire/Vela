@@ -254,7 +254,7 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
             ClientSlotEvent::CursorUpdate { .. } => {
                 rx_cur_c.fetch_add(1, Ordering::Relaxed);
             }
-            ClientSlotEvent::StillFrame { .. } => {}
+            ClientSlotEvent::StillFrame { .. } | ClientSlotEvent::FileReceived { .. } => {}
         },
     );
 
