@@ -4180,6 +4180,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
             if hasValidVirtual && b == vBounds { return nil }
             return b
         }
+        if physical.isEmpty && mainBounds.width > 1 && mainBounds.height > 1 {
+            return ([mainBounds], mainBounds)
+        }
         let primary = (mainBounds.width > 1 && mainBounds.height > 1 && !(hasValidVirtual && mainBounds == vBounds))
             ? mainBounds
             : (physical.first ?? CGRect(x: 0, y: 0, width: 1440, height: 900))

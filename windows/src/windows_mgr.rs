@@ -1556,9 +1556,8 @@ mod windows_impl {
     use super::{
         APP_ICON_SIZE, DisplayPlacementBounds, MAX_WINDOW_THUMBNAILS, MonitorDescriptor,
         SavedWindowRect, bgra_to_rgba, capture_display_thumbnails_with, compute_evacuated_rect,
-        compute_pulled_rect, compute_thumbnail_dimensions, encode_bgra_thumbnail_base64,
-        encode_rgba_png_base64, is_auto_follow_window_size, is_center_in_monitor,
-        scale_rgba_bilinear,
+        compute_thumbnail_dimensions, encode_bgra_thumbnail_base64, encode_rgba_png_base64,
+        is_auto_follow_window_size, is_center_in_monitor, scale_rgba_bilinear,
     };
     use crate::png_util;
     use std::collections::HashMap;
@@ -1945,16 +1944,6 @@ mod windows_impl {
             }
         }
         bring_window_to_front_win32(hwnd);
-    }
-
-    pub fn move_window_to_monitor(
-        window_id: u32,
-        target_monitor: (i32, i32, i32, i32),
-    ) -> Option<SavedWindowRect> {
-        let (orig, was_iconic) = snapshot_window_rect_win32(window_id)?;
-        let dst = compute_pulled_rect(orig, target_monitor);
-        apply_pulled_window_rect_win32(window_id, dst, was_iconic, orig.was_maximized);
-        Some(orig)
     }
 
     pub fn restore_window_rect(window_id: u32, rect: SavedWindowRect) {
@@ -2596,25 +2585,6 @@ mod windows_impl {
         let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         let (app_name, bundle_id) = process_exe_info(pid);
         (pid, app_name, bundle_id)
-    }
-
-    pub fn window_display_id_win32(window_id: u32, displays: &[DisplayPlacementBounds]) -> String {
-        let hwnd = HWND(window_id as isize as *mut c_void);
-        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
-            return "primary".to_string();
-        }
-        let mut rect = RECT::default();
-        let rect_tuple = if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
-            (
-                rect.left,
-                rect.top,
-                (rect.right - rect.left).max(1),
-                (rect.bottom - rect.top).max(1),
-            )
-        } else {
-            (0, 0, 1, 1)
-        };
-        resolve_hwnd_display_id(hwnd, displays, rect_tuple)
     }
 
     fn resolve_hwnd_display_id(
