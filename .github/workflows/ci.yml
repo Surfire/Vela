@@ -158,6 +158,7 @@ jobs:
       - name: Verify macOS DMG/ZIP/SHA256 packaging pipeline
         if: needs.scope.outputs.full_release_check == 'true'
         run: |
+          python3 -B scripts/test_release_workflow.py -k community_package
           printf 'CI packaging dry-run\n' > /tmp/vela-ci-notes.txt
           VELA_ALLOW_UNSIGNED=1 scripts/package-macos-release.sh /tmp/vela-ci-dist /tmp/vela-ci-notes.txt
           (cd /tmp/vela-ci-dist && shasum -a 256 -c SHA256SUMS.txt)
