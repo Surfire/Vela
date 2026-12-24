@@ -15,14 +15,14 @@ class BoundedVideoFrameQueueTest {
         val lateA = outputs.register(PendingVideoFrame(8L, false, byteArrayOf(2), renderEpoch = 2L))
         val bPts = outputs.register(a.copy(renderEpoch = 2L, keyframeReceivedNs = 150L))
         assertTrue(aPts != bPts)
-        assertNull(outputs.take(999L))
-        assertEquals(50L, outputs.take(lateA)!!.gopStartNs)
-        assertEquals(1L, outputs.take(aPts)!!.renderEpoch)
-        assertNull(outputs.take(aPts))
-        assertEquals(150L, outputs.take(bPts)!!.gopStartNs)
+        assertNull("Do not render delayed buffers submitted in the old epoch", outputs.takeForRendering(aPts, 2L))
+        assertNull("Only a recorded input can yield a renderable output", outputs.takeForRendering(999L, 2L))
+        assertEquals(50L, outputs.takeForRendering(lateA, 2L)!!.gopStartNs)
+        assertNull(outputs.takeForRendering(aPts, 2L))
+        assertEquals(150L, outputs.takeForRendering(bPts, 2L)!!.gopStartNs)
         outputs.register(a)
         outputs.clear()
-        assertNull(outputs.take(aPts))
+        assertNull(outputs.takeForRendering(aPts, 1L))
     }
 
 

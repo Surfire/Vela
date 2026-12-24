@@ -341,9 +341,10 @@ internal class KotlinCodecOutputs {
         return ptsUs
     }
 
-    fun take(ptsUs: Long): Frame? {
+    fun takeForRendering(ptsUs: Long, currentEpoch: Long): Frame? {
         val index = inFlight.indexOfFirst { it.ptsUs == ptsUs }
-        return if (index < 0) null else inFlight.removeAt(index)
+        if (index < 0) return null
+        return inFlight.removeAt(index).takeIf { it.renderEpoch == currentEpoch }
     }
 
     fun clear() {
@@ -1432,50 +1433,50 @@ class FrameSurfacePresenter(
                                 ) {
                                     if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
                                     try {
-                                        val shouldRender = info.size > 0 &&
+                                        val hasPicture = info.size > 0 &&
                                             (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
-                                        if (shouldRender) {
-                                            val targetIntervalNs = (1_000_000_000.0 / targetRefreshHz.coerceIn(60f, 120f)).toLong()
-                                            val renderTsNs = playoutPacer.computeRenderTimestampNs(
-                                                System.nanoTime(),
-                                                info.presentationTimeUs,
-                                                targetIntervalNs
-                                            )
-                                            if (renderTsNs != null) {
-                                                activeCodec.releaseOutputBuffer(index, renderTsNs)
-                                            } else {
-                                                activeCodec.releaseOutputBuffer(index, true)
-                                            }
-                                        } else {
+                                        val meta = if (hasPicture) codecOutputs.takeForRendering(
+                                            info.presentationTimeUs,
+                                            firstFrameTracker.currentEpoch
+                                        ) else null
+                                        if (meta == null) {
                                             activeCodec.releaseOutputBuffer(index, false)
+                                            return
                                         }
-                                        if (shouldRender) {
-                                            val meta = codecOutputs.take(info.presentationTimeUs)
-                                            val cfg = configuredKey
-                                            val w = cfg?.width ?: 0
-                                            val h = cfg?.height ?: 0
-                                            hideStillOverlayIfVisible()
-                                            val renderedEpoch = meta?.renderEpoch ?: firstFrameTracker.currentEpoch
-                                            if (firstFrameTracker.isEpochCurrent(renderedEpoch)) {
-                                                if (firstFrameTracker.tryMarkRendered(renderedEpoch, outputActuallyRendered = true)) {
-                                                    onFirstFrameRendered?.let { cb ->
-                                                        mainHandler.post {
-                                                            if (!released.get() && firstFrameTracker.isEpochCurrent(renderedEpoch)) {
-                                                                cb()
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                onVideoFrameRendered?.let { cb ->
-                                                    mainHandler.post {
-                                                        if (!released.get() && firstFrameTracker.isEpochCurrent(renderedEpoch)) {
-                                                            cb(w, h, meta?.gopStartNs ?: 0L)
-                                                        }
+                                        val targetIntervalNs = (1_000_000_000.0 / targetRefreshHz.coerceIn(60f, 120f)).toLong()
+                                        val renderTsNs = playoutPacer.computeRenderTimestampNs(
+                                            System.nanoTime(),
+                                            info.presentationTimeUs,
+                                            targetIntervalNs
+                                        )
+                                        if (renderTsNs != null) {
+                                            activeCodec.releaseOutputBuffer(index, renderTsNs)
+                                        } else {
+                                            activeCodec.releaseOutputBuffer(index, true)
+                                        }
+                                        val renderedEpoch = meta.renderEpoch
+                                        if (!firstFrameTracker.isEpochCurrent(renderedEpoch)) return
+                                        val cfg = configuredKey
+                                        val w = cfg?.width ?: 0
+                                        val h = cfg?.height ?: 0
+                                        hideStillOverlayIfVisible()
+                                        if (firstFrameTracker.tryMarkRendered(renderedEpoch, outputActuallyRendered = true)) {
+                                            onFirstFrameRendered?.let { cb ->
+                                                mainHandler.post {
+                                                    if (!released.get() && firstFrameTracker.isEpochCurrent(renderedEpoch)) {
+                                                        cb()
                                                     }
                                                 }
                                             }
-                                            recordDecodedFrames(1, w, h, false)
                                         }
+                                        onVideoFrameRendered?.let { cb ->
+                                            mainHandler.post {
+                                                if (!released.get() && firstFrameTracker.isEpochCurrent(renderedEpoch)) {
+                                                    cb(w, h, meta.gopStartNs)
+                                                }
+                                            }
+                                        }
+                                        recordDecodedFrames(1, w, h, false)
                                     } catch (t: Throwable) {
                                         VelaDiagnosticLog.e(
                                             "MediaCodec",

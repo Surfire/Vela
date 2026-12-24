@@ -625,6 +625,34 @@ class SessionLifecycleAndSecurityTest {
     }
 
     @Test
+    fun sessionFileConsentDoesNotAuthorizeAnotherHostOrReconnect() {
+        val registry = MultiHostFileTransferRegistry()
+        assertFalse(registry.shouldAutoAccept("host-a", 4, globallyEnabled = false))
+        registry.allowSessionAutoAccept("host-a", 4)
+        assertTrue(registry.shouldAutoAccept("host-a", 4, globallyEnabled = false))
+        assertFalse("A standby host has no session consent", registry.shouldAutoAccept("host-b", 4, globallyEnabled = false))
+        assertFalse("A new connection has no session consent", registry.shouldAutoAccept("host-a", 5, globallyEnabled = false))
+        assertTrue(registry.shouldAutoAccept("host-b", 4, globallyEnabled = true))
+        registry.cleanupHost("host-a")
+        assertFalse(registry.shouldAutoAccept("host-a", 4, globallyEnabled = false))
+    }
+
+    @Test
+    fun staleFileDialogCannotClaimAReplacementOrAnotherHostOffer() {
+        val registry = MultiHostFileTransferRegistry()
+        val shown = PendingIncomingFileOffer(9L, "example.dat", 3L)
+        val replacement = shown.copy()
+        registry.setPendingIncomingOffer("host-a", shown)
+        registry.setPendingIncomingOffer("host-b", shown.copy())
+        assertFalse(registry.claimPendingIncomingOffer("host-b", shown))
+        registry.setPendingIncomingOffer("host-a", replacement)
+        assertFalse(registry.claimPendingIncomingOffer("host-a", shown))
+        assertTrue(registry.claimPendingIncomingOffer("host-a", replacement))
+        assertFalse(registry.claimPendingIncomingOffer("host-a", replacement))
+        assertNotNull(registry.getPendingIncomingOffer("host-b"))
+    }
+
+    @Test
     fun helloAckSyncsAutoColorRefreshPlacementAndPreservesOrientationLockedOnReconnect() {
         val sentQuality = mutableListOf<String>()
         val sentRefresh = mutableListOf<Int>()
