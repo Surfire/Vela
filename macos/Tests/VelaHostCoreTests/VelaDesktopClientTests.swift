@@ -570,7 +570,11 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(decoder.continuityGapCount, 1)
         XCTAssertEqual(decoder.decodeErrorCount, 0)
 
-        // Recovery on GOP 2 IDR (index 6) + subsequent P-frame (index 7) -> immediate clean decode!
+        // Also start a new receiver with no reference pictures from the first GOP.
+        let freshDecoder = VelaHardwareVideoDecoder()
+        let recovery = collector.frames[6].annexB
+        let types = VelaAnnexBParser.nalUnitRanges(in: recovery).map { (recovery[$0.lowerBound] >> 1) & 0x3f }
+        print("[hevc-recovery] Forced keyframe NAL types \(types)")
         for idx in 6..<8 {
             let f = collector.frames[idx]
             let frame = VelaDecodedVideoFrame(
@@ -583,6 +587,11 @@ final class VelaDesktopClientTests: XCTestCase {
                 flags: f.isKey ? 0x01 : 0x00,
                 annexB: f.annexB
             )
+            if case .decoded = freshDecoder.decode(frame) {
+                // A new receiver can also start at this point.
+            } else {
+                XCTFail("Cannot start decoding from forced keyframe, frame \(idx), NAL types \(types)")
+            }
             if case .decoded = decoder.decode(frame) {
                 // Cleanly recovered!
             } else {
