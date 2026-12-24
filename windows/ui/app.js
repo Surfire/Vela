@@ -453,7 +453,130 @@
     toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
   }
 
-  function renderSystemHealth(s, zh) {
+  const SERVICE_HEALTH = {
+    "service-ready": {
+      cls: "badge green",
+      zh: "后台服务就绪",
+      en: "Service Ready",
+      zhHint: "SCM 服务运行中，当前会话心跳、监听与版本均已核验。",
+      enHint: "SCM running with verified session heartbeat, listener, and version match.",
+    },
+    "desktop-mode": {
+      cls: "badge",
+      zh: "桌面模式就绪",
+      en: "Desktop Mode",
+      zhHint: "正在交互桌面进程直接提供服务（非后台服务模式）。",
+      enHint: "Hosted directly in the interactive desktop process.",
+    },
+    "starting": {
+      cls: "badge amber",
+      zh: "启动中",
+      en: "Starting",
+      zhHint: "后台服务正在启动或等待会话代理就绪。",
+      enHint: "Background service is starting or awaiting session agent.",
+      blocksPairing: true,
+    },
+    "stopped": {
+      cls: "badge amber",
+      zh: "服务已停止",
+      en: "Stopped",
+      zhHint: "后台服务停止，设备暂时无法连接。修复服务后再试。",
+      enHint: "The background service stopped. Repair it to reconnect devices.",
+      blocksPairing: true,
+      canRepair: true,
+    },
+    "paused": {
+      cls: "badge amber",
+      zh: "服务已暂停",
+      en: "Service Paused",
+      zhHint: "后台服务暂停，设备暂时无法连接。修复服务后再试。",
+      enHint: "The background service is paused. Repair it to reconnect devices.",
+      blocksPairing: true,
+      canRepair: true,
+    },
+    "stopping": {
+      cls: "badge amber",
+      zh: "服务正在停止",
+      en: "Service Stopping",
+      zhHint: "后台服务正在停止，请等待状态更新。",
+      enHint: "The background service is stopping. Wait for its status to update.",
+      blocksPairing: true,
+    },
+    "not-installed": {
+      cls: "badge subtle",
+      zh: "未安装服务",
+      en: "Not Installed",
+      zhHint: "未检测到 VelaHostService Windows 服务。",
+      enHint: "VelaHostService is not installed.",
+    },
+    "access-denied": {
+      cls: "badge amber",
+      zh: "权限受限",
+      en: "Access Denied",
+      zhHint: "Windows 拒绝查询后台服务。修复需要管理员批准。",
+      enHint: "Permission to check the background service was denied. Repair requires administrator approval.",
+      blocksPairing: true,
+      canRepair: true,
+    },
+    "stale": {
+      cls: "badge amber",
+      zh: "服务失联",
+      en: "Stale",
+      zhHint: "服务心跳缺失、超时或时间戳异常，旧配对信息已失效。",
+      enHint: "Service heartbeat missing, expired, or invalid; stale pairing cleared.",
+    },
+    "session-mismatch": {
+      cls: "badge amber",
+      zh: "会话不匹配",
+      en: "Session Mismatch",
+      zhHint: "无法确认后台服务实例对应当前 Windows 会话。请修复服务后再配对。",
+      enHint: "The background service instance could not be verified for your current Windows session. Repair it before pairing.",
+      blocksPairing: true,
+      canRepair: true,
+    },
+    "upgrade-required": {
+      cls: "badge amber",
+      zh: "需升级/重启",
+      en: "Upgrade Required",
+      zhHint: "无法确认后台服务与当前桌面版本兼容。请修复服务。",
+      enHint: "The background service could not be verified as compatible with this desktop version. Repair it to sync the service.",
+      hints: {
+        build_mismatch: {
+          zhHint: "桌面端与后台服务的构建号不一致。请修复服务以同步当前构建。",
+          enHint: "The desktop and background service builds do not match. Repair it to sync the service.",
+        },
+        version_mismatch: {
+          zhHint: "桌面端与后台服务的版本不一致。请修复服务以同步当前版本。",
+          enHint: "The desktop and background service versions do not match. Repair it to sync the service.",
+        },
+        heartbeat_legacy_schema: {
+          zhHint: "后台服务使用旧版状态格式。请修复服务以同步当前版本。",
+          enHint: "The background service uses an older status format. Repair it to sync with this version.",
+        },
+      },
+      blocksPairing: true,
+      canRepair: true,
+    },
+    "unknown": {
+      cls: "badge subtle",
+      zh: "状态未知",
+      en: "Unknown",
+      zhHint: "尚未确认后台服务状态。",
+      enHint: "Background service status is not yet confirmed.",
+    },
+  };
+
+  function describeServiceHealth(service) {
+    if (service?.state === "stopped") {
+      if (service.reason === "service_paused") return SERVICE_HEALTH.paused;
+      if (service.reason === "service_stopping") return SERVICE_HEALTH.stopping;
+    }
+    const row = SERVICE_HEALTH[service?.state] || SERVICE_HEALTH.unknown;
+    const hint = row.hints?.[service?.reason];
+    return hint ? { ...row, ...hint } : row;
+  }
+
+  function renderSystemHealth(s, zh, serviceRow, pairingBlocked) {
     const card = document.getElementById("system-health-card");
     const svcBadge = document.getElementById("service-health-badge");
     const usbBadge = document.getElementById("usb-health-badge");
@@ -474,82 +597,10 @@
     }
 
     if (svcBadge && svcHint) {
-      const svcMap = {
-        "service-ready": {
-          cls: "badge green",
-          zh: "后台服务就绪",
-          en: "Service Ready",
-          zhHint: "SCM 服务运行中，当前会话心跳、监听与版本均已核验。",
-          enHint: "SCM running with verified session heartbeat, listener, and version match.",
-        },
-        "desktop-mode": {
-          cls: "badge",
-          zh: "桌面模式就绪",
-          en: "Desktop Mode",
-          zhHint: "正在交互桌面进程直接提供服务（非后台服务模式）。",
-          enHint: "Hosted directly in the interactive desktop process.",
-        },
-        "starting": {
-          cls: "badge amber",
-          zh: "启动中",
-          en: "Starting",
-          zhHint: "后台服务正在启动或等待会话代理就绪。",
-          enHint: "Background service is starting or awaiting session agent.",
-        },
-        "stopped": {
-          cls: "badge amber",
-          zh: "服务已停止",
-          en: "Stopped",
-          zhHint: "SCM 显示服务已停止，旧连接与配对二维码已清除。",
-          enHint: "SCM reports service stopped; stale session and QR have been cleared.",
-        },
-        "not-installed": {
-          cls: "badge subtle",
-          zh: "未安装服务",
-          en: "Not Installed",
-          zhHint: "未检测到 VelaHostService Windows 服务。",
-          enHint: "VelaHostService is not installed.",
-        },
-        "access-denied": {
-          cls: "badge amber",
-          zh: "权限受限",
-          en: "Access Denied",
-          zhHint: "最小权限 SCM 查询被拒绝，无法确认服务状态。",
-          enHint: "Least-privilege SCM query denied; service status cannot be confirmed.",
-        },
-        "stale": {
-          cls: "badge amber",
-          zh: "服务失联",
-          en: "Stale",
-          zhHint: "服务心跳缺失、超时或时间戳异常，旧配对信息已失效。",
-          enHint: "Service heartbeat missing, expired, or invalid; stale pairing cleared.",
-        },
-        "session-mismatch": {
-          cls: "badge amber",
-          zh: "会话不匹配",
-          en: "Session Mismatch",
-          zhHint: "服务代理实例或交互会话与当前桌面不匹配。",
-          enHint: "Agent instance or interactive session does not match this desktop.",
-        },
-        "upgrade-required": {
-          cls: "badge amber",
-          zh: "需升级/重启",
-          en: "Upgrade Required",
-          zhHint: "桌面端与后台服务/代理版本或状态格式不一致，请重启或升级。",
-          enHint: "Version/build mismatch or legacy service state schema detected.",
-        },
-        "unknown": {
-          cls: "badge subtle",
-          zh: "状态未知",
-          en: "Unknown",
-          zhHint: "尚未确认后台服务状态。",
-          enHint: "Background service status is not yet confirmed.",
-        },
-      };
-      const row = svcMap[svcState] || svcMap.unknown;
-      svcBadge.className = row.cls;
-      svcBadge.textContent = zh ? row.zh : row.en;
-      svcHint.textContent = zh ? row.zhHint : row.enHint;
+      svcBadge.className = serviceRow.cls;
+      svcBadge.textContent = zh ? serviceRow.zh : serviceRow.en;
+      svcHint.textContent = zh ? serviceRow.zhHint : serviceRow.enHint;
+      svcHint.hidden = pairingBlocked;
     }
 
     if (usbBadge && usbHint) {
@@ -852,7 +903,16 @@
     const hostBadge = document.getElementById("host-name-badge");
     if (hostBadge) hostBadge.textContent = s.host_name || "Windows PC";
 
-    const hasValidPairing = !!(s.pairing_token && s.qr_svg && s.can_copy_pairing !== false);
+    const service = s.health?.service;
+    const serviceRow = describeServiceHealth(service);
+    const isConnected = !!s.session?.connected;
+    const pairingBlocked = !isConnected && service?.identity_trusted !== true && serviceRow.blocksPairing === true;
+    const canRepairService = pairingBlocked && serviceRow.canRepair === true
+      && (service.state !== "stopped" || service.reason === "service_stopped" || service.reason === "service_paused");
+    const repairAction = document.getElementById("btn-repair-service");
+    if (repairAction) repairAction.hidden = !canRepairService;
+
+    const hasValidPairing = !pairingBlocked && !!(s.pairing_token && s.qr_svg && s.can_copy_pairing !== false);
     const qrBox = document.getElementById("qr-container");
     if (qrBox) {
       qrBox.innerHTML = hasValidPairing ? s.qr_svg : "";
@@ -950,7 +1010,6 @@
     const qrDisclosureTitle = document.getElementById("qr-disclosure-title");
     const qrDisclosureMeta = document.getElementById("qr-disclosure-meta");
 
-    const isConnected = !!(s.session && s.session.connected);
     const isVirtualServing = s.serving_display_mode === "virtual"
       || !!(s.display && s.display.has_virtual_display);
     const servingLabel = isVirtualServing
@@ -961,10 +1020,12 @@
       || (zh ? "已连接设备" : "Connected Device");
 
     if (heroServingBadge) {
+      heroServingBadge.hidden = pairingBlocked;
       heroServingBadge.className = isVirtualServing ? "badge green" : "badge";
       heroServingBadge.textContent = servingLabel;
     }
 
+    if (rttBadge) rttBadge.hidden = pairingBlocked;
     if (sessionHeroCard) {
       sessionHeroCard.classList.toggle("is-connected", isConnected);
     }
@@ -999,6 +1060,17 @@
             ? `当前为完整控制模式（支持键鼠与剪贴板） · 当前服务：${servingLabel}`
             : `Full control active (mouse, keyboard & clipboard) · Serving: ${servingLabel}`);
       }
+    } else if (pairingBlocked) {
+      pill.className = "status-pill amber";
+      pillText.textContent = zh ? "配对暂不可用" : "Pairing Unavailable";
+      if (rttBadge) rttBadge.textContent = "—";
+      renderWeaknetTelemetry(null, false, zh);
+      if (heroStateBadge) {
+        heroStateBadge.className = "badge amber";
+        heroStateBadge.textContent = pillText.textContent;
+      }
+      if (heroPeerTitle) heroPeerTitle.textContent = zh ? serviceRow.zh : serviceRow.en;
+      if (heroControlSentence) heroControlSentence.textContent = zh ? serviceRow.zhHint : serviceRow.enHint;
     } else {
       pill.className = "status-pill neutral";
       pillText.textContent = zh ? "等待连接" : "Ready to Pair";
@@ -1036,6 +1108,7 @@
     }
 
     // Auto-collapse new-pairing QR while connected so the active session & Stop Control stay front-and-center.
+    if (qrDisclosure) qrDisclosure.hidden = pairingBlocked;
     if (qrDisclosure && lastConnectedState !== isConnected) {
       qrDisclosure.open = !isConnected;
       lastConnectedState = isConnected;
@@ -1083,24 +1156,17 @@
           : "Background Service · Lock & UAC Ready";
       } else {
         svcPill.className = "service-meta";
-        const svcState = s.health && s.health.service && s.health.service.state;
-        if (svcState === "stopped") {
-          svcPill.textContent = zh ? "后台服务已停止" : "Service Stopped";
-        } else if (svcState === "stale") {
+        if (pairingBlocked) {
+          svcPill.textContent = zh ? serviceRow.zh : serviceRow.en;
+        } else if (service?.state === "stale") {
           svcPill.textContent = zh ? "后台服务失联" : "Service Stale";
-        } else if (svcState === "upgrade-required") {
-          svcPill.textContent = zh ? "服务需升级/重启" : "Upgrade Required";
-        } else if (svcState === "access-denied") {
-          svcPill.textContent = zh ? "服务状态受限" : "Service Access Denied";
-        } else if (svcState === "session-mismatch") {
-          svcPill.textContent = zh ? "服务会话不匹配" : "Session Mismatch";
         } else {
           svcPill.textContent = zh ? "桌面模式" : "Desktop Mode";
         }
       }
     }
 
-    renderSystemHealth(s, zh);
+    renderSystemHealth(s, zh, serviceRow, pairingBlocked);
     renderVddHealth(s, zh);
     renderReadinessSummary(s, zh);
 
@@ -1776,6 +1842,12 @@
   document.getElementById("btn-copy-qr").addEventListener("click", () => {
     postToHost({ type: "copy_pairing_json" });
   });
+  const btnRepairService = document.getElementById("btn-repair-service");
+  if (btnRepairService) {
+    btnRepairService.addEventListener("click", () => {
+      if (!btnRepairService.hidden) postToHost({ type: "repair_service" });
+    });
+  }
   const btnRotateToken = document.getElementById("btn-rotate-token");
   if (btnRotateToken) {
     btnRotateToken.addEventListener("click", () => {
