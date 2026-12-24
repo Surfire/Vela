@@ -98,7 +98,9 @@ jobs:
         run: |
           cargo fmt --manifest-path core/Cargo.toml --all --check
           cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
-          cargo test --manifest-path core/Cargo.toml --locked --workspace
+          # Keep timing-sensitive QUIC scenarios out of each other's way, as in release.
+          cargo test --manifest-path core/Cargo.toml --locked --workspace -- --skip wan_150ms_1pct_perf_gate --skip eu240_2pct_perf_gate --skip mobile_5g_60ms_spikes_perf_gate
+          cargo test --manifest-path core/Cargo.toml --locked -p vela-transport --test rtc_quic_e2e_perf_gate -- --test-threads=1
 
   verify-macos:
     needs: [scope]
