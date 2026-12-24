@@ -6,6 +6,8 @@ import app.vela.android.prefs.TargetDisplaySpec
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.session.ActiveSessionOwnership
 import app.vela.android.session.ConnectionLivenessWatchdog
+import app.vela.android.session.DesktopStateKind
+import app.vela.android.session.DesktopStateV2Payload
 import app.vela.android.session.HostDirectEndpointsPayload
 import app.vela.android.session.HostSessionSlot
 import app.vela.android.session.HostSessionSpec
@@ -21,6 +23,7 @@ import app.vela.android.session.SessionNewIntentAction
 import app.vela.android.session.VirtualDisplayOrientationSpec
 import app.vela.android.session.decideSessionNewIntentAction
 import app.vela.android.transport.ConnectionPathKind
+import app.vela.android.transport.UsbTransportMode
 import app.vela.android.transport.VelaNativeBridge
 import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
@@ -50,6 +53,22 @@ class SessionLifecycleAndSecurityTest {
         val unlockRequests = AtomicInteger(0)
         val connectCalls = AtomicInteger(0)
         val liveHandles = AtomicInteger(0)
+        var handoffAddr: String? = null
+        val sasTransitions = mutableListOf<Boolean>()
+
+        override fun connect(
+            endpoints: Array<String>,
+            pinnedFingerprint: String,
+            p2pEndpointId: String,
+            p2pEnabled: Boolean,
+            customRelayUrl: String,
+            usbTransportMode: UsbTransportMode,
+            handoffAddr: String?,
+            callback: VelaNativeCallback
+        ): Long {
+            this.handoffAddr = handoffAddr
+            return connect(endpoints, pinnedFingerprint, p2pEndpointId, p2pEnabled, customRelayUrl, callback)
+        }
 
         override fun connect(
             endpoints: Array<String>,
@@ -66,7 +85,13 @@ class SessionLifecycleAndSecurityTest {
         }
 
         override fun sendControlJson(handle: Long, jsonBytes: ByteArray): Boolean {
-            if (jsonBytes.decodeToString().contains("UnlockSessionRequest")) unlockRequests.incrementAndGet()
+            val control = org.json.JSONTokener(jsonBytes.decodeToString()).nextValue() as? org.json.JSONObject ?: return true
+            if (control.has("UnlockSessionRequest")) unlockRequests.incrementAndGet()
+            control.optJSONObject("Input")?.optJSONObject("Key")?.let {
+                if (it.optInt("mac_keycode") == 117 && it.optInt("modifiers") == 6) {
+                    sasTransitions.add(it.getBoolean("down"))
+                }
+            }
             return true
         }
         override fun sendFile(handle: Long, transferId: Long, filePath: String): Boolean = true
@@ -214,6 +239,48 @@ class SessionLifecycleAndSecurityTest {
         assertTrue(slot.surfaceAttached)
         assertEquals(gen2, slot.surfaceAttachedGeneration)
         assertEquals(0, transport.detachedCount)
+    }
+
+    @Test
+    fun biometricCallbackCannotUseStaleLockedUiOnDefaultDesktop() {
+        val hub = MultiHostSessionHub<String>(
+            isSurfaceValid = { true },
+            transportFactory = { NoopTransport() to null }
+        )
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "Win", "windows"), makeActive = true)!!
+        hub.onSlotConnected(slot.hostId, "direct", "ok")
+        hub.onSlotHelloAcked(slot.hostId)
+        slot.remoteLocked = true
+        slot.protocolExtensionVersion = 2
+        slot.supportsDesktopStateV2 = true
+        val login = DesktopStateV2Payload(
+            sessionId = 2, desktopEpoch = 8, state = DesktopStateKind.LOCKED,
+            desktopName = "Winlogon", canCaptureSecureDesktop = true, canSendSas = true
+        )
+        slot.desktopStateV2 = login
+        val prompt = BiometricUnlockGate.PromptTarget(slot)
+        val other = hub.openOrGetSlot(HostSessionSpec("other", "Win", "windows"), makeActive = false)!!
+        other.desktopStateV2 = login
+        assertFalse(prompt.isCurrent(other))
+        assertTrue(prompt.isCurrent(hub.activeSlot))
+        slot.desktopStateV2 = login.copy(sessionId = 3)
+        assertFalse(prompt.isCurrent(hub.activeSlot))
+        slot.desktopStateV2 = login.copy(desktopEpoch = 9)
+        assertFalse(prompt.isCurrent(hub.activeSlot))
+        slot.desktopStateV2 = login
+        slot.connectGeneration++
+        assertFalse(prompt.isCurrent(hub.activeSlot))
+        fun canDeliver() = BiometricUnlockGate.canDeliverUnlockedCredential(
+            slot.hostId, slot, hub.activeHostId, hub.getSlot(slot.hostId),
+            isRemoteLockedUi = true, intentionalDisconnect = false, isFinishing = false, isDestroyed = false
+        )
+        assertTrue(canDeliver())
+        slot.desktopStateV2 = login.copy(desktopName = "Default")
+        val chars = charArrayOf('x')
+        assertFalse(BiometricUnlockGate.deliverOrWipe(chars, canDeliver()) { fail("late credential") })
+        assertTrue(chars.all { it == '\u0000' })
+        slot.desktopStateV2 = null
+        assertFalse(canDeliver())
     }
 
     @Test

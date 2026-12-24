@@ -243,6 +243,80 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
     }
 }
 
+/// Unlock form for the active, connected Viewer slot.
+public struct VelaViewerUnlockFormState: Equatable, Sendable {
+    private struct Connection: Equatable, Sendable {
+        let slotId: String
+        let epoch: UInt64
+    }
+
+    private var connection: Connection?
+    private var pendingRequestId: UInt32?
+    public var username = ""
+    public var password = ""
+    public private(set) var statusMessage: String?
+    public private(set) var statusIsError = false
+    public var isSubmitting: Bool { pendingRequestId != nil }
+
+    public init() {}
+
+    public mutating func synchronize(activeSlot: VelaViewerHostSlotState?, suggestedUsername: String = "") {
+        guard let slot = activeSlot, slot.isConnected, slot.connectionEpoch != 0 else {
+            self = Self()
+            return
+        }
+        let current = Connection(slotId: slot.id, epoch: slot.connectionEpoch)
+        if connection != current {
+            self = Self()
+            connection = current
+        }
+        if username.isEmpty { username = suggestedUsername }
+        if slot.remoteDesktopState == .interactive && !slot.remoteScreenLocked {
+            password = ""
+            pendingRequestId = nil
+            statusMessage = nil
+            statusIsError = false
+        }
+    }
+
+    public func canSubmit(to slot: VelaViewerHostSlotState) -> Bool {
+        slot.isConnected && !isSubmitting && connection == Connection(slotId: slot.id, epoch: slot.connectionEpoch)
+    }
+
+    public mutating func setStatus(_ message: String, isError: Bool = false) {
+        statusMessage = message
+        statusIsError = isError
+    }
+
+    public mutating func recordQueuedSubmission(_ requestId: UInt32) {
+        pendingRequestId = requestId
+        password = ""
+        setStatus(VelaCoreL10n.string("viewer.unlock.sending"))
+    }
+
+    public mutating func receiveResponse(
+        slotId: String,
+        epoch: UInt64,
+        requestId: UInt32,
+        accepted: Bool,
+        errorCode: String?,
+        message: String
+    ) {
+        guard connection == Connection(slotId: slotId, epoch: epoch),
+              pendingRequestId == requestId else { return }
+        pendingRequestId = nil
+        if accepted {
+            setStatus(message.isEmpty ? VelaCoreL10n.string("viewer.unlock.submitted") : message)
+        } else if errorCode == "SCREEN_SHARING_DISABLED" {
+            setStatus(message.isEmpty ? VelaCoreL10n.string("viewer.unlock.enable_screen_sharing_mac") : message, isError: true)
+        } else if errorCode == "AUTH_FAILED" {
+            setStatus(VelaCoreL10n.string("viewer.unlock.bad_credentials"), isError: true)
+        } else {
+            setStatus(message.isEmpty ? VelaCoreL10n.format("viewer.unlock.failed_format", errorCode ?? "UNKNOWN") : message, isError: true)
+        }
+    }
+}
+
 /// Pure, unit-testable presentation state for the unified Windows + macOS Desktop Viewer lock/unlock bar.
 public struct VelaViewerUnlockBarState: Sendable, Equatable {
     public enum Mode: Sendable, Equatable {

@@ -63,3 +63,9 @@
 "updater.status.up_to_date_format" = "已是最新版本 v%1$@ (build %2$@)";
 "updater.status.installing_silently" = "正在静默安装更新…";
 "updater.status.complete_relaunching" = "更新完成，正在重新启动…";
+
+"viewer.unlock.sending" = "正在发送解锁请求…";
+"viewer.unlock.submitted" = "已提交解锁请求，正在恢复桌面…";
+"viewer.unlock.enable_screen_sharing_mac" = "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」";
+"viewer.unlock.bad_credentials" = "用户名或密码不正确，请重试";
+"viewer.unlock.failed_format" = "远程解锁失败（%1$@）";

@@ -30,7 +30,7 @@ use vela_protocol::{
 };
 use vela_transport::{
     DEFAULT_USB_BRIDGE_PORT, MAX_AUDIO_FRAME_BYTES, MAX_INCOMING_FILE_BYTES, ReceivedMedia,
-    UsbTransportPriority, VelaSession, connect_race_with_options,
+    UsbTransportPriority, VelaSession, connect_race_with_handoff,
 };
 
 use crate::android_aaudio::{AaudioPcmSink, PCM16_RING_CAPACITY};
@@ -288,6 +288,7 @@ fn connect_impl(
     p2p_enabled: bool,
     custom_relay_url: Option<JString>,
     usb_priority: UsbTransportPriority,
+    handoff_addr: Option<JString>,
     callback_obj: JObject,
 ) -> jlong {
     if callback_obj.is_null() {
@@ -314,6 +315,9 @@ fn connect_impl(
         .map(|s| read_jstring_opt(&mut env, s))
         .unwrap_or_default();
 
+    let handoff_addr = handoff_addr
+        .as_ref()
+        .and_then(|s| read_jstring_opt(&mut env, s).parse::<SocketAddr>().ok());
     let mut candidates = Vec::new();
     if !endpoints_arr.is_null() {
         let len = env.get_array_length(&endpoints_arr).unwrap_or_else(|_| {
@@ -356,7 +360,7 @@ fn connect_impl(
     };
 
     let connect_res = rt.block_on(async {
-        connect_race_with_options(
+        connect_race_with_handoff(
             &candidates,
             pin_opt,
             p2p_id_opt,
@@ -365,6 +369,7 @@ fn connect_impl(
             Some(DEFAULT_USB_BRIDGE_PORT),
             usb_priority,
             timeout,
+            handoff_addr,
         )
         .await
     });
@@ -761,6 +766,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
             false,
             None,
             UsbTransportPriority::PreferUsb,
+            None,
             callback_obj,
         )
     })
@@ -786,6 +792,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
             p2p_enabled != JNI_FALSE,
             Some(custom_relay_url),
             UsbTransportPriority::PreferUsb,
+            None,
             callback_obj,
         )
     })
@@ -813,6 +820,36 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
             p2p_enabled != JNI_FALSE,
             Some(custom_relay_url),
             parse_usb_transport_priority(usb_mode),
+            None,
+            callback_obj,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeConnectForHandoff(
+    env: JNIEnv,
+    _cls: JClass,
+    endpoints_arr: JObjectArray,
+    pinned_fp: JString,
+    p2p_endpoint_id: JString,
+    p2p_enabled: jboolean,
+    custom_relay_url: JString,
+    usb_mode: jint,
+    handoff_addr: JString,
+    callback_obj: JObject,
+) -> jlong {
+    jni_guard(0, || {
+        connect_impl(
+            env,
+            endpoints_arr,
+            pinned_fp,
+            Some(p2p_endpoint_id),
+            p2p_enabled != JNI_FALSE,
+            Some(custom_relay_url),
+            parse_usb_transport_priority(usb_mode),
+            Some(handoff_addr),
             callback_obj,
         )
     })

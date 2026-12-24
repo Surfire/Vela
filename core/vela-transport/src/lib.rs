@@ -2781,6 +2781,34 @@ pub async fn connect_race_with_options(
     usb_priority: UsbTransportPriority,
     connect_timeout: Duration,
 ) -> Result<(VelaSession, String, String), TransportError> {
+    connect_race_with_handoff(
+        candidates,
+        pinned_fp,
+        p2p_endpoint_id,
+        p2p_enabled,
+        custom_relay_url,
+        usb_bridge_port,
+        usb_priority,
+        connect_timeout,
+        None,
+    )
+    .await
+}
+
+/// As [`connect_race_with_options`], with the previous authenticated direct address
+/// for the first reconnect after a Windows session handoff. Never adds a candidate.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_race_with_handoff(
+    candidates: &[SocketAddr],
+    pinned_fp: Option<&str>,
+    p2p_endpoint_id: Option<&str>,
+    p2p_enabled: bool,
+    custom_relay_url: Option<&str>,
+    usb_bridge_port: Option<u16>,
+    usb_priority: UsbTransportPriority,
+    connect_timeout: Duration,
+    handoff_addr: Option<SocketAddr>,
+) -> Result<(VelaSession, String, String), TransportError> {
     tls::install_crypto_provider();
     let (pinned, recovered_p2p_id) = parse_pinned_tls_or_legacy_p2p(pinned_fp)?;
 
@@ -2819,7 +2847,8 @@ pub async fn connect_race_with_options(
     }
 
     let total_attempts = usize::from(use_usb) + candidates.len() + usize::from(use_p2p);
-    let mut handles = Vec::with_capacity(total_attempts);
+    // Dropping the race (including caller cancellation) cancels every pending dial and backoff.
+    let mut attempts = tokio::task::JoinSet::new();
     let (tx, mut rx) =
         tokio::sync::mpsc::channel::<Result<(VelaSession, String, String), String>>(total_attempts);
 
@@ -2832,7 +2861,7 @@ pub async fn connect_race_with_options(
         let has_direct = !candidates.is_empty();
         let mut direct_failed_rx = direct_failed_rx.clone();
         let usb_failed_tx = usb_failed_tx.clone();
-        handles.push(tokio::spawn(async move {
+        attempts.spawn(async move {
             if usb_priority == UsbTransportPriority::PreferLan && has_direct {
                 // Prefer native UDP LAN at t=0ms; start USB ADB bridge at +100ms
                 // (or immediately once all direct candidates fail).
@@ -2852,7 +2881,7 @@ pub async fn connect_race_with_options(
                     let _ = tx.send(Err(format!("usb:{port}: {e}"))).await;
                 }
             }
-        }));
+        });
     }
 
     let lan_count = candidates
@@ -2896,7 +2925,7 @@ pub async fn connect_race_with_options(
         let lan_failed_tx = lan_failed_tx.clone();
         let mut usb_failed_rx = usb_failed_rx.clone();
         let mut lan_failed_rx = lan_failed_rx.clone();
-        handles.push(tokio::spawn(async move {
+        attempts.spawn(async move {
             if tier == DirectCandidateTier::Lan {
                 if tier_index == 0 && usb_priority == UsbTransportPriority::PreferUsb && use_usb {
                     // Give USB ADB a 60ms head start; unplugged <1ms ECONNREFUSED wakes LAN immediately.
@@ -2927,24 +2956,50 @@ pub async fn connect_race_with_options(
                     }
                 }
             }
-            let res = connect_single(addr, pinned, connect_timeout).await;
-            match res {
-                Ok((sess, a, fp)) => {
-                    let _ = tx.send(Ok((sess, a.to_string(), fp))).await;
+            let started = Instant::now();
+            let mut res = connect_single(addr, pinned, connect_timeout).await;
+            if res.is_err() {
+                // Wake lower tiers on the initial failure even when the old Windows listener
+                // is still refusing connections. They can win at any point during handoff.
+                if tier == DirectCandidateTier::Lan
+                    && remaining_lan.fetch_sub(1, Ordering::AcqRel) == 1
+                {
+                    let _ = lan_failed_tx.send(true);
                 }
-                Err(e) => {
-                    if tier == DirectCandidateTier::Lan
-                        && remaining_lan.fetch_sub(1, Ordering::AcqRel) == 1
-                    {
-                        let _ = lan_failed_tx.send(true);
+                if remaining_direct.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _ = direct_failed_tx.send(true);
+                }
+                if handoff_addr == Some(addr) && pinned.is_some() {
+                    // The replacement listener typically takes ~1s to start. Retry only an
+                    // explicit QUIC refusal, never TLS, application close or a silent path.
+                    for delay_ms in [125, 250, 400, 600] {
+                        if !matches!(&res, Err(TransportError::Connection(
+                            quinn::ConnectionError::ConnectionClosed(close)
+                        )) if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED)
+                        {
+                            break;
+                        }
+                        let delay = Duration::from_millis(delay_ms);
+                        if connect_timeout.saturating_sub(started.elapsed()) <= delay {
+                            break;
+                        }
+                        tokio::time::sleep(delay).await;
+                        let remaining = connect_timeout.saturating_sub(started.elapsed());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        tracing::debug!(delay_ms, "redialing refused Windows handoff path");
+                        res = connect_single(addr, pinned, remaining).await;
                     }
-                    if remaining_direct.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        let _ = direct_failed_tx.send(true);
-                    }
-                    let _ = tx.send(Err(format!("{addr}: {e}"))).await;
                 }
             }
-        }));
+            let _ = tx
+                .send(
+                    res.map(|(sess, a, fp)| (sess, a.to_string(), fp))
+                        .map_err(|e| format!("{addr}: {e}")),
+                )
+                .await;
+        });
     }
 
     if let Some(p2p_id) = p2p_id_owned
@@ -2954,7 +3009,7 @@ pub async fn connect_race_with_options(
         let has_direct = !candidates.is_empty();
         let mut usb_failed_rx = usb_failed_rx.clone();
         let mut direct_failed_rx = direct_failed_rx.clone();
-        handles.push(tokio::spawn(async move {
+        attempts.spawn(async move {
             if let Some(delay) = p2p_launch_delay(has_direct, has_tailscale, use_usb) {
                 if has_direct {
                     // Tier 3: P2P starts after `delay` (+1,200ms with Tailscale, +350ms otherwise),
@@ -2981,7 +3036,7 @@ pub async fn connect_race_with_options(
             let _ = tx
                 .send(res.map_err(|e| format!("p2p({p2p_id}): {e}")))
                 .await;
-        }));
+        });
     }
     drop(tx);
 
@@ -2993,9 +3048,7 @@ pub async fn connect_race_with_options(
         |superseded: VelaSession| superseded.close(),
     )
     .await;
-    for h in handles {
-        h.abort();
-    }
+    drop(attempts);
     // Keep watch senders alive until the race completes so receivers only wake on explicit `true`.
     drop((usb_failed_tx, direct_failed_tx));
     match outcome {

@@ -63,3 +63,9 @@
 "updater.status.up_to_date_format" = "Up to date: v%1$@ (build %2$@)";
 "updater.status.installing_silently" = "Installing update silently…";
 "updater.status.complete_relaunching" = "Update complete, relaunching…";
+
+"viewer.unlock.sending" = "Sending unlock request…";
+"viewer.unlock.submitted" = "Unlock request submitted, restoring desktop…";
+"viewer.unlock.enable_screen_sharing_mac" = "Enable \"Screen Sharing\" in Mac System Settings → General → Sharing first";
+"viewer.unlock.bad_credentials" = "Incorrect username or password. Please try again";
+"viewer.unlock.failed_format" = "Remote unlock failed (%1$@)";

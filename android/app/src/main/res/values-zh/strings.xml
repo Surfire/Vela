@@ -723,4 +723,6 @@
     <string name="session_file_peer_saved_format">对方已保存：%1$s</string>
     <string name="session_file_disconnected_unconfirmed">连接中断，文件保存未确认</string>
     <string name="session_file_receive_unavailable">无法接收文件，请检查连接或下载目录</string>
+    <string name="session_unlock_waiting_windows_logon">等待 Windows 登录界面</string>
+    <string name="session_unlock_wake_logon_cad">唤醒登录界面 · Ctrl+Alt+Del</string>
 </resources>

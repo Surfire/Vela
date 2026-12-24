@@ -723,4 +723,6 @@
     <string name="session_file_peer_saved_format">Saved by peer: %1$s</string>
     <string name="session_file_disconnected_unconfirmed">Connection interrupted; file save unconfirmed</string>
     <string name="session_file_receive_unavailable">Unable to receive file; check connection or download folder</string>
+    <string name="session_unlock_waiting_windows_logon">Waiting for Windows sign-in screen</string>
+    <string name="session_unlock_wake_logon_cad">Wake sign-in screen · Ctrl+Alt+Del</string>
 </resources>

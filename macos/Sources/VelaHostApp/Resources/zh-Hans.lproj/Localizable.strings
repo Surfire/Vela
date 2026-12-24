@@ -221,12 +221,7 @@
 
 "viewer.unlock.enter_password" = "请输入解锁密码";
 "viewer.unlock.disconnected_not_sent" = "连接已断开，解锁请求未发送";
-"viewer.unlock.sending" = "正在发送解锁请求…";
 "viewer.unlock.sent_cad" = "已发送 Ctrl+Alt+Del";
-"viewer.unlock.submitted" = "已提交解锁请求，正在恢复桌面…";
-"viewer.unlock.enable_screen_sharing_mac" = "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」";
-"viewer.unlock.bad_credentials" = "用户名或密码不正确，请重试";
-"viewer.unlock.failed_format" = "远程解锁失败（%1$@）";
 "viewer.unlock.username_placeholder" = "用户名";
 "viewer.unlock.password_placeholder" = "输入密码解锁";
 "viewer.unlock.button" = "解锁";

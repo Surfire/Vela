@@ -221,12 +221,7 @@
 
 "viewer.unlock.enter_password" = "Please enter unlock password";
 "viewer.unlock.disconnected_not_sent" = "Disconnected; unlock request was not sent";
-"viewer.unlock.sending" = "Sending unlock request…";
 "viewer.unlock.sent_cad" = "Sent Ctrl+Alt+Del";
-"viewer.unlock.submitted" = "Unlock request submitted, restoring desktop…";
-"viewer.unlock.enable_screen_sharing_mac" = "Enable \"Screen Sharing\" in Mac System Settings → General → Sharing first";
-"viewer.unlock.bad_credentials" = "Incorrect username or password. Please try again";
-"viewer.unlock.failed_format" = "Remote unlock failed (%1$@)";
 "viewer.unlock.username_placeholder" = "Username";
 "viewer.unlock.password_placeholder" = "Enter password to unlock";
 "viewer.unlock.button" = "Unlock";
