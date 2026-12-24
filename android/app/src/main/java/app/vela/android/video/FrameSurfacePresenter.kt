@@ -575,6 +575,49 @@ internal data class VideoFallbackAction<S>(
 internal fun shouldAcceptStillOverlay(ndkActive: Boolean, isRemoteLocked: Boolean): Boolean =
     !ndkActive || isRemoteLocked
 
+internal class PendingLockedStillFrame(
+    val guard: StillFrameGuard,
+    val gopId: Int,
+    val frameId: Int,
+    val width: Int,
+    val height: Int,
+    val payload: ByteArray
+)
+
+/**
+ * Connection-scoped 1-frame stash for a `StillFrame` that arrives on an independent QUIC UniStream
+ * in NDK mode before `DesktopStateV2(Locked|PreLogon)` drains on the main thread and flips
+ * `remoteLockedFlag=true`. Cleared on any accepted video frame, host switch, disconnect, or
+ * `Interactive` transition so unlocked NDK HWC video is never covered by a stale still.
+ */
+internal class PendingLockedStillBuffer {
+    private var pending: PendingLockedStillFrame? = null
+
+    @Synchronized
+    fun stash(
+        guard: StillFrameGuard,
+        gopId: Int,
+        frameId: Int,
+        width: Int,
+        height: Int,
+        payload: ByteArray
+    ) {
+        pending = PendingLockedStillFrame(guard, gopId, frameId, width, height, payload)
+    }
+
+    @Synchronized
+    fun takeForGuard(activeGuard: StillFrameGuard?): PendingLockedStillFrame? {
+        val current = pending ?: return null
+        pending = null
+        return current.takeIf { activeGuard != null && it.guard === activeGuard }
+    }
+
+    @Synchronized
+    fun clear() {
+        pending = null
+    }
+}
+
 /**
  * Pure JVM-testable, thread-safe state machine coordinating Surface ownership between
  * the NDK Zero-GC AMediaCodec path and the Kotlin [FrameSurfacePresenter] fallback path.

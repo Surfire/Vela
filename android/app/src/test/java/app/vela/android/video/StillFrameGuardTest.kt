@@ -381,4 +381,39 @@ class StillFrameGuardTest {
         assertTrue(pool.tryHide(seq))
         org.junit.Assert.assertEquals(0L, pool.visibleSeq)
     }
+
+    @Test
+    fun pendingLockedStillBufferPreservesPreLockStillInNdkModeAndDropsOnVideoOrReconnect() {
+        val buffer = PendingLockedStillBuffer()
+        val conn1Guard = StillFrameGuard()
+        val payload1 = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01)
+        val payload2 = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x02)
+
+        // 1. In NDK mode before DesktopStateV2(Locked) drains on Main, shouldAcceptStillOverlay is false;
+        //    onSlotStillFrame stashes the frame (replacing any older stashed frame) until lock state arrives.
+        assertFalse(shouldAcceptStillOverlay(ndkActive = true, isRemoteLocked = false))
+        buffer.stash(conn1Guard, gopId = 1, frameId = 1, width = 1920, height = 1080, payload = payload1)
+        buffer.stash(conn1Guard, gopId = 1, frameId = 2, width = 1920, height = 1080, payload = payload2)
+
+        // 2. DesktopStateV2(Locked) flips remoteLockedFlag=true on Main -> flushes latest stashed frame once.
+        assertTrue(shouldAcceptStillOverlay(ndkActive = true, isRemoteLocked = true))
+        val flushed = buffer.takeForGuard(conn1Guard)
+        assertTrue(flushed != null)
+        org.junit.Assert.assertEquals(1, flushed!!.gopId)
+        org.junit.Assert.assertEquals(2, flushed.frameId)
+        org.junit.Assert.assertSame(payload2, flushed.payload)
+        assertTrue(conn1Guard.snapshotIfAccepted(flushed.gopId, flushed.frameId, flushed.width, flushed.height) != null)
+        // Consumed once: second take returns null.
+        org.junit.Assert.assertNull(buffer.takeForGuard(conn1Guard))
+
+        // 3. Stashed still from conn1 must NEVER flush onto a reconnected conn2Guard.
+        buffer.stash(conn1Guard, gopId = 1, frameId = 3, width = 1920, height = 1080, payload = payload1)
+        val conn2Guard = StillFrameGuard()
+        org.junit.Assert.assertNull(buffer.takeForGuard(conn2Guard))
+
+        // 4. Clearing on real video frame / Interactive transition discards any stashed still.
+        buffer.stash(conn2Guard, gopId = 1, frameId = 1, width = 1920, height = 1080, payload = payload1)
+        buffer.clear()
+        org.junit.Assert.assertNull(buffer.takeForGuard(conn2Guard))
+    }
 }
