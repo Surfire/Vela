@@ -2057,13 +2057,14 @@ class SessionActivity : FragmentActivity() {
         val activeConnected = activeSlot?.isConnected == true && activeSlot.helloAcked
         val lastPongMs = activeSlot?.lastPongAtMs ?: sessionStore.current.lastPongAtMs
         val slotGen = activeSlot?.connectGeneration?.toLong() ?: connectGeneration.toLong()
-        when (val probe = backgroundResumeProbe.onResume(nowMs, activeConnected, lastPongMs, slotGen)) {
+        val probeTimestampUs = SystemClock.elapsedRealtimeNanos() / 1000L
+        when (val probe = backgroundResumeProbe.onResume(nowMs, activeConnected, lastPongMs, slotGen, probeTimestampUs)) {
             is ResumeProbeDecision.ProbeNow -> {
                 cancelResumeProbeTimeout()
                 val probeId = probe.probeId
                 val targetClient = activeSlot?.nativeClient ?: client
                 lifecycleScope.launch(Dispatchers.IO) {
-                    targetClient.sendPing(SystemClock.elapsedRealtimeNanos() / 1000L)
+                    targetClient.sendPing(probeTimestampUs)
                 }
                 val timeoutTask = Runnable {
                     resumeProbeTimeoutRunnable = null
@@ -9940,8 +9941,9 @@ class SessionActivity : FragmentActivity() {
                                 nowUs = nowUs,
                                 receivedAtMs = nowMs
                             )
-                            backgroundResumeProbe.onPongReceived(nowMs)
-                            cancelResumeProbeTimeout()
+                            if (backgroundResumeProbe.onPongReceived(sample.tsUs)) {
+                                cancelResumeProbeTimeout()
+                            }
                             if (awaitingSurfaceResumeFrame && slot.helloAcked) {
                                 slot.transport.requestKeyframe()
                             }
