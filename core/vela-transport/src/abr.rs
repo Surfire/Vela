@@ -106,6 +106,7 @@ pub struct AbrController {
     consecutive_high_inflation_ticks: u32,
     prev_inflation_ms: f64,
     in_startup_ramp: bool,
+    awaiting_media: bool,
     cold_start_cwnd_grace_remaining: u8,
     last_had_loss: bool,
 }
@@ -136,6 +137,7 @@ impl AbrController {
             consecutive_high_inflation_ticks: 0,
             prev_inflation_ms: 0.0,
             in_startup_ramp: true,
+            awaiting_media: true,
             cold_start_cwnd_grace_remaining: ABR_COLD_START_CWND_GRACE_TICKS,
             last_had_loss: false,
         }
@@ -206,6 +208,7 @@ impl AbrController {
     pub fn seed_rate(&mut self, kbps: u32, fps: u8) {
         self.current_kbps = kbps.clamp(self.min_kbps, self.max_kbps);
         self.current_fps = fps.clamp(ABR_MIN_FPS, self.max_fps);
+        self.awaiting_media = false;
         self.in_startup_ramp = false;
         self.stable_ticks = 0;
         self.consecutive_high_inflation_ticks = 0;
@@ -224,6 +227,7 @@ impl AbrController {
         self.consecutive_high_inflation_ticks = 0;
         self.prev_inflation_ms = 0.0;
         self.in_startup_ramp = true;
+        self.awaiting_media = true;
         self.cold_start_cwnd_grace_remaining = ABR_COLD_START_CWND_GRACE_TICKS;
         self.last_had_loss = false;
     }
@@ -280,7 +284,7 @@ impl AbrController {
         }
     }
 
-    /// Feed a periodic (e.g. 250ms) RTT sample and whether a reference frame stalled.
+    /// RTT-only samples can trigger backoff, but cannot prove capacity for an increase.
     pub fn on_sample(&mut self, rtt: Duration, ref_stalled: bool) -> AbrAction {
         self.on_network_sample_at(
             Instant::now(),
@@ -437,6 +441,26 @@ impl AbrController {
         });
         let app_limited_non_lan = rtt_ms >= ABR_APP_LIMITED_MIN_RTT_MS && is_app_limited;
 
+        // An empty send interval cannot prove headroom. WAN ACKs and idle audio also
+        // count towards QUIC bytes while capture is waiting for the first display.
+        let traffic = sample.sent_packets_delta > 0
+            && sample.actual_send_kbps != Some(0)
+            && !is_idle_audio_or_keepalive_non_lan;
+        if self.awaiting_media {
+            if traffic {
+                self.awaiting_media = false;
+            } else if sample.rtt >= crate::rate_control::STARTUP_HIGH_RTT_THRESHOLD
+                || (1..=ABR_COLD_START_CWND_GRACE_MAX_BYTES).contains(&sample.cwnd_bytes)
+            {
+                // The handshake can overestimate a path. Use the existing weak-path
+                // seed until capture starts, without lowering an established session.
+                self.current_kbps = self
+                    .current_kbps
+                    .min(crate::rate_control::STARTUP_RELAY_OR_UNKNOWN_KBPS);
+                self.current_fps = ABR_MIN_FPS;
+            }
+        }
+
         let urgent_congestion = ref_stalled || sustained_high_inflation || extreme_inflation;
         let mut did_loss_or_congestion_backoff = false;
         if urgent_congestion || (severe_loss && !in_loss_backoff_cooldown) {
@@ -469,7 +493,7 @@ impl AbrController {
             // Still draining previous backoff inside VideoToolbox's 0.5s VBV window: hold steady.
             self.in_startup_ramp = false;
             self.stable_ticks = 0;
-        } else if inflation < 12.0 && zero_loss {
+        } else if traffic && inflation < 12.0 && zero_loss {
             self.stable_ticks += 1;
             let ramp_ticks = if self.in_startup_ramp && inflation < 8.0 {
                 2
@@ -580,7 +604,7 @@ impl AbrController {
                 && non_lan_path
                 && sample.cwnd_bytes <= ABR_COLD_START_CWND_GRACE_MAX_BYTES
                 && self.cold_start_cwnd_grace_remaining > 0;
-            if skip_cold_start_cwnd_cliff {
+            if skip_cold_start_cwnd_cliff && traffic {
                 self.cold_start_cwnd_grace_remaining =
                     self.cold_start_cwnd_grace_remaining.saturating_sub(1);
             } else if !skip_idle_cwnd_cap {
@@ -672,6 +696,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cold_start_capture_wait_cannot_prime_either_ramp() {
+        let start = Instant::now();
+        let mut abr = AbrController::new(4_000);
+        abr.reset_for_path(4_000, 30);
+        let idle = TransportStatsSample {
+            rtt: Duration::from_millis(170),
+            cwnd_bytes: 33 * 1024,
+            actual_send_kbps: Some(0),
+            ..Default::default()
+        };
+        for tick in 1..=16 {
+            let action =
+                abr.on_network_sample_at(start + Duration::from_millis(tick * 250), idle, false);
+            assert_eq!(
+                action.target_bitrate_kbps, 4_000,
+                "capture stalled at tick {tick}"
+            );
+            assert_eq!(action.target_fps, 30);
+        }
+        let active = TransportStatsSample {
+            sent_packets_delta: 110,
+            actual_send_kbps: Some(3_900),
+            cwnd_bytes: 512 * 1024,
+            ..idle
+        };
+        let first = abr.on_network_sample_at(start + Duration::from_millis(4250), active, false);
+        assert_eq!(first.target_bitrate_kbps, 4_000);
+        let next = abr.on_network_sample_at(start + Duration::from_millis(4500), active, false);
+        assert!(next.target_bitrate_kbps > 4_000);
+
+        abr.seed_rate(6_000, 60);
+        for tick in 19..=35 {
+            let sample = TransportStatsSample {
+                sent_packets_delta: 12,
+                actual_send_kbps: Some(if tick % 2 == 0 { 0 } else { 96 }),
+                ..idle
+            };
+            let action =
+                abr.on_network_sample_at(start + Duration::from_millis(tick * 250), sample, false);
+            assert_eq!(
+                action.target_bitrate_kbps, 6_000,
+                "idle audio after handoff"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_start_restricts_weak_path_before_first_video_only() {
+        let mut abr = AbrController::new(20_000);
+        for (rtt, cwnd) in [(120, 256), (45, 16)] {
+            abr.reset_for_path(20_000, 60);
+            let action = abr.on_network_sample(
+                TransportStatsSample {
+                    rtt: Duration::from_millis(rtt),
+                    cwnd_bytes: cwnd * 1024,
+                    actual_send_kbps: Some(0),
+                    ..Default::default()
+                },
+                false,
+            );
+            assert_eq!(action.target_bitrate_kbps, 4_000);
+            assert_eq!(action.target_fps, 30);
+        }
+    }
+
+    #[test]
+    fn no_packets_do_not_count_as_positive_bandwidth_samples() {
+        let mut abr = AbrController::new(4_000);
+        for rate in [None, Some(0), Some(4_000)] {
+            for _ in 0..5 {
+                let action = abr.on_network_sample(
+                    TransportStatsSample {
+                        rtt: Duration::from_millis(2),
+                        actual_send_kbps: rate,
+                        ..Default::default()
+                    },
+                    false,
+                );
+                assert_eq!(action.target_bitrate_kbps, 4_000);
+            }
+        }
+    }
+
+    fn active_sample(rtt_ms: u64) -> TransportStatsSample {
+        TransportStatsSample {
+            rtt: Duration::from_millis(rtt_ms),
+            sent_packets_delta: 600,
+            actual_send_kbps: Some(20_000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
     fn abr_steps_down_on_rtt_spike_and_recovers() {
         let mut abr = AbrController::new(12_000);
         let a0 = abr.on_sample(Duration::from_millis(10), false);
@@ -687,7 +804,7 @@ mod tests {
         // Recover smoothly on stable low RTT
         let mut latest = degraded;
         for _ in 0..16 {
-            latest = abr.on_sample(Duration::from_millis(12), false);
+            latest = abr.on_network_sample(active_sample(12), false);
         }
         assert!(latest.target_bitrate_kbps > degraded.target_bitrate_kbps);
     }
@@ -702,7 +819,7 @@ mod tests {
         // Stable LAN climbs up to 25_000 kbps cap
         let mut latest = a0;
         for _ in 0..24 {
-            latest = abr.on_sample(Duration::from_millis(2), false);
+            latest = abr.on_network_sample(active_sample(2), false);
         }
         assert_eq!(latest.target_bitrate_kbps, 25_000);
         assert_eq!(latest.target_fps, 60);
@@ -718,12 +835,12 @@ mod tests {
     #[test]
     fn abr_with_caps_and_set_caps_scales_to_120fps_50mbps_on_wired_lan() {
         let mut abr = AbrController::with_caps(20_000, 50_000, 120);
-        let mut latest = abr.on_sample(Duration::from_millis(1), false);
+        let mut latest = abr.on_network_sample(active_sample(1), false);
         assert_eq!(latest.target_bitrate_kbps, 20_000);
 
         // Low-RTT LAN/USB-C climbs smoothly to 50_000 kbps & 120 fps
         for _ in 0..80 {
-            latest = abr.on_sample(Duration::from_millis(1), false);
+            latest = abr.on_network_sample(active_sample(1), false);
         }
         assert_eq!(latest.target_bitrate_kbps, 50_000);
         assert_eq!(latest.target_fps, 120);
@@ -781,14 +898,7 @@ mod tests {
         };
         for _ in 0..100 {
             t += Duration::from_millis(250);
-            recovered = abr.on_network_sample_at(
-                t,
-                TransportStatsSample {
-                    rtt: Duration::from_millis(55),
-                    ..Default::default()
-                },
-                false,
-            );
+            recovered = abr.on_network_sample_at(t, active_sample(55), false);
         }
         assert!(
             (abr.baseline_rtt_ms() - 55.0).abs() < 1.0,
