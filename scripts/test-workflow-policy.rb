@@ -37,6 +37,23 @@ def condition(value)
   value.strip.sub(/\A\$\{\{\s*/, "").sub(/\s*\}\}\z/, "").split.join(" ")
 end
 
+def check_ci(workflow)
+  mac = workflow.fetch("jobs").fetch("verify-macos")
+  swift = mac.fetch("steps").find { |step| step["run"].to_s.include?("swift test") }
+  [["macOS job", mac, 30], ["Swift build and tests", swift, 10]].each do |name, config, max|
+    limit = config && config["timeout-minutes"]
+    unless limit.is_a?(Integer) && (1..max).cover?(limit)
+      raise WorkflowPolicyError, "#{name}: missing or excessive timeout (#{limit.inspect})"
+    end
+  end
+
+  concurrency = workflow.fetch("concurrency")
+  expect('ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}',
+         concurrency["group"], "CI event and ref isolation")
+  expect("github.event_name != 'workflow_dispatch'", condition(concurrency.fetch("cancel-in-progress")),
+         "Latest full main or PR run supersedes older runs")
+end
+
 def check_pages(workflow)
   triggers = events(workflow)
   expect(%w[push release workflow_dispatch], triggers.keys.sort, "Pages event set")
@@ -89,7 +106,9 @@ workflows = Dir.glob(File.join(workflow_dir, "*.{yml,yaml}")).sort.to_h do |path
   [File.basename(path), YAML.safe_load(File.read(path))]
 end
 workflows.each { |name, workflow| check_permissions(name, workflow) }
-ci_events = events(workflows.fetch("ci.yml"))
+ci = workflows.fetch("ci.yml")
+check_ci(ci)
+ci_events = events(ci)
 expect(%w[pull_request push workflow_dispatch], ci_events.keys.sort, "CI event set")
 expect({ "branches" => ["main"] }, ci_events.fetch("push"), "CI main push filter")
 expect(%w[schedule workflow_dispatch], events(workflows.fetch("soak.yml")).keys.sort, "Soak event set")
@@ -100,6 +119,14 @@ check_release(workflows.fetch("release.yml"))
 release = workflows.fetch("release.yml")
 pages = workflows.fetch("pages.yml")
 mutations = [
+  ["Unbounded macOS verification", -> {
+    jobs = ci.fetch("jobs")
+    mac = jobs.fetch("verify-macos").reject { |key, _| key == "timeout-minutes" }
+    check_ci(ci.merge("jobs" => jobs.merge("verify-macos" => mac)))
+  }],
+  ["Stale main run holds the queue", -> {
+    check_ci(ci.merge("concurrency" => ci.fetch("concurrency").merge("cancel-in-progress" => "github.event_name == 'pull_request'")))
+  }],
   ["Release implicit permissions", -> { check_permissions("release.yml", release.reject { |key, _| key == "permissions" }) }],
   ["Release broad permissions", -> { check_permissions("release.yml", release.merge("permissions" => "write-all")) }],
   ["Release build elevated permissions", -> {
