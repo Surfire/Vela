@@ -60,13 +60,13 @@ pub const SESSION_HANDOFF_RETRY_DELAYS_MS: [u64; 6] = [200, 450, 900, 1_800, 3_5
 pub fn is_session_handoff_disconnect(reason: &str) -> bool {
     let lower = reason.trim().to_ascii_lowercase();
     // Match the complete peer reason, including when wrapped in a QUIC read error.
-    let detail = lower
-        .split_once("closed by peer: ")
-        .map_or(lower.as_str(), |(_, detail)| detail);
-    let message = detail
-        .strip_suffix(" (code 0)")
-        .or_else(|| detail.strip_suffix(" (code 0))"))
+    let detail = lower.strip_prefix("control closed: ").unwrap_or(&lower);
+    let detail = detail
+        .strip_prefix("quic read error: connection lost (")
+        .and_then(|s| s.strip_suffix(')'))
         .unwrap_or(detail);
+    let detail = detail.strip_prefix("closed by peer: ").unwrap_or(detail);
+    let message = detail.strip_suffix(" (code 0)").unwrap_or(detail);
     matches!(
         message,
         "session handoff" | "session_handoff" | "server shutdown"
@@ -82,22 +82,28 @@ pub fn classify_disconnect_reason(reason: &str, user_closed: bool) -> Disconnect
     if lower.is_empty() {
         return DisconnectKind::UserRequested;
     }
-    // Dial failures include endpoint addresses. A port containing 401 is not a rejection.
-    if lower == "401"
-        || lower.starts_with("401:")
-        || lower.contains("(401:")
-        || lower.contains("(code 401)")
-        || lower.contains("unauthorized")
-        || lower.contains("fingerprint mismatch")
-        || lower.contains("invalid peer certificate")
-        || lower.contains("pairing_token")
-        || lower.contains("pairing token")
-        || lower.contains("配对码")
-        || lower.contains("未授权")
+    if vela_transport::is_auth_rejection(reason)
+        || reason.contains("配对码")
+        || reason.contains("未授权")
     {
         return DisconnectKind::PairingRejected;
     }
-    if reason.contains("远程主机主动断开") || lower.contains("remote host disconnected") {
+    if lower.contains("cancel")
+        || lower.contains("closed locally")
+        || lower.contains("locally closed")
+    {
+        return DisconnectKind::UserRequested;
+    }
+    // A failed or rejected switch is an explicit close, even during the unlock grace period.
+    if reason.contains("远程主机主动断开")
+        || lower.contains("remote host disconnected")
+        || lower.contains("peer closed connection (")
+        || (lower.contains("(code ") && !lower.contains("(code 0)"))
+        || (["session handoff", "session_handoff", "server shutdown"]
+            .iter()
+            .any(|signal| lower.contains(signal))
+            && !is_session_handoff_disconnect(reason))
+    {
         return DisconnectKind::RemoteClosed;
     }
     DisconnectKind::NetworkLost
@@ -1135,10 +1141,17 @@ mod tests {
             ),
             DisconnectKind::NetworkLost
         );
-        assert_eq!(
-            classify_disconnect_reason("closed by peer: revoked (code 401)", false),
-            DisconnectKind::PairingRejected
-        );
+        for reason in [
+            "closed by peer: revoked (code 401)",
+            "QUIC connection error: error 401",
+            "401 unauthorized",
+        ] {
+            assert_eq!(
+                classify_disconnect_reason(reason, false),
+                DisconnectKind::PairingRejected,
+                "{reason}"
+            );
+        }
         assert_eq!(
             classify_disconnect_reason("anything", true),
             DisconnectKind::UserRequested

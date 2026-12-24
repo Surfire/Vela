@@ -299,6 +299,29 @@ pub enum TransportError {
     PeerShutdown(String),
 }
 
+/// Classifies authentication failures after a dial race or control read has
+/// flattened transport errors to text. Addresses and peer IDs may contain 401.
+pub fn is_auth_rejection(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower
+        .split_ascii_whitespace()
+        .any(|word| word.trim_matches(['(', ')', ':', ',', ';']) == "401")
+        || [
+            "unauthorized",
+            "unauthenticated",
+            "fingerprint mismatch",
+            "invalid peer certificate",
+            "pairing_token",
+            "pairing token",
+            "client_upgrade_required",
+            "auth_timeout",
+            "auth_read_failed",
+            "peer_id_mismatch",
+        ]
+        .iter()
+        .any(|term| lower.contains(term))
+}
+
 fn close_p2p_endpoint(p2p_ep: &iroh::Endpoint, runtime: Option<&tokio::runtime::Handle>) {
     if p2p_ep.is_closed() {
         return;
