@@ -33,7 +33,7 @@ Vela is a tiered open-source (v0.8+ `AGPL-3.0-or-later` core with `MIT`-licensed
 
 ## Workflow & Release Verification
 
-Run the local workflow permissions and release policy checks before opening a PR:
+For changes to Actions permissions, triggers, or release workflows, run:
 
 ```sh
 python3 -B -m unittest scripts/test_release_workflow.py -v
