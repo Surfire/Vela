@@ -174,6 +174,9 @@ class StillFrameGuardTest {
 
         // Frame #3 promotes cleanly; subsequent decode rotates away from displayed "bmp3"
         org.junit.Assert.assertTrue(pool.tryMarkDisplayed(seq3, "bmp3"))
+        // A delayed hide posted for frame #1 must leave the new lock overlay visible.
+        assertFalse(pool.tryHide(seq1))
+        assertTrue(pool.tryHide(seq3))
         val s4 = pool.selectSlotForDecode { true }
         org.junit.Assert.assertNotEquals("bmp3", s4.reusable)
         org.junit.Assert.assertTrue(s4.reusable == "bmp1" || s4.reusable == "bmp2")

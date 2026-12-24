@@ -134,6 +134,9 @@ internal class StillBitmapPoolTracker<B : Any>(capacity: Int = 3) {
     private var displayed: B? = null
     private var pending: B? = null
     private var latestPendingSeq: Long = 0L
+    @Volatile
+    var visibleSeq: Long = 0L
+        private set
     private var nextCursor: Int = 0
 
     data class ReusableSlot<B : Any>(
@@ -184,7 +187,15 @@ internal class StillBitmapPoolTracker<B : Any>(capacity: Int = 3) {
             return false
         }
         displayed = bitmap
+        visibleSeq = seq
         pending = null
+        return true
+    }
+
+    @Synchronized
+    fun tryHide(seq: Long): Boolean {
+        if (seq == 0L || visibleSeq != seq) return false
+        visibleSeq = 0L
         return true
     }
 
@@ -199,6 +210,7 @@ internal class StillBitmapPoolTracker<B : Any>(capacity: Int = 3) {
     fun clearAll() {
         latestPendingSeq += 1L
         displayed = null
+        visibleSeq = 0L
         pending = null
         nextCursor = 0
         for (i in slots.indices) {
@@ -276,7 +288,8 @@ internal class StillFrameGuard {
     }
 
     @Synchronized
-    fun isGenerationCurrent(expectedGeneration: Long): Boolean = expectedGeneration == videoGeneration
+    fun isGenerationCurrent(expectedGeneration: Long, activeGuard: StillFrameGuard? = this): Boolean =
+        activeGuard === this && expectedGeneration == videoGeneration
 
     @Synchronized
     fun onOverlayCleared(): Long {
@@ -819,7 +832,7 @@ internal fun applySurfaceFrameRate(surface: Surface?, refreshHz: Float) {
  *    and unified `StillFrameGuard` + live stats hooks supporting both Kotlin MediaCodec and
  *    Wave 1 NDK Zero-GC telemetry seamlessly.
  */
-class FrameSurfacePresenter(
+internal class FrameSurfacePresenter(
     private val stillOverlayView: ImageView,
     private val onStatsUpdate: (fps: Int, width: Int, height: Int, stillActive: Boolean) -> Unit,
     private val onRequestKeyframe: () -> Unit,
@@ -875,10 +888,9 @@ class FrameSurfacePresenter(
     private val availableInputIndices = ArrayDeque<Int>(8)
     private val codecOutputs = KotlinCodecOutputs()
 
-    private val stillGuard = StillFrameGuard()
+    @Volatile
+    var activeStillGuard: StillFrameGuard? = null
     private val firstFrameTracker = KotlinFirstFrameTracker()
-    private val currentVideoGeneration = AtomicLong(0L)
-    private val stillOverlayVisible = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
 
     // Triple-buffered reusable StillFrame bitmap pool protecting both displayed & in-flight pending bitmaps
@@ -936,16 +948,13 @@ class FrameSurfacePresenter(
 
     fun resetFirstFrameNotification(): Long = firstFrameTracker.resetForNewSession()
 
-    private fun advanceVideoGeneration(gen: Long) {
-        currentVideoGeneration.accumulateAndGet(gen) { cur, next -> if (next > cur) next else cur }
-    }
-
-    private fun hideStillOverlayIfVisible() {
-        if (stillOverlayVisible.compareAndSet(true, false)) {
-            mainHandler.post {
-                if (stillOverlayView.visibility == View.VISIBLE) {
-                    stillOverlayView.visibility = View.GONE
-                }
+    private fun hideStillOverlayIfVisible(guard: StillFrameGuard) {
+        val seq = stillBitmapPool.visibleSeq
+        if (seq == 0L) return
+        mainHandler.post {
+            // Only the active connection may retire the exact still seen by this callback.
+            if (activeStillGuard === guard && stillBitmapPool.tryHide(seq)) {
+                stillOverlayView.visibility = View.GONE
             }
         }
     }
@@ -1002,46 +1011,45 @@ class FrameSurfacePresenter(
      * throttled `PixelCopy` preview thumbnails on the live `SurfaceView`.
      */
     fun onExternalVideoFrameMeta(
+        guard: StillFrameGuard,
         gopId: Int,
         frameId: Int,
         width: Int,
         height: Int,
         renderedFramesDelta: Int = 1
     ) {
-        if (released.get()) return
+        if (released.get() || activeStillGuard !== guard) return
         val (effectiveW, effectiveH) = resolveAndRecordVideoSize(width, height)
-        val gen = stillGuard.onVideoFrame(gopId, frameId, effectiveW, effectiveH)
-        advanceVideoGeneration(gen)
+        guard.onVideoFrame(gopId, frameId, effectiveW, effectiveH)
 
-        hideStillOverlayIfVisible()
+        hideStillOverlayIfVisible(guard)
 
         if (renderedFramesDelta > 0) {
-            recordDecodedFrames(renderedFramesDelta, effectiveW, effectiveH, stillActive = false)
+            recordDecodedFrames(renderedFramesDelta, effectiveW, effectiveH, guard)
         }
     }
 
-    fun onExternalFpsReport(fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) {
-        if (released.get()) return
+    fun onExternalFpsReport(guard: StillFrameGuard, fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) {
+        if (released.get() || activeStillGuard !== guard) return
         val (effectiveW, effectiveH) = resolveAndRecordVideoSize(width, height)
         if (gopId > 0 || frameId > 0) {
-            val gen = stillGuard.onVideoFrame(gopId, frameId, effectiveW, effectiveH)
-            advanceVideoGeneration(gen)
+            guard.onVideoFrame(gopId, frameId, effectiveW, effectiveH)
             if (fps > 0) {
-                hideStillOverlayIfVisible()
+                hideStillOverlayIfVisible(guard)
             }
         }
         val clampedFps = fps.coerceAtLeast(0)
         synchronized(fpsWindowLock) {
             currentFps = clampedFps
         }
-        val stillNow = stillOverlayVisible.get()
-        mainHandler.post { onStatsUpdate(clampedFps, effectiveW, effectiveH, stillNow) }
+        postVideoStats(guard, clampedFps, effectiveW, effectiveH)
         if (clampedFps > 0 && effectiveW > 0 && effectiveH > 0) {
             maybeRequestSurfacePreviewSnapshot(effectiveW, effectiveH, System.currentTimeMillis())
         }
     }
 
     fun submitVideoFrame(
+        guard: StillFrameGuard,
         gopId: Int,
         frameId: Int,
         ptsUs: Long,
@@ -1055,7 +1063,7 @@ class FrameSurfacePresenter(
         if (released.get()) return
         val submitEpoch = firstFrameTracker.currentEpoch
         decodeHandler.post {
-            if (released.get() || !firstFrameTracker.isEpochCurrent(submitEpoch)) return@post
+            if (released.get() || !firstFrameTracker.isEpochCurrent(submitEpoch) || activeStillGuard !== guard) return@post
             val s = surface ?: return@post
             if (!s.isValid) return@post
 
@@ -1070,7 +1078,7 @@ class FrameSurfacePresenter(
                     }
                     return@post
                 }
-                if (!reconfigureCodecLocked(s, desiredKey)) {
+                if (!reconfigureCodecLocked(s, desiredKey, guard)) {
                     return@post
                 }
             }
@@ -1106,8 +1114,7 @@ class FrameSurfacePresenter(
             }
 
             val activeKey = configuredKey ?: desiredKey
-            val gen = stillGuard.onVideoFrame(gopId, frameId, activeKey.width, activeKey.height)
-            advanceVideoGeneration(gen)
+            guard.onVideoFrame(gopId, frameId, activeKey.width, activeKey.height)
             resolveAndRecordVideoSize(activeKey.width, activeKey.height)
 
             // Do NOT hide stillOverlayView on input enqueue: wait until MediaCodec actually
@@ -1117,11 +1124,10 @@ class FrameSurfacePresenter(
     }
 
     fun clearStillOverlay() {
-        val gen = stillGuard.onStillCleared()
-        advanceVideoGeneration(gen)
-        stillOverlayVisible.set(false)
+        activeStillGuard?.onStillCleared()
         stillBitmapPool.clearAll()
         mainHandler.post {
+            if (stillBitmapPool.visibleSeq != 0L) return@post
             if (stillOverlayView.visibility != View.GONE) {
                 stillOverlayView.visibility = View.GONE
             }
@@ -1130,6 +1136,7 @@ class FrameSurfacePresenter(
     }
 
     fun submitStillFrame(
+        guard: StillFrameGuard,
         gopId: Int,
         frameId: Int,
         width: Int,
@@ -1140,21 +1147,17 @@ class FrameSurfacePresenter(
         val receivedNs = System.nanoTime()
         val originTarget = previewTargetProvider?.invoke()
         val submitEpoch = firstFrameTracker.currentEpoch
+        val genSnapshot = guard.snapshotIfAccepted(gopId, frameId, width, height) ?: return
+        fun isCurrent(): Boolean =
+            !released.get() && firstFrameTracker.isEpochCurrent(submitEpoch) &&
+                guard.isGenerationCurrent(genSnapshot, activeStillGuard)
+
         try {
             stillExecutor.execute {
-                if (released.get() || !firstFrameTracker.isEpochCurrent(submitEpoch)) return@execute
-                val genSnapshot = stillGuard.snapshotIfAccepted(gopId, frameId, width, height) ?: return@execute
-                if (!stillGuard.isGenerationCurrent(genSnapshot) || currentVideoGeneration.get() != genSnapshot) {
-                    return@execute
-                }
-
+                if (!isCurrent()) return@execute
                 val decoded = decodeStillWithPooledBitmap(payload, width, height) ?: return@execute
                 val (pendingSeq, bmp) = decoded
-                if (!stillGuard.isGenerationCurrent(genSnapshot) ||
-                    currentVideoGeneration.get() != genSnapshot ||
-                    !firstFrameTracker.isEpochCurrent(submitEpoch) ||
-                    released.get()
-                ) {
+                if (!isCurrent()) {
                     stillBitmapPool.clearPendingIf(pendingSeq, bmp)
                     return@execute
                 }
@@ -1180,27 +1183,18 @@ class FrameSurfacePresenter(
                     }
                 }
 
-                if (!stillGuard.isGenerationCurrent(genSnapshot) ||
-                    currentVideoGeneration.get() != genSnapshot ||
-                    !firstFrameTracker.isEpochCurrent(submitEpoch) ||
-                    released.get()
-                ) {
+                if (!isCurrent()) {
                     stillBitmapPool.clearPendingIf(pendingSeq, bmp)
                     return@execute
                 }
                 mainHandler.post {
-                    if (!stillGuard.isGenerationCurrent(genSnapshot) ||
-                        currentVideoGeneration.get() != genSnapshot ||
-                        !firstFrameTracker.isEpochCurrent(submitEpoch) ||
-                        released.get()
-                    ) {
+                    if (!isCurrent()) {
                         stillBitmapPool.clearPendingIf(pendingSeq, bmp)
                         return@post
                     }
                     if (!stillBitmapPool.tryMarkDisplayed(pendingSeq, bmp)) {
                         return@post
                     }
-                    stillOverlayVisible.set(true)
                     stillOverlayView.setImageBitmap(bmp)
                     stillOverlayView.visibility = View.VISIBLE
                     onStatsUpdate(0, width, height, true)
@@ -1282,7 +1276,13 @@ class FrameSurfacePresenter(
         }
     }
 
-    private fun recordDecodedFrames(delta: Int, width: Int, height: Int, stillActive: Boolean) {
+    private fun postVideoStats(guard: StillFrameGuard, fps: Int, width: Int, height: Int) {
+        mainHandler.post {
+            if (activeStillGuard === guard) onStatsUpdate(fps, width, height, stillBitmapPool.visibleSeq != 0L)
+        }
+    }
+
+    private fun recordDecodedFrames(delta: Int, width: Int, height: Int, guard: StillFrameGuard) {
         val now = System.currentTimeMillis()
         var fpsToReport: Int? = null
         synchronized(fpsWindowLock) {
@@ -1297,7 +1297,7 @@ class FrameSurfacePresenter(
             }
         }
         val fpsSnapshot = fpsToReport ?: return
-        mainHandler.post { onStatsUpdate(fpsSnapshot, width, height, stillActive) }
+        postVideoStats(guard, fpsSnapshot, width, height)
         maybeRequestSurfacePreviewSnapshot(width, height, now)
     }
 
@@ -1366,7 +1366,7 @@ class FrameSurfacePresenter(
         }
     }
 
-    private fun reconfigureCodecLocked(s: Surface, key: VideoCodecConfigKey): Boolean {
+    private fun reconfigureCodecLocked(s: Surface, key: VideoCodecConfigKey, guard: StillFrameGuard): Boolean {
         releaseCodecLocked()
         val mime = if (key.codecId == 2) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val sessionId = ++codecSessionId
@@ -1459,7 +1459,7 @@ class FrameSurfacePresenter(
                                         val cfg = configuredKey
                                         val w = cfg?.width ?: 0
                                         val h = cfg?.height ?: 0
-                                        hideStillOverlayIfVisible()
+                                        hideStillOverlayIfVisible(guard)
                                         if (firstFrameTracker.tryMarkRendered(renderedEpoch, outputActuallyRendered = true)) {
                                             onFirstFrameRendered?.let { cb ->
                                                 mainHandler.post {
@@ -1476,7 +1476,7 @@ class FrameSurfacePresenter(
                                                 }
                                             }
                                         }
-                                        recordDecodedFrames(1, w, h, false)
+                                        recordDecodedFrames(1, w, h, guard)
                                     } catch (t: Throwable) {
                                         VelaDiagnosticLog.e(
                                             "MediaCodec",
@@ -1600,7 +1600,7 @@ class FrameSurfacePresenter(
         }
         codec = null
         configuredKey = null
-        advanceVideoGeneration(stillGuard.onCodecReleased())
+        activeStillGuard?.onCodecReleased()
     }
 
     fun release() {
