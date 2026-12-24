@@ -28,7 +28,7 @@ Vela is a tiered open-source (v0.8+ `AGPL-3.0-or-later` core with `MIT`-licensed
 2. **Respect Privilege & Session Boundaries**: Keep Windows `VelaHostService` (`LocalSystem`/Session 0) strictly limited to privileged OS duties (`SendSAS`, Winlogon, capture); keep user-environment tools, keys, and UI (`adb.exe`, tray, `HKCU`) in the interactive user process; guard all macOS AX/window calls against `targetPid == selfPid`.
 3. **Reconcile State & Bound Every I/O**: Treat external mappings (`adb reverse`, VDD, mDNS, USB config, auto-start) as periodic idempotent reconciliation loops against live OS truth, never stale caches; bound every external I/O with explicit timeouts and cancellation safety.
 4. **Survive All 6 Lifecycle Transitions**: Every new feature or hardware path must survive: (1) cold start / cold plug, (2) >=3 min sustained load or idle, (3) background / display sleep / wake, (4) transport roaming (`LAN <-> USB <-> P2P`), (5) abrupt disconnect & reconnect, and (6) in-place upgrade.
-5. **Ship-What-You-Test & Artifact Verification**: Validate packaged release artifacts (`scripts/verify-artifact-metadata.py`) and UI command routing (`scripts/test-windows-ui-ipc.mjs`), not just unit-tested internals.
+5. **Ship-What-You-Test & Artifact Verification**: Validate packaged release artifacts (`scripts/verify-artifact-metadata.py`), UI command routing (`scripts/test-windows-ui-ipc.mjs`), and Android lint/unit/native freshness checks (`cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug -PVELA_STRICT_NATIVE_FRESHNESS=true`), not just unit-tested internals. Run `python3 scripts/test-android-native-freshness.py` with the Android build environment configured when changing the JNI freshness gate.
 6. **Observability-Driven Regression**: Every field diagnostic log turns into both missing telemetry coverage and an L2/L3 automated regression test.
 
 ## Verification Gates
@@ -48,7 +48,8 @@ scripts/install-hooks.sh
 ```sh
 cargo fmt --manifest-path core/Cargo.toml --all --check
 cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
-cargo test --manifest-path core/Cargo.toml --locked --workspace
+cargo test --manifest-path core/Cargo.toml --locked --workspace -- --skip wan_150ms_1pct_perf_gate --skip eu240_2pct_perf_gate --skip mobile_5g_60ms_spikes_perf_gate
+cargo test --manifest-path core/Cargo.toml --locked -p vela-transport --test rtc_quic_e2e_perf_gate -- --test-threads=1
 ```
 
 ### Windows Host (`windows/`)
@@ -72,7 +73,7 @@ cargo build --manifest-path windows/Cargo.toml --locked
 ```sh
 cargo clippy --manifest-path core/Cargo.toml -p vela-ffi --locked --target aarch64-linux-android -- -D warnings
 ./scripts/build-rust-android.sh
-(cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug)
+(cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug -PVELA_STRICT_NATIVE_FRESHNESS=true)
 ```
 
 ### Scripts, FFI Header Parity, Version Sync, Design Tokens & Privacy Gates
@@ -87,6 +88,7 @@ scripts/e2e-windows-remote-smoke.sh --self-test
 python3 -B -m py_compile scripts/*.py benchmarks/vela-bench/*.py
 python3 -B scripts/check-ci-scope.py --self-test
 python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+ruby scripts/test-workflow-policy.rb
 python3 -B -m unittest discover -s benchmarks/vela-bench -p 'test_*.py' -v
 python3 -B scripts/publish-update-feed.py --self-test
 python3 -B scripts/render-release-notes.py --self-test
@@ -98,4 +100,13 @@ python3 -B scripts/check-site-and-ui.py --require-node
 python3 -B scripts/collect-baseline.py --self-test
 python3 -B scripts/verify-artifact-metadata.py --self-test
 scripts/privacy-scan.sh
+```
+
+## Workflow & Release Verification
+
+For changes to Actions permissions, triggers, or release workflows, run:
+
+```sh
+python3 -B -m unittest scripts/test_release_workflow.py -v
+ruby scripts/test-workflow-policy.rb
 ```

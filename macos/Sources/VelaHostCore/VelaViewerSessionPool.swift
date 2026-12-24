@@ -147,6 +147,44 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
     public var remoteDesktopName: String
     public var remoteSuggestedUsername: String
 
+    /// Scope the fallback to this slot and connection. Neither the secret nor a replayable
+    /// command is retained. Only connection setup, never unlock, is retried.
+    private struct PendingUnlock: Sendable, Equatable {
+        let requestId: UInt32
+        let epoch: UInt64
+        let submittedAt: TimeInterval
+    }
+    private var pendingUnlock: PendingUnlock?
+
+    public mutating func recordUnlockSubmission(
+        requestId: UInt32, now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        guard isConnected, hostOs.lowercased() == "windows",
+              remoteDesktopState == .locked || remoteDesktopState == .preLogon else {
+            pendingUnlock = nil
+            return
+        }
+        pendingUnlock = PendingUnlock(requestId: requestId, epoch: connectionEpoch, submittedAt: now)
+    }
+
+    public mutating func rejectUnlock(requestId: UInt32) {
+        if pendingUnlock?.requestId == requestId { pendingUnlock = nil }
+    }
+
+    public func shouldReconnectAfterDisconnect(
+        _ reason: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        if VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(reason: reason, wasConnected: isConnected) {
+            return true
+        }
+        guard isConnected, let pendingUnlock, pendingUnlock.epoch == connectionEpoch,
+              (0...30).contains(now - pendingUnlock.submittedAt),
+              !VelaViewerSessionPool.isTerminalDisconnect(reason) else { return false }
+        let lower = reason.lowercased()
+        return ["timed out", "timeout", "connection lost", "connection reset", "unexpected eof",
+                "closed by peer", "connection aborted", "control closed"].contains(where: lower.contains)
+    }
+
     public init(savedHost: VelaSavedHost, connectionEpoch: UInt64 = 0) {
         self.id = savedHost.id
         self.connectionEpoch = connectionEpoch
@@ -624,11 +662,18 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
     /// for seamless Windows Winlogon <-> User session handoff and in-place host restarts.
     public static let autoReconnectDelaysSec: [Double] = [0.20, 0.40, 0.80, 1.50, 2.50, 4.00]
 
+    public static func isTerminalDisconnect(_ reason: String) -> Bool {
+        let lower = reason.lowercased()
+        return ["unauthorized", "401", "rejected", "pairing", "auth_", "fingerprint", "certificate",
+                "cancel", "locally closed", "closed locally", "client shutdown", "upgrade_required"]
+            .contains(where: lower.contains)
+    }
+
     /// Returns `true` ONLY when an already-connected session was cleanly closed by the peer host
     /// during a session handoff or clean server shutdown (such as Windows `VelaHostService` handing
     /// off between lock-screen WTS Session 2 and logged-in desktop Session 1, or an in-place restart).
     public static func shouldAutoReconnectOnDisconnect(reason: String, wasConnected: Bool) -> Bool {
-        guard wasConnected else { return false }
+        guard wasConnected, !isTerminalDisconnect(reason) else { return false }
         let lower = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return lower.contains("server shutdown")
             || lower.contains("session handoff")

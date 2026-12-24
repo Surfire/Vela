@@ -8,6 +8,25 @@ import org.junit.Test
 class BoundedVideoFrameQueueTest {
 
     @Test
+    fun fallbackDistinguishesLateOutgoingBuffersAndReusedTimestampsAfterSwitch() {
+        val outputs = KotlinCodecOutputs()
+        val a = PendingVideoFrame(7L, true, byteArrayOf(1), renderEpoch = 1L, keyframeReceivedNs = 50L)
+        val aPts = outputs.register(a)
+        val lateA = outputs.register(PendingVideoFrame(8L, false, byteArrayOf(2), renderEpoch = 2L))
+        val bPts = outputs.register(a.copy(renderEpoch = 2L, keyframeReceivedNs = 150L))
+        assertTrue(aPts != bPts)
+        assertNull(outputs.take(999L))
+        assertEquals(50L, outputs.take(lateA)!!.gopStartNs)
+        assertEquals(1L, outputs.take(aPts)!!.renderEpoch)
+        assertNull(outputs.take(aPts))
+        assertEquals(150L, outputs.take(bPts)!!.gopStartNs)
+        outputs.register(a)
+        outputs.clear()
+        assertNull(outputs.take(aPts))
+    }
+
+
+    @Test
     fun overflowSignalsKeyframeRequestInsteadOfBreakingIpppChain() {
         val queue = BoundedVideoFrameQueue(maxFrames = 4)
         for (i in 1..4) {

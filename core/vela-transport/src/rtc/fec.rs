@@ -15,6 +15,7 @@
 
 use std::sync::OnceLock;
 
+use bytes::Bytes;
 use thiserror::Error;
 use vela_protocol::RTC_MAX_BLOCK_TOTAL_SHARDS;
 
@@ -317,7 +318,7 @@ fn invert_square_matrix(
 /// Returns `Ok(true)` if FEC reconstruction recovered at least one missing data shard, or
 /// `Ok(false)` if all `K` data shards were already present.
 pub fn decode_block(
-    shards: &mut [Option<Vec<u8>>],
+    shards: &mut [Option<Bytes>],
     data_shards_k: usize,
     parity_shards_r: usize,
     shard_size: usize,
@@ -389,12 +390,12 @@ pub fn decode_block(
         let mut recovered = shards[data_shards_k]
             .as_ref()
             .expect("parity 0 verified present")
-            .clone();
+            .to_vec();
         for &d_idx in &present_data {
             let data = shards[d_idx].as_ref().expect("data shard verified present");
             xor_slice(&mut recovered, data);
         }
-        shards[missing_data[0]] = Some(recovered);
+        shards[missing_data[0]] = Some(Bytes::from(recovered));
         return Ok(true);
     }
 
@@ -408,7 +409,7 @@ pub fn decode_block(
         let mut acc = shards[data_shards_k + p_row]
             .as_ref()
             .expect("parity shard verified present")
-            .clone();
+            .to_vec();
         for &d_idx in &present_data {
             let coeff = cauchy_coeff(tables, data_shards_k, p_row, d_idx);
             let data = shards[d_idx].as_ref().expect("data shard verified present");
@@ -428,7 +429,7 @@ pub fn decode_block(
             let coeff = inv_mat[out_row * m + k_col];
             gf_mul_add_slice(tables, &mut recovered, rhs_vec, coeff);
         }
-        shards[u_idx] = Some(recovered);
+        shards[u_idx] = Some(Bytes::from(recovered));
     }
 
     Ok(true)
@@ -457,8 +458,13 @@ mod tests {
         let parities = encode_block(&refs, r as u8).expect("encode_block succeeds");
         assert_eq!(parities.len(), r);
 
-        let mut received: Vec<Option<Vec<u8>>> =
-            original.iter().cloned().chain(parities).map(Some).collect();
+        let mut received: Vec<Option<Bytes>> = original
+            .iter()
+            .cloned()
+            .chain(parities)
+            .map(Bytes::from)
+            .map(Some)
+            .collect();
         for &idx in dropped {
             received[idx] = None;
         }
@@ -524,7 +530,8 @@ mod tests {
         let parities = encode_block(&refs, 0).expect("R=0 succeeds");
         assert!(parities.is_empty());
 
-        let mut received: Vec<Option<Vec<u8>>> = data.iter().cloned().map(Some).collect();
+        let mut received: Vec<Option<Bytes>> =
+            data.iter().cloned().map(Bytes::from).map(Some).collect();
         let used_fec = decode_block(&mut received, 8, 0, 1050).expect("all data present");
         assert!(!used_fec);
 
@@ -625,7 +632,7 @@ mod tests {
         );
 
         // Decode geometry mismatch (slice len != K + R)
-        let mut wrong_len: Vec<Option<Vec<u8>>> = vec![None; 5];
+        let mut wrong_len: Vec<Option<Bytes>> = vec![None; 5];
         assert_eq!(
             decode_block(&mut wrong_len, 4, 2, 16),
             Err(FecError::InvalidGeometry {
@@ -635,7 +642,7 @@ mod tests {
         );
 
         // Decode overflow check
-        let mut empty: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut empty: Vec<Option<Bytes>> = Vec::new();
         assert_eq!(
             decode_block(&mut empty, usize::MAX, 1, 16),
             Err(FecError::InvalidGeometry {
@@ -648,7 +655,12 @@ mod tests {
         let data = make_deterministic_shards(6, 64, 302);
         let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
         let parities = encode_block(&refs, 2).unwrap();
-        let mut recv: Vec<Option<Vec<u8>>> = data.into_iter().chain(parities).map(Some).collect();
+        let mut recv: Vec<Option<Bytes>> = data
+            .into_iter()
+            .chain(parities)
+            .map(Bytes::from)
+            .map(Some)
+            .collect();
         recv[0] = None;
         recv[2] = None;
         recv[4] = None;
@@ -661,7 +673,7 @@ mod tests {
         );
 
         // Inconsistent shard size on decode (data and parity)
-        recv[4] = Some(vec![0u8; 63]);
+        recv[4] = Some(Bytes::from(vec![0u8; 63]));
         assert_eq!(
             decode_block(&mut recv, 6, 2, 64),
             Err(FecError::InconsistentShardSize {
@@ -669,8 +681,8 @@ mod tests {
                 actual: 63,
             })
         );
-        recv[4] = Some(vec![0u8; 64]);
-        recv[6] = Some(vec![0u8; 65]);
+        recv[4] = Some(Bytes::from(vec![0u8; 64]));
+        recv[6] = Some(Bytes::from(vec![0u8; 65]));
         assert_eq!(
             decode_block(&mut recv, 6, 2, 64),
             Err(FecError::InconsistentShardSize {
