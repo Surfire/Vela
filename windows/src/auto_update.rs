@@ -1924,6 +1924,7 @@ mod tests {
         write_update_pending_to(&pending_path, &pending2, None).unwrap();
 
         let good_marker = ServiceInstanceMarker {
+            edition: crate::config::SERVICE_EDITION.into(),
             service_instance_id: "svc-900-3000".into(),
             service_version: "0.8.4".into(),
             service_build: "45".into(),

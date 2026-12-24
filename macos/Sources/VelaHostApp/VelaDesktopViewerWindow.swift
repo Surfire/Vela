@@ -18,6 +18,44 @@ private struct VelaViewerCanvasRepresentable: NSViewRepresentable {
     func updateNSView(_ nsView: VelaViewerCanvasNSView, context: Context) {}
 }
 
+// MARK: - Viewer File Transfer Models
+
+struct ViewerIncomingFileOffer: Identifiable, Equatable, Sendable {
+    let id: UInt64
+    let filename: String
+    let sizeBytes: UInt64
+    let sha256Hex: String
+}
+
+enum ViewerFileTransferDirection: Equatable, Sendable {
+    case sending
+    case receiving
+}
+
+struct ViewerActiveFileTransfer: Equatable, Sendable {
+    let transferId: UInt64
+    let direction: ViewerFileTransferDirection
+    let filename: String
+    var bytesDone: UInt64
+    var totalBytes: UInt64
+}
+
+struct ViewerFileTransferBanner: Equatable, Sendable {
+    let message: String
+    let isError: Bool
+    let savedURL: URL?
+    var awaitingReceipt = false
+}
+
+private struct SlotFileTransferState {
+    var deliveries = FileDeliveryTracker()
+    var pendingIncoming: [ViewerIncomingFileOffer] = []
+    var acceptedIncoming: [UInt64: ViewerIncomingFileOffer] = [:]
+    var pendingOutgoing: [UInt64: (url: URL, filename: String, sizeBytes: UInt64)] = [:]
+    var activeTransfer: ViewerActiveFileTransfer?
+    var banner: ViewerFileTransferBanner?
+}
+
 // MARK: - Viewer View Model
 
 @MainActor
@@ -87,6 +125,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @Published var activeGamepadDriverReady: Bool = true
     @Published var activeGamepadWarningMessage: String?
 
+    // Bidirectional file transfer state (active slot projection)
+    @Published var pendingIncomingFileOffer: ViewerIncomingFileOffer?
+    @Published var activeFileTransfer: ViewerActiveFileTransfer?
+    @Published var fileTransferBanner: ViewerFileTransferBanner?
+    @Published var isDragHoveringFiles: Bool = false
+
     let canvasView = VelaViewerCanvasNSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760))
     let hostsStore: VelaSavedHostsStore
     let bonjourBrowser = VelaBonjourBrowser()
@@ -115,6 +159,18 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private var slotScreenLockInfo: [String: (locked: Bool, screenSharingAvailable: Bool, suggestedUsername: String)] = [:]
     private var slotColorMetadata: [String: (primaries: String?, transfer: String?)] = [:]
     private var slotGamepadStatus: [String: (driverReady: Bool, warningMessage: String?)] = [:]
+    private var slotFileTransfers: [String: SlotFileTransferState] = [:]
+    private var nextFileTransferId: UInt64 = 1 << 40
+    private static let maxFileTransferBytes: UInt64 = 512 * 1024 * 1024
+    private static let maxPendingFileOffers: Int = 16
+    private let fileTransferQueue = DispatchQueue(label: "com.vela.viewer.filetransfer", qos: .utility)
+    private lazy var downloadsDirectoryURL: URL = {
+        let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+                .appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
     private var announcedGamepadSlotsByHost: [String: Set<UInt8>] = [:]
     private var lastLoggedViewerVideoKeyBySlot: [String: String] = [:]
     private var lastLoggedViewerStatsAtBySlot: [String: TimeInterval] = [:]
@@ -327,6 +383,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         canvasView.onCycleHostTabShortcut = { [weak self] forward in
             self?.cycleSlot(forward: forward) ?? false
         }
+        canvasView.onFileUrlsDropped = { [weak self] urls in
+            self?.sendLocalFiles(urls)
+        }
+        canvasView.onDragHoverChanged = { [weak self] hovering in
+            self?.isDragHoveringFiles = hovering
+        }
     }
 
     // MARK: - Saved & Discovered Host Actions
@@ -518,6 +580,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
         slotScreenLockInfo.removeValue(forKey: slotId)
         slotColorMetadata.removeValue(forKey: slotId)
+        slotFileTransfers.removeValue(forKey: slotId)
         lastLoggedViewerVideoKeyBySlot.removeValue(forKey: slotId)
         if let bridge = bridges.removeValue(forKey: slotId) {
             bridge.cancel()
@@ -634,7 +697,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             case let .cursorUpdate(data):
                 guard self.sessionPool.isEpochActiveAndConnected(epoch) else { return }
                 self.handleCursorUpdateBackground(data, route: route, epoch: epoch)
-            case .connected, .disconnected, .controlJSON, .binaryAsset:
+            case .connected, .disconnected, .controlJSON, .binaryAsset, .fileReceived:
                 let senderBridge = bridgeBox.bridge
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let senderBridge else { return }
@@ -662,6 +725,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             "Dial start host=\(host.name) epoch=\(epoch) target=\(initialTarget.width)x\(initialTarget.height)@\(targetHz)Hz hasDirect=\(candidatesCSV != nil) hasP2P=\(!trimmedP2P.isEmpty)"
         )
 
+        let downloadDirPath = downloadsDirectoryURL.path
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             guard route.isValid, !bridge.isCancelled, self.sessionPool.slotId(forEpoch: epoch) != nil else {
@@ -678,6 +742,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                     bridge.cancel()
                     return
                 }
+                _ = bridge.setFileDownloadDir(downloadDirPath)
                 if let hello = ProtocolCodec.hello(
                     clientName: localHostName,
                     width: initialTarget.width,
@@ -815,7 +880,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     /// Submits `UnlockSessionRequest (64)` over mTLS 1.3 QUIC Stream 0 for both Windows and macOS hosts.
     /// NEVER logs `unlockPasswordInput`.
     func submitRemoteUnlock() {
-        guard let bridge = activeBridge, !isSubmittingUnlock else { return }
+        guard let slotId = activeHostId, let bridge = bridges[slotId], !isSubmittingUnlock else { return }
         let password = unlockPasswordInput
         guard !password.isEmpty else {
             unlockStatusIsError = true
@@ -833,10 +898,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             secret: password,
             autoSubmit: true
         ) else { return }
+        guard bridge.sendControlJSON(payload) else {
+            unlockStatusIsError = true
+            unlockStatusMessage = VelaAppL10n.string("viewer.unlock.disconnected_not_sent")
+            return
+        }
+        sessionPool.updateSlot(slotId) { $0.recordUnlockSubmission(requestId: reqId) }
         isSubmittingUnlock = true
         unlockStatusIsError = false
         unlockStatusMessage = VelaAppL10n.string("viewer.unlock.sending")
-        _ = bridge.sendControlJSON(payload)
     }
 
     /// Sends Windows Secure Attention Sequence (`Ctrl + Alt + ForwardDelete (117)`) to trigger `SendSAS`.
@@ -904,6 +974,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
         slotScreenLockInfo.removeValue(forKey: slotId)
         slotColorMetadata.removeValue(forKey: slotId)
+        slotFileTransfers.removeValue(forKey: slotId)
         lastLoggedViewerVideoKeyBySlot.removeValue(forKey: slotId)
         slotGamepadStatus.removeValue(forKey: slotId)
         if let bridge = bridges.removeValue(forKey: slotId) {
@@ -945,6 +1016,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotScreenLockInfo.removeAll()
         slotColorMetadata.removeAll()
         slotGamepadStatus.removeAll()
+        slotFileTransfers.removeAll()
+        isDragHoveringFiles = false
         lastLoggedViewerVideoKeyBySlot.removeAll()
         let allIds = sessionPool.clearAll()
         for id in allIds {
@@ -1116,6 +1189,13 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             let gpStatus = slotGamepadStatus[active.id]
             activeGamepadDriverReady = gpStatus?.driverReady ?? true
             activeGamepadWarningMessage = gpStatus?.warningMessage
+            let fileState = slotFileTransfers[active.id]
+            pendingIncomingFileOffer = fileState?.pendingIncoming.first
+            activeFileTransfer = fileState?.activeTransfer
+            fileTransferBanner = fileState?.banner
+            if !active.isConnected {
+                isDragHoveringFiles = false
+            }
         } else {
             activeHostId = nil
             activeHostName = ""
@@ -1148,6 +1228,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             activeSlotSupportsDisplayTarget = false
             activeGamepadDriverReady = true
             activeGamepadWarningMessage = nil
+            pendingIncomingFileOffer = nil
+            activeFileTransfer = nil
+            fileTransferBanner = nil
+            isDragHoveringFiles = false
         }
         syncActiveGamepadBridgeTarget()
         syncDisplaySleepAssertion()
@@ -1468,14 +1552,21 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             slotScreenLockInfo.removeValue(forKey: rawSlotId)
             slotColorMetadata.removeValue(forKey: rawSlotId)
             slotGamepadStatus.removeValue(forKey: rawSlotId)
+            if let files = slotFileTransfers.removeValue(forKey: rawSlotId) {
+                if files.banner?.isError == true {
+                    slotFileTransfers[rawSlotId] = SlotFileTransferState(banner: files.banner)
+                } else if files.deliveries.count > 0 || !files.pendingOutgoing.isEmpty || !files.acceptedIncoming.isEmpty {
+                    slotFileTransfers[rawSlotId] = SlotFileTransferState(banner: ViewerFileTransferBanner(
+                        message: VelaAppL10n.string("viewer.file.disconnected_unconfirmed"), isError: true, savedURL: nil
+                    ))
+                }
+                syncFileTransferPublishedIfActive(slotId: rawSlotId)
+            }
             announcedGamepadSlotsByHost.removeValue(forKey: rawSlotId)
             cancelGamepadDriverRetry(forSlotId: rawSlotId)
             lastLoggedViewerVideoKeyBySlot.removeValue(forKey: rawSlotId)
             lastLoggedViewerStatsAtBySlot.removeValue(forKey: rawSlotId)
-            if VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(
-                reason: reason,
-                wasConnected: liveSlot.isConnected
-            ), let reconnect = sessionPool.beginAutoReconnect(
+            if liveSlot.shouldReconnectAfterDisconnect(reason), let reconnect = sessionPool.beginAutoReconnect(
                 forEpoch: epoch,
                 statusMessage: VelaAppL10n.string("viewer.status.switching_session")
             ) {
@@ -1496,6 +1587,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 return
             }
             if let attempt = autoReconnectAttemptBySlot[rawSlotId],
+               !VelaViewerSessionPool.isTerminalDisconnect(reason),
                attempt < Self.autoReconnectDelaysSec.count
             {
                 bridges.removeValue(forKey: rawSlotId)?.cancel()
@@ -1531,6 +1623,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         case let .controlJSON(data):
             guard let msg = ProtocolCodec.decodeHostControl(data) else { return }
             handleHostControlMessage(msg, epoch: epoch)
+
+        case let .fileReceived(transferId, path, sizeBytes, sha256Hex):
+            handleFileReceivedEvent(
+                slotId: rawSlotId,
+                transferId: transferId,
+                rawPath: path,
+                sizeBytes: sizeBytes,
+                actualSha256: sha256Hex
+            )
 
         case .videoFrame, .stillFrame, .audioFrame, .cursorUpdate, .binaryAsset:
             break
@@ -1819,7 +1920,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 }
             }
 
-        case let .unlockSessionResponse(_, accepted, errorCode, message):
+        case let .unlockSessionResponse(requestId, accepted, errorCode, message):
+            if !accepted {
+                sessionPool.updateSlot(initialSlotId) { $0.rejectUnlock(requestId: requestId) }
+            }
             if isActive {
                 isSubmittingUnlock = false
                 if accepted {
@@ -1843,19 +1947,32 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         case .displayGeometryV2, .protocolExtensionCapabilities:
             break
 
-        case let .fileOffer(transferId, filename, _, _):
-            let slotId = initialSlotId
-            if let reject = ProtocolCodec.fileResponse(
+        case let .fileOffer(transferId, filename, sizeBytes, sha256Hex):
+            handleIncomingFileOffer(
+                slotId: initialSlotId,
                 transferId: transferId,
-                accepted: false,
-                reason: "desktop_viewer_file_transfer_unsupported"
-            ) {
-                _ = bridges[slotId]?.sendControlJSON(reject)
-            }
-            if isActive {
-                let safeName = ProtocolCodec.sanitizeFilename(filename)
-                statusText = VelaAppL10n.format("viewer.status.file_receive_unsupported_format", safeName)
-            }
+                rawFilename: filename,
+                sizeBytes: sizeBytes,
+                sha256Hex: sha256Hex
+            )
+
+        case let .fileResponse(transferId, accepted, reason):
+            handleFileResponseControl(
+                slotId: initialSlotId,
+                transferId: transferId,
+                accepted: accepted,
+                reason: reason
+            )
+
+        case let .fileProgress(transferId, bytesDone, totalBytes, done, error):
+            handleFileProgressControl(
+                slotId: initialSlotId,
+                transferId: transferId,
+                bytesDone: bytesDone,
+                totalBytes: totalBytes,
+                done: done,
+                error: error
+            )
 
         case let .gamepadStatus(gpSlot, _, driverReady, _, message):
             let slotId = initialSlotId
@@ -1888,8 +2005,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 )
             }
 
-        case .fileResponse, .fileProgress,
-             .activeAppChanged, .windowListResponse, .axInspectResponse,
+        case .activeAppChanged, .windowListResponse, .axInspectResponse,
              .appIconsResponse, .textInputFocus, .windowThumbnailsResponse,
              .displayThumbnailsResponse, .axTreeResponse, .axActionResponse,
              .agentError, .liveSessionEvent, .windowLocationsResponse,
@@ -2291,6 +2407,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             if let movedColor = slotColorMetadata.removeValue(forKey: slotId) {
                 slotColorMetadata[recon.finalSlotId] = movedColor
             }
+            if let movedFile = slotFileTransfers.removeValue(forKey: slotId) {
+                slotFileTransfers[recon.finalSlotId] = movedFile
+            }
             if let movedAttempt = autoReconnectAttemptBySlot.removeValue(forKey: slotId) {
                 autoReconnectAttemptBySlot[recon.finalSlotId] = movedAttempt
             }
@@ -2310,11 +2429,429 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             slotRoutes.removeValue(forKey: dupId)?.invalidate()
             slotScreenLockInfo.removeValue(forKey: dupId)
             slotColorMetadata.removeValue(forKey: dupId)
+            slotFileTransfers.removeValue(forKey: dupId)
             bridges.removeValue(forKey: dupId)?.cancel()
             _ = sessionPool.removeSlot(dupId)
         }
         reloadSavedHosts()
         return recon.finalSlotId
+    }
+
+    // MARK: - Bidirectional File Transfer
+
+    static func formatFileSize(_ bytes: UInt64) -> String {
+        if bytes < 1024 {
+            return "\(bytes) B"
+        } else if bytes < 1024 * 1024 {
+            return String(format: "%.1f KB", Double(bytes) / 1024.0)
+        } else if bytes < 1024 * 1024 * 1024 {
+            return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+        } else {
+            return String(format: "%.2f GB", Double(bytes) / (1024.0 * 1024.0 * 1024.0))
+        }
+    }
+
+    private func syncFileTransferPublishedIfActive(slotId: String) {
+        guard sessionPool.isSlotActive(slotId) else { return }
+        let fileState = slotFileTransfers[slotId]
+        pendingIncomingFileOffer = fileState?.pendingIncoming.first
+        activeFileTransfer = fileState?.activeTransfer
+        fileTransferBanner = fileState?.banner
+    }
+
+    private func handleIncomingFileOffer(
+        slotId: String,
+        transferId: UInt64,
+        rawFilename: String,
+        sizeBytes: UInt64,
+        sha256Hex: String
+    ) {
+        let safeName = ProtocolCodec.sanitizeFilename(rawFilename)
+        guard !safeName.isEmpty, safeName != ".", safeName != ".." else {
+            if let reject = ProtocolCodec.fileResponse(transferId: transferId, accepted: false, reason: "invalid filename") {
+                _ = bridges[slotId]?.sendControlJSON(reject)
+            }
+            return
+        }
+        guard sizeBytes > 0 else {
+            if let reject = ProtocolCodec.fileResponse(transferId: transferId, accepted: false, reason: "empty file") {
+                _ = bridges[slotId]?.sendControlJSON(reject)
+            }
+            return
+        }
+        guard sizeBytes <= Self.maxFileTransferBytes else {
+            if let reject = ProtocolCodec.fileResponse(
+                transferId: transferId,
+                accepted: false,
+                reason: "file exceeds 512 MiB limit"
+            ) {
+                _ = bridges[slotId]?.sendControlJSON(reject)
+            }
+            var state = slotFileTransfers[slotId] ?? SlotFileTransferState()
+            state.banner = ViewerFileTransferBanner(
+                message: VelaAppL10n.format("viewer.file.rejected_oversize_format", safeName),
+                isError: true,
+                savedURL: nil
+            )
+            slotFileTransfers[slotId] = state
+            syncFileTransferPublishedIfActive(slotId: slotId)
+            return
+        }
+
+        var state = slotFileTransfers[slotId] ?? SlotFileTransferState()
+        guard state.pendingIncoming.count < Self.maxPendingFileOffers,
+              !state.pendingIncoming.contains(where: { $0.id == transferId }),
+              state.acceptedIncoming[transferId] == nil, state.pendingOutgoing[transferId] == nil,
+              !state.deliveries.contains(transferId) else {
+            if let reject = ProtocolCodec.fileResponse(
+                transferId: transferId,
+                accepted: false,
+                reason: "duplicate or too many pending file offers"
+            ) {
+                _ = bridges[slotId]?.sendControlJSON(reject)
+            }
+            return
+        }
+
+        let offer = ViewerIncomingFileOffer(
+            id: transferId,
+            filename: safeName,
+            sizeBytes: sizeBytes,
+            sha256Hex: sha256Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+        state.pendingIncoming.append(offer)
+        slotFileTransfers[slotId] = state
+        syncFileTransferPublishedIfActive(slotId: slotId)
+    }
+
+    func acceptIncomingFileOffer(_ transferId: UInt64) {
+        guard let slotId = activeHostId,
+              let bridge = bridges[slotId],
+              var state = slotFileTransfers[slotId],
+              let idx = state.pendingIncoming.firstIndex(where: { $0.id == transferId })
+        else { return }
+
+        let offer = state.pendingIncoming.remove(at: idx)
+        guard bridge.authorizeFileTransfer(transferId: offer.id, maxSizeBytes: offer.sizeBytes),
+              let accept = ProtocolCodec.fileResponse(transferId: offer.id, accepted: true, reason: ""),
+              bridge.sendControlJSON(accept) else {
+            if let reject = ProtocolCodec.fileResponse(transferId: offer.id, accepted: false, reason: "could not authorize transfer") {
+                bridge.sendControlJSON(reject)
+            }
+            state.banner = ViewerFileTransferBanner(
+                message: VelaAppL10n.format("viewer.file.authorize_failed_format", offer.filename),
+                isError: true,
+                savedURL: nil
+            )
+            slotFileTransfers[slotId] = state
+            syncFileTransferPublishedIfActive(slotId: slotId)
+            return
+        }
+
+        state.acceptedIncoming[offer.id] = offer
+        state.activeTransfer = ViewerActiveFileTransfer(
+            transferId: offer.id,
+            direction: .receiving,
+            filename: offer.filename,
+            bytesDone: 0,
+            totalBytes: offer.sizeBytes
+        )
+        state.banner = nil
+        slotFileTransfers[slotId] = state
+        syncFileTransferPublishedIfActive(slotId: slotId)
+    }
+
+    func declineIncomingFileOffer(_ transferId: UInt64) {
+        guard let slotId = activeHostId,
+              var state = slotFileTransfers[slotId],
+              let idx = state.pendingIncoming.firstIndex(where: { $0.id == transferId })
+        else { return }
+
+        let offer = state.pendingIncoming.remove(at: idx)
+        slotFileTransfers[slotId] = state
+        syncFileTransferPublishedIfActive(slotId: slotId)
+
+        if let rejectMsg = ProtocolCodec.fileResponse(
+            transferId: offer.id,
+            accepted: false,
+            reason: "user_declined"
+        ) {
+            _ = bridges[slotId]?.sendControlJSON(rejectMsg)
+        }
+    }
+
+    private func handleFileReceivedEvent(
+        slotId: String,
+        transferId: UInt64,
+        rawPath: String,
+        sizeBytes: UInt64,
+        actualSha256: String
+    ) {
+        let sourceURL = URL(fileURLWithPath: rawPath)
+        var state = slotFileTransfers[slotId] ?? SlotFileTransferState()
+        guard let offered = state.acceptedIncoming.removeValue(forKey: transferId) else {
+            try? FileManager.default.removeItem(at: sourceURL)
+            if let errMsg = ProtocolCodec.fileProgress(
+                transferId: transferId,
+                bytesDone: sizeBytes,
+                totalBytes: sizeBytes,
+                done: true,
+                error: "unexpected_file_transfer"
+            ) {
+                _ = bridges[slotId]?.sendControlJSON(errMsg)
+            }
+            return
+        }
+
+        if state.activeTransfer?.transferId == transferId {
+            state.activeTransfer = nil
+        }
+
+        let normalizedActual = actualSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        func failTransfer(_ wireError: String, _ uiMessage: String) {
+            try? FileManager.default.removeItem(at: sourceURL)
+            if let errMsg = ProtocolCodec.fileProgress(
+                transferId: transferId,
+                bytesDone: sizeBytes,
+                totalBytes: offered.sizeBytes,
+                done: true,
+                error: wireError
+            ) {
+                _ = bridges[slotId]?.sendControlJSON(errMsg)
+            }
+            state.banner = ViewerFileTransferBanner(message: uiMessage, isError: true, savedURL: nil)
+            slotFileTransfers[slotId] = state
+            syncFileTransferPublishedIfActive(slotId: slotId)
+        }
+
+        if sizeBytes > Self.maxFileTransferBytes || (offered.sizeBytes > 0 && sizeBytes != offered.sizeBytes) {
+            failTransfer("file size mismatch", VelaAppL10n.format("viewer.file.receive_size_mismatch_format", offered.filename))
+            return
+        }
+
+        if !offered.sha256Hex.isEmpty && (normalizedActual.isEmpty || offered.sha256Hex != normalizedActual) {
+            failTransfer("SHA-256 mismatch", VelaAppL10n.format("viewer.file.receive_sha256_mismatch_format", offered.filename))
+            return
+        }
+
+        let finalURL: URL
+        do {
+            finalURL = try VelaP2PBridge.commitReceivedFile(
+                sourceURL, filename: offered.filename, in: downloadsDirectoryURL, sizeBytes: sizeBytes
+            )
+        } catch {
+            failTransfer("commit_failed", VelaAppL10n.format("viewer.file.save_failed_format", offered.filename, error.localizedDescription))
+            return
+        }
+
+        if let doneMsg = ProtocolCodec.fileProgress(
+            transferId: transferId,
+            bytesDone: sizeBytes,
+            totalBytes: offered.sizeBytes,
+            done: true,
+            error: ""
+        ) {
+            _ = bridges[slotId]?.sendControlJSON(doneMsg)
+        }
+
+        let sizeLabel = Self.formatFileSize(sizeBytes)
+        state.banner = ViewerFileTransferBanner(
+            message: VelaAppL10n.format("viewer.file.saved_downloads_format", finalURL.lastPathComponent, sizeLabel),
+            isError: false,
+            savedURL: finalURL
+        )
+        slotFileTransfers[slotId] = state
+        syncFileTransferPublishedIfActive(slotId: slotId)
+    }
+
+    private func handleFileResponseControl(
+        slotId: String,
+        transferId: UInt64,
+        accepted: Bool,
+        reason: String
+    ) {
+        guard var state = slotFileTransfers[slotId],
+              let pending = state.pendingOutgoing.removeValue(forKey: transferId)
+        else { return }
+
+        if accepted {
+            if bridges[slotId]?.sendFile(transferId: transferId, filePath: pending.url.path) == true {
+                state.deliveries.start(transferId, filename: pending.filename, sizeBytes: pending.sizeBytes)
+                state.activeTransfer = ViewerActiveFileTransfer(
+                    transferId: transferId, direction: .sending, filename: pending.filename,
+                    bytesDone: 0, totalBytes: pending.sizeBytes
+                )
+                state.banner = nil
+            } else {
+                if state.activeTransfer?.transferId == transferId { state.activeTransfer = nil }
+                if let failed = ProtocolCodec.fileProgress(
+                    transferId: transferId, bytesDone: 0, totalBytes: pending.sizeBytes, done: true, error: "source_unavailable"
+                ) {
+                    bridges[slotId]?.sendControlJSON(failed)
+                }
+                state.banner = ViewerFileTransferBanner(
+                    message: VelaAppL10n.format("viewer.file.send_open_stream_failed_format", pending.filename), isError: true, savedURL: nil
+                )
+            }
+            slotFileTransfers[slotId] = state
+            syncFileTransferPublishedIfActive(slotId: slotId)
+        } else {
+            if state.activeTransfer?.transferId == transferId {
+                state.activeTransfer = nil
+            }
+            let detail = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = detail.isEmpty
+                ? VelaAppL10n.format("viewer.file.peer_declined_format", pending.filename)
+                : VelaAppL10n.format("viewer.file.peer_declined_reason_format", pending.filename, detail)
+            state.banner = ViewerFileTransferBanner(message: msg, isError: true, savedURL: nil)
+            slotFileTransfers[slotId] = state
+            syncFileTransferPublishedIfActive(slotId: slotId)
+        }
+    }
+
+    private func handleFileProgressControl(
+        slotId: String,
+        transferId: UInt64,
+        bytesDone: UInt64,
+        totalBytes: UInt64,
+        done: Bool,
+        error: String
+    ) {
+        guard var state = slotFileTransfers[slotId] else { return }
+        if let status = state.deliveries.progress(
+            transferId, bytesDone: bytesDone, totalBytes: totalBytes, done: done, error: error
+        ) {
+            state.banner = ViewerFileTransferBanner(
+                message: status.message, isError: status.isError, savedURL: nil,
+                awaitingReceipt: state.deliveries.contains(transferId)
+            )
+            if state.activeTransfer?.transferId == transferId { state.activeTransfer = nil }
+        } else if !error.isEmpty, let incoming = state.acceptedIncoming.removeValue(forKey: transferId) {
+            state.banner = ViewerFileTransferBanner(
+                message: VelaAppL10n.format("viewer.file.transfer_failed_format", incoming.filename, error), isError: true, savedURL: nil
+            )
+            if state.activeTransfer?.transferId == transferId { state.activeTransfer = nil }
+        } else if !done, state.activeTransfer?.transferId == transferId,
+                  state.deliveries.contains(transferId) || state.acceptedIncoming[transferId] != nil {
+            state.activeTransfer?.bytesDone = bytesDone
+        } else { return }
+        slotFileTransfers[slotId] = state
+        syncFileTransferPublishedIfActive(slotId: slotId)
+    }
+
+    func presentSendFilePanel() {
+        guard isConnected, activeHostId != nil else { return }
+        canvasView.releaseHeldRemoteModifiers()
+        let panel = NSOpenPanel()
+        panel.title = VelaAppL10n.string("viewer.file.panel_title")
+        panel.prompt = VelaAppL10n.string("viewer.file.panel_prompt")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            sendLocalFiles(panel.urls)
+        }
+        restoreCanvasFocusIfNeeded()
+    }
+
+    func sendLocalFiles(_ urls: [URL]) {
+        guard let slotId = activeHostId,
+              isConnected,
+              let bridge = bridges[slotId]
+        else { return }
+
+        let maxBytes = Self.maxFileTransferBytes
+        for url in urls {
+            let fileURL = url.standardizedFileURL
+            fileTransferQueue.async { [weak self] in
+                guard let self else { return }
+                do {
+                    let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
+                    if values.isDirectory == true || values.isRegularFile == false {
+                        throw NSError(
+                            domain: "VelaViewerFileTransfer",
+                            code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: VelaAppL10n.string("viewer.file.error_folders_unsupported")]
+                        )
+                    }
+                    let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+                    let sizeBytes = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                    guard sizeBytes > 0 else {
+                        throw NSError(
+                            domain: "VelaViewerFileTransfer",
+                            code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: VelaAppL10n.string("viewer.file.error_empty")]
+                        )
+                    }
+                    guard sizeBytes <= maxBytes else {
+                        throw NSError(
+                            domain: "VelaViewerFileTransfer",
+                            code: 3,
+                            userInfo: [NSLocalizedDescriptionKey: VelaAppL10n.string("viewer.file.error_oversize")]
+                        )
+                    }
+                    let sha256Hex = try VelaUpdater.sha256Hex(of: fileURL)
+                    let safeName = ProtocolCodec.sanitizeFilename(fileURL.lastPathComponent)
+
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self,
+                              bridge === self.bridges[slotId],
+                              self.sessionPool.slot(for: slotId)?.isConnected == true
+                        else { return }
+                        let transferId = self.nextFileTransferId
+                        self.nextFileTransferId &+= 1
+                        if self.nextFileTransferId == 0 {
+                            self.nextFileTransferId = 1
+                        }
+                        var state = self.slotFileTransfers[slotId] ?? SlotFileTransferState()
+                        state.pendingOutgoing[transferId] = (url: fileURL, filename: safeName, sizeBytes: sizeBytes)
+                        state.activeTransfer = ViewerActiveFileTransfer(
+                            transferId: transferId,
+                            direction: .sending,
+                            filename: safeName,
+                            bytesDone: 0,
+                            totalBytes: sizeBytes
+                        )
+                        state.banner = nil
+                        self.slotFileTransfers[slotId] = state
+                        self.syncFileTransferPublishedIfActive(slotId: slotId)
+
+                        guard let offerMsg = ProtocolCodec.fileOffer(
+                            transferId: transferId,
+                            filename: safeName,
+                            sizeBytes: sizeBytes,
+                            sha256Hex: sha256Hex
+                        ), bridge.sendControlJSON(offerMsg) else {
+                            state.pendingOutgoing.removeValue(forKey: transferId)
+                            state.activeTransfer = nil
+                            state.banner = ViewerFileTransferBanner(message: VelaAppL10n.string("viewer.file.offer_send_failed"), isError: true, savedURL: nil)
+                            self.slotFileTransfers[slotId] = state
+                            self.syncFileTransferPublishedIfActive(slotId: slotId)
+                            return
+                        }
+                    }
+                } catch {
+                    let message = error.localizedDescription
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, bridge === self.bridges[slotId] else { return }
+                        var state = self.slotFileTransfers[slotId] ?? SlotFileTransferState()
+                        state.banner = ViewerFileTransferBanner(message: message, isError: true, savedURL: nil)
+                        self.slotFileTransfers[slotId] = state
+                        self.syncFileTransferPublishedIfActive(slotId: slotId)
+                    }
+                }
+            }
+        }
+    }
+
+    func revealReceivedFile(_ url: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func dismissFileTransferBanner() {
+        guard let slotId = activeHostId else { return }
+        slotFileTransfers[slotId]?.banner = nil
+        syncFileTransferPublishedIfActive(slotId: slotId)
     }
 }
 
@@ -2449,8 +2986,44 @@ struct VelaDesktopViewerView: View {
                     }
                 }
 
-                VStack {
+                if model.isDragHoveringFiles && model.isConnected {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(
+                                palette.accent,
+                                style: StrokeStyle(lineWidth: 2.5, dash: [8, 6])
+                            )
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(palette.accent.opacity(0.12))
+                            )
+                            .padding(14)
+
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.up.doc.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                            Text(VelaAppL10n.format("viewer.file.drop_hint_format", model.activeHostName.isEmpty ? VelaAppL10n.string("viewer.file.remote_computer_fallback") : model.activeHostName))
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(Color(hex: 0x161618, opacity: 0.90), in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.accent.opacity(0.6), lineWidth: 1))
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                VStack(spacing: 8) {
                     Spacer()
+                    if let offer = model.pendingIncomingFileOffer {
+                        incomingFileOfferOverlay(offer)
+                    } else if let activeXfer = model.activeFileTransfer {
+                        activeFileTransferOverlay(activeXfer)
+                    } else if let banner = model.fileTransferBanner {
+                        fileTransferBannerOverlay(banner)
+                    }
                     if let notice = model.focusNoticeText {
                         HStack(spacing: 10) {
                             Image(systemName: "hand.raised.fill")
@@ -2719,6 +3292,14 @@ struct VelaDesktopViewerView: View {
             }
 
             toolbarIconButton(
+                icon: "arrow.up.doc",
+                active: model.activeFileTransfer != nil || model.pendingIncomingFileOffer != nil,
+                help: VelaAppL10n.string("viewer.file.toolbar_send_help")
+            ) {
+                model.presentSendFilePanel()
+            }
+
+            toolbarIconButton(
                 icon: "arrow.up.left.and.arrow.down.right",
                 active: false,
                 help: VelaAppL10n.string("viewer.toolbar.enter_fullscreen")
@@ -2749,6 +3330,133 @@ struct VelaDesktopViewerView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(palette.sidebarBg)
+    }
+
+    @ViewBuilder
+    private func incomingFileOfferOverlay(_ offer: ViewerIncomingFileOffer) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "arrow.down.doc.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(palette.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(VelaAppL10n.string("viewer.file.incoming_offer_title"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.75))
+                Text("\(offer.filename) · \(VelaDesktopViewerViewModel.formatFileSize(offer.sizeBytes))")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            Button(VelaAppL10n.string("viewer.file.decline")) {
+                model.declineIncomingFileOffer(offer.id)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.88))
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.14), in: Capsule())
+
+            Button(VelaAppL10n.string("viewer.file.accept")) {
+                model.acceptIncomingFileOffer(offer.id)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(palette.primaryCtaInk)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(palette.primaryCtaFill, in: Capsule())
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color(hex: 0x161618, opacity: 0.92), in: Capsule())
+        .overlay(Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
+        .padding(.bottom, 16)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    @ViewBuilder
+    private func activeFileTransferOverlay(_ active: ViewerActiveFileTransfer) -> some View {
+        let fraction = active.totalBytes > 0
+            ? min(1.0, Double(active.bytesDone) / Double(active.totalBytes))
+            : 0.0
+        let pct = Int((fraction * 100.0).rounded())
+        let verb = active.direction == .sending ? VelaAppL10n.string("viewer.file.sending_verb") : VelaAppL10n.string("viewer.file.receiving_verb")
+        HStack(spacing: 12) {
+            Image(systemName: active.direction == .sending ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(palette.accent)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(VelaAppL10n.format(
+                    "viewer.file.active_progress_format",
+                    verb,
+                    active.filename,
+                    pct,
+                    VelaDesktopViewerViewModel.formatFileSize(active.bytesDone),
+                    VelaDesktopViewerViewModel.formatFileSize(active.totalBytes)
+                ))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                ProgressView(value: fraction, total: 1.0)
+                    .progressViewStyle(.linear)
+                    .tint(palette.accent)
+                    .frame(width: 220)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(Color(hex: 0x161618, opacity: 0.90), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+        .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
+        .padding(.bottom, 16)
+    }
+
+    @ViewBuilder
+    private func fileTransferBannerOverlay(_ banner: ViewerFileTransferBanner) -> some View {
+        let tint = banner.isError ? palette.red : (banner.awaitingReceipt ? palette.amber : Color(hex: 0x5CE6A0))
+        let icon = banner.isError ? "exclamationmark.triangle.fill" : (banner.awaitingReceipt ? "clock" : "checkmark.circle.fill")
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(tint)
+            Text(banner.message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+            if let savedURL = banner.savedURL {
+                Button(VelaAppL10n.string("viewer.file.reveal_in_finder")) {
+                    model.revealReceivedFile(savedURL)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.primaryCtaInk)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(palette.primaryCtaFill, in: Capsule())
+            }
+            Button {
+                model.dismissFileTransferBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color(hex: 0x161618, opacity: 0.90), in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(
+                tint.opacity(0.45),
+                lineWidth: 1
+            )
+        )
+        .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
+        .padding(.bottom, 16)
     }
 
     private var fullScreenFloatingHud: some View {
@@ -2789,6 +3497,21 @@ struct VelaDesktopViewerView: View {
             }
             .buttonStyle(.plain)
             .help(model.audioEnabled ? VelaAppL10n.string("viewer.toolbar.mute_audio") : VelaAppL10n.string("viewer.toolbar.unmute_audio"))
+
+            Button {
+                model.presentSendFilePanel()
+            } label: {
+                Image(systemName: "arrow.up.doc")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(
+                        (model.activeFileTransfer != nil || model.pendingIncomingFileOffer != nil)
+                            ? Color(hex: 0x7AF0FA)
+                            : .white.opacity(0.82)
+                    )
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .help(VelaAppL10n.string("viewer.file.toolbar_send_short_help"))
 
             Button {
                 model.canvasView.releaseHeldRemoteModifiers()

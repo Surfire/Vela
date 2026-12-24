@@ -718,4 +718,9 @@
     <string name="session_file_receiving_toast_format">Receiving file: %1$s</string>
     <string name="session_file_declined_toast_format">Declined %1$s</string>
     <string name="session_file_checksum_failed">Received file checksum verification failed; discarded automatically</string>
+    <string name="session_file_receipt_size_mismatch">Receipt size mismatch</string>
+    <string name="session_file_save_unconfirmed_format">Peer save unconfirmed: %1$s</string>
+    <string name="session_file_peer_saved_format">Saved by peer: %1$s</string>
+    <string name="session_file_disconnected_unconfirmed">Connection interrupted; file save unconfirmed</string>
+    <string name="session_file_receive_unavailable">Unable to receive file; check connection or download folder</string>
 </resources>

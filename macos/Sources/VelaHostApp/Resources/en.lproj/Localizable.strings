@@ -218,6 +218,7 @@
 "viewer.status.file_receive_unsupported_format" = "Desktop viewer does not support receiving files yet (auto-declined \"%1$@\")";
 
 "viewer.unlock.enter_password" = "Please enter unlock password";
+"viewer.unlock.disconnected_not_sent" = "Disconnected; unlock request was not sent";
 "viewer.unlock.sending" = "Sending unlock request…";
 "viewer.unlock.sent_cad" = "Sent Ctrl+Alt+Del";
 "viewer.unlock.submitted" = "Unlock request submitted, restoring desktop…";
@@ -245,6 +246,35 @@
 "viewer.toolbar.enter_fullscreen" = "Enter Full Screen (⌃⌘F)";
 "viewer.toolbar.exit_fullscreen" = "Exit Full Screen ⌃⌘F";
 "viewer.toolbar.exit_fullscreen_help" = "Press ⌃⌘F to exit full screen (Esc still passes through to the remote host)";
+
+"viewer.file.disconnected_unconfirmed" = "Connection interrupted; file save unconfirmed";
+"viewer.file.rejected_oversize_format" = "Declined \"%1$@\": exceeds 512 MiB transfer limit";
+"viewer.file.authorize_failed_format" = "Unable to authorize receiving \"%1$@\"; connection may have dropped";
+"viewer.file.receive_size_mismatch_format" = "Failed to receive \"%1$@\": file size verification mismatch";
+"viewer.file.receive_sha256_mismatch_format" = "Verification failed for \"%1$@\" (SHA-256 mismatch); discarded automatically";
+"viewer.file.save_failed_format" = "Failed to save \"%1$@\": %2$@";
+"viewer.file.saved_downloads_format" = "Saved to Downloads: %1$@ (%2$@)";
+"viewer.file.send_open_stream_failed_format" = "Failed to send \"%1$@\": unable to open transfer stream";
+"viewer.file.peer_declined_format" = "Peer declined \"%1$@\"";
+"viewer.file.peer_declined_reason_format" = "Peer declined \"%1$@\": %2$@";
+"viewer.file.transfer_failed_format" = "File \"%1$@\" transfer failed: %2$@";
+"viewer.file.panel_title" = "Choose files to send to remote host";
+"viewer.file.panel_prompt" = "Send";
+"viewer.file.error_folders_unsupported" = "Only individual files are supported; folders cannot be dropped directly";
+"viewer.file.error_empty" = "Cannot send an empty file";
+"viewer.file.error_oversize" = "File exceeds 512 MiB transfer limit";
+"viewer.file.offer_send_failed" = "Failed to send file offer";
+"viewer.file.drop_hint_format" = "Release to send files to \"%1$@\"";
+"viewer.file.remote_computer_fallback" = "Remote Computer";
+"viewer.file.toolbar_send_help" = "Send file to remote host (or drag and drop onto window)";
+"viewer.file.toolbar_send_short_help" = "Send file to remote host";
+"viewer.file.incoming_offer_title" = "Remote host wants to send a file";
+"viewer.file.decline" = "Decline";
+"viewer.file.accept" = "Accept";
+"viewer.file.sending_verb" = "Sending";
+"viewer.file.receiving_verb" = "Receiving";
+"viewer.file.active_progress_format" = "%1$@ \"%2$@\" · %3$d%% (%4$@ / %5$@)";
+"viewer.file.reveal_in_finder" = "Show in Finder";
 
 "viewer.gamepad.count_format" = "Gamepad ×%1$d";
 "viewer.gamepad.occupied" = "Gamepad busy";

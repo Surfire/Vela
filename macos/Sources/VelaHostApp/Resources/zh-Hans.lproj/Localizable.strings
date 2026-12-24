@@ -218,6 +218,7 @@
 "viewer.status.file_receive_unsupported_format" = "桌面端暂不支持接收文件（已自动拒收「%1$@」）";
 
 "viewer.unlock.enter_password" = "请输入解锁密码";
+"viewer.unlock.disconnected_not_sent" = "连接已断开，解锁请求未发送";
 "viewer.unlock.sending" = "正在发送解锁请求…";
 "viewer.unlock.sent_cad" = "已发送 Ctrl+Alt+Del";
 "viewer.unlock.submitted" = "已提交解锁请求，正在恢复桌面…";
@@ -245,6 +246,35 @@
 "viewer.toolbar.enter_fullscreen" = "进入全屏 (⌃⌘F)";
 "viewer.toolbar.exit_fullscreen" = "退出全屏 ⌃⌘F";
 "viewer.toolbar.exit_fullscreen_help" = "按 ⌃⌘F 退出全屏（Esc 键仍透传至远程主机）";
+
+"viewer.file.disconnected_unconfirmed" = "连接中断，文件保存未确认";
+"viewer.file.rejected_oversize_format" = "已拒收「%1$@」：超过 512 MiB 传输上限";
+"viewer.file.authorize_failed_format" = "无法授权接收「%1$@」，连接可能已断开";
+"viewer.file.receive_size_mismatch_format" = "接收「%1$@」失败：文件大小校验不一致";
+"viewer.file.receive_sha256_mismatch_format" = "接收「%1$@」校验失败（SHA-256 不一致），已自动丢弃";
+"viewer.file.save_failed_format" = "保存「%1$@」失败：%2$@";
+"viewer.file.saved_downloads_format" = "已保存到下载：%1$@ (%2$@)";
+"viewer.file.send_open_stream_failed_format" = "发送「%1$@」失败：无法打开传输流";
+"viewer.file.peer_declined_format" = "对方已拒绝接收「%1$@」";
+"viewer.file.peer_declined_reason_format" = "对方拒绝了「%1$@」：%2$@";
+"viewer.file.transfer_failed_format" = "文件「%1$@」传输失败：%2$@";
+"viewer.file.panel_title" = "选择要发送到远程主机的文件";
+"viewer.file.panel_prompt" = "发送";
+"viewer.file.error_folders_unsupported" = "仅支持发送单个文件，暂不支持直接拖拽文件夹";
+"viewer.file.error_empty" = "无法发送空文件";
+"viewer.file.error_oversize" = "文件超过 512 MiB 传输上限";
+"viewer.file.offer_send_failed" = "发送文件请求失败";
+"viewer.file.drop_hint_format" = "松开即可发送文件到「%1$@」";
+"viewer.file.remote_computer_fallback" = "远程电脑";
+"viewer.file.toolbar_send_help" = "发送文件到远程主机（也支持直接拖入窗口）";
+"viewer.file.toolbar_send_short_help" = "发送文件到远程主机";
+"viewer.file.incoming_offer_title" = "远程主机想要发送文件";
+"viewer.file.decline" = "拒绝";
+"viewer.file.accept" = "接收";
+"viewer.file.sending_verb" = "正在发送";
+"viewer.file.receiving_verb" = "正在接收";
+"viewer.file.active_progress_format" = "%1$@「%2$@」· %3$d%% (%4$@ / %5$@)";
+"viewer.file.reveal_in_finder" = "在访达中显示";
 
 "viewer.gamepad.count_format" = "手柄 ×%1$d";
 "viewer.gamepad.occupied" = "手柄被占用";

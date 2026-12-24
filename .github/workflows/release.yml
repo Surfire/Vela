@@ -21,7 +21,7 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos:
@@ -306,7 +306,7 @@ jobs:
           SIGNED: ${{ steps.android_meta.outputs.signed }}
         run: |
           ./scripts/build-rust-android.sh
-          (cd android && ./gradlew :app:testDebugUnitTest)
+          (cd android && ./gradlew :app:testDebugUnitTest :app:lintRelease)
           if [ "$SIGNED" = "true" ]; then
             scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
           else
@@ -501,6 +501,8 @@ jobs:
           retention-days: 5
 
   publish:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     needs: [build-macos, build-android, build-windows]
     concurrency:

@@ -16,6 +16,19 @@
   let vddGuidePendingRecheck = false;
   let updateCheckInFlight = false;
   let lastUpdateOutcome = null;
+  let settingsStatusTimer = null;
+  let settingsRevision = 0;
+  let pendingSave = null;
+  const editedSettings = new Map();
+
+  const DEGRADED_SERVICE_STATES = new Set([
+    "starting",
+    "stopped",
+    "access-denied",
+    "stale",
+    "session-mismatch",
+    "upgrade-required",
+  ]);
 
   const MTT_VDD_RELEASES_URL =
     "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
@@ -441,7 +454,130 @@
     toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
   }
 
-  function renderSystemHealth(s, zh) {
+  const SERVICE_HEALTH = {
+    "service-ready": {
+      cls: "badge green",
+      zh: "后台服务就绪",
+      en: "Service Ready",
+      zhHint: "SCM 服务运行中，当前会话心跳、监听与版本均已核验。",
+      enHint: "SCM running with verified session heartbeat, listener, and version match.",
+    },
+    "desktop-mode": {
+      cls: "badge",
+      zh: "桌面模式就绪",
+      en: "Desktop Mode",
+      zhHint: "正在交互桌面进程直接提供服务（非后台服务模式）。",
+      enHint: "Hosted directly in the interactive desktop process.",
+    },
+    "starting": {
+      cls: "badge amber",
+      zh: "启动中",
+      en: "Starting",
+      zhHint: "后台服务正在启动或等待会话代理就绪。",
+      enHint: "Background service is starting or awaiting session agent.",
+      blocksPairing: true,
+    },
+    "stopped": {
+      cls: "badge amber",
+      zh: "服务已停止",
+      en: "Stopped",
+      zhHint: "后台服务停止，设备暂时无法连接。修复服务后再试。",
+      enHint: "The background service stopped. Repair it to reconnect devices.",
+      blocksPairing: true,
+      canRepair: true,
+    },
+    "paused": {
+      cls: "badge amber",
+      zh: "服务已暂停",
+      en: "Service Paused",
+      zhHint: "后台服务暂停，设备暂时无法连接。修复服务后再试。",
+      enHint: "The background service is paused. Repair it to reconnect devices.",
+      blocksPairing: true,
+      canRepair: true,
+    },
+    "stopping": {
+      cls: "badge amber",
+      zh: "服务正在停止",
+      en: "Service Stopping",
+      zhHint: "后台服务正在停止，请等待状态更新。",
+      enHint: "The background service is stopping. Wait for its status to update.",
+      blocksPairing: true,
+    },
+    "not-installed": {
+      cls: "badge subtle",
+      zh: "未安装服务",
+      en: "Not Installed",
+      zhHint: "未检测到 VelaHostService Windows 服务。",
+      enHint: "VelaHostService is not installed.",
+    },
+    "access-denied": {
+      cls: "badge amber",
+      zh: "权限受限",
+      en: "Access Denied",
+      zhHint: "Windows 拒绝查询后台服务。修复需要管理员批准。",
+      enHint: "Permission to check the background service was denied. Repair requires administrator approval.",
+      blocksPairing: true,
+      canRepair: true,
+    },
+    "stale": {
+      cls: "badge amber",
+      zh: "服务失联",
+      en: "Stale",
+      zhHint: "服务心跳缺失、超时或时间戳异常，旧配对信息已失效。",
+      enHint: "Service heartbeat missing, expired, or invalid; stale pairing cleared.",
+    },
+    "session-mismatch": {
+      cls: "badge amber",
+      zh: "会话不匹配",
+      en: "Session Mismatch",
+      zhHint: "无法确认后台服务实例对应当前 Windows 会话。请修复服务后再配对。",
+      enHint: "The background service instance could not be verified for your current Windows session. Repair it before pairing.",
+      blocksPairing: true,
+      canRepair: true,
+    },
+    "upgrade-required": {
+      cls: "badge amber",
+      zh: "需升级/重启",
+      en: "Upgrade Required",
+      zhHint: "无法确认后台服务与当前桌面版本兼容。请修复服务。",
+      enHint: "The background service could not be verified as compatible with this desktop version. Repair it to sync the service.",
+      hints: {
+        build_mismatch: {
+          zhHint: "桌面端与后台服务的构建号不一致。请修复服务以同步当前构建。",
+          enHint: "The desktop and background service builds do not match. Repair it to sync the service.",
+        },
+        version_mismatch: {
+          zhHint: "桌面端与后台服务的版本不一致。请修复服务以同步当前版本。",
+          enHint: "The desktop and background service versions do not match. Repair it to sync the service.",
+        },
+        heartbeat_legacy_schema: {
+          zhHint: "后台服务使用旧版状态格式。请修复服务以同步当前版本。",
+          enHint: "The background service uses an older status format. Repair it to sync with this version.",
+        },
+      },
+      blocksPairing: true,
+      canRepair: true,
+    },
+    "unknown": {
+      cls: "badge subtle",
+      zh: "状态未知",
+      en: "Unknown",
+      zhHint: "尚未确认后台服务状态。",
+      enHint: "Background service status is not yet confirmed.",
+    },
+  };
+
+  function describeServiceHealth(service) {
+    if (service?.state === "stopped") {
+      if (service.reason === "service_paused") return SERVICE_HEALTH.paused;
+      if (service.reason === "service_stopping") return SERVICE_HEALTH.stopping;
+    }
+    const row = SERVICE_HEALTH[service?.state] || SERVICE_HEALTH.unknown;
+    const hint = row.hints?.[service?.reason];
+    return hint ? { ...row, ...hint } : row;
+  }
+
+  function renderSystemHealth(s, zh, serviceRow, pairingBlocked) {
     const card = document.getElementById("system-health-card");
     const svcBadge = document.getElementById("service-health-badge");
     const usbBadge = document.getElementById("usb-health-badge");
@@ -462,82 +598,10 @@
     }
 
     if (svcBadge && svcHint) {
-      const svcMap = {
-        "service-ready": {
-          cls: "badge green",
-          zh: "后台服务就绪",
-          en: "Service Ready",
-          zhHint: "SCM 服务运行中，当前会话心跳、监听与版本均已核验。",
-          enHint: "SCM running with verified session heartbeat, listener, and version match.",
-        },
-        "desktop-mode": {
-          cls: "badge",
-          zh: "桌面模式就绪",
-          en: "Desktop Mode",
-          zhHint: "正在交互桌面进程直接提供服务（非后台服务模式）。",
-          enHint: "Hosted directly in the interactive desktop process.",
-        },
-        "starting": {
-          cls: "badge amber",
-          zh: "启动中",
-          en: "Starting",
-          zhHint: "后台服务正在启动或等待会话代理就绪。",
-          enHint: "Background service is starting or awaiting session agent.",
-        },
-        "stopped": {
-          cls: "badge amber",
-          zh: "服务已停止",
-          en: "Stopped",
-          zhHint: "SCM 显示服务已停止，旧连接与配对二维码已清除。",
-          enHint: "SCM reports service stopped; stale session and QR have been cleared.",
-        },
-        "not-installed": {
-          cls: "badge subtle",
-          zh: "未安装服务",
-          en: "Not Installed",
-          zhHint: "未检测到 VelaHostService Windows 服务。",
-          enHint: "VelaHostService is not installed.",
-        },
-        "access-denied": {
-          cls: "badge amber",
-          zh: "权限受限",
-          en: "Access Denied",
-          zhHint: "最小权限 SCM 查询被拒绝，无法确认服务状态。",
-          enHint: "Least-privilege SCM query denied; service status cannot be confirmed.",
-        },
-        "stale": {
-          cls: "badge amber",
-          zh: "服务失联",
-          en: "Stale",
-          zhHint: "服务心跳缺失、超时或时间戳异常，旧配对信息已失效。",
-          enHint: "Service heartbeat missing, expired, or invalid; stale pairing cleared.",
-        },
-        "session-mismatch": {
-          cls: "badge amber",
-          zh: "会话不匹配",
-          en: "Session Mismatch",
-          zhHint: "服务代理实例或交互会话与当前桌面不匹配。",
-          enHint: "Agent instance or interactive session does not match this desktop.",
-        },
-        "upgrade-required": {
-          cls: "badge amber",
-          zh: "需升级/重启",
-          en: "Upgrade Required",
-          zhHint: "桌面端与后台服务/代理版本或状态格式不一致，请重启或升级。",
-          enHint: "Version/build mismatch or legacy service state schema detected.",
-        },
-        "unknown": {
-          cls: "badge subtle",
-          zh: "状态未知",
-          en: "Unknown",
-          zhHint: "尚未确认后台服务状态。",
-          enHint: "Background service status is not yet confirmed.",
-        },
-      };
-      const row = svcMap[svcState] || svcMap.unknown;
-      svcBadge.className = row.cls;
-      svcBadge.textContent = zh ? row.zh : row.en;
-      svcHint.textContent = zh ? row.zhHint : row.enHint;
+      svcBadge.className = serviceRow.cls;
+      svcBadge.textContent = zh ? serviceRow.zh : serviceRow.en;
+      svcHint.textContent = zh ? serviceRow.zhHint : serviceRow.enHint;
+      svcHint.hidden = pairingBlocked;
     }
 
     if (usbBadge && usbHint) {
@@ -635,6 +699,102 @@
 
     if (btnAdbGuide) {
       btnAdbGuide.hidden = usbState !== "missing-tool";
+    }
+  }
+
+  function isServiceDegraded(s) {
+    const svcState = s && s.health && s.health.service && s.health.service.state;
+    return Boolean(svcState && DEGRADED_SERVICE_STATES.has(String(svcState)));
+  }
+
+  function isDisplayHealthDegraded(s) {
+    const h = (s && typeof s.vdd_health === "object" && s.vdd_health) ? s.vdd_health : null;
+    if (!h) return false;
+    const st = String(h.state || "");
+    const reason = String(h.reason_code || "");
+    if (st === "need-reboot" || st === "admin-required") return true;
+    if (st === "unknown" && reason !== "probe_pending") return true;
+    if (st === "installed" && (reason === "driver_hidden_by_rdp" || reason === "virtual_monitor_not_ready")) {
+      return true;
+    }
+    return false;
+  }
+
+  function renderReadinessSummary(s, zh) {
+    const card = document.getElementById("readiness-summary-card");
+    const navDriversBadge = document.getElementById("nav-drivers-badge");
+    const warnBadge = document.getElementById("readiness-warning-badge");
+    const svcPill = document.getElementById("readiness-service-pill");
+    const dispPill = document.getElementById("readiness-display-pill");
+    const usbPill = document.getElementById("readiness-usb-pill");
+
+    const svcDegraded = isServiceDegraded(s);
+    const vddDegraded = isDisplayHealthDegraded(s);
+    const degraded = svcDegraded || vddDegraded;
+
+    if (card) {
+      card.classList.toggle("is-degraded", degraded);
+      card.setAttribute("data-degraded", degraded ? "true" : "false");
+    }
+    if (navDriversBadge) {
+      navDriversBadge.hidden = !degraded;
+      navDriversBadge.textContent = zh ? "注意" : "Alert";
+    }
+    if (warnBadge) {
+      warnBadge.hidden = !degraded;
+      warnBadge.textContent = zh ? "需要关注" : "Attention Needed";
+    }
+
+    if (svcPill) {
+      const svcHealthBadge = document.getElementById("service-health-badge");
+      const svcState = s && s.health && s.health.service && s.health.service.state;
+      if (svcState === "service-ready") {
+        svcPill.className = "badge green";
+        svcPill.textContent = zh ? "后台服务就绪" : "Background Service Healthy";
+      } else if (svcState && svcHealthBadge && svcHealthBadge.textContent) {
+        svcPill.className = svcHealthBadge.className;
+        svcPill.textContent = svcHealthBadge.textContent;
+      } else if (s && s.service_mode_active) {
+        svcPill.className = "badge green";
+        svcPill.textContent = zh ? "后台服务就绪" : "Background Service Healthy";
+      } else {
+        svcPill.className = "badge subtle";
+        svcPill.textContent = zh ? "桌面模式" : "Desktop Mode";
+      }
+    }
+
+    if (dispPill) {
+      const isVirtual = (s && s.serving_display_mode === "virtual")
+        || !!(s && s.display && s.display.has_virtual_display);
+      const baseLabel = isVirtual
+        ? (zh ? "虚拟副屏" : "Virtual Display")
+        : (zh ? "主显示器" : "Primary Display");
+      const resSuffix = (s && s.display && s.display.width && s.display.height)
+        ? ` ${s.display.width} × ${s.display.height}`
+        : "";
+      if (vddDegraded) {
+        const vddStateEl = document.getElementById("vdd-health-state");
+        const stateText = (vddStateEl && vddStateEl.textContent)
+          ? vddStateEl.textContent
+          : (zh ? "状态异常" : "Degraded");
+        dispPill.className = "badge amber";
+        dispPill.textContent = `${baseLabel} · ${stateText}`;
+      } else {
+        dispPill.className = "badge green";
+        dispPill.textContent = `${baseLabel}${resSuffix}`;
+      }
+    }
+
+    if (usbPill) {
+      const usbHealthBadge = document.getElementById("usb-health-badge");
+      const usbState = s && s.health && s.health.usb && s.health.usb.state;
+      if (usbState && usbHealthBadge && usbHealthBadge.textContent) {
+        usbPill.className = usbHealthBadge.className;
+        usbPill.textContent = usbHealthBadge.textContent;
+      } else {
+        usbPill.className = "badge subtle";
+        usbPill.textContent = zh ? "未连接 USB" : "No USB Device";
+      }
     }
   }
 
@@ -744,7 +904,16 @@
     const hostBadge = document.getElementById("host-name-badge");
     if (hostBadge) hostBadge.textContent = s.host_name || "Windows PC";
 
-    const hasValidPairing = !!(s.pairing_token && s.qr_svg && s.can_copy_pairing !== false);
+    const service = s.health?.service;
+    const serviceRow = describeServiceHealth(service);
+    const isConnected = !!s.session?.connected;
+    const pairingBlocked = !isConnected && service?.identity_trusted !== true && serviceRow.blocksPairing === true;
+    const canRepairService = pairingBlocked && serviceRow.canRepair === true
+      && (service.state !== "stopped" || service.reason === "service_stopped" || service.reason === "service_paused");
+    const repairAction = document.getElementById("btn-repair-service");
+    if (repairAction) repairAction.hidden = !canRepairService;
+
+    const hasValidPairing = !pairingBlocked && !!(s.pairing_token && s.qr_svg && s.can_copy_pairing !== false);
     const qrBox = document.getElementById("qr-container");
     if (qrBox) {
       qrBox.innerHTML = hasValidPairing ? s.qr_svg : "";
@@ -801,11 +970,18 @@
     const kvTs = document.getElementById("kv-ts");
     if (kvTs) kvTs.textContent = s.tailscale_ip || (zh ? "未启用" : "Unavailable");
     const kvPort = document.getElementById("kv-port");
-    if (kvPort) kvPort.textContent = String(s.config.port);
+    const listeningPort = s.listening_port;
+    const serviceManaged = s.service_mode_active || listeningPort === null;
+    if (kvPort) kvPort.textContent = listeningPort ? String(listeningPort) : "—";
+    const activation = document.getElementById("port-activation");
+    activation.hidden = listeningPort === s.config.port && !serviceManaged;
+    activation.textContent = serviceManaged
+      ? (zh ? "仅用于独立运行，后台服务使用自己的端口" : "Standalone host only. The service uses its own port.")
+      : (zh ? "重启主机后生效" : "Applies after the host restarts.");
     const connPreview = document.getElementById("conn-details-preview");
     if (connPreview) {
       const hostHint = s.lan_ip || s.tailscale_ip || "UDP";
-      connPreview.textContent = `${hostHint}:${s.config.port}`;
+      connPreview.textContent = listeningPort ? `${hostHint}:${listeningPort}` : "—";
     }
     const kvFp = document.getElementById("kv-fp");
     if (kvFp) kvFp.textContent = s.fingerprint ? `${s.fingerprint.slice(0, 16)}…` : "--";
@@ -842,7 +1018,6 @@
     const qrDisclosureTitle = document.getElementById("qr-disclosure-title");
     const qrDisclosureMeta = document.getElementById("qr-disclosure-meta");
 
-    const isConnected = !!(s.session && s.session.connected);
     const isVirtualServing = s.serving_display_mode === "virtual"
       || !!(s.display && s.display.has_virtual_display);
     const servingLabel = isVirtualServing
@@ -853,10 +1028,12 @@
       || (zh ? "已连接设备" : "Connected Device");
 
     if (heroServingBadge) {
+      heroServingBadge.hidden = pairingBlocked;
       heroServingBadge.className = isVirtualServing ? "badge green" : "badge";
       heroServingBadge.textContent = servingLabel;
     }
 
+    if (rttBadge) rttBadge.hidden = pairingBlocked;
     if (sessionHeroCard) {
       sessionHeroCard.classList.toggle("is-connected", isConnected);
     }
@@ -891,6 +1068,17 @@
             ? `当前为完整控制模式（支持键鼠与剪贴板） · 当前服务：${servingLabel}`
             : `Full control active (mouse, keyboard & clipboard) · Serving: ${servingLabel}`);
       }
+    } else if (pairingBlocked) {
+      pill.className = "status-pill amber";
+      pillText.textContent = zh ? "配对暂不可用" : "Pairing Unavailable";
+      if (rttBadge) rttBadge.textContent = "—";
+      renderWeaknetTelemetry(null, false, zh);
+      if (heroStateBadge) {
+        heroStateBadge.className = "badge amber";
+        heroStateBadge.textContent = pillText.textContent;
+      }
+      if (heroPeerTitle) heroPeerTitle.textContent = zh ? serviceRow.zh : serviceRow.en;
+      if (heroControlSentence) heroControlSentence.textContent = zh ? serviceRow.zhHint : serviceRow.enHint;
     } else {
       pill.className = "status-pill neutral";
       pillText.textContent = zh ? "等待连接" : "Ready to Pair";
@@ -928,6 +1116,7 @@
     }
 
     // Auto-collapse new-pairing QR while connected so the active session & Stop Control stay front-and-center.
+    if (qrDisclosure) qrDisclosure.hidden = pairingBlocked;
     if (qrDisclosure && lastConnectedState !== isConnected) {
       qrDisclosure.open = !isConnected;
       lastConnectedState = isConnected;
@@ -975,25 +1164,19 @@
           : "Background Service · Lock & UAC Ready";
       } else {
         svcPill.className = "service-meta";
-        const svcState = s.health && s.health.service && s.health.service.state;
-        if (svcState === "stopped") {
-          svcPill.textContent = zh ? "后台服务已停止" : "Service Stopped";
-        } else if (svcState === "stale") {
+        if (pairingBlocked) {
+          svcPill.textContent = zh ? serviceRow.zh : serviceRow.en;
+        } else if (service?.state === "stale") {
           svcPill.textContent = zh ? "后台服务失联" : "Service Stale";
-        } else if (svcState === "upgrade-required") {
-          svcPill.textContent = zh ? "服务需升级/重启" : "Upgrade Required";
-        } else if (svcState === "access-denied") {
-          svcPill.textContent = zh ? "服务状态受限" : "Service Access Denied";
-        } else if (svcState === "session-mismatch") {
-          svcPill.textContent = zh ? "服务会话不匹配" : "Session Mismatch";
         } else {
           svcPill.textContent = zh ? "桌面模式" : "Desktop Mode";
         }
       }
     }
 
-    renderSystemHealth(s, zh);
+    renderSystemHealth(s, zh, serviceRow, pairingBlocked);
     renderVddHealth(s, zh);
+    renderReadinessSummary(s, zh);
 
     const vigemBadge = document.getElementById("vigem-badge");
     const vigemActivePill = document.getElementById("vigem-active-pill");
@@ -1041,11 +1224,11 @@
       const active = document.activeElement;
       const syncChecked = (id, val) => {
         const el = document.getElementById(id);
-        if (el && el !== active) el.checked = val;
+        if (el && el !== active && !editedSettings.has(id)) el.checked = val;
       };
       const syncValue = (id, val) => {
         const el = document.getElementById(id);
-        if (el && el !== active) el.value = val;
+        if (el && el !== active && !editedSettings.has(id)) el.value = val;
       };
       syncChecked("opt-launch", !!s.config.launch_at_login);
       syncChecked("opt-clipboard", !!s.config.clipboard_sync);
@@ -1492,14 +1675,86 @@
     }
   }
 
+  function validateRelayUrl(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) {
+      return { ok: true, value: "" };
+    }
+    if (/\s/.test(trimmed) || !/^https:\/\/[^\s/?#]+/i.test(trimmed)) {
+      return { ok: false, value: trimmed };
+    }
+    if (typeof URL === "function") {
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "https:" || !parsed.hostname) {
+          return { ok: false, value: trimmed };
+        }
+      } catch (_err) {
+        return { ok: false, value: trimmed };
+      }
+    }
+    return { ok: true, value: trimmed.replace(/^https:/i, "https:").replace(/\/+$/, "") };
+  }
+
+  function validatePort(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return { ok: false, value: null };
+    }
+    const num = Number(trimmed);
+    if (!Number.isInteger(num) || num < 1024 || num > 65535) {
+      return { ok: false, value: null };
+    }
+    return { ok: true, value: num };
+  }
+
+  function setFieldValidationError(inputId, errorId, message) {
+    const inputEl = document.getElementById(inputId);
+    const errorEl = document.getElementById(errorId);
+    const hasErr = Boolean(message);
+    if (inputEl) {
+      inputEl.classList.toggle("is-invalid", hasErr);
+      inputEl.setAttribute("aria-invalid", hasErr ? "true" : "false");
+    }
+    if (errorEl) {
+      errorEl.textContent = message || "";
+      errorEl.hidden = !hasErr;
+    }
+  }
+
+  function showSettingsSaveStatus(kind, message) {
+    const statusEl = document.getElementById("settings-save-status");
+    if (!statusEl) return;
+    clearTimeout(settingsStatusTimer);
+    document.getElementById("btn-retry-settings").hidden = kind !== "failed";
+    if (kind === "clear") {
+      statusEl.hidden = true;
+      statusEl.textContent = "";
+      statusEl.className = "settings-save-status";
+      return;
+    }
+    statusEl.textContent = message || "";
+    statusEl.className = "settings-save-status";
+    if (kind === "failed" || kind === "error") statusEl.classList.add("is-error");
+    if (kind === "saved") statusEl.classList.add("is-saved");
+    statusEl.hidden = false;
+    if (kind === "saved") {
+      settingsStatusTimer = setTimeout(() => {
+        statusEl.hidden = true;
+      }, 2400);
+    }
+  }
+
   function collectConfig() {
-    const port = parseInt(document.getElementById("opt-port").value, 10) || 47890;
+    const portCheck = validatePort(document.getElementById("opt-port").value);
+    const relayCheck = validateRelayUrl(document.getElementById("opt-relay").value);
+    if (!portCheck.ok || !relayCheck.ok) return null;
     return {
-      port: Math.min(65535, Math.max(1024, port)),
+      port: portCheck.value,
       launch_at_login: document.getElementById("opt-launch").checked,
       clipboard_sync: document.getElementById("opt-clipboard").checked,
       p2p_enabled: document.getElementById("opt-p2p").checked,
-      custom_relay_url: document.getElementById("opt-relay").value.trim(),
+      custom_relay_url: relayCheck.value,
       prefer_virtual_display: document.getElementById("opt-vdd").checked,
       auto_detach_virtual_display: !!(
         document.getElementById("opt-auto-detach-vdd")
@@ -1514,12 +1769,87 @@
     };
   }
 
+  function saveSettings() {
+    if (!currentState?.config) {
+      showSettingsSaveStatus("failed", isZh() ? "正在读取主机设置，请稍后重试" : "Waiting for host settings. Try again shortly.");
+      return;
+    }
+    const config = collectConfig();
+    if (!config) {
+      showSettingsSaveStatus("error", isZh() ? "请检查端口和 Relay URL" : "Check the port and Relay URL");
+      return;
+    }
+    const request_id = ++settingsRevision;
+    if (pendingSave) clearTimeout(pendingSave.timer);
+    // A lost WebView message must leave the draft retryable, never marked saved.
+    const timer = setTimeout(() => {
+      if (pendingSave?.request_id !== request_id) return;
+      pendingSave = null;
+      showSettingsSaveStatus("failed", isZh() ? "未收到保存确认" : "Save not confirmed");
+    }, 10000);
+    pendingSave = { request_id, config, timer };
+    showSettingsSaveStatus("pending", isZh() ? "正在保存…" : "Saving…");
+    postToHost({ type: "save_config", request_id, config });
+  }
+
+  function finishSettingsSave(result) {
+    if (!pendingSave || result.request_id !== pendingSave.request_id) return;
+    clearTimeout(pendingSave.timer);
+    pendingSave = null;
+    if (!result.config) {
+      showSettingsSaveStatus("failed", isZh() ? "保存失败，已保留更改" : "Save failed. Changes retained.");
+      return;
+    }
+    for (const [id, revision] of editedSettings) {
+      if (revision <= result.request_id) editedSettings.delete(id);
+    }
+    renderState({ ...currentState, config: result.config });
+    if (!editedSettings.size) showSettingsSaveStatus("saved", isZh() ? "已保存" : "Saved");
+  }
+
+  function commitTextSetting(id) {
+    const el = document.getElementById(id);
+    const relay = id === "opt-relay";
+    const key = relay ? "custom_relay_url" : "port";
+    const check = relay ? validateRelayUrl(el.value) : validatePort(el.value);
+    if (!check.ok) {
+      editedSettings.set(id, ++settingsRevision);
+      const message = relay
+        ? (isZh() ? "Relay URL 必须以 https:// 开头且包含有效主机名" : "Relay URL must be a valid https:// URL")
+        : (isZh() ? "端口必须是 1024–65535 之间的整数" : "Port must be an integer between 1024 and 65535");
+      setFieldValidationError(id, id + "-error", message);
+      showSettingsSaveStatus("error", isZh() ? "输入无效，未保存" : "Invalid value. Changes not saved.");
+      return;
+    }
+    setFieldValidationError(id, id + "-error", "");
+    el.value = String(check.value);
+    if (pendingSave?.config[key] === check.value) {
+      editedSettings.set(id, pendingSave.request_id);
+      return;
+    }
+    if (!pendingSave && currentState?.config[key] === check.value) {
+      editedSettings.delete(id);
+      if (!editedSettings.size) return;
+    }
+    editedSettings.set(id, ++settingsRevision);
+    saveSettings();
+  }
+
+  document.getElementById("btn-retry-settings").addEventListener("click", saveSettings);
+
   // Tab navigation
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => {
       switchTab(btn.getAttribute("data-tab"));
     });
   });
+
+  const btnOpenDrivers = document.getElementById("btn-open-drivers-health");
+  if (btnOpenDrivers) {
+    btnOpenDrivers.addEventListener("click", () => {
+      switchTab("drivers");
+    });
+  }
 
   const updatePillBtn = document.getElementById("update-pill");
   if (updatePillBtn) {
@@ -1532,6 +1862,12 @@
   document.getElementById("btn-copy-qr").addEventListener("click", () => {
     postToHost({ type: "copy_pairing_json" });
   });
+  const btnRepairService = document.getElementById("btn-repair-service");
+  if (btnRepairService) {
+    btnRepairService.addEventListener("click", () => {
+      if (!btnRepairService.hidden) postToHost({ type: "repair_service" });
+    });
+  }
   const btnRotateToken = document.getElementById("btn-rotate-token");
   if (btnRotateToken) {
     btnRotateToken.addEventListener("click", () => {
@@ -1681,8 +2017,7 @@
       postToHost({ type: "open_external_url", url });
     });
   }
-  // Auto-save toggle switches immediately so enabling launch-at-login or other options never
-  // silently resets on reboot or periodic state snapshots if the user forgets to click Save (Issue #19).
+  // Auto-save toggle switches and selects immediately so preferences never silently reset (Issue #19).
   [
     "opt-launch",
     "opt-clipboard",
@@ -1697,13 +2032,33 @@
     const el = document.getElementById(id);
     if (el) {
       el.addEventListener("change", () => {
-        postToHost({ type: "save_config", config: collectConfig() });
+        editedSettings.set(id, ++settingsRevision);
+        saveSettings();
       });
     }
   });
 
-  document.getElementById("btn-save-config").addEventListener("click", () => {
-    postToHost({ type: "save_config", config: collectConfig() });
+  // Validated auto-save on blur and Enter for custom relay URL and QUIC listen port.
+  [
+    { id: "opt-relay", errorId: "opt-relay-error" },
+    { id: "opt-port", errorId: "opt-port-error" },
+  ].forEach(({ id, errorId }) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("input", () => {
+      editedSettings.set(id, ++settingsRevision);
+      showSettingsSaveStatus("clear");
+      setFieldValidationError(id, errorId, "");
+    });
+    el.addEventListener("blur", () => {
+      commitTextSetting(id);
+    });
+    el.addEventListener("keydown", (ev) => {
+      if (ev && ev.key === "Enter") {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        commitTextSetting(id);
+      }
+    });
   });
   const btnExportDiagnostics = document.getElementById("btn-export-diagnostics");
   if (btnExportDiagnostics) {
@@ -1727,6 +2082,8 @@
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "state_snapshot") {
         renderState(msg);
+      } else if (msg.type === "config_save_result") {
+        finishSettingsSave(msg);
       } else if (msg.type === "switch_tab" && msg.tab) {
         switchTab(msg.tab);
       } else if (msg.type === "update_result") {

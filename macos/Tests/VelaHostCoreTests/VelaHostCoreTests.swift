@@ -6116,6 +6116,27 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertNil(manager.displayID)
     }
 
+    func testCaptureReportsActualHEVCGopConfiguration() throws {
+        let pipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, _, _ in },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+        let prefix = "VideoToolbox GOP codec=\(VelaVideoCodec.hevc.rawValue) size=704x400 "
+        let log = VelaDiagnosticLog.shared
+        let previous = log.recentLinesSnapshot().last { $0.contains(prefix) }
+        let mode = try pipeline.configureEncoder(width: 704, height: 400, codec: .hevc,
+                                                 colorMode: .sdr8Bit420, expectedGen: pipeline.currentLifecycleGeneration)
+        XCTAssertNotNil(mode)
+        let line = try XCTUnwrap(log.recentLinesSnapshot().last { $0.contains(prefix) })
+        XCTAssertNotEqual(line, previous)
+        XCTAssertTrue(line.contains("set=") && line.contains("read="), line)
+        if line.contains("set=0 read=0 open=false") {
+            XCTAssertTrue(line.contains("INFO"), line)
+        } else {
+            XCTAssertTrue(line.contains("WARN"), line)
+        }
+    }
+
     func testMAC04CapturePipelineEncoderGenerationFenceAndDeinitInvalidation() async throws {
         let callbacks = EncodedVideoCallback(
             onVideo: { _, _, _, _, _, _, _, _ in },
@@ -7055,6 +7076,82 @@ final class VelaHostCoreTests: XCTestCase {
         let errNotices = box.lock.withLock { box.notices }
         XCTAssertEqual(errNotices.count, 1)
         XCTAssertTrue(errNotices[0].contains("SHA-256 mismatch"))
+
+        // The transport ACK only stages bytes. Only a matching peer receipt confirms delivery.
+        ctrl.testSeedOutgoingFile(transferId: 402, url: outURL)
+        ctrl.testSeedOutgoingFile(transferId: 403, url: outURL)
+        ctrl.testProcessControlSync(.fileProgress(transferId: 402, bytesDone: 6, totalBytes: 6, done: false, error: ""))
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 2)
+        XCTAssertTrue(box.lock.withLock { box.notices.last?.contains("未确认") == true })
+        ctrl.testProcessControlSync(.fileProgress(transferId: 403, bytesDone: 6, totalBytes: 5, done: true, error: ""))
+        XCTAssertTrue(box.lock.withLock { box.notices.last?.contains("失败") == true })
+        ctrl.testProcessControlSync(.fileProgress(transferId: 402, bytesDone: 6, totalBytes: 6, done: true, error: ""))
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 0)
+        XCTAssertTrue(box.lock.withLock { box.notices.last?.contains("对方已保存") == true })
+
+        let downloads = tempDir.appendingPathComponent("downloads")
+        XCTAssertTrue(ctrl.p2pBridge.setFileDownloadDir(handle: nil, directory: downloads.path))
+        let data = Data("sample".utf8)
+        let digest = try VelaUpdater.sha256Hex(of: outURL)
+        for id in 410...412 {
+            let part = tempDir.appendingPathComponent("staging-\(id).part")
+            try data.write(to: part)
+            if id == 412 {
+                try FileManager.default.removeItem(at: downloads)
+                try data.write(to: downloads) // a file where the final directory should be
+            }
+            ctrl.testSeedIncomingFile(transferId: UInt64(id), filename: "report.pdf", sizeBytes: 6, sha256Hex: digest)
+            // Legacy senders emit a premature terminal progress. It must not consume the offer.
+            ctrl.testProcessControlSync(.fileProgress(transferId: UInt64(id), bytesDone: 6, totalBytes: 6, done: true, error: ""))
+            XCTAssertEqual(ctrl.testIncomingFileCount, 1)
+            box.lock.withLock { box.sentControls.removeAll() }
+            ctrl.testHandleFileReceivedSync(try JSONSerialization.data(withJSONObject: [
+                "transfer_id": id, "path": part.path, "size_bytes": 6, "sha256_hex": digest,
+            ]))
+            let controls = box.lock.withLock { box.sentControls }
+            guard case let .fileProgress(tid, count, total, done, error) = controls.compactMap({ ProtocolCodec.decodeHostControl($0) }).first else {
+                return XCTFail("missing final receipt")
+            }
+            XCTAssertEqual(tid, UInt64(id))
+            XCTAssertEqual(count, 6)
+            XCTAssertEqual(total, 6)
+            XCTAssertTrue(done)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: part.path))
+            if id == 412 {
+                XCTAssertFalse(error.isEmpty)
+            } else {
+                XCTAssertEqual(error, "")
+                let name = id == 410 ? "report.pdf" : "report (1).pdf"
+                XCTAssertEqual(try Data(contentsOf: downloads.appendingPathComponent(name)), data)
+            }
+        }
+
+        let moved = tempDir.appendingPathComponent("moved.txt")
+        try data.write(to: moved)
+        ctrl.testSeedOutgoingFile(transferId: 415, url: moved, accepted: false)
+        try FileManager.default.removeItem(at: moved)
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testProcessControlSync(.fileResponse(transferId: 415, accepted: true, reason: ""))
+        let failed = box.lock.withLock { box.sentControls.compactMap { ProtocolCodec.decodeHostControl($0) } }
+        XCTAssertTrue(failed.contains { if case .fileProgress(415, 0, 6, true, "source_unavailable") = $0 { return true }; return false })
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 0)
+
+        let revoked = tempDir.appendingPathComponent("revoked.part")
+        try data.write(to: revoked)
+        ctrl.testSeedIncomingFile(transferId: 413, filename: "revoked.pdf", sizeBytes: 6, sha256Hex: digest)
+        XCTAssertTrue(ctrl.p2pBridge.setFileDownloadDir(handle: nil, directory: tempDir.path))
+        ctrl.permissionTierOverrideForTest = { .observeOnly }
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testHandleFileReceivedSync(try JSONSerialization.data(withJSONObject: [
+            "transfer_id": 413, "path": revoked.path, "size_bytes": 6, "sha256_hex": digest,
+        ]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: revoked.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("revoked.pdf").path))
+        ctrl.testProcessControlSync(.fileOffer(transferId: 414, filename: "other.txt", sizeBytes: 6, sha256Hex: digest))
+        let denied = box.lock.withLock { box.sentControls.compactMap { ProtocolCodec.decodeHostControl($0) } }
+        XCTAssertTrue(denied.contains { if case let .fileProgress(413, _, _, true, error) = $0 { return !error.isEmpty }; return false })
+        XCTAssertTrue(denied.contains { if case .fileResponse(414, false, _) = $0 { return true }; return false })
+        ctrl.permissionTierOverrideForTest = nil
 
         // 4. Receiver SHA-256 mismatch in handleFileReceivedEvent discards file AND emits FileProgress(done:true, error)
         let badFileURL = tempDir.appendingPathComponent("incoming-bad.bin")

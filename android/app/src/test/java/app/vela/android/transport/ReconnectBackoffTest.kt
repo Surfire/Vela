@@ -104,6 +104,10 @@ class ReconnectBackoffTest {
             SessionDisconnectClassifier.classify("ApplicationClose: server shutdown (code 0)")
         )
         assertEquals(
+            SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF,
+            SessionDisconnectClassifier.classify("control closed: server shutdown")
+        )
+        assertEquals(
             SessionDisconnectClassifier.DisconnectReasonKind.AUTH_REJECTED,
             SessionDisconnectClassifier.classify("401 unauthorized")
         )

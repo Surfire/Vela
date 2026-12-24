@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use vela_protocol::{
     ProtocolError, RTC_FEEDBACK_FLAG_PLI, RTC_MAX_FEEDBACK_NACK_ENTRIES,
     RTC_MAX_FEEDBACK_TWCC_SAMPLES, ShardNackEntry, TwccArrivalSample, VideoFeedbackDatagram,
@@ -12,7 +12,7 @@ use vela_protocol::{
 };
 
 use super::fec::decode_block;
-use super::packet::{BlockGeometry, compute_block_geometry, deserialize_frame_envelope};
+use super::packet::{BlockGeometry, compute_block_geometry, deserialize_frame_envelope_bytes};
 
 pub const REASSEMBLER_MAX_INFLIGHT_FRAMES: usize = 64;
 pub const REASSEMBLER_MAX_COMPLETED_HISTORY: usize = 256;
@@ -193,7 +193,7 @@ impl LossTracker {
 struct BlockAssembly {
     geom: BlockGeometry,
     parity_r: u8,
-    shards: Vec<Option<Vec<u8>>>,
+    shards: Vec<Option<Bytes>>,
     received_count: usize,
     highest_shard_idx: Option<u8>,
     saw_tail_shard: bool,
@@ -512,7 +512,7 @@ impl FrameReassembler {
             block.saw_tail_shard = true;
         }
         if !block.completed && s_idx < block.shards.len() && block.shards[s_idx].is_none() {
-            block.shards[s_idx] = Some(payload.to_vec());
+            block.shards[s_idx] = Some(payload);
             block.received_count += 1;
             if header.is_retransmit() {
                 frame.saw_retransmit = true;
@@ -544,7 +544,7 @@ impl FrameReassembler {
         let finished = self.frames.remove(&key).expect("present");
         self.record_completed(key);
 
-        let mut envelope = vec![0u8; finished.frame_len];
+        let mut envelope = BytesMut::with_capacity(finished.frame_len);
         let mut any_fec = false;
         for blk_opt in &finished.blocks {
             let blk = blk_opt.as_ref().expect("completed");
@@ -557,12 +557,13 @@ impl FrameReassembler {
                     break;
                 }
                 let take = remaining.min(data.len());
-                let dst_start = blk.geom.byte_offset + copied;
-                envelope[dst_start..dst_start + take].copy_from_slice(&data[..take]);
+                debug_assert_eq!(envelope.len(), blk.geom.byte_offset + copied);
+                envelope.extend_from_slice(&data[..take]);
                 copied += take;
             }
         }
-        let (video_hdr, video_payload) = deserialize_frame_envelope(&envelope)?;
+        debug_assert_eq!(envelope.len(), finished.frame_len);
+        let (video_hdr, video_payload) = deserialize_frame_envelope_bytes(envelope.freeze())?;
         self.stats.total_frames_assembled = self.stats.total_frames_assembled.saturating_add(1);
         if any_fec {
             self.stats.fec_recovered_frames = self.stats.fec_recovered_frames.saturating_add(1);
@@ -627,7 +628,7 @@ impl FrameReassembler {
 
         self.last_feedback_at = Some(now);
         self.feedback_seq = self.feedback_seq.wrapping_add(1);
-        let twcc_samples: Vec<TwccArrivalSample> = std::mem::take(&mut self.twcc_buf).into();
+        let twcc_samples: Vec<TwccArrivalSample> = self.twcc_buf.drain(..).collect();
         let hold_time_us = self.last_echo_recv_at.map_or(0, |t| {
             now.saturating_duration_since(t)
                 .as_micros()
@@ -901,7 +902,7 @@ impl FrameReassembler {
     }
 
     fn build_missing_data_bitmap_up_to(
-        shards: &[Option<Vec<u8>>],
+        shards: &[Option<Bytes>],
         limit_idx: usize,
         max_bits: usize,
     ) -> u64 {
@@ -1729,5 +1730,50 @@ mod tests {
             .expect("genuine tail drop must still emit NACK once pacing+reorder grace expires");
         assert_eq!(fb_real_tail_loss.nack_entries.len(), 1);
         assert_eq!(fb_real_tail_loss.nack_entries[0].frame_id, 21);
+    }
+
+    #[test]
+    fn poll_feedback_retains_twcc_buf_capacity_across_cycles() {
+        let mut reassembler = FrameReassembler::new();
+        let initial_cap = reassembler.twcc_buf.capacity();
+        assert!(
+            initial_cap >= RTC_MAX_FEEDBACK_TWCC_SAMPLES,
+            "twcc_buf should be pre-allocated with at least {RTC_MAX_FEEDBACK_TWCC_SAMPLES} slots"
+        );
+
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(20);
+        let mut seq = 1u32;
+
+        for cycle in 0..4u32 {
+            let hdr = make_video_header(1, cycle + 1, cycle == 0, false);
+            let payload = make_payload(4_000, cycle as u8 + 1);
+            let mut shards = shard_frame_with_fec(&hdr, &payload, 0.0).unwrap();
+            let cycle_t = t0 + Duration::from_millis(u64::from(cycle) * 25);
+            for (i, s) in shards.iter_mut().enumerate() {
+                s.header.transport_seq = seq;
+                seq = seq.wrapping_add(1);
+                s.header.send_ts_us = cycle * 25_000 + (i as u32) * 100;
+                let _ = reassembler
+                    .on_shard(
+                        s.header,
+                        s.payload.clone(),
+                        cycle_t + Duration::from_micros(u64::from(i as u32) * 100),
+                        cycle * 25_000 + (i as u32) * 100 + 5_000,
+                    )
+                    .unwrap();
+            }
+
+            let fb = reassembler
+                .poll_feedback(cycle_t + Duration::from_millis(20), rtt)
+                .expect("feedback due each cycle");
+            assert!(!fb.twcc_samples.is_empty());
+            assert!(reassembler.twcc_buf.is_empty());
+            assert!(
+                reassembler.twcc_buf.capacity() >= initial_cap,
+                "twcc_buf capacity must be retained after drain (cycle {cycle}: cap={}, initial={initial_cap})",
+                reassembler.twcc_buf.capacity()
+            );
+        }
     }
 }

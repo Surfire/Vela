@@ -718,4 +718,9 @@
     <string name="session_file_receiving_toast_format">开始接收文件：%1$s</string>
     <string name="session_file_declined_toast_format">已拒绝接收 %1$s</string>
     <string name="session_file_checksum_failed">接收文件校验失败，已自动丢弃</string>
+    <string name="session_file_receipt_size_mismatch">回执大小不符</string>
+    <string name="session_file_save_unconfirmed_format">对方保存未确认：%1$s</string>
+    <string name="session_file_peer_saved_format">对方已保存：%1$s</string>
+    <string name="session_file_disconnected_unconfirmed">连接中断，文件保存未确认</string>
+    <string name="session_file_receive_unavailable">无法接收文件，请检查连接或下载目录</string>
 </resources>

@@ -2,6 +2,34 @@ import CVelaCore
 import Darwin
 import Foundation
 
+/// One tracker per peer session. Byte progress (even 100%) never confirms a save.
+public struct FileDeliveryTracker {
+    private var accepted: [UInt64: (name: String, size: UInt64)] = [:]
+
+    public init() {}
+    public var count: Int { accepted.count }
+    public func contains(_ id: UInt64) -> Bool { accepted[id] != nil }
+
+    public mutating func start(_ id: UInt64, filename: String, sizeBytes: UInt64) {
+        accepted[id] = (filename, sizeBytes)
+    }
+
+    public mutating func progress(
+        _ id: UInt64, bytesDone: UInt64, totalBytes: UInt64, done: Bool, error: String
+    ) -> (message: String, isError: Bool)? {
+        guard let file = accepted[id], !error.isEmpty || done || bytesDone == totalBytes else { return nil }
+        if error.isEmpty && !done && totalBytes == file.size {
+            return ("对方保存未确认：「\(file.name)」", false)
+        }
+        accepted.removeValue(forKey: id)
+        if !error.isEmpty { return ("文件「\(file.name)」传输失败：\(error)", true) }
+        guard bytesDone == file.size, totalBytes == file.size else {
+            return ("文件「\(file.name)」传输失败：回执大小不符", true)
+        }
+        return ("对方已保存「\(file.name)」", false)
+    }
+}
+
 /// Configuration for starting the Vela QUIC + optional P2P server.
 public struct VelaServerStartConfig: Sendable, Equatable {
     public let bindAddr: String
@@ -99,6 +127,20 @@ public final class VelaP2PBridge: @unchecked Sendable {
             }
         }
         return directory.appendingPathComponent("\(UUID().uuidString)-\(safeName)", isDirectory: false)
+    }
+
+    /// The transport verified the stream hash, but its 0x01 ACK covers only the staging file.
+    public static func commitReceivedFile(
+        _ source: URL, filename: String, in directory: URL, sizeBytes: UInt64
+    ) throws -> URL {
+        let fm = FileManager.default
+        let attrs = try fm.attributesOfItem(atPath: source.path)
+        guard attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.size] as? NSNumber)?.uint64Value == sizeBytes
+        else { throw CocoaError(.fileReadCorruptFile) }
+        let dest = destinationURL(forIncomingFilename: filename, in: directory)
+        try fm.moveItem(at: source, to: dest)
+        return dest
     }
 
     /// Most recently fetched P2P endpoint ID (empty string when P2P is disabled or not yet initialized).
