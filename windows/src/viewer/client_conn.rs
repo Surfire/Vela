@@ -15,7 +15,7 @@ use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc};
 use vela_protocol::{
     AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket, PROTOCOL_VERSION,
@@ -57,7 +57,7 @@ pub fn is_session_handoff_disconnect(reason: &str) -> bool {
     let lower = reason.trim().to_ascii_lowercase();
     lower.contains("session handoff")
         || lower.contains("session_handoff")
-        || lower.contains("server shutdown (code 0)")
+        || lower.ends_with("server shutdown")
         || (lower.contains("server shutdown") && lower.contains("code 0"))
 }
 
@@ -72,6 +72,8 @@ pub fn classify_disconnect_reason(reason: &str, user_closed: bool) -> Disconnect
     }
     if lower.contains("401")
         || lower.contains("unauthorized")
+        || lower.contains("fingerprint mismatch")
+        || lower.contains("invalid peer certificate")
         || lower.contains("pairing_token")
         || lower.contains("pairing token")
         || lower.contains("配对码")
@@ -125,8 +127,23 @@ pub enum ClientSlotEvent {
     },
 }
 
+/// Shared with the unlock UI for one request only. A full queue or failed write leaves it unset.
+pub(super) type SendReceipt = Arc<OnceLock<Instant>>;
+
+async fn write_control(
+    session: &VelaSession,
+    msg: &ControlMessage,
+    receipt: Option<SendReceipt>,
+) -> Result<(), vela_transport::TransportError> {
+    session.send_control(msg).await?;
+    if let Some(receipt) = receipt {
+        let _ = receipt.set(Instant::now());
+    }
+    Ok(())
+}
+
 enum OutboundCmd {
-    Control(ControlMessage),
+    Control(ControlMessage, Option<SendReceipt>),
     FastInput(FastInputPacket),
     Disconnect,
 }
@@ -141,10 +158,18 @@ pub struct ViewerSlotHandle {
 
 impl ViewerSlotHandle {
     pub fn send_control(&self, msg: ControlMessage) -> bool {
+        self.send_control_with_receipt(msg, None)
+    }
+
+    pub(super) fn send_control_with_receipt(
+        &self,
+        msg: ControlMessage,
+        receipt: Option<SendReceipt>,
+    ) -> bool {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        self.tx.try_send(OutboundCmd::Control(msg)).is_ok()
+        self.tx.try_send(OutboundCmd::Control(msg, receipt)).is_ok()
     }
 
     pub fn send_fast_input(&self, pkt: FastInputPacket) -> bool {
@@ -408,7 +433,7 @@ where
                                             .position(|c| matches!(c, OutboundCmd::FastInput(_)))
                                         {
                                             pending_outbound.remove(pos);
-                                        } else if matches!(other, OutboundCmd::Control(_)) {
+                                        } else if matches!(other, OutboundCmd::Control(..)) {
                                             pending_outbound.pop_front();
                                         } else {
                                             continue;
@@ -521,8 +546,8 @@ where
                 return;
             }
             match cmd {
-                OutboundCmd::Control(msg) => {
-                    if let Err(err) = session.send_control(&msg).await {
+                OutboundCmd::Control(msg, receipt) => {
+                    if let Err(err) = write_control(&session, &msg, receipt).await {
                         session.close();
                         let reason = format!("{err}");
                         let kind =
@@ -673,8 +698,8 @@ where
                 }
                 cmd = rx.recv() => {
                     match cmd {
-                        Some(OutboundCmd::Control(msg)) => {
-                            if let Err(err) = session.send_control(&msg).await {
+                        Some(OutboundCmd::Control(msg, receipt)) => {
+                            if let Err(err) = write_control(&session, &msg, receipt).await {
                                 let reason = format!("{err}");
                                 let kind = classify_disconnect_reason(&reason, closed.load(Ordering::Relaxed));
                                 break 'pump (kind, reason);
