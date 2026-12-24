@@ -222,6 +222,7 @@ import app.vela.android.ui.SessionLaunchContinuityOverlay
 import app.vela.android.ui.SessionMoreSheetContent
 import app.vela.android.ui.SessionStatusAndNoticesOverlay
 import app.vela.android.ui.VelaAppSwitcherSheetContent
+import app.vela.android.ui.WindowSwitcherDisplayPolicy
 import app.vela.android.ui.VelaColors
 import app.vela.android.ui.VelaHaptics
 import app.vela.android.ui.VelaIcons
@@ -7332,9 +7333,13 @@ class SessionActivity : FragmentActivity() {
                     showToast(msg, 1500L)
                 },
                 onReturnAllWindows = {
+                    val isVirtual = WindowSwitcherDisplayPolicy.isVirtualDisplayActive(
+                        activeDisplayId = uiState.activeDisplayId,
+                        hostSupportsDisplaySwitch = uiState.hostSupportsDisplaySwitch
+                    )
                     client.returnAllWindows()
                     sessionStore.setShowMoreSheet(false)
-                    showToast("已将副屏窗口全部归位", 1600L)
+                    showToast(WindowSwitcherDisplayPolicy.copyForDisplay(isVirtual).returnAllToast, 1600L)
                     mainHandler.postDelayed({ client.requestWindows() }, 350L)
                 },
                 onOpenGestureSettings = {
@@ -7373,11 +7378,16 @@ class SessionActivity : FragmentActivity() {
             maxWidth = 780.dp,
             onDismiss = { sessionStore.setShowWindowsSheet(false) }
         ) {
+            val isVirtualDisplay = WindowSwitcherDisplayPolicy.isVirtualDisplayActive(
+                activeDisplayId = uiState.activeDisplayId,
+                hostSupportsDisplaySwitch = uiState.hostSupportsDisplaySwitch
+            )
             VelaAppSwitcherSheetContent(
                 windowsList = windowsList,
                 appIcons = appIcons,
                 windowThumbnails = windowThumbnails,
                 activeAppBundleId = uiState.activeAppBundleId,
+                isVirtualDisplay = isVirtualDisplay,
                 onRefresh = {
                     client.requestWindows()
                     requestBudgetedWindowThumbnails()
@@ -7386,7 +7396,7 @@ class SessionActivity : FragmentActivity() {
                     VelaHaptics.gestureEnd(composeView)
                     client.returnAllWindows()
                     sessionStore.setShowWindowsSheet(false)
-                    showToast("已将副屏应用全部归位", 1600L)
+                    showToast(WindowSwitcherDisplayPolicy.copyForDisplay(isVirtualDisplay).returnAllToast, 1600L)
                     mainHandler.postDelayed({ client.requestWindows() }, 350L)
                 },
                 onFocusWindow = { windowId ->

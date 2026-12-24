@@ -1464,9 +1464,10 @@ public final class HostSessionController: @unchecked Sendable {
         self.inputEngine.resetPressedButtons()
         _ = self.capturePipeline?.enqueueStop()
         let virtualBoundsBeforeTeardown = self.activeVirtualDisplayBounds()
+        let windowTargetBoundsBeforeTeardown = self.activeWindowTargetBoundsAndId()?.bounds ?? virtualBoundsBeforeTeardown
         if self.autoReturnPulledWindows {
             self.inputEngine.returnAllPulledWindows(
-                virtualBounds: virtualBoundsBeforeTeardown,
+                virtualBounds: windowTargetBoundsBeforeTeardown,
                 synchronous: true
             )
         }
@@ -1481,7 +1482,7 @@ public final class HostSessionController: @unchecked Sendable {
         workQueue.async { [weak self] in
             guard let self else { return }
             self.inputEngine.returnAllPulledWindows(
-                virtualBounds: self.activeVirtualDisplayBounds(),
+                virtualBounds: self.activeWindowTargetBoundsAndId()?.bounds ?? self.activeVirtualDisplayBounds(),
                 synchronous: false
             )
             self.scheduleWindowListRefresh()
@@ -1815,10 +1816,11 @@ public final class HostSessionController: @unchecked Sendable {
                     self.teardownRfbBridgeNow()
                     VelaDiagnosticLog.log("session", "Client cleanly disconnected: \(remote); tearing down virtual display")
                     let virtualBoundsBeforeTeardown = self.activeVirtualDisplayBounds()
+                    let windowTargetBoundsBeforeTeardown = self.activeWindowTargetBoundsAndId()?.bounds ?? virtualBoundsBeforeTeardown
                     if shouldAutoReturn {
                         print("[vela-host] Client cleanly disconnected: \(remote) (returning pulled windows & tearing down virtual display immediately)")
                         self.inputEngine.returnAllPulledWindows(
-                            virtualBounds: virtualBoundsBeforeTeardown,
+                            virtualBounds: windowTargetBoundsBeforeTeardown,
                             synchronous: true
                         )
                     } else {
@@ -1836,7 +1838,7 @@ public final class HostSessionController: @unchecked Sendable {
                         let returnItem = DispatchWorkItem { [weak self] in
                             print("[vela-host] Reconnect grace elapsed; returning pulled windows to physical displays")
                             self?.inputEngine.returnAllPulledWindows(
-                                virtualBounds: self?.activeVirtualDisplayBounds(),
+                                virtualBounds: self?.activeWindowTargetBoundsAndId()?.bounds ?? self?.activeVirtualDisplayBounds(),
                                 synchronous: false
                             )
                         }
@@ -2753,8 +2755,12 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .pullWindow(wid):
-            guard activeDisplayTargetId == "virtual", displayManager.displayID != nil else { return }
-            inputEngine.pullWindowToVirtualDisplay(windowId: wid, virtualBounds: displayManager.currentBounds)
+            guard let target = activeWindowTargetBoundsAndId() else { return }
+            inputEngine.pullWindowToVirtualDisplay(
+                windowId: wid,
+                virtualBounds: target.bounds,
+                targetDisplayId: target.displayId
+            )
             scheduleWindowListRefresh()
             // Follow-up refresh after split-screen/tiled window retry pass (140ms) completes.
             workQueue.asyncAfter(deadline: .now() + 0.42) { [weak self] in
@@ -2762,7 +2768,7 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .returnWindow(wid):
-            inputEngine.returnWindow(wid, virtualBounds: activeVirtualDisplayBounds())
+            inputEngine.returnWindow(wid, virtualBounds: activeWindowTargetBoundsAndId()?.bounds)
             scheduleWindowListRefresh()
             workQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                 self?.sendWindowListAndMissingIcons()
@@ -2772,7 +2778,10 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case .returnAllWindows:
-            inputEngine.returnAllPulledWindows(virtualBounds: activeVirtualDisplayBounds(), synchronous: false)
+            inputEngine.returnAllPulledWindows(
+                virtualBounds: activeWindowTargetBoundsAndId()?.bounds,
+                synchronous: false
+            )
             scheduleWindowListRefresh()
             workQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                 self?.sendWindowListAndMissingIcons()
@@ -2782,8 +2791,12 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .focusWindow(wid):
-            guard activeDisplayTargetId == "virtual", displayManager.displayID != nil else { return }
-            inputEngine.focusWindow(windowId: wid, virtualBounds: displayManager.currentBounds)
+            guard let target = activeWindowTargetBoundsAndId() else { return }
+            inputEngine.focusWindow(
+                windowId: wid,
+                virtualBounds: target.bounds,
+                targetDisplayId: target.displayId
+            )
             scheduleWindowListRefresh()
 
         case let .axInspectRequest(x, y):
@@ -3443,6 +3456,29 @@ public final class HostSessionController: @unchecked Sendable {
         guard let vd = displayManager.displayID else { return nil }
         let b = CGDisplayBounds(vd)
         return (b.width > 1 && b.height > 1) ? b : nil
+    }
+
+    /// Resolves the active target display `(displayId, displayID, bounds)` for window pull/focus/
+    /// return/list operations across BOTH virtual and physical displays.
+    internal func activeWindowTargetBoundsAndId() -> (displayId: String, displayID: CGDirectDisplayID, bounds: CGRect)? {
+        if activeDisplayTargetId == "virtual" {
+            guard let vd = displayManager.displayID else { return nil }
+            let bounds = displayManager.currentBounds
+            guard bounds.width > 1 && bounds.height > 1 else { return nil }
+            return ("virtual", vd, bounds)
+        }
+        let target = snapshotDisplayTarget()
+        guard target.bounds.width > 1 && target.bounds.height > 1 else { return nil }
+        return (activeDisplayTargetId, target.displayID, target.bounds)
+    }
+
+    internal func setActiveDisplayTargetForTest(
+        _ displayId: String,
+        bounds: CGRect,
+        displayID: CGDirectDisplayID
+    ) {
+        activeDisplayTargetId = displayId
+        updateCachedDisplayBounds(bounds, displayID: displayID)
     }
 
     private func cancelAntiSnatchChecks() {
@@ -5309,7 +5345,8 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func sendWindowListAndMissingIcons() {
-        let wins = inputEngine.listWindows(virtualDisplayID: displayManager.displayID)
+        let targetDisplayID = activeWindowTargetBoundsAndId()?.displayID ?? displayManager.displayID
+        let wins = inputEngine.listWindows(virtualDisplayID: targetDisplayID)
         let (missingBundleIds, pidMap) = windowOrchestrator.reconcileWindowList(
             wins,
             autoFollowPending: autoFollowWorkItem != nil

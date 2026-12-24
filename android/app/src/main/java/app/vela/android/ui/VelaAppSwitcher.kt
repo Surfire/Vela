@@ -103,16 +103,76 @@ fun MacAppIconBadge(
  * Displays actual crisp 24dp rounded Mac App Icon + subtle count/active indicator when there are
  * pulled windows or an active app with cached icon, falling back to `VelaIcons.WindowStack`.
  */
+internal data class WindowSwitcherDisplayCopy(
+    val activeScreenFilterLabel: String,
+    val activeScreenBadgeLabel: String,
+    val pullActionDescription: String,
+    val focusActionDescription: String,
+    val returnTargetLabel: String,
+    val returnAllToast: String,
+    val capsuleCountLocationLabel: String
+)
+
+internal object WindowSwitcherDisplayPolicy {
+    fun isVirtualDisplayActive(activeDisplayId: String, hostSupportsDisplaySwitch: Boolean): Boolean {
+        if (!hostSupportsDisplaySwitch) return true
+        return activeDisplayId.isBlank() || activeDisplayId.equals("virtual", ignoreCase = true)
+    }
+
+    fun shouldShowEmptyVirtualDesktopPrompt(
+        isVirtualDisplay: Boolean,
+        isConnected: Boolean,
+        windowsList: List<MacWindowItem>,
+        dockExpanded: Boolean,
+        showShortcutStrip: Boolean,
+        imeVisible: Boolean,
+        virtualGamepadVisible: Boolean
+    ): Boolean =
+        isVirtualDisplay &&
+            isConnected &&
+            windowsList.isNotEmpty() &&
+            windowsList.none { it.onVirtual } &&
+            dockExpanded &&
+            !showShortcutStrip &&
+            !imeVisible &&
+            !virtualGamepadVisible
+
+    fun copyForDisplay(isVirtualDisplay: Boolean): WindowSwitcherDisplayCopy =
+        if (isVirtualDisplay) {
+            WindowSwitcherDisplayCopy(
+                activeScreenFilterLabel = "手机副屏",
+                activeScreenBadgeLabel = "副屏",
+                pullActionDescription = "点击拉入副屏",
+                focusActionDescription = "当前在副屏，点击聚焦",
+                returnTargetLabel = "主屏",
+                returnAllToast = "已将副屏窗口全部归位",
+                capsuleCountLocationLabel = "副屏"
+            )
+        } else {
+            WindowSwitcherDisplayCopy(
+                activeScreenFilterLabel = "当前屏幕",
+                activeScreenBadgeLabel = "当前屏",
+                pullActionDescription = "点击拉入当前屏",
+                focusActionDescription = "当前在当前屏，点击聚焦",
+                returnTargetLabel = "原屏",
+                returnAllToast = "已将拉取窗口全部归位",
+                capsuleCountLocationLabel = "当前屏幕"
+            )
+        }
+}
+
 @Composable
 fun CapsuleAppSwitcherButton(
     windowsList: List<MacWindowItem>,
     appIcons: Map<String, ImageBitmap>,
     activeAppBundleId: String,
     activeAppName: String,
+    isVirtualDisplay: Boolean = true,
     visualSize: Dp = 40.dp,
     onClick: () -> Unit
 ) {
     val pulledWindows = windowsList.filter { it.onVirtual }
+    val copy = WindowSwitcherDisplayPolicy.copyForDisplay(isVirtualDisplay)
     val activeIcon = activeAppBundleId.takeIf { it.isNotBlank() }?.let { appIcons[it] }
     val featuredPulled = pulledWindows.firstOrNull {
         activeAppBundleId.isNotBlank() && it.bundleId == activeAppBundleId
@@ -120,7 +180,7 @@ fun CapsuleAppSwitcherButton(
     val displayIcon = activeIcon ?: featuredPulled?.let { appIcons[it.bundleId] }
     val showAppBadge = pulledWindows.isNotEmpty() || displayIcon != null
     val accessibilityLabel = if (pulledWindows.isNotEmpty()) {
-        "窗口全览，当前副屏有 ${pulledWindows.size} 个窗口"
+        "窗口全览，当前${copy.capsuleCountLocationLabel}有 ${pulledWindows.size} 个窗口"
     } else {
         "打开窗口全览"
     }
@@ -290,12 +350,14 @@ fun VelaAppSwitcherSheetContent(
     appIcons: Map<String, ImageBitmap>,
     windowThumbnails: Map<Int, ImageBitmap>,
     activeAppBundleId: String,
+    isVirtualDisplay: Boolean = true,
     onRefresh: () -> Unit,
     onReturnAll: () -> Unit,
     onFocusWindow: (Int) -> Unit,
     onReturnWindow: (Int) -> Unit,
     onPullWindow: (Int) -> Unit
 ) {
+    val displayCopy = WindowSwitcherDisplayPolicy.copyForDisplay(isVirtualDisplay)
     val pulledCount = windowsList.count { it.onVirtual }
     val physicalDisplayIndices = remember(windowsList) {
         windowsList.filterNot { it.onVirtual }
@@ -400,7 +462,7 @@ fun VelaAppSwitcherSheetContent(
         val filters = buildList {
             add(ScreenFilter.All to "全部")
             if (pulledCount > 0) {
-                add(ScreenFilter.Virtual to "手机副屏")
+                add(ScreenFilter.Virtual to displayCopy.activeScreenFilterLabel)
             }
             physicalDisplayIndices.forEach { idx ->
                 add(ScreenFilter.Physical(idx) to "屏 $idx")
@@ -477,6 +539,7 @@ fun VelaAppSwitcherSheetContent(
                             thumbnail = windowThumbnails[w.windowId],
                             isActive = w.onVirtual && activeAppBundleId.isNotBlank() && w.bundleId == activeAppBundleId,
                             shimmerAlpha = shimmerAlpha,
+                            displayCopy = displayCopy,
                             onCardClick = {
                                 if (w.onVirtual) onFocusWindow(w.windowId)
                                 else onPullWindow(w.windowId)
@@ -497,6 +560,7 @@ private fun MissionControlWindowCard(
     thumbnail: ImageBitmap?,
     isActive: Boolean,
     shimmerAlpha: Float,
+    displayCopy: WindowSwitcherDisplayCopy,
     onCardClick: () -> Unit,
     onReturnClick: () -> Unit
 ) {
@@ -513,7 +577,10 @@ private fun MissionControlWindowCard(
             append("，")
             append(window.title)
         }
-        append(if (window.onVirtual) "，当前在副屏，点击聚焦" else "，当前在屏 ${window.displayIndex}，点击拉入副屏")
+        append(
+            if (window.onVirtual) "，${displayCopy.focusActionDescription}"
+            else "，当前在屏 ${window.displayIndex}，${displayCopy.pullActionDescription}"
+        )
     }
 
     Surface(
@@ -575,7 +642,7 @@ private fun MissionControlWindowCard(
                         .padding(6.dp)
                 ) {
                     Text(
-                        text = if (window.onVirtual) "副屏" else "屏 ${window.displayIndex}",
+                        text = if (window.onVirtual) displayCopy.activeScreenBadgeLabel else "屏 ${window.displayIndex}",
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = if (window.onVirtual) Color(0xFF04140A) else VelaColors.TextPrimary,
@@ -590,7 +657,7 @@ private fun MissionControlWindowCard(
                             .align(Alignment.TopEnd)
                             .size(48.dp)
                             .semantics {
-                                contentDescription = "将 ${window.title.ifBlank { window.appName }} 归位到主屏"
+                                contentDescription = "将 ${window.title.ifBlank { window.appName }} 归位到${displayCopy.returnTargetLabel}"
                                 role = Role.Button
                             }
                             .clickable(onClick = onReturnClick)
