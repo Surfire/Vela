@@ -2067,10 +2067,18 @@ fn wait_session_agent_with_clipboard(
     drop(ctx_box);
 }
 
-/// Coordinates clean host shutdown: closes QUIC (`"server shutdown"` / code 0) and drops all
-/// `Arc<VelaServer>` clones FIRST so UDP `:47890` unbinds in <100ms for incoming session-handoff
-/// agents, then awaits bounded session teardown, evacuates stranded virtual display windows,
-/// restores/detaches VDD topology strictly BEFORE window return, and cleans up `service-state.json`.
+fn close_host_transport(rt: &tokio::runtime::Runtime, server: &VelaServer, is_service_agent: bool) {
+    let reason: &[u8] = if is_service_agent {
+        b"session handoff"
+    } else {
+        b"server shutdown"
+    };
+    rt.block_on(server.close_gracefully(reason));
+}
+
+/// Send a reasoned QUIC close before dropping the endpoint or starting slow desktop teardown.
+/// Release the server for incoming agents, await bounded session teardown, evacuate virtual windows,
+/// restore VDD topology before window return, then clean up `service-state.json`.
 #[allow(clippy::too_many_arguments)]
 fn shutdown_host_cleanly(
     rt: &tokio::runtime::Runtime,
@@ -2082,7 +2090,7 @@ fn shutdown_host_cleanly(
     vdd: &VirtualDisplayManager,
     is_service_agent: bool,
 ) {
-    server.close();
+    close_host_transport(rt, &server, is_service_agent);
     if let Some(ref task) = service_state_task {
         task.abort();
     }
@@ -2092,12 +2100,6 @@ fn shutdown_host_cleanly(
             tokio::time::timeout(std::time::Duration::from_millis(50), task).await
         });
     }
-    // Allow `run_server_loop_with_control` to observe `server.accept() -> None` and drop its
-    // last `Arc<VelaServer>` immediately so UDP `:47890` releases before slow VDD teardown.
-    rt.block_on(async {
-        tokio::task::yield_now().await;
-        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-    });
     let _ = session_control.disconnect_and_wait_teardown(std::time::Duration::from_millis(1_800));
     accept_loop_task.abort();
     let _ = rt.block_on(async {
@@ -5195,6 +5197,79 @@ mod windows_shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_agent_shutdown_delivers_handoff_to_quic_peer_before_exit() {
+        use std::time::Duration;
+        use vela_protocol::ControlMessage;
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        for via_usb in [false, true] {
+            let agent_rt = runtime();
+            let peer_rt = runtime();
+            let server = agent_rt.block_on(async {
+                VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap()
+            });
+            let addr = server.local_addr().unwrap();
+            let bridge = server.usb_bridge_port().expect("loopback USB bridge");
+            let fp = server.fingerprint_hex();
+            let peer = peer_rt.spawn(async move {
+                let (client, _, _) = vela_transport::connect_race_with_p2p_and_usb(
+                    if via_usb {
+                        &[]
+                    } else {
+                        std::slice::from_ref(&addr)
+                    },
+                    Some(&fp),
+                    None,
+                    false,
+                    None,
+                    via_usb.then_some(bridge),
+                    Duration::from_secs(3),
+                )
+                .await
+                .unwrap();
+                client
+                    .send_control(&ControlMessage::Ping { ts_us: 85 })
+                    .await
+                    .unwrap();
+                client
+            });
+            let host = agent_rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    let host = server.accept().await.unwrap();
+                    assert_eq!(host.is_via_usb_bridge(), via_usb);
+                    assert!(matches!(
+                        host.recv_control().await.unwrap(),
+                        ControlMessage::Ping { ts_us: 85 }
+                    ));
+                    host
+                })
+                .await
+                .unwrap()
+            });
+            let client = peer_rt.block_on(peer).unwrap();
+            close_host_transport(&agent_rt, &server, true);
+            drop(host);
+            drop(server);
+            drop(agent_rt);
+            let err = peer_rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), client.recv_control())
+                    .await
+                    .expect("peer must not wait for QUIC idle timeout")
+                    .unwrap_err()
+            });
+            assert!(
+                matches!(&err, TransportError::PeerShutdown(reason) if reason == "session handoff"),
+                "via_usb={via_usb}: {err}"
+            );
+        }
+    }
 
     #[test]
     fn parses_cli_flags_cleanly() {

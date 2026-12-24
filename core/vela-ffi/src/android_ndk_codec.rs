@@ -9,14 +9,13 @@
 //! - Dedicated native feeder thread (`vela-ndk-feeder`) with bounded latest-IDR queue so Tokio
 //!   media workers and Android UI surface callbacks NEVER block on `dequeueInputBuffer` or HAL `configure`.
 //! - Disposable-frame gap skipping (zero IDR storm when a disposable frame is dropped on wire or queue).
-//! - Lock-free `NdkTelemetry` atomics (`decoded_frames`, `latest_gop_id`, `latest_frame_id`,
-//!   `first_frame_rendered`, `active_width`, `active_height`, `fallback_triggered`).
+//! - Coherent `NdkTelemetry` snapshots tied to decoded output, never the latest submitted input.
 //! - Honors negotiated `target_fps`, `is_ten_bit` (HEVC Main10), `color_range` (full/limited/auto),
 //!   `color_standard`, and `color_transfer` in `AMediaFormat`.
 //! - Resets `consecutive_faults = 0` ONLY after the drain thread produces a real decoded output buffer.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -315,20 +314,33 @@ pub(crate) fn compute_max_input_size(width: u16, height: u16) -> i32 {
     pixels.max(MIN_NDK_MAX_INPUT_BYTES).min(i32::MAX as usize) as i32
 }
 
-/// Lock-free atomic telemetry exposed to Android (`liveFps`, `hasFirstFrame`, `BitmapOverlay`
-/// 250ms idle trigger, and `PixelCopy` thumbnails) while NDK zero-GC decoding is active.
+/// Feeder and drain share only this bounded metadata window. Never hold the
+/// lock across HAL, Java callbacks, or JNI array allocation.
 #[derive(Default)]
 pub(crate) struct NdkTelemetry {
-    pub decoded_frames: AtomicU64,
-    pub latest_gop_id: AtomicU32,
-    pub latest_frame_id: AtomicU32,
-    pub first_frame_rendered: AtomicBool,
-    pub active_width: AtomicU32,
-    pub active_height: AtomicU32,
+    output: Mutex<OutputState>,
     pub fallback_triggered: AtomicBool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const MAX_IN_FLIGHT: usize = 32;
+
+struct OutputState {
+    in_flight: VecDeque<(VideoFrameHeader, i64)>,
+    gop_start_ns: i64,
+    rendered: NdkTelemetrySnapshot,
+}
+
+impl Default for OutputState {
+    fn default() -> Self {
+        Self {
+            in_flight: VecDeque::with_capacity(MAX_IN_FLIGHT),
+            gop_start_ns: 0,
+            rendered: NdkTelemetrySnapshot::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NdkTelemetrySnapshot {
     pub decoded_frames: u64,
     pub latest_gop_id: u32,
@@ -337,45 +349,75 @@ pub(crate) struct NdkTelemetrySnapshot {
     pub active_width: u32,
     pub active_height: u32,
     pub fallback_triggered: bool,
+    /// CLOCK_MONOTONIC when the keyframe this output depends on entered the feeder queue.
+    pub gop_start_ns: i64,
 }
 
 impl NdkTelemetry {
+    fn output(&self) -> std::sync::MutexGuard<'_, OutputState> {
+        self.output.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn reset_for_attach(&self) {
-        self.decoded_frames.store(0, Ordering::Release);
-        self.latest_gop_id.store(0, Ordering::Release);
-        self.latest_frame_id.store(0, Ordering::Release);
-        self.first_frame_rendered.store(false, Ordering::Release);
-        self.active_width.store(0, Ordering::Release);
-        self.active_height.store(0, Ordering::Release);
+        let mut state = self.output();
+        state.in_flight.clear();
+        state.gop_start_ns = 0;
+        state.rendered = NdkTelemetrySnapshot::default();
         self.fallback_triggered.store(false, Ordering::Release);
     }
 
-    pub(crate) fn record_submitted(&self, header: VideoFrameHeader) {
-        self.latest_gop_id.store(header.gop_id, Ordering::Release);
-        self.latest_frame_id
-            .store(header.frame_id, Ordering::Release);
-        self.active_width
-            .store(header.width as u32, Ordering::Release);
-        self.active_height
-            .store(header.height as u32, Ordering::Release);
+    /// Register BEFORE queueInputBuffer: the drain thread may beat its return.
+    fn register_input(&self, mut header: VideoFrameHeader, received_ns: i64) -> u64 {
+        let mut state = self.output();
+        // Encoders can restart timestamps across a display switch. Never give
+        // two outstanding buffers the same PTS, even if both GOP ids reset.
+        while state
+            .in_flight
+            .iter()
+            .any(|(h, _)| h.pts_us == header.pts_us)
+        {
+            header.pts_us = header.pts_us.wrapping_add(1);
+        }
+        if state.in_flight.len() == MAX_IN_FLIGHT {
+            state.in_flight.pop_front();
+        }
+        if header.is_keyframe() {
+            state.gop_start_ns = received_ns;
+        }
+        let gop_start_ns = state.gop_start_ns;
+        state.in_flight.push_back((header, gop_start_ns));
+        header.pts_us
     }
 
-    /// Records a real decoded output buffer released to SurfaceFlinger; returns `true` on the
-    /// very first rendered frame transition (`false -> true`).
-    pub(crate) fn record_output_rendered(&self) -> bool {
-        self.decoded_frames.fetch_add(1, Ordering::AcqRel);
-        !self.first_frame_rendered.swap(true, Ordering::AcqRel)
+    /// Only a successful release for this exact PTS can publish frame identity.
+    fn record_output_rendered(&self, pts_us: i64) -> bool {
+        let mut state = self.output();
+        let Some(index) = state
+            .in_flight
+            .iter()
+            .position(|(h, _)| h.pts_us == pts_us as u64)
+        else {
+            return false;
+        };
+        let (header, gop_start_ns) = state.in_flight.remove(index).unwrap();
+        let first = !state.rendered.first_frame_rendered;
+        state.rendered = NdkTelemetrySnapshot {
+            decoded_frames: state.rendered.decoded_frames + 1,
+            latest_gop_id: header.gop_id,
+            latest_frame_id: header.frame_id,
+            first_frame_rendered: true,
+            active_width: u32::from(header.width),
+            active_height: u32::from(header.height),
+            gop_start_ns,
+            fallback_triggered: false,
+        };
+        first
     }
 
     pub(crate) fn snapshot(&self) -> NdkTelemetrySnapshot {
         NdkTelemetrySnapshot {
-            decoded_frames: self.decoded_frames.load(Ordering::Acquire),
-            latest_gop_id: self.latest_gop_id.load(Ordering::Acquire),
-            latest_frame_id: self.latest_frame_id.load(Ordering::Acquire),
-            first_frame_rendered: self.first_frame_rendered.load(Ordering::Acquire),
-            active_width: self.active_width.load(Ordering::Acquire),
-            active_height: self.active_height.load(Ordering::Acquire),
             fallback_triggered: self.fallback_triggered.load(Ordering::Acquire),
+            ..self.output().rendered
         }
     }
 }
@@ -450,7 +492,7 @@ pub(crate) enum QueuePushOutcome {
 
 /// Bounded latest-IDR queue decoupling Tokio QUIC media workers from blocking `AMediaCodec` HAL calls.
 pub(crate) struct FeederQueue {
-    frames: VecDeque<(VideoFrameHeader, Bytes)>,
+    frames: VecDeque<(VideoFrameHeader, Bytes, i64)>,
     skipped_disposable: BTreeSet<(u32, u32)>,
     config: NdkVideoConfig,
     closed: bool,
@@ -493,6 +535,7 @@ impl FeederQueue {
         &mut self,
         header: VideoFrameHeader,
         payload: Bytes,
+        received_ns: i64,
     ) -> QueuePushOutcome {
         if self.closed {
             return QueuePushOutcome::Closed;
@@ -500,11 +543,11 @@ impl FeederQueue {
         if header.is_keyframe() {
             // Latest-IDR semantics: flush obsolete older-GOP / stale backlog so fresh IDR renders immediately.
             self.frames
-                .retain(|(h, _)| h.gop_id == header.gop_id && h.frame_id > header.frame_id);
+                .retain(|(h, _, _)| h.gop_id == header.gop_id && h.frame_id > header.frame_id);
             while self.frames.len() >= MAX_FEEDER_QUEUE_FRAMES {
                 self.frames.pop_back();
             }
-            self.frames.push_front((header, payload));
+            self.frames.push_front((header, payload, received_ns));
             return QueuePushOutcome::Enqueued;
         }
 
@@ -514,21 +557,21 @@ impl FeederQueue {
                 return QueuePushOutcome::DroppedDisposable;
             }
             // Prefer evicting an already-queued disposable frame over dropping a reference P-frame.
-            if let Some(pos) = self.frames.iter().position(|(h, _)| h.is_disposable())
-                && let Some((evicted, _)) = self.frames.remove(pos)
+            if let Some(pos) = self.frames.iter().position(|(h, _, _)| h.is_disposable())
+                && let Some((evicted, _, _)) = self.frames.remove(pos)
             {
                 self.record_skipped_disposable(evicted.gop_id, evicted.frame_id);
-                self.frames.push_back((header, payload));
+                self.frames.push_back((header, payload, received_ns));
                 return QueuePushOutcome::Enqueued;
             }
             return QueuePushOutcome::DroppedNeedsKeyframe;
         }
 
-        self.frames.push_back((header, payload));
+        self.frames.push_back((header, payload, received_ns));
         QueuePushOutcome::Enqueued
     }
 
-    pub(crate) fn pop_next(&mut self) -> Option<(VideoFrameHeader, Bytes)> {
+    pub(crate) fn pop_next(&mut self) -> Option<(VideoFrameHeader, Bytes, i64)> {
         self.frames.pop_front()
     }
 
@@ -558,7 +601,7 @@ impl FeederQueue {
         if self.closed {
             return true;
         }
-        self.frames.iter().any(|(h, _)| {
+        self.frames.iter().any(|(h, _, _)| {
             h.is_keyframe()
                 && (h.gop_id > current.gop_id
                     || (h.gop_id == current.gop_id && h.frame_id > current.frame_id))
@@ -803,6 +846,7 @@ mod imp {
     const CLOCK_MONOTONIC: c_int = 1;
     pub(super) const AMEDIA_OK: i32 = 0;
     pub(super) const AMEDIACODEC_BUFFER_FLAG_KEY_FRAME: u32 = 1;
+    const AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
     pub(super) const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
     pub(super) const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
     pub(super) const AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
@@ -1160,6 +1204,7 @@ mod imp {
             let stop_flag = drain_stop.clone();
             let fault_flag = drain_faulted.clone();
             let produced_flag = output_produced.clone();
+            self.telemetry.output().in_flight.clear();
             let drain_telemetry = self.telemetry.clone();
             let on_first_frame = self.callbacks.on_first_frame.clone();
             let syms = self.syms;
@@ -1178,6 +1223,18 @@ mod imp {
                             (syms.codec_dequeue_output_buffer)(codec_ptr, &mut info, 4_000)
                         };
                         if idx >= 0 {
+                            if info.size <= 0
+                                || info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG != 0
+                            {
+                                unsafe {
+                                    (syms.codec_release_output_buffer)(
+                                        codec_ptr,
+                                        idx as usize,
+                                        false,
+                                    );
+                                }
+                                continue;
+                            }
                             let now_ns = now_monotonic_ns();
                             let scheduled_ns = playout_pacer.compute_render_timestamp_ns(
                                 now_ns,
@@ -1203,7 +1260,8 @@ mod imp {
                             };
                             if release_status == AMEDIA_OK {
                                 produced_flag.store(true, Ordering::Release);
-                                let was_first = drain_telemetry.record_output_rendered();
+                                let was_first = drain_telemetry
+                                    .record_output_rendered(info.presentation_time_us);
                                 if was_first {
                                     let snap = drain_telemetry.snapshot();
                                     on_first_frame(snap.active_width, snap.active_height);
@@ -1307,6 +1365,7 @@ mod imp {
             header: VideoFrameHeader,
             payload: &[u8],
             video_cfg: NdkVideoConfig,
+            received_ns: i64,
         ) -> bool {
             if payload.is_empty() || header.width == 0 || header.height == 0 {
                 return true;
@@ -1461,6 +1520,13 @@ mod imp {
             } else {
                 now_monotonic_us()
             };
+            let input_pts_us = self.telemetry.register_input(
+                VideoFrameHeader {
+                    pts_us: input_pts_us,
+                    ..header
+                },
+                received_ns,
+            );
             let status = unsafe {
                 (self.syms.codec_queue_input_buffer)(
                     codec_ptr,
@@ -1480,7 +1546,6 @@ mod imp {
                 self.skipped_disposable.clear();
             }
             self.last_submitted = Some((header.gop_id, header.frame_id));
-            self.telemetry.record_submitted(header);
             true
         }
     }
@@ -1572,10 +1637,10 @@ mod imp {
                             }
                         };
 
-                        let Some((header, payload)) = item else {
+                        let Some((header, payload, received_ns)) = item else {
                             break;
                         };
-                        if !worker.feed_one(header, &payload, cfg) {
+                        if !worker.feed_one(header, &payload, cfg, received_ns) {
                             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                             guard.close();
                             break;
@@ -1626,9 +1691,14 @@ mod imp {
                 return SubmitOutcome::DroppedAwaitingKeyframe;
             }
 
+            let received_ns = if header.is_keyframe() {
+                now_monotonic_ns()
+            } else {
+                0
+            };
             let (lock, cvar) = &*self.queue;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let res = q.push_frame(header, payload);
+            let res = q.push_frame(header, payload, received_ns);
             match res {
                 QueuePushOutcome::Enqueued => {
                     cvar.notify_one();
@@ -1699,6 +1769,7 @@ pub use imp::{NdkCallbacks, NdkVideoDecoder};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
     use vela_protocol::{
         VIDEO_FLAG_CHROMA_444, VIDEO_FLAG_DISPOSABLE, VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_TEN_BIT,
     };
@@ -1861,7 +1932,7 @@ mod tests {
         for fid in 1..=MAX_FEEDER_QUEUE_FRAMES as u32 {
             let flags = if fid == 2 { VIDEO_FLAG_DISPOSABLE } else { 0 };
             assert_eq!(
-                q.push_frame(make(1, fid, flags), Bytes::from_static(b"f")),
+                q.push_frame(make(1, fid, flags), Bytes::from_static(b"f"), 1),
                 QueuePushOutcome::Enqueued
             );
         }
@@ -1869,13 +1940,17 @@ mod tests {
 
         // Pushing a disposable frame when full drops cleanly without IDR request
         assert_eq!(
-            q.push_frame(make(1, 9, VIDEO_FLAG_DISPOSABLE), Bytes::from_static(b"d")),
+            q.push_frame(
+                make(1, 9, VIDEO_FLAG_DISPOSABLE),
+                Bytes::from_static(b"d"),
+                1
+            ),
             QueuePushOutcome::DroppedDisposable
         );
 
         // Pushing a reference frame when full evicts queued disposable frame #2 instead of failing!
         assert_eq!(
-            q.push_frame(make(1, 10, 0), Bytes::from_static(b"ref")),
+            q.push_frame(make(1, 10, 0), Bytes::from_static(b"ref"), 1),
             QueuePushOutcome::Enqueued
         );
         let mut skipped = BTreeSet::new();
@@ -1898,11 +1973,15 @@ mod tests {
 
         // Fresh IDR from GOP 2 flushes obsolete GOP 1 frames immediately
         assert_eq!(
-            q.push_frame(make(2, 11, VIDEO_FLAG_KEYFRAME), Bytes::from_static(b"idr")),
+            q.push_frame(
+                make(2, 11, VIDEO_FLAG_KEYFRAME),
+                Bytes::from_static(b"idr"),
+                1
+            ),
             QueuePushOutcome::Enqueued
         );
         assert_eq!(q.len(), 1);
-        let (first, _) = q.pop_next().unwrap();
+        let (first, _, _) = q.pop_next().unwrap();
         assert_eq!((first.gop_id, first.frame_id), (2, 11));
     }
 
@@ -1921,7 +2000,7 @@ mod tests {
         assert!(!faults.on_fault());
 
         let tel = NdkTelemetry::default();
-        tel.record_submitted(VideoFrameHeader {
+        let header = VideoFrameHeader {
             gop_id: 4,
             frame_id: 99,
             pts_us: 0,
@@ -1929,13 +2008,33 @@ mod tests {
             height: 1752,
             codec: VideoCodec::Hevc,
             flags: VIDEO_FLAG_KEYFRAME,
-        });
-        assert!(!tel.snapshot().first_frame_rendered);
-        assert!(tel.record_output_rendered());
-        assert!(!tel.record_output_rendered());
+        };
+        let a = tel.register_input(header, 100);
+        let late_a = tel.register_input(
+            VideoFrameHeader {
+                flags: 0,
+                frame_id: 100,
+                pts_us: 10,
+                ..header
+            },
+            0,
+        );
+        let b = tel.register_input(
+            VideoFrameHeader {
+                gop_id: 5,
+                ..header
+            },
+            200,
+        );
+        assert_ne!(a, b);
+        assert_eq!(tel.snapshot(), NdkTelemetrySnapshot::default());
+        assert!(!tel.record_output_rendered(999));
+        assert!(tel.record_output_rendered(a as i64));
+        assert!(!tel.record_output_rendered(a as i64));
         let snap = tel.snapshot();
         assert!(snap.first_frame_rendered);
-        assert_eq!(snap.decoded_frames, 2);
+        assert_eq!(snap.decoded_frames, 1);
+        assert_eq!(snap.gop_start_ns, 100);
         assert_eq!(
             (
                 snap.latest_gop_id,
@@ -1945,6 +2044,15 @@ mod tests {
             ),
             (4, 99, 2800, 1752)
         );
+        // A delayed P-frame still belongs to A even after a new keyframe is queued.
+        assert!(!tel.record_output_rendered(late_a as i64));
+        assert_eq!(tel.snapshot().gop_start_ns, 100);
+        assert!(!tel.record_output_rendered(b as i64));
+        assert_eq!(tel.snapshot().decoded_frames, 3);
+        assert_eq!(tel.snapshot().latest_gop_id, 5);
+        assert_eq!(tel.snapshot().gop_start_ns, 200);
+        tel.reset_for_attach();
+        assert_eq!(tel.snapshot(), NdkTelemetrySnapshot::default());
     }
 
     struct SurfaceTracker {
@@ -2074,7 +2182,7 @@ mod tests {
             }
             let (lock, cvar) = &*self.queue;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            match q.push_frame(header, payload) {
+            match q.push_frame(header, payload, 1) {
                 QueuePushOutcome::Enqueued => {
                     cvar.notify_one();
                     SubmitOutcome::Submitted
@@ -2629,15 +2737,19 @@ mod tests {
                 1, // P-frame succeeds on 3rd attempt
             ]);
             let (mut worker, _q, tel, kf_reqs) = make_worker(ctrl.clone());
-            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-bytes", cfg));
+            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-bytes", cfg, 1));
             assert_eq!(ctrl.dequeue_calls.load(Ordering::SeqCst), 4);
             assert_eq!(ctrl.queue_calls.load(Ordering::SeqCst), 1);
             assert_eq!(kf_reqs.load(Ordering::SeqCst), 0);
             assert_eq!(worker.faults.count(), 0);
             assert!(!tel.snapshot().fallback_triggered);
-            assert_eq!(tel.snapshot().latest_gop_id, 1);
+            assert_eq!(
+                tel.snapshot().latest_gop_id,
+                0,
+                "queued IDR is not an output"
+            );
 
-            assert!(worker.feed_one(make_hdr(1, 1, 0), b"p1-bytes", cfg));
+            assert!(worker.feed_one(make_hdr(1, 1, 0), b"p1-bytes", cfg, 1));
             assert_eq!(ctrl.dequeue_calls.load(Ordering::SeqCst), 7);
             assert_eq!(ctrl.queue_calls.load(Ordering::SeqCst), 2);
             assert_eq!(kf_reqs.load(Ordering::SeqCst), 0);
@@ -2658,10 +2770,11 @@ mod tests {
                     q_hook.0.lock().unwrap().push_frame(
                         make_hdr(2, 0, VIDEO_FLAG_KEYFRAME),
                         Bytes::from_static(b"newer-idr"),
+                        2,
                     );
                 }
             }));
-            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"old-idr", cfg));
+            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"old-idr", cfg, 1));
             assert_eq!(
                 ctrl.dequeue_calls.load(Ordering::SeqCst),
                 2,
@@ -2680,12 +2793,12 @@ mod tests {
                 .unwrap()
                 .extend([-10_000, -10_000]);
             let (mut worker, _q, tel, kf_reqs) = make_worker(ctrl.clone());
-            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-1", cfg));
+            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-1", cfg, 1));
             assert_eq!(worker.faults.count(), 1);
             assert!(!tel.snapshot().fallback_triggered);
             assert_eq!(kf_reqs.load(Ordering::SeqCst), 1);
 
-            assert!(!worker.feed_one(make_hdr(2, 0, VIDEO_FLAG_KEYFRAME), b"idr-2", cfg));
+            assert!(!worker.feed_one(make_hdr(2, 0, VIDEO_FLAG_KEYFRAME), b"idr-2", cfg, 1));
             assert_eq!(worker.faults.count(), 2);
             assert!(tel.snapshot().fallback_triggered);
         }
@@ -2695,10 +2808,10 @@ mod tests {
             let ctrl = Arc::new(MockHalController::default());
             ctrl.return_null_buffer.store(true, Ordering::Release);
             let (mut worker, _q, tel, _kf) = make_worker(ctrl.clone());
-            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-1", cfg));
+            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-1", cfg, 1));
             assert_eq!(worker.faults.count(), 1);
             assert_eq!(ctrl.empty_release_calls.load(Ordering::SeqCst), 1);
-            assert!(!worker.feed_one(make_hdr(2, 0, VIDEO_FLAG_KEYFRAME), b"idr-2", cfg));
+            assert!(!worker.feed_one(make_hdr(2, 0, VIDEO_FLAG_KEYFRAME), b"idr-2", cfg, 1));
             assert_eq!(worker.faults.count(), 2);
             assert_eq!(ctrl.empty_release_calls.load(Ordering::SeqCst), 2);
             assert!(tel.snapshot().fallback_triggered);
@@ -2709,9 +2822,19 @@ mod tests {
             let ctrl = Arc::new(MockHalController::default());
             ctrl.reported_cap.store(4, Ordering::Release);
             let (mut worker, _q, tel, _kf) = make_worker(ctrl.clone());
-            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"oversized-idr", cfg));
+            assert!(worker.feed_one(
+                make_hdr(1, 0, VIDEO_FLAG_KEYFRAME),
+                b"oversized-idr",
+                cfg,
+                1
+            ));
             assert_eq!(worker.faults.count(), 1);
-            assert!(!worker.feed_one(make_hdr(2, 0, VIDEO_FLAG_KEYFRAME), b"oversized-idr", cfg));
+            assert!(!worker.feed_one(
+                make_hdr(2, 0, VIDEO_FLAG_KEYFRAME),
+                b"oversized-idr",
+                cfg,
+                1
+            ));
             assert_eq!(worker.faults.count(), 2);
             assert!(tel.snapshot().fallback_triggered);
         }
@@ -2724,9 +2847,9 @@ mod tests {
                 .unwrap()
                 .extend([-10_000, -10_000]);
             let (mut worker, _q, tel, _kf) = make_worker(ctrl.clone());
-            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-1", cfg));
+            assert!(worker.feed_one(make_hdr(1, 0, VIDEO_FLAG_KEYFRAME), b"idr-1", cfg, 1));
             assert_eq!(worker.faults.count(), 1);
-            assert!(!worker.feed_one(make_hdr(2, 0, VIDEO_FLAG_KEYFRAME), b"idr-2", cfg));
+            assert!(!worker.feed_one(make_hdr(2, 0, VIDEO_FLAG_KEYFRAME), b"idr-2", cfg, 1));
             assert_eq!(worker.faults.count(), 2);
             assert!(tel.snapshot().fallback_triggered);
         }
