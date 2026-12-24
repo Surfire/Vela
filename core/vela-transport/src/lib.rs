@@ -171,6 +171,23 @@ pub type FileTransferAuthorizer = Arc<dyn Fn(u64, u64) -> bool + Send + Sync>;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Keep cleanup with the open file, including while a blocking task owns it.
+/// Field order closes the handle before deleting an abandoned part on Windows.
+struct IncomingPart {
+    file: std::fs::File,
+    path: StagedPath,
+}
+
+struct StagedPath(PathBuf);
+
+impl Drop for StagedPath {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     let is_symlink = meta.file_type().is_symlink();
     #[cfg(windows)]
@@ -280,6 +297,29 @@ pub enum TransportError {
     Closed,
     #[error("closed by peer: {0} (code 0)")]
     PeerShutdown(String),
+}
+
+/// Classifies authentication failures after a dial race or control read has
+/// flattened transport errors to text. Addresses and peer IDs may contain 401.
+pub fn is_auth_rejection(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower
+        .split_ascii_whitespace()
+        .any(|word| word.trim_matches(['(', ')', ':', ',', ';']) == "401")
+        || [
+            "unauthorized",
+            "unauthenticated",
+            "fingerprint mismatch",
+            "invalid peer certificate",
+            "pairing_token",
+            "pairing token",
+            "client_upgrade_required",
+            "auth_timeout",
+            "auth_read_failed",
+            "peer_id_mismatch",
+        ]
+        .iter()
+        .any(|term| lower.contains(term))
 }
 
 fn close_p2p_endpoint(p2p_ep: &iroh::Endpoint, runtime: Option<&tokio::runtime::Handle>) {
@@ -993,23 +1033,39 @@ fn create_client_udp_socket(
     Ok((sock.into(), false))
 }
 
-/// Creates a client UDP socket capable of dialing `target`, preferring dual-stack `[::]:0`
-/// (`IPV6_V6ONLY = false`) for seamless IPv4 <-> IPv6 QUIC migration and falling back to a pure
-/// IPv6 socket when `target` is IPv6 and the OS refuses `IPV6_V6ONLY = false`.
+/// Selects the UDP socket and the matching QUIC dial address. Prefer dual-stack
+/// for IPv4/IPv6 migration, falling back to the target family when unavailable.
 fn create_client_udp_socket_for_target(
     target: SocketAddr,
-) -> std::io::Result<(std::net::UdpSocket, bool)> {
+) -> std::io::Result<(std::net::UdpSocket, SocketAddr)> {
+    // Darwin can assign [::]:0 a port already bound by 127.0.0.1. The IPv4
+    // listener then gets the QUIC replies instead of the dual-stack client.
+    #[cfg(target_vendor = "apple")]
+    if let SocketAddr::V4(v4) = normalize_mapped_v4(target)
+        && v4.ip().is_loopback()
+    {
+        let (sock, _) = create_client_udp_socket(false)?;
+        return Ok((sock, SocketAddr::V4(v4)));
+    }
+
     if let Ok((sock, true)) = create_client_udp_socket(true) {
-        return Ok((sock, true));
+        let dial_addr = match target {
+            SocketAddr::V4(v4) => {
+                SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+            }
+            SocketAddr::V6(_) => target,
+        };
+        return Ok((sock, dial_addr));
     }
     if target.is_ipv6() {
         let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
         let bind_v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
         sock.bind(&bind_v6.into())?;
         tune_udp_socket_buffers(&sock);
-        return Ok((sock.into(), false));
+        return Ok((sock.into(), target));
     }
-    create_client_udp_socket(false)
+    let (sock, _) = create_client_udp_socket(false)?;
+    Ok((sock, target))
 }
 
 pub(crate) const QUIC_INITIAL_RTT: Duration = Duration::from_millis(50);
@@ -3009,10 +3065,7 @@ async fn connect_single_with_identity(
     explicit_identity: Option<&ClientIdentity>,
     timeout: Duration,
 ) -> Result<(VelaSession, SocketAddr, String), TransportError> {
-    // Bind a dual-stack `[::]:0` socket (`IPV6_V6ONLY = false`) with transparent IPv4 / pure-IPv6
-    // fallback so one QUIC endpoint can dial IPv4 or IPv6 literals (`[240e:...]:47890`) and
-    // migrate cleanly across IPv4 Wi-Fi and IPv6 5G cellular.
-    let (udp_sock, is_dual_stack_v6) = create_client_udp_socket_for_target(addr)?;
+    let (udp_sock, dial_addr) = create_client_udp_socket_for_target(addr)?;
     let mut endpoint = Endpoint::new(
         EndpointConfig::default(),
         None,
@@ -3029,12 +3082,6 @@ async fn connect_single_with_identity(
     ));
     endpoint.set_default_client_config(client_config);
 
-    let dial_addr = match (is_dual_stack_v6, addr) {
-        (true, SocketAddr::V4(v4)) => {
-            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
-        }
-        _ => addr,
-    };
     let connecting = endpoint.connect(dial_addr, "vela.local")?;
     let conn = tokio::time::timeout(timeout, connecting)
         .await
@@ -5561,7 +5608,10 @@ impl VelaSession {
                                 "refusing to write to symlink or reparse point",
                             ));
                         }
-                        return Ok::<_, std::io::Error>((f, candidate));
+                        return Ok::<_, std::io::Error>(IncomingPart {
+                            file: f,
+                            path: StagedPath(candidate),
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(e),
@@ -5573,8 +5623,8 @@ impl VelaSession {
             ))
         })
         .await;
-        let (mut file, temp_path) = match create_res {
-            Ok(Ok(pair)) => pair,
+        let mut part = match create_res {
+            Ok(Ok(part)) => part,
             Ok(Err(io_err)) => {
                 let _ = send.write_all(&[0x00]).await;
                 send.finish();
@@ -5600,8 +5650,6 @@ impl VelaSession {
             let n = match recv.read(&mut buf[..want]).await {
                 Ok(Some(n)) if n > 0 => n,
                 Ok(_) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
                     send.finish();
                     return Err(TransportError::FileTransfer(format!(
@@ -5610,8 +5658,6 @@ impl VelaSession {
                     )));
                 }
                 Err(e) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(&temp_path);
                     return Err(TransportError::FileTransfer(format!(
                         "file stream read error: {e}"
                     )));
@@ -5619,24 +5665,22 @@ impl VelaSession {
             };
             hasher.update(&buf[..n]);
             let write_res = tokio::task::spawn_blocking(move || {
-                file.write_all(&buf[..n])?;
-                Ok::<_, std::io::Error>((file, buf))
+                part.file.write_all(&buf[..n])?;
+                Ok::<_, std::io::Error>((part, buf))
             })
             .await;
             match write_res {
-                Ok(Ok((f, b))) => {
-                    file = f;
+                Ok(Ok((p, b))) => {
+                    part = p;
                     buf = b;
                     received += n as u64;
                 }
                 Ok(Err(io_err)) => {
-                    let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
                     send.finish();
                     return Err(TransportError::Io(io_err));
                 }
                 Err(join_err) => {
-                    let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
                     send.finish();
                     return Err(TransportError::FileTransfer(format!(
@@ -5651,8 +5695,6 @@ impl VelaSession {
         match recv.read(&mut extra).await {
             Ok(None) => {}
             Ok(Some(_)) => {
-                drop(file);
-                let _ = std::fs::remove_file(&temp_path);
                 let _ = send.write_all(&[0x00]).await;
                 send.finish();
                 return Err(TransportError::FileTransfer(
@@ -5660,17 +5702,19 @@ impl VelaSession {
                 ));
             }
             Err(e) => {
-                drop(file);
-                let _ = std::fs::remove_file(&temp_path);
                 return Err(TransportError::FileTransfer(format!(
                     "file stream EOF check error: {e}"
                 )));
             }
         }
 
-        tokio::task::spawn_blocking(move || file.flush())
-            .await
-            .map_err(|e| TransportError::FileTransfer(format!("file flush task failed: {e}")))??;
+        let mut temp_path = tokio::task::spawn_blocking(move || {
+            part.file.flush()?;
+            drop(part.file);
+            Ok::<_, std::io::Error>(part.path)
+        })
+        .await
+        .map_err(|e| TransportError::FileTransfer(format!("file flush task failed: {e}")))??;
 
         send.write_all(&[FILE_STREAM_ACK_OK]).await?;
         send.finish();
@@ -5681,7 +5725,8 @@ impl VelaSession {
         let digest: [u8; 32] = hasher.finalize().into();
         Ok((
             header.transfer_id,
-            temp_path,
+            // Transfer ownership only after the staging ACK was written.
+            std::mem::take(&mut temp_path.0),
             received,
             format_fingerprint_hex(&digest),
         ))
@@ -7840,6 +7885,82 @@ mod tests {
         assert!(!is_newer_dgram_seq(1, Some(2)));
         assert!(is_newer_dgram_seq(0, Some(u32::MAX)));
         assert!(!is_newer_dgram_seq(u32::MAX, Some(0)));
+    }
+
+    #[tokio::test]
+    async fn file_receiver_cancellation_removes_incomplete_part() {
+        check_interrupted_receive(true).await;
+    }
+
+    #[tokio::test]
+    async fn file_receiver_failed_ack_removes_complete_part() {
+        check_interrupted_receive(false).await;
+    }
+
+    async fn check_interrupted_receive(cancel: bool) {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let dst = std::env::temp_dir().join(format!(
+            "vela_part_cancel_{}_{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dst).unwrap();
+        let dest = dst.clone();
+        let receiver = tokio::spawn(async move {
+            let session = server.accept().await.unwrap();
+            session.recv_control().await.unwrap();
+            session.accept_file_stream(&dest).await
+        });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        let (mut send, mut ack) = client.conn.open_bi().await.unwrap();
+        if !cancel {
+            // Refuse only the response stream. The full file still arrives and is flushed.
+            ack.stop(1);
+        }
+        let mut head = BytesMut::new();
+        FileStreamHeader {
+            transfer_id: 7,
+            size_bytes: 2,
+        }
+        .encode(&mut head);
+        head.extend_from_slice(b"x");
+        send.write_all(&head).await.unwrap();
+
+        // Hold back the last byte until the first one has reached the staging file.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if std::fs::read_dir(&dst)
+                    .unwrap()
+                    .flatten()
+                    .any(|p| std::fs::read(p.path()).unwrap() == b"x")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if cancel {
+            receiver.abort();
+            assert!(receiver.await.unwrap_err().is_cancelled());
+        } else {
+            send.write_all(b"y").await.unwrap();
+            send.finish();
+            let failure = receiver.await.unwrap().unwrap_err();
+            assert!(matches!(failure, TransportError::Write(_)), "{failure}");
+        }
+        let remaining = std::fs::read_dir(&dst).unwrap().count();
+        std::fs::remove_dir_all(dst).unwrap();
+        assert_eq!(remaining, 0, "interrupted transfer left a staging file");
     }
 
     #[tokio::test]
@@ -11881,6 +12002,74 @@ mod tests {
 
         client.close();
         srv_sess.close();
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn ipv4_loopback_client_owns_reply_port_across_rebind() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), addr.port()));
+
+        for target in [addr, mapped] {
+            let ((client, connected), peer) = tokio::join!(
+                async {
+                    let (client, connected, _) =
+                        connect_race(&[target], Some(&fp), Duration::from_secs(3))
+                            .await
+                            .unwrap();
+                    client
+                        .send_control(&ControlMessage::Ping { ts_us: 1 })
+                        .await
+                        .unwrap();
+                    (client, connected)
+                },
+                tokio::time::timeout(Duration::from_secs(5), server.accept())
+            );
+            assert_eq!(connected, target);
+            let peer = peer.unwrap().unwrap();
+            let QuicConn::Direct {
+                client_endpoint: Some(endpoint),
+                ..
+            } = &client.conn
+            else {
+                panic!("expected a direct QUIC client");
+            };
+            let original_port = endpoint.local_addr().unwrap().port();
+            for ts_us in [1, 2] {
+                let ping = ControlMessage::Ping { ts_us };
+                if ts_us == 2 {
+                    client.rebind_network().await.unwrap();
+                    assert_ne!(endpoint.local_addr().unwrap().port(), original_port);
+                    client.send_control(&ping).await.unwrap();
+                }
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), peer.recv_control())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    ping
+                );
+                let local = endpoint.local_addr().unwrap();
+                assert!(
+                    local.is_ipv4(),
+                    "{target} must reserve its IPv4 reply port, got {local}"
+                );
+                assert_eq!(peer.remote_address().port(), local.port());
+                peer.send_control(&ping).await.unwrap();
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    ping
+                );
+            }
+            client.close();
+            peer.close();
+        }
+        server.close();
     }
 
     #[tokio::test]

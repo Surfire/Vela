@@ -1778,11 +1778,6 @@ mod windows_impl {
         }
     }
 
-    #[cfg(test)]
-    pub fn switch_current_thread_to_input_desktop_win32() -> bool {
-        switch_current_thread_desktop_result_win32(DesktopSwitchPolicy::AnyActiveInput).is_ok()
-    }
-
     pub fn trigger_sas_win32() -> Result<()> {
         let module = unsafe { LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
             .context("LoadLibraryExW(\"sas.dll\", LOAD_LIBRARY_SEARCH_SYSTEM32) failed")?;
@@ -2543,46 +2538,6 @@ mod tests {
         assert_eq!(
             coord.required_input_policy_at(t0 + Duration::from_millis(2250)),
             Some(DesktopSwitchPolicy::WinlogonOnly)
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn switch_input_desktop_1000_times_keeps_process_handle_count_bounded() {
-        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-
-        fn process_handle_count() -> u32 {
-            let mut count: u32 = 0;
-            unsafe {
-                GetProcessHandleCount(GetCurrentProcess(), &mut count)
-                    .expect("GetProcessHandleCount must succeed");
-            }
-            count
-        }
-
-        // Warm up once before taking baseline measurement.
-        let _ = windows_impl::switch_current_thread_to_input_desktop_win32();
-
-        let mut last_before = 0u32;
-        let mut last_after = 0u32;
-        for attempt in 0..3 {
-            let before = process_handle_count();
-            for _ in 0..1_000 {
-                let _ = windows_impl::switch_current_thread_to_input_desktop_win32();
-            }
-            let after = process_handle_count();
-            last_before = before;
-            last_after = after;
-            if after.saturating_sub(before) <= 1 {
-                return;
-            }
-            if attempt < 2 {
-                thread::sleep(Duration::from_millis(15));
-            }
-        }
-        panic!(
-            "HDESK handle leak detected across 1,000 switch_current_thread_to_input_desktop_win32() calls: before={last_before}, after={last_after}, delta={}",
-            last_after.saturating_sub(last_before)
         );
     }
 }

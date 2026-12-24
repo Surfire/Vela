@@ -570,7 +570,11 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(decoder.continuityGapCount, 1)
         XCTAssertEqual(decoder.decodeErrorCount, 0)
 
-        // Recovery on GOP 2 IDR (index 6) + subsequent P-frame (index 7) -> immediate clean decode!
+        // Also start a new receiver with no reference pictures from the first GOP.
+        let freshDecoder = VelaHardwareVideoDecoder()
+        let recovery = collector.frames[6].annexB
+        let types = VelaAnnexBParser.nalUnitRanges(in: recovery).map { (recovery[$0.lowerBound] >> 1) & 0x3f }
+        print("[hevc-recovery] Forced keyframe NAL types \(types)")
         for idx in 6..<8 {
             let f = collector.frames[idx]
             let frame = VelaDecodedVideoFrame(
@@ -583,6 +587,11 @@ final class VelaDesktopClientTests: XCTestCase {
                 flags: f.isKey ? 0x01 : 0x00,
                 annexB: f.annexB
             )
+            if case .decoded = freshDecoder.decode(frame) {
+                // A new receiver can also start at this point.
+            } else {
+                XCTFail("Cannot start decoding from forced keyframe, frame \(idx), NAL types \(types)")
+            }
             if case .decoded = decoder.decode(frame) {
                 // Cleanly recovered!
             } else {
@@ -2679,6 +2688,16 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(upgraded?.desiredRefreshHzUpdate, 120)
     }
 
+    func testDisconnectClassifierSeparatesEndpointPortFromAuthStatus() {
+        let timeout = "all candidate endpoints failed: 127.0.0.1:54010: TLS error: QUIC handshake timed out"
+        XCTAssertFalse(VelaViewerSessionPool.isTerminalDisconnect(timeout))
+        XCTAssertTrue(VelaViewerSessionPool.formatDisconnectMessage(reason: timeout, wasConnected: false).contains(timeout))
+        for reason in ["error 401", "401 unauthorized", "closed by peer: revoked (code 401)"] {
+            XCTAssertTrue(VelaViewerSessionPool.isTerminalDisconnect(reason), reason)
+            XCTAssertTrue(VelaViewerSessionPool.formatDisconnectMessage(reason: reason, wasConnected: false).contains("被主机拒绝"), reason)
+        }
+    }
+
     func testUnlockHandoffTimeoutIsBoundToWindowsConnectionAndRequest() {
         let timeout = "control closed: QUIC read error: connection lost (timed out)"
         for desktop: VelaDesktopStateKind in [.locked, .preLogon] {
@@ -2690,8 +2709,15 @@ final class VelaDesktopClientTests: XCTestCase {
             slot.rejectUnlock(requestId: 8)
             XCTAssertTrue(slot.shouldReconnectAfterDisconnect(timeout, now: 22))
             XCTAssertTrue(slot.shouldReconnectAfterDisconnect("connection reset by peer", now: 30))
-            for reason in ["unauthorized", "401 pairing rejected", "cancelled", "locally closed"] {
-                XCTAssertFalse(slot.shouldReconnectAfterDisconnect(reason, now: 22))
+            for reason in [
+                "unauthorized", "401 pairing rejected", "cancelled", "locally closed",
+                "control closed: closed by peer: session handoff (code 503)",
+                "control closed: closed by peer: maintenance (code 503)",
+                "control closed: QUIC read error: connection lost (closed by peer: session handoff failed (code 0))",
+                "control closed: unexpected server shutdown (code 0)"
+            ] {
+                XCTAssertFalse(slot.shouldReconnectAfterDisconnect(reason, now: 22), reason)
+                XCTAssertFalse(VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(reason: reason, wasConnected: true), reason)
             }
             XCTAssertFalse(slot.shouldReconnectAfterDisconnect(timeout, now: 32.1))
             slot.rejectUnlock(requestId: 9)
@@ -2818,5 +2844,48 @@ final class VelaDesktopClientTests: XCTestCase {
                 currentAttempt: total
             )
         )
+    }
+
+    func testClientBridgeDecodesFileReceivedEventAndRejectsFileOpsWhenDisconnected() {
+        final class EventCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var received: [(UInt64, String, UInt64, String)] = []
+            func append(_ item: (UInt64, String, UInt64, String)) {
+                lock.withLock { received.append(item) }
+            }
+            func snapshot() -> [(UInt64, String, UInt64, String)] {
+                lock.withLock { received }
+            }
+        }
+        let collector = EventCollector()
+        let bridge = VelaClientBridge { ev in
+            if case let .fileReceived(transferId, path, sizeBytes, sha256Hex) = ev {
+                collector.append((transferId, path, sizeBytes, sha256Hex))
+            }
+        }
+
+        // Disconnected bridge must fail closed for all file-transfer methods.
+        XCTAssertFalse(bridge.setFileDownloadDir("/tmp"))
+        XCTAssertFalse(bridge.authorizeFileTransfer(transferId: 1, maxSizeBytes: 1024))
+        XCTAssertFalse(bridge.sendFile(transferId: 1, filePath: "/tmp/example.bin"))
+
+        // Dispatch a valid VELA_CLIENT_EVENT_FILE_RECEIVED payload and verify typed decoding.
+        let payload = Data(
+            #"{"transfer_id":77,"path":"/tmp/vela_file_77.tmp","size_bytes":4096,"sha256_hex":"deadbeef"}"#.utf8
+        )
+        bridge.testDispatchRawEvent(kind: UInt32(VELA_CLIENT_EVENT_FILE_RECEIVED), data: payload)
+
+        // Malformed payload (missing path) must be ignored cleanly.
+        bridge.testDispatchRawEvent(
+            kind: UInt32(VELA_CLIENT_EVENT_FILE_RECEIVED),
+            data: Data(#"{"transfer_id":78,"size_bytes":10}"#.utf8)
+        )
+
+        let items = collector.snapshot()
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items[0].0, 77)
+        XCTAssertEqual(items[0].1, "/tmp/vela_file_77.tmp")
+        XCTAssertEqual(items[0].2, 4096)
+        XCTAssertEqual(items[0].3, "deadbeef")
     }
 }

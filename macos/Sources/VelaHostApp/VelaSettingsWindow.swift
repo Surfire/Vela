@@ -398,16 +398,24 @@ private struct VelaGeneralSettingsTab: View {
 
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.tr("settings.updates.auto_install.title"))
+                            Text(updateStore.isAdHocBuild
+                                ? L10n.tr("settings.updates.manual.title")
+                                : L10n.tr("settings.updates.auto_install.title")
+                            )
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text(L10n.tr("settings.updates.auto_install.desc"))
+                            Text(updateStore.isAdHocBuild
+                                ? L10n.tr("settings.updates.manual.desc")
+                                : L10n.tr("settings.updates.auto_install.desc")
+                            )
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.inkSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 8)
-                        VelaSwitch(isOn: $updateStore.autoInstallEnabled)
+                        if !updateStore.isAdHocBuild {
+                            VelaSwitch(isOn: $updateStore.autoInstallEnabled)
+                        }
                     }
 
                     VelaHairline()

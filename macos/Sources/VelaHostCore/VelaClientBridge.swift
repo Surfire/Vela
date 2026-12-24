@@ -183,6 +183,7 @@ public enum VelaClientEvent: Sendable {
     case audioFrame(VelaDecodedAudioFrame)
     case cursorUpdate(Data)
     case binaryAsset(Data)
+    case fileReceived(transferId: UInt64, path: String, sizeBytes: UInt64, sha256Hex: String)
 }
 
 /// Clean, zero-AppKit Swift 6 client wrapper over `core/vela-ffi`'s HandleTable-backed Desktop/iPadOS
@@ -415,6 +416,28 @@ public final class VelaClientBridge: @unchecked Sendable {
         }
     }
 
+    /// Configures the local staging directory where incoming client-mode file streams are written.
+    @discardableResult
+    public func setFileDownloadDir(_ directoryPath: String) -> Bool {
+        guard !directoryPath.isEmpty, let h = handleLock.withLock({ handle }) else { return false }
+        return directoryPath.withCString { vela_client_set_file_download_dir(h, $0) }
+    }
+
+    /// Explicitly authorizes an incoming `FileOffer` transfer ID and maximum byte limit
+    /// before the remote peer opens its QUIC `BIDI_STREAM_FILE_TRANSFER` stream.
+    @discardableResult
+    public func authorizeFileTransfer(transferId: UInt64, maxSizeBytes: UInt64) -> Bool {
+        guard let h = handleLock.withLock({ handle }) else { return false }
+        return vela_client_authorize_file_transfer(h, transferId, maxSizeBytes)
+    }
+
+    /// Streams a local file to the connected remote Host over QUIC `BIDI_STREAM_FILE_TRANSFER` (`0x04`).
+    @discardableResult
+    public func sendFile(transferId: UInt64, filePath: String) -> Bool {
+        guard !filePath.isEmpty, let h = handleLock.withLock({ handle }) else { return false }
+        return filePath.withCString { vela_client_send_file(h, transferId, $0) }
+    }
+
     /// Rebinds the underlying UDP socket / notifies `iroh` on Wi-Fi <-> Ethernet / 5G roaming.
     @discardableResult
     public func rebindNetwork() -> Bool {
@@ -454,6 +477,21 @@ public final class VelaClientBridge: @unchecked Sendable {
 
         case UInt32(VELA_CLIENT_EVENT_BINARY_ASSET):
             return .binaryAsset(data)
+
+        case UInt32(VELA_CLIENT_EVENT_FILE_RECEIVED):
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let transferId = (obj["transfer_id"] as? NSNumber)?.uint64Value,
+                  let path = obj["path"] as? String,
+                  !path.isEmpty
+            else { return nil }
+            let sizeBytes = (obj["size_bytes"] as? NSNumber)?.uint64Value ?? 0
+            let sha256Hex = (obj["sha256_hex"] as? String) ?? ""
+            return .fileReceived(
+                transferId: transferId,
+                path: path,
+                sizeBytes: sizeBytes,
+                sha256Hex: sha256Hex
+            )
 
         default:
             return nil

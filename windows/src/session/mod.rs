@@ -1508,11 +1508,6 @@ impl ActiveVideoHandles {
         }
     }
 
-    fn matches_request(&self, req: &VideoSessionRequest) -> bool {
-        self.started.is_some()
-            && self.active_sig.as_ref() == Some(&ActiveCaptureSignature::from_request(req))
-    }
-
     async fn stop(&mut self) {
         self.active_sig = None;
         if let Ok(mut guard) = self.shared_ctrl.lock() {
@@ -1539,23 +1534,25 @@ impl ActiveVideoHandles {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn restart(
         &mut self,
-        session: &Arc<VelaSession>,
-        platform: &Arc<dyn HostPlatform>,
+        ctx: &VideoRestartContext<'_>,
         req: VideoSessionRequest,
         display_scale: u8,
         color_profile: CaptureColorProfile,
-        telemetry: Option<Arc<SessionTelemetry>>,
-        latest_abr: Arc<Mutex<AbrAction>>,
-        target_event_tx: Option<mpsc::UnboundedSender<CaptureTargetEvent>>,
+        policy: RestartPolicy,
     ) {
+        let sig = ActiveCaptureSignature::from_request(&req);
+        if matches!(policy, RestartPolicy::IfChanged)
+            && self.started.is_some()
+            && self.active_sig.as_ref() == Some(&sig)
+        {
+            return;
+        }
         self.stop().await;
         self.set_display_scale(display_scale);
         let (base_gop, base_frame) =
             unpack_video_ids(self.latest_video_ids.load(Ordering::Acquire));
-        let sig = ActiveCaptureSignature::from_request(&req);
         let mut last_sent_dims = (req.width, req.height);
         let (color_primaries_v, color_transfer_v) =
             display_color_metadata_for_profile(color_profile);
@@ -1577,12 +1574,15 @@ impl ActiveVideoHandles {
             is_wan,
             req.target_device_name
         );
-        if let Some(started) =
-            platform.start_video_session_with_events(req, v_tx, Some(s_tx), target_event_tx)
-        {
+        if let Some(started) = ctx.platform.start_video_session_with_events(
+            req,
+            v_tx,
+            Some(s_tx),
+            Some(ctx.capture_target_tx.clone()),
+        ) {
             started.control.set_is_wan(is_wan);
             {
-                let sess_pacer = Arc::clone(session);
+                let sess_pacer = Arc::clone(ctx.session);
                 started
                     .control
                     .set_pacer_queue_delay_provider(Arc::new(move || {
@@ -1595,8 +1595,10 @@ impl ActiveVideoHandles {
             if let Ok(mut guard) = self.shared_ctrl.lock() {
                 *guard = Some(Arc::clone(&started.control));
             }
-            let sess_v = Arc::clone(session);
-            let plat_v = Arc::clone(platform);
+            let telemetry = ctx.telemetry.clone();
+            let latest_abr = Arc::clone(ctx.latest_abr);
+            let sess_v = Arc::clone(ctx.session);
+            let plat_v = Arc::clone(ctx.platform);
             let ctrl_v = Arc::clone(&started.control);
             let ids_v = Arc::clone(&self.latest_video_ids);
             let paused_v = Arc::clone(&self.video_paused_flag);
@@ -1746,7 +1748,7 @@ impl ActiveVideoHandles {
                 }
             }));
 
-            let sess_s = Arc::clone(session);
+            let sess_s = Arc::clone(ctx.session);
             let paused_s = Arc::clone(&self.video_paused_flag);
             let coord_s = Arc::clone(&self.desktop_coordinator);
             self.still_pump = Some(tokio::spawn(async move {
@@ -1777,6 +1779,29 @@ impl ActiveVideoHandles {
     fn control(&self) -> Option<&Arc<CaptureControl>> {
         self.started.as_ref().map(|v| &v.control)
     }
+}
+
+struct VideoRestartContext<'a> {
+    session: &'a Arc<VelaSession>,
+    platform: &'a Arc<dyn HostPlatform>,
+    telemetry: &'a Option<Arc<SessionTelemetry>>,
+    latest_abr: &'a Arc<Mutex<AbrAction>>,
+    capture_target_tx: &'a mpsc::UnboundedSender<CaptureTargetEvent>,
+}
+
+enum RestartPolicy {
+    /// Explicit reconfiguration and recovery must produce a fresh capture even at the same size.
+    Always,
+    /// Capability and quality resync may keep the running capture when its signature matches.
+    IfChanged,
+}
+
+fn clamped_latest_abr_bitrate_kbps(latest_abr: &Mutex<AbrAction>) -> u32 {
+    latest_abr
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .target_bitrate_kbps
+        .max(2_000)
 }
 
 /// Runs the QUIC accept loop for `server`, serving one active Android client session at a time.
@@ -1982,7 +2007,8 @@ async fn handle_session_with_options(
         1920, 1080,
     )));
     let (res_change_tx, mut res_change_rx) = mpsc::channel::<(u16, u16, &'static str)>(4);
-    let pending_offers = PendingFileOfferRegistry::new();
+    let pending_offers =
+        PendingFileOfferRegistry::for_host_peer(host_auth.clone(), session.peer_auth_id());
     let sent_icon_bundles = Arc::new(Mutex::new(HashSet::<String>::new()));
     let session_start = Instant::now();
     let session_lease_gen = platform.begin_vdd_lease_generation();
@@ -2554,6 +2580,13 @@ async fn handle_session_with_options(
 
     let (capture_target_tx, mut capture_target_rx) =
         mpsc::unbounded_channel::<CaptureTargetEvent>();
+    let video_restart_ctx = VideoRestartContext {
+        session: &session,
+        platform: &platform,
+        telemetry: &telemetry,
+        latest_abr: &latest_abr,
+        capture_target_tx: &capture_target_tx,
+    };
     let rtc_caps_task = {
         let sess_rtc = Arc::clone(&session);
         tokio::spawn(async move {
@@ -2682,14 +2715,11 @@ async fn handle_session_with_options(
                                 };
                                 video_handles
                                     .restart(
-                                        &session,
-                                        &platform,
+                                        &video_restart_ctx,
                                         req,
                                         current_enc_scale,
                                         profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
+                                        RestartPolicy::Always,
                                     )
                                     .await;
                                 status_tx.send_modify(|s| {
@@ -3009,16 +3039,11 @@ async fn handle_session_with_options(
                                     }
                                     if !video_paused {
                                         let abr_max_fps = session.abr_caps().1;
-                                        let target_kbps = latest_abr
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .target_bitrate_kbps
-                                            .max(2_000);
                                         let req = VideoSessionRequest {
                                             width: current_enc_width,
                                             height: current_enc_height,
                                             fps: abr_max_fps,
-                                            bitrate_kbps: target_kbps,
+                                            bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                             codec: current_codec,
                                             hide_cursor: client_cursor_enabled,
                                             color_mode: effective_color,
@@ -3026,14 +3051,11 @@ async fn handle_session_with_options(
                                         };
                                         video_handles
                                             .restart(
-                                                &session,
-                                                &platform,
+                                                &video_restart_ctx,
                                                 req,
                                                 current_enc_scale,
                                                 profile,
-                                                telemetry.clone(),
-                                                Arc::clone(&latest_abr),
-                                                Some(capture_target_tx.clone()),
+                                                RestartPolicy::Always,
                                             )
                                             .await;
                                     }
@@ -3336,7 +3358,11 @@ async fn handle_session_with_options(
                     live_tier.as_str(),
                     denial
                 );
-                if matches!(msg, ControlMessage::UnlockSessionRequest { .. }) {
+                if let ControlMessage::FileOffer { transfer_id, .. } = msg {
+                    session.send_control(&ControlMessage::FileResponse {
+                        transfer_id, accepted: false, reason: denial.into(),
+                    }).await?;
+                } else if matches!(msg, ControlMessage::UnlockSessionRequest { .. }) {
                     session
                         .send_control(&ControlMessage::UnlockSessionResponse {
                             request_id: req_id,
@@ -3838,14 +3864,11 @@ async fn handle_session_with_options(
                         };
                         video_handles
                             .restart(
-                                &session,
-                                &platform,
+                                &video_restart_ctx,
                                 req,
                                 resolved_scale,
                                 resolved_profile,
-                                telemetry.clone(),
-                                Arc::clone(&latest_abr),
-                                Some(capture_target_tx.clone()),
+                                RestartPolicy::Always,
                             )
                             .await;
                     }
@@ -3971,35 +3994,25 @@ async fn handle_session_with_options(
                             })
                             .await?;
                         if !video_paused {
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
                             let req = VideoSessionRequest {
                                 width: current_enc_width,
                                 height: current_enc_height,
                                 fps: effective_fps,
-                                bitrate_kbps: target_kbps,
+                                bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                 codec: current_codec,
                                 hide_cursor: client_cursor_enabled,
                                 color_mode: new_effective_color,
                                 target_device_name: active_device_name.clone(),
                             };
-                            if !video_handles.matches_request(&req) {
-                                video_handles
-                                    .restart(
-                                        &session,
-                                        &platform,
-                                        req,
-                                        current_enc_scale,
-                                        new_profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
-                                    )
-                                    .await;
-                            }
+                            video_handles
+                                .restart(
+                                    &video_restart_ctx,
+                                    req,
+                                    current_enc_scale,
+                                    new_profile,
+                                    RestartPolicy::IfChanged,
+                                )
+                                .await;
                         } else {
                             video_handles.stop().await;
                         }
@@ -4271,11 +4284,7 @@ async fn handle_session_with_options(
                         }
 
                         if !video_paused {
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
+                            let target_kbps = clamped_latest_abr_bitrate_kbps(&latest_abr);
                             let eff_color = effective_video_color_mode(
                                 current_color_mode,
                                 client_supports_hevc_10bit,
@@ -4299,14 +4308,11 @@ async fn handle_session_with_options(
                             };
                             video_handles
                                 .restart(
-                                    &session,
-                                    &platform,
+                                    &video_restart_ctx,
                                     req,
                                     current_enc_scale,
                                     profile,
-                                    telemetry.clone(),
-                                    Arc::clone(&latest_abr),
-                                    Some(capture_target_tx.clone()),
+                                    RestartPolicy::Always,
                                 )
                                 .await;
                         }
@@ -4368,35 +4374,25 @@ async fn handle_session_with_options(
                             })
                             .await?;
                         if !video_paused {
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
                             let req = VideoSessionRequest {
                                 width: current_enc_width,
                                 height: current_enc_height,
                                 fps: abr_max_fps,
-                                bitrate_kbps: target_kbps,
+                                bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                 codec: current_codec,
                                 hide_cursor: client_cursor_enabled,
                                 color_mode: effective_color,
                                 target_device_name: active_device_name.clone(),
                             };
-                            if !video_handles.matches_request(&req) {
-                                video_handles
-                                    .restart(
-                                        &session,
-                                        &platform,
-                                        req,
-                                        current_enc_scale,
-                                        profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
-                                    )
-                                    .await;
-                            }
+                            video_handles
+                                .restart(
+                                    &video_restart_ctx,
+                                    req,
+                                    current_enc_scale,
+                                    profile,
+                                    RestartPolicy::IfChanged,
+                                )
+                                .await;
                         } else {
                             video_handles.stop().await;
                         }
@@ -5187,16 +5183,11 @@ async fn handle_session_with_options(
                             if !video_paused {
                                 if geom_changed || video_handles.control().is_none() {
                                     let abr_max_fps = session.abr_caps().1;
-                                    let target_kbps = latest_abr
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .target_bitrate_kbps
-                                        .max(2_000);
                                     let req = VideoSessionRequest {
                                         width: enc_w,
                                         height: enc_h,
                                         fps: abr_max_fps,
-                                        bitrate_kbps: target_kbps,
+                                        bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                         codec: current_codec,
                                         hide_cursor: client_cursor_enabled,
                                         color_mode: effective_color,
@@ -5204,14 +5195,11 @@ async fn handle_session_with_options(
                                     };
                                     video_handles
                                         .restart(
-                                            &session,
-                                            &platform,
+                                            &video_restart_ctx,
                                             req,
                                             resolved_scale,
                                             profile,
-                                            telemetry.clone(),
-                                            Arc::clone(&latest_abr),
-                                            Some(capture_target_tx.clone()),
+                                            RestartPolicy::Always,
                                         )
                                         .await;
                                 } else if let Some(ctrl) = video_handles.control() {
@@ -5355,16 +5343,11 @@ async fn handle_session_with_options(
 
                         if has_completed_hello && !video_paused {
                             let abr_max_fps = session.abr_caps().1;
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
                             let req = VideoSessionRequest {
                                 width: enc_w,
                                 height: enc_h,
                                 fps: abr_max_fps,
-                                bitrate_kbps: target_kbps,
+                                bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                 codec: current_codec,
                                 hide_cursor: client_cursor_enabled,
                                 color_mode: effective_color,
@@ -5372,14 +5355,11 @@ async fn handle_session_with_options(
                             };
                             video_handles
                                 .restart(
-                                    &session,
-                                    &platform,
+                                    &video_restart_ctx,
                                     req,
                                     resolved_scale,
                                     profile,
-                                    telemetry.clone(),
-                                    Arc::clone(&latest_abr),
-                                    Some(capture_target_tx.clone()),
+                                    RestartPolicy::Always,
                                 )
                                 .await;
                         }
@@ -5626,16 +5606,11 @@ async fn handle_session_with_options(
 
                     if !video_paused {
                         let abr_max_fps = session.abr_caps().1;
-                        let target_kbps = latest_abr
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .target_bitrate_kbps
-                            .max(2_000);
                         let req = VideoSessionRequest {
                             width: current_enc_width,
                             height: current_enc_height,
                             fps: abr_max_fps,
-                            bitrate_kbps: target_kbps,
+                            bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                             codec: current_codec,
                             hide_cursor: client_cursor_enabled,
                             color_mode: effective_color,
@@ -5643,14 +5618,11 @@ async fn handle_session_with_options(
                         };
                         video_handles
                             .restart(
-                                &session,
-                                &platform,
+                                &video_restart_ctx,
                                 req,
                                 current_enc_scale,
                                 profile,
-                                telemetry.clone(),
-                                Arc::clone(&latest_abr),
-                                Some(capture_target_tx.clone()),
+                                RestartPolicy::Always,
                             )
                             .await;
                     }
@@ -5740,14 +5712,11 @@ async fn handle_session_with_options(
                                     };
                                     video_handles
                                         .restart(
-                                            &session,
-                                            &platform,
+                                            &video_restart_ctx,
                                             req,
                                             current_enc_scale,
                                             profile,
-                                            telemetry.clone(),
-                                            Arc::clone(&latest_abr),
-                                            Some(capture_target_tx.clone()),
+                                            RestartPolicy::Always,
                                         )
                                         .await;
                                 }
@@ -5781,33 +5750,18 @@ async fn handle_session_with_options(
                             .await?;
                         continue;
                     }
-                    let registered = pending_offers.register(
+                    let response = pending_offers.response_for_offer(
                         transfer_id,
                         PendingFileOffer {
                             filename: safe_name,
                             size_bytes,
                             expected_sha256: sha256_hex.trim().to_ascii_lowercase(),
                         },
+                        &platform.downloads_dir(),
                     );
-                    if !registered {
-                        session
-                            .send_control(&ControlMessage::FileResponse {
-                                transfer_id,
-                                accepted: false,
-                                reason: "too many pending file transfers".to_string(),
-                            })
-                            .await?;
-                        continue;
-                    }
-                    session
-                        .send_control(&ControlMessage::FileResponse {
-                            transfer_id,
-                            accepted: true,
-                            reason: String::new(),
-                        })
-                        .await?;
+                    session.send_control(&response).await?;
                 }
-                ControlMessage::FileResponse { transfer_id, .. } => {
+                ControlMessage::FileProgress { transfer_id, error, .. } if !error.is_empty() => {
                     pending_offers.remove(transfer_id);
                 }
                 ControlMessage::Ping { ts_us } => {
@@ -7153,6 +7107,27 @@ mod tests {
                 ..
             }
         ));
+        // A second offer must not replace a previously accepted file.
+        client
+            .send_control(&ControlMessage::FileOffer {
+                transfer_id: 1,
+                filename: "other.txt".into(),
+                size_bytes: 11,
+                sha256_hex: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                client.recv_control().await.unwrap(),
+                ControlMessage::FileResponse {
+                    transfer_id: 1,
+                    accepted: false,
+                    ..
+                }
+            ),
+            "duplicate offer must not replace the accepted metadata"
+        );
         client.send_file_stream(1, &f1).await.unwrap();
         assert!(matches!(
             client.recv_control().await.unwrap(),
@@ -7230,6 +7205,64 @@ mod tests {
             b"version-two-longer"
         );
         assert!(!dl_dir.join("bad.txt").exists());
+
+        // The directory can disappear between consent and the start of a stream.
+        let offer = |transfer_id| ControlMessage::FileOffer {
+            transfer_id,
+            filename: "recovered.txt".into(),
+            size_bytes: 11,
+            sha256_hex: sha256_hex_bytes(b"version-one"),
+        };
+        client.send_control(&offer(5)).await.unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileResponse { accepted: true, .. }
+        ));
+        let offline = dl_dir.with_extension("offline");
+        std::fs::rename(&dl_dir, &offline).unwrap();
+        std::fs::write(&dl_dir, b"blocked").unwrap();
+        let result = client
+            .send_file_stream(5, &offline.join("src/notes.txt"))
+            .await;
+        std::fs::remove_file(&dl_dir).unwrap();
+        std::fs::rename(&offline, &dl_dir).unwrap();
+        assert!(result.is_err());
+        client.send_control(&offer(6)).await.unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileResponse { accepted: true, .. }
+        ));
+        tokio::time::timeout(Duration::from_secs(3), client.send_file_stream(6, &f1))
+            .await
+            .expect("receiver must survive an IO error")
+            .unwrap();
+        assert!(
+            matches!(client.recv_control().await.unwrap(), ControlMessage::FileProgress { transfer_id: 6, done: true, ref error, .. } if error.is_empty())
+        );
+
+        std::fs::remove_dir_all(&dl_dir).unwrap();
+        std::fs::write(&dl_dir, b"not a downloads directory").unwrap();
+        client
+            .send_control(&ControlMessage::FileOffer {
+                transfer_id: 4,
+                filename: "blocked.txt".into(),
+                size_bytes: 11,
+                sha256_hex: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                client.recv_control().await.unwrap(),
+                ControlMessage::FileResponse {
+                    transfer_id: 4,
+                    accepted: false,
+                    ..
+                }
+            ),
+            "an unusable destination cannot accept an upload"
+        );
+        std::fs::remove_file(&dl_dir).unwrap();
 
         client
             .send_control(&ControlMessage::Disconnect)
@@ -11366,7 +11399,9 @@ mod tests {
         let fp = server.fingerprint_hex();
         let token = server.pairing_token();
 
-        let platform = Arc::new(MockPlatform::new());
+        let mut platform = MockPlatform::new();
+        platform.downloads = cert_dir.join("downloads");
+        let platform = Arc::new(platform);
         let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
         let srv_bg = Arc::clone(&server);
         let plat_bg = Arc::clone(&platform);
@@ -11524,8 +11559,49 @@ mod tests {
         };
         assert!(act_ok);
 
+        let upload = cert_dir.join("upload.txt");
+        std::fs::write(&upload, b"secret").unwrap();
+        let offer = |transfer_id| ControlMessage::FileOffer {
+            transfer_id,
+            filename: "upload.txt".into(),
+            size_bytes: 6,
+            sha256_hex: sha256_hex_bytes(b"secret"),
+        };
+        client.send_control(&offer(71)).await.unwrap();
+        loop {
+            if let ControlMessage::FileResponse {
+                transfer_id: 71,
+                accepted,
+                ..
+            } = tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                assert!(accepted);
+                break;
+            }
+        }
+
         // 4. Live-downgrade peer permission tier to ObserveOnly -> AxActionRequest MUST return TIER_DENIED.
         let enrolled_peer_id = format!("tls:{}", client_id.fingerprint_hex());
+        // A stream that already reached staging must still be denied at final commit.
+        let staged_offers = PendingFileOfferRegistry::for_host_peer(
+            Some(server.auth().clone()),
+            Some(&enrolled_peer_id),
+        );
+        let part = cert_dir.join("staged.part");
+        std::fs::write(&part, b"secret").unwrap();
+        let digest = sha256_hex_bytes(b"secret");
+        assert!(staged_offers.register(
+            73,
+            PendingFileOffer {
+                filename: "revoked.txt".into(),
+                size_bytes: 6,
+                expected_sha256: digest.clone()
+            }
+        ));
+        assert!(staged_offers.is_authorized(73, 6));
         server
             .auth()
             .set_permission_tier(
@@ -11558,6 +11634,45 @@ mod tests {
             }
         };
         assert_eq!(denied_code, "TIER_DENIED");
+
+        assert!(
+            client.send_file_stream(71, &upload).await.is_err(),
+            "downgrade must revoke pending offers"
+        );
+        let receipt = file_transfer::finalize_received_file_progress(
+            73,
+            &part,
+            6,
+            &digest,
+            &cert_dir,
+            &staged_offers,
+        );
+        assert!(
+            matches!(receipt, ControlMessage::FileProgress { transfer_id:73, done: true, ref error, .. } if !error.is_empty())
+        );
+        assert!(!part.exists() && !cert_dir.join("revoked.txt").exists());
+        client.send_control(&offer(72)).await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ControlMessage::FileResponse {
+                    transfer_id: 72,
+                    accepted: false,
+                    reason,
+                } => {
+                    assert!(!reason.is_empty());
+                    break;
+                }
+                ControlMessage::AgentError { request_id: 0, .. } => {
+                    panic!("file refusal requires transfer ID")
+                }
+                _ => {}
+            }
+        }
+        assert!(!cert_dir.join("downloads/upload.txt").exists());
 
         // SnapshotRequest remains allowed under ObserveOnly.
         client
@@ -11977,7 +12092,7 @@ mod tests {
             .await
             .expect("post-switch IDR timeout")
             .expect("post-switch IDR");
-        match post_switch_media {
+        let switched_gop = match post_switch_media {
             ReceivedMedia::Video { header, .. } => {
                 assert!(
                     header.is_keyframe(),
@@ -11990,9 +12105,41 @@ mod tests {
                     first_gop
                 );
                 assert_eq!((header.width, header.height), (2560, 1440));
+                header.gop_id
             }
             other => panic!("expected post-switch video IDR, got {other:?}"),
-        }
+        };
+
+        // Explicitly selecting the same monitor still tears down the old capture. The
+        // real session must deliver another fresh IDR even though its geometry is unchanged.
+        let previous = platform.video_control.lock().unwrap().clone().unwrap();
+        let starts = platform.video_requests.lock().unwrap().len();
+        client
+            .send_control(&ControlMessage::DisplayTargetControl {
+                target: "primary".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                width: 2560,
+                height: 1440,
+                ..
+            }
+        ));
+        assert!(
+            matches!(client.recv_control().await.unwrap(), ControlMessage::HostDisplaysUpdate { active_display_id, .. } if active_display_id == "primary")
+        );
+        let repeated = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("same-target IDR")
+            .unwrap();
+        assert!(
+            matches!(repeated, ReceivedMedia::Video {header, ..} if header.is_keyframe() && header.gop_id > switched_gop)
+        );
+        assert!(previous.is_stopped());
+        assert_eq!(platform.video_requests.lock().unwrap().len(), starts + 1);
 
         // 2. Switch back to `virtual`, then simulate capture discovering a renumbered VDD
         //    (`\\.\DISPLAY3`) followed by total VDD disappearance falling back to `\\.\DISPLAY1`:
@@ -13716,6 +13863,134 @@ mod tests {
         srv_task.await.unwrap();
         assert!(platform.release_all_keys_count.load(Ordering::SeqCst) >= 1);
         assert!(platform.emergency_stop_stops.load(Ordering::SeqCst) >= 1);
+        server.close();
+    }
+
+    #[test]
+    fn clamped_latest_abr_bitrate_kbps_clamps_floor_and_recovers_poisoned_lock() {
+        let low = Mutex::new(AbrAction {
+            target_bitrate_kbps: 750,
+            target_fps: 60,
+        });
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&low), 2_000);
+
+        let high = Mutex::new(AbrAction {
+            target_bitrate_kbps: 14_500,
+            target_fps: 120,
+        });
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&high), 14_500);
+
+        let poisoned = Arc::new(Mutex::new(AbrAction {
+            target_bitrate_kbps: 1_200,
+            target_fps: 60,
+        }));
+        let poisoned_clone = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_clone.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(poisoned.is_poisoned());
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&poisoned), 2_000);
+    }
+
+    #[tokio::test]
+    async fn capture_resync_keeps_live_bitrate_changes_but_explicit_restart_replaces_the_worker() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let token = server.active_pairing_token();
+
+        let srv = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move { Arc::new(srv.accept().await.unwrap()) });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "RestartHelperTest".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: token,
+                client_id: Some("restart-helper-test".into()),
+            })
+            .await
+            .unwrap();
+        let session = accept_task.await.unwrap();
+
+        let mock_platform = Arc::new(MockPlatform::new());
+        let platform: Arc<dyn HostPlatform> = mock_platform.clone();
+        let telemetry: Option<Arc<SessionTelemetry>> = None;
+        let latest_abr = Arc::new(Mutex::new(AbrAction {
+            target_bitrate_kbps: 12_000,
+            target_fps: 60,
+        }));
+        let (capture_target_tx, _capture_target_rx) =
+            mpsc::unbounded_channel::<CaptureTargetEvent>();
+        let (keyframe_unfrozen_tx, _keyframe_unfrozen_rx) = mpsc::channel::<u64>(4);
+
+        let initial_lock = platform.probe_lock_state();
+        let mut video_handles = ActiveVideoHandles::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(DesktopCoordinator::new(
+                1,
+                &initial_lock,
+                DesktopCapabilities::from_system_privilege(initial_lock.service_unlock_available),
+            )),
+            keyframe_unfrozen_tx,
+            Arc::new(Mutex::new((0, false, false))),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let ctx = VideoRestartContext {
+            session: &session,
+            platform: &platform,
+            telemetry: &telemetry,
+            latest_abr: &latest_abr,
+            capture_target_tx: &capture_target_tx,
+        };
+
+        let request = |fps| VideoSessionRequest {
+            width: 1920,
+            height: 1080,
+            fps,
+            bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
+            codec: VideoCodec::Hevc,
+            hide_cursor: true,
+            color_mode: VideoColorMode::Sdr8Bit420,
+            target_device_name: Some(r"\\.\DISPLAY1".to_string()),
+        };
+        let profile = CaptureColorProfile::Sdr8Bit420Bt709;
+        video_handles
+            .restart(&ctx, request(60), 2, profile, RestartPolicy::IfChanged)
+            .await;
+        let original = Arc::clone(video_handles.control().unwrap());
+
+        // ABR changes the live bitrate without replacing the capture worker.
+        latest_abr.lock().unwrap().target_bitrate_kbps = 9_000;
+        original.set_target_bitrate_kbps(9_000);
+        video_handles
+            .restart(&ctx, request(60), 2, profile, RestartPolicy::IfChanged)
+            .await;
+        assert!(Arc::ptr_eq(&original, video_handles.control().unwrap()));
+        assert!(!original.is_stopped());
+
+        video_handles
+            .restart(&ctx, request(60), 2, profile, RestartPolicy::Always)
+            .await;
+        assert!(original.is_stopped());
+        let replacement = Arc::clone(video_handles.control().unwrap());
+        video_handles
+            .restart(&ctx, request(120), 2, profile, RestartPolicy::IfChanged)
+            .await;
+        assert!(replacement.is_stopped());
+        assert_eq!(mock_platform.video_requests.lock().unwrap().len(), 3);
+        assert_eq!(video_handles.control().unwrap().target_fps(), 120);
+
+        video_handles.stop().await;
         server.close();
     }
 }

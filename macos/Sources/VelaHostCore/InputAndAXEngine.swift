@@ -381,6 +381,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private var rejectedMouseButtons: Set<VelaMouseButton> = []
     private var semanticHandledButtons: Set<VelaMouseButton> = []
     private var pressedKeycodes: Set<UInt16> = []
+    // Also covers one-shot shortcuts after their key-up removed the last pressed key.
+    private var syntheticKeyboardUsed = false
     private var suppressedOneShotDockKeycodes: Set<UInt16> = []
     private var focusBorrowSnapshot: FocusBorrowSnapshot?
     private var lastClickUptime: TimeInterval = 0
@@ -695,9 +697,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
         stateLock.withLock { Self.modifierFlags(forPressedKeycodes: pressedKeycodes) }
     }
 
-    private func postSyntheticKeyEvent(_ ev: CGEvent, targetPid: pid_t = 0) {
+    private func postSyntheticKeyEvent(_ ev: CGEvent, targetPid: pid_t = 0, resetting: Bool = false) {
         let (cgInterceptor, summaryInterceptor) = stateLock.withLock {
-            (syntheticCGEventInterceptorForTest, syntheticEventInterceptorForTest)
+            if !resetting { syntheticKeyboardUsed = true }
+            return (syntheticCGEventInterceptorForTest, syntheticEventInterceptorForTest)
         }
         if let cgInterceptor {
             cgInterceptor(CapturedCGEvent(event: ev))
@@ -723,7 +726,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Emits a `.flagsChanged` event carrying the exact active synthetic modifier flags so
     /// WindowServer, `syntheticEventSource`, and Electron/Chromium apps never retain stale
     /// `Control`/`Command`/`Option`/`Shift` flags after modified shortcuts or disconnect.
-    private func postModifierFlagsSync(keycode: UInt16 = 0, flags: CGEventFlags, targetPid: pid_t = 0) {
+    private func postModifierFlagsSync(
+        keycode: UInt16 = 0, flags: CGEventFlags, targetPid: pid_t = 0, resetting: Bool = false
+    ) {
         guard let ev = CGEvent(
             keyboardEventSource: currentSyntheticEventSource(),
             virtualKey: CGKeyCode(keycode),
@@ -733,7 +738,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
         ev.type = .flagsChanged
         ev.flags = flags
-        postSyntheticKeyEvent(ev, targetPid: targetPid)
+        postSyntheticKeyEvent(ev, targetPid: targetPid, resetting: resetting)
     }
 
     private func postSyntheticMouseEvent(_ ev: CGEvent, button: CGMouseButton) {
@@ -811,8 +816,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
         isScrollGestureActive = false
         isScrollInMomentum = false
         let prevSource = syntheticEventSource
-        syntheticEventSource = CGEventSource(stateID: .privateState)
-        _syntheticEventSourceGeneration &+= 1
+        let resetKeyboard = syntheticKeyboardUsed || !prevKeycodes.isEmpty
+        syntheticKeyboardUsed = false
+        if resetKeyboard || !prevButtons.isEmpty || wasStylusDown || wasStylusBarrel || wasInProximity {
+            syntheticEventSource = CGEventSource(stateID: .privateState)
+            _syntheticEventSourceGeneration &+= 1
+        }
         stateLock.unlock()
 
         // Release held keyboard keys with empty flags: non-modifiers strictly before modifiers.
@@ -822,14 +831,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
             for code in nonModifiers + modifiers {
                 if let ev = CGEvent(keyboardEventSource: prevSource, virtualKey: CGKeyCode(code), keyDown: false) {
                     ev.flags = []
-                    postSyntheticKeyEvent(ev)
+                    postSyntheticKeyEvent(ev, resetting: true)
                 }
             }
         }
-        // Unconditionally flush empty `.flagsChanged` even when `prevKeycodes` was empty so any
-        // one-shot modified shortcut (e.g. Ctrl+Up / Cmd+V) never leaves stale modifiers across
-        // disconnect/reconnect.
-        postModifierFlagsSync(keycode: 0, flags: [])
+        // Always flush after keyboard use, including completed shortcuts. An idle stop
+        // must not send an unrelated global modifier event through WindowServer.
+        if resetKeyboard {
+            postModifierFlagsSync(keycode: 0, flags: [], resetting: true)
+        }
 
         // Release every concurrently held mouse button cleanly with empty modifier flags.
         for prev in [VelaMouseButton.left, .right, .middle] where prevButtons.contains(prev) {
@@ -2338,7 +2348,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     private func postUnicodeCGEvents(_ text: String, targetPid: pid_t = 0) -> Bool {
         let chunks = Self.chunkUTF16CodeUnits(text, maxUnits: 20)
-        let source = currentSyntheticEventSource()
+        let source = stateLock.withLock {
+            syntheticKeyboardUsed = true
+            return syntheticEventSource
+        }
         for chunk in chunks {
             var sliceDown = chunk
             var sliceUp = chunk

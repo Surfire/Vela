@@ -623,6 +623,11 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
         )
     }
 
+    private static func isAuthRejection(_ lower: String) -> Bool {
+        lower.range(of: #"(?:^|[\s(])401(?:$|[\s),:;])"#, options: .regularExpression) != nil ||
+            ["unauthorized", "rejected", "pairing", "auth_"].contains(where: lower.contains)
+    }
+
     /// Formats a clear user-facing disconnect or pre-HelloAck rejection message.
     public static func formatDisconnectMessage(
         reason: String,
@@ -638,12 +643,7 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             if lower.contains("client_upgrade_required") {
                 return "连接\(hostPrefix)被拒绝：主机要求升级 Vela 客户端版本"
             }
-            if lower.contains("401")
-                || lower.contains("unauthorized")
-                || lower.contains("pairing")
-                || lower.contains("auth_")
-                || lower.contains("rejected")
-            {
+            if isAuthRejection(lower) {
                 return "连接\(hostPrefix)被主机拒绝：配对码无效、已过期或尚未授权，请重新复制最新配对码"
             }
             if trimmed.isEmpty {
@@ -662,21 +662,38 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
     /// for seamless Windows Winlogon <-> User session handoff and in-place host restarts.
     public static let autoReconnectDelaysSec: [Double] = [0.20, 0.40, 0.80, 1.50, 2.50, 4.00]
 
-    public static func isTerminalDisconnect(_ reason: String) -> Bool {
-        let lower = reason.lowercased()
-        return ["unauthorized", "401", "rejected", "pairing", "auth_", "fingerprint", "certificate",
-                "cancel", "locally closed", "closed locally", "client shutdown", "upgrade_required"]
-            .contains(where: lower.contains)
+    private static let handoffMessages = ["session handoff", "session handoff to winlogon", "session_handoff", "server shutdown"]
+
+    private static func isCleanHandoff(_ lower: String) -> Bool {
+        // Match the full peer reason after removing known FFI and QUIC wrappers.
+        var detail = lower[...]
+        let control = "control closed: "
+        let readError = "quic read error: connection lost ("
+        let peer = "closed by peer: "
+        let success = " (code 0)"
+        if detail.hasPrefix(control) { detail.removeFirst(control.count) }
+        if detail.hasPrefix(readError), detail.hasSuffix(")") {
+            detail.removeFirst(readError.count)
+            detail.removeLast()
+        }
+        if detail.hasPrefix(peer) { detail.removeFirst(peer.count) }
+        if detail.hasSuffix(success) { detail.removeLast(success.count) }
+        return handoffMessages.contains(String(detail))
     }
 
-    /// Returns `true` ONLY when an already-connected session was cleanly closed by the peer host
-    /// during a session handoff or clean server shutdown (such as Windows `VelaHostService` handing
-    /// off between lock-screen WTS Session 2 and logged-in desktop Session 1, or an in-place restart).
-    public static func shouldAutoReconnectOnDisconnect(reason: String, wasConnected: Bool) -> Bool {
-        guard wasConnected, !isTerminalDisconnect(reason) else { return false }
+    public static func isTerminalDisconnect(_ reason: String) -> Bool {
         let lower = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower.contains("server shutdown")
-            || lower.contains("session handoff")
+        if isCleanHandoff(lower) { return false }
+        return isAuthRejection(lower) ||
+            (lower.contains("(code ") && !lower.contains("(code 0)")) ||
+            ["fingerprint", "certificate", "cancel", "locally closed", "closed locally", "client shutdown",
+             "upgrade_required", "peer disconnected", "peer closed connection ("].contains(where: lower.contains) ||
+            handoffMessages.contains(where: lower.contains)
+    }
+
+    /// Only a connected slot and an explicit clean handoff qualify for a fast reconnect.
+    public static func shouldAutoReconnectOnDisconnect(reason: String, wasConnected: Bool) -> Bool {
+        wasConnected && isCleanHandoff(reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
     /// Bounded retry delays (seconds, ~55s total) for silently re-announcing attached gamepads

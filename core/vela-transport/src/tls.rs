@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -911,6 +911,16 @@ pub enum PairingTokenStatus {
     Disabled,
 }
 
+/// A downgrade invalidates previously accepted uploads, even if control is later restored.
+#[derive(Clone)]
+pub struct FileUploadPermit(Arc<AtomicBool>);
+
+impl FileUploadPermit {
+    pub fn is_valid(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 struct HostAuthInner {
     enforced: bool,
     pairing_state: PairingTokenState,
@@ -918,9 +928,26 @@ struct HostAuthInner {
     clock: MonotonicClock,
     token_generator: TokenGenerator,
     store: AuthorizedClientsStore,
+    uploads: BTreeMap<String, std::sync::Weak<AtomicBool>>,
 }
 
 impl HostAuthInner {
+    fn invalidate_disallowed_uploads(&mut self) {
+        self.uploads.retain(|id, weak| {
+            let Some(permit) = weak.upgrade() else {
+                return false;
+            };
+            if matches!(
+                self.store.find_permission_tier(id, None),
+                None | Some(ClientPermissionTier::ObserveOnly)
+            ) {
+                permit.store(false, Ordering::Release);
+                return false;
+            }
+            true
+        });
+    }
+
     fn active_token_checked(&mut self) -> Option<String> {
         let now = (self.clock)();
         match &self.pairing_state {
@@ -1007,6 +1034,7 @@ impl HostAuthManager {
                 clock,
                 token_generator,
                 store,
+                uploads: BTreeMap::new(),
             }),
         })
     }
@@ -1218,11 +1246,29 @@ impl HostAuthManager {
         peer_id: &str,
         tier: ClientPermissionTier,
     ) -> Result<bool, TransportError> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .store
-            .set_permission_tier(peer_id, tier)
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let updated = inner.store.set_permission_tier(peer_id, tier)?;
+        if updated && tier == ClientPermissionTier::ObserveOnly {
+            inner.invalidate_disallowed_uploads();
+        }
+        Ok(updated)
+    }
+
+    pub fn file_upload_permit(&self, peer_id: &str) -> Option<FileUploadPermit> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let tier = inner.store.find_permission_tier(peer_id, None);
+        if tier == Some(ClientPermissionTier::ObserveOnly) || (inner.enforced && tier.is_none()) {
+            return None;
+        }
+        if let Some(active) = inner.uploads.get(peer_id).and_then(|weak| weak.upgrade()) {
+            return Some(FileUploadPermit(active));
+        }
+        inner.uploads.retain(|_, weak| weak.strong_count() != 0);
+        let permit = Arc::new(AtomicBool::new(true));
+        inner
+            .uploads
+            .insert(peer_id.into(), Arc::downgrade(&permit));
+        Some(FileUploadPermit(permit))
     }
 
     pub fn authorized_peer_count(&self) -> usize {
@@ -1234,11 +1280,12 @@ impl HostAuthManager {
     }
 
     pub fn revoke_peer(&self, peer_id: &str) -> Result<bool, TransportError> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .store
-            .revoke(peer_id)
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let revoked = inner.store.revoke(peer_id)?;
+        if revoked {
+            inner.invalidate_disallowed_uploads();
+        }
+        Ok(revoked)
     }
 
     /// Emergency credential reset: removes every enrolled client certificate (disk-first) AND
@@ -1248,6 +1295,7 @@ impl HostAuthManager {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = (guard.clock)();
         let removed = guard.store.revoke_all()?;
+        guard.invalidate_disallowed_uploads();
         guard.pairing_state = PairingTokenState::Disabled;
         let next = (guard.token_generator)()?;
         guard.pairing_state = if guard.ttl.is_zero() {

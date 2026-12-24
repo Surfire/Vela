@@ -30,6 +30,7 @@ class BackgroundResumeProbeTracker(
     private val probeTimeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS
 ) {
     private var nextProbeId: Long = 0L
+    private var expectedPongTimestampUs: Long = 0L
 
     var backgroundedAtMs: Long? = null
         private set
@@ -60,7 +61,8 @@ class BackgroundResumeProbeTracker(
         nowMs: Long,
         isConnected: Boolean,
         lastPongAtMs: Long,
-        slotGeneration: Long
+        slotGeneration: Long,
+        probePingTimestampUs: Long
     ): ResumeProbeDecision {
         val bgAt = backgroundedAtMs
         backgroundedAtMs = null
@@ -86,6 +88,7 @@ class BackgroundResumeProbeTracker(
             probeInFlight = true
             probeSentAtMs = nowMs
             probeGeneration = slotGeneration
+            expectedPongTimestampUs = probePingTimestampUs
             return ResumeProbeDecision.ProbeNow(
                 probeId = probeId,
                 timeoutMs = probeTimeoutMs
@@ -99,8 +102,12 @@ class BackgroundResumeProbeTracker(
     }
 
     @Synchronized
-    fun onPongReceived(@Suppress("UNUSED_PARAMETER") nowMs: Long) {
+    fun onPongReceived(echoedPingTimestampUs: Long): Boolean {
+        if (!probeInFlight || echoedPingTimestampUs <= 0L || echoedPingTimestampUs != expectedPongTimestampUs) {
+            return false
+        }
         probeInFlight = false
+        return true
     }
 
     @Synchronized

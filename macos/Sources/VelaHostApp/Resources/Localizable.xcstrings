@@ -2694,13 +2694,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Community ad-hoc build opens GitHub Releases on update; run scripts/setup-local-signing.sh to enable in-place updates that preserve permissions."
+            "value": "Currently using ad-hoc signing. Run scripts/setup-local-signing.sh to bind a local certificate for future in-place updates. Changing signatures for the first time may require re-granting permissions."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "当前为社区 Ad-hoc 构建，发现更新将打开 GitHub Releases；运行 scripts/setup-local-signing.sh 绑定本机证书后可原位更新并保留系统权限。"
+            "value": "当前使用临时签名。可运行 scripts/setup-local-signing.sh 绑定本机证书，后续可原位更新。首次更换签名可能需要重新授权。"
           }
         }
       }
@@ -2728,13 +2728,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bound to local signing certificate (%@); in-place updates automatically re-sign and preserve Accessibility & Screen Recording permissions."
+            "value": "Bound to local signing certificate (%@); in-place updates re-sign with the same certificate."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已绑定本机签名证书（%@），原位更新将自动重签并保留辅助功能与录屏权限。"
+            "value": "已绑定本机签名证书（%@），原位更新会用同一证书重新签名。"
           }
         }
       }
@@ -2745,13 +2745,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Signed release build supports in-place updates while preserving system permissions."
+            "value": "Currently using release signing. In-place updates verify the new version's signing identity."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已签名发布构建支持原位更新并保留系统权限。"
+            "value": "当前使用发布签名。原位更新时会验证新版本的签名身份。"
           }
         }
       }
@@ -2796,13 +2796,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Updates in place after 1 minute idle with no active session while preserving permissions."
+            "value": "Automatically installs in-place updates after 1 minute idle with no active remote session."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "无远程连接且本机空闲 1 分钟后自动原位更新并保留权限"
+            "value": "无远程连接且本机空闲 1 分钟后，自动安装支持原位更新的版本。"
           }
         }
       }
@@ -2939,6 +2939,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "更新渠道"
+          }
+        }
+      }
+    },
+    "settings.updates.manual.desc": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This build requires manual download. If screen sharing or control stops working after updating, open Vela from the menu bar and re-grant Screen Recording and Accessibility permissions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此版本需手动下载。更新后若无法看屏或控制，请从菜单栏打开 Vela，重新授权屏幕录制和辅助功能。"
+          }
+        }
+      }
+    },
+    "settings.updates.manual.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manual Updates"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手动更新"
           }
         }
       }

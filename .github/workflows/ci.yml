@@ -10,8 +10,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Every push to main runs the full suite. Keep manual checks independent.
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   scope:
@@ -63,6 +64,7 @@ jobs:
           python3 -B -m py_compile scripts/*.py benchmarks/vela-bench/*.py
           python3 -B scripts/check-ci-scope.py --self-test
           python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+          ruby scripts/test-workflow-policy.rb
           python3 -B -m unittest discover -s benchmarks/vela-bench -p 'test_*.py' -v
           python3 -B scripts/publish-update-feed.py --self-test
           python3 -B scripts/render-release-notes.py --self-test
@@ -108,6 +110,7 @@ jobs:
     needs: [scope]
     if: needs.scope.outputs.macos == 'true'
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -150,12 +153,18 @@ jobs:
           fi
           ./scripts/build-rust-macos.sh
 
-      - name: Build and test Swift packages (warnings as errors)
-        run: cd macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors
+      - name: Build Swift packages (warnings as errors)
+        timeout-minutes: 5
+        run: cd macos && swift build -Xswiftc -warnings-as-errors
+
+      - name: Test Swift packages (warnings as errors)
+        timeout-minutes: 5
+        run: cd macos && swift test -Xswiftc -warnings-as-errors
 
       - name: Verify macOS DMG/ZIP/SHA256 packaging pipeline
         if: needs.scope.outputs.full_release_check == 'true'
         run: |
+          python3 -B scripts/test_release_workflow.py -k community_package
           printf 'CI packaging dry-run\n' > /tmp/vela-ci-notes.txt
           VELA_ALLOW_UNSIGNED=1 scripts/package-macos-release.sh /tmp/vela-ci-dist /tmp/vela-ci-notes.txt
           (cd /tmp/vela-ci-dist && shasum -a 256 -c SHA256SUMS.txt)
@@ -246,13 +255,13 @@ jobs:
           fi
           ./scripts/build-rust-android.sh
 
-      - name: Run Android unit tests and debug assembly (PR fast path)
+      - name: Run Android unit tests, lint, and debug assembly (PR fast path)
         if: needs.scope.outputs.full_release_check != 'true'
-        run: cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug
+        run: cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug -PVELA_STRICT_NATIVE_FRESHNESS=true
 
-      - name: Run Android unit tests and release assembly (full release check)
+      - name: Run Android unit tests, lint, and release assembly (full release check)
         if: needs.scope.outputs.full_release_check == 'true'
-        run: cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease
+        run: cd android && ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
 
       - name: Verify Android release APK metadata
         if: needs.scope.outputs.full_release_check == 'true'
