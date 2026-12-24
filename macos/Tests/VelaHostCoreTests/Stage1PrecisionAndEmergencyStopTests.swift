@@ -778,4 +778,22 @@ final class Stage1PrecisionAndEmergencyStopTests: XCTestCase {
         // Whether canceled before or after trust check, it must never succeed and must fail cleanly.
         XCTAssertTrue(res?.errorCode == "STALE_ELEMENT" || res?.errorCode == "PERMISSION_DENIED")
     }
+
+    func testActiveWindowTargetResolvesPhysicalDisplayWithoutVirtualDisplay() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-phys-pull-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let ctrl = HostSessionController(
+            workspaceProfileStore: WorkspaceProfileStore(fileURL: tmpDir.appendingPathComponent("profiles.json"))
+        )
+        ctrl.setActiveDisplayTargetForTest("primary", bounds: CGRect(x: 0, y: 0, width: 1728, height: 1117), displayID: 101)
+
+        let target = ctrl.activeWindowTargetBoundsAndId()
+        XCTAssertNotNil(target, "Physical display must resolve a valid window pull/focus/return target")
+        XCTAssertEqual(target?.displayId, "primary")
+        XCTAssertEqual(target?.displayID, 101)
+        XCTAssertEqual(target?.bounds, CGRect(x: 0, y: 0, width: 1728, height: 1117))
+    }
 }

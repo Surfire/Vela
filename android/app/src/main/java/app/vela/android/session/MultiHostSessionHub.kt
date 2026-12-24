@@ -7,6 +7,7 @@ import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.ReconnectBackoff
 import app.vela.android.transport.VelaNativeClient
 import app.vela.android.video.RemoteDisplayGeometryState
+import app.vela.android.video.StillFrameGuard
 
 /**
  * Immutable snapshot of the client's desired virtual-display orientation and pixel dimensions.
@@ -206,6 +207,18 @@ class HostSessionSlot<S : Any>(
     var lastPongAtMs: Long = 0L
     @Volatile
     var lastInboundTrafficAtMs: Long = 0L
+
+    /**
+     * Records verified inbound wire traffic (control JSON, video, still, cursor, audio) ONLY when
+     * [generation] matches this slot's active [connectGeneration] and disconnect is not intentional.
+     */
+    fun recordInboundTraffic(generation: Int, nowMs: Long): Boolean {
+        if (intentionalDisconnect || connectGeneration != generation) return false
+        if (nowMs > lastInboundTrafficAtMs) {
+            lastInboundTrafficAtMs = nowMs
+        }
+        return true
+    }
     @Volatile
     var connectedAtMs: Long = 0L
     @Volatile
@@ -225,8 +238,19 @@ class HostSessionSlot<S : Any>(
     var windowsList: List<MacWindowItem> = emptyList()
     @Volatile
     var audioEnabled: Boolean = initialAudioEnabled
+    // GOP/frame IDs belong to one transport connection, including while it is on standby.
+    // Late callbacks retain the old guard and cannot advance the next connection's IDs.
+    internal class Connection(val generation: Int) {
+        val stillFrameGuard = StillFrameGuard()
+    }
     @Volatile
-    var connectGeneration: Int = 0
+    internal var connection = Connection(0)
+        private set
+    var connectGeneration: Int
+        get() = connection.generation
+        set(value) {
+            if (value != connectGeneration) connection = Connection(value)
+        }
     val reconnectBackoff: ReconnectBackoff = ReconnectBackoff(
         jitterFraction = ReconnectBackoff.DEFAULT_JITTER_FRACTION
     )

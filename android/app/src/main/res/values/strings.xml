@@ -199,6 +199,7 @@
 
     <!-- App Switcher -->
     <string name="switcher_cd_with_count_format">Window overview, %1$d windows on virtual display</string>
+    <string name="switcher_cd_with_count_current_format">Window overview, %1$d windows on current display</string>
     <string name="switcher_cd_open">Open window overview</string>
     <string name="switcher_cd_empty_open">Virtual display is empty; tap to open window overview</string>
     <string name="switcher_empty_cta">Virtual Display Empty · Open Window Overview</string>
@@ -206,14 +207,27 @@
     <string name="switcher_restore_all">Restore All</string>
     <string name="switcher_loading">Loading window list…</string>
     <string name="switcher_filter_virtual">Phone Display</string>
+    <string name="switcher_filter_current">Current Display</string>
     <string name="switcher_filter_screen_format">Screen %1$d</string>
     <string name="switcher_cd_filter_format">Filter by display: %1$s</string>
     <string name="switcher_empty_screen">No windows on this display</string>
     <string name="switcher_default_window">Window</string>
     <string name="switcher_cd_on_virtual">, on virtual display, tap to focus</string>
+    <string name="switcher_cd_on_current">, on current display, tap to focus</string>
     <string name="switcher_cd_on_screen_format">, on screen %1$d, tap to pull to virtual display</string>
+    <string name="switcher_cd_on_screen_to_current_format">, on screen %1$d, tap to pull to current display</string>
     <string name="switcher_badge_virtual">Virtual</string>
+    <string name="switcher_badge_current">Current</string>
     <string name="switcher_cd_restore_window_format">Return %1$s to primary display</string>
+    <string name="switcher_cd_restore_window_original_format">Return %1$s to original display</string>
+    <string name="switcher_action_pull_virtual">Tap to pull to virtual display</string>
+    <string name="switcher_action_pull_current">Tap to pull to current display</string>
+    <string name="switcher_action_focus_virtual">On virtual display, tap to focus</string>
+    <string name="switcher_action_focus_current">On current display, tap to focus</string>
+    <string name="switcher_return_target_primary">primary display</string>
+    <string name="switcher_return_target_original">original display</string>
+    <string name="switcher_location_virtual">virtual display</string>
+    <string name="switcher_location_current">current display</string>
 
     <!-- Lock / Unlock Overlay -->
     <string name="lock_cd_live_frame">Mac lock screen live view</string>
@@ -616,6 +630,7 @@
     <string name="session_orient_auto_toast">Restored system auto-rotation</string>
     <string name="session_orient_unlocked_toast">Orientation lock released</string>
     <string name="session_windows_returned_toast">All virtual display windows returned</string>
+    <string name="session_pulled_windows_returned_toast">All pulled windows returned</string>
     <string name="session_apps_returned_toast">All virtual display apps returned</string>
     <string name="session_shortcut_added_format">Shortcut added: %1$s</string>
     <string name="session_shortcuts_reset_toast">Default shortcuts restored</string>

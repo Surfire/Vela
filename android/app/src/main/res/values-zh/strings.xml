@@ -199,6 +199,7 @@
 
     <!-- App Switcher -->
     <string name="switcher_cd_with_count_format">窗口全览，当前副屏有 %1$d 个窗口</string>
+    <string name="switcher_cd_with_count_current_format">窗口全览，当前屏幕有 %1$d 个窗口</string>
     <string name="switcher_cd_open">打开窗口全览</string>
     <string name="switcher_cd_empty_open">副屏为空，点击打开窗口全览</string>
     <string name="switcher_empty_cta">副屏为空 · 打开窗口全览</string>
@@ -206,14 +207,27 @@
     <string name="switcher_restore_all">全部归位</string>
     <string name="switcher_loading">正在读取窗口列表…</string>
     <string name="switcher_filter_virtual">手机副屏</string>
+    <string name="switcher_filter_current">当前屏幕</string>
     <string name="switcher_filter_screen_format">屏 %1$d</string>
     <string name="switcher_cd_filter_format">按屏幕筛选：%1$s</string>
     <string name="switcher_empty_screen">当前屏幕暂无窗口</string>
     <string name="switcher_default_window">窗口</string>
     <string name="switcher_cd_on_virtual">，当前在副屏，点击聚焦</string>
+    <string name="switcher_cd_on_current">，当前在当前屏，点击聚焦</string>
     <string name="switcher_cd_on_screen_format">，当前在屏 %1$d，点击拉入副屏</string>
+    <string name="switcher_cd_on_screen_to_current_format">，当前在屏 %1$d，点击拉入当前屏</string>
     <string name="switcher_badge_virtual">副屏</string>
+    <string name="switcher_badge_current">当前屏</string>
     <string name="switcher_cd_restore_window_format">将 %1$s 归位到主屏</string>
+    <string name="switcher_cd_restore_window_original_format">将 %1$s 归位到原屏</string>
+    <string name="switcher_action_pull_virtual">点击拉入副屏</string>
+    <string name="switcher_action_pull_current">点击拉入当前屏</string>
+    <string name="switcher_action_focus_virtual">当前在副屏，点击聚焦</string>
+    <string name="switcher_action_focus_current">当前在当前屏，点击聚焦</string>
+    <string name="switcher_return_target_primary">主屏</string>
+    <string name="switcher_return_target_original">原屏</string>
+    <string name="switcher_location_virtual">副屏</string>
+    <string name="switcher_location_current">当前屏幕</string>
 
     <!-- Lock / Unlock Overlay -->
     <string name="lock_cd_live_frame">Mac 锁屏实时画面</string>
@@ -616,6 +630,7 @@
     <string name="session_orient_auto_toast">已恢复跟随系统自动旋转</string>
     <string name="session_orient_unlocked_toast">已取消方向锁定</string>
     <string name="session_windows_returned_toast">已将副屏窗口全部归位</string>
+    <string name="session_pulled_windows_returned_toast">已将拉取窗口全部归位</string>
     <string name="session_apps_returned_toast">已将副屏应用全部归位</string>
     <string name="session_shortcut_added_format">已添加快捷键 %1$s</string>
     <string name="session_shortcuts_reset_toast">已恢复默认快捷键</string>

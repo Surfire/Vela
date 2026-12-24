@@ -22,6 +22,14 @@ pub const STILL_IDLE_DELAY: Duration = Duration::from_millis(250);
 /// Maximum long edge (in pixels) for emitted still-frame PNGs so decode/upload stays fast on mobile.
 pub const STILL_MAX_LONG_EDGE: u32 = 2560;
 
+/// Maximum long edge (in pixels) for Winlogon lock-screen preview frames (1080p cap keeps
+/// sign-in UI crisp while shrinking payload size and WAN bandwidth by ~15–30x vs 4K/2.5K PNG).
+pub const LOCK_STILL_MAX_LONG_EDGE: u32 = 1920;
+
+/// WIC JPEG quality (`0.80`) used for Winlogon lock-screen previews (`StillFormat::Jpeg`),
+/// falling back cleanly to opaque PNG when WIC JPEG is unavailable.
+pub const LOCK_STILL_JPEG_QUALITY: f32 = 0.80;
+
 /// Maximum encoded PNG payload size (6 MiB safety guard matching transport/mobile memory budgets).
 pub const STILL_MAX_PAYLOAD_BYTES: usize = 6 * 1024 * 1024;
 
@@ -142,6 +150,91 @@ pub fn build_still_frame_png(
         },
         payload,
     })
+}
+
+/// Builds a compact Winlogon lock-screen [`EncodedStillFrame`] capped at `max_long_edge`
+/// (default [`LOCK_STILL_MAX_LONG_EDGE`] = 1920px), encoding as `StillFormat::Jpeg` via
+/// `jpeg_encoder` when valid and within [`STILL_MAX_PAYLOAD_BYTES`], and transparently falling
+/// back to opaque `StillFormat::Png` on failure or non-Windows hosts.
+#[allow(clippy::too_many_arguments)]
+pub fn build_lock_screen_still_frame_with<J>(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    max_long_edge: u32,
+    jpeg_quality: f32,
+    jpeg_encoder: J,
+) -> Result<EncodedStillFrame>
+where
+    J: FnOnce(&[u8], u32, u32, usize, f32) -> Result<Vec<u8>>,
+{
+    let capped_edge = max_long_edge.clamp(2, LOCK_STILL_MAX_LONG_EDGE);
+    let (buf, out_w, out_h, out_stride) =
+        downscale_bgra_if_needed(bgra, src_w, src_h, stride, capped_edge)?;
+    let width = u16::try_from(out_w).context("lock still frame width exceeds u16::MAX")?;
+    let height = u16::try_from(out_h).context("lock still frame height exceeds u16::MAX")?;
+    let q = png_util::clamp_jpeg_quality(jpeg_quality);
+
+    if let Ok(jpeg) = jpeg_encoder(&buf, out_w, out_h, out_stride, q)
+        && png_util::is_valid_jpeg_bytes(&jpeg)
+        && jpeg.len() <= STILL_MAX_PAYLOAD_BYTES
+    {
+        return Ok(EncodedStillFrame {
+            header: StillFrameHeader {
+                gop_id,
+                frame_id,
+                width,
+                height,
+                format: StillFormat::Jpeg,
+            },
+            payload: Bytes::from(jpeg),
+        });
+    }
+
+    let payload = png_util::encode_bgra_to_png(&buf, out_w, out_h, out_stride, true)?;
+    if payload.len() > STILL_MAX_PAYLOAD_BYTES {
+        bail!(
+            "encoded lock still PNG {} bytes exceeds {} byte guard ({width}x{height})",
+            payload.len(),
+            STILL_MAX_PAYLOAD_BYTES
+        );
+    }
+    Ok(EncodedStillFrame {
+        header: StillFrameHeader {
+            gop_id,
+            frame_id,
+            width,
+            height,
+            format: StillFormat::Png,
+        },
+        payload,
+    })
+}
+
+/// Builds a compact Winlogon lock-screen [`EncodedStillFrame`] (1080p cap, native Windows WIC
+/// `StillFormat::Jpeg` at quality `0.80` with automatic `StillFormat::Png` fallback).
+pub fn build_lock_screen_still_frame(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+) -> Result<EncodedStillFrame> {
+    build_lock_screen_still_frame_with(
+        gop_id,
+        frame_id,
+        bgra,
+        src_w,
+        src_h,
+        stride,
+        LOCK_STILL_MAX_LONG_EDGE,
+        LOCK_STILL_JPEG_QUALITY,
+        png_util::encode_bgra_to_jpeg,
+    )
 }
 
 /// Pure-Rust 250ms visual-stillness debouncer matching macOS Vela's Hybrid Still-Sharpness rules.
@@ -721,5 +814,55 @@ mod tests {
         assert!(recycled.capacity() >= 8 * 4 * 4);
 
         worker.stop();
+    }
+
+    #[test]
+    fn build_lock_screen_still_frame_caps_4k_to_1080p_jpeg_and_falls_back_to_png() {
+        let src_w = 3840u32;
+        let src_h = 2160u32;
+        let stride = (src_w as usize) * 4;
+        let bgra = vec![0x42u8; stride * (src_h as usize)];
+
+        // 1. Valid JPEG encoder output -> 1920x1080 StillFormat::Jpeg (never 2560px/4K PNG).
+        let mut seen_dims = (0u32, 0u32);
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+        let jpeg_still = build_lock_screen_still_frame_with(
+            3,
+            7,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            STILL_MAX_LONG_EDGE, // intentionally pass 2560 to verify 1920 hard cap
+            LOCK_STILL_JPEG_QUALITY,
+            |_buf, w, h, _stride, _q| {
+                seen_dims = (w, h);
+                Ok(fake_jpeg.clone())
+            },
+        )
+        .expect("build JPEG lock still");
+        assert_eq!(seen_dims, (1920, 1080));
+        assert_eq!(jpeg_still.header.width, 1920);
+        assert_eq!(jpeg_still.header.height, 1080);
+        assert_eq!(jpeg_still.header.format, StillFormat::Jpeg);
+        assert_eq!(jpeg_still.payload.as_ref(), fake_jpeg.as_slice());
+
+        // 2. WIC JPEG failure or malformed bytes -> falls back cleanly to opaque 1080p PNG.
+        let png_still = build_lock_screen_still_frame_with(
+            3,
+            8,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            LOCK_STILL_MAX_LONG_EDGE,
+            LOCK_STILL_JPEG_QUALITY,
+            |_buf, _w, _h, _stride, _q| anyhow::bail!("simulated WIC unavailable"),
+        )
+        .expect("build PNG fallback lock still");
+        assert_eq!(png_still.header.width, 1920);
+        assert_eq!(png_still.header.height, 1080);
+        assert_eq!(png_still.header.format, StillFormat::Png);
+        assert_eq!(&png_still.payload[..8], &PNG_SIGNATURE);
     }
 }

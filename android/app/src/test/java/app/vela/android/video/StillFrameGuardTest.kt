@@ -174,6 +174,9 @@ class StillFrameGuardTest {
 
         // Frame #3 promotes cleanly; subsequent decode rotates away from displayed "bmp3"
         org.junit.Assert.assertTrue(pool.tryMarkDisplayed(seq3, "bmp3"))
+        // A delayed hide posted for frame #1 must leave the new lock overlay visible.
+        assertFalse(pool.tryHide(seq1))
+        assertTrue(pool.tryHide(seq3))
         val s4 = pool.selectSlotForDecode { true }
         org.junit.Assert.assertNotEquals("bmp3", s4.reusable)
         org.junit.Assert.assertTrue(s4.reusable == "bmp1" || s4.reusable == "bmp2")
@@ -342,5 +345,75 @@ class StillFrameGuardTest {
         // First real rendered output of epoch1 fires cleanly
         assertTrue(tracker.isEpochCurrent(epoch1))
         assertTrue(tracker.tryMarkRendered(epoch1, outputActuallyRendered = true))
+    }
+
+    @Test
+    fun lockScreenStillFrameSurvivesReconnectAndResistsOldConnectionOverlayHide() {
+        // Connection 1 renders high GOP/frame desktop video before disconnect.
+        val conn1Guard = StillFrameGuard()
+        conn1Guard.onVideoFrame(gopId = 5, frameId = 42, width = 1920, height = 1080)
+
+        // Reconnect creates a brand-new per-connection guard (PR #111).
+        val conn2Guard = StillFrameGuard()
+        val activeGuard = conn2Guard
+
+        // Locked Windows host in NDK mode must accept gopId=1, frameId=1 login still on conn2.
+        assertTrue(shouldAcceptStillOverlay(ndkActive = true, isRemoteLocked = true))
+        val genSnapshot = conn2Guard.snapshotIfAccepted(gopId = 1, frameId = 1, width = 1920, height = 1080)
+        assertTrue("Fresh reconnect guard must accept gopId=1 login still", genSnapshot != null)
+        assertTrue(conn2Guard.isGenerationCurrent(genSnapshot!!, activeGuard))
+
+        // Display decoded login still on the overlay pool.
+        val pool = StillBitmapPoolTracker<String>(capacity = 3)
+        val slot = pool.selectSlotForDecode { true }
+        val seq = pool.commitDecodedPending(slot.slotIndex, "winlogon_still_1")
+        assertTrue(pool.tryMarkDisplayed(seq, "winlogon_still_1"))
+        org.junit.Assert.assertEquals(seq, pool.visibleSeq)
+
+        // Late video callback on old conn1Guard must not invalidate conn2Guard or hide conn2's overlay.
+        val oldGen = conn1Guard.onVideoFrame(gopId = 6, frameId = 1, width = 1920, height = 1080)
+        assertFalse(conn1Guard.isGenerationCurrent(oldGen, activeGuard))
+        assertTrue(conn2Guard.isGenerationCurrent(genSnapshot, activeGuard))
+        assertFalse(pool.tryHide(0L))
+        org.junit.Assert.assertEquals(seq, pool.visibleSeq)
+
+        // Once unlocked and conn2 renders real video, hiding the displayed seq succeeds cleanly.
+        assertTrue(pool.tryHide(seq))
+        org.junit.Assert.assertEquals(0L, pool.visibleSeq)
+    }
+
+    @Test
+    fun pendingLockedStillBufferPreservesPreLockStillInNdkModeAndDropsOnVideoOrReconnect() {
+        val buffer = PendingLockedStillBuffer()
+        val conn1Guard = StillFrameGuard()
+        val payload1 = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01)
+        val payload2 = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x02)
+
+        // 1. In NDK mode before DesktopStateV2(Locked) drains on Main, shouldAcceptStillOverlay is false;
+        //    onSlotStillFrame stashes the frame (replacing any older stashed frame) until lock state arrives.
+        assertFalse(shouldAcceptStillOverlay(ndkActive = true, isRemoteLocked = false))
+        buffer.stash(conn1Guard, gopId = 1, frameId = 1, width = 1920, height = 1080, payload = payload1)
+        buffer.stash(conn1Guard, gopId = 1, frameId = 2, width = 1920, height = 1080, payload = payload2)
+
+        // 2. DesktopStateV2(Locked) flips remoteLockedFlag=true on Main -> flushes latest stashed frame once.
+        assertTrue(shouldAcceptStillOverlay(ndkActive = true, isRemoteLocked = true))
+        val flushed = buffer.takeForGuard(conn1Guard)
+        assertTrue(flushed != null)
+        org.junit.Assert.assertEquals(1, flushed!!.gopId)
+        org.junit.Assert.assertEquals(2, flushed.frameId)
+        org.junit.Assert.assertSame(payload2, flushed.payload)
+        assertTrue(conn1Guard.snapshotIfAccepted(flushed.gopId, flushed.frameId, flushed.width, flushed.height) != null)
+        // Consumed once: second take returns null.
+        org.junit.Assert.assertNull(buffer.takeForGuard(conn1Guard))
+
+        // 3. Stashed still from conn1 must NEVER flush onto a reconnected conn2Guard.
+        buffer.stash(conn1Guard, gopId = 1, frameId = 3, width = 1920, height = 1080, payload = payload1)
+        val conn2Guard = StillFrameGuard()
+        org.junit.Assert.assertNull(buffer.takeForGuard(conn2Guard))
+
+        // 4. Clearing on real video frame / Interactive transition discards any stashed still.
+        buffer.stash(conn2Guard, gopId = 1, frameId = 1, width = 1920, height = 1080, payload = payload1)
+        buffer.clear()
+        org.junit.Assert.assertNull(buffer.takeForGuard(conn2Guard))
     }
 }

@@ -88,8 +88,14 @@ use vela_transport::{
 
 /// Maximum decoded clipboard image size (16 MiB).
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-/// Target frame cadence for the Winlogon GDI lock-screen still fallback (~6 FPS).
+/// Target active-change poll cadence for the Winlogon GDI lock-screen still pump (~6 FPS).
 pub const LOCK_GDI_FALLBACK_INTERVAL: Duration = Duration::from_millis(166);
+/// Reduced poll cadence once the Winlogon lock screen has stayed visually unchanged for >=2 ticks.
+pub const LOCK_GDI_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(350);
+/// Upper bound on WAN backpressure pacing between consecutive lock-screen still transmissions.
+pub const LOCK_GDI_MAX_PACED_INTERVAL: Duration = Duration::from_millis(1_000);
+/// Send-duration threshold above which `LockGdiPump` adds >=50% wire headroom for QUIC Stream 0.
+pub const LOCK_GDI_WAN_PACE_THRESHOLD: Duration = Duration::from_millis(80);
 /// Debounce delay after a remote click/key/shortcut before checking for newly opened windows.
 pub const AUTO_FOLLOW_INPUT_DELAY: Duration = Duration::from_millis(220);
 /// Grace window keeping WGC/DXGI + Media Foundation capture warm (`CaptureControl::set_paused(true)`)
@@ -652,6 +658,9 @@ pub trait HostPlatform: Send + Sync + 'static {
     }
     fn start_lock_monitor(&self, _tx: mpsc::Sender<LockStateSnapshot>) {}
     fn stop_lock_monitor(&self) {}
+    /// Event-driven wakeup for the lock monitor (e.g. on `WTS_SESSION_UNLOCK`) so interactive
+    /// recovery does not wait for the next 350ms poll tick.
+    fn wake_lock_monitor(&self) {}
     fn capture_lock_screen_frame(&self, _gop_id: u32, _frame_id: u32) -> Option<EncodedStillFrame> {
         None
     }
@@ -911,9 +920,102 @@ fn unpack_video_ids(packed: u64) -> (u32, u32) {
     ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
 }
 
-/// Dedicated ~6 FPS OS-thread GDI fallback pump for `WinSta0\Winlogon` lock-screen streaming.
+/// Fast 64-bit FNV-1a content fingerprint over lock-screen still dimensions, format, and payload.
+#[inline]
+pub fn lock_still_content_fingerprint(still: &EncodedStillFrame) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, b: u8| {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for b in still.header.width.to_le_bytes() {
+        mix(&mut h, b);
+    }
+    for b in still.header.height.to_le_bytes() {
+        mix(&mut h, b);
+    }
+    mix(&mut h, still.header.format as u8);
+    for b in (still.payload.len() as u64).to_le_bytes() {
+        mix(&mut h, b);
+    }
+    for &b in still.payload.as_ref() {
+        mix(&mut h, b);
+    }
+    h
+}
+
+/// Pure-Rust change detector and WAN rate/backpressure pacer for [`LockGdiPump`].
+///
+/// Guarantees a static Winlogon lock screen emits **1** frame (never blasting identical MB-scale
+/// stills at 6 FPS), emits immediately whenever pixels change, backs off capture polling when
+/// static, and paces consecutive transmissions so QUIC Stream 0 (`Ping`/`Pong` and
+/// `UnlockSessionRequest`) is never starved on constrained WAN links.
+#[derive(Clone, Debug, Default)]
+pub struct LockStillPumpGate {
+    last_emitted_fp: Option<u64>,
+    unchanged_streak: u32,
+}
+
+impl LockStillPumpGate {
+    pub const fn new() -> Self {
+        Self {
+            last_emitted_fp: None,
+            unchanged_streak: 0,
+        }
+    }
+
+    /// Returns `true` strictly for the initial frame or when `fingerprint` differs from the
+    /// last transmitted frame.
+    #[inline]
+    pub fn should_emit(&self, fingerprint: u64) -> bool {
+        self.last_emitted_fp != Some(fingerprint)
+    }
+
+    /// Records that a frame with `fingerprint` was queued for transmission.
+    #[inline]
+    pub fn record_emitted(&mut self, fingerprint: u64) {
+        self.last_emitted_fp = Some(fingerprint);
+        self.unchanged_streak = 0;
+    }
+
+    /// Records an unchanged capture tick (advancing idle poll backoff).
+    #[inline]
+    pub fn record_unchanged(&mut self) {
+        self.unchanged_streak = self.unchanged_streak.saturating_add(1);
+    }
+
+    /// Computes the next capture poll interval, combining active/idle cadence with WAN
+    /// backpressure pacing derived from `last_send_duration`.
+    pub fn next_poll_interval(&self, last_send_duration: Duration) -> Duration {
+        let base = if self.unchanged_streak >= 2 {
+            LOCK_GDI_IDLE_POLL_INTERVAL
+        } else {
+            LOCK_GDI_FALLBACK_INTERVAL
+        };
+        if last_send_duration > LOCK_GDI_WAN_PACE_THRESHOLD {
+            let paced = last_send_duration
+                .saturating_mul(2)
+                .min(LOCK_GDI_MAX_PACED_INTERVAL);
+            base.max(paced)
+        } else {
+            base
+        }
+    }
+}
+
+struct ClearInFlightOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearInFlightOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Event-paced, change-deduplicated OS-thread GDI pump for `WinSta0\Winlogon` lock-screen
+/// streaming with strict single-frame in-flight backpressure and `<1ms` Condvar teardown.
 struct LockGdiPump {
-    stop: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    force_refresh: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     pump_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -930,17 +1032,25 @@ impl LockGdiPump {
         lock_still_unfrozen_tx: mpsc::Sender<u64>,
         capture_epoch: u64,
     ) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let (tx, mut rx) = mpsc::channel::<EncodedStillFrame>(2);
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop_signal);
+        let force_refresh = Arc::new(AtomicBool::new(false));
+        let force_refresh_bg = Arc::clone(&force_refresh);
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let in_flight_bg = Arc::clone(&in_flight);
+        let last_send_ms = Arc::new(AtomicU64::new(0));
+        let last_send_ms_bg = Arc::clone(&last_send_ms);
+        let (tx, mut rx) = mpsc::channel::<EncodedStillFrame>(1);
         let coord_send = Arc::clone(&desktop_coordinator);
 
         let pump_task = tokio::spawn(async move {
             while let Some(still) = rx.recv().await {
+                let _clear_guard = ClearInFlightOnDrop(Arc::clone(&in_flight));
                 // Second pre-send epoch verification: discard stale-epoch lock frames immediately.
                 if !coord_send.can_publish_lock_still(capture_epoch) {
                     continue;
                 }
+                let send_start = Instant::now();
                 if session
                     .send_still_frame(still.header, still.payload)
                     .await
@@ -948,6 +1058,8 @@ impl LockGdiPump {
                 {
                     break;
                 }
+                let elapsed_ms = send_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                last_send_ms.store(elapsed_ms, Ordering::Relaxed);
                 if coord_send.mark_lock_still_delivered(capture_epoch) {
                     let _ = lock_still_unfrozen_tx.try_send(capture_epoch);
                 }
@@ -958,17 +1070,22 @@ impl LockGdiPump {
             .name("vela-win-lock-gdi".to_string())
             .spawn(move || {
                 let mut gdi_seq: u32 = 0;
-                let sleep_slice = Duration::from_millis(20);
-                while !stop_bg.load(Ordering::Relaxed) && !tx.is_closed() {
+                let mut gate = LockStillPumpGate::new();
+                loop {
+                    let (lock, cvar) = &*stop_bg;
+                    if lock.lock().map(|g| *g).unwrap_or(true) || tx.is_closed() {
+                        break;
+                    }
                     let tick_start = std::time::Instant::now();
                     if !video_paused_flag.load(Ordering::Relaxed)
+                        && !in_flight_bg.load(Ordering::Acquire)
                         && desktop_coordinator.can_publish_lock_still(capture_epoch)
                     {
-                        gdi_seq = gdi_seq.wrapping_add(1).max(1);
                         let (last_gop, last_frame) =
                             unpack_video_ids(latest_video_ids.load(Ordering::Relaxed));
                         let gop_id = last_gop.max(1);
-                        let frame_id = last_frame.saturating_add(gdi_seq);
+                        let next_seq = gdi_seq.wrapping_add(1).max(1);
+                        let frame_id = last_frame.saturating_add(next_seq);
                         let draw_cursor = !client_cursor_flag.load(Ordering::Acquire);
                         match platform.capture_lock_screen_frame_with_cursor_checked(
                             gop_id,
@@ -976,8 +1093,22 @@ impl LockGdiPump {
                             draw_cursor,
                         ) {
                             Ok(frame) => {
-                                if desktop_coordinator.can_publish_lock_still(capture_epoch) {
-                                    let _ = tx.try_send(frame);
+                                let fp = lock_still_content_fingerprint(&frame);
+                                let forced = force_refresh_bg.load(Ordering::Acquire);
+                                if !forced && !gate.should_emit(fp) {
+                                    gate.record_unchanged();
+                                } else if desktop_coordinator.can_publish_lock_still(capture_epoch)
+                                {
+                                    in_flight_bg.store(true, Ordering::Release);
+                                    if tx.try_send(frame).is_ok() {
+                                        if forced {
+                                            force_refresh_bg.store(false, Ordering::Release);
+                                        }
+                                        gdi_seq = next_seq;
+                                        gate.record_emitted(fp);
+                                    } else {
+                                        in_flight_bg.store(false, Ordering::Release);
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -988,28 +1119,53 @@ impl LockGdiPump {
                         }
                     }
 
-                    while tick_start.elapsed() < LOCK_GDI_FALLBACK_INTERVAL
-                        && !stop_bg.load(Ordering::Relaxed)
-                        && !tx.is_closed()
-                    {
-                        let remain = LOCK_GDI_FALLBACK_INTERVAL
-                            .saturating_sub(tick_start.elapsed())
-                            .min(sleep_slice);
-                        std::thread::sleep(remain);
+                    let target_interval = gate.next_poll_interval(Duration::from_millis(
+                        last_send_ms_bg.load(Ordering::Relaxed),
+                    ));
+                    let remain = target_interval.saturating_sub(tick_start.elapsed());
+                    if !remain.is_zero() {
+                        let Ok(st) = lock.lock() else {
+                            break;
+                        };
+                        if *st || tx.is_closed() {
+                            break;
+                        }
+                        if force_refresh_bg.load(Ordering::Acquire)
+                            && !in_flight_bg.load(Ordering::Acquire)
+                            && !video_paused_flag.load(Ordering::Relaxed)
+                        {
+                            continue;
+                        }
+                        let _ = cvar.wait_timeout(st, remain);
                     }
                 }
             })
             .ok();
 
         Self {
-            stop,
+            stop_signal,
+            force_refresh,
             thread,
             pump_task: Some(pump_task),
         }
     }
 
+    /// Bypasses static-frame deduplication once and immediately wakes the pump thread to emit
+    /// a fresh lock-screen still (used on `RequestKeyframe` and `VideoStreamControl { paused: false }`).
+    fn force_refresh(&self) {
+        self.force_refresh.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.stop_signal;
+        if let Ok(_guard) = lock.lock() {
+            cvar.notify_all();
+        }
+    }
+
     async fn stop_async(mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.stop_signal;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
         if let Some(task) = self.pump_task.take() {
             task.abort();
         }
@@ -1024,7 +1180,11 @@ impl LockGdiPump {
 
 impl Drop for LockGdiPump {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.stop_signal;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
         if let Some(task) = self.pump_task.take() {
             task.abort();
         }
@@ -2731,6 +2891,9 @@ async fn handle_session_with_options(
                         },
                         Some((snap, action)) = desktop_transition_rx.recv() => {
                             uac_guard_unfreeze_deadline = None;
+                            if action.changed {
+                                input_state.reset_lock_wake_cooldown();
+                            }
                             if session
                                 .send_control(&lock_snapshot_to_control_message(&snap))
                                 .await
@@ -4987,6 +5150,11 @@ async fn handle_session_with_options(
                         if let Some(ctrl) = video_handles.control() {
                             ctrl.request_keyframe();
                         }
+                        if !desktop_coordinator.state().is_interactive()
+                            && let Some(ref pump) = gdi_pump
+                        {
+                            pump.force_refresh();
+                        }
                     } else {
                         tracing::debug!(
                             "Suppressed duplicate RequestKeyframe within {}ms cooldown",
@@ -5046,9 +5214,10 @@ async fn handle_session_with_options(
                             .await?;
                         continue;
                     }
+                    let wake_curtain_first = input_state.should_wake_lock_curtain_now();
                     match input_state.spawn_winlogon_unlock_attempt(
                         secret,
-                        true,
+                        wake_curtain_first,
                         auto_submit,
                         true,
                         &platform,
@@ -5725,6 +5894,8 @@ async fn handle_session_with_options(
                                         )
                                         .await;
                                 }
+                            } else if let Some(ref pump) = gdi_pump {
+                                pump.force_refresh();
                             }
                         }
                     }
@@ -6047,6 +6218,7 @@ mod tests {
         emergency_stop_tx: Mutex<Option<mpsc::Sender<()>>>,
         emergency_stop_starts: AtomicUsize,
         emergency_stop_stops: AtomicUsize,
+        lock_screen_payload_override: Mutex<Option<(StillFormat, Bytes)>>,
     }
 
     impl MockPlatform {
@@ -6151,6 +6323,7 @@ mod tests {
                 emergency_stop_tx: Mutex::new(None),
                 emergency_stop_starts: AtomicUsize::new(0),
                 emergency_stop_stops: AtomicUsize::new(0),
+                lock_screen_payload_override: Mutex::new(None),
             }
         }
     }
@@ -6877,15 +7050,21 @@ mod tests {
             frame_id: u32,
         ) -> Option<EncodedStillFrame> {
             self.gdi_lock_captures.fetch_add(1, Ordering::SeqCst);
+            let (format, payload) = self
+                .lock_screen_payload_override
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or((StillFormat::Png, Bytes::from_static(b"\x89PNGwinlogon")));
             Some(EncodedStillFrame {
                 header: StillFrameHeader {
                     gop_id,
                     frame_id,
                     width: 1920,
                     height: 1080,
-                    format: StillFormat::Png,
+                    format,
                 },
-                payload: Bytes::from_static(b"\x89PNGwinlogon"),
+                payload,
             })
         }
         fn workspace_profile_store(&self) -> Option<Arc<WorkspaceProfileStore>> {
@@ -14059,6 +14238,222 @@ mod tests {
         assert_eq!(video_handles.control().unwrap().target_fps(), 120);
 
         video_handles.stop().await;
+        server.close();
+    }
+
+    #[test]
+    fn lock_still_pump_gate_deduplicates_static_frames_backs_off_and_paces_wan() {
+        let mut gate = LockStillPumpGate::new();
+        let frame_a = EncodedStillFrame {
+            header: StillFrameHeader {
+                gop_id: 1,
+                frame_id: 1,
+                width: 1920,
+                height: 1080,
+                format: StillFormat::Jpeg,
+            },
+            payload: Bytes::from_static(b"\xFF\xD8frame-a\xFF\xD9"),
+        };
+        let frame_a_next_id = EncodedStillFrame {
+            header: StillFrameHeader {
+                gop_id: 1,
+                frame_id: 2,
+                width: 1920,
+                height: 1080,
+                format: StillFormat::Jpeg,
+            },
+            payload: Bytes::from_static(b"\xFF\xD8frame-a\xFF\xD9"),
+        };
+        let frame_b = EncodedStillFrame {
+            header: StillFrameHeader {
+                gop_id: 1,
+                frame_id: 3,
+                width: 1920,
+                height: 1080,
+                format: StillFormat::Jpeg,
+            },
+            payload: Bytes::from_static(b"\xFF\xD8frame-b-changed\xFF\xD9"),
+        };
+
+        let fp_a1 = lock_still_content_fingerprint(&frame_a);
+        let fp_a2 = lock_still_content_fingerprint(&frame_a_next_id);
+        let fp_b = lock_still_content_fingerprint(&frame_b);
+        assert_eq!(
+            fp_a1, fp_a2,
+            "identical pixels with incremented frame_id must hash identically"
+        );
+        assert_ne!(fp_a1, fp_b);
+
+        // First frame emits immediately at active cadence.
+        assert!(gate.should_emit(fp_a1));
+        gate.record_emitted(fp_a1);
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(10)),
+            LOCK_GDI_FALLBACK_INTERVAL
+        );
+
+        // Identical static frames are suppressed and back off polling to idle cadence after 2 ticks.
+        assert!(!gate.should_emit(fp_a2));
+        gate.record_unchanged();
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(10)),
+            LOCK_GDI_FALLBACK_INTERVAL
+        );
+        assert!(!gate.should_emit(fp_a2));
+        gate.record_unchanged();
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(10)),
+            LOCK_GDI_IDLE_POLL_INTERVAL
+        );
+
+        // Slow WAN send (250ms) paces next poll to 500ms (>=50% Stream-0 headroom), capped at 1000ms.
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(250)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(900)),
+            LOCK_GDI_MAX_PACED_INTERVAL
+        );
+
+        // Pixel change emits immediately and resets back to active cadence.
+        assert!(gate.should_emit(fp_b));
+        gate.record_emitted(fp_b);
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(15)),
+            LOCK_GDI_FALLBACK_INTERVAL
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_gdi_pump_emits_once_on_static_screen_and_immediately_on_change() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let token = server.active_pairing_token();
+
+        let srv = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move { Arc::new(srv.accept().await.unwrap()) });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "LockGdiDedupTest".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: token,
+                client_id: Some("lock-gdi-dedup-test".into()),
+            })
+            .await
+            .unwrap();
+        let session = accept_task.await.unwrap();
+
+        let platform = Arc::new(MockPlatform::new());
+        *platform.lock_screen_payload_override.lock().unwrap() = Some((
+            StillFormat::Jpeg,
+            Bytes::from_static(b"\xFF\xD8static-lock-screen\xFF\xD9"),
+        ));
+        let locked_snap = LockStateSnapshot {
+            locked: true,
+            state: DesktopState::Locked,
+            desktop_name: "Winlogon".into(),
+            service_unlock_available: true,
+            ..LockStateSnapshot::default()
+        };
+        let coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &locked_snap,
+            DesktopCapabilities::from_system_privilege(true),
+        ));
+        let (unfrozen_tx, _unfrozen_rx) = mpsc::channel::<u64>(4);
+        let pump = LockGdiPump::start(
+            Arc::clone(&session),
+            Arc::clone(&platform) as Arc<dyn HostPlatform>,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&coord),
+            unfrozen_tx,
+            coord.epoch(),
+        );
+
+        // 1. Initial frame arrives promptly.
+        let first = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("first lock still timeout")
+            .expect("first lock still");
+        assert!(matches!(
+            first,
+            ReceivedMedia::Still { header, payload }
+                if header.format == StillFormat::Jpeg
+                    && payload.as_ref() == b"\xFF\xD8static-lock-screen\xFF\xD9"
+        ));
+
+        // 2. Static lock screen over 600ms (~3-4 poll cycles): ZERO duplicate frames emitted!
+        let dup = tokio::time::timeout(Duration::from_millis(600), client.recv_media()).await;
+        assert!(
+            dup.is_err(),
+            "static lock screen must NOT emit duplicate frames (got {dup:?})"
+        );
+        assert!(
+            platform.gdi_lock_captures.load(Ordering::SeqCst) >= 2,
+            "pump must still be polling for changes"
+        );
+
+        // 3. Explicit force_refresh() (e.g. RequestKeyframe / resume from background while locked)
+        //    emits 1 fresh identical frame promptly and then resumes static suppression!
+        let refresh_start = Instant::now();
+        pump.force_refresh();
+        let refreshed = tokio::time::timeout(Duration::from_millis(500), client.recv_media())
+            .await
+            .expect("force_refresh lock still timeout")
+            .expect("force_refresh lock still");
+        assert!(matches!(
+            refreshed,
+            ReceivedMedia::Still { header, payload }
+                if header.format == StillFormat::Jpeg
+                    && payload.as_ref() == b"\xFF\xD8static-lock-screen\xFF\xD9"
+        ));
+        assert!(
+            refresh_start.elapsed() < Duration::from_millis(300),
+            "force_refresh must wake Condvar promptly (took {:?})",
+            refresh_start.elapsed()
+        );
+        let dup_after_refresh =
+            tokio::time::timeout(Duration::from_millis(500), client.recv_media()).await;
+        assert!(
+            dup_after_refresh.is_err(),
+            "static suppression must resume after force_refresh (got {dup_after_refresh:?})"
+        );
+
+        // 4. Mutate pixels (e.g. user pressed Space / typed a PIN bullet): emits promptly!
+        *platform.lock_screen_payload_override.lock().unwrap() = Some((
+            StillFormat::Jpeg,
+            Bytes::from_static(b"\xFF\xD8updated-pin-bullet\xFF\xD9"),
+        ));
+        let second = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("changed lock still timeout")
+            .expect("changed lock still");
+        assert!(matches!(
+            second,
+            ReceivedMedia::Still { header, payload }
+                if header.format == StillFormat::Jpeg
+                    && payload.as_ref() == b"\xFF\xD8updated-pin-bullet\xFF\xD9"
+        ));
+
+        let stop_start = Instant::now();
+        pump.stop_async().await;
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(150),
+            "LockGdiPump::stop_async must wake via Condvar promptly (took {:?})",
+            stop_start.elapsed()
+        );
         server.close();
     }
 }
