@@ -250,7 +250,7 @@ jobs:
 
       - name: Run Android unit tests, lint, and release assembly (full release check)
         if: needs.scope.outputs.full_release_check == 'true'
-        run: cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
+        run: cd android && ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
 
       - name: Verify Android release APK metadata
         if: needs.scope.outputs.full_release_check == 'true'
