@@ -658,16 +658,14 @@ where
                     }
                 }
                 OutboundCmd::AuthorizeIncomingFile { transfer_id, offer } => {
-                    let registered = pending_file_offers.register(transfer_id, offer);
-                    let resp = ControlMessage::FileResponse {
+                    let resp = incoming_file_response(
+                        &pending_file_offers,
                         transfer_id,
-                        accepted: registered,
-                        reason: if registered {
-                            String::new()
-                        } else {
-                            "too many pending file transfers".to_string()
-                        },
-                    };
+                        offer,
+                        &downloads_dir,
+                        &slot_id,
+                        &*cb,
+                    );
                     if let Err(err) = session.send_control(&resp).await {
                         session.close();
                         let reason = format!("{err}");
@@ -788,7 +786,7 @@ fn spawn_outbound_file_transfer<F>(
                 transfer_id,
                 bytes_done: sent_bytes,
                 total_bytes: sent_bytes,
-                done: true,
+                done: false, // 0x01 confirms staging. Only the receiver can confirm final save.
                 error: String::new(),
             },
             Err(e) => ControlMessage::FileProgress {
@@ -806,6 +804,33 @@ fn spawn_outbound_file_transfer<F>(
             msg: done_msg,
         });
     });
+}
+
+fn incoming_file_response(
+    offers: &PendingFileOfferRegistry,
+    transfer_id: u64,
+    offer: PendingFileOffer,
+    directory: &std::path::Path,
+    slot_id: &str,
+    cb: impl Fn(ClientSlotEvent),
+) -> ControlMessage {
+    let response = offers.response_for_offer(transfer_id, offer, directory);
+    if let ControlMessage::FileResponse {
+        accepted: false,
+        ref reason,
+        ..
+    } = response
+    {
+        cb(ClientSlotEvent::FileReceived {
+            slot_id: slot_id.into(),
+            transfer_id,
+            filename: String::new(),
+            saved_path: None,
+            size_bytes: 0,
+            error: reason.clone(),
+        });
+    }
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -870,7 +895,7 @@ where
     let cb_file = Arc::clone(cb);
     let id_file = slot_id.clone();
     let offers_file = pending_file_offers.clone();
-    let dl_dir_file = downloads_dir;
+    let dl_dir_file = downloads_dir.clone();
     let file_accept_task = tokio::spawn(async move {
         loop {
             if let Err(err) = crate::config::ensure_safe_directory_no_reparse(&dl_dir_file) {
@@ -922,7 +947,6 @@ where
                         ControlMessage::FileProgress { error, .. } => error.clone(),
                         _ => String::new(),
                     };
-                    let _ = sess_file.send_control(&progress).await;
                     cb_file(ClientSlotEvent::FileReceived {
                         slot_id: id_file.clone(),
                         transfer_id: rx_id,
@@ -931,6 +955,7 @@ where
                         size_bytes: received,
                         error: err_text,
                     });
+                    let _ = sess_file.send_control(&progress).await;
                 }
                 Err(TransportError::FileTransfer(reason)) => {
                     tracing::warn!(
@@ -1001,16 +1026,7 @@ where
                             }
                         }
                         Some(OutboundCmd::AuthorizeIncomingFile { transfer_id, offer }) => {
-                            let registered = pending_file_offers.register(transfer_id, offer);
-                            let resp = ControlMessage::FileResponse {
-                                transfer_id,
-                                accepted: registered,
-                                reason: if registered {
-                                    String::new()
-                                } else {
-                                    "too many pending file transfers".to_string()
-                                },
-                            };
+                            let resp = incoming_file_response(&pending_file_offers, transfer_id, offer, &downloads_dir, &slot_id, &**cb);
                             if let Err(err) = session.send_control(&resp).await {
                                 let reason = format!("{err}");
                                 let kind = classify_disconnect_reason(
@@ -1647,6 +1663,7 @@ mod tests {
         let host_src_bad = host_src.clone();
         let (srv_got_upload_tx, srv_got_upload_rx) =
             tokio::sync::oneshot::channel::<(u64, String)>();
+        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
         let (srv_unauth_err_tx, srv_unauth_err_rx) = tokio::sync::oneshot::channel::<bool>();
 
         let srv_task = tokio::spawn(async move {
@@ -1698,10 +1715,27 @@ mod tests {
             let (rx_id, temp_path, size_bytes, actual_sha) =
                 sess.accept_file_stream(&srv_dl_clone).await.unwrap();
             assert_eq!(rx_id, 20);
-            let _ = std::fs::remove_file(&temp_path);
-            let _ = srv_got_upload_tx.send((size_bytes, actual_sha));
-
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = srv_got_upload_tx.send((size_bytes, actual_sha.clone()));
+            commit_rx.await.unwrap();
+            let offers = PendingFileOfferRegistry::new();
+            offers.register(
+                rx_id,
+                PendingFileOffer {
+                    filename: "upload.bin".into(),
+                    size_bytes,
+                    expected_sha256: actual_sha.clone(),
+                },
+            );
+            let receipt = crate::session::file_transfer::finalize_received_file_progress(
+                rx_id,
+                &temp_path,
+                size_bytes,
+                &actual_sha,
+                &srv_dl_clone,
+                &offers,
+            );
+            sess.send_control(&receipt).await.unwrap();
+            while sess.recv_control().await.is_ok() {}
         });
 
         let host = SavedHost {
@@ -1871,7 +1905,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .any(|(tid, _, _, done, err)| *tid == 20 && *done && err.is_empty())
+            .any(|(tid, d, t, _, err)| *tid == 20 && *d == *t && err.is_empty())
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1888,8 +1922,26 @@ mod tests {
         assert!(
             progs
                 .iter()
-                .any(|(tid, d, t, done, err)| *tid == 20 && *done && *d == *t && err.is_empty()),
-            "expected terminal done=true FileProgress for upload: {progs:?}"
+                .any(|(tid, d, t, done, err)| *tid == 20 && *d == *t && !*done && err.is_empty()),
+            "stream ACK must remain unconfirmed: {progs:?}"
+        );
+        assert!(!progs.iter().any(|(tid, _, _, done, _)| *tid == 20 && *done));
+        commit_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !progress_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tid, d, t, done, err)| *tid == 20 && *done && *d == *t && err.is_empty())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("remote commit receipt");
+        assert_eq!(
+            std::fs::read(srv_dl_dir.join("upload.bin")).unwrap(),
+            cli_payload
         );
 
         // 5. Disconnect cleans up and subsequent sends return false

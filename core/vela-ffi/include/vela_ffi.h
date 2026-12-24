@@ -179,7 +179,7 @@ bool vela_server_authorize_file_transfer(
 bool vela_server_set_file_download_dir(const VelaServerHandle *handle, const char *dir_path);
 
 /// Asynchronously streams a local file to the active connected client over a secondary bidi QUIC stream,
-/// emitting `FileProgress` control messages at start and completion. Returns true if transfer was scheduled.
+/// emitting `FileProgress` control messages through 100% (done=false) or failure. Only a receiver can confirm save.
 bool vela_server_send_file(
     const VelaServerHandle *handle,
     uint64_t transfer_id,
@@ -446,7 +446,7 @@ bool vela_client_authorize_file_transfer(
 );
 
 /// Asynchronously streams a local file to the connected host over a secondary bidi QUIC stream (`0x04`),
-/// emitting `FileProgress` control messages at start, throttled progress, and completion/failure.
+/// emitting `FileProgress` control messages through 100% (done=false) or failure. Only a receiver can confirm save.
 /// Returns true if the transfer was scheduled.
 bool vela_client_send_file(
     const VelaClientHandle *handle,

@@ -1927,7 +1927,7 @@ pub unsafe extern "C" fn vela_server_set_file_download_dir(
 }
 
 /// Streams a local file to the active client over a secondary bidi QUIC stream,
-/// sending `ControlMessage::FileProgress` at start and completion/failure via the ordered control pump.
+/// sending `ControlMessage::FileProgress` through 100% (done=false) or failure via the ordered control pump.
 ///
 /// # Safety
 /// `handle` must be null or a live server handle; `file_path` must be a valid NUL-terminated UTF-8 C string.
@@ -2008,7 +2008,7 @@ pub unsafe extern "C" fn vela_server_send_file(
                     transfer_id,
                     bytes_done: sent_bytes,
                     total_bytes: sent_bytes,
-                    done: true,
+                    done: false, // 0x01 confirms staging. Only the receiver can confirm final save.
                     error: String::new(),
                 },
                 Err(e) => ControlMessage::FileProgress {
@@ -3296,7 +3296,7 @@ pub unsafe extern "C" fn vela_client_authorize_file_transfer(
 }
 
 /// Streams a local file to the connected host over a secondary bidi QUIC stream (`0x04`),
-/// sending `ControlMessage::FileProgress` at start, throttled progress, and completion/failure
+/// sending `ControlMessage::FileProgress` through 100% (done=false) or failure
 /// both to the peer and locally via `VELA_CLIENT_EVENT_CONTROL_JSON`.
 ///
 /// # Safety
@@ -3374,7 +3374,7 @@ pub unsafe extern "C" fn vela_client_send_file(
                     transfer_id,
                     bytes_done: sent_bytes,
                     total_bytes: sent_bytes,
-                    done: true,
+                    done: false, // 0x01 confirms staging. Only the receiver can confirm final save.
                     error: String::new(),
                 },
                 Err(e) => ControlMessage::FileProgress {
@@ -4114,9 +4114,11 @@ mod tests {
                 p2,
                 ControlMessage::FileProgress {
                     transfer_id: 202,
-                    done: true,
+                    bytes_done,
+                    total_bytes,
+                    done: false,
                     ..
-                }
+                } if bytes_done == total_bytes && total_bytes == srv_payload.len() as u64
             ));
 
             client.close();
@@ -6205,7 +6207,7 @@ mod tests {
             );
 
             // Verify vela_server_send_file emits throttled intermediate done=false FileProgress
-            // updates followed by final done=true.
+            // updates through 100% without synthesizing a peer receipt.
             let src_c = CString::new(large_src.to_str().unwrap()).unwrap();
             assert!(unsafe { vela_server_send_file(handle, 707, src_c.as_ptr()) });
             let (xfer_id, _recv_path, recv_bytes, _sha) =
@@ -6214,7 +6216,7 @@ mod tests {
             assert_eq!(recv_bytes, large_len as u64);
 
             let mut intermediate_bytes = Vec::new();
-            let mut saw_done = false;
+            let mut saw_all_bytes = false;
             for _ in 0..32 {
                 let msg = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
                     .await
@@ -6230,16 +6232,17 @@ mod tests {
                 {
                     assert!(error.is_empty());
                     assert_eq!(total_bytes, large_len as u64);
-                    if done {
+                    assert!(!done, "stream ACK is not a receipt");
+                    if bytes_done == total_bytes {
                         assert_eq!(bytes_done, large_len as u64);
-                        saw_done = true;
+                        saw_all_bytes = true;
                         break;
                     } else if bytes_done > 0 {
                         intermediate_bytes.push(bytes_done);
                     }
                 }
             }
-            assert!(saw_done, "must receive final done=true FileProgress");
+            assert!(saw_all_bytes, "must receive 100% nonterminal byte progress");
             assert!(
                 intermediate_bytes.len() >= 2,
                 "expected >= 2 intermediate done=false FileProgress events, got {intermediate_bytes:?}"
@@ -6350,7 +6353,7 @@ mod tests {
             }
             assert!(state.connected.load(Ordering::SeqCst));
 
-            // 1. Successful transfer emits local intermediate done=false AND terminal done=true events
+            // 1. Local transport reports bytes only, even after the staging-file ACK
             let large_c = CString::new(large_src.to_str().unwrap()).unwrap();
             assert!(unsafe { vela_server_send_file(handle, 808, large_c.as_ptr()) });
             let (xfer_id, _recv_path, recv_bytes, _sha) =
@@ -6369,9 +6372,10 @@ mod tests {
                             m,
                             ControlMessage::FileProgress {
                                 transfer_id: 808,
-                                done: true,
+                                bytes_done,
+                                total_bytes,
                                 ..
-                            }
+                            } if bytes_done == total_bytes
                         )
                     });
                 if done_seen {
@@ -6411,13 +6415,14 @@ mod tests {
                 "local intermediate bytes_done must be monotonic: {intermediate_808:?}"
             );
             assert!(
-                progress_808.iter().any(|(b, total, done, err)| *done
+                progress_808.iter().any(|(b, total, done, err)| !*done
                     && err.is_empty()
                     && *b == large_len as u64
                     && *total == large_len as u64),
-                "expected local terminal done=true success FileProgress, got {progress_808:?}"
+                "expected nonterminal local byte progress, got {progress_808:?}"
             );
 
+            assert!(!progress_808.iter().any(|(_, _, done, _)| *done));
             // 2. Peer-rejected transfer emits local terminal done=true error FileProgress event
             client.set_file_transfer_authorizer(|_, _| false);
             let small_c = CString::new(small_src.to_str().unwrap()).unwrap();
@@ -8903,7 +8908,7 @@ mod tests {
         assert_eq!(std::fs::read(&recv_path).unwrap(), srv_payload);
         assert_eq!(received["sha256_hex"].as_str().unwrap().len(), 64);
 
-        // 4. Client -> Host transfer (> 1 MiB) emits throttled intermediate FileProgress + done=true.
+        // 4. Client -> Host transfer (> 1 MiB) emits only nonterminal byte progress.
         let empty_src = tmp.join("empty.bin");
         std::fs::write(&empty_src, b"").unwrap();
         let empty_c = CString::new(empty_src.to_string_lossy().as_ref()).unwrap();
@@ -8919,23 +8924,26 @@ mod tests {
         assert!(unsafe { vela_client_send_file(cli_handle, 601, cli_src_c.as_ptr()) });
 
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
-        let mut saw_done = false;
+        let mut saw_all_bytes = false;
         while std::time::Instant::now() < deadline {
             if state.progress_events.lock().unwrap().iter().any(
                 |(tid, done_b, total_b, done, err)| {
                     *tid == 601
-                        && *done
+                        && !*done
                         && err.is_empty()
                         && *done_b == cli_payload.len() as u64
                         && *total_b == cli_payload.len() as u64
                 },
             ) {
-                saw_done = true;
+                saw_all_bytes = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(saw_done, "expected terminal done=true FileProgress for 601");
+        assert!(
+            saw_all_bytes,
+            "expected nonterminal 100% byte progress for 601"
+        );
         let saw_intermediate = state.progress_events.lock().unwrap().iter().any(
             |(tid, done_b, total_b, done, err)| {
                 *tid == 601 && !*done && *done_b > 0 && *done_b < *total_b && err.is_empty()
@@ -8946,6 +8954,14 @@ mod tests {
             "expected throttled intermediate done=false FileProgress for 1.2MB upload"
         );
 
+        assert!(
+            !state
+                .progress_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _, _, done, _)| *id == 601 && *done)
+        );
         // 5. Disconnect cleans up cleanly and subsequent calls fail safely.
         unsafe { vela_client_disconnect(cli_handle) };
         assert!(!unsafe { vela_client_authorize_file_transfer(cli_handle, 700, 1024) });

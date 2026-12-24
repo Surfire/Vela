@@ -1039,7 +1039,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
                     transfer_id: xfer_id,
                     bytes_done: sent_bytes,
                     total_bytes: sent_bytes,
-                    done: true,
+                    done: false, // 0x01 confirms staging. Only the receiver can confirm final save.
                     error: String::new(),
                 },
                 Err(e) => ControlMessage::FileProgress {

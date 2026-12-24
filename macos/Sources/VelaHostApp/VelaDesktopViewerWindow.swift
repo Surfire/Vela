@@ -44,9 +44,11 @@ struct ViewerFileTransferBanner: Equatable, Sendable {
     let message: String
     let isError: Bool
     let savedURL: URL?
+    var awaitingReceipt = false
 }
 
 private struct SlotFileTransferState {
+    var deliveries = FileDeliveryTracker()
     var pendingIncoming: [ViewerIncomingFileOffer] = []
     var acceptedIncoming: [UInt64: ViewerIncomingFileOffer] = [:]
     var pendingOutgoing: [UInt64: (url: URL, filename: String, sizeBytes: UInt64)] = [:]
@@ -158,7 +160,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private var slotColorMetadata: [String: (primaries: String?, transfer: String?)] = [:]
     private var slotGamepadStatus: [String: (driverReady: Bool, warningMessage: String?)] = [:]
     private var slotFileTransfers: [String: SlotFileTransferState] = [:]
-    private var nextFileTransferId: UInt64 = 1
+    private var nextFileTransferId: UInt64 = 1 << 40
     private static let maxFileTransferBytes: UInt64 = 512 * 1024 * 1024
     private static let maxPendingFileOffers: Int = 16
     private let fileTransferQueue = DispatchQueue(label: "com.vela.viewer.filetransfer", qos: .utility)
@@ -1550,7 +1552,16 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             slotScreenLockInfo.removeValue(forKey: rawSlotId)
             slotColorMetadata.removeValue(forKey: rawSlotId)
             slotGamepadStatus.removeValue(forKey: rawSlotId)
-            slotFileTransfers.removeValue(forKey: rawSlotId)
+            if let files = slotFileTransfers.removeValue(forKey: rawSlotId) {
+                if files.banner?.isError == true {
+                    slotFileTransfers[rawSlotId] = SlotFileTransferState(banner: files.banner)
+                } else if files.deliveries.count > 0 || !files.pendingOutgoing.isEmpty || !files.acceptedIncoming.isEmpty {
+                    slotFileTransfers[rawSlotId] = SlotFileTransferState(banner: ViewerFileTransferBanner(
+                        message: "连接中断，文件保存未确认", isError: true, savedURL: nil
+                    ))
+                }
+                syncFileTransferPublishedIfActive(slotId: rawSlotId)
+            }
             announcedGamepadSlotsByHost.removeValue(forKey: rawSlotId)
             cancelGamepadDriverRetry(forSlotId: rawSlotId)
             lastLoggedViewerVideoKeyBySlot.removeValue(forKey: rawSlotId)
@@ -2488,11 +2499,14 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
 
         var state = slotFileTransfers[slotId] ?? SlotFileTransferState()
-        guard state.pendingIncoming.count < Self.maxPendingFileOffers else {
+        guard state.pendingIncoming.count < Self.maxPendingFileOffers,
+              !state.pendingIncoming.contains(where: { $0.id == transferId }),
+              state.acceptedIncoming[transferId] == nil, state.pendingOutgoing[transferId] == nil,
+              !state.deliveries.contains(transferId) else {
             if let reject = ProtocolCodec.fileResponse(
                 transferId: transferId,
                 accepted: false,
-                reason: "too many pending file offers"
+                reason: "duplicate or too many pending file offers"
             ) {
                 _ = bridges[slotId]?.sendControlJSON(reject)
             }
@@ -2518,7 +2532,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         else { return }
 
         let offer = state.pendingIncoming.remove(at: idx)
-        guard bridge.authorizeFileTransfer(transferId: offer.id, maxSizeBytes: offer.sizeBytes) else {
+        guard bridge.authorizeFileTransfer(transferId: offer.id, maxSizeBytes: offer.sizeBytes),
+              let accept = ProtocolCodec.fileResponse(transferId: offer.id, accepted: true, reason: ""),
+              bridge.sendControlJSON(accept) else {
+            if let reject = ProtocolCodec.fileResponse(transferId: offer.id, accepted: false, reason: "could not authorize transfer") {
+                bridge.sendControlJSON(reject)
+            }
             state.banner = ViewerFileTransferBanner(
                 message: "无法授权接收「\(offer.filename)」，连接可能已断开",
                 isError: true,
@@ -2540,10 +2559,6 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         state.banner = nil
         slotFileTransfers[slotId] = state
         syncFileTransferPublishedIfActive(slotId: slotId)
-
-        if let acceptMsg = ProtocolCodec.fileResponse(transferId: offer.id, accepted: true, reason: "") {
-            _ = bridge.sendControlJSON(acceptMsg)
-        }
     }
 
     func declineIncomingFileOffer(_ transferId: UInt64) {
@@ -2619,24 +2634,14 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             return
         }
 
-        let fm = FileManager.default
-        if let attrs = try? fm.attributesOfItem(atPath: sourceURL.path),
-           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
-            failTransfer("symlink_rejected", "已拒绝接收不安全的符号链接文件")
+        let finalURL: URL
+        do {
+            finalURL = try VelaP2PBridge.commitReceivedFile(
+                sourceURL, filename: offered.filename, in: downloadsDirectoryURL, sizeBytes: sizeBytes
+            )
+        } catch {
+            failTransfer("commit_failed", "保存「\(offered.filename)」失败：\(error.localizedDescription)")
             return
-        }
-
-        let downloadDir = downloadsDirectoryURL
-        let dest = VelaP2PBridge.destinationURL(forIncomingFilename: offered.filename, in: downloadDir)
-        var finalURL = sourceURL
-        if dest.path != sourceURL.path {
-            do {
-                try fm.moveItem(at: sourceURL, to: dest)
-                finalURL = dest
-            } catch {
-                failTransfer("commit_failed", "保存「\(offered.filename)」失败：\(error.localizedDescription)")
-                return
-            }
         }
 
         if let doneMsg = ProtocolCodec.fileProgress(
@@ -2670,31 +2675,21 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         else { return }
 
         if accepted {
-            state.activeTransfer = ViewerActiveFileTransfer(
-                transferId: transferId,
-                direction: .sending,
-                filename: pending.filename,
-                bytesDone: 0,
-                totalBytes: pending.sizeBytes
-            )
-            state.banner = nil
+            if bridges[slotId]?.sendFile(transferId: transferId, filePath: pending.url.path) == true {
+                state.deliveries.start(transferId, filename: pending.filename, sizeBytes: pending.sizeBytes)
+                state.activeTransfer = ViewerActiveFileTransfer(
+                    transferId: transferId, direction: .sending, filename: pending.filename,
+                    bytesDone: 0, totalBytes: pending.sizeBytes
+                )
+                state.banner = nil
+            } else {
+                if state.activeTransfer?.transferId == transferId { state.activeTransfer = nil }
+                state.banner = ViewerFileTransferBanner(
+                    message: "发送「\(pending.filename)」失败：无法打开传输流", isError: true, savedURL: nil
+                )
+            }
             slotFileTransfers[slotId] = state
             syncFileTransferPublishedIfActive(slotId: slotId)
-
-            let started = bridges[slotId]?.sendFile(transferId: transferId, filePath: pending.url.path) ?? false
-            if !started {
-                var updated = slotFileTransfers[slotId] ?? SlotFileTransferState()
-                if updated.activeTransfer?.transferId == transferId {
-                    updated.activeTransfer = nil
-                }
-                updated.banner = ViewerFileTransferBanner(
-                    message: "发送「\(pending.filename)」失败：无法打开传输流",
-                    isError: true,
-                    savedURL: nil
-                )
-                slotFileTransfers[slotId] = updated
-                syncFileTransferPublishedIfActive(slotId: slotId)
-            }
         } else {
             if state.activeTransfer?.transferId == transferId {
                 state.activeTransfer = nil
@@ -2717,44 +2712,26 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         done: Bool,
         error: String
     ) {
-        var state = slotFileTransfers[slotId] ?? SlotFileTransferState()
-        let trimmedErr = error.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedErr.isEmpty {
-            let name = (state.activeTransfer?.transferId == transferId ? state.activeTransfer?.filename : nil)
-                ?? state.acceptedIncoming.removeValue(forKey: transferId)?.filename
-                ?? state.pendingOutgoing.removeValue(forKey: transferId)?.filename
-                ?? "#\(transferId)"
-            if state.activeTransfer?.transferId == transferId {
-                state.activeTransfer = nil
-            }
+        guard var state = slotFileTransfers[slotId] else { return }
+        if let status = state.deliveries.progress(
+            transferId, bytesDone: bytesDone, totalBytes: totalBytes, done: done, error: error
+        ) {
             state.banner = ViewerFileTransferBanner(
-                message: "文件「\(name)」传输失败：\(trimmedErr)",
-                isError: true,
-                savedURL: nil
+                message: status.message, isError: status.isError, savedURL: nil,
+                awaitingReceipt: state.deliveries.contains(transferId)
             )
-            slotFileTransfers[slotId] = state
-            syncFileTransferPublishedIfActive(slotId: slotId)
-            return
-        }
-
-        if var active = state.activeTransfer, active.transferId == transferId {
-            active.bytesDone = bytesDone
-            if totalBytes > 0 {
-                active.totalBytes = totalBytes
-            }
-            if done && active.direction == .sending {
-                state.activeTransfer = nil
-                state.banner = ViewerFileTransferBanner(
-                    message: "已发送「\(active.filename)」",
-                    isError: false,
-                    savedURL: nil
-                )
-            } else {
-                state.activeTransfer = active
-            }
-            slotFileTransfers[slotId] = state
-            syncFileTransferPublishedIfActive(slotId: slotId)
-        }
+            if state.activeTransfer?.transferId == transferId { state.activeTransfer = nil }
+        } else if !error.isEmpty, let incoming = state.acceptedIncoming.removeValue(forKey: transferId) {
+            state.banner = ViewerFileTransferBanner(
+                message: "文件「\(incoming.filename)」传输失败：\(error)", isError: true, savedURL: nil
+            )
+            if state.activeTransfer?.transferId == transferId { state.activeTransfer = nil }
+        } else if !done, state.activeTransfer?.transferId == transferId,
+                  state.deliveries.contains(transferId) || state.acceptedIncoming[transferId] != nil {
+            state.activeTransfer?.bytesDone = bytesDone
+        } else { return }
+        slotFileTransfers[slotId] = state
+        syncFileTransferPublishedIfActive(slotId: slotId)
     }
 
     func presentSendFilePanel() {
@@ -2775,7 +2752,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     func sendLocalFiles(_ urls: [URL]) {
         guard let slotId = activeHostId,
               isConnected,
-              bridges[slotId] != nil
+              let bridge = bridges[slotId]
         else { return }
 
         let maxBytes = Self.maxFileTransferBytes
@@ -2813,7 +2790,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
                     DispatchQueue.main.async { [weak self] in
                         guard let self,
-                              let bridge = self.bridges[slotId],
+                              bridge === self.bridges[slotId],
                               self.sessionPool.slot(for: slotId)?.isConnected == true
                         else { return }
                         let transferId = self.nextFileTransferId
@@ -2834,19 +2811,24 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                         self.slotFileTransfers[slotId] = state
                         self.syncFileTransferPublishedIfActive(slotId: slotId)
 
-                        if let offerMsg = ProtocolCodec.fileOffer(
+                        guard let offerMsg = ProtocolCodec.fileOffer(
                             transferId: transferId,
                             filename: safeName,
                             sizeBytes: sizeBytes,
                             sha256Hex: sha256Hex
-                        ) {
-                            _ = bridge.sendControlJSON(offerMsg)
+                        ), bridge.sendControlJSON(offerMsg) else {
+                            state.pendingOutgoing.removeValue(forKey: transferId)
+                            state.activeTransfer = nil
+                            state.banner = ViewerFileTransferBanner(message: "发送文件请求失败", isError: true, savedURL: nil)
+                            self.slotFileTransfers[slotId] = state
+                            self.syncFileTransferPublishedIfActive(slotId: slotId)
+                            return
                         }
                     }
                 } catch {
                     let message = error.localizedDescription
                     DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
+                        guard let self, bridge === self.bridges[slotId] else { return }
                         var state = self.slotFileTransfers[slotId] ?? SlotFileTransferState()
                         state.banner = ViewerFileTransferBanner(message: message, isError: true, savedURL: nil)
                         self.slotFileTransfers[slotId] = state
@@ -3421,10 +3403,12 @@ struct VelaDesktopViewerView: View {
 
     @ViewBuilder
     private func fileTransferBannerOverlay(_ banner: ViewerFileTransferBanner) -> some View {
+        let tint = banner.isError ? palette.red : (banner.awaitingReceipt ? palette.amber : Color(hex: 0x5CE6A0))
+        let icon = banner.isError ? "exclamationmark.triangle.fill" : (banner.awaitingReceipt ? "clock" : "checkmark.circle.fill")
         HStack(spacing: 10) {
-            Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+            Image(systemName: icon)
                 .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(banner.isError ? palette.red : Color(hex: 0x5CE6A0))
+                .foregroundStyle(tint)
             Text(banner.message)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white)
@@ -3455,7 +3439,7 @@ struct VelaDesktopViewerView: View {
         .background(Color(hex: 0x161618, opacity: 0.90), in: Capsule())
         .overlay(
             Capsule().strokeBorder(
-                banner.isError ? palette.red.opacity(0.45) : Color(hex: 0x5CE6A0, opacity: 0.4),
+                tint.opacity(0.45),
                 lineWidth: 1
             )
         )

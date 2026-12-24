@@ -5781,33 +5781,18 @@ async fn handle_session_with_options(
                             .await?;
                         continue;
                     }
-                    let registered = pending_offers.register(
+                    let response = pending_offers.response_for_offer(
                         transfer_id,
                         PendingFileOffer {
                             filename: safe_name,
                             size_bytes,
                             expected_sha256: sha256_hex.trim().to_ascii_lowercase(),
                         },
+                        &platform.downloads_dir(),
                     );
-                    if !registered {
-                        session
-                            .send_control(&ControlMessage::FileResponse {
-                                transfer_id,
-                                accepted: false,
-                                reason: "too many pending file transfers".to_string(),
-                            })
-                            .await?;
-                        continue;
-                    }
-                    session
-                        .send_control(&ControlMessage::FileResponse {
-                            transfer_id,
-                            accepted: true,
-                            reason: String::new(),
-                        })
-                        .await?;
+                    session.send_control(&response).await?;
                 }
-                ControlMessage::FileResponse { transfer_id, .. } => {
+                ControlMessage::FileProgress { transfer_id, error, .. } if !error.is_empty() => {
                     pending_offers.remove(transfer_id);
                 }
                 ControlMessage::Ping { ts_us } => {
@@ -7153,6 +7138,27 @@ mod tests {
                 ..
             }
         ));
+        // A second offer must not replace a previously accepted file.
+        client
+            .send_control(&ControlMessage::FileOffer {
+                transfer_id: 1,
+                filename: "other.txt".into(),
+                size_bytes: 11,
+                sha256_hex: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                client.recv_control().await.unwrap(),
+                ControlMessage::FileResponse {
+                    transfer_id: 1,
+                    accepted: false,
+                    ..
+                }
+            ),
+            "duplicate offer must not replace the accepted metadata"
+        );
         client.send_file_stream(1, &f1).await.unwrap();
         assert!(matches!(
             client.recv_control().await.unwrap(),
@@ -7230,6 +7236,30 @@ mod tests {
             b"version-two-longer"
         );
         assert!(!dl_dir.join("bad.txt").exists());
+
+        std::fs::remove_dir_all(&dl_dir).unwrap();
+        std::fs::write(&dl_dir, b"not a downloads directory").unwrap();
+        client
+            .send_control(&ControlMessage::FileOffer {
+                transfer_id: 4,
+                filename: "blocked.txt".into(),
+                size_bytes: 11,
+                sha256_hex: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                client.recv_control().await.unwrap(),
+                ControlMessage::FileResponse {
+                    transfer_id: 4,
+                    accepted: false,
+                    ..
+                }
+            ),
+            "an unusable destination cannot accept an upload"
+        );
+        std::fs::remove_file(&dl_dir).unwrap();
 
         client
             .send_control(&ControlMessage::Disconnect)

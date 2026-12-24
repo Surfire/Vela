@@ -1208,6 +1208,7 @@ pub struct ActiveFileTransferUi {
 pub struct FileTransferBannerUi {
     pub message: String,
     pub is_error: bool,
+    pub awaiting_receipt: bool,
     pub saved_path: Option<std::path::PathBuf>,
 }
 
@@ -1218,6 +1219,7 @@ pub struct ViewerFileTransferState {
     pub pending_incoming: std::collections::VecDeque<IncomingFileOfferUi>,
     pub accepted_incoming: std::collections::HashMap<u64, IncomingFileOfferUi>,
     pub pending_outgoing: std::collections::HashMap<u64, OutboundFilePending>,
+    awaiting_receipt: std::collections::HashMap<u64, (String, u64)>,
     pub active_transfer: Option<ActiveFileTransferUi>,
     pub banner: Option<FileTransferBannerUi>,
     next_transfer_id: u64,
@@ -1231,7 +1233,8 @@ impl Default for ViewerFileTransferState {
             pending_outgoing: std::collections::HashMap::new(),
             active_transfer: None,
             banner: None,
-            next_transfer_id: 1,
+            awaiting_receipt: Default::default(),
+            next_transfer_id: 1 << 40, // Keep viewer offers distinct from legacy and host IDs.
         }
     }
 }
@@ -1262,6 +1265,19 @@ impl ViewerFileTransferState {
         sha256_hex: &str,
         zh: bool,
     ) -> Option<ControlMessage> {
+        if self.pending_outgoing.contains_key(&transfer_id)
+            || self.awaiting_receipt.contains_key(&transfer_id)
+            || self.accepted_incoming.contains_key(&transfer_id)
+            || self
+                .pending_incoming
+                .iter()
+                .any(|offer| offer.transfer_id == transfer_id)
+        {
+            return Some(reject_incoming_file_offer_with_reason(
+                transfer_id,
+                "duplicate transfer ID",
+            ));
+        }
         let Some(safe_name) = crate::session::file_transfer::sanitize_offer_filename(raw_filename)
         else {
             return Some(reject_incoming_file_offer_with_reason(
@@ -1283,6 +1299,7 @@ impl ViewerFileTransferState {
                     format!("Rejected '{safe_name}': exceeds 512 MiB limit")
                 },
                 is_error: true,
+                awaiting_receipt: false,
                 saved_path: None,
             });
             return Some(reject_incoming_file_offer_with_reason(
@@ -1422,6 +1439,7 @@ impl ViewerFileTransferState {
         self.banner = Some(FileTransferBannerUi {
             message: msg,
             is_error: true,
+            awaiting_receipt: false,
             saved_path: None,
         });
     }
@@ -1437,6 +1455,8 @@ impl ViewerFileTransferState {
     ) -> Option<OutboundFilePending> {
         let pending = self.pending_outgoing.remove(&transfer_id)?;
         if accepted {
+            self.awaiting_receipt
+                .insert(transfer_id, (pending.filename.clone(), pending.size_bytes));
             self.active_transfer = Some(ActiveFileTransferUi {
                 transfer_id,
                 direction: FileTransferDirection::Sending,
@@ -1469,6 +1489,7 @@ impl ViewerFileTransferState {
             self.banner = Some(FileTransferBannerUi {
                 message,
                 is_error: true,
+                awaiting_receipt: false,
                 saved_path: None,
             });
             None
@@ -1485,64 +1506,64 @@ impl ViewerFileTransferState {
         error: &str,
         zh: bool,
     ) {
-        let trimmed_err = error.trim();
-        if !trimmed_err.is_empty() {
-            let name = self
-                .active_transfer
-                .as_ref()
-                .filter(|a| a.transfer_id == transfer_id)
-                .map(|a| a.filename.clone())
-                .or_else(|| {
-                    self.accepted_incoming
-                        .remove(&transfer_id)
-                        .map(|o| o.filename)
-                })
-                .or_else(|| {
-                    self.pending_outgoing
-                        .remove(&transfer_id)
-                        .map(|o| o.filename)
-                })
-                .unwrap_or_else(|| format!("#{transfer_id}"));
-            if self
-                .active_transfer
-                .as_ref()
-                .is_some_and(|a| a.transfer_id == transfer_id)
-            {
-                self.active_transfer = None;
+        let outgoing = self.awaiting_receipt.get(&transfer_id);
+        let incoming = self.accepted_incoming.get(&transfer_id);
+        let Some((name, size)) = outgoing
+            .map(|(name, size)| (name, *size))
+            .or_else(|| incoming.map(|offer| (&offer.filename, offer.size_bytes)))
+        else {
+            return;
+        };
+        let active = self
+            .active_transfer
+            .as_mut()
+            .filter(|t| t.transfer_id == transfer_id);
+        if error.is_empty() && (incoming.is_some() || (!done && bytes_done < size)) {
+            // A legacy sender can report done before our local verification and rename.
+            if let Some(active) = active {
+                active.bytes_done = bytes_done.min(size);
             }
-            self.banner = Some(FileTransferBannerUi {
-                message: if zh {
-                    format!("文件「{name}」传输失败：{trimmed_err}")
-                } else {
-                    format!("Transfer failed for '{name}': {trimmed_err}")
-                },
-                is_error: true,
-                saved_path: None,
-            });
             return;
         }
-
-        if let Some(ref mut active) = self.active_transfer
-            && active.transfer_id == transfer_id
-        {
-            active.bytes_done = bytes_done;
-            if total_bytes > 0 {
-                active.total_bytes = total_bytes;
+        let mismatch = bytes_done != size || total_bytes != size;
+        let failed = !error.is_empty() || mismatch;
+        let message = if failed {
+            let detail = if !error.is_empty() {
+                error
+            } else if zh {
+                "回执大小不符"
+            } else {
+                "receipt size mismatch"
+            };
+            if zh {
+                format!("文件「{name}」传输失败：{detail}")
+            } else {
+                format!("Transfer failed for '{name}': {detail}")
             }
-            if done && active.direction == FileTransferDirection::Sending {
-                let sent_name = active.filename.clone();
-                self.active_transfer = None;
-                self.banner = Some(FileTransferBannerUi {
-                    message: if zh {
-                        format!("已发送「{sent_name}」")
-                    } else {
-                        format!("Sent '{sent_name}'")
-                    },
-                    is_error: false,
-                    saved_path: None,
-                });
+        } else if !done {
+            if zh {
+                format!("对方保存未确认：「{name}」")
+            } else {
+                format!("Remote save unconfirmed: '{name}'")
             }
+        } else if zh {
+            format!("对方已保存「{name}」")
+        } else {
+            format!("Remote saved '{name}'")
+        };
+        if active.is_some() {
+            self.active_transfer = None;
         }
+        if done || failed {
+            self.awaiting_receipt.remove(&transfer_id);
+            self.accepted_incoming.remove(&transfer_id);
+        }
+        self.banner = Some(FileTransferBannerUi {
+            message,
+            is_error: failed,
+            awaiting_receipt: !failed && !done,
+            saved_path: None,
+        });
     }
 
     /// Handles local completion of an incoming QUIC file stream after SHA-256 verification and
@@ -1586,6 +1607,7 @@ impl ViewerFileTransferState {
                     format!("Failed to receive '{display_name}': {trimmed_err}")
                 },
                 is_error: true,
+                awaiting_receipt: false,
                 saved_path: None,
             });
         } else {
@@ -1602,6 +1624,7 @@ impl ViewerFileTransferState {
                     format!("Saved to Downloads: {final_name} ({size_label})")
                 },
                 is_error: false,
+                awaiting_receipt: false,
                 saved_path,
             });
         }
@@ -1611,12 +1634,26 @@ impl ViewerFileTransferState {
         self.banner = None;
     }
 
-    pub fn reset_on_disconnect(&mut self) {
+    pub fn reset_on_disconnect(&mut self, zh: bool) {
+        if !self.banner.as_ref().is_some_and(|b| b.is_error)
+            && (!self.awaiting_receipt.is_empty()
+                || !self.pending_outgoing.is_empty()
+                || !self.accepted_incoming.is_empty())
+        {
+            self.set_error_banner(
+                if zh {
+                    "连接中断，文件保存未确认"
+                } else {
+                    "Disconnected — file save unconfirmed"
+                }
+                .into(),
+            );
+        }
+        self.awaiting_receipt.clear();
         self.pending_incoming.clear();
         self.accepted_incoming.clear();
         self.pending_outgoing.clear();
         self.active_transfer = None;
-        self.banner = None;
     }
 }
 
@@ -2971,9 +3008,6 @@ mod win32 {
             let Some(slot) = self.pool.active_slot() else {
                 return false;
             };
-            if !slot.is_connected {
-                return false;
-            }
             self.slot_file_states
                 .borrow()
                 .get(&slot.id)
@@ -3353,6 +3387,9 @@ mod win32 {
         }
 
         fn reconnect_slot(&self, slot_id: &str) {
+            if let Some(state) = self.slot_file_states.borrow_mut().get_mut(slot_id) {
+                state.reset_on_disconnect(self.is_zh());
+            }
             self.pending_handoff_deadlines.borrow_mut().remove(slot_id);
             if self.pool.is_slot_active(slot_id) {
                 self.release_held_input_to_slot(Some(slot_id), true);
@@ -3662,6 +3699,7 @@ mod win32 {
         }
 
         fn disconnect_runtime_slot(&self, slot_id: &str) {
+            self.slot_file_states.borrow_mut().remove(slot_id);
             self.pending_handoff_deadlines.borrow_mut().remove(slot_id);
             if self.pool.is_slot_active(slot_id) {
                 self.release_held_input_to_slot(Some(slot_id), true);
@@ -3937,6 +3975,9 @@ mod win32 {
                             h.disconnect();
                         }
 
+                        if let Some(state) = self.slot_file_states.borrow_mut().get_mut(&slot_id) {
+                            state.reset_on_disconnect(self.is_zh());
+                        }
                         // Only the matching generation may consume this slot's unlock receipt.
                         let recent_windows_unlock = self
                             .slot_lock_states
@@ -3984,8 +4025,8 @@ mod win32 {
                         self.arm_next_handoff_timer();
                         self.coordinator.borrow_mut().invalidate_slot(&slot_id);
                         self.slot_lock_states.borrow_mut().remove(&slot_id);
-                        self.slot_file_states.borrow_mut().remove(&slot_id);
                         if kind == DisconnectKind::UserRequested {
+                            self.slot_file_states.borrow_mut().remove(&slot_id);
                             // Explicit local disconnect already removed the slot in disconnect_slot.
                             if self.pool.slot(&slot_id).is_some() {
                                 let rem = self.pool.remove_slot(&slot_id);
@@ -4090,12 +4131,25 @@ mod win32 {
                                     filename.clone(),
                                     size_bytes,
                                 );
-                            h.send_control(ControlMessage::FileOffer {
+                            if !h.send_control(ControlMessage::FileOffer {
                                 transfer_id,
                                 filename,
                                 size_bytes,
                                 sha256_hex,
-                            });
+                            }) {
+                                let mut states = self.slot_file_states.borrow_mut();
+                                let st = states.entry(slot_id.clone()).or_default();
+                                st.pending_outgoing.remove(&transfer_id);
+                                st.active_transfer = None;
+                                st.set_error_banner(
+                                    if self.is_zh() {
+                                        "发送文件请求失败"
+                                    } else {
+                                        "Failed to send file offer"
+                                    }
+                                    .into(),
+                                );
+                            }
                             if self.pool.is_slot_active(&slot_id) {
                                 self.layout_children();
                                 self.repaint_toolbar();
@@ -4474,9 +4528,26 @@ mod win32 {
                         .or_default()
                         .on_file_response(transfer_id, accepted, &reason, zh);
                     if let Some(pending) = accepted_pending
-                        && let Some(h) = self.slots.borrow().get(slot_id)
+                        && !self.slots.borrow().get(slot_id).is_some_and(|h| {
+                            h.send_file(pending.transfer_id, pending.path, pending.size_bytes)
+                        })
                     {
-                        h.send_file(pending.transfer_id, pending.path, pending.size_bytes);
+                        self.slot_file_states
+                            .borrow_mut()
+                            .entry(slot_id.to_string())
+                            .or_default()
+                            .on_file_progress(
+                                transfer_id,
+                                0,
+                                pending.size_bytes,
+                                true,
+                                if zh {
+                                    "无法启动发送"
+                                } else {
+                                    "could not start sending"
+                                },
+                                zh,
+                            );
                     }
                     if is_active {
                         self.layout_children();
@@ -5774,6 +5845,8 @@ mod win32 {
                     }
                     let col = if banner.is_error {
                         rgb(0xFF, 0x8A, 0x80)
+                    } else if banner.awaiting_receipt {
+                        rgb(0xFF, 0xCC, 0x80)
                     } else {
                         rgb(0x86, 0xEF, 0xAC)
                     };
@@ -6193,9 +6266,29 @@ mod win32 {
                             .get_mut(&slot_id)
                             .and_then(|st| st.accept_incoming_offer(transfer_id));
                         if let Some(offer) = pending
-                            && let Some(h) = self.slots.borrow().get(&slot_id)
+                            && !self
+                                .slots
+                                .borrow()
+                                .get(&slot_id)
+                                .is_some_and(|h| h.authorize_incoming_file(transfer_id, offer))
                         {
-                            h.authorize_incoming_file(transfer_id, offer);
+                            let zh = self.is_zh();
+                            self.slot_file_states
+                                .borrow_mut()
+                                .entry(slot_id)
+                                .or_default()
+                                .on_file_received(
+                                    transfer_id,
+                                    "",
+                                    None,
+                                    0,
+                                    if zh {
+                                        "无法授权接收"
+                                    } else {
+                                        "could not authorize transfer"
+                                    },
+                                    zh,
+                                );
                         }
                         self.layout_children();
                         self.repaint_toolbar();
@@ -9129,6 +9222,65 @@ mod host_tests {
     }
 
     #[test]
+    fn file_receipts_are_bound_to_accepted_transfers_even_with_duplicate_names() {
+        let mut state = ViewerFileTransferState::default();
+        for id in [20, 21] {
+            state.register_outgoing_offer(id, "report.pdf".into(), "report.pdf".into(), id);
+            state.on_file_progress(id, id, id, true, "", false);
+            assert!(
+                state.banner.is_none(),
+                "an unaccepted offer cannot be delivered"
+            );
+            assert!(state.on_file_response(id, true, "", false).is_some());
+        }
+        state.on_file_progress(20, 20, 20, false, "", false);
+        assert!(
+            state
+                .banner
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("unconfirmed")
+        );
+        assert!(state.banner.as_ref().unwrap().awaiting_receipt);
+        state.on_file_progress(20, 20, 20, true, "", false);
+        assert!(state.banner.as_ref().unwrap().message.contains("saved"));
+        assert_eq!(state.active_transfer.as_ref().unwrap().transfer_id, 21);
+        state.on_file_progress(20, 20, 20, true, "stale", false);
+        assert!(!state.banner.as_ref().unwrap().is_error);
+        state.on_file_progress(21, 21, 22, true, "", false);
+        assert!(state.banner.as_ref().unwrap().is_error);
+        state.reset_on_disconnect(false);
+        assert!(state.banner.as_ref().unwrap().is_error);
+        state.register_outgoing_offer(22, "old.bin".into(), "old.bin".into(), 8);
+        state.on_file_response(22, true, "", false);
+        state.on_file_progress(22, 8, 8, false, "", false);
+        state.reset_on_disconnect(false);
+        state.on_file_progress(22, 8, 8, true, "", false);
+        assert!(
+            state
+                .banner
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("unconfirmed")
+        );
+        state.on_incoming_offer(23, "blocked.bin", 8, "", false);
+        state.accept_incoming_offer(23);
+        state.on_file_progress(23, 8, 8, true, "", false);
+        state.on_file_received(23, "blocked.bin", None, 8, "commit_failed", false);
+        state.reset_on_disconnect(false);
+        assert!(
+            state
+                .banner
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("commit_failed")
+        );
+    }
+
+    #[test]
     fn viewer_file_transfer_state_consent_progress_and_limits() {
         let mut state = ViewerFileTransferState::default();
         assert!(!state.has_visible_bar());
@@ -9207,6 +9359,9 @@ mod host_tests {
             Some(FileTransferDirection::Receiving)
         );
 
+        state.on_file_progress(42, 4096, 4096, true, "", false);
+        assert!(state.accepted_incoming.contains_key(&42));
+        assert!(state.banner.is_none());
         // 5. Completing receipt with a saved path clears active_transfer and sets a revealable banner.
         let saved = std::path::PathBuf::from("/tmp/Downloads/report.pdf");
         state.on_file_received(42, "report.pdf", Some(saved.clone()), 4096, "", false);
@@ -9252,8 +9407,9 @@ mod host_tests {
         assert!(state.active_transfer.is_none());
         assert!(state.banner.as_ref().is_some_and(|b| b.is_error));
 
-        // 8. Disconnect clears all transfer state.
-        state.reset_on_disconnect();
+        // 8. Dismissed errors stay dismissed after disconnect.
+        state.dismiss_banner();
+        state.reset_on_disconnect(false);
         assert!(!state.has_visible_bar());
         assert_eq!(format_file_size(512), "512 B");
         assert_eq!(format_file_size(2048), "2.0 KB");

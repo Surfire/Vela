@@ -566,6 +566,11 @@ class SessionLifecycleAndSecurityTest {
             registry.registerOutgoing(PendingOutgoingFile("host-a", 1L, "a.bin", tmpA, 1000L))
             registry.registerOutgoing(PendingOutgoingFile("host-b", 1L, "b.bin", tmpB, 2000L))
 
+            assertTrue(registry.onFileProgress("host-b", 1L, 2000, 2000, true, "") is FileProgressOutcome.NoOp)
+            registry.putAcceptedIncoming("host-a", PendingIncomingFileOffer(9L, "in.pdf", 123L))
+            assertTrue(registry.onFileProgress("host-a", 9L, 123, 123, true, "") is FileProgressOutcome.NoOp)
+            assertNotNull(registry.removeAcceptedIncoming("host-a", 9L))
+            registry.getOutgoing("host-a", 1L)!!.accepted = true
             // Cross-cutting WS1 contract: intermediate FileProgress(done=false, bytesDone>0) updates banner ONLY,
             // never removes pendingOutgoing or deletes tempFile!
             val midOutcome = registry.onFileProgress(
@@ -581,6 +586,9 @@ class SessionLifecycleAndSecurityTest {
             assertNotNull("Intermediate done=false must keep pendingOutgoing", registry.getOutgoing("host-a", 1L))
             assertTrue("Intermediate done=false must keep tempFile", tmpA.exists())
 
+            val staged = registry.onFileProgress("host-a", 1L, 1000, 1000, false, "")
+            assertTrue((staged as FileProgressOutcome.InProgress).banner.contains("未确认"))
+            assertNotNull(registry.getOutgoing("host-a", 1L))
             // Completion on host-a (even while in standby!) deletes tmpA cleanly without touching host-b
             val doneOutcome = registry.onFileProgress(
                 hostId = "host-a",
@@ -599,7 +607,8 @@ class SessionLifecycleAndSecurityTest {
 
             // Disconnect on host-b cleans up its pending outgoing tempFile + pending offer cleanly
             registry.setPendingIncomingOffer("host-b", PendingIncomingFileOffer(9L, "in.pdf", 123L))
-            registry.cleanupHost("host-b")
+            assertTrue(registry.cleanupHost("host-b"))
+            assertTrue(registry.onFileProgress("host-b", 1L, 2000, 2000, true, "") is FileProgressOutcome.NoOp)
             assertNull(registry.getOutgoing("host-b", 1L))
             assertNull(registry.getPendingIncomingOffer("host-b"))
             assertFalse("Disconnected host tempFile must be deleted", tmpB.exists())

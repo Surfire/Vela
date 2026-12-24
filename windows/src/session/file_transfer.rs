@@ -32,12 +32,12 @@ impl PendingFileOfferRegistry {
         Self::default()
     }
 
-    /// Registers an accepted offer unless the pending queue has reached [`MAX_PENDING_FILE_OFFERS`].
+    /// Never replace an accepted offer, even when two files share a name or the peer reuses an ID.
     pub fn register(&self, transfer_id: u64, offer: PendingFileOffer) -> bool {
         self.inner
             .lock()
             .map(|mut map| {
-                if map.len() >= MAX_PENDING_FILE_OFFERS && !map.contains_key(&transfer_id) {
+                if map.len() >= MAX_PENDING_FILE_OFFERS || map.contains_key(&transfer_id) {
                     false
                 } else {
                     map.insert(transfer_id, offer);
@@ -45,6 +45,26 @@ impl PendingFileOfferRegistry {
                 }
             })
             .unwrap_or(false)
+    }
+
+    pub fn response_for_offer(
+        &self,
+        transfer_id: u64,
+        offer: PendingFileOffer,
+        directory: &Path,
+    ) -> ControlMessage {
+        let reason = if crate::config::ensure_safe_directory_no_reparse(directory).is_err() {
+            "download directory unavailable"
+        } else if !self.register(transfer_id, offer) {
+            "duplicate or too many pending file transfers"
+        } else {
+            ""
+        };
+        ControlMessage::FileResponse {
+            transfer_id,
+            accepted: reason.is_empty(),
+            reason: reason.into(),
+        }
     }
 
     pub fn take(&self, transfer_id: u64) -> Option<PendingFileOffer> {
