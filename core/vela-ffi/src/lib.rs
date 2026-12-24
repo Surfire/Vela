@@ -600,7 +600,7 @@ struct CallbackCtx {
 }
 
 impl CallbackCtx {
-    fn emit(&self, kind: u32, bytes: &[u8]) {
+    fn emit(&self, kind: u32, bytes: &[u8]) -> bool {
         self.barrier.run(|| {
             (self.cb)(
                 self.userdata as *mut c_void,
@@ -608,7 +608,7 @@ impl CallbackCtx {
                 bytes.as_ptr(),
                 bytes.len(),
             );
-        });
+        })
     }
 }
 
@@ -896,6 +896,51 @@ async fn run_video_pump(
 /// `"usb:wired"` or server-side loopback `127.0.0.1:<port>` / `[::1]:<port>`).
 fn is_usb_or_loopback_remote(remote: &str) -> bool {
     remote.starts_with("usb:") || remote.starts_with("127.0.0.1:") || remote.starts_with("[::1]:")
+}
+
+async fn wait_for_download_dir(
+    notify: &Notify,
+    mut current: impl FnMut() -> Option<PathBuf>,
+) -> PathBuf {
+    loop {
+        // notify_waiters() retains no permit for a future created after publication.
+        let changed = notify.notified();
+        if let Some(dir) = current() {
+            return dir;
+        }
+        changed.await;
+    }
+}
+
+async fn receive_files(
+    session: Arc<VelaSession>,
+    directory: Arc<Mutex<Option<PathBuf>>>,
+    changed: Arc<Notify>,
+    callback: CallbackCtx,
+    event_kind: u32,
+) {
+    while !session.is_closed() {
+        let dir = wait_for_download_dir(&changed, || {
+            directory.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        })
+        .await;
+        let Ok((transfer_id, path, size_bytes, sha256_hex)) =
+            session.accept_file_stream(&dir).await
+        else {
+            continue;
+        };
+        let payload = serde_json::json!({
+            "transfer_id": transfer_id,
+            "path": path.to_string_lossy(),
+            "size_bytes": size_bytes,
+            "sha256_hex": sha256_hex,
+        });
+        // A disconnect may have closed the callback barrier during the final ACK.
+        // Until the native app receives the path, cleanup still belongs to us.
+        if !serde_json::to_vec(&payload).is_ok_and(|json| callback.emit(event_kind, &json)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 struct VelaServerInner {
@@ -1401,39 +1446,13 @@ pub unsafe extern "C" fn vela_server_start_ex(
                         }
                     });
 
-                    // Background incoming file transfer loop (activates once download_dir is set)
-                    let file_sess = session.clone();
-                    let file_cb = cb.clone();
-                    let file_handle = tokio::spawn(async move {
-                        loop {
-                            let maybe_dir = dl_dir_slot
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
-                            let Some(dir) = maybe_dir else {
-                                dl_notify.notified().await;
-                                continue;
-                            };
-                            match file_sess.accept_file_stream(&dir).await {
-                                Ok((transfer_id, path, size_bytes, sha256_hex)) => {
-                                    let payload = serde_json::json!({
-                                        "transfer_id": transfer_id,
-                                        "path": path.to_string_lossy(),
-                                        "size_bytes": size_bytes,
-                                        "sha256_hex": sha256_hex,
-                                    });
-                                    if let Ok(json) = serde_json::to_vec(&payload) {
-                                        file_cb.emit(VELA_EVENT_FILE_RECEIVED, &json);
-                                    }
-                                }
-                                Err(_) => {
-                                    if file_sess.is_closed() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    });
+                    let file_handle = tokio::spawn(receive_files(
+                        session.clone(),
+                        dl_dir_slot,
+                        dl_notify,
+                        cb.clone(),
+                        VELA_EVENT_FILE_RECEIVED,
+                    ));
 
                     // Backward-compatible 0x09 RtcCapabilities uni-stream receive & reply loop
                     let rtc_caps_sess = session.clone();
@@ -2918,44 +2937,13 @@ pub unsafe extern "C" fn vela_client_connect(
             }
         });
 
-        // Background incoming file transfer loop (activates once download_dir is set)
-        let file_sess = session.clone();
-        let file_cb = cb_ctx.clone();
-        let dl_dir_slot = download_dir.clone();
-        let dl_notify = download_dir_notify.clone();
-        let file_handle = rt.spawn(async move {
-            loop {
-                let maybe_dir = dl_dir_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let Some(dir) = maybe_dir else {
-                    dl_notify.notified().await;
-                    if file_sess.is_closed() {
-                        break;
-                    }
-                    continue;
-                };
-                match file_sess.accept_file_stream(&dir).await {
-                    Ok((transfer_id, path, size_bytes, sha256_hex)) => {
-                        let payload = serde_json::json!({
-                            "transfer_id": transfer_id,
-                            "path": path.to_string_lossy(),
-                            "size_bytes": size_bytes,
-                            "sha256_hex": sha256_hex,
-                        });
-                        if let Ok(json) = serde_json::to_vec(&payload) {
-                            file_cb.emit(VELA_CLIENT_EVENT_FILE_RECEIVED, &json);
-                        }
-                    }
-                    Err(_) => {
-                        if file_sess.is_closed() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        let file_handle = rt.spawn(receive_files(
+            session.clone(),
+            download_dir.clone(),
+            download_dir_notify.clone(),
+            cb_ctx.clone(),
+            VELA_CLIENT_EVENT_FILE_RECEIVED,
+        ));
 
         // Control receive loop (drives session disconnect cleanup)
         let ctrl_recv_sess = session.clone();
@@ -8702,6 +8690,77 @@ mod tests {
             }),
             "expected VELA_RFB_EVENT_ERROR or DISCONNECTED with non-empty reason, got: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn file_receiver_stopped_callback_does_not_orphan_staged_file() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let root = std::env::temp_dir().join(format!(
+            "vela_stopped_files_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dst = root.join("downloads");
+        std::fs::create_dir_all(&dst).unwrap();
+        let source = root.join("sample");
+        std::fs::write(&source, b"staged").unwrap();
+        let directory = Arc::new(Mutex::new(Some(dst.clone())));
+        let receiver = tokio::spawn(async move {
+            let session = server.accept().await.unwrap();
+            session.recv_control().await.unwrap();
+            let callback = CallbackCtx {
+                cb: test_cb,
+                userdata: 0,
+                barrier: Arc::new(CallbackBarrier::new()),
+            };
+            // Disconnect suppresses callbacks even if the transfer itself completes.
+            callback.barrier.mark_stopped();
+            receive_files(
+                Arc::new(session),
+                directory,
+                Arc::new(Notify::new()),
+                callback,
+                VELA_CLIENT_EVENT_FILE_RECEIVED,
+            )
+            .await;
+        });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        client.send_file_stream(9, &source).await.unwrap();
+        client.close();
+        tokio::time::timeout(Duration::from_secs(3), receiver)
+            .await
+            .unwrap()
+            .unwrap();
+        let remaining = std::fs::read_dir(&dst).unwrap().count();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(remaining, 0, "callback refused the transfer of ownership");
+    }
+
+    #[tokio::test]
+    async fn file_receiver_observes_directory_set_between_read_and_wait() {
+        let notify = Notify::new();
+        let mut directory = None;
+        let waiting = wait_for_download_dir(&notify, || {
+            let snapshot = directory.clone();
+            if snapshot.is_none() {
+                // Publish exactly once while the reader still holds its empty snapshot.
+                directory = Some(PathBuf::from("downloads"));
+                notify.notify_waiters();
+            }
+            snapshot
+        });
+        let dir = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the only directory notification must not be lost");
+        assert_eq!(dir, PathBuf::from("downloads"));
     }
 
     #[test]
