@@ -89,6 +89,7 @@ internal interface VelaNativeBridge {
         p2pEnabled: Boolean,
         customRelayUrl: String,
         usbTransportMode: UsbTransportMode,
+        handoffAddr: String?,
         callback: VelaNativeCallback
     ): Long = connect(
         endpoints = endpoints,
@@ -227,7 +228,8 @@ class VelaNativeClient internal constructor(
         p2pEnabled: Boolean,
         customRelayUrl: String,
         callback: VelaNativeCallback,
-        usbTransportMode: UsbTransportMode = UsbTransportMode.AUTO
+        usbTransportMode: UsbTransportMode = UsbTransportMode.AUTO,
+        handoffAddr: String? = null
     ): Boolean {
         if (permanentlyClosed.get()) return false
         disconnect()
@@ -376,6 +378,7 @@ class VelaNativeClient internal constructor(
             p2pEnabled = p2pEnabled,
             customRelayUrl = customRelayUrl,
             usbTransportMode = usbTransportMode,
+            handoffAddr = handoffAddr,
             callback = wrapped
         )
         if (h == 0L) {
@@ -1272,6 +1275,7 @@ class VelaNativeClient internal constructor(
             p2pEnabled = p2pEnabled,
             customRelayUrl = customRelayUrl,
             usbTransportMode = UsbTransportMode.AUTO,
+            handoffAddr = null,
             callback = callback
         )
 
@@ -1282,9 +1286,20 @@ class VelaNativeClient internal constructor(
             p2pEnabled: Boolean,
             customRelayUrl: String,
             usbTransportMode: UsbTransportMode,
+            handoffAddr: String?,
             callback: VelaNativeCallback
         ): Long {
             ensureNativeLoaded()
+            if (handoffAddr != null) {
+                try {
+                    return nativeConnectForHandoff(
+                        endpoints, pinnedFingerprint, p2pEndpointId, p2pEnabled,
+                        customRelayUrl, usbTransportMode.jniCode, handoffAddr, callback
+                    )
+                } catch (_: UnsatisfiedLinkError) {
+                    // Older native libraries retain their normal race and USB priority.
+                }
+            }
             return try {
                 nativeConnectWithMode(
                     endpoints,
@@ -1516,6 +1531,18 @@ class VelaNativeClient internal constructor(
             p2pEnabled: Boolean,
             customRelayUrl: String,
             usbMode: Int,
+            callback: VelaNativeCallback
+        ): Long
+
+        @JvmStatic
+        private external fun nativeConnectForHandoff(
+            endpoints: Array<String>,
+            pinnedFingerprint: String,
+            p2pEndpointId: String,
+            p2pEnabled: Boolean,
+            customRelayUrl: String,
+            usbMode: Int,
+            handoffAddr: String,
             callback: VelaNativeCallback
         ): Long
 

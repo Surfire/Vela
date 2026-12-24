@@ -5014,6 +5014,11 @@ async fn handle_session_with_options(
                                     "UNSUPPORTED_NO_SERVICE",
                                     "Windows host requires VelaHostService (LocalSystem) privileges to unlock Winlogon",
                                 )
+                            } else if desktop_coordinator.state().is_legacy_screen_locked() {
+                                (
+                                    "WINLOGON_NOT_READY",
+                                    "Windows is locked. Use Ctrl+Alt+Del to open the sign-in screen.",
+                                )
                             } else {
                                 (
                                     "HOST_NOT_LOCKED",
@@ -13731,6 +13736,69 @@ mod tests {
                 break;
             }
         }
+
+        // Win+L can leave the lock curtain on Default. Offer SAS, never accept
+        // credentials there, even after the stable lock notification.
+        let curtain = LockStateSnapshot {
+            state: crate::lock_screen::DesktopState::Locked,
+            locked: true,
+            desktop_name: "Default".into(),
+            service_unlock_available: true,
+            ..Default::default()
+        };
+        lock_tx.send(curtain).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let ControlMessage::DesktopStateV2 {
+                    state: vela_protocol::DesktopStateKind::Locked,
+                    desktop_name,
+                    can_send_sas,
+                    input_frozen,
+                    ..
+                } = client.recv_control().await.unwrap()
+                {
+                    assert_eq!(desktop_name, "Default");
+                    assert!(can_send_sas && input_frozen);
+                    break;
+                }
+            }
+            let sas = InputEvent::Key {
+                mac_keycode: crate::lock_screen::MAC_KEYCODE_FORWARD_DELETE,
+                modifiers: crate::keymap::mac_modifiers::CONTROL
+                    | crate::keymap::mac_modifiers::OPTION,
+                down: true,
+            };
+            client
+                .send_control(&ControlMessage::Input(sas.clone()))
+                .await
+                .unwrap();
+            client
+                .send_control(&ControlMessage::UnlockSessionRequest {
+                    request_id: 93,
+                    username: String::new(),
+                    secret: "MustNotType".into(),
+                    auto_submit: true,
+                })
+                .await
+                .unwrap();
+            loop {
+                if let ControlMessage::UnlockSessionResponse {
+                    request_id: 93,
+                    accepted,
+                    error_code,
+                    ..
+                } = client.recv_control().await.unwrap()
+                {
+                    assert!(!accepted);
+                    assert_eq!(error_code.as_deref(), Some("WINLOGON_NOT_READY"));
+                    break;
+                }
+            }
+            assert!(platform.inputs.lock().unwrap().contains(&sas));
+            assert_eq!(platform.unlock_texts.lock().unwrap().len(), 1);
+        })
+        .await
+        .expect("lock curtain and SAS response");
 
         client
             .send_control(&ControlMessage::Disconnect)

@@ -9,7 +9,10 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use vela_protocol::ControlMessage;
-use vela_transport::{ClientIdentity, VelaServer, VelaSession, connect_direct_with_identity};
+use vela_transport::{
+    ClientIdentity, HostIdentity, UsbTransportPriority, VelaServer, VelaSession,
+    connect_direct_with_identity, connect_race_with_handoff, format_fingerprint_hex, tls,
+};
 
 const TEST_LIMIT: Duration = Duration::from_secs(5);
 const RECOVERY_LIMIT: Duration = Duration::from_millis(750);
@@ -389,4 +392,173 @@ async fn wan_unlock_detects_blackhole_immediately_after_submission_within_550ms(
     })
     .await
     .expect("test deadline");
+}
+
+fn handoff_listener() -> (quinn::Endpoint, quinn::ServerConfig, String) {
+    tls::install_crypto_provider();
+    let identity = HostIdentity::generate_ephemeral().unwrap();
+    let pin = format_fingerprint_hex(&identity.fingerprint);
+    let config = tls::build_server_config(&identity).unwrap();
+    let old = quinn::Endpoint::server(config.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
+    (old, config, pin)
+}
+
+async fn expect_handoff(restart: Duration, budget: Duration) {
+    let (old, config, pin) = handoff_listener();
+    let addr = old.local_addr().unwrap();
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let candidates = [silent.local_addr().unwrap(), addr];
+    let ping = ControlMessage::Ping { ts_us: 42 };
+    let pong = ControlMessage::Pong {
+        ts_us: 42,
+        rtt_us: 100,
+        fps: 60,
+        bitrate_kbps: 12_000,
+    };
+    let handoff = async {
+        old.accept().await.unwrap().refuse();
+        let refused = Instant::now();
+        // Refuse additional attempts while the retiring agent owns the port.
+        let shutdown = refused + restart - Duration::from_millis(150);
+        while let Ok(Some(attempt)) = timeout_at(shutdown, old.accept()).await {
+            attempt.refuse();
+        }
+        drop(old);
+        sleep_until(refused + restart).await;
+        let new = quinn::Endpoint::server(config, addr).unwrap();
+        let conn = new.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let expected = vela_protocol::encode_control(&ping).unwrap();
+        let mut frame = vec![0; expected.len()];
+        recv.read_exact(&mut frame).await.unwrap();
+        assert_eq!(frame, expected);
+        send.write_all(&vela_protocol::encode_control(&pong).unwrap())
+            .await
+            .unwrap();
+        (refused, new, conn)
+    };
+    let dial = async {
+        let (session, label, observed) = connect_race_with_handoff(
+            &candidates,
+            Some(&pin),
+            None,
+            false,
+            None,
+            None,
+            UsbTransportPriority::PreferLan,
+            Duration::from_secs(10),
+            Some(addr),
+        )
+        .await
+        .expect("recover the pinned direct path");
+        assert_eq!(label, addr.to_string());
+        assert_eq!(observed, pin);
+        session.send_control(&ping).await.unwrap();
+        assert_eq!(session.recv_control().await.unwrap(), pong);
+        Instant::now()
+    };
+    let ((refused, _endpoint, _conn), received, ready) = timeout(TEST_LIMIT, async {
+        tokio::join!(handoff, dial, silent.readable())
+    })
+    .await
+    .expect("handoff waited for an unrelated 10s QUIC timeout");
+    ready.unwrap();
+    let elapsed = received - refused;
+    assert!(
+        elapsed < budget,
+        "Pong after {elapsed:?}, expected under {budget:?}"
+    );
+}
+
+#[tokio::test]
+async fn handoff_redials_refused_address_while_another_candidate_is_silent() {
+    expect_handoff(Duration::from_secs(1), Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn handoff_700ms_restart_returns_pong_within_one_second() {
+    expect_handoff(Duration::from_millis(700), Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn handoff_never_retries_other_addresses_unpinned_dials_or_bad_certificates() {
+    let (server, _, pin) = handoff_listener();
+    let addr = server.local_addr().unwrap();
+    let other = "127.0.0.1:0".parse().unwrap();
+    let wrong_pin = "00".repeat(32);
+    for (hint, fingerprint, bad_cert) in [
+        (None, Some(pin.as_str()), false),
+        (Some(other), Some(pin.as_str()), false),
+        (Some(addr), None, false),
+        (Some(addr), Some(wrong_pin.as_str()), true),
+    ] {
+        let candidates = [addr];
+        let dial = connect_race_with_handoff(
+            &candidates,
+            fingerprint,
+            None,
+            false,
+            None,
+            None,
+            UsbTransportPriority::PreferLan,
+            TEST_LIMIT,
+            hint,
+        );
+        let accept = async {
+            let attempt = server.accept().await.unwrap();
+            if bad_cert {
+                assert!(attempt.await.is_err());
+            } else {
+                attempt.refuse();
+            }
+        };
+        let (result, ()) = timeout(TEST_LIMIT, async { tokio::join!(dial, accept) })
+            .await
+            .expect("unexpected redial");
+        let error = result.err().expect("must fail closed").to_string();
+        if bad_cert {
+            assert!(error.contains("fingerprint mismatch"), "{error}");
+        } else {
+            assert!(error.contains("refused"), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn handoff_cancellation_stops_pending_redial() {
+    let (server, _, pin) = handoff_listener();
+    let addr = server.local_addr().unwrap();
+    let candidates = [addr];
+    let original = {
+        let dial = connect_race_with_handoff(
+            &candidates,
+            Some(&pin),
+            None,
+            false,
+            None,
+            None,
+            UsbTransportPriority::PreferLan,
+            TEST_LIMIT,
+            Some(addr),
+        );
+        tokio::select! {
+            _ = dial => panic!("premature dial result"),
+            attempt = timeout(TEST_LIMIT, server.accept()) => {
+                let attempt = attempt.unwrap().unwrap();
+                let id = attempt.orig_dst_cid();
+                attempt.refuse();
+                id
+            },
+        }
+    };
+    // Cancelling Connecting can emit a close in another Initial for the same CID.
+    // A new connection ID would indicate an orphaned redial.
+    let until = Instant::now() + Duration::from_millis(500);
+    while let Ok(Some(attempt)) = timeout_at(until, server.accept()).await {
+        assert_eq!(
+            attempt.orig_dst_cid(),
+            original,
+            "redial after cancellation"
+        );
+    }
 }

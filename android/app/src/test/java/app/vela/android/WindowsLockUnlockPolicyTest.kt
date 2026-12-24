@@ -222,11 +222,43 @@ class WindowsLockUnlockPolicyTest {
     }
 
     @Test
+    fun windowsV2WaitsForWinlogonAndOffersOnlyAdvertisedSas() {
+        val waiting = SessionControlParser.parseDesktopStateV2(
+            JSONObject("""{"state":"locked","desktop_name":"Default","can_send_sas":true,"can_capture_secure_desktop":true}""")
+        )
+        fun resolve(state: DesktopStateV2Payload?) = WindowsLockUnlockPolicy.resolveDesktopState(
+            "windows", state, legacyLocked = true, screenSharingAvailable = true,
+            hostProtocolExtVersion = 2, hostSupportsDesktopStateV2 = true
+        )
+        val wake = resolve(waiting)
+        assertTrue(wake.isLocked && wake.keepLiveStream && wake.canSendSas)
+        assertFalse(wake.showUnlockBar)
+        assertFalse(wake.showWindowsUnlockBar)
+        assertFalse(wake.useQuicUnlockSession)
+        for (state in listOf(null, waiting.copy(canSendSas = false), waiting.copy(desktopName = "", canSendSas = false))) {
+            val blocked = resolve(state)
+            assertFalse(blocked.canSendSas)
+            assertFalse(blocked.showUnlockBar)
+            assertFalse(blocked.useQuicUnlockSession)
+        }
+        val winlogon = resolve(SessionControlParser.parseDesktopStateV2(
+            JSONObject("""{"state":"locked","desktop_name":" WinLogon ","can_send_sas":true,"can_capture_secure_desktop":true}""")
+        ))
+        assertTrue(winlogon.showUnlockBar && winlogon.useQuicUnlockSession && winlogon.canSendSas)
+        assertFalse(resolve(waiting.copy(desktopName = "Winlogon-old")).showUnlockBar)
+        assertFalse(resolve(waiting.copy(desktopName = "Winlogon", canSendSas = false)).canSendSas)
+        assertFalse(resolve(waiting.copy(state = DesktopStateKind.SECURE_PROMPT)).showUnlockBar)
+        assertTrue(WindowsLockUnlockPolicy.resolveDesktopState("macos", waiting, true, true, 2, true).showUnlockBar)
+        assertTrue(WindowsLockUnlockPolicy.resolveDesktopState("windows", waiting, true, true, 1, true).showUnlockBar)
+    }
+
+    @Test
     fun unifiedV2LockPolicyRoutesMacOsAndWindowsOverQuicAndPreservesLegacyFallback() {
         val preLogonPayload = DesktopStateV2Payload(
             sessionId = 1,
             desktopEpoch = 2,
             state = DesktopStateKind.PRE_LOGON,
+            desktopName = "Winlogon",
             canCaptureSecureDesktop = true,
             canSendSas = true,
             suggestedUsername = "chenm"
