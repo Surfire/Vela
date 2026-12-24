@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use vela_protocol::{
-    ProtocolError, RTC_MAX_FEEDBACK_TWCC_SAMPLES, VideoFeedbackDatagram, VideoFrameHeader,
-    VideoShardHeader,
+    ProtocolError, RTC_MAX_DATAGRAM_BYTES, RTC_MAX_FEEDBACK_TWCC_SAMPLES, VideoFeedbackDatagram,
+    VideoFrameHeader, VideoShardHeader,
 };
 
 use crate::abr::{AbrAction, TransportStatsSample};
@@ -35,7 +35,8 @@ pub use nack::{DEFAULT_NACK_RING_MAX_BYTES, ShardRingBuffer};
 pub use pacer::{FramePacer, PacedItem};
 pub use packet::{
     BlockGeometry, PreparedShard, compute_block_count, compute_block_geometry,
-    deserialize_frame_envelope, serialize_frame_envelope, shard_frame_with_fec,
+    deserialize_frame_envelope, deserialize_frame_envelope_bytes, serialize_frame_envelope,
+    shard_frame_with_fec,
 };
 pub use reassembler::{FrameReassembler, ReassembledFrame, ReassemblerStats};
 pub use router::{AdaptiveVideoRouter, RtcRoutingPolicy, VideoTransportMode};
@@ -181,6 +182,10 @@ const RATE_ESTIMATE_MIN_SPAN: Duration = Duration::from_millis(250);
 const ACKED_IDLE_GAP_MIN_RESET: Duration = Duration::from_millis(250);
 const SENT_PACKET_SIZE_HISTORY_TTL: Duration = Duration::from_secs(3);
 const SENT_PACKET_SIZE_HISTORY_CAP: usize = 4096;
+/// Bounded wire slab capacity (`64 KiB`) reused across paced datagram encodes in [`RtcSenderEngine`].
+/// Once QUIC drops outstanding `Bytes` slices from the slab, `BytesMut::reserve` reclaims the
+/// underlying allocation in place with zero heap churn.
+const TX_WIRE_SLAB_CAPACITY: usize = 64 * 1024;
 
 #[inline]
 fn wrapping_seq_gt(a: u32, b: u32) -> bool {
@@ -324,6 +329,7 @@ pub struct RtcSenderEngine {
     last_proven_acked_kbps: Option<(Instant, u32)>,
     last_acked_packet_sent_at: Option<Instant>,
     last_feedback_seq: Option<u32>,
+    tx_wire_slab: BytesMut,
 }
 
 impl RtcSenderEngine {
@@ -377,6 +383,7 @@ impl RtcSenderEngine {
             last_proven_acked_kbps: None,
             last_acked_packet_sent_at: None,
             last_feedback_seq: None,
+            tx_wire_slab: BytesMut::with_capacity(TX_WIRE_SLAB_CAPACITY),
         }
     }
 
@@ -1160,9 +1167,15 @@ impl RtcSenderEngine {
         let transport_seq = self.next_transport_seq;
         self.next_transport_seq = self.next_transport_seq.wrapping_add(1);
         let send_ts_us = now.saturating_duration_since(self.epoch).as_micros() as u32;
-        let wire = item
-            .shard
-            .encode_for_tx(transport_seq, send_ts_us, item.is_retransmit)?;
+        if self.tx_wire_slab.capacity() < RTC_MAX_DATAGRAM_BYTES {
+            self.tx_wire_slab.reserve(TX_WIRE_SLAB_CAPACITY);
+        }
+        let wire = item.shard.encode_for_tx_into(
+            transport_seq,
+            send_ts_us,
+            item.is_retransmit,
+            &mut self.tx_wire_slab,
+        )?;
         self.record_sent_packet_size(transport_seq, wire.len(), now);
 
         if item.is_retransmit {
@@ -2586,6 +2599,97 @@ mod tests {
         assert!(
             should_offload_fec_sharding(&heavy_idr, 120_000, 0.022),
             "large lossy keyframes must offload to spawn_blocking"
+        );
+    }
+
+    #[test]
+    fn nack_ring_pruning_releases_shared_envelope_bytes_promptly() {
+        let t0 = Instant::now();
+        let mut sender = RtcSenderEngine::new(
+            100_000,
+            100_000,
+            120,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
+        let hdr = VideoFrameHeader {
+            codec: vela_protocol::VideoCodec::Hevc,
+            flags: vela_protocol::VIDEO_FLAG_KEYFRAME,
+            gop_id: 1,
+            frame_id: 1,
+            width: 1920,
+            height: 1080,
+            pts_us: 16_667,
+        };
+        let payload = vec![0xABu8; 32 * 1024];
+        sender.enqueue_video_frame(&hdr, &payload, t0).unwrap();
+
+        let mut now = t0;
+        let mut sent = 0usize;
+        while let Some(dgram) = sender.poll_next_datagram(now).unwrap() {
+            sent += 1;
+            drop(dgram);
+            now += Duration::from_millis(1);
+        }
+        assert!(sent > 1);
+        assert!(
+            sender.telemetry().nack_ring_bytes > 0,
+            "transmitted non-disposable shards should be retained in NackRing until ACKed"
+        );
+
+        // ACK frame (gop=1, frame=1): NackRing must drop all PreparedShards for that frame immediately.
+        let fb = VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: 1,
+            echo_send_ts_us: 1000,
+            hold_time_us: 500,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: 1,
+            pli_gop_id: 0,
+            loss_rate_q16: 0,
+            twcc_samples: Vec::new(),
+            nack_entries: Vec::new(),
+        };
+        sender.on_feedback(
+            &fb,
+            now + Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
+        assert_eq!(
+            sender.telemetry().nack_ring_bytes,
+            0,
+            "on_ack_decoded must drop all PreparedShard references so shared envelope Bytes buffers are freed"
+        );
+
+        // Also verify expiration pruning drops un-ACKed shards once retention expires.
+        let hdr2 = VideoFrameHeader {
+            frame_id: 2,
+            flags: 0,
+            pts_us: 33_334,
+            ..hdr
+        };
+        let t2 = now + Duration::from_millis(30);
+        sender.enqueue_video_frame(&hdr2, &payload, t2).unwrap();
+        let mut t_poll = t2;
+        while let Some(dgram) = sender.poll_next_datagram(t_poll).unwrap() {
+            drop(dgram);
+            t_poll += Duration::from_millis(1);
+        }
+        assert!(sender.telemetry().nack_ring_bytes > 0);
+
+        let fb_stale = VideoFeedbackDatagram {
+            feedback_seq: 2,
+            ..fb
+        };
+        sender.on_feedback(
+            &fb_stale,
+            t_poll + Duration::from_secs(2),
+            Duration::from_millis(20),
+        );
+        assert_eq!(
+            sender.telemetry().nack_ring_bytes,
+            0,
+            "prune_expired must drop expired PreparedShard references so shared envelope Bytes buffers are freed"
         );
     }
 }
