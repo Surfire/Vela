@@ -1015,6 +1015,7 @@ impl Drop for ClearInFlightOnDrop {
 /// streaming with strict single-frame in-flight backpressure and `<1ms` Condvar teardown.
 struct LockGdiPump {
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    force_refresh: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     pump_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -1033,6 +1034,8 @@ impl LockGdiPump {
     ) -> Self {
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop_signal);
+        let force_refresh = Arc::new(AtomicBool::new(false));
+        let force_refresh_bg = Arc::clone(&force_refresh);
         let in_flight = Arc::new(AtomicBool::new(false));
         let in_flight_bg = Arc::clone(&in_flight);
         let last_send_ms = Arc::new(AtomicU64::new(0));
@@ -1091,12 +1094,16 @@ impl LockGdiPump {
                         ) {
                             Ok(frame) => {
                                 let fp = lock_still_content_fingerprint(&frame);
-                                if !gate.should_emit(fp) {
+                                let forced = force_refresh_bg.load(Ordering::Acquire);
+                                if !forced && !gate.should_emit(fp) {
                                     gate.record_unchanged();
                                 } else if desktop_coordinator.can_publish_lock_still(capture_epoch)
                                 {
                                     in_flight_bg.store(true, Ordering::Release);
                                     if tx.try_send(frame).is_ok() {
+                                        if forced {
+                                            force_refresh_bg.store(false, Ordering::Release);
+                                        }
                                         gdi_seq = next_seq;
                                         gate.record_emitted(fp);
                                     } else {
@@ -1123,6 +1130,12 @@ impl LockGdiPump {
                         if *st || tx.is_closed() {
                             break;
                         }
+                        if force_refresh_bg.load(Ordering::Acquire)
+                            && !in_flight_bg.load(Ordering::Acquire)
+                            && !video_paused_flag.load(Ordering::Relaxed)
+                        {
+                            continue;
+                        }
                         let _ = cvar.wait_timeout(st, remain);
                     }
                 }
@@ -1131,8 +1144,19 @@ impl LockGdiPump {
 
         Self {
             stop_signal,
+            force_refresh,
             thread,
             pump_task: Some(pump_task),
+        }
+    }
+
+    /// Bypasses static-frame deduplication once and immediately wakes the pump thread to emit
+    /// a fresh lock-screen still (used on `RequestKeyframe` and `VideoStreamControl { paused: false }`).
+    fn force_refresh(&self) {
+        self.force_refresh.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.stop_signal;
+        if let Ok(_guard) = lock.lock() {
+            cvar.notify_all();
         }
     }
 
@@ -2867,6 +2891,9 @@ async fn handle_session_with_options(
                         },
                         Some((snap, action)) = desktop_transition_rx.recv() => {
                             uac_guard_unfreeze_deadline = None;
+                            if action.changed {
+                                input_state.reset_lock_wake_cooldown();
+                            }
                             if session
                                 .send_control(&lock_snapshot_to_control_message(&snap))
                                 .await
@@ -5123,6 +5150,11 @@ async fn handle_session_with_options(
                         if let Some(ctrl) = video_handles.control() {
                             ctrl.request_keyframe();
                         }
+                        if !desktop_coordinator.state().is_interactive()
+                            && let Some(ref pump) = gdi_pump
+                        {
+                            pump.force_refresh();
+                        }
                     } else {
                         tracing::debug!(
                             "Suppressed duplicate RequestKeyframe within {}ms cooldown",
@@ -5862,6 +5894,8 @@ async fn handle_session_with_options(
                                         )
                                         .await;
                                 }
+                            } else if let Some(ref pump) = gdi_pump {
+                                pump.force_refresh();
                             }
                         }
                     }
@@ -14371,7 +14405,33 @@ mod tests {
             "pump must still be polling for changes"
         );
 
-        // 3. Mutate pixels (e.g. user pressed Space / typed a PIN bullet): emits promptly!
+        // 3. Explicit force_refresh() (e.g. RequestKeyframe / resume from background while locked)
+        //    emits 1 fresh identical frame promptly and then resumes static suppression!
+        let refresh_start = Instant::now();
+        pump.force_refresh();
+        let refreshed = tokio::time::timeout(Duration::from_millis(500), client.recv_media())
+            .await
+            .expect("force_refresh lock still timeout")
+            .expect("force_refresh lock still");
+        assert!(matches!(
+            refreshed,
+            ReceivedMedia::Still { header, payload }
+                if header.format == StillFormat::Jpeg
+                    && payload.as_ref() == b"\xFF\xD8static-lock-screen\xFF\xD9"
+        ));
+        assert!(
+            refresh_start.elapsed() < Duration::from_millis(300),
+            "force_refresh must wake Condvar promptly (took {:?})",
+            refresh_start.elapsed()
+        );
+        let dup_after_refresh =
+            tokio::time::timeout(Duration::from_millis(500), client.recv_media()).await;
+        assert!(
+            dup_after_refresh.is_err(),
+            "static suppression must resume after force_refresh (got {dup_after_refresh:?})"
+        );
+
+        // 4. Mutate pixels (e.g. user pressed Space / typed a PIN bullet): emits promptly!
         *platform.lock_screen_payload_override.lock().unwrap() = Some((
             StillFormat::Jpeg,
             Bytes::from_static(b"\xFF\xD8updated-pin-bullet\xFF\xD9"),
