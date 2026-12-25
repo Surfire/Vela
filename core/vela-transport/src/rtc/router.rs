@@ -213,8 +213,7 @@ impl AdaptiveVideoRouter {
                 // 4K IDR never blasts unpaced `StreamPerFrame` packets into a finite WAN/5G pipe
                 // before Rule 1B can react. Zero-loss `< 15ms` LAN/USB stays 100% on zero-tax
                 // `StreamPerFrame`.
-                let enter_for_wan_cold_start = self.policy
-                    == RtcRoutingPolicy::AutoPreferRtcOnWan
+                let enter_for_wan_cold_start = self.policy == RtcRoutingPolicy::AutoPreferRtcOnWan
                     && rtt >= ROUTER_LAN_CLEAN_RTT_MAX;
 
                 // Rule 1A (High-RTT WAN): enter `VelaRtc` when `rtt >= 80ms` persists for `>= 2s`.

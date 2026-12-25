@@ -12984,11 +12984,7 @@ mod tests {
                 .await;
             tokio::time::sleep(Duration::from_millis(50)).await;
             let _ = tx_bg
-                .send(Ok((
-                    "lan_sess",
-                    "192.168.1.42:47890".into(),
-                    "fp".into(),
-                )))
+                .send(Ok(("lan_sess", "192.168.1.42:47890".into(), "fp".into())))
                 .await;
         });
         drop(tx);
