@@ -370,6 +370,7 @@ pub struct CaptureControl {
     pacer_queue_delay_ms: AtomicU64,
     pacer_queue_delay_provider: std::sync::OnceLock<PacerDelayProvider>,
     is_wan: AtomicBool,
+    still_overlay_enabled: AtomicBool,
 }
 
 impl CaptureControl {
@@ -388,6 +389,7 @@ impl CaptureControl {
             pacer_queue_delay_ms: AtomicU64::new(0),
             pacer_queue_delay_provider: std::sync::OnceLock::new(),
             is_wan: AtomicBool::new(false),
+            still_overlay_enabled: AtomicBool::new(false),
         })
     }
 
@@ -504,6 +506,61 @@ impl CaptureControl {
     pub fn is_wan(&self) -> bool {
         self.is_wan.load(Ordering::Relaxed)
     }
+
+    /// Dynamically gates 250ms idle still-frame overlays on/off (lock-free).
+    /// Enabled ONLY for interactive Desktop Viewers running SDR (non-HDR PQ) with live video
+    /// unpaused; stays `false` for mobile (`phone`/`tablet`), `agent` CLI, and 10-bit HDR PQ.
+    pub fn set_still_overlay_enabled(&self, enabled: bool) {
+        self.still_overlay_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn is_still_overlay_enabled(&self) -> bool {
+        self.still_overlay_enabled.load(Ordering::Acquire)
+    }
+}
+
+/// Returns `true` when `ClientCapabilities.form_factor` identifies a Desktop Viewer
+/// (macOS / Windows / Linux) eligible for 250ms idle still-frame overlays.
+pub fn is_desktop_form_factor(form_factor: &str) -> bool {
+    let norm = form_factor.trim().to_ascii_lowercase();
+    norm == "desktop"
+        || norm.starts_with("desktop-")
+        || matches!(norm.as_str(), "mac" | "macos" | "windows" | "linux")
+}
+
+/// Evaluates whether 250ms idle still-frame overlays should be enabled for the active session.
+///
+/// Strictly enabled ONLY for interactive Desktop Viewers in SDR mode (`!is_hdr`) with live video
+/// unpaused (`!video_paused`). Mobile (`phone`/`tablet`), headless `agent` CLI, 10-bit HDR PQ,
+/// paused video, and lock/secure desktops stay OFF with zero readback or wire overhead.
+pub fn should_enable_still_overlay(
+    form_factor: &str,
+    is_hdr: bool,
+    video_paused: bool,
+    is_interactive: bool,
+) -> bool {
+    is_desktop_form_factor(form_factor) && !is_hdr && !video_paused && is_interactive
+}
+
+/// Maximum duration a Phase 2 `D3D11_MAP_FLAG_DO_NOT_WAIT` staging readback may stay `Pending`
+/// before being cancelled so a wedged/stalled D3D11 UMD driver can never spin indefinitely.
+pub const STILL_READBACK_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Maximum consecutive `StillReadbackPoll::Pending` polls (~50 × 4ms = ~200ms) before cancelling
+/// an in-flight staging readback and marking that static frame skipped until new motion arrives.
+pub const STILL_READBACK_MAX_PENDING_POLLS: u32 = 50;
+
+/// Result of polling a non-blocking 2-phase GPU staging readback for an idle still frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StillReadbackPoll {
+    /// Staging copy completed and pixels were written into `out_buf`:
+    /// `(width, height, stride, max_long_edge)`.
+    Ready(u32, u32, usize, u32),
+    /// GPU copy is still in flight (`DXGI_ERROR_WAS_STILL_DRAWING`); caller returns with
+    /// 0.0ms stall and retries on the next idle tick.
+    Pending,
+    /// No frame is currently available to read back.
+    NotAvailable,
 }
 
 /// Runtime capability & fallback summary for diagnostics / headless CI.
@@ -865,6 +922,33 @@ pub fn compute_snapshot_dimensions(src_w: u32, src_h: u32, max_width: u16) -> (u
     )
 }
 
+/// Computes GDI readback target dimensions `(read_w, read_h, use_stretch_blt)`.
+///
+/// For full-monitor captures (`window_id` is `None` or `Some(0)`), when the requested `max_width`
+/// downscales the monitor, we downscale directly in Win32 GDI via `HALFTONE` `StretchBlt` into a
+/// smaller bitmap BEFORE `GetDIBits` (cutting 4K -> 1280px pixel readback by ~9x).
+/// Window captures (`window_id = Some(wid)`) keep native dimensions so `PrintWindow` renders cleanly.
+pub fn compute_gdi_readback_dimensions(
+    cap_w: i32,
+    cap_h: i32,
+    window_id: Option<u32>,
+    max_width: u16,
+) -> (i32, i32, bool) {
+    let w = cap_w.max(16);
+    let h = cap_h.max(16);
+    if window_id.is_some_and(|wid| wid != 0) {
+        return (w, h, false);
+    }
+    let (dst_w, dst_h) = compute_snapshot_dimensions(w as u32, h as u32, max_width);
+    let dw = i32::from(dst_w);
+    let dh = i32::from(dst_h);
+    if dw < w || dh < h {
+        (dw, dh, true)
+    } else {
+        (w, h, false)
+    }
+}
+
 /// Captures a single on-demand high-resolution snapshot for `ControlMessage::SnapshotRequest`,
 /// targeting either a specific window (`window_id`) or a monitor rectangle (`monitor_bounds`).
 /// Works with zero persistent WGC/NVENC encoder overhead even when live video is paused.
@@ -873,13 +957,15 @@ pub fn capture_on_demand_snapshot(
     monitor_bounds: (i32, i32, i32, i32),
     window_id: Option<u32>,
     max_width: u16,
+    format: vela_protocol::StillFormat,
 ) -> Result<EncodedStillFrame> {
     #[cfg(windows)]
     {
-        let (src_w, src_h, bgra) = capture_region_or_window_bgra_win32(monitor_bounds, window_id)?;
+        let (src_w, src_h, bgra) =
+            capture_region_or_window_bgra_win32(monitor_bounds, window_id, max_width)?;
         let (dst_w, dst_h) = compute_snapshot_dimensions(src_w, src_h, max_width);
         let max_edge = u32::from(dst_w.max(dst_h));
-        still_worker::build_still_frame_png(
+        still_worker::build_on_demand_snapshot(
             vela_protocol::SNAPSHOT_GOP_ID,
             request_id,
             &bgra,
@@ -887,11 +973,12 @@ pub fn capture_on_demand_snapshot(
             src_h,
             (src_w as usize) * 4,
             max_edge,
+            format,
         )
     }
     #[cfg(not(windows))]
     {
-        let _ = (request_id, monitor_bounds, window_id, max_width);
+        let _ = (request_id, monitor_bounds, window_id, max_width, format);
         anyhow::bail!("on-demand snapshot capture is only available on Windows")
     }
 }
@@ -900,12 +987,13 @@ pub fn capture_on_demand_snapshot(
 fn capture_region_or_window_bgra_win32(
     monitor_bounds: (i32, i32, i32, i32),
     window_id: Option<u32>,
+    max_width: u16,
 ) -> Result<(u32, u32, Vec<u8>)> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, CreateCompatibleBitmap,
-        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HDC,
-        ReleaseDC, SRCCOPY, SelectObject,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HALFTONE,
+        HDC, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
     use windows_core::BOOL;
@@ -933,6 +1021,9 @@ fn capture_region_or_window_bgra_win32(
         (l, t, w.max(16), h.max(16), None)
     };
 
+    let (read_w, read_h, use_stretch_blt) =
+        compute_gdi_readback_dimensions(cap_w, cap_h, window_id, max_width);
+
     unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
@@ -943,7 +1034,7 @@ fn capture_region_or_window_bgra_win32(
             let _ = ReleaseDC(None, screen_dc);
             anyhow::bail!("CreateCompatibleDC failed");
         }
-        let bmp = CreateCompatibleBitmap(screen_dc, cap_w, cap_h);
+        let bmp = CreateCompatibleBitmap(screen_dc, read_w, read_h);
         if bmp.is_invalid() {
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
@@ -957,25 +1048,44 @@ fn capture_region_or_window_bgra_win32(
             captured = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
         }
         if !captured {
-            captured = windows::Win32::Graphics::Gdi::BitBlt(
-                mem_dc,
-                0,
-                0,
-                cap_w,
-                cap_h,
-                Some(screen_dc),
-                cap_x,
-                cap_y,
-                SRCCOPY | CAPTUREBLT,
-            )
-            .is_ok();
+            if use_stretch_blt {
+                let _ = SetStretchBltMode(mem_dc, HALFTONE);
+                let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
+                captured = StretchBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    read_w,
+                    read_h,
+                    Some(screen_dc),
+                    cap_x,
+                    cap_y,
+                    cap_w,
+                    cap_h,
+                    SRCCOPY | CAPTUREBLT,
+                )
+                .as_bool();
+            } else {
+                captured = BitBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    read_w,
+                    read_h,
+                    Some(screen_dc),
+                    cap_x,
+                    cap_y,
+                    SRCCOPY | CAPTUREBLT,
+                )
+                .is_ok();
+            }
         }
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: cap_w,
-                biHeight: -cap_h, // top-down BGRA
+                biWidth: read_w,
+                biHeight: -read_h, // top-down BGRA
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -984,13 +1094,13 @@ fn capture_region_or_window_bgra_win32(
             ..Default::default()
         };
         let _ = SelectObject(mem_dc, old);
-        let mut bgra = vec![0u8; (cap_w as usize) * (cap_h as usize) * 4];
+        let mut bgra = vec![0u8; (read_w as usize) * (read_h as usize) * 4];
         let lines = if captured {
             GetDIBits(
                 mem_dc,
                 bmp,
                 0,
-                cap_h as u32,
+                read_h as u32,
                 Some(bgra.as_mut_ptr().cast()),
                 &mut bmi,
                 DIB_RGB_COLORS,
@@ -1009,7 +1119,7 @@ fn capture_region_or_window_bgra_win32(
         for px in bgra.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
-        Ok((cap_w as u32, cap_h as u32, bgra))
+        Ok((read_w as u32, read_h as u32, bgra))
     }
 }
 
@@ -1191,6 +1301,40 @@ impl CapturePipeline {
         {
             let _ = (&self._config, &self._extras, out_buf);
             Ok(None)
+        }
+    }
+
+    /// Phase 1 (non-blocking): schedules GPU scale + `CopyResource` into `still_staging_bgra`.
+    pub fn begin_still_readback(&mut self) -> Result<bool> {
+        #[cfg(windows)]
+        {
+            self.inner.begin_still_readback()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&self._config, &self._extras);
+            Ok(false)
+        }
+    }
+
+    /// Phase 2 (non-blocking): polls `still_staging_bgra` via `D3D11_MAP_FLAG_DO_NOT_WAIT`.
+    pub fn poll_still_readback_into(&mut self, out_buf: &mut Vec<u8>) -> Result<StillReadbackPoll> {
+        #[cfg(windows)]
+        {
+            self.inner.poll_still_readback_into(out_buf)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&self._config, &self._extras, out_buf);
+            Ok(StillReadbackPoll::NotAvailable)
+        }
+    }
+
+    /// Cancels any pending Phase 1 staging readback immediately when live motion resumes.
+    pub fn cancel_still_readback(&mut self) {
+        #[cfg(windows)]
+        {
+            self.inner.cancel_still_readback();
         }
     }
 
@@ -1417,6 +1561,18 @@ trait CapturePipelineOps {
         &mut self,
         out_buf: &mut Vec<u8>,
     ) -> Result<Option<(u32, u32, usize, u32)>>;
+    fn begin_still_readback(&mut self) -> Result<bool> {
+        Ok(true)
+    }
+    fn poll_still_readback_into(&mut self, out_buf: &mut Vec<u8>) -> Result<StillReadbackPoll> {
+        match self.capture_still_raw_into(out_buf)? {
+            Some((w, h, stride, max_long_edge)) => {
+                Ok(StillReadbackPoll::Ready(w, h, stride, max_long_edge))
+            }
+            None => Ok(StillReadbackPoll::NotAvailable),
+        }
+    }
+    fn cancel_still_readback(&mut self) {}
 }
 
 impl CapturePipelineOps for CapturePipeline {
@@ -1464,6 +1620,15 @@ impl CapturePipelineOps for CapturePipeline {
         out_buf: &mut Vec<u8>,
     ) -> Result<Option<(u32, u32, usize, u32)>> {
         CapturePipeline::capture_still_raw_into(self, out_buf)
+    }
+    fn begin_still_readback(&mut self) -> Result<bool> {
+        CapturePipeline::begin_still_readback(self)
+    }
+    fn poll_still_readback_into(&mut self, out_buf: &mut Vec<u8>) -> Result<StillReadbackPoll> {
+        CapturePipeline::poll_still_readback_into(self, out_buf)
+    }
+    fn cancel_still_readback(&mut self) {
+        CapturePipeline::cancel_still_readback(self);
     }
 }
 
@@ -1633,7 +1798,9 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             pipeline.is_ten_bit(),
             pipeline.is_hardware_encoder(),
             pipeline.is_gpu_zero_copy(),
-            still_tx.is_some(),
+            still_tx.is_some()
+                && control.is_still_overlay_enabled()
+                && !pipeline.active_color_profile().is_hdr_pq(),
             control.target_fps()
         );
 
@@ -1648,6 +1815,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
         let mut info_dropped_disp: u64 = 0;
         let mut info_dropped_ref: u64 = 0;
         let mut still_debouncer = StillFrameDebouncer::with_delay(still_idle_delay);
+        let mut pending_still_readback: Option<(u32, u32, std::time::Instant, u32)> = None;
         let mut consecutive_errors: u32 = 0;
         let mut needs_recovery = false;
         let mut was_paused = false;
@@ -1658,6 +1826,9 @@ fn run_capture_loop_with_factory_and_events<P, F>(
 
         while !control.is_stopped() && !video_tx.is_closed() {
             if control.is_paused() {
+                if pending_still_readback.take().is_some() {
+                    pipeline.cancel_still_readback();
+                }
                 was_paused = true;
                 pacer.wait(CAPTURE_WARM_PAUSE_SLICE);
                 continue;
@@ -1722,6 +1893,9 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             let mut had_error = false;
             match pipeline.poll_encoded_frame_with_wait_info(force_kf) {
                 Ok((Some(first_frame), _)) => {
+                    if pending_still_readback.take().is_some() {
+                        pipeline.cancel_still_readback();
+                    }
                     let encoded_now = std::time::Instant::now();
                     last_encoded_at = Some(encoded_now);
                     first_frame_timing = Some((encoded_now, first_frame.encode_us));
@@ -1793,43 +1967,96 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                     // Never clear `consecutive_errors` on an empty poll: otherwise an intermittent
                     // WGC ContentSize mismatch on a mostly-idle rotated display resets to 0 before
                     // hitting the recovery threshold and freezes permanently.
-                    if let Some(worker) = still_worker.as_ref()
+                    let still_allowed = control.is_still_overlay_enabled()
+                        && !pipeline.active_color_profile().is_hdr_pq();
+                    if !still_allowed {
+                        if pending_still_readback.take().is_some() {
+                            pipeline.cancel_still_readback();
+                        }
+                    } else if let Some(worker) = still_worker.as_ref()
                         && let Some(stx) = still_tx.as_ref()
                         && !stx.is_closed()
                         && !worker.is_busy()
-                        && let Some((gop_id, frame_id)) =
-                            still_debouncer.peek_due_still(std::time::Instant::now())
                     {
-                        let mut buf = worker.acquire_buffer();
-                        match pipeline.capture_still_raw_into(&mut buf) {
-                            Ok(Some((w, h, stride, max_long_edge))) => {
-                                let job = StillEncodeJob {
-                                    gop_id,
-                                    frame_id,
-                                    width: w,
-                                    height: h,
-                                    stride,
-                                    max_long_edge,
-                                    bgra: buf,
-                                };
-                                match worker.try_submit(job) {
-                                    Ok(()) => {
-                                        still_debouncer.mark_emitted(gop_id, frame_id);
-                                        sent_stills += 1;
-                                    }
-                                    Err(rejected) => {
-                                        worker.recycle_buffer(rejected.bgra);
+                        if let Some((gop_id, frame_id, started_at, pending_polls)) =
+                            pending_still_readback
+                        {
+                            // Phase 2: non-blocking DO_NOT_WAIT poll of the staging texture.
+                            let mut buf = worker.acquire_buffer();
+                            match pipeline.poll_still_readback_into(&mut buf) {
+                                Ok(StillReadbackPoll::Ready(w, h, stride, max_long_edge)) => {
+                                    pending_still_readback = None;
+                                    let is_wan = still_worker::should_use_wan_still_jpeg(
+                                        control.is_wan(),
+                                        control.target_bitrate_kbps(),
+                                    );
+                                    let job = StillEncodeJob {
+                                        gop_id,
+                                        frame_id,
+                                        width: w,
+                                        height: h,
+                                        stride,
+                                        max_long_edge,
+                                        is_wan,
+                                        bgra: buf,
+                                    };
+                                    match worker.try_submit(job) {
+                                        Ok(()) => {
+                                            still_debouncer.mark_emitted(gop_id, frame_id);
+                                            sent_stills += 1;
+                                        }
+                                        Err(rejected) => {
+                                            worker.recycle_buffer(rejected.bgra);
+                                        }
                                     }
                                 }
+                                Ok(StillReadbackPoll::Pending) => {
+                                    // GPU still drawing — 0.0ms stall; retry up to bounded cap.
+                                    worker.recycle_buffer(buf);
+                                    let next_polls = pending_polls.saturating_add(1);
+                                    if next_polls >= STILL_READBACK_MAX_PENDING_POLLS
+                                        || started_at.elapsed() >= STILL_READBACK_POLL_TIMEOUT
+                                    {
+                                        pending_still_readback = None;
+                                        pipeline.cancel_still_readback();
+                                        still_debouncer.mark_emitted(gop_id, frame_id);
+                                        tracing::debug!(
+                                            "[vela-win-capture] cancelled wedged still readback after {} polls ({}ms)",
+                                            next_polls,
+                                            started_at.elapsed().as_millis()
+                                        );
+                                    } else {
+                                        pending_still_readback =
+                                            Some((gop_id, frame_id, started_at, next_polls));
+                                    }
+                                }
+                                Ok(StillReadbackPoll::NotAvailable) => {
+                                    worker.recycle_buffer(buf);
+                                    pending_still_readback = None;
+                                }
+                                Err(err) => {
+                                    worker.recycle_buffer(buf);
+                                    pending_still_readback = None;
+                                    tracing::debug!(
+                                        "[vela-win-capture] still BGRA readback poll skipped: {err:#}"
+                                    );
+                                }
                             }
-                            Ok(None) => {
-                                worker.recycle_buffer(buf);
-                            }
-                            Err(err) => {
-                                worker.recycle_buffer(buf);
-                                tracing::debug!(
-                                    "[vela-win-capture] still BGRA copy skipped: {err:#}"
-                                );
+                        } else if let Some((gop_id, frame_id)) =
+                            still_debouncer.peek_due_still(std::time::Instant::now())
+                        {
+                            // Phase 1: issue non-blocking GPU scale + CopyResource + Flush into staging.
+                            match pipeline.begin_still_readback() {
+                                Ok(true) => {
+                                    pending_still_readback =
+                                        Some((gop_id, frame_id, std::time::Instant::now(), 0));
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    tracing::debug!(
+                                        "[vela-win-capture] still BGRA readback begin skipped: {err:#}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -2027,8 +2254,8 @@ mod windows_pipeline {
     };
     use super::still_worker;
     use super::{
-        CaptureConfig, CaptureExtras, EncodedVideoFrame, compute_encode_dimensions,
-        fallback_mft_encode_dimensions,
+        CaptureConfig, CaptureExtras, EncodedVideoFrame, StillReadbackPoll,
+        compute_encode_dimensions, fallback_mft_encode_dimensions,
     };
     use anyhow::{Context, Result, anyhow};
     use bytes::Bytes;
@@ -2036,12 +2263,14 @@ mod windows_pipeline {
     use std::time::Instant;
     use vela_protocol::VideoCodec;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device,
+        ID3D11DeviceContext, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
     };
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
     use windows::core::Interface;
@@ -2050,6 +2279,14 @@ mod windows_pipeline {
     /// lock tax during steady-state frame capture) so a detached teardown can never overlap with
     /// a newly spawned NVENC/DXGI pipeline initialization.
     static PIPELINE_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
+    #[derive(Clone, Copy, Debug)]
+    struct PendingStillStaging {
+        width: u32,
+        height: u32,
+        target_cap: u32,
+        is_gdi: bool,
+    }
 
     /// Holds every COM, WinRT/WGC, D3D11, DXGI, and Media Foundation object inside an explicit
     /// inner struct so `WgcMfPipeline::drop` releases ALL interfaces cleanly BEFORE invoking
@@ -2060,6 +2297,7 @@ mod windows_pipeline {
         staging_yuv: Option<ID3D11Texture2D>,
         staging_bgra: Option<ID3D11Texture2D>,
         still_staging_bgra: Option<ID3D11Texture2D>,
+        pending_still: Option<PendingStillStaging>,
         source: CaptureSource,
         context: ID3D11DeviceContext,
         device: ID3D11Device,
@@ -2192,6 +2430,7 @@ mod windows_pipeline {
                 staging_yuv: None,
                 staging_bgra: None,
                 still_staging_bgra: None,
+                pending_still: None,
                 source: opened.source,
                 context: opened.context,
                 device: opened.device,
@@ -2391,6 +2630,231 @@ mod windows_pipeline {
                 Some(self.build_encoded_frame(payload, out_pts_us, work_start)),
                 false,
             ))
+        }
+
+        /// Phase 1 (non-blocking): schedules GPU scale/convert + `CopyResource` into
+        /// `still_staging_bgra` without blocking on a GPU fence. Call [`Self::poll_still_readback_into`]
+        /// on subsequent idle ticks to map with `D3D11_MAP_FLAG_DO_NOT_WAIT`.
+        pub fn begin_still_readback(&mut self) -> Result<bool> {
+            let target_cap = u32::from(self.enc_width.max(self.enc_height))
+                .min(still_worker::STILL_MAX_LONG_EDGE);
+            let res = self.res_mut()?;
+            res.pending_still = None;
+
+            let src_tex: ID3D11Texture2D = match &res.source {
+                CaptureSource::Wgc {
+                    last_capture_frame, ..
+                } => {
+                    let Some(frame) = last_capture_frame.as_ref() else {
+                        return Ok(false);
+                    };
+                    let surface = frame.Surface()?;
+                    let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+                    unsafe { access.GetInterface() }?
+                }
+                CaptureSource::DxgiDupl { last_frame_tex, .. } => {
+                    let Some(tex) = last_frame_tex.as_ref() else {
+                        return Ok(false);
+                    };
+                    tex.clone()
+                }
+                CaptureSource::Gdi {
+                    width,
+                    height,
+                    bgra_buf,
+                    has_frame,
+                    ..
+                } => {
+                    if !*has_frame || bgra_buf.is_empty() {
+                        return Ok(false);
+                    }
+                    res.pending_still = Some(PendingStillStaging {
+                        width: *width,
+                        height: *height,
+                        target_cap,
+                        is_gdi: true,
+                    });
+                    return Ok(true);
+                }
+            };
+
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_tex.GetDesc(&mut desc) };
+            let src_is_fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            let (cap_w, cap_h) =
+                still_worker::cap_still_dimensions(desc.Width, desc.Height, target_cap);
+
+            let need_gpu_convert = desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                || cap_w < desc.Width
+                || cap_h < desc.Height;
+            let copy_source = if need_gpu_convert && cap_w > 0 && cap_h > 0 {
+                let need_new_scaler = match res.still_scaler.as_ref() {
+                    None => true,
+                    Some(s) => {
+                        s.src_w != desc.Width
+                            || s.src_h != desc.Height
+                            || s.dst_w != cap_w
+                            || s.dst_h != cap_h
+                            || s.src_is_fp16 != src_is_fp16
+                    }
+                };
+                if need_new_scaler {
+                    res.still_scaler = GpuBgraScaler::create(
+                        &res.device,
+                        &res.context,
+                        desc.Width,
+                        desc.Height,
+                        cap_w,
+                        cap_h,
+                        src_is_fp16,
+                    )
+                    .ok();
+                }
+                match res
+                    .still_scaler
+                    .as_ref()
+                    .and_then(|s| s.scale(&src_tex).ok())
+                {
+                    Some(scaled_tex) => scaled_tex,
+                    None if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM => src_tex,
+                    None => return Ok(false),
+                }
+            } else {
+                src_tex
+            };
+
+            let mut copy_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { copy_source.GetDesc(&mut copy_desc) };
+
+            let needs_recreate = match &res.still_staging_bgra {
+                None => true,
+                Some(tex) => {
+                    let mut cur = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { tex.GetDesc(&mut cur) };
+                    cur.Width != copy_desc.Width
+                        || cur.Height != copy_desc.Height
+                        || cur.Format != copy_desc.Format
+                }
+            };
+            if needs_recreate {
+                let mut sdesc = copy_desc;
+                sdesc.Usage = D3D11_USAGE_STAGING;
+                sdesc.BindFlags = 0;
+                sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                sdesc.MiscFlags = 0;
+                let mut tex: Option<ID3D11Texture2D> = None;
+                unsafe { res.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
+                res.still_staging_bgra = tex;
+            }
+            let staging = res
+                .still_staging_bgra
+                .as_ref()
+                .ok_or_else(|| anyhow!("still BGRA staging texture missing"))?
+                .clone();
+
+            unsafe {
+                res.context.CopyResource(&staging, &copy_source);
+                // Non-blocking submit so the GPU executes the staging copy during the 4ms idle
+                // sleep even when no further desktop video frames are queued behind it.
+                res.context.Flush();
+            }
+            res.pending_still = Some(PendingStillStaging {
+                width: copy_desc.Width,
+                height: copy_desc.Height,
+                target_cap,
+                is_gdi: false,
+            });
+            Ok(true)
+        }
+
+        /// Phase 2 (non-blocking): polls the pending staging texture using
+        /// `D3D11_MAP_FLAG_DO_NOT_WAIT`. Returns `StillReadbackPoll::Pending` with 0.0ms stall
+        /// on `DXGI_ERROR_WAS_STILL_DRAWING`.
+        pub fn poll_still_readback_into(
+            &mut self,
+            out_buf: &mut Vec<u8>,
+        ) -> Result<StillReadbackPoll> {
+            let res = self.res_mut()?;
+            let Some(pending) = res.pending_still else {
+                return Ok(StillReadbackPoll::NotAvailable);
+            };
+            if pending.is_gdi {
+                res.pending_still = None;
+                if let CaptureSource::Gdi {
+                    width,
+                    height,
+                    bgra_buf,
+                    has_frame,
+                    ..
+                } = &res.source
+                    && *has_frame
+                    && !bgra_buf.is_empty()
+                {
+                    out_buf.clear();
+                    out_buf.extend_from_slice(bgra_buf);
+                    return Ok(StillReadbackPoll::Ready(
+                        *width,
+                        *height,
+                        (*width as usize) * 4,
+                        pending.target_cap,
+                    ));
+                }
+                return Ok(StillReadbackPoll::NotAvailable);
+            }
+
+            let Some(staging) = res.still_staging_bgra.as_ref().cloned() else {
+                res.pending_still = None;
+                return Ok(StillReadbackPoll::NotAvailable);
+            };
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            match unsafe {
+                res.context.Map(
+                    &staging,
+                    0,
+                    D3D11_MAP_READ,
+                    D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                    Some(&mut mapped),
+                )
+            } {
+                Ok(()) => {}
+                Err(err) if err.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                    return Ok(StillReadbackPoll::Pending);
+                }
+                Err(err) => {
+                    res.pending_still = None;
+                    return Err(err.into());
+                }
+            }
+
+            let row_pitch = mapped.RowPitch as usize;
+            let dst_stride = (pending.width as usize) * 4;
+            let height = pending.height as usize;
+            let total_src = row_pitch.saturating_mul(height);
+            out_buf.resize(dst_stride.saturating_mul(height), 0);
+            let src_slice =
+                unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_src) };
+            for y in 0..height {
+                let s0 = y * row_pitch;
+                let d0 = y * dst_stride;
+                out_buf[d0..d0 + dst_stride].copy_from_slice(&src_slice[s0..s0 + dst_stride]);
+            }
+            unsafe { res.context.Unmap(&staging, 0) };
+            res.pending_still = None;
+
+            Ok(StillReadbackPoll::Ready(
+                pending.width,
+                pending.height,
+                dst_stride,
+                pending.target_cap,
+            ))
+        }
+
+        /// Cancels any pending Phase 1 staging readback immediately (e.g. when live motion resumes).
+        pub fn cancel_still_readback(&mut self) {
+            if let Ok(res) = self.res_mut() {
+                res.pending_still = None;
+            }
         }
 
         /// GPU-downscales (and converts FP16 HDR -> sRGB BGRA8 when active) and copies the last
@@ -2764,7 +3228,7 @@ pub fn capture_display_jpeg_in_memory(
             monitor_bounds,
             max_width,
             quality,
-            |bounds| capture_region_or_window_bgra_win32(bounds, None),
+            |bounds| capture_region_or_window_bgra_win32(bounds, None, max_width),
             crate::png_util::encode_bgra_to_jpeg,
         )
     }
@@ -2778,6 +3242,33 @@ pub fn capture_display_jpeg_in_memory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_gdi_readback_dimensions_downscales_monitor_and_preserves_window() {
+        // 4K full-monitor capture with max_width=1280 -> StretchBlt directly to 1280x720.
+        assert_eq!(
+            compute_gdi_readback_dimensions(3840, 2160, None, 1280),
+            (1280, 720, true)
+        );
+        assert_eq!(
+            compute_gdi_readback_dimensions(3840, 2160, Some(0), 1280),
+            (1280, 720, true)
+        );
+        // Window capture keeps native size so PrintWindow renders cleanly.
+        assert_eq!(
+            compute_gdi_readback_dimensions(2560, 1440, Some(42), 1280),
+            (2560, 1440, false)
+        );
+        // Monitor already within max_width uses 1:1 BitBlt without upscaling.
+        assert_eq!(
+            compute_gdi_readback_dimensions(1280, 720, None, 1280),
+            (1280, 720, false)
+        );
+        assert_eq!(
+            compute_gdi_readback_dimensions(800, 600, None, 1280),
+            (800, 600, false)
+        );
+    }
 
     #[test]
     fn capture_display_jpeg_with_scales_and_clamps_quality() {
@@ -3114,6 +3605,7 @@ mod tests {
         }
 
         let control = CaptureControl::new(120, 20_000, false);
+        control.set_still_overlay_enabled(true);
         let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(32);
         let (still_tx, mut still_rx) = tokio::sync::mpsc::channel(4);
         let starts = Arc::new(AtomicUsize::new(0));
@@ -4578,5 +5070,404 @@ mod tests {
         // Higher bitrates: 10_000 -> 10_250 (+250 kbps) triggers immediately.
         assert!(should_apply_dynamic_bitrate_update(10_000, 10_250));
         assert!(!should_apply_dynamic_bitrate_update(10_000, 10_200));
+    }
+
+    #[test]
+    fn still_overlay_capability_gate_enables_only_desktop_sdr_unpaused_interactive() {
+        // Desktop viewers + SDR + unpaused + interactive -> ON
+        for ff in [
+            "desktop",
+            "desktop-macos",
+            "desktop-windows",
+            "desktop-linux",
+            "mac",
+            "macos",
+            "windows",
+            "linux",
+            " Desktop ",
+        ] {
+            assert!(
+                should_enable_still_overlay(ff, false, false, true),
+                "expected still overlay ON for desktop form_factor={ff:?}"
+            );
+        }
+        // Mobile, agent, unknown, HDR, paused, or non-interactive -> strictly OFF
+        for ff in ["phone", "tablet", "agent", "", "android"] {
+            assert!(
+                !should_enable_still_overlay(ff, false, false, true),
+                "expected still overlay OFF for non-desktop form_factor={ff:?}"
+            );
+        }
+        assert!(!should_enable_still_overlay("desktop", true, false, true)); // HDR PQ -> OFF
+        assert!(!should_enable_still_overlay("desktop", false, true, true)); // paused -> OFF
+        assert!(!should_enable_still_overlay("desktop", false, false, false)); // lock/secure -> OFF
+    }
+
+    #[test]
+    fn two_phase_still_readback_handles_pending_and_cancels_on_motion_resume() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TwoPhaseStillPipeline {
+            /// 0 = emit initial motion frame, 1..=pending_polls = idle,
+            /// then either emit motion resume (if `interrupt_with_motion`) or keep idle.
+            poll_count: usize,
+            pending_polls_before_ready: usize,
+            interrupt_with_motion: bool,
+            color_profile: CaptureColorProfile,
+            begin_calls: Arc<AtomicUsize>,
+            poll_calls: Arc<AtomicUsize>,
+            cancel_calls: Arc<AtomicUsize>,
+            in_flight: bool,
+            in_flight_polls: usize,
+        }
+
+        impl CapturePipelineOps for TwoPhaseStillPipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (16, 8)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::Hevc
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                self.color_profile
+            }
+            fn is_ten_bit(&self) -> bool {
+                self.color_profile.is_ten_bit()
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_encoded_frame(
+                &mut self,
+                _force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                self.poll_count += 1;
+                let emit_motion = self.poll_count == 1
+                    || (self.interrupt_with_motion && self.in_flight && self.in_flight_polls >= 1);
+                if emit_motion {
+                    return Ok(Some(EncodedVideoFrame {
+                        header: vela_protocol::VideoFrameHeader {
+                            gop_id: 1,
+                            frame_id: self.poll_count as u32,
+                            width: 16,
+                            height: 8,
+                            codec: VideoCodec::Hevc,
+                            flags: if self.poll_count == 1 { 0x01 } else { 0x00 },
+                            pts_us: (self.poll_count as u64) * 16_000,
+                        },
+                        payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
+                        encode_us: 100,
+                    }));
+                }
+                Ok(None)
+            }
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+            fn begin_still_readback(&mut self) -> Result<bool> {
+                self.begin_calls.fetch_add(1, Ordering::Relaxed);
+                self.in_flight = true;
+                self.in_flight_polls = 0;
+                Ok(true)
+            }
+            fn poll_still_readback_into(
+                &mut self,
+                out_buf: &mut Vec<u8>,
+            ) -> Result<StillReadbackPoll> {
+                self.poll_calls.fetch_add(1, Ordering::Relaxed);
+                if !self.in_flight {
+                    return Ok(StillReadbackPoll::NotAvailable);
+                }
+                self.in_flight_polls += 1;
+                if self.in_flight_polls <= self.pending_polls_before_ready {
+                    return Ok(StillReadbackPoll::Pending);
+                }
+                self.in_flight = false;
+                out_buf.resize(16 * 8 * 4, 0xCC);
+                Ok(StillReadbackPoll::Ready(
+                    16,
+                    8,
+                    16 * 4,
+                    still_worker::STILL_MAX_LONG_EDGE,
+                ))
+            }
+            fn cancel_still_readback(&mut self) {
+                self.cancel_calls.fetch_add(1, Ordering::Relaxed);
+                self.in_flight = false;
+            }
+        }
+
+        // Case 1: Desktop SDR -> Phase 1 begins, Phase 2 gets Pending (0ms stall) then Ready -> emits PNG.
+        {
+            let control = CaptureControl::new(60, 25_000, false);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(8);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let (b_c, p_c, c_c) = (
+                Arc::clone(&begins),
+                Arc::clone(&polls),
+                Arc::clone(&cancels),
+            );
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps: 25_000,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(TwoPhaseStillPipeline {
+                            poll_count: 0,
+                            pending_polls_before_ready: 2,
+                            interrupt_with_motion: false,
+                            color_profile: CaptureColorProfile::Sdr8Bit420Bt709,
+                            begin_calls: Arc::clone(&b_c),
+                            poll_calls: Arc::clone(&p_c),
+                            cancel_calls: Arc::clone(&c_c),
+                            in_flight: false,
+                            in_flight_polls: 0,
+                        })
+                    },
+                );
+            });
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let still = loop {
+                if let Ok(s) = s_rx.try_recv() {
+                    break s;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for 2-phase still"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            };
+            control.stop();
+            let _ = h.join();
+
+            assert_eq!(still.header.format, vela_protocol::StillFormat::Png);
+            assert_eq!((still.header.width, still.header.height), (16, 8));
+            assert_eq!(begins.load(Ordering::Relaxed), 1);
+            assert!(polls.load(Ordering::Relaxed) >= 3);
+            assert_eq!(cancels.load(Ordering::Relaxed), 0);
+        }
+
+        // Case 2: Live motion arrives while Phase 1 readback is Pending -> MUST cancel immediately!
+        {
+            let control = CaptureControl::new(60, 25_000, false);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(32);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let (b_c, p_c, c_c) = (
+                Arc::clone(&begins),
+                Arc::clone(&polls),
+                Arc::clone(&cancels),
+            );
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps: 25_000,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(TwoPhaseStillPipeline {
+                            poll_count: 0,
+                            pending_polls_before_ready: 10,
+                            interrupt_with_motion: true,
+                            color_profile: CaptureColorProfile::Sdr8Bit420Bt709,
+                            begin_calls: Arc::clone(&b_c),
+                            poll_calls: Arc::clone(&p_c),
+                            cancel_calls: Arc::clone(&c_c),
+                            in_flight: false,
+                            in_flight_polls: 0,
+                        })
+                    },
+                );
+            });
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while cancels.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            control.stop();
+            let _ = h.join();
+
+            assert!(
+                cancels.load(Ordering::Relaxed) >= 1,
+                "pending still readback must be cancelled immediately when live motion resumes"
+            );
+            assert!(
+                s_rx.try_recv().is_err(),
+                "cancelled pending readback must not emit a stale still frame"
+            );
+        }
+
+        // Case 3: HDR PQ pipeline -> defense-in-depth keeps still readback strictly OFF even if flag set.
+        {
+            let control = CaptureControl::new(60, 25_000, false);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(8);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let (b_c, p_c, c_c) = (
+                Arc::clone(&begins),
+                Arc::clone(&polls),
+                Arc::clone(&cancels),
+            );
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps: 25_000,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(TwoPhaseStillPipeline {
+                            poll_count: 0,
+                            pending_polls_before_ready: 0,
+                            interrupt_with_motion: false,
+                            color_profile: CaptureColorProfile::Hdr10Bit420PqBt2020,
+                            begin_calls: Arc::clone(&b_c),
+                            poll_calls: Arc::clone(&p_c),
+                            cancel_calls: Arc::clone(&c_c),
+                            in_flight: false,
+                            in_flight_polls: 0,
+                        })
+                    },
+                );
+            });
+
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            control.stop();
+            let _ = h.join();
+
+            assert_eq!(begins.load(Ordering::Relaxed), 0);
+            assert!(s_rx.try_recv().is_err());
+        }
+
+        // Case 4: Wedged driver returning Pending indefinitely -> MUST cancel after bounded cap
+        // and NOT re-trigger endlessly on the same static frame.
+        {
+            let control = CaptureControl::new(60, 25_000, false);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(8);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let (b_c, p_c, c_c) = (
+                Arc::clone(&begins),
+                Arc::clone(&polls),
+                Arc::clone(&cancels),
+            );
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps: 25_000,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(TwoPhaseStillPipeline {
+                            poll_count: 0,
+                            pending_polls_before_ready: usize::MAX,
+                            interrupt_with_motion: false,
+                            color_profile: CaptureColorProfile::Sdr8Bit420Bt709,
+                            begin_calls: Arc::clone(&b_c),
+                            poll_calls: Arc::clone(&p_c),
+                            cancel_calls: Arc::clone(&c_c),
+                            in_flight: false,
+                            in_flight_polls: 0,
+                        })
+                    },
+                );
+            });
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while cancels.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Wait a few extra ticks to confirm it stays quiescent instead of re-beginning.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            control.stop();
+            let _ = h.join();
+
+            assert_eq!(
+                begins.load(Ordering::Relaxed),
+                1,
+                "cancelled wedged readback must not endlessly re-begin on the same static frame"
+            );
+            assert_eq!(
+                cancels.load(Ordering::Relaxed),
+                1,
+                "wedged Pending readback must be cancelled once after bounded retry budget"
+            );
+            assert!(polls.load(Ordering::Relaxed) <= (STILL_READBACK_MAX_PENDING_POLLS as usize));
+            assert!(s_rx.try_recv().is_err());
+        }
     }
 }

@@ -31,6 +31,8 @@ internal interface AudioPcmSink {
     fun configure(sampleRate: Int, channels: Int): Boolean
     fun ensurePlaying(): Boolean
     fun writePcm(pcmBytes: ByteArray, size: Int): Boolean
+    fun supportsNativeOpus(): Boolean = false
+    fun writeOpus(opusBytes: ByteArray?): Boolean = false
     fun setPlaybackSpeed(rate: Float) {}
     fun drainAndStop() {}
     fun pauseAndFlush()
@@ -366,10 +368,11 @@ internal class AudioJitterBuffer(
     private val maxPackets: Int = MAX_BUFFERED_PACKETS
 ) {
     companion object {
-        const val MIN_TARGET_DELAY_MS: Int = 40
-        const val MAX_TARGET_DELAY_MS: Int = 80
-        const val DEFAULT_TARGET_DELAY_MS: Int = 40
-        const val MAX_BUFFERED_PACKETS: Int = 24
+        const val MIN_TARGET_DELAY_MS: Int = 12
+        const val MAX_TARGET_DELAY_MS: Int = 35
+        const val DEFAULT_TARGET_DELAY_MS: Int = 15
+        const val MAX_BUFFERED_PACKETS: Int = 5
+        const val CATCHUP_TRIM_MARGIN_MS: Int = 40
         /** Speech-safe queue ceiling (~10s of 40ms 24kHz mono Live TTS frames) so mid-sentence chunks never drop. */
         const val MAX_SPEECH_BUFFERED_PACKETS: Int = 250
         const val MAX_CONSECUTIVE_CONCEALS: Int = 4
@@ -396,6 +399,7 @@ internal class AudioJitterBuffer(
     private var hasLastTiming: Boolean = false
     private var lastArrivalMs: Long = 0L
     private var lastPtsUs: Long = 0L
+    private var lastOfferedSeq: Int = 0
     private var hasLastPlayedPts: Boolean = false
     private var lastPlayedPtsUs: Long = 0L
     private var pendingRestartActive: Boolean = false
@@ -421,6 +425,7 @@ internal class AudioJitterBuffer(
         hasLastTiming = false
         lastArrivalMs = 0L
         lastPtsUs = 0L
+        lastOfferedSeq = 0
         hasLastPlayedPts = false
         lastPlayedPtsUs = 0L
         pendingRestartActive = false
@@ -503,7 +508,7 @@ internal class AudioJitterBuffer(
         }
         packets[stamped.seq] = stamped
 
-        // Trim oldest packets if burst exceeds bounded ceiling (tight 24-pkt lip-sync ceiling for
+        // Trim oldest packets if burst exceeds bounded ceiling (tight 5-pkt lip-sync ceiling for
         // 48kHz stereo desktop audio; spacious 250-pkt speech ceiling for 24kHz mono Live TTS).
         val effectiveMaxPackets = if (VelaAudioPlayer.isLiveSpeechFormat(stamped.sampleRate, stamped.channels)) {
             maxOf(maxPackets, MAX_SPEECH_BUFFERED_PACKETS)
@@ -516,6 +521,7 @@ internal class AudioJitterBuffer(
                 nextExpectedSeq = oldest.seq + 1
             }
         }
+        trimExcessDesktopLatencyIfNeeded(stamped.sampleRate, stamped.channels)
     }
 
     fun pollNext(nowMs: Long, forceDrain: Boolean = false): AudioPlayoutStep {
@@ -543,8 +549,8 @@ internal class AudioJitterBuffer(
         }
         emptySinceMs = 0L
 
-        val bufferedMs = bufferedDurationMs()
         if (!primed) {
+            val bufferedMs = bufferedDurationMs()
             val waitedMs = (nowMs - firstBufferedAtMs).coerceAtLeast(0L)
             if (!forceDrain && bufferedMs < targetDelayMs && waitedMs < targetDelayMs) {
                 return AudioPlayoutStep.Wait((targetDelayMs - waitedMs).coerceIn(1L, maxTargetDelayMs.toLong()))
@@ -552,7 +558,10 @@ internal class AudioJitterBuffer(
             primed = true
             // Start cleanly at the earliest buffered packet on initial prime.
             nextExpectedSeq = packets.firstKey()
+        } else if (!forceDrain) {
+            trimExcessDesktopLatencyIfNeeded(lastSampleRate, lastChannels)
         }
+        val bufferedMs = bufferedDurationMs()
 
         // Drop any packets strictly behind nextExpectedSeq.
         while (packets.isNotEmpty() && seqDiff(packets.firstKey(), nextExpectedSeq) < 0) {
@@ -607,6 +616,19 @@ internal class AudioJitterBuffer(
         )
     }
 
+    private fun trimExcessDesktopLatencyIfNeeded(sampleRate: Int, channels: Int) {
+        if (!primed || VelaAudioPlayer.isLiveSpeechFormat(sampleRate, channels)) return
+        if (bufferedDurationMs() <= targetDelayMs + CATCHUP_TRIM_MARGIN_MS) return
+        while (packets.size > 1 && bufferedDurationMs() > targetDelayMs) {
+            val oldest = packets.pollFirstEntry()?.value ?: break
+            if (seqDiff(oldest.seq, nextExpectedSeq) >= 0) {
+                nextExpectedSeq = oldest.seq + 1
+            }
+            gapStartedAtMs = 0L
+            consecutiveConceals = 0
+        }
+    }
+
     private fun bufferedDurationMs(): Int {
         var total = 0
         for (pkt in packets.values) {
@@ -622,7 +644,7 @@ internal class AudioJitterBuffer(
             val ms = ((samples * 1000L) / packet.sampleRate).toInt()
             if (ms in 5..60) return ms
         }
-        if (hasLastTiming && packet.ptsUs > lastPtsUs) {
+        if (hasLastTiming && seqDiff(packet.seq, lastOfferedSeq) == 1 && packet.ptsUs > lastPtsUs) {
             val deltaMs = ((packet.ptsUs - lastPtsUs) / 1000L).toInt()
             if (deltaMs in 5..40) return deltaMs
         }
@@ -641,6 +663,7 @@ internal class AudioJitterBuffer(
         }
         lastArrivalMs = nowMs
         lastPtsUs = packet.ptsUs
+        lastOfferedSeq = packet.seq
         hasLastTiming = true
     }
 }
@@ -1170,8 +1193,19 @@ class VelaAudioPlayer internal constructor(
                                     writePcmLocked(copy, copy.size, packet.streamGen)
                                 }
                                 CODEC_OPUS -> {
-                                    val info = opusBufferInfo ?: MediaCodec.BufferInfo().also { opusBufferInfo = it }
-                                    decodeAndPlayOpusLocked(packet, info)
+                                    if (useNativeOpusFastPath()) {
+                                        if (!writeOpusNativeLocked(packet.payload, packet.streamGen) &&
+                                            !released.get() &&
+                                            !muted.get() &&
+                                            ensureOpusMediaCodecLocked(packet.sampleRate, packet.channels)
+                                        ) {
+                                            val info = opusBufferInfo ?: MediaCodec.BufferInfo().also { opusBufferInfo = it }
+                                            decodeAndPlayOpusLocked(packet, info)
+                                        }
+                                    } else if (ensureOpusMediaCodecLocked(packet.sampleRate, packet.channels)) {
+                                        val info = opusBufferInfo ?: MediaCodec.BufferInfo().also { opusBufferInfo = it }
+                                        decodeAndPlayOpusLocked(packet, info)
+                                    }
                                 }
                             }
                         }
@@ -1183,6 +1217,11 @@ class VelaAudioPlayer internal constructor(
                             if (!pcmSink.ensurePlaying()) {
                                 releaseHardwareLocked()
                                 return@synchronized
+                            }
+                            if (activeCodec == CODEC_OPUS && useNativeOpusFastPath()) {
+                                if (writeOpusNativeLocked(null, activeStreamGen)) {
+                                    return@synchronized
+                                }
                             }
                             val (concealBuf, concealBytes) = plcConcealer.generateConcealmentFrame(
                                 sampleRate = step.sampleRate,
@@ -1201,13 +1240,60 @@ class VelaAudioPlayer internal constructor(
         }
     }
 
+    private fun useNativeOpusFastPath(): Boolean =
+        pcmSink.supportsNativeOpus() && abs(playbackSpeed - DEFAULT_PLAYBACK_SPEED) <= 0.01f
+
+    private fun ensureOpusMediaCodecLocked(sampleRate: Int, channels: Int): Boolean {
+        if (opusDecoder != null) return true
+        return try {
+            val mediaFormat = MediaFormat.createAudioFormat(
+                MediaFormat.MIMETYPE_AUDIO_OPUS,
+                sampleRate,
+                channels
+            ).apply {
+                setByteBuffer("csd-0", ByteBuffer.wrap(buildOpusHeadCsd0(sampleRate, channels)))
+                setByteBuffer("csd-1", ByteBuffer.wrap(buildOpusPreSkipCsd1()))
+                setByteBuffer("csd-2", ByteBuffer.wrap(buildOpusSeekPrerollCsd2()))
+            }
+            val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+            decoder.configure(mediaFormat, null, null, 0)
+            decoder.start()
+            opusDecoder = decoder
+            true
+        } catch (_: Throwable) {
+            releaseHardwareLocked()
+            false
+        }
+    }
+
+    private fun writeOpusNativeLocked(opusBytes: ByteArray?, writeGen: Long): Boolean {
+        if (released.get() || muted.get()) return false
+        inBlockingWrite.set(true)
+        val ok = try {
+            pcmSink.writeOpus(opusBytes)
+        } finally {
+            inBlockingWrite.set(false)
+        }
+        if (ok) {
+            trackNeedsFlush = true
+            if (streamGeneration.get() == writeGen && isLiveSpeechFormat(activeSampleRate, activeChannels)) {
+                lastSpeechWriteAtMs = clockMs()
+                speechIdleStopped = false
+            }
+        }
+        return ok
+    }
+
     private fun ensurePipelineLocked(codec: Int, sampleRate: Int, channels: Int): Boolean {
         val formatChanged = activeCodec != codec ||
             activeSampleRate != sampleRate ||
             activeChannels != channels
 
-        if (!formatChanged && activeSampleRate > 0 && (codec == CODEC_PCM16 || opusDecoder != null)) {
-            return true
+        if (!formatChanged && activeSampleRate > 0) {
+            if (codec == CODEC_PCM16 || useNativeOpusFastPath() || opusDecoder != null) {
+                return true
+            }
+            return ensureOpusMediaCodecLocked(sampleRate, channels)
         }
 
         releaseHardwareLocked()
@@ -1221,20 +1307,8 @@ class VelaAudioPlayer internal constructor(
             appliedPlaybackSpeed = targetSpeed
             playbackSpeedDirty.set(false)
 
-            if (codec == CODEC_OPUS) {
-                val mediaFormat = MediaFormat.createAudioFormat(
-                    MediaFormat.MIMETYPE_AUDIO_OPUS,
-                    sampleRate,
-                    channels
-                ).apply {
-                    setByteBuffer("csd-0", ByteBuffer.wrap(buildOpusHeadCsd0(sampleRate, channels)))
-                    setByteBuffer("csd-1", ByteBuffer.wrap(buildOpusPreSkipCsd1()))
-                    setByteBuffer("csd-2", ByteBuffer.wrap(buildOpusSeekPrerollCsd2()))
-                }
-                val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
-                decoder.configure(mediaFormat, null, null, 0)
-                decoder.start()
-                opusDecoder = decoder
+            if (codec == CODEC_OPUS && !useNativeOpusFastPath()) {
+                if (!ensureOpusMediaCodecLocked(sampleRate, channels)) return false
             }
 
             activeCodec = codec
@@ -1394,8 +1468,8 @@ class VelaAudioPlayer internal constructor(
 
         internal fun computeStartThresholdFrames(bufferSizeInFrames: Int, sampleRate: Int): Int {
             val cap = bufferSizeInFrames.coerceAtLeast(1)
-            val fortyMsFrames = ((sampleRate.coerceAtLeast(8_000) * 40) / 1000).coerceAtLeast(1)
-            return minOf(cap, fortyMsFrames)
+            val fifteenMsFrames = ((sampleRate.coerceAtLeast(8_000) * 15) / 1000).coerceAtLeast(1)
+            return minOf(cap, fifteenMsFrames)
         }
 
         internal fun shouldReconfigureForRouteBuffer(currentBufBytes: Int, newBufBytes: Int): Boolean {
@@ -1437,19 +1511,23 @@ class VelaAudioPlayer internal constructor(
             ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array()
 
         fun computeLowLatencyBufferSize(minBufferBytes: Int, sampleRate: Int, channels: Int): Int {
-            val frameBytes = channels.coerceIn(1, 2) * 2
+            val ch = channels.coerceIn(1, 2)
+            val frameBytes = ch * 2
             val sr = sampleRate.coerceAtLeast(8_000)
             val minAligned = minBufferBytes.coerceAtLeast(frameBytes)
-            val eightyMsBytes = ((sr * 80) / 1000) * frameBytes
-            val capBytes = ((sr * 160) / 1000) * frameBytes
-            // Keep 2x minBuf on low-latency outputs (<=160ms), but never blindly double an already
-            // huge HAL minimum (e.g. >160ms on Bluetooth A2DP) into a 640ms+ buffer.
+            val isSpeech = isLiveSpeechFormat(sr, ch)
+            val floorMs = if (isSpeech) 80 else 30
+            val capMs = if (isSpeech) 160 else 80
+            val floorBytes = ((sr * floorMs) / 1000) * frameBytes
+            val capBytes = ((sr * capMs) / 1000) * frameBytes
+            // Keep 2x minBuf on low-latency outputs (<=capMs), but never blindly double an already
+            // huge HAL minimum (e.g. >capMs on Bluetooth A2DP) into a 640ms+ buffer.
             val doubledOrCapped = if (minAligned >= capBytes) {
                 minAligned
             } else {
                 minOf(minAligned * 2, capBytes)
             }
-            val raw = maxOf(minAligned, eightyMsBytes, doubledOrCapped)
+            val raw = maxOf(minAligned, floorBytes, doubledOrCapped)
             val rem = raw % frameBytes
             return if (rem == 0) raw else raw + (frameBytes - rem)
         }

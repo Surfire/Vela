@@ -274,6 +274,33 @@ pub fn signal_service_revoke_all_peers() -> bool {
     }
 }
 
+/// Resolves the effective update channel for `LocalSystem` `VelaHostService`.
+///
+/// - When `%ProgramData%\Vela\config.json` exists (`has_explicit_system_config == true`), strictly
+///   honors its `configured_channel` (allowing administrators to pin `Stable` or `Prerelease`).
+/// - When no privileged system config file exists yet (`has_explicit_system_config == false`) and
+///   the running service binary itself is a SemVer prerelease (e.g. `0.8.5-rc.1`), defaults to
+///   [`config::UpdateChannel::Prerelease`] so RC installs can silently self-update from the signed
+///   prerelease feed without hitting HTTP 404 on a non-existent stable feed.
+pub fn resolve_service_update_channel(
+    configured_channel: crate::config::UpdateChannel,
+    has_explicit_system_config: bool,
+    service_version: &str,
+) -> crate::config::UpdateChannel {
+    if has_explicit_system_config {
+        return configured_channel;
+    }
+    if configured_channel == crate::config::UpdateChannel::Prerelease {
+        return crate::config::UpdateChannel::Prerelease;
+    }
+    if let Ok(ver) = crate::updater::parse_semver(service_version)
+        && !ver.pre_release.is_empty()
+    {
+        return crate::config::UpdateChannel::Prerelease;
+    }
+    configured_channel
+}
+
 /// Signals `VelaHostService` in Session 0 via the zero-data ACL-protected event
 /// `Global\VelaServiceTriggerUpdate` to run an immediate Ed25519-verified silent update check.
 pub fn signal_service_trigger_update() -> bool {
@@ -736,6 +763,26 @@ fn refresh_marker_acl(
     Ok(())
 }
 
+/// Named auto-reset event created by Session-0 `VelaHostService` with a `LocalSystem`+`Admins`
+/// DACL so `--session-agent` (Session 1/2/3) can relay `SendSAS(FALSE)` into Session 0 where
+/// Windows actually honors `sas.dll!SendSAS(FALSE)`.
+pub const SESSION0_SAS_REQUEST_EVENT: &str = r"Global\VelaHostSasRequest";
+
+/// Strict SDDL granting access ONLY to `LocalSystem` (`SY`) and `Built-in Administrators` (`BA`).
+pub const SESSION0_SAS_EVENT_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+
+/// Signals Session-0 `VelaHostService` to invoke `sas.dll!SendSAS(FALSE)` in Session 0.
+pub fn signal_session0_sas_request() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::signal_named_event_win32(SESSION0_SAS_REQUEST_EVENT)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(windows)]
 pub(crate) use windows_impl::enumerate_wts_sessions;
 
@@ -751,9 +798,10 @@ mod windows_impl {
         WTS_SESSION_CHANGE_COALESCE_WINDOW, WtsSessionCandidate, build_firewall_netsh_args,
         build_service_command_line, build_service_program_firewall_netsh_args,
         build_session_agent_command_line, decide_service_session_action,
-        is_safe_service_binary_path, select_target_interactive_session,
-        session_agent_stop_event_name, should_throttle_session_respawn, staged_service_dir,
-        staged_service_exe_path, system32_executable_path,
+        is_safe_service_binary_path, resolve_service_update_channel,
+        select_target_interactive_session, session_agent_stop_event_name,
+        should_throttle_session_respawn, staged_service_dir, staged_service_exe_path,
+        system32_executable_path,
     };
     use crate::{auto_update, config, updater};
     use anyhow::{Context, Result, ensure};
@@ -2057,10 +2105,15 @@ mod windows_impl {
                         });
                 }
 
+                let effective_channel = resolve_service_update_channel(
+                    cfg.update_channel,
+                    config::system_service_config_path().is_file(),
+                    &service_version,
+                );
                 match updater::check_for_updates_with_build(
                     &service_version,
                     Some(&service_build),
-                    cfg.update_channel,
+                    effective_channel,
                 ) {
                     updater::UpdateCheckOutcome::UpToDate { .. } => {
                         if trigger == auto_update::AutoUpdateTrigger::UserRequested {
@@ -2624,6 +2677,34 @@ mod windows_impl {
                 .ok()
         };
 
+        let sas_event_guard = create_acl_auto_reset_event(
+            super::SESSION0_SAS_REQUEST_EVENT,
+            super::SESSION0_SAS_EVENT_SDDL,
+        )
+        .map(HandleGuard);
+        let sas_stop = Arc::new(AtomicBool::new(false));
+        let sas_relay_thread = sas_event_guard.as_ref().and_then(|evt| {
+            let sas_raw = evt.0.0 as isize;
+            let stop_bg = Arc::clone(&sas_stop);
+            std::thread::Builder::new()
+                .name("vela-sas-relay".to_string())
+                .spawn(move || {
+                    let h = HANDLE(sas_raw as *mut c_void);
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        let wait = unsafe { WaitForSingleObject(h, 500) };
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if wait == WAIT_OBJECT_0
+                            && let Err(err) = crate::lock_screen::trigger_sas_in_current_process()
+                        {
+                            warn!("Session-0 SendSAS relay failed: {err:#}");
+                        }
+                    }
+                })
+                .ok()
+        });
+
         let supervisor_wake_guard = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
             .ok()
             .map(HandleGuard);
@@ -2758,6 +2839,17 @@ mod windows_impl {
 
         SERVICE_SUPERVISOR_WAKE_EVENT_RAW.store(0, Ordering::Release);
         drop(supervisor_wake_guard);
+
+        sas_stop.store(true, Ordering::SeqCst);
+        if let Some(ref sas_evt) = sas_event_guard {
+            unsafe {
+                let _ = SetEvent(sas_evt.0);
+            }
+        }
+        if let Some(handle) = sas_relay_thread {
+            let _ = handle.join();
+        }
+        drop(sas_event_guard);
 
         updater_stop.store(true, Ordering::SeqCst);
         if let Some(ref trig) = trigger_event_guard {
@@ -3186,6 +3278,31 @@ mod tests {
         assert_eq!(
             SERVICE_TRIGGER_UPDATE_EVENT_NAME,
             r"Global\VelaServiceTriggerUpdate"
+        );
+    }
+
+    #[test]
+    fn service_update_channel_follows_prerelease_for_rc_binary_unless_system_pinned() {
+        use crate::config::UpdateChannel;
+        // RC binary without %ProgramData%\Vela\config.json follows signed prerelease feed.
+        assert_eq!(
+            resolve_service_update_channel(UpdateChannel::Stable, false, "0.8.5-rc.1"),
+            UpdateChannel::Prerelease
+        );
+        // Explicit %ProgramData%\Vela\config.json pinning Stable is strictly honored.
+        assert_eq!(
+            resolve_service_update_channel(UpdateChannel::Stable, true, "0.8.5-rc.1"),
+            UpdateChannel::Stable
+        );
+        // Stable binary without system config remains on Stable.
+        assert_eq!(
+            resolve_service_update_channel(UpdateChannel::Stable, false, "0.8.5"),
+            UpdateChannel::Stable
+        );
+        // Explicit Prerelease stays Prerelease regardless of current binary version.
+        assert_eq!(
+            resolve_service_update_channel(UpdateChannel::Prerelease, true, "0.8.5"),
+            UpdateChannel::Prerelease
         );
     }
 }

@@ -45,9 +45,9 @@ pub use abr::{
 };
 pub use p2p::VELA_P2P_ALPN;
 pub use rate_control::{
-    InitialVideoCapabilities, InitialVideoPolicy, PathIdentity, STARTUP_AUDIO_RESERVE_KBPS,
-    STARTUP_GOOD_WAN_MAX_RTT, STARTUP_HIGH_RTT_THRESHOLD, STARTUP_LAN_KBPS,
-    STARTUP_RELAY_OR_UNKNOWN_KBPS, STARTUP_USB_KBPS, STARTUP_WAN_DEFAULT_KBPS,
+    DIRECT_MEASURED_LAN_MAX_RTT, InitialVideoCapabilities, InitialVideoPolicy, PathIdentity,
+    STARTUP_AUDIO_RESERVE_KBPS, STARTUP_GOOD_WAN_MAX_RTT, STARTUP_HIGH_RTT_THRESHOLD,
+    STARTUP_LAN_KBPS, STARTUP_RELAY_OR_UNKNOWN_KBPS, STARTUP_USB_KBPS, STARTUP_WAN_DEFAULT_KBPS,
     STARTUP_WAN_GOOD_KBPS, TransportPathKind, UnifiedRateController, initial_video_policy,
 };
 pub use tls::{
@@ -867,12 +867,19 @@ fn normalize_mapped_v4(addr: SocketAddr) -> SocketAddr {
 
 /// Builds a [`PathIdentity`] for a Direct QUIC UDP peer, hashing ONLY the normalized IP address
 /// (ignoring ephemeral UDP port-only rebinds from cellular CGNAT churn so GCC/pacer/IDR do not reset).
+///
+/// Direct sockets (including Tailscale CGNAT `100.64.0.0/10` or local IPv6 direct) whose live
+/// measured RTT is `< 10ms` (`DIRECT_MEASURED_LAN_MAX_RTT`) are classified as `LanDirect` so local
+/// Tailscale LAN sessions receive full LAN-grade startup and ABR policy without false WAN
+/// throttling, while RFC 1918 sockets with `rtt >= 15ms` remain `WanDirect`.
 fn path_identity_for_direct_socket(
     raw_addr: SocketAddr,
     observed_rtt: Option<Duration>,
 ) -> PathIdentity {
     let lan_rtt_confirmed =
         observed_rtt.is_some_and(|d| !d.is_zero() && d < Duration::from_millis(15));
+    let measured_lan_rtt =
+        observed_rtt.is_some_and(|d| !d.is_zero() && d < DIRECT_MEASURED_LAN_MAX_RTT);
     let addr = normalize_mapped_v4(raw_addr);
     let ip = addr.ip();
     let kind = if ip.is_loopback() {
@@ -889,6 +896,8 @@ fn path_identity_for_direct_socket(
         } else {
             TransportPathKind::Unknown
         }
+    } else if measured_lan_rtt {
+        TransportPathKind::LanDirect
     } else {
         TransportPathKind::WanDirect
     };
@@ -2679,22 +2688,77 @@ pub(crate) fn direct_candidate_launch_delay(
 
 /// Grace window allowing an in-flight Direct (LAN / Tailscale / Global IPv6) or USB handshake to
 /// finish before yielding to an already-connected `p2p:relay:*` fallback (wakes in <1ms if all
-/// direct/USB attempts fail early; `p2p:direct:*` hole-punched paths still win immediately).
+/// direct/USB attempts fail early; `p2p:direct:*` hole-punched paths still win immediately when
+/// no LAN candidate is still pending).
 pub(crate) const RELAY_WINNER_DIRECT_GRACE: Duration = Duration::from_millis(600);
+
+/// Bounded grace window allowing an in-flight `DirectCandidateTier::Lan` handshake (e.g. Wi-Fi
+/// ARP + 2-RTT mTLS) to finish before yielding to an already-connected non-LAN candidate
+/// (`Tailscale`, `GlobalWan`, or `p2p:direct:*`). Wakes in `<1ms` if all LAN candidates fail early.
+pub(crate) const LAN_WINNER_GRACE: Duration = Duration::from_millis(150);
+
+fn is_lan_or_usb_winner_label(label: &str) -> bool {
+    if label.starts_with("usb:") {
+        return true;
+    }
+    label
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| classify_direct_candidate_tier(addr) == DirectCandidateTier::Lan)
+}
 
 pub(crate) async fn collect_happy_eyeballs_winner<S>(
     rx: &mut mpsc::Receiver<Result<(S, String, String), String>>,
     usb_failed_rx: &watch::Receiver<bool>,
     direct_failed_rx: &watch::Receiver<bool>,
+    lan_failed_rx: &watch::Receiver<bool>,
     relay_grace: Duration,
+    lan_grace: Duration,
     mut close_superseded: impl FnMut(S),
 ) -> Result<(S, String, String), Vec<String>> {
     let mut errors = Vec::new();
     let mut pending_relay: Option<(S, String, String)> = None;
     let mut relay_deadline: Option<tokio::time::Instant> = None;
+    let mut pending_non_lan: Option<(S, String, String)> = None;
+    let mut lan_deadline: Option<tokio::time::Instant> = None;
+    let mut lan_watch = lan_failed_rx.clone();
 
     loop {
-        if let Some(deadline) = relay_deadline {
+        if let Some(deadline) = lan_deadline {
+            if *lan_failed_rx.borrow() {
+                return Ok(pending_non_lan.take().expect("pending non-LAN present"));
+            }
+            tokio::select! {
+                biased;
+                maybe_res = rx.recv() => {
+                    match maybe_res {
+                        Some(Ok(winner)) => {
+                            if is_lan_or_usb_winner_label(&winner.1) {
+                                if let Some((old_sess, _, _)) = pending_non_lan.take() {
+                                    close_superseded(old_sess);
+                                }
+                                return Ok(winner);
+                            }
+                            close_superseded(winner.0);
+                        }
+                        Some(Err(err)) => {
+                            errors.push(err);
+                            if *lan_failed_rx.borrow() {
+                                return Ok(pending_non_lan.take().expect("pending non-LAN present"));
+                            }
+                        }
+                        None => {
+                            return Ok(pending_non_lan.take().expect("pending non-LAN present"));
+                        }
+                    }
+                }
+                _ = lan_watch.wait_for(|&done| done) => {
+                    return Ok(pending_non_lan.take().expect("pending non-LAN present"));
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Ok(pending_non_lan.take().expect("pending non-LAN present"));
+                }
+            }
+        } else if let Some(deadline) = relay_deadline {
             tokio::select! {
                 biased;
                 maybe_res = rx.recv() => {
@@ -2703,7 +2767,15 @@ pub(crate) async fn collect_happy_eyeballs_winner<S>(
                             if let Some((old_sess, _, _)) = pending_relay.take() {
                                 close_superseded(old_sess);
                             }
-                            return Ok(winner);
+                            relay_deadline = None;
+                            let is_lan_or_usb = is_lan_or_usb_winner_label(&winner.1);
+                            let lan_pending = !*lan_failed_rx.borrow();
+                            if !is_lan_or_usb && lan_pending && !lan_grace.is_zero() {
+                                pending_non_lan = Some(winner);
+                                lan_deadline = Some(tokio::time::Instant::now() + lan_grace);
+                            } else {
+                                return Ok(winner);
+                            }
                         }
                         Some(Err(err)) => {
                             errors.push(err);
@@ -2728,6 +2800,13 @@ pub(crate) async fn collect_happy_eyeballs_winner<S>(
                     if is_relay && higher_pending && !relay_grace.is_zero() {
                         pending_relay = Some(winner);
                         relay_deadline = Some(tokio::time::Instant::now() + relay_grace);
+                    } else if !is_relay
+                        && !is_lan_or_usb_winner_label(&winner.1)
+                        && !*lan_failed_rx.borrow()
+                        && !lan_grace.is_zero()
+                    {
+                        pending_non_lan = Some(winner);
+                        lan_deadline = Some(tokio::time::Instant::now() + lan_grace);
                     } else {
                         return Ok(winner);
                     }
@@ -3044,13 +3123,15 @@ pub async fn connect_race_with_handoff(
         &mut rx,
         &usb_failed_rx,
         &direct_failed_rx,
+        &lan_failed_rx,
         RELAY_WINNER_DIRECT_GRACE,
+        LAN_WINNER_GRACE,
         |superseded: VelaSession| superseded.close(),
     )
     .await;
     drop(attempts);
     // Keep watch senders alive until the race completes so receivers only wake on explicit `true`.
-    drop((usb_failed_tx, direct_failed_tx));
+    drop((usb_failed_tx, direct_failed_tx, lan_failed_tx));
     match outcome {
         Ok(winner) => Ok(winner),
         Err(errors) => Err(TransportError::AllEndpointsFailed(errors.join("; "))),
@@ -3741,8 +3822,162 @@ fn reconcile_reliable_cursor_with_datagram(
     }
 }
 
+/// Steady-state bounded Host -> Client audio queue depth (`8 * 20ms = 160ms`).
+/// Whenever a stalled consumer lets queued packets age past `AUDIO_RX_STALE_DROP_AGE`, oldest
+/// stale packets are evicted so playback never accumulates >160ms of transport backlog.
+const MAX_AUDIO_RX_QUEUE_PACKETS: usize = 8;
+/// Short-burst headroom (`12` packets) for instantaneous loopback/QUIC bursts (`< 40ms` old)
+/// before hard-capping by dropping oldest packets (replacing the old 64-packet / 1.28s channel).
+const MAX_AUDIO_RX_BURST_PACKETS: usize = 12;
+const AUDIO_RX_STALE_DROP_AGE: Duration = Duration::from_millis(40);
+
+struct BoundedAudioRxInner {
+    queue: VecDeque<(Instant, AudioFrameHeader, Bytes)>,
+    closed: bool,
+    dropped_stale: u64,
+}
+
+struct BoundedAudioRxState {
+    inner: std::sync::Mutex<BoundedAudioRxInner>,
+    notify: Notify,
+    sender_count: AtomicUsize,
+    steady_capacity: usize,
+    burst_capacity: usize,
+}
+
+struct BoundedAudioRxSender {
+    state: Arc<BoundedAudioRxState>,
+}
+
+impl Clone for BoundedAudioRxSender {
+    fn clone(&self) -> Self {
+        self.state.sender_count.fetch_add(1, Ordering::Relaxed);
+        Self {
+            state: self.state.clone(),
+        }
+    }
+}
+
+impl Drop for BoundedAudioRxSender {
+    fn drop(&mut self) {
+        if self.state.sender_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            {
+                let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.closed = true;
+            }
+            self.state.notify.notify_waiters();
+        }
+    }
+}
+
+impl BoundedAudioRxSender {
+    /// Non-blocking freshness-preserving enqueue: evicts the oldest stale packet(s) whenever a
+    /// stalled consumer lets the queue reach `steady_capacity` (8 packets / 160ms) with aged
+    /// entries, and hard-caps even 0ms bursts at `burst_capacity` (12 packets).
+    fn push_fresh(&self, item: (AudioFrameHeader, Bytes)) {
+        self.push_fresh_at(item, Instant::now());
+    }
+
+    fn push_fresh_at(&self, item: (AudioFrameHeader, Bytes), now: Instant) {
+        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return;
+        }
+        while guard.queue.len() >= self.state.burst_capacity {
+            guard.queue.pop_front();
+            guard.dropped_stale = guard.dropped_stale.saturating_add(1);
+        }
+        while guard.queue.len() >= self.state.steady_capacity {
+            let oldest_stale = guard.queue.front().is_some_and(|(enqueued_at, _, _)| {
+                now.saturating_duration_since(*enqueued_at) >= AUDIO_RX_STALE_DROP_AGE
+            });
+            if !oldest_stale {
+                break;
+            }
+            guard.queue.pop_front();
+            guard.dropped_stale = guard.dropped_stale.saturating_add(1);
+        }
+        guard.queue.push_back((now, item.0, item.1));
+        drop(guard);
+        self.state.notify.notify_one();
+    }
+}
+
+struct BoundedAudioRxReceiver {
+    state: Arc<BoundedAudioRxState>,
+}
+
+impl BoundedAudioRxReceiver {
+    fn try_recv(
+        &self,
+    ) -> Result<(AudioFrameHeader, Bytes), tokio::sync::mpsc::error::TryRecvError> {
+        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, header, payload)) = guard.queue.pop_front() {
+            Ok((header, payload))
+        } else if guard.closed {
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        } else {
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        }
+    }
+
+    /// Cancel-safe async receive for `tokio::select!`.
+    async fn recv(&self) -> Option<(AudioFrameHeader, Bytes)> {
+        loop {
+            let notified = self.state.notify.notified();
+            tokio::pin!(notified);
+            // Register waiter before inspecting the queue so a concurrent push cannot be missed.
+            notified.as_mut().enable();
+            {
+                let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, header, payload)) = guard.queue.pop_front() {
+                    return Some((header, payload));
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn dropped_stale(&self) -> u64 {
+        self.state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_stale
+    }
+}
+
+fn bounded_audio_rx_channel(
+    steady_capacity: usize,
+    burst_capacity: usize,
+) -> (BoundedAudioRxSender, BoundedAudioRxReceiver) {
+    let steady = steady_capacity.max(1);
+    let burst = burst_capacity.max(steady);
+    let state = Arc::new(BoundedAudioRxState {
+        inner: std::sync::Mutex::new(BoundedAudioRxInner {
+            queue: VecDeque::with_capacity(burst),
+            closed: false,
+            dropped_stale: 0,
+        }),
+        notify: Notify::new(),
+        sender_count: AtomicUsize::new(1),
+        steady_capacity: steady,
+        burst_capacity: burst,
+    });
+    (
+        BoundedAudioRxSender {
+            state: state.clone(),
+        },
+        BoundedAudioRxReceiver { state },
+    )
+}
+
 struct MediaReceivers {
-    audio_rx: mpsc::Receiver<(AudioFrameHeader, Bytes)>,
+    audio_rx: BoundedAudioRxReceiver,
     video_rx: mpsc::Receiver<(VideoFrameHeader, Bytes)>,
     still_rx: mpsc::Receiver<(StillFrameHeader, Bytes)>,
     disposable_skip_rx: mpsc::Receiver<(u32, u32)>,
@@ -3874,7 +4109,8 @@ impl VelaSession {
         // Keep Stream 0 control (clicks, key events, Ping/Pong) strictly above video & file transfer
         // and just below real-time audio (`i32::MAX`).
         ctrl_send.set_priority(i32::MAX - 1);
-        let (audio_tx, audio_rx) = mpsc::channel(64);
+        let (audio_tx, audio_rx) =
+            bounded_audio_rx_channel(MAX_AUDIO_RX_QUEUE_PACKETS, MAX_AUDIO_RX_BURST_PACKETS);
         let (video_tx, video_rx) = mpsc::channel(64);
         let (still_tx, still_rx) = mpsc::channel(8);
         let (disposable_skip_tx, disposable_skip_rx) = mpsc::channel(64);
@@ -3898,7 +4134,7 @@ impl VelaSession {
             20_000,
             ABR_DEFAULT_MAX_KBPS,
             ABR_DEFAULT_MAX_FPS,
-            rtc::RtcRoutingPolicy::Auto,
+            rtc::RtcRoutingPolicy::AutoPreferRtcOnWan,
             rtc_epoch,
         )));
         let rtc_active_mode = Arc::new(AtomicBool::new(false));
@@ -4036,7 +4272,7 @@ impl VelaSession {
                                 uni.stop(0);
                                 return;
                             };
-                            let _ = audio_tx.send((header, Bytes::from(body))).await;
+                            audio_tx.push_fresh((header, Bytes::from(body)));
                         }
                         UniStreamKind::FastInput => {
                             let Ok(_fast_permit) = fast_input_sem.try_acquire_owned() else {
@@ -5144,7 +5380,12 @@ impl VelaSession {
             // after a newer P-frame from the same GOP and backpressure bounds in-flight work.
             let serial_guard = self.rtc_send_serial.lock().await;
             let now = Instant::now();
-            let rtt = self.conn.rtt();
+            let raw_rtt = self.conn.rtt();
+            let rtt = if self.is_via_usb_bridge() && raw_rtt == QUIC_INITIAL_RTT {
+                Duration::from_millis(1)
+            } else {
+                raw_rtt
+            };
             let conn_max_dgram = self.conn.max_datagram_size();
             let quic_loss_rate = self.sample_quic_loss_rate(now);
             let (step, active_rtc, pacing_bps) = {
@@ -10815,6 +11056,45 @@ mod tests {
         assert!(p_other.is_path_switch_from(p1));
     }
 
+    #[test]
+    fn measured_rtt_direct_path_classification_promotes_local_tailscale_and_demotes_wan_rfc1918() {
+        // Local Tailscale CGNAT (`100.64.0.0/10`) with measured RTT < 10ms MUST classify as
+        // LanDirect so LAN-grade policy (35 Mbps startup) applies without false WAN throttling.
+        let ts_lan = path_identity_for_direct_socket(
+            "100.97.36.39:47890".parse().unwrap(),
+            Some(Duration::from_millis(3)),
+        );
+        assert_eq!(ts_lan.kind, TransportPathKind::LanDirect);
+        let ts_policy = initial_video_policy(
+            ts_lan.kind,
+            Some(Duration::from_millis(3)),
+            InitialVideoCapabilities::default(),
+        );
+        assert_eq!(ts_policy.path_kind, TransportPathKind::LanDirect);
+        assert_eq!(ts_policy.initial_bitrate_kbps, STARTUP_LAN_KBPS);
+
+        // Tailscale CGNAT with >= 10ms RTT (or unmeasured RTT) stays WanDirect.
+        let ts_wan = path_identity_for_direct_socket(
+            "100.97.36.39:47890".parse().unwrap(),
+            Some(Duration::from_millis(30)),
+        );
+        assert_eq!(ts_wan.kind, TransportPathKind::WanDirect);
+        let ts_none = path_identity_for_direct_socket("100.97.36.39:47890".parse().unwrap(), None);
+        assert_eq!(ts_none.kind, TransportPathKind::WanDirect);
+
+        // RFC 1918 with < 15ms RTT is LanDirect; RFC 1918 with >= 15ms RTT stays WanDirect.
+        let rfc1918_lan = path_identity_for_direct_socket(
+            "192.168.1.42:47890".parse().unwrap(),
+            Some(Duration::from_millis(4)),
+        );
+        assert_eq!(rfc1918_lan.kind, TransportPathKind::LanDirect);
+        let rfc1918_wan = path_identity_for_direct_socket(
+            "192.168.1.42:47890".parse().unwrap(),
+            Some(Duration::from_millis(15)),
+        );
+        assert_eq!(rfc1918_wan.kind, TransportPathKind::WanDirect);
+    }
+
     #[tokio::test]
     async fn usb_priority_prefer_usb_picks_wired_over_live_lan_listener() {
         let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
@@ -12739,6 +13019,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
         let (_usb_tx, usb_rx) = watch::channel(true);
         let (_dir_tx, dir_rx) = watch::channel(false);
+        let (_lan_tx, lan_rx) = watch::channel(true);
         let closed = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
 
         let tx_bg = tx.clone();
@@ -12762,7 +13043,9 @@ mod tests {
             &mut rx,
             &usb_rx,
             &dir_rx,
+            &lan_rx,
             Duration::from_millis(400),
+            LAN_WINNER_GRACE,
             move |s| closed_ref.lock().unwrap().push(s),
         )
         .await
@@ -12776,6 +13059,7 @@ mod tests {
         let (tx2, mut rx2) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
         let (_usb_tx2, usb_rx2) = watch::channel(true);
         let (dir_tx2, dir_rx2) = watch::channel(false);
+        let (_lan_tx2, lan_rx2) = watch::channel(true);
         let started = Instant::now();
         tokio::spawn(async move {
             let _ = tx2
@@ -12789,7 +13073,9 @@ mod tests {
             &mut rx2,
             &usb_rx2,
             &dir_rx2,
+            &lan_rx2,
             Duration::from_millis(400),
+            LAN_WINNER_GRACE,
             |_| {},
         )
         .await
@@ -12801,10 +13087,12 @@ mod tests {
             started.elapsed()
         );
 
-        // 3. p2p:direct (hole-punched direct UDP) wins immediately with zero grace wait.
+        // 3. p2p:direct (hole-punched direct UDP) wins immediately with zero grace wait when no
+        //    LAN candidate is pending.
         let (tx3, mut rx3) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
         let (_usb_tx3, usb_rx3) = watch::channel(true);
         let (_dir_tx3, dir_rx3) = watch::channel(false);
+        let (_lan_tx3, lan_rx3) = watch::channel(true);
         let started3 = Instant::now();
         tx3.send(Ok((
             "p2p_direct",
@@ -12817,13 +13105,96 @@ mod tests {
             &mut rx3,
             &usb_rx3,
             &dir_rx3,
+            &lan_rx3,
             Duration::from_millis(400),
+            LAN_WINNER_GRACE,
             |_| {},
         )
         .await
         .expect("p2p direct winner");
         assert_eq!(winner3.0, "p2p_direct");
         assert!(started3.elapsed() < Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_lan_winner_grace_yields_to_in_flight_lan_and_fast_wakes_on_lan_failure()
+    {
+        // 1. Tailscale finishes first while a LAN candidate is still completing ARP + mTLS:
+        //    Tailscale holds up to LAN_WINNER_GRACE (150ms), yields to LAN when LAN arrives, and
+        //    closes the superseded Tailscale session.
+        let (tx, mut rx) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
+        let (_usb_tx, usb_rx) = watch::channel(true);
+        let (_dir_tx, dir_rx) = watch::channel(false);
+        let (_lan_tx, lan_rx) = watch::channel(false);
+        let closed = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+        let tx_bg = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx_bg
+                .send(Ok((
+                    "tailscale_sess",
+                    "100.97.36.39:47890".into(),
+                    "fp".into(),
+                )))
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx_bg
+                .send(Ok(("lan_sess", "192.168.1.42:47890".into(), "fp".into())))
+                .await;
+        });
+        drop(tx);
+
+        let closed_ref = closed.clone();
+        let winner = collect_happy_eyeballs_winner(
+            &mut rx,
+            &usb_rx,
+            &dir_rx,
+            &lan_rx,
+            RELAY_WINNER_DIRECT_GRACE,
+            LAN_WINNER_GRACE,
+            move |s| closed_ref.lock().unwrap().push(s),
+        )
+        .await
+        .expect("LAN winner");
+        assert_eq!(winner.0, "lan_sess");
+        assert_eq!(winner.1, "192.168.1.42:47890");
+        assert_eq!(*closed.lock().unwrap(), vec!["tailscale_sess"]);
+
+        // 2. When all LAN candidates fail early after Tailscale finishes, wake in <1ms without
+        //    waiting out the full LAN_WINNER_GRACE timer.
+        let (tx2, mut rx2) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
+        let (_usb_tx2, usb_rx2) = watch::channel(true);
+        let (_dir_tx2, dir_rx2) = watch::channel(false);
+        let (lan_tx2, lan_rx2) = watch::channel(false);
+        let started2 = Instant::now();
+        tokio::spawn(async move {
+            let _ = tx2
+                .send(Ok((
+                    "tailscale_sess",
+                    "100.97.36.39:47890".into(),
+                    "fp".into(),
+                )))
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = lan_tx2.send(true);
+        });
+        let winner2 = collect_happy_eyeballs_winner(
+            &mut rx2,
+            &usb_rx2,
+            &dir_rx2,
+            &lan_rx2,
+            RELAY_WINNER_DIRECT_GRACE,
+            Duration::from_millis(300),
+            |_| {},
+        )
+        .await
+        .expect("Tailscale fallback");
+        assert_eq!(winner2.0, "tailscale_sess");
+        assert!(
+            started2.elapsed() < Duration::from_millis(120),
+            "Tailscale winner must wake immediately when all LAN candidates fail, elapsed={:?}",
+            started2.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -13173,5 +13544,70 @@ mod tests {
         assert_eq!(late_settle.y_norm, 0.45);
         assert_eq!(late_settle.input_echo_seq, 50);
         assert!(pos_guard_expired.is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_audio_rx_queue_drops_oldest_stale_packets_beyond_8_packets() {
+        use vela_protocol::AudioCodec;
+
+        assert_eq!(MAX_AUDIO_RX_QUEUE_PACKETS, 8);
+        let (tx, rx) =
+            bounded_audio_rx_channel(MAX_AUDIO_RX_QUEUE_PACKETS, MAX_AUDIO_RX_BURST_PACKETS);
+        let t0 = Instant::now();
+
+        // Simulate a 400ms consumer stall while 20 real-time audio packets (20ms cadence) arrive.
+        for seq in 1..=20u32 {
+            let hdr = AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 20_000,
+                codec: AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+            };
+            tx.push_fresh_at(
+                (hdr, Bytes::from(vec![seq as u8; 4])),
+                t0 + Duration::from_millis(u64::from(seq) * 20),
+            );
+        }
+        assert_eq!(
+            rx.dropped_stale(),
+            12,
+            "12 oldest stale audio packets must be dropped to bound backlog to 8 packets (160ms)"
+        );
+
+        // Draining the queue yields strictly the 8 freshest packets (seq 13..=20) in FIFO order.
+        let mut received_seqs = Vec::new();
+        while let Ok((hdr, payload)) = rx.try_recv() {
+            assert_eq!(payload[0], hdr.seq as u8);
+            received_seqs.push(hdr.seq);
+        }
+        assert_eq!(received_seqs, (13..=20).collect::<Vec<u32>>());
+
+        // Async recv wakes immediately on new push and returns None cleanly once all senders drop.
+        let tx_clone = tx.clone();
+        let waiter = tokio::spawn(async move {
+            let first = rx.recv().await.map(|(h, _)| h.seq);
+            let closed = rx.recv().await;
+            (first, closed)
+        });
+        tokio::task::yield_now().await;
+        tx_clone.push_fresh((
+            AudioFrameHeader {
+                seq: 21,
+                pts_us: 420_000,
+                codec: AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            Bytes::from_static(b"fresh"),
+        ));
+        drop(tx_clone);
+        drop(tx);
+        let (first, closed) = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("recv must not hang")
+            .expect("task join");
+        assert_eq!(first, Some(21));
+        assert!(closed.is_none());
     }
 }

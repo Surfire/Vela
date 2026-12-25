@@ -90,6 +90,7 @@ struct CliOptions {
     uninstall_service: bool,
     complete_service_update: bool,
     cleanup_old_exe: bool,
+    trigger_update: bool,
     session_agent: bool,
     no_vdd: bool,
     port_override: Option<u16>,
@@ -159,6 +160,8 @@ where
             opts.complete_service_update = true;
         } else if arg == "--cleanup-old-exe" {
             opts.cleanup_old_exe = true;
+        } else if arg == "--trigger-update" {
+            opts.trigger_update = true;
         } else if arg == "--session-agent" {
             opts.session_agent = true;
         } else if arg == "--no-vdd" {
@@ -1289,6 +1292,10 @@ impl HostPlatform for LiveWindowsPlatform {
         }
     }
 
+    fn dismiss_lock_app_curtain_if_needed(&self) -> bool {
+        lock_screen::dismiss_lock_app_curtain_if_verified()
+    }
+
     fn capture_lock_screen_frame(&self, gop_id: u32, frame_id: u32) -> Option<EncodedStillFrame> {
         self.capture_lock_screen_frame_checked(gop_id, frame_id)
             .ok()
@@ -1320,7 +1327,7 @@ impl HostPlatform for LiveWindowsPlatform {
         display_id: Option<&str>,
         window_id: Option<u32>,
         max_width: u16,
-        _format: StillFormat,
+        format: StillFormat,
     ) -> Result<EncodedStillFrame, (String, String, bool)> {
         let bounds = if let Some(raw) = display_id
             && !raw.trim().is_empty()
@@ -1339,7 +1346,7 @@ impl HostPlatform for LiveWindowsPlatform {
         } else {
             self.resolved_monitor_bounds()
         };
-        capture_on_demand_snapshot(request_id, bounds, window_id, max_width)
+        capture_on_demand_snapshot(request_id, bounds, window_id, max_width, format)
             .map_err(|e| ("CAPTURE_FAILED".into(), e.to_string(), true))
     }
 
@@ -1498,17 +1505,16 @@ impl HostPlatform for LiveWindowsPlatform {
             ..CaptureExtras::default()
         };
         let control = CaptureControl::new(req.fps, req.bitrate_kbps, req.hide_cursor);
-        // Disable unsolicited 250ms PNG still-overlay readbacks during normal unlocked HEVC/H.264
-        // streaming (matching macOS CapturePipeline.autoStillOverlayEnabled = false): avoids
-        // synchronous D3D11_MAP_READ GPU stalls on the 120Hz capture thread and layer-flip
-        // flicker on mobile clients while keeping LockGdiPump Winlogon PNG streaming active.
-        let _ = still_tx;
+        // Plumb `still_tx` into the capture loop; still-overlay readback stays dynamically gated
+        // OFF by `control.is_still_overlay_enabled()` (default `false`) for mobile/agent/HDR
+        // sessions and activates ONLY for interactive Desktop Viewers in SDR mode via 2-phase
+        // non-blocking `D3D11_MAP_FLAG_DO_NOT_WAIT` staging readback.
         let handle = spawn_capture_loop_with_events(
             cfg,
             extras,
             Arc::clone(&control),
             video_tx,
-            None,
+            still_tx,
             target_event_tx,
         );
         Some(StartedVideoSession::new(control, Some(handle)))
@@ -2263,6 +2269,16 @@ fn main() -> Result<()> {
         let outcome = service::complete_service_update()?;
         info!("--complete-service-update completed: {outcome:?}");
         return Ok(());
+    }
+    if opts.trigger_update {
+        if service::signal_service_trigger_update() {
+            println!("Triggered VelaHostService silent update check.");
+            return Ok(());
+        }
+        anyhow::bail!(
+            "failed to signal VelaHostService silent update event ({})",
+            service::SERVICE_TRIGGER_UPDATE_EVENT_NAME
+        );
     }
     if opts.cleanup_old_exe
         && let Ok(cur_exe) = std::env::current_exe()
@@ -5432,6 +5448,13 @@ mod tests {
             parse_cli_args(args(&["--smoke"])).unwrap(),
             CliOptions {
                 smoke: true,
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--trigger-update"])).unwrap(),
+            CliOptions {
+                trigger_update: true,
                 ..default_opts.clone()
             }
         );

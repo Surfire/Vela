@@ -2104,6 +2104,51 @@ pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeWritePc
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeAaudioWriteOpus(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    opus_bytes: JByteArray,
+    sample_rate: jint,
+    channels: jint,
+) -> jint {
+    jni_guard(-1, || {
+        let Some(sink) = lookup_aaudio_handle(handle) else {
+            return -1;
+        };
+        if opus_bytes.is_null() {
+            return sink.write_opus(None, sample_rate, channels);
+        }
+        let Ok(arr_len) = env.get_array_length(&opus_bytes) else {
+            clear_jni_exception(&mut env);
+            return -2;
+        };
+        if arr_len <= 0 {
+            return sink.write_opus(None, sample_rate, channels);
+        }
+        let len = arr_len as usize;
+        // Stack fast-path covers standard 20ms Opus packets (typically 80..640B; RFC 6716 max 1275B).
+        if len <= 2_048 {
+            let mut stack_buf = [0i8; 2_048];
+            if env
+                .get_byte_array_region(&opus_bytes, 0, &mut stack_buf[..len])
+                .is_err()
+            {
+                clear_jni_exception(&mut env);
+                return -2;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), len) };
+            return sink.write_opus(Some(bytes), sample_rate, channels);
+        }
+        let Ok(bytes) = env.convert_byte_array(&opus_bytes) else {
+            clear_jni_exception(&mut env);
+            return -2;
+        };
+        sink.write_opus(Some(&bytes), sample_rate, channels)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeSetMuted(
     _env: JNIEnv,
     _cls: JClass,

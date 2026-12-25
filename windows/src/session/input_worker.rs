@@ -263,8 +263,10 @@ impl SessionInputState {
             desktop_coordinator.required_input_policy()
         };
         let normal_default_allowed = desktop_coordinator.allows_normal_input() && !target_missing;
-        let bypass_focus_borrow =
-            matches!(desktop_state, DesktopState::PreLogon | DesktopState::Locked);
+        let bypass_focus_borrow = matches!(
+            desktop_state,
+            DesktopState::PreLogon | DesktopState::Locked | DesktopState::SecurePrompt
+        );
         match event {
             InputEvent::PointerButton {
                 x_norm,
@@ -482,6 +484,9 @@ impl SessionInputState {
                         modifiers,
                         down,
                     });
+                    if down {
+                        platform.wake_lock_monitor();
+                    }
                     return Ok(false);
                 }
                 let Some(policy) = input_policy else {
@@ -848,7 +853,7 @@ pub(crate) fn spawn_fast_input_task(
             };
             let bypass_focus = matches!(
                 desktop_coordinator.state(),
-                DesktopState::PreLogon | DesktopState::Locked
+                DesktopState::PreLogon | DesktopState::Locked | DesktopState::SecurePrompt
             );
             let decision = if bypass_focus {
                 FocusDecision::Allow
@@ -1629,5 +1634,162 @@ mod tests {
             state.should_wake_lock_curtain_now(),
             "after desktop transition reset, new lock screen must wake curtain immediately"
         );
+    }
+
+    #[tokio::test]
+    async fn secure_prompt_bypasses_focus_borrow_for_system_and_blocks_user_mode() {
+        use crate::lock_screen::{DesktopCapabilities, LockStateSnapshot};
+        use crate::windows_mgr::interaction::FocusDecision;
+        use std::time::Duration;
+
+        struct UacInputMockPlatform {
+            require_borrow: AtomicBool,
+            injected: Mutex<Vec<(InputEvent, DesktopSwitchPolicy)>>,
+        }
+        impl HostPlatform for UacInputMockPlatform {
+            fn host_name(&self) -> String {
+                "WIN-UAC".into()
+            }
+            fn p2p_endpoint_id(&self) -> String {
+                "p2p-uac".into()
+            }
+            fn downloads_dir(&self) -> std::path::PathBuf {
+                std::env::temp_dir()
+            }
+            fn display_status(&self) -> crate::display::DisplayModeStatus {
+                crate::display::DisplayModeStatus::default()
+            }
+            fn clipboard_sync_enabled(&self) -> bool {
+                false
+            }
+            fn inject_input(&self, _event: &InputEvent) {}
+            fn inject_input_with_policy(&self, event: &InputEvent, policy: DesktopSwitchPolicy) {
+                self.injected.lock().unwrap().push((event.clone(), policy));
+            }
+            fn inject_fast_input(&self, _pkt: &FastInputPacket) {}
+            fn switch_space(&self, _direction: i8) {}
+            fn pinch_zoom(&self, _scale_delta: f32, _x_norm: f32, _y_norm: f32) {}
+            fn list_windows(&self) -> Vec<vela_protocol::WindowInfo> {
+                Vec::new()
+            }
+            fn pull_window(&self, _window_id: u32) {}
+            fn return_window(&self, _window_id: u32) {}
+            fn return_all_windows(&self) {}
+            fn focus_window(&self, _window_id: u32) {}
+            fn set_clipboard_text(&self, _text: &str) {}
+            fn set_clipboard_image(&self, _mime: &str, _bytes: &[u8]) {}
+            fn check_focus_click(&self, _force_borrow: bool) -> FocusDecision {
+                if self.require_borrow.load(Ordering::SeqCst) {
+                    FocusDecision::RequireBorrow
+                } else {
+                    FocusDecision::Allow
+                }
+            }
+        }
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let srv = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move { Arc::new(srv.accept().await.unwrap()) });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .expect("open control stream");
+        let server_session = accept_task.await.unwrap();
+        let platform = Arc::new(UacInputMockPlatform {
+            require_borrow: AtomicBool::new(true),
+            injected: Mutex::new(Vec::new()),
+        });
+        let plat_dyn: Arc<dyn HostPlatform> = Arc::clone(&platform) as Arc<dyn HostPlatform>;
+        let last_remote = Arc::new(AtomicU64::new(0));
+        let mut input_state = SessionInputState::new(Instant::now());
+
+        let uac_snap = LockStateSnapshot {
+            locked: false,
+            state: DesktopState::SecurePrompt,
+            desktop_name: "Winlogon".into(),
+            service_unlock_available: true,
+            ..LockStateSnapshot::default()
+        };
+
+        // 1. User-mode (system=false, can_switch_desktop=false): SecurePrompt strictly blocks input.
+        let user_coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &uac_snap,
+            DesktopCapabilities::from_system_privilege(false),
+        ));
+        let _ = input_state
+            .handle_input_event(
+                InputEvent::PointerButton {
+                    x_norm: 0.5,
+                    y_norm: 0.6,
+                    button: MouseButton::Left,
+                    down: true,
+                    use_current_pos: false,
+                },
+                &server_session,
+                &plat_dyn,
+                &user_coord,
+                &last_remote,
+            )
+            .await
+            .unwrap();
+        assert!(
+            platform.injected.lock().unwrap().is_empty(),
+            "unprivileged user mode must never inject into SecurePrompt"
+        );
+
+        // 2. Service-mode (system=true): after 1st UAC still + 250ms guard, click + key bypass
+        //    FocusArbitrator (even under RequireBorrow) and route strictly to WinlogonOnly!
+        let sys_coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &uac_snap,
+            DesktopCapabilities::from_system_privilege(true),
+        ));
+        assert!(sys_coord.mark_lock_still_delivered(sys_coord.epoch()));
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert_eq!(
+            sys_coord.required_input_policy(),
+            Some(DesktopSwitchPolicy::WinlogonOnly)
+        );
+
+        let _ = input_state
+            .handle_input_event(
+                InputEvent::PointerButton {
+                    x_norm: 0.48,
+                    y_norm: 0.62,
+                    button: MouseButton::Left,
+                    down: true,
+                    use_current_pos: false,
+                },
+                &server_session,
+                &plat_dyn,
+                &sys_coord,
+                &last_remote,
+            )
+            .await
+            .unwrap();
+        let _ = input_state
+            .handle_input_event(
+                InputEvent::Key {
+                    mac_keycode: 16, // 'Y' for Alt+Y
+                    modifiers: crate::keymap::mac_modifiers::OPTION,
+                    down: true,
+                },
+                &server_session,
+                &plat_dyn,
+                &sys_coord,
+                &last_remote,
+            )
+            .await
+            .unwrap();
+        let injected = platform.injected.lock().unwrap();
+        assert_eq!(injected.len(), 2);
+        assert_eq!(injected[0].1, DesktopSwitchPolicy::WinlogonOnly);
+        assert_eq!(injected[1].1, DesktopSwitchPolicy::WinlogonOnly);
     }
 }

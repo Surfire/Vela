@@ -7988,4 +7988,95 @@ mod tests {
                 .any(|e| e == "vdd_probe_skipped:prefer_virtual_display=false")
         );
     }
+
+    #[test]
+    fn retina_16_10_hidpi_modes_match_exact_aspect_and_200pct_dpi() {
+        let modes = vec![
+            DisplayModeCandidate {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 2560,
+                height: 1440,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 2560,
+                height: 1600,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 2880,
+                height: 1800,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 3200,
+                height: 2000,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 3840,
+                height: 2160,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 3840,
+                height: 2400,
+                refresh_hz: 60,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+        ];
+
+        for (w, h, hz) in [
+            (2560u16, 1600u16, 120u16),
+            (2880, 1800, 120),
+            (3200, 2000, 120),
+            (3840, 2400, 60),
+        ] {
+            assert_eq!(
+                normalize_target_dimensions(w, h, Orientation::Landscape),
+                (w, h),
+                "16:10 Retina resolution {w}x{h} must not be clamped or distorted"
+            );
+            let best = choose_best_display_mode(&modes, w, h, hz).expect("matching 16:10 mode");
+            assert_eq!((best.width, best.height), (w, h));
+            assert_eq!(best.orientation_raw, DMDO_DEFAULT_RAW);
+        }
+
+        // When exact 2880x1800 is absent, 16:10 aspect ratio MUST beat closer 16:9 pixel count.
+        let modes_without_2880: Vec<_> = modes
+            .iter()
+            .copied()
+            .filter(|m| !(m.width == 2880 && m.height == 1800))
+            .collect();
+        let fallback = choose_best_display_mode(&modes_without_2880, 2880, 1800, 120)
+            .expect("16:10 fallback mode");
+        assert!(
+            (fallback.width == 2560 && fallback.height == 1600)
+                || (fallback.width == 3200 && fallback.height == 2000),
+            "expected 16:10 fallback instead of distorted 16:9, got {}x{}",
+            fallback.width,
+            fallback.height
+        );
+
+        // scale = 2 (200% Retina DPI) must resolve to 200% rather than dropping to 150%
+        // across all common Windows CCD recommended baselines (100%, 150%, 200%).
+        for (min_rel, max_rel) in [(0, 4), (-2, 4), (-4, 2)] {
+            let rel = compute_relative_dpi_scale_step(2, min_rel, max_rel);
+            assert_eq!(
+                ccd_relative_dpi_to_percent(min_rel, rel),
+                200,
+                "scale=2 must map to 200% DPI for CCD range ({min_rel}..={max_rel})"
+            );
+        }
+    }
 }

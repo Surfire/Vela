@@ -45,9 +45,9 @@ SESSION (persistent local Unix Socket / Named Pipe daemon):
 OBSERVE (zero video decoding):
   vela displays                              List selectable host displays
   vela windows [--app <name>]               List windows with spatial display placement
-  vela shot [--out path.png] [--display id] [--window wid] [--width 1280] [--format png|webp|jpeg] [--grid]
+  vela shot [--out path.jpg] [--display id] [--window wid] [--width 1280] [--format jpeg|png|webp] [--grid]
   vela tree [--display id] [--window wid] [--depth 5] [--nodes 120]
-  vela state [--out path.png] [--display id] [--window wid] [--width 1280] [--depth 5] [--nodes 120] [--grid]
+  vela state [--out path.jpg] [--display id] [--window wid] [--width 1280] [--depth 5] [--nodes 120] [--format jpeg|png|webp] [--grid]
   vela ax <x> <y> [--coord-space norm1000|norm01|px]
 
 ACT (default dry-run; pass --execute or connect --live; high-risk always gates with CONFIRMATION_REQUIRED):
@@ -527,73 +527,10 @@ async fn dispatch_cli_command(args: &[String]) -> ApiResponse {
             send_rpc(&DaemonRequest::WindowLocations { app_filter }, false).await
         }
 
-        "shot" => {
-            let mut out_path = None;
-            let mut display_id = None;
-            let mut window_id = None;
-            let mut max_width = 1280u16;
-            let mut format = StillFormat::Png;
-            let mut grid = false;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--out" | "-o" if i + 1 < args.len() => {
-                        out_path = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    "--display" if i + 1 < args.len() => {
-                        display_id = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--window" if i + 1 < args.len() => match args[i + 1].parse::<u32>() {
-                        Ok(w) => {
-                            window_id = Some(w);
-                            i += 2;
-                        }
-                        Err(_) => {
-                            return ApiResponse::err("INVALID_ARG", "invalid --window id", false);
-                        }
-                    },
-                    "--width" if i + 1 < args.len() => match args[i + 1].parse::<u16>() {
-                        Ok(w) => {
-                            max_width = w;
-                            i += 2;
-                        }
-                        Err(_) => return ApiResponse::err("INVALID_ARG", "invalid --width", false),
-                    },
-                    "--format" if i + 1 < args.len() => match parse_still_format(&args[i + 1]) {
-                        Ok(f) => {
-                            format = f;
-                            i += 2;
-                        }
-                        Err(e) => return ApiResponse::err("INVALID_ARG", e, false),
-                    },
-                    "--grid" => {
-                        grid = true;
-                        i += 1;
-                    }
-                    other => {
-                        return ApiResponse::err(
-                            "INVALID_ARG",
-                            format!("unknown option '{other}'"),
-                            false,
-                        );
-                    }
-                }
-            }
-            send_rpc(
-                &DaemonRequest::Shot {
-                    out_path,
-                    display_id,
-                    window_id,
-                    max_width,
-                    format,
-                    grid,
-                },
-                false,
-            )
-            .await
-        }
+        "shot" => match parse_shot_request(args) {
+            Ok(req) => send_rpc(&req, false).await,
+            Err(resp) => *resp,
+        },
 
         "tree" => {
             let mut display_id = None;
@@ -651,91 +588,10 @@ async fn dispatch_cli_command(args: &[String]) -> ApiResponse {
             .await
         }
 
-        "state" => {
-            let mut out_path = None;
-            let mut display_id = None;
-            let mut window_id = None;
-            let mut max_width = 1280u16;
-            let mut max_depth = 5u8;
-            let mut max_nodes = 120u16;
-            let mut format = StillFormat::Png;
-            let mut grid = false;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--out" | "-o" if i + 1 < args.len() => {
-                        out_path = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    "--display" if i + 1 < args.len() => {
-                        display_id = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--window" if i + 1 < args.len() => match args[i + 1].parse::<u32>() {
-                        Ok(w) => {
-                            window_id = Some(w);
-                            i += 2;
-                        }
-                        Err(_) => {
-                            return ApiResponse::err("INVALID_ARG", "invalid --window id", false);
-                        }
-                    },
-                    "--width" if i + 1 < args.len() => match args[i + 1].parse::<u16>() {
-                        Ok(w) => {
-                            max_width = w;
-                            i += 2;
-                        }
-                        Err(_) => return ApiResponse::err("INVALID_ARG", "invalid --width", false),
-                    },
-                    "--depth" if i + 1 < args.len() => match args[i + 1].parse::<u8>() {
-                        Ok(d) => {
-                            max_depth = d;
-                            i += 2;
-                        }
-                        Err(_) => return ApiResponse::err("INVALID_ARG", "invalid --depth", false),
-                    },
-                    "--nodes" if i + 1 < args.len() => match args[i + 1].parse::<u16>() {
-                        Ok(n) => {
-                            max_nodes = n;
-                            i += 2;
-                        }
-                        Err(_) => return ApiResponse::err("INVALID_ARG", "invalid --nodes", false),
-                    },
-                    "--format" if i + 1 < args.len() => match parse_still_format(&args[i + 1]) {
-                        Ok(f) => {
-                            format = f;
-                            i += 2;
-                        }
-                        Err(e) => return ApiResponse::err("INVALID_ARG", e, false),
-                    },
-                    "--grid" => {
-                        grid = true;
-                        i += 1;
-                    }
-                    other => {
-                        return ApiResponse::err(
-                            "INVALID_ARG",
-                            format!("unknown option '{other}'"),
-                            false,
-                        );
-                    }
-                }
-            }
-            send_rpc(
-                &DaemonRequest::State {
-                    out_path,
-                    display_id,
-                    window_id,
-                    max_width,
-                    max_depth,
-                    max_nodes,
-                    format,
-                    grid,
-                },
-                false,
-            )
-            .await
-        }
+        "state" => match parse_state_request(args) {
+            Ok(req) => send_rpc(&req, false).await,
+            Err(resp) => *resp,
+        },
 
         "ax" => {
             if args.len() < 3 {
@@ -1648,9 +1504,232 @@ async fn dispatch_cli_command(args: &[String]) -> ApiResponse {
     }
 }
 
+fn parse_shot_request(args: &[String]) -> Result<DaemonRequest, Box<ApiResponse>> {
+    let mut out_path = None;
+    let mut display_id = None;
+    let mut window_id = None;
+    let mut max_width = 1280u16;
+    let mut format = StillFormat::Jpeg;
+    let mut grid = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" if i + 1 < args.len() => {
+                out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--display" if i + 1 < args.len() => {
+                display_id = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--window" if i + 1 < args.len() => match args[i + 1].parse::<u32>() {
+                Ok(w) => {
+                    window_id = Some(w);
+                    i += 2;
+                }
+                Err(_) => {
+                    return Err(Box::new(ApiResponse::err(
+                        "INVALID_ARG",
+                        "invalid --window id",
+                        false,
+                    )));
+                }
+            },
+            "--width" if i + 1 < args.len() => match args[i + 1].parse::<u16>() {
+                Ok(w) => {
+                    max_width = w;
+                    i += 2;
+                }
+                Err(_) => {
+                    return Err(Box::new(ApiResponse::err(
+                        "INVALID_ARG",
+                        "invalid --width",
+                        false,
+                    )));
+                }
+            },
+            "--format" if i + 1 < args.len() => match parse_still_format(&args[i + 1]) {
+                Ok(f) => {
+                    format = f;
+                    i += 2;
+                }
+                Err(e) => return Err(Box::new(ApiResponse::err("INVALID_ARG", e, false))),
+            },
+            "--grid" => {
+                grid = true;
+                i += 1;
+            }
+            other => {
+                return Err(Box::new(ApiResponse::err(
+                    "INVALID_ARG",
+                    format!("unknown option '{other}'"),
+                    false,
+                )));
+            }
+        }
+    }
+    Ok(DaemonRequest::Shot {
+        out_path,
+        display_id,
+        window_id,
+        max_width,
+        format,
+        grid,
+    })
+}
+
+fn parse_state_request(args: &[String]) -> Result<DaemonRequest, Box<ApiResponse>> {
+    let mut out_path = None;
+    let mut display_id = None;
+    let mut window_id = None;
+    let mut max_width = 1280u16;
+    let mut max_depth = 5u8;
+    let mut max_nodes = 120u16;
+    let mut format = StillFormat::Jpeg;
+    let mut grid = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" if i + 1 < args.len() => {
+                out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--display" if i + 1 < args.len() => {
+                display_id = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--window" if i + 1 < args.len() => match args[i + 1].parse::<u32>() {
+                Ok(w) => {
+                    window_id = Some(w);
+                    i += 2;
+                }
+                Err(_) => {
+                    return Err(Box::new(ApiResponse::err(
+                        "INVALID_ARG",
+                        "invalid --window id",
+                        false,
+                    )));
+                }
+            },
+            "--width" if i + 1 < args.len() => match args[i + 1].parse::<u16>() {
+                Ok(w) => {
+                    max_width = w;
+                    i += 2;
+                }
+                Err(_) => {
+                    return Err(Box::new(ApiResponse::err(
+                        "INVALID_ARG",
+                        "invalid --width",
+                        false,
+                    )));
+                }
+            },
+            "--depth" if i + 1 < args.len() => match args[i + 1].parse::<u8>() {
+                Ok(d) => {
+                    max_depth = d;
+                    i += 2;
+                }
+                Err(_) => {
+                    return Err(Box::new(ApiResponse::err(
+                        "INVALID_ARG",
+                        "invalid --depth",
+                        false,
+                    )));
+                }
+            },
+            "--nodes" if i + 1 < args.len() => match args[i + 1].parse::<u16>() {
+                Ok(n) => {
+                    max_nodes = n;
+                    i += 2;
+                }
+                Err(_) => {
+                    return Err(Box::new(ApiResponse::err(
+                        "INVALID_ARG",
+                        "invalid --nodes",
+                        false,
+                    )));
+                }
+            },
+            "--format" if i + 1 < args.len() => match parse_still_format(&args[i + 1]) {
+                Ok(f) => {
+                    format = f;
+                    i += 2;
+                }
+                Err(e) => return Err(Box::new(ApiResponse::err("INVALID_ARG", e, false))),
+            },
+            "--grid" => {
+                grid = true;
+                i += 1;
+            }
+            other => {
+                return Err(Box::new(ApiResponse::err(
+                    "INVALID_ARG",
+                    format!("unknown option '{other}'"),
+                    false,
+                )));
+            }
+        }
+    }
+    Ok(DaemonRequest::State {
+        out_path,
+        display_id,
+        window_id,
+        max_width,
+        max_depth,
+        max_nodes,
+        format,
+        grid,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shot_and_state_default_to_jpeg_and_honor_explicit_png() {
+        let shot_default = parse_shot_request(&["shot".into()]).unwrap();
+        match shot_default {
+            DaemonRequest::Shot { format, grid, .. } => {
+                assert_eq!(format, StillFormat::Jpeg);
+                assert!(!grid);
+            }
+            other => panic!("expected Shot, got {other:?}"),
+        }
+
+        let shot_png = parse_shot_request(&[
+            "shot".into(),
+            "--format".into(),
+            "png".into(),
+            "--grid".into(),
+        ])
+        .unwrap();
+        match shot_png {
+            DaemonRequest::Shot { format, grid, .. } => {
+                assert_eq!(format, StillFormat::Png);
+                assert!(grid);
+            }
+            other => panic!("expected Shot, got {other:?}"),
+        }
+
+        let state_default = parse_state_request(&["state".into(), "--grid".into()]).unwrap();
+        match state_default {
+            DaemonRequest::State { format, grid, .. } => {
+                assert_eq!(format, StillFormat::Jpeg);
+                assert!(grid);
+            }
+            other => panic!("expected State, got {other:?}"),
+        }
+
+        let state_png =
+            parse_state_request(&["state".into(), "--format".into(), "png".into()]).unwrap();
+        match state_png {
+            DaemonRequest::State { format, .. } => {
+                assert_eq!(format, StillFormat::Png);
+            }
+            other => panic!("expected State, got {other:?}"),
+        }
+    }
 
     #[tokio::test]
     async fn open_core_build_returns_feature_unavailable_for_brain_commands() {

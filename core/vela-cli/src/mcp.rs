@@ -116,7 +116,8 @@ pub fn tool_definitions() -> Value {
                     "max_width": { "type": "integer", "default": 1280 },
                     "max_depth": { "type": "integer", "default": 5 },
                     "max_nodes": { "type": "integer", "default": 120 },
-                    "grid": { "type": "boolean", "default": false, "description": "Overlay 0..1000 norm1000 coordinate grid onto PNG" },
+                    "format": { "type": "string", "enum": ["jpeg", "png", "webp"], "default": "jpeg" },
+                    "grid": { "type": "boolean", "default": false, "description": "Overlay 0..1000 norm1000 coordinate grid onto snapshot image" },
                     "out_path": { "type": "string" }
                 }
             }
@@ -130,7 +131,7 @@ pub fn tool_definitions() -> Value {
                     "display_id": { "type": "string" },
                     "window_id": { "type": "integer" },
                     "max_width": { "type": "integer", "default": 1280 },
-                    "format": { "type": "string", "enum": ["png", "webp", "jpeg"], "default": "png" },
+                    "format": { "type": "string", "enum": ["jpeg", "png", "webp"], "default": "jpeg" },
                     "grid": { "type": "boolean", "default": false },
                     "out_path": { "type": "string" }
                 }
@@ -418,23 +419,18 @@ pub async fn handle_tool_call(name: &str, args: &Value) -> ApiResponse {
                 max_width: get_u16("max_width", 1280),
                 max_depth: args.get("max_depth").and_then(Value::as_u64).unwrap_or(5) as u8,
                 max_nodes: get_u16("max_nodes", 120),
-                format: StillFormat::Png,
+                format: parse_mcp_still_format(args),
                 grid: get_bool("grid"),
             };
             send_rpc(&req, false).await
         }
         "vela_shot" => {
-            let fmt = match get_str("format").as_deref() {
-                Some("webp") => StillFormat::WebP,
-                Some("jpeg") | Some("jpg") => StillFormat::Jpeg,
-                _ => StillFormat::Png,
-            };
             let req = DaemonRequest::Shot {
                 out_path: get_str("out_path").map(PathBuf::from),
                 display_id: get_str("display_id"),
                 window_id: get_u32("window_id"),
                 max_width: get_u16("max_width", 1280),
-                format: fmt,
+                format: parse_mcp_still_format(args),
                 grid: get_bool("grid"),
             };
             send_rpc(&req, false).await
@@ -741,9 +737,53 @@ pub async fn run_mcp_stdio() -> Result<(), String> {
     Ok(())
 }
 
+fn parse_mcp_still_format(args: &Value) -> StillFormat {
+    match args
+        .get("format")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => StillFormat::Png,
+        Some("webp") => StillFormat::WebP,
+        _ => StillFormat::Jpeg,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_snapshot_format_defaults_to_jpeg_and_honors_png() {
+        assert_eq!(parse_mcp_still_format(&json!({})), StillFormat::Jpeg);
+        assert_eq!(
+            parse_mcp_still_format(&json!({ "format": "jpeg" })),
+            StillFormat::Jpeg
+        );
+        assert_eq!(
+            parse_mcp_still_format(&json!({ "format": "png" })),
+            StillFormat::Png
+        );
+        assert_eq!(
+            parse_mcp_still_format(&json!({ "format": "webp" })),
+            StillFormat::WebP
+        );
+
+        let tools = tool_definitions();
+        let arr = tools.as_array().unwrap();
+        let shot = arr.iter().find(|t| t["name"] == "vela_shot").unwrap();
+        assert_eq!(
+            shot["inputSchema"]["properties"]["format"]["default"],
+            "jpeg"
+        );
+        let state = arr.iter().find(|t| t["name"] == "vela_state").unwrap();
+        assert_eq!(
+            state["inputSchema"]["properties"]["format"]["default"],
+            "jpeg"
+        );
+    }
 
     #[tokio::test]
     async fn mcp_initialize_and_tools_list_conform_to_jsonrpc() {

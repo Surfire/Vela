@@ -266,6 +266,12 @@ final class VelaViewerCanvasNSView: NSView {
 
     /// Presents a hardware-decoded `IOSurface`-backed `CVPixelBuffer` directly onto WindowServer.
     func presentSdrPixelBuffer(_ pixelBuffer: CVPixelBuffer?) {
+        presentSdrPixelBuffer(pixelBuffer, clearingStillOverlay: false)
+    }
+
+    /// Atomically presents a hardware-decoded `IOSurface`-backed `CVPixelBuffer` and optionally
+    /// clears the idle still overlay inside ONE `CATransaction` (zero 1-frame stale flash).
+    func presentSdrPixelBuffer(_ pixelBuffer: CVPixelBuffer?, clearingStillOverlay: Bool) {
         activePixelBuffer = pixelBuffer
         let fitted = Self.aspectFittedVideoRect(videoSize: remoteVideoSize, in: bounds)
         CATransaction.begin()
@@ -275,6 +281,9 @@ final class VelaViewerCanvasNSView: NSView {
             sdrVideoLayer.contents = ioSurface
         } else {
             sdrVideoLayer.contents = nil
+        }
+        if clearingStillOverlay && stillOverlayLayer.contents != nil {
+            stillOverlayLayer.contents = nil
         }
         CATransaction.commit()
     }

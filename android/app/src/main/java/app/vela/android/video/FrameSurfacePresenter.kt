@@ -287,6 +287,23 @@ internal class StillFrameGuard {
         return videoGeneration
     }
 
+    /**
+     * Resets video-dimension and GOP/frame ordering baselines when entering a host-driven
+     * secure-desktop still stream (Windows Winlogon lock screen or UAC SecurePrompt), where
+     * `LockGdiPump` may cap resolution (e.g. 1080p on a 4K monitor) and emit independent still
+     * sequence numbers while live desktop video capture is paused.
+     */
+    @Synchronized
+    fun onSecureDesktopStillModeEntered(): Long {
+        hasVideoFrame = false
+        latestVideoGopId = 0
+        latestVideoFrameId = 0
+        activeWidth = 0
+        activeHeight = 0
+        videoGeneration += 1L
+        return videoGeneration
+    }
+
     @Synchronized
     fun isGenerationCurrent(expectedGeneration: Long, activeGuard: StillFrameGuard? = this): Boolean =
         activeGuard === this && expectedGeneration == videoGeneration
@@ -333,7 +350,8 @@ internal data class PendingVideoFrame(
     val isKeyframe: Boolean,
     val payload: ByteArray,
     val renderEpoch: Long = 0L,
-    val keyframeReceivedNs: Long = 0L
+    val keyframeReceivedNs: Long = 0L,
+    val isDisposable: Boolean = false
 )
 
 /** Decode-thread only. Associate a release with its exact input even when the next display
@@ -402,6 +420,7 @@ internal class KotlinFirstFrameTracker {
 
 internal enum class EnqueueResult {
     ENQUEUED,
+    DROPPED_DISPOSABLE,
     OVERFLOW_NEEDS_KEYFRAME
 }
 
@@ -530,7 +549,20 @@ internal object PreviewSnapshotScopeGuard {
 /**
  * Bounded input queue for asynchronous MediaCodec feeding with strict IPPP reference safety.
  */
-internal class BoundedVideoFrameQueue(private val maxFrames: Int = 8) {
+internal class BoundedVideoFrameQueue(
+    private val maxFrames: Int = 8,
+    private val ultraLowLatencyMaxFrames: Int = ULTRA_LOW_LATENCY_MAX_FRAMES
+) {
+    companion object {
+        const val ULTRA_LOW_LATENCY_MAX_FRAMES: Int = 2
+    }
+
+    @Volatile
+    var ultraLowLatencyMode: Boolean = false
+
+    val effectiveMaxFrames: Int
+        get() = if (ultraLowLatencyMode) minOf(maxFrames, ultraLowLatencyMaxFrames) else maxFrames
+
     private val deque = ArrayDeque<PendingVideoFrame>(maxFrames + 1)
 
     val size: Int
@@ -548,9 +580,17 @@ internal class BoundedVideoFrameQueue(private val maxFrames: Int = 8) {
             deque.addLast(frame)
             return EnqueueResult.ENQUEUED
         }
-        if (deque.size >= maxFrames) {
-            deque.clear()
-            return EnqueueResult.OVERFLOW_NEEDS_KEYFRAME
+        val limit = effectiveMaxFrames.coerceAtLeast(1)
+        while (deque.size >= limit) {
+            val disposableIdx = deque.indexOfFirst { it.isDisposable && !it.isKeyframe }
+            if (disposableIdx >= 0) {
+                deque.removeAt(disposableIdx)
+            } else if (frame.isDisposable) {
+                return EnqueueResult.DROPPED_DISPOSABLE
+            } else {
+                deque.clear()
+                return EnqueueResult.OVERFLOW_NEEDS_KEYFRAME
+            }
         }
         deque.addLast(frame)
         return EnqueueResult.ENQUEUED
@@ -565,15 +605,19 @@ internal data class VideoFallbackAction<S>(
 )
 
 /**
- * Pure JVM-testable gate deciding whether an incoming `StillFrame` PNG should cover `SurfaceView`:
+ * Pure JVM-testable gate deciding whether an incoming `StillFrame` should cover `SurfaceView`:
  * - Kotlin MediaCodec path (`!ndkActive`): allowed (`onVideoFrame` updates `StillFrameGuard`
  *   synchronously per frame).
  * - NDK Zero-GC path (`ndkActive`): ONLY allowed when the remote host is locked (Windows Winlogon
- *   GDI lock-screen fallback). Normal unlocked desktop streaming renders directly on the HWC
- *   `SurfaceView` without 250ms-polled `ImageView` overlays that cause stale-frame and layer flicker.
+ *   lock screen) OR actively capturing a Windows UAC Secure Desktop (`DesktopState::SecurePrompt`
+ *   with `canCaptureSecureDesktop == true`). Normal unlocked desktop streaming renders directly on
+ *   the HWC `SurfaceView` without 250ms-polled `ImageView` overlays.
  */
-internal fun shouldAcceptStillOverlay(ndkActive: Boolean, isRemoteLocked: Boolean): Boolean =
-    !ndkActive || isRemoteLocked
+internal fun shouldAcceptStillOverlay(
+    ndkActive: Boolean,
+    isRemoteLocked: Boolean,
+    isSecurePromptCaptureActive: Boolean = false
+): Boolean = !ndkActive || isRemoteLocked || isSecurePromptCaptureActive
 
 internal class PendingLockedStillFrame(
     val guard: StillFrameGuard,
@@ -916,6 +960,9 @@ internal class FrameSurfacePresenter(
     @Volatile
     private var targetRefreshHz: Float = initialTargetRefreshHz.coerceIn(60f, 120f)
     @Volatile
+    var ultraLowLatencyMode: Boolean = false
+        private set
+    @Volatile
     private var negotiatedColorSpace: VideoColorSpaceSpec = VideoColorSpaceSpec()
     @Volatile
     private var codec: MediaCodec? = null
@@ -946,6 +993,12 @@ internal class FrameSurfacePresenter(
     private val previewCopyInFlight = AtomicBoolean(false)
     @Volatile
     private var currentFps = 0
+
+    fun setUltraLowLatencyMode(enabled: Boolean) {
+        ultraLowLatencyMode = enabled
+        playoutPacer.ultraLowLatencyMode = enabled
+        pendingFrames.ultraLowLatencyMode = enabled
+    }
 
     fun setTargetRefreshHz(refreshHz: Float) {
         val clamped = refreshHz.coerceIn(60f, 120f)
@@ -1126,7 +1179,7 @@ internal class FrameSurfacePresenter(
                 }
             }
 
-            if (isDisposable && !isKeyframe && pendingFrames.size >= 8) {
+            if (isDisposable && !isKeyframe && pendingFrames.size >= pendingFrames.effectiveMaxFrames) {
                 continuityGate.recordSkippedDisposable(gopId, frameId)
                 return@post
             }
@@ -1147,9 +1200,13 @@ internal class FrameSurfacePresenter(
                     isKeyframe = isKeyframe,
                     payload = payload,
                     renderEpoch = submitEpoch,
-                    keyframeReceivedNs = keyframeReceivedNs
+                    keyframeReceivedNs = keyframeReceivedNs,
+                    isDisposable = isDisposable
                 )
             )
+            if (enqueueResult == EnqueueResult.DROPPED_DISPOSABLE) {
+                return@post
+            }
             if (enqueueResult == EnqueueResult.OVERFLOW_NEEDS_KEYFRAME) {
                 continuityGate.reset()
                 onRequestKeyframe()
