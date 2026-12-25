@@ -28,3 +28,4 @@ tracing.workspace = true
 vela-domain = { path = "../vela-domain" }
 vela-protocol = { path = "../vela-protocol" }
 vela-transport = { path = "../vela-transport" }
+zune-jpeg = "0.4"

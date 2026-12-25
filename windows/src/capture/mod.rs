@@ -865,6 +865,33 @@ pub fn compute_snapshot_dimensions(src_w: u32, src_h: u32, max_width: u16) -> (u
     )
 }
 
+/// Computes GDI readback target dimensions `(read_w, read_h, use_stretch_blt)`.
+///
+/// For full-monitor captures (`window_id` is `None` or `Some(0)`), when the requested `max_width`
+/// downscales the monitor, we downscale directly in Win32 GDI via `HALFTONE` `StretchBlt` into a
+/// smaller bitmap BEFORE `GetDIBits` (cutting 4K -> 1280px pixel readback by ~9x).
+/// Window captures (`window_id = Some(wid)`) keep native dimensions so `PrintWindow` renders cleanly.
+pub fn compute_gdi_readback_dimensions(
+    cap_w: i32,
+    cap_h: i32,
+    window_id: Option<u32>,
+    max_width: u16,
+) -> (i32, i32, bool) {
+    let w = cap_w.max(16);
+    let h = cap_h.max(16);
+    if window_id.is_some_and(|wid| wid != 0) {
+        return (w, h, false);
+    }
+    let (dst_w, dst_h) = compute_snapshot_dimensions(w as u32, h as u32, max_width);
+    let dw = i32::from(dst_w);
+    let dh = i32::from(dst_h);
+    if dw < w || dh < h {
+        (dw, dh, true)
+    } else {
+        (w, h, false)
+    }
+}
+
 /// Captures a single on-demand high-resolution snapshot for `ControlMessage::SnapshotRequest`,
 /// targeting either a specific window (`window_id`) or a monitor rectangle (`monitor_bounds`).
 /// Works with zero persistent WGC/NVENC encoder overhead even when live video is paused.
@@ -873,13 +900,15 @@ pub fn capture_on_demand_snapshot(
     monitor_bounds: (i32, i32, i32, i32),
     window_id: Option<u32>,
     max_width: u16,
+    format: vela_protocol::StillFormat,
 ) -> Result<EncodedStillFrame> {
     #[cfg(windows)]
     {
-        let (src_w, src_h, bgra) = capture_region_or_window_bgra_win32(monitor_bounds, window_id)?;
+        let (src_w, src_h, bgra) =
+            capture_region_or_window_bgra_win32(monitor_bounds, window_id, max_width)?;
         let (dst_w, dst_h) = compute_snapshot_dimensions(src_w, src_h, max_width);
         let max_edge = u32::from(dst_w.max(dst_h));
-        still_worker::build_still_frame_png(
+        still_worker::build_on_demand_snapshot(
             vela_protocol::SNAPSHOT_GOP_ID,
             request_id,
             &bgra,
@@ -887,11 +916,12 @@ pub fn capture_on_demand_snapshot(
             src_h,
             (src_w as usize) * 4,
             max_edge,
+            format,
         )
     }
     #[cfg(not(windows))]
     {
-        let _ = (request_id, monitor_bounds, window_id, max_width);
+        let _ = (request_id, monitor_bounds, window_id, max_width, format);
         anyhow::bail!("on-demand snapshot capture is only available on Windows")
     }
 }
@@ -900,12 +930,13 @@ pub fn capture_on_demand_snapshot(
 fn capture_region_or_window_bgra_win32(
     monitor_bounds: (i32, i32, i32, i32),
     window_id: Option<u32>,
+    max_width: u16,
 ) -> Result<(u32, u32, Vec<u8>)> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, CreateCompatibleBitmap,
-        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HDC,
-        ReleaseDC, SRCCOPY, SelectObject,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HALFTONE,
+        HDC, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
     use windows_core::BOOL;
@@ -933,6 +964,9 @@ fn capture_region_or_window_bgra_win32(
         (l, t, w.max(16), h.max(16), None)
     };
 
+    let (read_w, read_h, use_stretch_blt) =
+        compute_gdi_readback_dimensions(cap_w, cap_h, window_id, max_width);
+
     unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
@@ -943,7 +977,7 @@ fn capture_region_or_window_bgra_win32(
             let _ = ReleaseDC(None, screen_dc);
             anyhow::bail!("CreateCompatibleDC failed");
         }
-        let bmp = CreateCompatibleBitmap(screen_dc, cap_w, cap_h);
+        let bmp = CreateCompatibleBitmap(screen_dc, read_w, read_h);
         if bmp.is_invalid() {
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
@@ -957,25 +991,44 @@ fn capture_region_or_window_bgra_win32(
             captured = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
         }
         if !captured {
-            captured = windows::Win32::Graphics::Gdi::BitBlt(
-                mem_dc,
-                0,
-                0,
-                cap_w,
-                cap_h,
-                Some(screen_dc),
-                cap_x,
-                cap_y,
-                SRCCOPY | CAPTUREBLT,
-            )
-            .is_ok();
+            if use_stretch_blt {
+                let _ = SetStretchBltMode(mem_dc, HALFTONE);
+                let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
+                captured = StretchBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    read_w,
+                    read_h,
+                    Some(screen_dc),
+                    cap_x,
+                    cap_y,
+                    cap_w,
+                    cap_h,
+                    SRCCOPY | CAPTUREBLT,
+                )
+                .as_bool();
+            } else {
+                captured = BitBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    read_w,
+                    read_h,
+                    Some(screen_dc),
+                    cap_x,
+                    cap_y,
+                    SRCCOPY | CAPTUREBLT,
+                )
+                .is_ok();
+            }
         }
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: cap_w,
-                biHeight: -cap_h, // top-down BGRA
+                biWidth: read_w,
+                biHeight: -read_h, // top-down BGRA
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -984,13 +1037,13 @@ fn capture_region_or_window_bgra_win32(
             ..Default::default()
         };
         let _ = SelectObject(mem_dc, old);
-        let mut bgra = vec![0u8; (cap_w as usize) * (cap_h as usize) * 4];
+        let mut bgra = vec![0u8; (read_w as usize) * (read_h as usize) * 4];
         let lines = if captured {
             GetDIBits(
                 mem_dc,
                 bmp,
                 0,
-                cap_h as u32,
+                read_h as u32,
                 Some(bgra.as_mut_ptr().cast()),
                 &mut bmi,
                 DIB_RGB_COLORS,
@@ -1009,7 +1062,7 @@ fn capture_region_or_window_bgra_win32(
         for px in bgra.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
-        Ok((cap_w as u32, cap_h as u32, bgra))
+        Ok((read_w as u32, read_h as u32, bgra))
     }
 }
 
@@ -2764,7 +2817,7 @@ pub fn capture_display_jpeg_in_memory(
             monitor_bounds,
             max_width,
             quality,
-            |bounds| capture_region_or_window_bgra_win32(bounds, None),
+            |bounds| capture_region_or_window_bgra_win32(bounds, None, max_width),
             crate::png_util::encode_bgra_to_jpeg,
         )
     }
@@ -2778,6 +2831,33 @@ pub fn capture_display_jpeg_in_memory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_gdi_readback_dimensions_downscales_monitor_and_preserves_window() {
+        // 4K full-monitor capture with max_width=1280 -> StretchBlt directly to 1280x720.
+        assert_eq!(
+            compute_gdi_readback_dimensions(3840, 2160, None, 1280),
+            (1280, 720, true)
+        );
+        assert_eq!(
+            compute_gdi_readback_dimensions(3840, 2160, Some(0), 1280),
+            (1280, 720, true)
+        );
+        // Window capture keeps native size so PrintWindow renders cleanly.
+        assert_eq!(
+            compute_gdi_readback_dimensions(2560, 1440, Some(42), 1280),
+            (2560, 1440, false)
+        );
+        // Monitor already within max_width uses 1:1 BitBlt without upscaling.
+        assert_eq!(
+            compute_gdi_readback_dimensions(1280, 720, None, 1280),
+            (1280, 720, false)
+        );
+        assert_eq!(
+            compute_gdi_readback_dimensions(800, 600, None, 1280),
+            (800, 600, false)
+        );
+    }
 
     #[test]
     fn capture_display_jpeg_with_scales_and_clamps_quality() {
