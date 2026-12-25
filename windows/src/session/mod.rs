@@ -52,7 +52,7 @@ use crate::gamepad::{
 };
 use crate::lock_screen::{
     DesktopCapabilities, DesktopCoordinator, DesktopState, DesktopSwitchPolicy,
-    DesktopTransitionAction, LockStateSnapshot, SECURE_PROMPT_INPUT_GUARD,
+    DesktopTransitionAction, LockStateSnapshot,
 };
 use crate::windows_mgr::interaction::{ActiveAppInfo, EditableFocusResult, FocusDecision};
 use crate::windows_mgr::{
@@ -90,6 +90,9 @@ use vela_transport::{
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Target active-change poll cadence for the Winlogon GDI lock-screen still pump (~6 FPS).
 pub const LOCK_GDI_FALLBACK_INTERVAL: Duration = Duration::from_millis(166);
+/// Faster active-change poll cadence (~10 FPS) during UAC `DesktopState::SecurePrompt` while
+/// pixels are changing or input is arriving (still 0 FPS when static via content-hash dedup).
+pub const UAC_GDI_ACTIVE_INTERVAL: Duration = Duration::from_millis(100);
 /// Reduced poll cadence once the Winlogon lock screen has stayed visually unchanged for >=2 ticks.
 pub const LOCK_GDI_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(350);
 /// Upper bound on WAN backpressure pacing between consecutive lock-screen still transmissions.
@@ -987,8 +990,21 @@ impl LockStillPumpGate {
     /// Computes the next capture poll interval, combining active/idle cadence with WAN
     /// backpressure pacing derived from `last_send_duration`.
     pub fn next_poll_interval(&self, last_send_duration: Duration) -> Duration {
+        self.next_poll_interval_for_state(last_send_duration, false)
+    }
+
+    /// State-aware variant using [`UAC_GDI_ACTIVE_INTERVAL`] (`100ms`) during active UAC
+    /// `DesktopState::SecurePrompt` interaction while preserving `350ms` static idle backoff
+    /// and WAN send-time pacing.
+    pub fn next_poll_interval_for_state(
+        &self,
+        last_send_duration: Duration,
+        is_secure_prompt: bool,
+    ) -> Duration {
         let base = if self.unchanged_streak >= 2 {
             LOCK_GDI_IDLE_POLL_INTERVAL
+        } else if is_secure_prompt {
+            UAC_GDI_ACTIVE_INTERVAL
         } else {
             LOCK_GDI_FALLBACK_INTERVAL
         };
@@ -1012,10 +1028,12 @@ impl Drop for ClearInFlightOnDrop {
 }
 
 /// Event-paced, change-deduplicated OS-thread GDI pump for `WinSta0\Winlogon` lock-screen
-/// streaming with strict single-frame in-flight backpressure and `<1ms` Condvar teardown.
+/// and UAC `SecurePrompt` streaming with strict single-frame in-flight backpressure,
+/// input-driven wakeup, and `<1ms` Condvar teardown.
 struct LockGdiPump {
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     force_refresh: Arc<AtomicBool>,
+    input_wake: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     pump_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -1036,6 +1054,8 @@ impl LockGdiPump {
         let stop_bg = Arc::clone(&stop_signal);
         let force_refresh = Arc::new(AtomicBool::new(false));
         let force_refresh_bg = Arc::clone(&force_refresh);
+        let input_wake = Arc::new(AtomicBool::new(false));
+        let input_wake_bg = Arc::clone(&input_wake);
         let in_flight = Arc::new(AtomicBool::new(false));
         let in_flight_bg = Arc::clone(&in_flight);
         let last_send_ms = Arc::new(AtomicU64::new(0));
@@ -1077,6 +1097,9 @@ impl LockGdiPump {
                         break;
                     }
                     let tick_start = std::time::Instant::now();
+                    if input_wake_bg.swap(false, Ordering::AcqRel) {
+                        gate.unchanged_streak = 0;
+                    }
                     if !video_paused_flag.load(Ordering::Relaxed)
                         && !in_flight_bg.load(Ordering::Acquire)
                         && desktop_coordinator.can_publish_lock_still(capture_epoch)
@@ -1119,9 +1142,12 @@ impl LockGdiPump {
                         }
                     }
 
-                    let target_interval = gate.next_poll_interval(Duration::from_millis(
-                        last_send_ms_bg.load(Ordering::Relaxed),
-                    ));
+                    let is_secure_prompt =
+                        desktop_coordinator.state() == DesktopState::SecurePrompt;
+                    let target_interval = gate.next_poll_interval_for_state(
+                        Duration::from_millis(last_send_ms_bg.load(Ordering::Relaxed)),
+                        is_secure_prompt,
+                    );
                     let remain = target_interval.saturating_sub(tick_start.elapsed());
                     if !remain.is_zero() {
                         let Ok(st) = lock.lock() else {
@@ -1130,7 +1156,8 @@ impl LockGdiPump {
                         if *st || tx.is_closed() {
                             break;
                         }
-                        if force_refresh_bg.load(Ordering::Acquire)
+                        if (force_refresh_bg.load(Ordering::Acquire)
+                            || input_wake_bg.load(Ordering::Acquire))
                             && !in_flight_bg.load(Ordering::Acquire)
                             && !video_paused_flag.load(Ordering::Relaxed)
                         {
@@ -1145,6 +1172,7 @@ impl LockGdiPump {
         Self {
             stop_signal,
             force_refresh,
+            input_wake,
             thread,
             pump_task: Some(pump_task),
         }
@@ -1154,6 +1182,16 @@ impl LockGdiPump {
     /// a fresh lock-screen still (used on `RequestKeyframe` and `VideoStreamControl { paused: false }`).
     fn force_refresh(&self) {
         self.force_refresh.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.stop_signal;
+        if let Ok(_guard) = lock.lock() {
+            cvar.notify_all();
+        }
+    }
+
+    /// Wakes the pump thread immediately after UAC/Winlogon input (hover/click/key) so UI
+    /// feedback renders crisply while still suppressing unchanged static frames via dedup.
+    fn notify_input(&self) {
+        self.input_wake.store(true, Ordering::Release);
         let (lock, cvar) = &*self.stop_signal;
         if let Ok(_guard) = lock.lock() {
             cvar.notify_all();
@@ -3240,9 +3278,26 @@ async fn handle_session_with_options(
                                     );
                                 }
                                 if desktop_coordinator.state() == DesktopState::SecurePrompt {
-                                    uac_guard_unfreeze_deadline = Some(
-                                        tokio::time::Instant::now() + SECURE_PROMPT_INPUT_GUARD,
-                                    );
+                                    let remaining_guard =
+                                        desktop_coordinator.remaining_secure_prompt_guard();
+                                    if remaining_guard.is_zero() {
+                                        let (ext_ver, send_v2, _) = peer_ext_caps
+                                            .lock()
+                                            .map(|g| *g)
+                                            .unwrap_or((0, false, false));
+                                        if send_v2 {
+                                            let _ = session
+                                                .send_control(
+                                                    &desktop_coordinator
+                                                        .to_desktop_state_v2_for_version(ext_ver),
+                                                )
+                                                .await;
+                                        }
+                                    } else {
+                                        uac_guard_unfreeze_deadline = Some(
+                                            tokio::time::Instant::now() + remaining_guard,
+                                        );
+                                    }
                                 } else {
                                     let (ext_ver, send_v2, _) = peer_ext_caps
                                         .lock()
@@ -4573,6 +4628,11 @@ async fn handle_session_with_options(
                         .await?
                     {
                         let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
+                    }
+                    if !desktop_coordinator.state().is_interactive()
+                        && let Some(ref pump) = gdi_pump
+                    {
+                        pump.notify_input();
                     }
                 }
                 ControlMessage::SwitchSpace { direction } => {
@@ -14323,6 +14383,15 @@ mod tests {
             gate.next_poll_interval(Duration::from_millis(15)),
             LOCK_GDI_FALLBACK_INTERVAL
         );
+        // During UAC SecurePrompt, active cadence speeds up to 100ms while preserving WAN pacing.
+        assert_eq!(
+            gate.next_poll_interval_for_state(Duration::from_millis(15), true),
+            UAC_GDI_ACTIVE_INTERVAL
+        );
+        assert_eq!(
+            gate.next_poll_interval_for_state(Duration::from_millis(250), true),
+            Duration::from_millis(500)
+        );
     }
 
     #[tokio::test]
@@ -14431,12 +14500,14 @@ mod tests {
             "static suppression must resume after force_refresh (got {dup_after_refresh:?})"
         );
 
-        // 4. Mutate pixels (e.g. user pressed Space / typed a PIN bullet): emits promptly!
+        // 4. Mutate pixels (e.g. user pressed Space / clicked UAC Yes) + notify_input(): emits promptly!
         *platform.lock_screen_payload_override.lock().unwrap() = Some((
             StillFormat::Jpeg,
             Bytes::from_static(b"\xFF\xD8updated-pin-bullet\xFF\xD9"),
         ));
-        let second = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+        let wake_start = Instant::now();
+        pump.notify_input();
+        let second = tokio::time::timeout(Duration::from_millis(500), client.recv_media())
             .await
             .expect("changed lock still timeout")
             .expect("changed lock still");
@@ -14446,6 +14517,11 @@ mod tests {
                 if header.format == StillFormat::Jpeg
                     && payload.as_ref() == b"\xFF\xD8updated-pin-bullet\xFF\xD9"
         ));
+        assert!(
+            wake_start.elapsed() < Duration::from_millis(250),
+            "notify_input must wake idle pump promptly on pixel change (took {:?})",
+            wake_start.elapsed()
+        );
 
         let stop_start = Instant::now();
         pump.stop_async().await;

@@ -747,6 +747,23 @@ impl DesktopCoordinator {
         true
     }
 
+    /// Returns the remaining duration of the post-entry `SECURE_PROMPT_INPUT_GUARD` (`250ms`)
+    /// when currently in `DesktopState::SecurePrompt` (or `Duration::ZERO` once elapsed or in
+    /// any other state).
+    pub fn remaining_secure_prompt_guard(&self) -> Duration {
+        self.remaining_secure_prompt_guard_at(Instant::now())
+    }
+
+    pub fn remaining_secure_prompt_guard_at(&self, now: Instant) -> Duration {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if g.state == DesktopState::SecurePrompt {
+            SECURE_PROMPT_INPUT_GUARD
+                .saturating_sub(now.saturating_duration_since(g.state_entered_at))
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// Authoritative desktop target policy required for direct mouse/keyboard injection right now:
     /// - `Some(DefaultOnly)` in `Interactive` (after 1st IDR).
     /// - `Some(WinlogonOnly)` in `PreLogon | Locked` (after 1st lock still) and `SecurePrompt`
@@ -2823,6 +2840,14 @@ mod tests {
         assert_eq!(
             coord.required_input_policy_at(t0 + Duration::from_millis(2250)),
             Some(DesktopSwitchPolicy::WinlogonOnly)
+        );
+        assert_eq!(
+            coord.remaining_secure_prompt_guard_at(t0 + Duration::from_millis(2100)),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            coord.remaining_secure_prompt_guard_at(t0 + Duration::from_millis(2250)),
+            Duration::ZERO
         );
     }
 
