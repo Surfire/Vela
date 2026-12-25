@@ -20,11 +20,52 @@ pub const PACKET_FRAMES: usize = 960;
 pub const PACKET_BYTES: usize = PACKET_FRAMES * (TARGET_CHANNELS as usize) * 2;
 /// Default WAN Opus target bitrate (`96 kbps` fullband stereo).
 pub const OPUS_TARGET_BITRATE_BPS: u32 = 96_000;
+/// Opus application profile: `RestrictedLowDelay` forces pure-CELT coding (minimum algorithmic
+/// lookahead ~2.5ms at 48 kHz, zero SILK/Hybrid mode-switch delay).
+pub const OPUS_APPLICATION_MODE: Application = Application::RestrictedLowDelay;
 /// Active wire audio bitrate estimate in kbps when streaming Opus (`96 kbps`).
 pub const OPUS_ACTIVE_BITRATE_KBPS: u32 = 96;
 /// Active wire audio bitrate estimate in kbps when streaming uncompressed 48kHz stereo PCM16
 /// (`1,536 kbps` raw payload + QUIC uni-stream framing overhead ≈ `1,650 kbps`).
 pub const PCM16_ACTIVE_BITRATE_KBPS: u32 = 1_650;
+/// Requested WASAPI loopback ring buffer duration in 100ns REFTIME units (`200_000` = 20ms,
+/// matching Vela's 20ms audio packet cadence instead of a 100ms ring).
+pub const WASAPI_LOOPBACK_BUFFER_DURATION_100NS: i64 = 200_000;
+/// Bounded `WaitForSingleObject` timeout (ms) in event-driven WASAPI loopback mode so silent
+/// streams (where WASAPI does not signal the event) still check stop flags & endpoint switches
+/// promptly.
+pub const WASAPI_EVENT_WAIT_TIMEOUT_MS: u32 = 20;
+/// Fallback polling sleep interval (ms) when a virtual/legacy WASAPI driver rejects
+/// `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` on loopback streams.
+pub const WASAPI_POLL_FALLBACK_SLEEP_MS: u64 = 2;
+
+/// Active WASAPI loopback wakeup strategy selected during `IAudioClient` initialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasapiLoopbackWaitStrategy {
+    /// Low-latency event-driven path (`AUDCLNT_STREAMFLAGS_LOOPBACK |
+    /// AUDCLNT_STREAMFLAGS_EVENTCALLBACK`), waking immediately on every audio engine quantum
+    /// (~10ms) with a bounded `timeout_ms` wait for silent-stream shutdown and endpoint switches.
+    EventDriven { timeout_ms: u32 },
+    /// Automatic compatibility fallback (`AUDCLNT_STREAMFLAGS_LOOPBACK` with 20ms buffer and short
+    /// bounded sleep) for virtual/legacy audio drivers that reject `EVENTCALLBACK` on loopback.
+    PolledFallback { sleep_ms: u64 },
+}
+
+/// Selects the WASAPI loopback wakeup strategy from whether event-driven `Initialize` +
+/// `SetEventHandle` succeeded.
+pub fn select_wasapi_loopback_wait_strategy(
+    event_driven_ready: bool,
+) -> WasapiLoopbackWaitStrategy {
+    if event_driven_ready {
+        WasapiLoopbackWaitStrategy::EventDriven {
+            timeout_ms: WASAPI_EVENT_WAIT_TIMEOUT_MS,
+        }
+    } else {
+        WasapiLoopbackWaitStrategy::PolledFallback {
+            sleep_ms: WASAPI_POLL_FALLBACK_SLEEP_MS,
+        }
+    }
+}
 
 /// Returns `true` when the active transport path should prefer Opus compression (WAN / non-LAN, non-USB).
 pub fn should_prefer_opus(is_lan: bool, is_usb: bool) -> bool {
@@ -65,7 +106,7 @@ impl OpusFrameEncoder {
         let mut encoder = OpusEncoder::new(
             TARGET_SAMPLE_RATE as i32,
             usize::from(TARGET_CHANNELS),
-            Application::Audio,
+            OPUS_APPLICATION_MODE,
         )
         .map_err(|e| anyhow!("rusty-opus encoder init failed: {e}"))?;
         encoder.bitrate_bps = clamped_bps as i32;
@@ -208,7 +249,7 @@ impl WanAudioTranscoder {
             {
                 Ok(enc) => {
                     tracing::info!(
-                        "[vela-win-audio] Initialized pure-Rust RFC 6716 Opus encoder (48kHz stereo, {}kbps, DTX=on)",
+                        "[vela-win-audio] Initialized pure-Rust RFC 6716 Opus encoder (48kHz stereo, {}kbps, RestrictedLowDelay, DTX=on)",
                         enc.bitrate_bps() / 1000
                     );
                     self.encoder = Some(enc);
@@ -523,25 +564,28 @@ impl Drop for WasapiLoopbackController {
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        AudioPacketizer, WasapiSampleFormat, classify_wasapi_sample_format, f32_to_stereo_pcm16_le,
-        i16_to_stereo_pcm16_le, i32_to_stereo_pcm16_le,
+        AudioPacketizer, WASAPI_LOOPBACK_BUFFER_DURATION_100NS, WasapiLoopbackWaitStrategy,
+        WasapiSampleFormat, classify_wasapi_sample_format, f32_to_stereo_pcm16_le,
+        i16_to_stereo_pcm16_le, i32_to_stereo_pcm16_le, select_wasapi_loopback_wait_strategy,
     };
     use anyhow::{Context, Result};
     use bytes::Bytes;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use vela_protocol::AudioFrameHeader;
-    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::Media::Audio::{
-        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-        IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-        WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDevice,
+        IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole,
+        eRender,
     };
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize,
     };
-    use windows::core::GUID;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::{GUID, PCWSTR};
 
     const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
     const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
@@ -553,6 +597,84 @@ mod windows_impl {
         fn drop(&mut self) {
             if self.0 {
                 unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct EventHandleGuard(HANDLE);
+    impl Drop for EventHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct MixFormatGuard(*mut WAVEFORMATEX);
+    impl Drop for MixFormatGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(Some(self.0.cast())) };
+            }
+        }
+    }
+
+    /// Two-tier low-latency WASAPI loopback initializer (20ms buffer):
+    /// 1. Try `AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK` + `CreateEventW` +
+    ///    `SetEventHandle` so capture wakes immediately on every ~10ms audio engine quantum.
+    /// 2. If a virtual/legacy audio driver rejects `EVENTCALLBACK` on loopback, drop the tainted
+    ///    `IAudioClient`, activate a fresh `IAudioClient` from `device`, and fall back to 20ms
+    ///    polled `AUDCLNT_STREAMFLAGS_LOOPBACK`.
+    fn initialize_wasapi_loopback_client(
+        device: &IMMDevice,
+        mix_ptr: *const WAVEFORMATEX,
+        initial_client: IAudioClient,
+    ) -> Result<(IAudioClient, Option<EventHandleGuard>)> {
+        let event_attempt: Result<EventHandleGuard> = (|| {
+            let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+                .context("CreateEventW for WASAPI loopback")?;
+            let guard = EventHandleGuard(handle);
+            unsafe {
+                initial_client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    WASAPI_LOOPBACK_BUFFER_DURATION_100NS,
+                    0,
+                    mix_ptr,
+                    None,
+                )
+            }
+            .context("IAudioClient::Initialize(LOOPBACK | EVENTCALLBACK, 20ms)")?;
+            unsafe { initial_client.SetEventHandle(guard.0) }
+                .context("IAudioClient::SetEventHandle")?;
+            Ok(guard)
+        })();
+
+        match event_attempt {
+            Ok(event_guard) => Ok((initial_client, Some(event_guard))),
+            Err(err) => {
+                tracing::info!(
+                    "[vela-win-audio] Event-driven WASAPI loopback unavailable ({err:#}); falling back to 20ms polled loopback"
+                );
+                // Re-activate a fresh IAudioClient because some WASAPI drivers reject a second
+                // Initialize() call on an instance whose first Initialize() returned an error.
+                drop(initial_client);
+                let fallback_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                    .context("IMMDevice::Activate fallback IAudioClient")?;
+                unsafe {
+                    fallback_client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        WASAPI_LOOPBACK_BUFFER_DURATION_100NS,
+                        0,
+                        mix_ptr,
+                        None,
+                    )
+                }
+                .context("IAudioClient::Initialize(LOOPBACK, 20ms fallback)")?;
+                Ok((fallback_client, None))
             }
         }
     }
@@ -644,36 +766,38 @@ mod windows_impl {
                     continue;
                 }
             };
-            let mix = unsafe { *mix_ptr };
+            let mix_guard = MixFormatGuard(mix_ptr);
+            let mix = unsafe { *mix_guard.0 };
             let sample_rate = mix.nSamplesPerSec;
             let channels = (mix.nChannels as usize).max(1);
-            let sample_format = detect_mix_sample_format(mix_ptr);
+            let sample_format = detect_mix_sample_format(mix_guard.0);
 
-            // 100ms ring buffer in 100ns REFTIME units.
-            let init_res = unsafe {
-                client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK,
-                    1_000_000,
-                    0,
-                    mix_ptr,
-                    None,
-                )
-            };
-            unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
-            if init_res.is_err() {
-                sleep_interruptible(running, Duration::from_millis(250));
-                continue;
-            }
+            // 20ms ring buffer in 100ns REFTIME units with event-driven primary + polled fallback.
+            let (client, event_guard) =
+                match initialize_wasapi_loopback_client(&device, mix_guard.0, client) {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        drop(mix_guard);
+                        sleep_interruptible(running, Duration::from_millis(250));
+                        continue;
+                    }
+                };
+            drop(mix_guard);
+            let wait_strategy = select_wasapi_loopback_wait_strategy(event_guard.is_some());
 
             let capture: IAudioCaptureClient = match unsafe { client.GetService() } {
                 Ok(cap) => cap,
                 Err(_) => {
+                    drop(client);
+                    drop(event_guard);
                     sleep_interruptible(running, Duration::from_millis(250));
                     continue;
                 }
             };
             if unsafe { client.Start() }.is_err() {
+                drop(capture);
+                drop(client);
+                drop(event_guard);
                 sleep_interruptible(running, Duration::from_millis(250));
                 continue;
             }
@@ -709,7 +833,15 @@ mod windows_impl {
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(5));
+                    match (wait_strategy, event_guard.as_ref()) {
+                        (WasapiLoopbackWaitStrategy::EventDriven { timeout_ms }, Some(ev)) => {
+                            let _ = unsafe { WaitForSingleObject(ev.0, timeout_ms) };
+                        }
+                        (WasapiLoopbackWaitStrategy::PolledFallback { sleep_ms }, _)
+                        | (_, None) => {
+                            std::thread::sleep(Duration::from_millis(sleep_ms));
+                        }
+                    }
                     continue;
                 }
                 while next_frames > 0 && running.load(Ordering::SeqCst) {
@@ -776,6 +908,11 @@ mod windows_impl {
             unsafe {
                 let _ = client.Stop();
             }
+            // Drop capture & client before closing the Win32 event handle so WASAPI never signals
+            // a closed handle during teardown or device hot-switch.
+            drop(capture);
+            drop(client);
+            drop(event_guard);
             if needs_reopen && running.load(Ordering::SeqCst) {
                 sleep_interruptible(running, Duration::from_millis(120));
             }
@@ -1035,5 +1172,107 @@ mod tests {
         assert_eq!(resamp_hdr.codec, AudioCodec::Opus);
         assert_eq!(resamp_hdr.sample_rate, TARGET_SAMPLE_RATE);
         assert!(resamp_bytes.len() < 400);
+    }
+
+    #[test]
+    fn wasapi_loopback_uses_20ms_buffer_and_selects_event_driven_or_fallback_strategy() {
+        // 20ms in 100ns REFTIME units matches Vela's 20ms (960-frame @ 48 kHz) packet cadence.
+        assert_eq!(WASAPI_LOOPBACK_BUFFER_DURATION_100NS, 200_000);
+        assert_eq!(WASAPI_EVENT_WAIT_TIMEOUT_MS, 20);
+        assert_eq!(WASAPI_POLL_FALLBACK_SLEEP_MS, 2);
+
+        assert_eq!(
+            select_wasapi_loopback_wait_strategy(true),
+            WasapiLoopbackWaitStrategy::EventDriven { timeout_ms: 20 }
+        );
+        assert_eq!(
+            select_wasapi_loopback_wait_strategy(false),
+            WasapiLoopbackWaitStrategy::PolledFallback { sleep_ms: 2 }
+        );
+    }
+
+    #[test]
+    fn audio_packetizer_emits_immediately_on_960_frames_with_zero_extra_buffering() {
+        let mut pkt = AudioPacketizer::with_codec(TARGET_SAMPLE_RATE, false);
+        // Simulate WASAPI 10ms engine quanta (480 stereo frames = 1920 bytes each).
+        let quantum_10ms_bytes = PACKET_BYTES / 2;
+        assert_eq!(quantum_10ms_bytes, 1_920);
+        let quantum = vec![0x33u8; quantum_10ms_bytes];
+
+        // First 10ms quantum (480 frames): not yet 20ms -> 0 packets emitted.
+        assert!(pkt.push_and_drain(&quantum, 10_000).is_empty());
+
+        // Second 10ms quantum reaches 960 frames -> emits immediately with zero extra queue delay.
+        let p1 = pkt.push_and_drain(&quantum, 20_000);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].0.seq, 1);
+        assert_eq!(p1[0].0.pts_us, 20_000);
+        assert_eq!(p1[0].1.len(), PACKET_BYTES);
+
+        // Next pair of 10ms quanta immediately emits seq=2 with zero leftover drift.
+        assert!(pkt.push_and_drain(&quantum, 30_000).is_empty());
+        let p2 = pkt.push_and_drain(&quantum, 40_000);
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].0.seq, 2);
+        assert_eq!(p2[0].0.pts_us, 40_000);
+        assert_eq!(p2[0].1.len(), PACKET_BYTES);
+    }
+
+    #[test]
+    fn rusty_opus_uses_restricted_low_delay_celt_only_mode() {
+        use rusty_opus::OpusDecoder;
+
+        assert_eq!(OPUS_APPLICATION_MODE, Application::RestrictedLowDelay);
+
+        let mut enc = OpusFrameEncoder::new(OPUS_TARGET_BITRATE_BPS).expect("init Opus encoder");
+        let mut dec = OpusDecoder::new(TARGET_SAMPLE_RATE as i32, usize::from(TARGET_CHANNELS))
+            .expect("init Opus decoder");
+
+        // Encode an active 440Hz stereo 20ms frame and verify the RFC 6716 TOC selects pure-CELT
+        // fullband 20ms (config == 31, bits 7..3 == 31, stereo == 1, single-frame c == 0).
+        let mut pcm_i16 = Vec::with_capacity(PACKET_FRAMES * 2);
+        for s in 0..PACKET_FRAMES {
+            let t = (s as f64) / (TARGET_SAMPLE_RATE as f64);
+            let v = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 16_000.0) as i16;
+            pcm_i16.push(v);
+            pcm_i16.push(v);
+        }
+        let packet = enc
+            .encode_i16_20ms(&pcm_i16)
+            .expect("encode RestrictedLowDelay frame");
+        let toc = packet[0];
+        let config = toc >> 3;
+        assert_eq!(
+            config, 31,
+            "RestrictedLowDelay 48kHz 20ms must use RFC 6716 CELT-only FB 20ms config=31, got {config}"
+        );
+        assert_ne!(toc & 0x04, 0, "expected stereo TOC bit");
+        assert_eq!(toc & 0x03, 0, "expected single-frame TOC");
+
+        // Verify low algorithmic delay by feeding a unit impulse at sample 240 and checking the
+        // decoded peak occurs within CELT's ~2.5ms (120-sample) overlap window (well under 5ms).
+        let mut impulse = vec![0i16; PACKET_FRAMES * 2];
+        let impulse_frame = 240usize;
+        impulse[impulse_frame * 2] = 24_000;
+        impulse[impulse_frame * 2 + 1] = 24_000;
+        let imp_pkt = enc.encode_i16_20ms(&impulse).expect("encode impulse");
+        let mut decoded = vec![0.0f32; PACKET_FRAMES * 2];
+        let n = dec
+            .decode(&imp_pkt, PACKET_FRAMES, &mut decoded)
+            .expect("decode impulse");
+        assert_eq!(n, PACKET_FRAMES);
+        let (peak_frame, peak_amp) = (0..PACKET_FRAMES)
+            .map(|f| (f, decoded[f * 2].abs()))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("non-empty decoded frame");
+        assert!(
+            peak_amp > 0.1,
+            "decoded impulse peak should be clearly audible (>0.1), got {peak_amp:.4}"
+        );
+        let delay_samples = peak_frame.saturating_sub(impulse_frame);
+        assert!(
+            delay_samples <= 240,
+            "RestrictedLowDelay CELT algorithmic delay must be <= 5ms (240 samples @ 48kHz), measured {delay_samples} samples"
+        );
     }
 }
