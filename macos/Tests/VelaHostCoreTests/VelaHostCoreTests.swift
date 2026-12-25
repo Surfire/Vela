@@ -451,13 +451,13 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testVirtualDisplayManagerLogicalDimsPhoneFoldableTablet() {
-        // Phone: 1260x2800 @2x -> 1400x624 logical (8pt aligned)
+        // Phone: 1260x2800 @2x -> 1400x630 logical (exact even logical points for 1:1 2800x1260 match)
         let phone = VirtualDisplayManager.computeLogicalDims(physWidth: 1260, physHeight: 2800, scale: 2)
         XCTAssertEqual(phone.long, 1400)
-        XCTAssertEqual(phone.short, 624)
+        XCTAssertEqual(phone.short, 630)
         XCTAssertEqual(phone.scale, 2)
-        XCTAssertEqual(phone.long % 8, 0)
-        XCTAssertEqual(phone.short % 8, 0)
+        XCTAssertEqual(phone.long % 2, 0)
+        XCTAssertEqual(phone.short % 2, 0)
 
         // Foldable inner display: 2208x2480 @2x -> 1240x1104 logical
         let foldable = VirtualDisplayManager.computeLogicalDims(physWidth: 2208, physHeight: 2480, scale: 2)

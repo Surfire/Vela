@@ -1675,10 +1675,11 @@ public final class HostSessionController: @unchecked Sendable {
                 return
             }
             switch msg {
-            case .pointerMove, .pointerDelta, .pointerButton, .confirmFocusBorrow, .scroll, .pinchZoom, .switchSpace, .key, .textCommit:
-                // Keep ALL pointer, gesture, and keyboard mutations strictly FIFO with binary `FastInput`
-                // on `inputFastQueue` so clicks, drags, and typing are never blocked by 80-240ms synchronous
-                // AX/window IPC on `workQueue` and never reorder relative to each other.
+            case .pointerMove, .pointerDelta, .pointerButton, .confirmFocusBorrow, .scroll, .pinchZoom, .switchSpace, .key:
+                // Keep pointer, gesture, and discrete key mutations strictly FIFO with binary `FastInput`
+                // on `inputFastQueue` so clicks, drags, and keys are never blocked by 80-240ms synchronous
+                // AX/window IPC on `workQueue`. `.textCommit` stays on `workQueue` (fencing `inputFastQueue`
+                // first) because Tier-1/Tier-3 text injection may synchronously query AX or MainThread pasteboard.
                 inputFastQueue.async { [weak self] in
                     self?.handleFastPointerControl(msg)
                 }
@@ -1886,6 +1887,14 @@ public final class HostSessionController: @unchecked Sendable {
     private func handleFastInputEvent(_ data: Data) {
         guard !isEmergencyStopInputBlocked() else { return }
         guard let pkt = FastInputPacket.decode(data) else { return }
+        switch activeClientPermissionTier() {
+        case .fullControl:
+            break
+        case .observeOnly:
+            return
+        case .virtualOnly:
+            guard activeDisplayTargetId == "virtual" else { return }
+        }
         let desktopState = fastDesktopStateLock.withLock { $0 }
         if !MacDesktopStateMachine.allowsNormalUserSessionInput(desktopState) {
             if (desktopState == .locked || desktopState == .preLogon),
@@ -1984,6 +1993,11 @@ public final class HostSessionController: @unchecked Sendable {
     /// window-baseline / auto-follow / AX editable-focus probes.
     private func handleFastPointerControl(_ msg: IncomingControl) {
         guard !isEmergencyStopInputBlocked() else { return }
+        let liveTier = activeClientPermissionTier()
+        if let denial = Self.checkPermissionTier(liveTier, for: msg, activeDisplayTargetId: activeDisplayTargetId) {
+            print("[vela-host] Permission tier \(liveTier.wireName) blocked fast control message: \(denial)")
+            return
+        }
         let desktopState = fastDesktopStateLock.withLock { $0 }
         if !MacDesktopStateMachine.allowsNormalUserSessionInput(desktopState) {
             if (desktopState == .locked || desktopState == .preLogon),
@@ -2045,14 +2059,6 @@ public final class HostSessionController: @unchecked Sendable {
                 macKeycode: code,
                 modifiers: mods,
                 down: down,
-                dispatchWorkToWorkQueue: true
-            )
-
-        case let .textCommit(text, bracketed):
-            processTextCommitControl(
-                text: text,
-                bracketed: bracketed,
-                desktopState: desktopState,
                 dispatchWorkToWorkQueue: true
             )
 
@@ -2463,7 +2469,7 @@ public final class HostSessionController: @unchecked Sendable {
                  .windowLocationsRequest,
                  .axInspectRequest, .snapshotRequest, .axTreeRequest, .guideOverlay,
                  .videoStreamControl, .clientCapabilities, .rtcMediaCapabilities,
-                 .protocolExtensionCapabilities, .requestKeyframe, .ping, .disconnect,
+                 .protocolExtensionCapabilities, .clientMediaTelemetry, .requestKeyframe, .ping, .disconnect,
                  .audioControl, .audioMicControl, .refreshRateControl, .videoQualityControl:
                 return nil
             case let .liveSessionControl(ctrl):
@@ -2816,6 +2822,9 @@ public final class HostSessionController: @unchecked Sendable {
             guard !text.isEmpty else { return }
             let state = currentDesktopState
             guard MacDesktopStateMachine.allowsNormalUserSessionInput(state) else { return }
+            if DispatchQueue.getSpecific(key: Self.inputFastQueueKey) == nil {
+                inputFastQueue.sync {}
+            }
             onNormalUserInputInvokedForTest?("textCommit")
             processTextCommitControl(
                 text: text,

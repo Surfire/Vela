@@ -92,9 +92,9 @@ final class Stage2LowLatencyMacHostTests: XCTestCase {
         XCTAssertTrue(collector.all.contains("fast_7"), "Expected FastInputOp::Key (7) dispatch; got \(collector.all)")
     }
 
-    // MARK: - .key and .textCommit Fast-Queue Routing (Non-Blocking Behind workQueue)
+    // MARK: - .key Fast-Queue Routing vs .textCommit WorkQueue (No ABBA Deadlock)
 
-    func testKeyAndTextCommitRouteToInputFastQueueWithoutBlockingOnWorkQueue() throws {
+    func testKeyRoutesToInputFastQueueWhileTextCommitStaysOnWorkQueueWithFence() throws {
         final class FastRecorder: @unchecked Sendable {
             private let lock = NSLock()
             private var events: [String] = []
@@ -104,13 +104,15 @@ final class Stage2LowLatencyMacHostTests: XCTestCase {
 
         let ctrl = HostSessionController()
         let recorder = FastRecorder()
-        let bothHandled = expectation(description: "Both .key and .textCommit complete on inputFastQueue while workQueue is blocked")
-        bothHandled.expectedFulfillmentCount = 2
+        let keyHandled = expectation(description: ".key completes on inputFastQueue while workQueue is blocked")
+        let textHandled = expectation(description: ".textCommit completes on workQueue after workQueue unblocks")
 
         ctrl.onNormalUserInputInvokedForTest = { kind in
             recorder.record(kind)
             if kind == "fast_control" {
-                bothHandled.fulfill()
+                keyHandled.fulfill()
+            } else if kind == "textCommit" {
+                textHandled.fulfill()
             }
         }
 
@@ -145,13 +147,114 @@ final class Stage2LowLatencyMacHostTests: XCTestCase {
         ctrl.testDispatchFfiEventAsync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: keyJSON)
         ctrl.testDispatchFfiEventAsync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: textJSON)
 
-        wait(for: [bothHandled], timeout: 0.5)
+        wait(for: [keyHandled], timeout: 0.5)
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
-        releaseWorkQueue.signal()
-        ctrl.testWaitForWorkQueueSync()
+        XCTAssertLessThan(elapsedMs, 100.0, ".key must not block behind stalled workQueue (took \(elapsedMs)ms)")
+        // `.textCommit` must NOT have executed on `inputFastQueue` while `workQueue` is stalled.
+        XCTAssertFalse(recorder.all.contains("textCommit"))
 
-        XCTAssertLessThan(elapsedMs, 100.0, ".key and .textCommit must not block behind stalled workQueue (took \(elapsedMs)ms)")
-        XCTAssertEqual(recorder.all.filter { $0 == "fast_control" }.count, 2)
+        releaseWorkQueue.signal()
+        wait(for: [textHandled], timeout: 1.0)
+        ctrl.testWaitForWorkQueueSync()
+        XCTAssertEqual(recorder.all, ["fast_control", "textCommit"])
+    }
+
+    // MARK: - Permission Tier Enforcement on FastInput, FastControl & ClientMediaTelemetry
+
+    func testPermissionTierEnforcementOnFastInputFastControlAndClientMediaTelemetry() throws {
+        final class TierBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: VelaClientPermissionTier = .observeOnly
+            func set(_ t: VelaClientPermissionTier) { lock.withLock { value = t } }
+            func get() -> VelaClientPermissionTier { lock.withLock { value } }
+        }
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var inputs: [String] = []
+            private var controls: [Data] = []
+            private var telemetryCount = 0
+            func recordInput(_ s: String) { lock.withLock { inputs.append(s) } }
+            func recordControl(_ d: Data) { lock.withLock { controls.append(d) } }
+            func recordTelemetry() { lock.withLock { telemetryCount += 1 } }
+            func clear() { lock.withLock { inputs.removeAll(); controls.removeAll(); telemetryCount = 0 } }
+            var snapshot: (inputs: [String], controls: [Data], telemetryCount: Int) {
+                lock.withLock { (inputs, controls, telemetryCount) }
+            }
+        }
+
+        let tierBox = TierBox()
+        let rec = Recorder()
+        let ctrl = HostSessionController()
+        ctrl.permissionTierOverrideForTest = { tierBox.get() }
+        ctrl.onNormalUserInputInvokedForTest = { rec.recordInput($0) }
+        ctrl.onControlSentForTest = { rec.recordControl($0) }
+        ctrl.onClientMediaTelemetryForTest = { _, _ in rec.recordTelemetry() }
+
+        let keyFastWire = FastInputPacket.key(macKeycode: 36, modifiers: 0, down: true).encode()
+        let btnFastWire = FastInputPacket.pointerButton(xNorm: 0.5, yNorm: 0.5, button: .left, down: true, useCurrentPos: false).encode()
+        let moveFastWire = FastInputPacket(op: .pointerMove, f0: 0.4, f1: 0.6).encode()
+        let keyControlJSON = try XCTUnwrap(ProtocolCodec.encodeJSON([
+            "Input": ["Key": ["mac_keycode": 36, "modifiers": 0, "down": true]]
+        ]))
+        let borrowControlJSON = try XCTUnwrap(ProtocolCodec.encodeJSON([
+            "ConfirmFocusBorrow": ["x_norm": 0.5, "y_norm": 0.5, "button": "Left"]
+        ]))
+        let telemetryJSON = try XCTUnwrap(ProtocolCodec.clientMediaTelemetryJSON(VelaClientMediaTelemetry(renderedFps: 120)))
+
+        // 1. ObserveOnly blocks ALL FastInput (1, 6, 7) and fast control (.key, .confirmFocusBorrow),
+        //    but ALLOWS ClientMediaTelemetry without emitting AgentError("TIER_DENIED").
+        tierBox.set(.observeOnly)
+        ctrl.testHandleFastInputSync(moveFastWire)
+        ctrl.testHandleFastInputSync(btnFastWire)
+        ctrl.testHandleFastInputSync(keyFastWire)
+        ctrl.testHandleFfiEventSync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: keyControlJSON)
+        ctrl.testHandleFfiEventSync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: borrowControlJSON)
+        ctrl.testHandleFfiEventSync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: telemetryJSON)
+
+        let obsSnap = rec.snapshot
+        XCTAssertTrue(obsSnap.inputs.isEmpty, "ObserveOnly must block all fast input & fast control; got \(obsSnap.inputs)")
+        XCTAssertEqual(obsSnap.telemetryCount, 1, "ObserveOnly must whitelist ClientMediaTelemetry")
+        XCTAssertTrue(obsSnap.controls.isEmpty, "ObserveOnly must not emit TIER_DENIED for ClientMediaTelemetry")
+        XCTAssertNil(HostSessionController.checkPermissionTier(.observeOnly, for: .clientMediaTelemetry(VelaClientMediaTelemetry()), activeDisplayTargetId: "primary"))
+
+        // 2. VirtualOnly allows FastInput 6/7 & .key when activeDisplayTargetId == "virtual",
+        //    but blocks ConfirmFocusBorrow even on "virtual", and blocks ALL FastInput when on "primary".
+        rec.clear()
+        tierBox.set(.virtualOnly)
+        ctrl.testHandleFastInputSync(btnFastWire)
+        ctrl.testHandleFastInputSync(keyFastWire)
+        ctrl.testHandleFfiEventSync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: borrowControlJSON)
+        let virtAllowed = rec.snapshot.inputs
+        XCTAssertEqual(virtAllowed, ["fast_6", "fast_7"], "VirtualOnly on virtual display must allow FastInput 6/7 and block ConfirmFocusBorrow")
+
+        // Switch to primary display (locked/primary state) -> VirtualOnly must block FastInput 6/7 and .key
+        rec.clear()
+        ctrl.testTriggerScreenLockedSync(snapshot: MacDesktopSystemSnapshot(
+            screenIsLocked: true,
+            onConsole: true,
+            loginDone: true,
+            screenSharingAvailable: false,
+            suggestedUsername: ""
+        ))
+        XCTAssertEqual(ctrl.currentActiveDisplayTargetId, "primary")
+        ctrl.testHandleFastInputSync(btnFastWire)
+        ctrl.testHandleFastInputSync(keyFastWire)
+        ctrl.testHandleFfiEventSync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: keyControlJSON)
+        XCTAssertTrue(rec.snapshot.inputs.isEmpty, "VirtualOnly must block FastInput and fast control while active display is primary")
+    }
+
+    // MARK: - VirtualDisplayManager Exact 1:1 Logical Alignment
+
+    func testVirtualDisplayComputeLogicalDimsMatchesExact1260pAndTabletNative1To1() {
+        let vivo = VirtualDisplayManager.computeLogicalDims(physWidth: 2800, physHeight: 1260, scale: 2)
+        XCTAssertEqual(vivo.long, 1400)
+        XCTAssertEqual(vivo.short, 630)
+        XCTAssertEqual(vivo.scale, 2)
+
+        let tablet = VirtualDisplayManager.computeLogicalDims(physWidth: 2960, physHeight: 1848, scale: 2)
+        XCTAssertEqual(tablet.long, 1480)
+        XCTAssertEqual(tablet.short, 924)
+        XCTAssertEqual(tablet.scale, 2)
     }
 
     // MARK: - ClientMediaTelemetry Decode & Logging
