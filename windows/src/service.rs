@@ -274,6 +274,33 @@ pub fn signal_service_revoke_all_peers() -> bool {
     }
 }
 
+/// Resolves the effective update channel for `LocalSystem` `VelaHostService`.
+///
+/// - When `%ProgramData%\Vela\config.json` exists (`has_explicit_system_config == true`), strictly
+///   honors its `configured_channel` (allowing administrators to pin `Stable` or `Prerelease`).
+/// - When no privileged system config file exists yet (`has_explicit_system_config == false`) and
+///   the running service binary itself is a SemVer prerelease (e.g. `0.8.5-rc.1`), defaults to
+///   [`config::UpdateChannel::Prerelease`] so RC installs can silently self-update from the signed
+///   prerelease feed without hitting HTTP 404 on a non-existent stable feed.
+pub fn resolve_service_update_channel(
+    configured_channel: crate::config::UpdateChannel,
+    has_explicit_system_config: bool,
+    service_version: &str,
+) -> crate::config::UpdateChannel {
+    if has_explicit_system_config {
+        return configured_channel;
+    }
+    if configured_channel == crate::config::UpdateChannel::Prerelease {
+        return crate::config::UpdateChannel::Prerelease;
+    }
+    if let Ok(ver) = crate::updater::parse_semver(service_version)
+        && !ver.pre_release.is_empty()
+    {
+        return crate::config::UpdateChannel::Prerelease;
+    }
+    configured_channel
+}
+
 /// Signals `VelaHostService` in Session 0 via the zero-data ACL-protected event
 /// `Global\VelaServiceTriggerUpdate` to run an immediate Ed25519-verified silent update check.
 pub fn signal_service_trigger_update() -> bool {
@@ -771,9 +798,10 @@ mod windows_impl {
         WTS_SESSION_CHANGE_COALESCE_WINDOW, WtsSessionCandidate, build_firewall_netsh_args,
         build_service_command_line, build_service_program_firewall_netsh_args,
         build_session_agent_command_line, decide_service_session_action,
-        is_safe_service_binary_path, select_target_interactive_session,
-        session_agent_stop_event_name, should_throttle_session_respawn, staged_service_dir,
-        staged_service_exe_path, system32_executable_path,
+        is_safe_service_binary_path, resolve_service_update_channel,
+        select_target_interactive_session, session_agent_stop_event_name,
+        should_throttle_session_respawn, staged_service_dir, staged_service_exe_path,
+        system32_executable_path,
     };
     use crate::{auto_update, config, updater};
     use anyhow::{Context, Result, ensure};
@@ -2077,10 +2105,15 @@ mod windows_impl {
                         });
                 }
 
+                let effective_channel = resolve_service_update_channel(
+                    cfg.update_channel,
+                    config::system_service_config_path().is_file(),
+                    &service_version,
+                );
                 match updater::check_for_updates_with_build(
                     &service_version,
                     Some(&service_build),
-                    cfg.update_channel,
+                    effective_channel,
                 ) {
                     updater::UpdateCheckOutcome::UpToDate { .. } => {
                         if trigger == auto_update::AutoUpdateTrigger::UserRequested {
@@ -3245,6 +3278,31 @@ mod tests {
         assert_eq!(
             SERVICE_TRIGGER_UPDATE_EVENT_NAME,
             r"Global\VelaServiceTriggerUpdate"
+        );
+    }
+
+    #[test]
+    fn service_update_channel_follows_prerelease_for_rc_binary_unless_system_pinned() {
+        use crate::config::UpdateChannel;
+        // RC binary without %ProgramData%\Vela\config.json follows signed prerelease feed.
+        assert_eq!(
+            resolve_service_update_channel(UpdateChannel::Stable, false, "0.8.5-rc.1"),
+            UpdateChannel::Prerelease
+        );
+        // Explicit %ProgramData%\Vela\config.json pinning Stable is strictly honored.
+        assert_eq!(
+            resolve_service_update_channel(UpdateChannel::Stable, true, "0.8.5-rc.1"),
+            UpdateChannel::Stable
+        );
+        // Stable binary without system config remains on Stable.
+        assert_eq!(
+            resolve_service_update_channel(UpdateChannel::Stable, false, "0.8.5"),
+            UpdateChannel::Stable
+        );
+        // Explicit Prerelease stays Prerelease regardless of current binary version.
+        assert_eq!(
+            resolve_service_update_channel(UpdateChannel::Prerelease, true, "0.8.5"),
+            UpdateChannel::Prerelease
         );
     }
 }

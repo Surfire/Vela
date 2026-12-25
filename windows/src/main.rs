@@ -90,6 +90,7 @@ struct CliOptions {
     uninstall_service: bool,
     complete_service_update: bool,
     cleanup_old_exe: bool,
+    trigger_update: bool,
     session_agent: bool,
     no_vdd: bool,
     port_override: Option<u16>,
@@ -159,6 +160,8 @@ where
             opts.complete_service_update = true;
         } else if arg == "--cleanup-old-exe" {
             opts.cleanup_old_exe = true;
+        } else if arg == "--trigger-update" {
+            opts.trigger_update = true;
         } else if arg == "--session-agent" {
             opts.session_agent = true;
         } else if arg == "--no-vdd" {
@@ -2266,6 +2269,16 @@ fn main() -> Result<()> {
         let outcome = service::complete_service_update()?;
         info!("--complete-service-update completed: {outcome:?}");
         return Ok(());
+    }
+    if opts.trigger_update {
+        if service::signal_service_trigger_update() {
+            println!("Triggered VelaHostService silent update check.");
+            return Ok(());
+        }
+        anyhow::bail!(
+            "failed to signal VelaHostService silent update event ({})",
+            service::SERVICE_TRIGGER_UPDATE_EVENT_NAME
+        );
     }
     if opts.cleanup_old_exe
         && let Ok(cur_exe) = std::env::current_exe()
@@ -5435,6 +5448,13 @@ mod tests {
             parse_cli_args(args(&["--smoke"])).unwrap(),
             CliOptions {
                 smoke: true,
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--trigger-update"])).unwrap(),
+            CliOptions {
+                trigger_update: true,
                 ..default_opts.clone()
             }
         );
