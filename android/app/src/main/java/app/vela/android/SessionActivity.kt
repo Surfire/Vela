@@ -2777,6 +2777,12 @@ class SessionActivity : FragmentActivity() {
         return null
     }
 
+    private fun syncVideoUltraLowLatencyMode() {
+        val snap = sessionStore.current
+        val gamepadActive = snap.virtualGamepadVisible || snap.connectedHardwareGamepads.isNotEmpty()
+        presenter?.setUltraLowLatencyMode(gamepadActive)
+    }
+
     private fun syncHardwareGamepads(sendProtocolUpdates: Boolean) {
         val bridge = hardwareGamepadBridge ?: return
         val previousSlots = currentHardwareSlotMap()
@@ -2821,6 +2827,7 @@ class SessionActivity : FragmentActivity() {
                 }
             }
         }
+        syncVideoUltraLowLatencyMode()
     }
 
     private fun handleHardwareGamepadAdded(deviceId: Int, device: InputDevice? = null) {
@@ -2866,6 +2873,7 @@ class SessionActivity : FragmentActivity() {
             forceAnnounceHardware = true
         )
         applyHardwareAnnouncementResult(result)
+        syncVideoUltraLowLatencyMode()
         showToast("已连接手柄：${desc.name}", 1800L)
     }
 
@@ -2895,6 +2903,7 @@ class SessionActivity : FragmentActivity() {
                 sendProtocolUpdates = connected
             )
         }
+        syncVideoUltraLowLatencyMode()
     }
 
     private fun ensureDiscoveredHardwareGamepadAnnounced(deviceId: Int, previousKnownSlot: Int?) {
@@ -2927,6 +2936,7 @@ class SessionActivity : FragmentActivity() {
             }
         )
         applyHardwareAnnouncementResult(result)
+        syncVideoUltraLowLatencyMode()
     }
 
     private fun reconcileVirtualGamepadSlotLocked(
@@ -2988,6 +2998,7 @@ class SessionActivity : FragmentActivity() {
                 announcedHostGamepadSlots.add(vpadSlot)
             }
         }
+        syncVideoUltraLowLatencyMode()
     }
 
     private fun disconnectAllActiveGamepads(
@@ -3007,6 +3018,7 @@ class SessionActivity : FragmentActivity() {
                 targetClient.sendGamepadDisconnect(slot)
             }
         )
+        presenter?.setUltraLowLatencyMode(false)
     }
 
     private fun setVirtualGamepadVisible(enabled: Boolean) {
@@ -3043,6 +3055,7 @@ class SessionActivity : FragmentActivity() {
                 }
             }
         }
+        syncVideoUltraLowLatencyMode()
     }
 
     private fun updateVirtualGamepadConfig(newConfig: VirtualGamepadConfig) {
@@ -8380,6 +8393,7 @@ class SessionActivity : FragmentActivity() {
         )
         p.activeStillGuard = sessionHub.activeSlot?.connection?.stillFrameGuard
         this.presenter = p
+        syncVideoUltraLowLatencyMode()
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) = attachActiveVideoSurface(holder.surface)
