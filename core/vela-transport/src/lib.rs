@@ -19,7 +19,9 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -29,11 +31,12 @@ use socket2::{Domain, Protocol, Socket, Type};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use vela_protocol::{
-    AssetFrameHeader, AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage,
-    CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp,
-    FastInputPacket, FileStreamHeader, GAMEPAD_FLAG_GEN_MASK, GAMEPAD_FLAG_RELIABLE_EDGE,
-    GAMEPAD_FLAG_SLOT_MASK, GAMEPAD_MAX_SLOTS, MAX_CONTROL_MSG_BYTES,
-    POINTER_DELTA_FLAG_CUMULATIVE, PointerDeltaCumTracker, QUIC_RFC9000_MIN_UDP_PAYLOAD,
+    AUDIO_DGRAM_FLAG_FRAME_10MS, AssetFrameHeader, AudioCodec, AudioFrameDatagram,
+    AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage, CursorPositionDatagram,
+    CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp, FastInputPacket,
+    FileStreamHeader, GAMEPAD_FLAG_GEN_MASK, GAMEPAD_FLAG_RELIABLE_EDGE, GAMEPAD_FLAG_SLOT_MASK,
+    GAMEPAD_MAX_SLOTS, MAX_CONTROL_MSG_BYTES, POINTER_DELTA_FLAG_CUMULATIVE,
+    PROTOCOL_EXTENSION_VERSION_V3, PointerDeltaCumTracker, QUIC_RFC9000_MIN_UDP_PAYLOAD,
     RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES, RTC_PROTOCOL_VERSION,
     RtcCapabilitiesHeader, StillFrameHeader, UniStreamKind, VideoFeedbackDatagram,
     VideoFrameHeader, decode_control, decode_gamepad_gen, encode_control, encode_gamepad_gen,
@@ -1837,7 +1840,91 @@ pub struct IncomingClient {
     usb_bridge_peers: Option<UsbBridgePeerTracker>,
 }
 
+const HANDSHAKE_WARN_RATE_LIMIT: Duration = Duration::from_secs(60);
+const HANDSHAKE_NOISE_TRACKER_MAX_ENTRIES: usize = 256;
+
+/// Returns `true` for stray RFC 9001 Initial AEAD decryption failures (`"authentication failed"`)
+/// caused by non-Vela UDP scanners / stale NAT packets hitting the iroh/QUIC UDP port before
+/// TLS handshake establishment.
+fn is_rfc9001_initial_aead_noise(err_msg: &str) -> bool {
+    err_msg
+        .to_ascii_lowercase()
+        .contains("authentication failed")
+}
+
+#[derive(Default)]
+struct HandshakeNoiseTracker {
+    initial_aead_counts: BTreeMap<String, u64>,
+    warn_state: BTreeMap<String, (Instant, u64)>,
+}
+
+impl HandshakeNoiseTracker {
+    fn record_initial_aead_noise(&mut self, remote_key: &str) -> u64 {
+        if !self.initial_aead_counts.contains_key(remote_key)
+            && self.initial_aead_counts.len() >= HANDSHAKE_NOISE_TRACKER_MAX_ENTRIES
+        {
+            self.initial_aead_counts.clear();
+        }
+        let entry = self
+            .initial_aead_counts
+            .entry(remote_key.to_owned())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Returns `Some(suppressed_since_last_warn)` when a `WARN` should be emitted for `remote_key`,
+    /// or `None` when suppressed inside the 60s per-IP rate-limit window.
+    fn check_warn_rate_limit(&mut self, remote_key: &str, now: Instant) -> Option<u64> {
+        if !self.warn_state.contains_key(remote_key)
+            && self.warn_state.len() >= HANDSHAKE_NOISE_TRACKER_MAX_ENTRIES
+        {
+            self.warn_state.retain(|_, (ts, _)| {
+                now.saturating_duration_since(*ts) < HANDSHAKE_WARN_RATE_LIMIT
+            });
+            if self.warn_state.len() >= HANDSHAKE_NOISE_TRACKER_MAX_ENTRIES {
+                self.warn_state.clear();
+            }
+        }
+        if let Some((last_warn, suppressed)) = self.warn_state.get_mut(remote_key) {
+            if now.saturating_duration_since(*last_warn) < HANDSHAKE_WARN_RATE_LIMIT {
+                *suppressed = suppressed.saturating_add(1);
+                return None;
+            }
+            let prev_suppressed = *suppressed;
+            *last_warn = now;
+            *suppressed = 0;
+            return Some(prev_suppressed);
+        }
+        self.warn_state.insert(remote_key.to_owned(), (now, 0));
+        Some(0)
+    }
+}
+
+fn incoming_p2p_remote_key(remote: &iroh::endpoint::IncomingAddr) -> String {
+    match remote {
+        iroh::endpoint::IncomingAddr::Ip(addr) => normalize_mapped_v4(*addr).ip().to_string(),
+        iroh::endpoint::IncomingAddr::Relay { url, endpoint_id } => {
+            format!("relay:{url}:{endpoint_id}")
+        }
+        other => format!("{other:?}"),
+    }
+}
+
 impl IncomingClient {
+    fn remote_log_info(&self) -> (String, String) {
+        match &self.kind {
+            IncomingKind::Direct(inc) => {
+                let addr = normalize_mapped_v4(inc.remote_address());
+                (addr.ip().to_string(), addr.to_string())
+            }
+            IncomingKind::P2p(inc) => {
+                let remote = inc.remote_addr();
+                (incoming_p2p_remote_key(&remote), format!("{remote:?}"))
+            }
+        }
+    }
+
     /// Completes the QUIC/TLS handshake, opens Stream-0, and enforces host mutual peer
     /// authentication BEFORE constructing `VelaSession` or spawning any media/input demuxers.
     /// Bounded by a 10-second handshake timeout so stalled/aborted peers never leak tasks.
@@ -1855,11 +1942,23 @@ impl IncomingClient {
                 }
             }
             IncomingKind::P2p(inc) => {
-                let c = tokio::time::timeout(Duration::from_secs(10), inc)
+                let remote = inc.remote_addr();
+                let accepting = inc.accept().map_err(|e| {
+                    TransportError::P2p(format!(
+                        "incoming P2P pre-handshake failed (remote={remote:?}): {e}"
+                    ))
+                })?;
+                let c = tokio::time::timeout(Duration::from_secs(10), accepting)
                     .await
-                    .map_err(|_| TransportError::P2p("incoming P2P handshake timed out".into()))?
+                    .map_err(|_| {
+                        TransportError::P2p(format!(
+                            "incoming P2P handshake timed out (remote={remote:?})"
+                        ))
+                    })?
                     .map_err(|e| {
-                        TransportError::P2p(format!("incoming P2P handshake failed: {e}"))
+                        TransportError::P2p(format!(
+                            "incoming P2P handshake failed (remote={remote:?}): {e}"
+                        ))
                     })?;
                 QuicConn::P2p {
                     conn: c,
@@ -2303,6 +2402,7 @@ impl VelaServer {
             let sem = Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_PREAUTH_HANDSHAKES,
             ));
+            let noise_tracker = Arc::new(std::sync::Mutex::new(HandshakeNoiseTracker::default()));
             loop {
                 let shutdown_notified = shutdown.notified();
                 tokio::pin!(shutdown_notified);
@@ -2342,6 +2442,7 @@ impl VelaServer {
                 let tx = ready_tx.clone();
                 let task_shutdown = shutdown.clone();
                 let task_closed = closed.clone();
+                let task_noise = noise_tracker.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let n = task_shutdown.notified();
@@ -2350,13 +2451,42 @@ impl VelaServer {
                     if task_closed.load(Ordering::Acquire) {
                         return;
                     }
+                    let (remote_key, remote) = incoming.remote_log_info();
                     let session = tokio::select! {
                         biased;
                         _ = n.as_mut() => return,
                         res = incoming.accept() => match res {
                             Ok(s) => s,
                             Err(err) => {
-                                tracing::warn!("Incoming connection rejected/failed during handshake: {err}");
+                                let err_str = err.to_string();
+                                if is_rfc9001_initial_aead_noise(&err_str) {
+                                    let count = task_noise
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .record_initial_aead_noise(&remote_key);
+                                    tracing::debug!(
+                                        ?remote,
+                                        count,
+                                        "Ignored stray pre-handshake RFC 9001 Initial AEAD UDP packet: {err}"
+                                    );
+                                } else {
+                                    let warn_suppressed = task_noise
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .check_warn_rate_limit(&remote_key, Instant::now());
+                                    if let Some(suppressed) = warn_suppressed {
+                                        tracing::warn!(
+                                            ?remote,
+                                            suppressed,
+                                            "Incoming connection rejected/failed during handshake: {err}"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            ?remote,
+                                            "Rate-limited incoming connection handshake failure: {err}"
+                                        );
+                                    }
+                                }
                                 return;
                             }
                         }
@@ -4042,6 +4172,10 @@ pub struct VelaSession {
     cursor_send: Mutex<Option<QuicSendStream>>,
     fast_input_dgram_seq: std::sync::Mutex<u32>,
     cursor_dgram_seq: std::sync::Mutex<u32>,
+    peer_ext_version: Arc<AtomicU16>,
+    last_audio_dgram_opus: std::sync::Mutex<Option<(u32, Bytes)>>,
+    pointer_delta_dgram_sent: AtomicU32,
+    pointer_delta_stream_sent: AtomicU32,
     last_stylus_flags: std::sync::Mutex<Option<u8>>,
     last_gamepad_state:
         std::sync::Mutex<[Option<LastGamepadWireState>; GAMEPAD_MAX_SLOTS as usize]>,
@@ -4154,6 +4288,7 @@ impl VelaSession {
         let last_dgram_cursor_pos =
             Arc::new(std::sync::Mutex::new(None::<(Instant, f32, f32, u16)>));
         let dgram_video_tx = video_tx.clone();
+        let dgram_audio_tx = audio_tx.clone();
 
         // Single concurrent uni-stream accept/demux loop: immediately spawns lightweight readers
         // per incoming uni-stream so a 200KB video IDR NEVER delays 20ms Opus audio (0x03/0x08),
@@ -4473,6 +4608,7 @@ impl VelaSession {
         let dgram_handle = tokio::spawn(async move {
             let mut last_fast_seq: Option<u32> = None;
             let mut last_cursor_seq: Option<u32> = None;
+            let mut last_audio_seq: Option<u32> = None;
             while let Ok(dgram) = dgram_conn.read_datagram().await {
                 let Some(&kind_byte) = dgram.first() else {
                     continue;
@@ -4573,6 +4709,26 @@ impl VelaSession {
                             }
                         }
                     }
+                    Ok(DatagramKind::AudioFrame) => {
+                        if let Ok(dg) = AudioFrameDatagram::decode_bytes(dgram)
+                            && is_newer_dgram_seq(dg.seq, last_audio_seq)
+                        {
+                            // Zero-RTT 1-packet redundancy recovery: when exactly 1 packet was
+                            // dropped (`dg.seq == prev + 2`) and `prev_opus` is present, emit the
+                            // recovered missing packet ahead of `curr_opus` in exact seq order.
+                            if let Some(prev_seq) = last_audio_seq
+                                && dg.seq == prev_seq.wrapping_add(2)
+                                && dg.has_prev()
+                            {
+                                dgram_audio_tx.push_fresh((
+                                    dg.prev_audio_frame_header(),
+                                    dg.prev_opus.clone(),
+                                ));
+                            }
+                            last_audio_seq = Some(dg.seq);
+                            dgram_audio_tx.push_fresh((dg.to_audio_frame_header(), dg.curr_opus));
+                        }
+                    }
                     Err(_) => {}
                 }
             }
@@ -4614,7 +4770,7 @@ impl VelaSession {
                     continue;
                 }
                 let max_batch =
-                    ((free_space - min_free) / vela_protocol::RTC_MAX_DATAGRAM_BYTES).clamp(1, 8);
+                    ((free_space - min_free) / vela_protocol::RTC_MAX_DATAGRAM_BYTES).clamp(1, 16);
                 let (active_rtc, pacing_bps, ready_dgrams, next_deadline, queued_delay_ms) = {
                     let mut sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
                     let active = sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc;
@@ -4717,6 +4873,10 @@ impl VelaSession {
             cursor_send: Mutex::new(None),
             fast_input_dgram_seq: std::sync::Mutex::new(1),
             cursor_dgram_seq: std::sync::Mutex::new(1),
+            peer_ext_version: Arc::new(AtomicU16::new(0)),
+            last_audio_dgram_opus: std::sync::Mutex::new(None),
+            pointer_delta_dgram_sent: AtomicU32::new(0),
+            pointer_delta_stream_sent: AtomicU32::new(0),
             last_stylus_flags: std::sync::Mutex::new(None),
             last_gamepad_state: std::sync::Mutex::new([None; GAMEPAD_MAX_SLOTS as usize]),
             last_cursor_state: std::sync::Mutex::new(None),
@@ -5319,11 +5479,17 @@ impl VelaSession {
     /// never loses bytes or corrupts Stream-0 framing.
     pub async fn recv_control(&self) -> Result<ControlMessage, TransportError> {
         if let Some(prefetched) = self.prefetched_control.lock().await.take() {
+            if let ControlMessage::ProtocolExtensionCapabilities { version, .. } = &prefetched {
+                self.set_peer_ext_version(*version);
+            }
             return Ok(prefetched);
         }
         let mut recv = self.ctrl_recv.lock().await;
         match recv.read_frame().await {
             Ok(msg) => {
+                if let ControlMessage::ProtocolExtensionCapabilities { version, .. } = &msg {
+                    self.set_peer_ext_version(*version);
+                }
                 unlock::UnlockWatch::observe(&self.unlock_watch, &msg);
                 Ok(msg)
             }
@@ -5644,17 +5810,155 @@ impl VelaSession {
         Ok(())
     }
 
-    /// Sends one encoded audio packet on its own unidirectional QUIC stream (`0x03`), completely
-    /// independent of video GOP fencing and control locks.
+    /// Records the peer's negotiated `ProtocolExtensionCapabilities.version` (monotonic max).
+    pub fn set_peer_ext_version(&self, version: u16) {
+        self.peer_ext_version.fetch_max(version, Ordering::AcqRel);
+    }
+
+    /// Returns the peer's negotiated `ProtocolExtensionCapabilities.version` (`0` if unadvertised).
+    pub fn peer_ext_version(&self) -> u16 {
+        self.peer_ext_version.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when the peer negotiated v3 extensions (`peer_ext_version >= 3`) AND the
+    /// live QUIC connection supports `>= 1080` B unreliable datagrams for `0x19` redundant audio.
+    pub fn can_send_audio_datagram(&self) -> bool {
+        self.peer_ext_version() >= PROTOCOL_EXTENSION_VERSION_V3
+            && self
+                .conn
+                .max_datagram_size()
+                .is_some_and(|m| m >= RTC_MAX_DATAGRAM_BYTES)
+    }
+
+    /// Returns `true` when the peer negotiated v3 extensions (`peer_ext_version >= 3`), enabling
+    /// persistent `0x05` `FastInputOp::PointerButton (6)` and `FastInputOp::Key (7)`.
+    pub fn supports_fast_input_v3(&self) -> bool {
+        self.peer_ext_version() >= PROTOCOL_EXTENSION_VERSION_V3
+    }
+
+    /// Returns `(pointer_delta_dgram_sent, pointer_delta_stream_sent)` counts for this session.
+    pub fn pointer_delta_transport_counts(&self) -> (u32, u32) {
+        (
+            self.pointer_delta_dgram_sent.load(Ordering::Relaxed),
+            self.pointer_delta_stream_sent.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Attempts to send an Opus audio frame as a redundant `0x19 AudioFrameDatagram` (`<= 1080 B`).
+    /// Returns `Ok(true)` if sent via datagram, or `Ok(false)` if ineligible (legacy peer
+    /// `ext_version < 3`, small datagram MTU, non-Opus codec, oversized payload, or datagram buffer
+    /// full) so caller falls back cleanly to the reliable `0x03` uni-stream.
+    pub fn try_send_audio_datagram(
+        &self,
+        header: AudioFrameHeader,
+        payload: &Bytes,
+        frame_10ms: bool,
+    ) -> Result<bool, TransportError> {
+        let clear_prev = || {
+            *self
+                .last_audio_dgram_opus
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        };
+        if header.codec != AudioCodec::Opus || !self.can_send_audio_datagram() {
+            clear_prev();
+            return Ok(false);
+        }
+        if payload.is_empty()
+            || header.sample_rate % 1_000 != 0
+            || !(1..=2).contains(&header.channels)
+        {
+            clear_prev();
+            return Ok(false);
+        }
+        let Ok(sr_khz) = u8::try_from(header.sample_rate / 1_000) else {
+            clear_prev();
+            return Ok(false);
+        };
+        if !AudioFrameDatagram::is_valid_sample_rate_khz(sr_khz) {
+            clear_prev();
+            return Ok(false);
+        }
+        if AudioFrameDatagram::FIXED_HEADER_LEN + payload.len() > RTC_MAX_DATAGRAM_BYTES {
+            clear_prev();
+            return Ok(false);
+        }
+
+        let prev_opus = {
+            let prev_guard = self
+                .last_audio_dgram_opus
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            prev_guard
+                .as_ref()
+                .filter(|(prev_seq, prev_bytes)| {
+                    prev_seq.wrapping_add(1) == header.seq
+                        && AudioFrameDatagram::FIXED_HEADER_LEN + payload.len() + prev_bytes.len()
+                            <= RTC_MAX_DATAGRAM_BYTES
+                })
+                .map(|(_, b)| b.clone())
+                .unwrap_or_default()
+        };
+
+        let dg = AudioFrameDatagram {
+            seq: header.seq,
+            pts_us: header.pts_us,
+            sample_rate_khz: sr_khz,
+            channels: header.channels,
+            flags: if frame_10ms {
+                AUDIO_DGRAM_FLAG_FRAME_10MS
+            } else {
+                0
+            },
+            curr_opus: payload.clone(),
+            prev_opus,
+        };
+        let wire_len = dg.wire_len();
+        if self.conn.datagram_send_buffer_space() < wire_len {
+            clear_prev();
+            return Ok(false);
+        }
+        let mut wire = BytesMut::with_capacity(wire_len);
+        dg.encode(&mut wire)?;
+        if self.conn.send_datagram(wire.freeze()).is_ok() {
+            *self
+                .last_audio_dgram_opus
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((header.seq, payload.clone()));
+            Ok(true)
+        } else {
+            clear_prev();
+            Ok(false)
+        }
+    }
+
+    /// Sends one encoded audio packet: upgrades Opus packets to zero-HOL redundant `0x19`
+    /// datagrams when `peer_ext_version >= 3 && max_datagram >= 1080`, falling back cleanly to
+    /// its own high-priority unidirectional QUIC stream (`0x03`) otherwise.
     pub async fn send_audio_frame(
         &self,
         header: AudioFrameHeader,
         payload: Bytes,
     ) -> Result<(), TransportError> {
+        self.send_audio_frame_with_cadence(header, payload, false)
+            .await
+    }
+
+    /// Like [`Self::send_audio_frame`], tagging `AUDIO_DGRAM_FLAG_FRAME_10MS` when `frame_10ms`
+    /// is `true` so `0x19` redundancy recovery computes exact 10ms `prev_opus` timestamps.
+    pub async fn send_audio_frame_with_cadence(
+        &self,
+        header: AudioFrameHeader,
+        payload: Bytes,
+        frame_10ms: bool,
+    ) -> Result<(), TransportError> {
         if payload.len() > MAX_AUDIO_FRAME_BYTES {
             return Err(TransportError::Protocol(
                 vela_protocol::ProtocolError::MessageTooLarge(payload.len()),
             ));
+        }
+        if self.try_send_audio_datagram(header, &payload, frame_10ms)? {
+            return Ok(());
         }
         let mut head = BytesMut::with_capacity(1 + AudioFrameHeader::WIRE_LEN);
         header.encode(&mut head);
@@ -6057,6 +6361,25 @@ impl VelaSession {
     ///   events, and `GamepadState` button-mask transitions or `GAMEPAD_FLAG_RELIABLE_EDGE`
     ///   packets stay on the reliable `0x05` uni-stream.
     pub async fn send_fast_input(&self, mut pkt: FastInputPacket) -> Result<(), TransportError> {
+        // Strict v3 gate: `v0.8.6` peers (`ext_version == 2`) do not understand `FastInputOp`
+        // `PointerButton (6)` or `Key (7)` and drop unknown opcodes on `0x05`. Fall back cleanly
+        // to Stream-0 `ControlMessage::Input` unless `peer_ext_version >= 3`.
+        if matches!(
+            pkt.op_kind(),
+            Ok(FastInputOp::PointerButton | FastInputOp::Key)
+        ) && !self.supports_fast_input_v3()
+        {
+            let ev = match pkt.op_kind() {
+                Ok(FastInputOp::PointerButton) => pkt.decode_pointer_button(),
+                Ok(FastInputOp::Key) => pkt.decode_key(),
+                _ => None,
+            };
+            if let Some(ev) = ev {
+                return self.send_control(&ControlMessage::Input(ev)).await;
+            }
+            return Ok(());
+        }
+
         let use_datagram = match pkt.op_kind() {
             Ok(FastInputOp::PointerMove) => true,
             Ok(FastInputOp::PointerDelta) => (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) != 0,
@@ -6114,8 +6437,10 @@ impl VelaSession {
                 pkt.flags = (pkt.flags & !GAMEPAD_FLAG_GEN_MASK) | encode_gamepad_gen(next_gen);
                 steady_analog
             }
+            Ok(FastInputOp::PointerButton | FastInputOp::Key) => false,
             _ => false,
         };
+        let is_pointer_delta = pkt.op == FastInputOp::PointerDelta as u8;
 
         if use_datagram
             && self
@@ -6147,6 +6472,10 @@ impl VelaSession {
                 }
             };
             if sent_via_dgram {
+                if is_pointer_delta {
+                    self.pointer_delta_dgram_sent
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 return Ok(());
             }
         }
@@ -6165,6 +6494,10 @@ impl VelaSession {
         {
             *guard = None;
             return Err(e);
+        }
+        if is_pointer_delta {
+            self.pointer_delta_stream_sent
+                .fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -13609,5 +13942,203 @@ mod tests {
             .expect("task join");
         assert_eq!(first, Some(21));
         assert!(closed.is_none());
+    }
+
+    #[test]
+    fn handshake_noise_tracker_classifies_initial_aead_and_rate_limits_warns_per_ip() {
+        assert!(is_rfc9001_initial_aead_noise(
+            "incoming P2P handshake failed: authentication failed"
+        ));
+        assert!(is_rfc9001_initial_aead_noise("AUTHENTICATION FAILED"));
+        assert!(!is_rfc9001_initial_aead_noise("peer closed connection"));
+
+        let mut tracker = HandshakeNoiseTracker::default();
+        assert_eq!(tracker.record_initial_aead_noise("203.0.113.9"), 1);
+        assert_eq!(tracker.record_initial_aead_noise("203.0.113.9"), 2);
+        assert_eq!(tracker.record_initial_aead_noise("198.51.100.4"), 1);
+
+        let t0 = Instant::now();
+        assert_eq!(tracker.check_warn_rate_limit("203.0.113.9", t0), Some(0));
+        // Within 60s window for same IP -> suppressed.
+        assert_eq!(
+            tracker.check_warn_rate_limit("203.0.113.9", t0 + Duration::from_secs(10)),
+            None
+        );
+        assert_eq!(
+            tracker.check_warn_rate_limit("203.0.113.9", t0 + Duration::from_secs(59)),
+            None
+        );
+        // Different IP is tracked independently.
+        assert_eq!(
+            tracker.check_warn_rate_limit("198.51.100.4", t0 + Duration::from_secs(10)),
+            Some(0)
+        );
+        // After 60s window expires, WARN emits again with exact suppressed count (2).
+        assert_eq!(
+            tracker.check_warn_rate_limit("203.0.113.9", t0 + Duration::from_secs(60)),
+            Some(2)
+        );
+        // Rotating ephemeral source ports on the same P2P IP MUST map to the exact same per-IP key!
+        let p2p_a = iroh::endpoint::IncomingAddr::Ip("203.0.113.9:50001".parse().unwrap());
+        let p2p_b = iroh::endpoint::IncomingAddr::Ip("203.0.113.9:50002".parse().unwrap());
+        let p2p_mapped =
+            iroh::endpoint::IncomingAddr::Ip("[::ffff:203.0.113.9]:50003".parse().unwrap());
+        assert_eq!(incoming_p2p_remote_key(&p2p_a), "203.0.113.9");
+        assert_eq!(incoming_p2p_remote_key(&p2p_b), "203.0.113.9");
+        assert_eq!(incoming_p2p_remote_key(&p2p_mapped), "203.0.113.9");
+    }
+
+    #[tokio::test]
+    async fn audio_0x19_v3_gating_redundancy_1loss_recovery_and_v3_fast_input_loopback() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).expect("bind server");
+        let addr = server.local_addr().expect("local_addr");
+        let fp = server.fingerprint_hex().to_string();
+
+        let accept_task = tokio::spawn(async move { server.accept().await.expect("accept") });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        // Open stream-0 with v0.8.6 version=2 capabilities first: MUST NOT enable 0x19 datagram!
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: 2,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .unwrap();
+        let host = accept_task.await.unwrap();
+        let _ = host.recv_control().await.unwrap();
+        assert_eq!(host.peer_ext_version(), 2);
+        assert!(
+            !host.can_send_audio_datagram(),
+            "v0.8.6 peer (ext_version=2) MUST NOT receive 0x19 audio datagrams"
+        );
+
+        // Upgrade peer to v3: enables 0x19 audio datagrams!
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: PROTOCOL_EXTENSION_VERSION_V3,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .unwrap();
+        let _ = host.recv_control().await.unwrap();
+        assert_eq!(host.peer_ext_version(), 3);
+        assert!(host.can_send_audio_datagram());
+
+        // Send seq=1 via 0x19, simulate wire drop of seq=2 by sending a hand-crafted seq=3
+        // datagram carrying prev_opus=seq2 payload: receiver MUST emit seq=1, seq=2 (recovered!), seq=3!
+        let h1 = AudioFrameHeader {
+            seq: 1,
+            pts_us: 10_000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+        };
+        assert!(
+            host.try_send_audio_datagram(h1, &Bytes::from_static(b"pkt1"), true)
+                .unwrap()
+        );
+        // Directly emit seq=3 datagram with prev_opus="pkt2" (simulating seq=2 dropped in flight)
+        let dg3 = AudioFrameDatagram {
+            seq: 3,
+            pts_us: 30_000,
+            sample_rate_khz: 48,
+            channels: 2,
+            flags: AUDIO_DGRAM_FLAG_FRAME_10MS,
+            curr_opus: Bytes::from_static(b"pkt3"),
+            prev_opus: Bytes::from_static(b"pkt2"),
+        };
+        let mut wire3 = BytesMut::new();
+        dg3.encode(&mut wire3).unwrap();
+        host.conn.send_datagram(wire3.freeze()).unwrap();
+
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+                .await
+                .expect("recv audio timeout")
+                .expect("recv audio")
+            {
+                ReceivedMedia::Audio { header, payload } => {
+                    got.push((header.seq, header.pts_us, payload));
+                }
+                other => panic!("expected Audio, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            got,
+            vec![
+                (1, 10_000, Bytes::from_static(b"pkt1")),
+                (2, 20_000, Bytes::from_static(b"pkt2")),
+                (3, 30_000, Bytes::from_static(b"pkt3")),
+            ],
+            "0x19 redundancy must recover 1-packet drop in exact sequence and 10ms PTS order"
+        );
+
+        // Verify FastInputOp::PointerButton (6) and Key (7) are strictly gated on peer_ext_version >= 3:
+        // 1. While host advertises v0.8.6 version=2, client MUST fall back to Stream-0 ControlMessage::Input!
+        let btn_pkt = FastInputPacket::pointer_button(
+            0.4,
+            0.6,
+            vela_protocol::MouseButton::Left,
+            true,
+            false,
+        );
+        let key_pkt = FastInputPacket::key(0x31, 0x0012_0004, true);
+        host.send_control(&ControlMessage::ProtocolExtensionCapabilities {
+            version: 2,
+            supports_desktop_state_v2: true,
+            supports_display_geometry_v2: true,
+        })
+        .await
+        .unwrap();
+        let _ = client.recv_control().await.unwrap();
+        assert!(!client.supports_fast_input_v3());
+        client.send_fast_input(btn_pkt).await.unwrap();
+        client.send_fast_input(key_pkt).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), host.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::Input(btn_pkt.decode_pointer_button().unwrap())
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), host.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::Input(key_pkt.decode_key().unwrap())
+        );
+
+        // 2. Once host advertises ext_v3, PointerButton (6) and Key (7) deliver over persistent 0x05!
+        host.send_control(&ControlMessage::ProtocolExtensionCapabilities {
+            version: PROTOCOL_EXTENSION_VERSION_V3,
+            supports_desktop_state_v2: true,
+            supports_display_geometry_v2: true,
+        })
+        .await
+        .unwrap();
+        let _ = client.recv_control().await.unwrap();
+        assert!(client.supports_fast_input_v3());
+        client.send_fast_input(btn_pkt).await.unwrap();
+        client.send_fast_input(key_pkt).await.unwrap();
+        let rx_btn = tokio::time::timeout(Duration::from_secs(2), host.recv_fast_input())
+            .await
+            .unwrap()
+            .unwrap();
+        let rx_key = tokio::time::timeout(Duration::from_secs(2), host.recv_fast_input())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rx_btn.decode_pointer_button(),
+            btn_pkt.decode_pointer_button()
+        );
+        assert_eq!(rx_key.decode_key(), key_pkt.decode_key());
     }
 }

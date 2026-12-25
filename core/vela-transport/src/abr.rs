@@ -313,6 +313,12 @@ impl AbrController {
         ref_stalled: bool,
     ) -> AbrAction {
         let rtt_ms = (sample.rtt.as_secs_f64() * 1000.0).max(0.5);
+        let zero_loss = sample.lost_packets_delta == 0 && sample.congestion_events_delta == 0;
+        // Zero-send idle background state (`actual_send_kbps == Some(0)` with zero loss):
+        // Wi-Fi power-save (PS-Poll / DTIM beacon sleep) or cellular DRX can inflate idle ping
+        // RTT without any active video queue; never cascade bitrate down or pollute `ewma_rtt_ms`
+        // upward while sending 0 kbps on an established session.
+        let is_zero_send_idle = zero_loss && sample.actual_send_kbps == Some(0);
 
         // Maintain a 20-second sliding-window min-RTT baseline so roaming from 2ms Wi-Fi to 45ms
         // 5G re-anchors smoothly instead of sticking forever at the old lifetime minimum.
@@ -336,18 +342,20 @@ impl AbrController {
             self.ewma_rtt_ms = self.baseline_rtt_ms;
         } else {
             self.baseline_rtt_ms = window_min.max(1.0);
-            self.ewma_rtt_ms = 0.75 * self.ewma_rtt_ms + 0.25 * rtt_ms;
+            if !is_zero_send_idle || self.awaiting_media || rtt_ms < self.ewma_rtt_ms {
+                self.ewma_rtt_ms = 0.75 * self.ewma_rtt_ms + 0.25 * rtt_ms;
+            }
         }
 
         let inflation = (self.ewma_rtt_ms - self.baseline_rtt_ms).max(0.0);
         let raw_inflation = (rtt_ms - self.baseline_rtt_ms).max(0.0);
         let non_lan_path = self.baseline_rtt_ms >= ABR_APP_LIMITED_MIN_RTT_MS;
-        let zero_loss = sample.lost_packets_delta == 0 && sample.congestion_events_delta == 0;
         let is_keepalive_idle_non_lan = non_lan_path
             && zero_loss
             && sample
                 .actual_send_kbps
                 .is_some_and(|send_kbps| send_kbps < ABR_KEEPALIVE_IDLE_MAX_KBPS);
+        let suppress_idle_rtt_inflation = is_keepalive_idle_non_lan || is_zero_send_idle;
         // Idle audio/keepalive streams (< 500 kbps actual send on non-LAN, e.g. 50Hz Opus audio =
         // 12–18 small packets/tick) do not saturate QUIC cwnd or link bandwidth.
         let is_idle_audio_or_keepalive_non_lan = non_lan_path
@@ -355,7 +363,7 @@ impl AbrController {
                 .actual_send_kbps
                 .is_some_and(|send_kbps| send_kbps < ABR_KEEPALIVE_IDLE_MAX_KBPS * 2);
 
-        if !is_keepalive_idle_non_lan
+        if !suppress_idle_rtt_inflation
             && inflation > ABR_HIGH_INFLATION_MS
             && raw_inflation > ABR_HIGH_INFLATION_MS
             && (inflation >= self.prev_inflation_ms
@@ -367,9 +375,10 @@ impl AbrController {
             self.consecutive_high_inflation_ticks = 0;
         }
         self.prev_inflation_ms = inflation;
-        let sustained_high_inflation = !is_keepalive_idle_non_lan
+        let sustained_high_inflation = !suppress_idle_rtt_inflation
             && self.consecutive_high_inflation_ticks >= ABR_SUSTAINED_HIGH_INFLATION_TICKS;
-        let extreme_inflation = !is_keepalive_idle_non_lan && inflation > ABR_EXTREME_INFLATION_MS;
+        let extreme_inflation =
+            !suppress_idle_rtt_inflation && inflation > ABR_EXTREME_INFLATION_MS;
 
         let loss_rate = if sample.sent_packets_delta >= 10 {
             sample.lost_packets_delta as f64 / sample.sent_packets_delta as f64
@@ -598,7 +607,8 @@ impl AbrController {
             // cliff so an isolated 1/13 or 2/14 audio drop never slams 60fps down to 2 Mbps / 30fps.
             let skip_idle_cwnd_cap = (app_limited_non_lan && zero_loss && inflation < 15.0)
                 || is_keepalive_idle_non_lan
-                || is_idle_audio_or_keepalive_non_lan;
+                || is_idle_audio_or_keepalive_non_lan
+                || (is_zero_send_idle && !self.awaiting_media);
             let skip_cold_start_cwnd_cliff = self.in_startup_ramp
                 && zero_loss
                 && non_lan_path
@@ -2034,6 +2044,69 @@ mod tests {
         assert_eq!(
             persisted.target_bitrate_kbps, ABR_MIN_KBPS,
             "genuine persistent tiny cwnd past cold-start grace must still enforce cwnd ceiling"
+        );
+    }
+
+    #[test]
+    fn zero_send_idle_background_rtt_inflation_never_cascades_bitrate_down() {
+        let mut abr = AbrController::with_caps(35_000, 50_000, 120);
+        let t0 = Instant::now();
+        // Establish active LAN baseline at 5ms / 35 Mbps / 120fps.
+        let active = abr.on_network_sample_at(
+            t0,
+            TransportStatsSample {
+                rtt: Duration::from_millis(5),
+                sent_packets_delta: 400,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 512 * 1024,
+                actual_send_kbps: Some(32_000),
+            },
+            false,
+        );
+        assert_eq!(active.target_bitrate_kbps, 35_000);
+
+        // Desktop goes completely idle (`actual_send_kbps == Some(0)`, `0%` loss) while Wi-Fi
+        // power-save / DTIM beacon sleep inflates ping RTT to 180ms across 10 consecutive ticks.
+        let mut t = t0;
+        for _ in 0..10 {
+            t += Duration::from_millis(250);
+            let idle = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(180),
+                    sent_packets_delta: 2,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 16 * 1024,
+                    actual_send_kbps: Some(0),
+                },
+                false,
+            );
+            assert_eq!(
+                idle.target_bitrate_kbps, 35_000,
+                "idle zero-send Wi-Fi power-save RTT inflation must never cascade bitrate down"
+            );
+        }
+
+        // Immediate active resume on clean 6ms LAN must NOT suffer a false extreme-inflation
+        // 0.70x slash from stale idle power-save RTT polluting `ewma_rtt_ms`.
+        t += Duration::from_millis(250);
+        let resumed = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(6),
+                sent_packets_delta: 300,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 512 * 1024,
+                actual_send_kbps: Some(15_000),
+            },
+            false,
+        );
+        assert_eq!(
+            resumed.target_bitrate_kbps, 35_000,
+            "resuming active video at 6ms after idle power-save pings must hold 35 Mbps"
         );
     }
 }

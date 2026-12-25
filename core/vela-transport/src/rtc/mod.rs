@@ -327,6 +327,7 @@ pub struct RtcSenderEngine {
     last_acked_at: Option<Instant>,
     recent_acked_kbps: Option<u32>,
     last_proven_acked_kbps: Option<(Instant, u32)>,
+    observed_wire_congestion: bool,
     last_acked_packet_sent_at: Option<Instant>,
     last_feedback_seq: Option<u32>,
     tx_wire_slab: BytesMut,
@@ -381,6 +382,7 @@ impl RtcSenderEngine {
             last_acked_at: None,
             recent_acked_kbps: None,
             last_proven_acked_kbps: None,
+            observed_wire_congestion: false,
             last_acked_packet_sent_at: None,
             last_feedback_seq: None,
             // Stream-only peers never need a wire slab. Reserve on the first paced datagram.
@@ -626,7 +628,6 @@ impl RtcSenderEngine {
                         .clamp(0.0, u32::MAX as f64) as u32;
                     if burst_kbps > 0 {
                         self.recent_acked_kbps = Some(burst_kbps);
-                        self.last_proven_acked_kbps = Some((now, burst_kbps));
                     }
                 }
             }
@@ -642,9 +643,6 @@ impl RtcSenderEngine {
             .round()
             .clamp(0.0, u32::MAX as f64) as u32;
         self.recent_acked_kbps = (kbps > 0).then_some(kbps);
-        if let Some(live) = self.recent_acked_kbps {
-            self.last_proven_acked_kbps = Some((now, live));
-        }
         self.recent_acked_kbps
     }
 
@@ -794,6 +792,7 @@ impl RtcSenderEngine {
         self.last_acked_at = None;
         self.recent_acked_kbps = None;
         self.last_proven_acked_kbps = None;
+        self.observed_wire_congestion = false;
         self.last_acked_packet_sent_at = None;
         self.last_feedback_seq = None;
         true
@@ -941,6 +940,7 @@ impl RtcSenderEngine {
             self.observed_loss_rate = 0.0;
             self.recent_feedback_loss_rate = 0.0;
             self.last_feedback_at = None;
+            self.observed_wire_congestion = false;
             if let Some(hint) = stream_rate_hint {
                 self.seed_rate(hint.target_bitrate_kbps, hint.target_fps, now);
             } else {
@@ -949,6 +949,7 @@ impl RtcSenderEngine {
                 let action = self.current_abr_action();
                 self.sync_pacer_rate(action.target_bitrate_kbps);
             }
+            self.rate_ctrl.arm_gcc_burst_warmup(now, rtt);
         }
         self.finish_rtc_exit(prev_mode, now);
         next_mode
@@ -962,16 +963,40 @@ impl RtcSenderEngine {
             && next_mode == VideoTransportMode::StreamPerFrame
         {
             self.preparation_epoch = self.preparation_epoch.wrapping_add(1);
-            let proven_acked = self.effective_acked_kbps(now);
+            // Export a bottleneck ceiling into `StreamPerFrame` ONLY when genuine wire congestion
+            // was observed during the `VelaRtc` stint — zero-loss static/app-limited desktop
+            // traffic must NEVER pollute `StreamPerFrame`'s 120s bottleneck ceiling. Prefer the
+            // non-app-limited `last_proven_acked_kbps` so trailing static desktop ticks cannot
+            // export an idle 250 kbps rate as a fake bottleneck ceiling.
+            let proven_acked = if self.observed_wire_congestion {
+                const PROVEN_ACKED_TTL: Duration = Duration::from_secs(45);
+                self.last_proven_acked_kbps
+                    .filter(|&(ts, _)| now.saturating_duration_since(ts) <= PROVEN_ACKED_TTL)
+                    .map(|(_, kbps)| kbps)
+                    .or_else(|| self.effective_acked_kbps(now))
+            } else {
+                None
+            };
             self.rate_ctrl
                 .on_mode_transition(prev_mode, next_mode, now, proven_acked);
+            self.rate_ctrl.clear_gcc_history_on_exit(now);
             self.pacer.reset_on_roam(now);
             self.nack_ring.clear();
             self.pli_pending_gop = None;
             self.observed_loss_rate = 0.0;
             self.recent_feedback_loss_rate = 0.0;
             self.last_feedback_at = None;
+            self.send_samples.clear();
+            self.send_window_bytes = 0;
+            self.sent_packet_sizes.clear();
+            self.acked_seq_tracker.clear();
+            self.acked_samples.clear();
+            self.acked_window_bytes = 0;
+            self.acked_first_at = None;
+            self.last_acked_at = None;
+            self.recent_acked_kbps = None;
             self.last_proven_acked_kbps = None;
+            self.observed_wire_congestion = false;
             self.last_acked_packet_sent_at = None;
             self.last_feedback_seq = None;
         }
@@ -1242,11 +1267,14 @@ impl RtcSenderEngine {
             }
         }
 
-        let _live_acked_kbps = self.update_acked_receive_kbps(feedback, now, rtt);
+        let live_acked_kbps = self.update_acked_receive_kbps(feedback, now, rtt);
         let send_kbps = self
             .last_acked_packet_sent_at
             .and_then(|ts| self.wire_send_kbps_at(ts))
             .unwrap_or_else(|| self.current_send_kbps(now));
+        let target_before = self.current_abr_action().target_bitrate_kbps;
+        let pacer_delay_ms = self.pacer.queued_normal_delay_ms();
+        self.rate_ctrl.set_gcc_pacer_queue_delay_ms(pacer_delay_ms);
         let effective_acked_kbps = self.effective_acked_kbps(now);
         let fec_ratio = self.estimated_fec_overhead_ratio();
         let action = self.rate_ctrl.on_rtc_feedback_with_send_epoch(
@@ -1259,6 +1287,21 @@ impl RtcSenderEngine {
             fec_ratio,
             self.observed_loss_rate,
         );
+        let instant_wire_congested = sample_loss > 0.005
+            || self.rate_ctrl.gcc().bandwidth_usage() == BandwidthUsage::Overusing;
+        let wire_congested =
+            instant_wire_congested || self.rate_ctrl.gcc().had_recent_real_congestion(now);
+        if wire_congested {
+            self.observed_wire_congestion = true;
+        }
+        let static_zero_loss_app_limited = !instant_wire_congested
+            && pacer_delay_ms == 0
+            && u64::from(send_kbps) * 100 < u64::from(target_before) * 45;
+        if let Some(live) = live_acked_kbps
+            && !static_zero_loss_app_limited
+        {
+            self.last_proven_acked_kbps = Some((now, live));
+        }
         let allow_moderate_loss_cap = rtt < router::ROUTER_WAN_RTT_TRIGGER
             || self.rate_ctrl.gcc().is_recently_backed_off(now);
         let unconstrained_wan_burst_headroom = action.target_bitrate_kbps >= 14_000
@@ -1366,6 +1409,7 @@ impl RtcSenderEngine {
         self.last_acked_at = None;
         self.recent_acked_kbps = None;
         self.last_proven_acked_kbps = None;
+        self.observed_wire_congestion = false;
         self.last_acked_packet_sent_at = None;
         self.last_feedback_seq = None;
     }
@@ -2715,6 +2759,261 @@ mod tests {
         assert!(
             expired.is_unique(),
             "expiry must release the actual backing buffer"
+        );
+    }
+
+    #[test]
+    fn zero_loss_static_rtc_exit_never_pollutes_stream_ceiling_and_clears_windows() {
+        use vela_protocol::{
+            RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_PROTOCOL_VERSION, TwccArrivalSample,
+        };
+        let t0 = Instant::now();
+        let mut sender =
+            RtcSenderEngine::new(20_000, 50_000, 60, RtcRoutingPolicy::AutoPreferRtcOnWan, t0);
+        sender.set_peer_capabilities(
+            RTC_PROTOCOL_VERSION,
+            RTC_MAX_DATAGRAM_BYTES as u16,
+            RTC_FEC_XOR | RTC_FEC_RS_GF256,
+            true,
+        );
+        assert_eq!(
+            sender.evaluate_mode(t0, Duration::from_millis(30), 0.0, Some(1150)),
+            VideoTransportMode::VelaRtc
+        );
+
+        // Enqueue tiny static desktop frames (~250 kbps) at 0% loss across 400ms with 4 feedbacks
+        // spaced 100ms apart (< idle_gap_reset) so `recent_acked_kbps` is populated.
+        let mut now = t0;
+        for round in 0..4u32 {
+            now += Duration::from_millis(100);
+            let fid = round + 1;
+            let hdr = VideoFrameHeader {
+                gop_id: 1,
+                frame_id: fid,
+                pts_us: u64::from(fid) * 100_000,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                flags: if fid == 1 { VIDEO_FLAG_KEYFRAME } else { 0 },
+            };
+            let _ = sender.enqueue_video_frame(&hdr, &[0xAB; 512], now).unwrap();
+            let mut seqs = Vec::new();
+            while let Some(dg) = sender.poll_next_datagram(now).unwrap() {
+                let (sh, _) = VideoShardHeader::decode_datagram(&dg).unwrap();
+                seqs.push((sh.transport_seq, sh.send_ts_us));
+            }
+            let fb = VideoFeedbackDatagram {
+                flags: 0,
+                feedback_seq: fid,
+                echo_send_ts_us: seqs.last().map_or(0, |s| s.1),
+                hold_time_us: 0,
+                highest_decoded_gop_id: 1,
+                highest_decoded_frame_id: fid,
+                pli_gop_id: 0,
+                loss_rate_q16: 0,
+                twcc_samples: seqs
+                    .iter()
+                    .map(|&(seq, send_ts)| TwccArrivalSample {
+                        transport_seq: seq,
+                        send_ts_us: send_ts,
+                        recv_ts_us: send_ts.wrapping_add(15_000),
+                    })
+                    .collect(),
+                nack_entries: Vec::new(),
+            };
+            let _ = sender.on_feedback(
+                &fb,
+                now + Duration::from_millis(30),
+                Duration::from_millis(30),
+            );
+        }
+        assert!(
+            sender.telemetry().acked_receive_kbps.is_some(),
+            "active feedback should compute recent_acked_kbps"
+        );
+        assert!(
+            !sender.observed_wire_congestion,
+            "zero-loss static traffic must not set observed_wire_congestion"
+        );
+
+        // Exit VelaRtc -> StreamPerFrame: MUST NOT export a fake 4 Mbps bottleneck ceiling,
+        // and MUST clear all sliding windows.
+        let t_exit = now + Duration::from_secs(1);
+        sender.set_routing_policy(RtcRoutingPolicy::ForceStream);
+        assert_eq!(
+            sender.video_transport_mode(),
+            VideoTransportMode::StreamPerFrame
+        );
+        assert!(
+            sender
+                .rate_ctrl()
+                .stream()
+                .measured_ceiling_kbps()
+                .is_none(),
+            "zero-loss static VelaRtc exit must NEVER pollute StreamPerFrame 120s ceiling: {:?}",
+            sender.rate_ctrl().stream().measured_ceiling_kbps()
+        );
+        assert!(sender.recent_acked_kbps.is_none());
+        assert!(sender.acked_samples.is_empty());
+        assert_eq!(sender.acked_window_bytes, 0);
+        assert!(sender.acked_first_at.is_none());
+        assert!(sender.sent_packet_sizes.is_empty());
+
+        // Contrast: when genuine wire congestion occurs in VelaRtc, exit DOES record bottleneck ceiling.
+        sender.set_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+        assert_eq!(
+            sender.evaluate_mode(t_exit, Duration::from_millis(30), 0.0, Some(1150)),
+            VideoTransportMode::VelaRtc
+        );
+        let mut cong_now = t_exit;
+        for round in 0..4u32 {
+            cong_now += Duration::from_millis(100);
+            let fid = 10 + round;
+            let hdr = VideoFrameHeader {
+                gop_id: 2,
+                frame_id: fid,
+                pts_us: u64::from(fid) * 100_000,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                flags: if fid == 10 { VIDEO_FLAG_KEYFRAME } else { 0 },
+            };
+            let _ = sender
+                .enqueue_video_frame(&hdr, &[0xCD; 8_000], cong_now)
+                .unwrap();
+            let mut cong_seqs = Vec::new();
+            let mut tp = cong_now;
+            let drain_deadline = cong_now + Duration::from_millis(90);
+            loop {
+                if let Some(dg) = sender.poll_next_datagram(tp).unwrap() {
+                    let (sh, _) = VideoShardHeader::decode_datagram(&dg).unwrap();
+                    cong_seqs.push((sh.transport_seq, sh.send_ts_us));
+                    tp += Duration::from_millis(1);
+                } else if let Some(next_at) = sender.next_send_deadline()
+                    && next_at <= drain_deadline
+                {
+                    tp = next_at.max(tp + Duration::from_millis(1));
+                } else {
+                    break;
+                }
+            }
+            let cong_fb = VideoFeedbackDatagram {
+                flags: 0,
+                feedback_seq: round + 1,
+                echo_send_ts_us: cong_seqs.last().map_or(0, |s| s.1),
+                hold_time_us: 0,
+                highest_decoded_gop_id: 2,
+                highest_decoded_frame_id: fid,
+                pli_gop_id: 0,
+                loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(0.10),
+                twcc_samples: cong_seqs
+                    .iter()
+                    .take(48)
+                    .map(|&(seq, send_ts)| TwccArrivalSample {
+                        transport_seq: seq,
+                        send_ts_us: send_ts,
+                        recv_ts_us: send_ts.wrapping_add(20_000),
+                    })
+                    .collect(),
+                nack_entries: Vec::new(),
+            };
+            let _ = sender.on_feedback(
+                &cong_fb,
+                cong_now + Duration::from_millis(30),
+                Duration::from_millis(30),
+            );
+        }
+        assert!(sender.observed_wire_congestion);
+        let proven_after_congestion = sender.last_proven_acked_kbps.map(|(_, k)| k);
+        assert!(
+            proven_after_congestion.is_some(),
+            "active congestion window must populate last_proven_acked_kbps"
+        );
+        // Drain any remaining paced shards from the congestion burst before desktop goes static.
+        let mut flush_tp = cong_now + Duration::from_millis(100);
+        while let Some(next_at) = sender.next_send_deadline() {
+            flush_tp = flush_tp.max(next_at);
+            while sender.poll_next_datagram(flush_tp).unwrap().is_some() {}
+            flush_tp += Duration::from_millis(2);
+        }
+        assert_eq!(sender.pacer_queue_delay_ms(), 0);
+        // Subsequent zero-loss static desktop frames within 10s of real congestion MUST NOT
+        // overwrite `last_proven_acked_kbps` with an idle rate!
+        let mut idle_now = flush_tp + Duration::from_secs(1);
+        for round in 0..4u32 {
+            idle_now += Duration::from_millis(100);
+            let fid = 30 + round;
+            let hdr = VideoFrameHeader {
+                gop_id: 3,
+                frame_id: fid,
+                pts_us: u64::from(fid) * 100_000,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                flags: if fid == 30 { VIDEO_FLAG_KEYFRAME } else { 0 },
+            };
+            let _ = sender
+                .enqueue_video_frame(&hdr, &[0x11; 256], idle_now)
+                .unwrap();
+            let mut idle_seqs = Vec::new();
+            let mut idle_tp = idle_now;
+            let idle_drain_deadline = idle_now + Duration::from_millis(20);
+            loop {
+                if let Some(dg) = sender.poll_next_datagram(idle_tp).unwrap() {
+                    let (sh, _) = VideoShardHeader::decode_datagram(&dg).unwrap();
+                    idle_seqs.push((sh.transport_seq, sh.send_ts_us));
+                    idle_tp += Duration::from_millis(1);
+                } else if let Some(next_at) = sender.next_send_deadline()
+                    && next_at <= idle_drain_deadline
+                {
+                    idle_tp = next_at.max(idle_tp + Duration::from_millis(1));
+                } else {
+                    break;
+                }
+            }
+            assert_eq!(sender.pacer_queue_delay_ms(), 0);
+            let idle_fb = VideoFeedbackDatagram {
+                flags: 0,
+                feedback_seq: 10 + round,
+                echo_send_ts_us: idle_seqs.last().map_or(0, |s| s.1),
+                hold_time_us: 0,
+                highest_decoded_gop_id: 3,
+                highest_decoded_frame_id: fid,
+                pli_gop_id: 0,
+                loss_rate_q16: 0,
+                twcc_samples: idle_seqs
+                    .iter()
+                    .map(|&(seq, send_ts)| TwccArrivalSample {
+                        transport_seq: seq,
+                        send_ts_us: send_ts,
+                        recv_ts_us: send_ts.wrapping_add(15_000),
+                    })
+                    .collect(),
+                nack_entries: Vec::new(),
+            };
+            let _ = sender.on_feedback(
+                &idle_fb,
+                idle_now + Duration::from_millis(30),
+                Duration::from_millis(30),
+            );
+        }
+        assert_eq!(
+            sender.last_proven_acked_kbps.map(|(_, k)| k),
+            proven_after_congestion,
+            "zero-loss static traffic within 10s of prior congestion must not overwrite last_proven_acked_kbps (usage={:?}, pacer_delay_ms={}, target={}, send_kbps={})",
+            sender.gcc().bandwidth_usage(),
+            sender.pacer_queue_delay_ms(),
+            sender.current_abr_action().target_bitrate_kbps,
+            sender.current_send_kbps(idle_now + Duration::from_millis(30)),
+        );
+        sender.set_routing_policy(RtcRoutingPolicy::ForceStream);
+        assert!(
+            sender
+                .rate_ctrl()
+                .stream()
+                .measured_ceiling_kbps()
+                .is_some(),
+            "genuine congested VelaRtc exit must export proven bottleneck ceiling"
         );
     }
 }

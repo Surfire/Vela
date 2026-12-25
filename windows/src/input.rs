@@ -3397,6 +3397,26 @@ fn dispatch_fast_input_with_state_and_geometry(
             let _ = vela_protocol::GamepadState::from_fast_packet(pkt);
             None
         }
+        FastInputOp::PointerButton => pkt.decode_pointer_button().and_then(|ev| {
+            dispatch_input_event_with_state_and_geometry(
+                &ev,
+                monitor_bounds,
+                virtual_cursor,
+                relative_acc,
+                geometry,
+                logical_delta_mode,
+            )
+        }),
+        FastInputOp::Key => pkt.decode_key().and_then(|ev| {
+            dispatch_input_event_with_state_and_geometry(
+                &ev,
+                monitor_bounds,
+                virtual_cursor,
+                relative_acc,
+                geometry,
+                logical_delta_mode,
+            )
+        }),
     }
 }
 

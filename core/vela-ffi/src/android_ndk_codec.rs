@@ -15,7 +15,7 @@
 //! - Resets `consecutive_faults = 0` ONLY after the drain thread produces a real decoded output buffer.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,26 @@ use crate::CallbackBarrier;
 /// never exceed the codec's default input buffer capacity and trigger keyframe loops.
 pub(crate) const MIN_NDK_MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum pending encoded frames buffered in the native feeder queue before evicting stale/disposable frames.
-pub(crate) const MAX_FEEDER_QUEUE_FRAMES: usize = 8;
+/// Maximum pending encoded frames buffered in the native feeder queue in passive viewing mode.
+pub(crate) const MAX_FEEDER_QUEUE_FRAMES: usize = 3;
+/// Tighter feeder queue cap in ultra-low-latency / active interactive input mode.
+pub(crate) const MAX_FEEDER_QUEUE_FRAMES_INTERACTIVE: usize = 2;
+
+/// Returns the active feeder queue frame cap: `2` in ultra-low-latency or recent interactive
+/// input mode (`< 5s`), and `3` in passive viewing mode.
+pub(crate) fn effective_feeder_queue_limit(
+    ultra_low_latency: bool,
+    now_ns: i64,
+    last_user_input_ns: i64,
+) -> usize {
+    let interactive_recent = last_user_input_ns > 0
+        && now_ns.saturating_sub(last_user_input_ns) < PLAYOUT_INTERACTIVE_INPUT_WINDOW_NS;
+    if ultra_low_latency || interactive_recent {
+        MAX_FEEDER_QUEUE_FRAMES_INTERACTIVE
+    } else {
+        MAX_FEEDER_QUEUE_FRAMES
+    }
+}
 
 /// Android `MediaFormat` / `AMediaFormat` color-range constants.
 pub(crate) const COLOR_RANGE_AUTO: i32 = 0;
@@ -198,17 +216,21 @@ impl NdkFormatSpec {
 
 /// Zero-allocation adaptive playout jitter smoother for `AMediaCodec_releaseOutputBufferAtTime`.
 ///
-/// - Clean LAN / USB (`peak_jitter < 4ms`): returns `None` so frames render immediately with
-///   `0.0ms` added latency.
-/// - Jittery cellular / high-speed rail WAN (`peak_jitter >= 4ms`): schedules bunched burst
-///   arrivals smoothly across VSync slots (`<= 65ms` playout delay, `<= 80ms` schedule lookahead,
-///   `>= 0.85 * frame_interval` spacing) so 4 frames arriving within 2ms after a 50ms air-interface
-///   stall do not collapse into 1 rendered frame.
-pub(crate) const PLAYOUT_JITTER_ACTIVATION_NS: i64 = 4_000_000;
-pub(crate) const PLAYOUT_MAX_DELAY_NS: i64 = 65_000_000;
+/// - Interactive / ultra-low-latency mode (`ultra_low_latency || (now - last_input < 5s && peak_jitter < 20ms)`):
+///   returns `None` so frames render immediately with `0.0ms` added latency via
+///   `AMediaCodec_releaseOutputBuffer(..., true)`.
+/// - Passive viewing mode: clean low-jitter paths (`peak_jitter < 22ms`) render immediately with
+///   `0.0ms` added latency; severe cellular burst stalls (`peak_jitter >= 22ms`) smooth bunched
+///   burst arrivals across VSync slots (`<= 24ms` playout delay, `<= 80ms` schedule lookahead,
+///   `0.85` fast decay, `>= 0.85 * frame_interval` spacing).
+pub(crate) const PLAYOUT_JITTER_ACTIVATION_NS: i64 = 22_000_000;
+pub(crate) const PLAYOUT_MAX_DELAY_NS: i64 = 24_000_000;
+pub(crate) const PLAYOUT_PEAK_JITTER_TRACK_CAP_NS: f64 = 65_000_000.0;
 pub(crate) const PLAYOUT_MAX_SCHEDULE_AHEAD_NS: i64 = 80_000_000;
 pub(crate) const PLAYOUT_IDLE_RESET_GAP_NS: i64 = 250_000_000;
-pub(crate) const PLAYOUT_JITTER_DECAY: f64 = 0.96;
+pub(crate) const PLAYOUT_JITTER_DECAY: f64 = 0.85;
+pub(crate) const PLAYOUT_INTERACTIVE_INPUT_WINDOW_NS: i64 = 5_000_000_000;
+pub(crate) const PLAYOUT_INTERACTIVE_MAX_JITTER_NS: f64 = 20_000_000.0;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AdaptivePlayoutPacer {
@@ -232,12 +254,30 @@ impl AdaptivePlayoutPacer {
         self.peak_jitter_ns / 1_000_000.0
     }
 
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn compute_render_timestamp_ns(
         &mut self,
         now_ns: i64,
         pts_us: i64,
         target_frame_interval_ns: i64,
+    ) -> Option<i64> {
+        self.compute_render_timestamp_ns_with_mode(
+            now_ns,
+            pts_us,
+            target_frame_interval_ns,
+            false,
+            0,
+        )
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn compute_render_timestamp_ns_with_mode(
+        &mut self,
+        now_ns: i64,
+        pts_us: i64,
+        target_frame_interval_ns: i64,
+        ultra_low_latency: bool,
+        last_user_input_ns: i64,
     ) -> Option<i64> {
         let dt_pts_ns = if self.has_last {
             pts_us
@@ -269,11 +309,21 @@ impl AdaptivePlayoutPacer {
         let excess_ns = (dt_arrival_ns - dt_pts_ns).max(0);
         self.peak_jitter_ns = (excess_ns as f64)
             .max(self.peak_jitter_ns * PLAYOUT_JITTER_DECAY)
-            .min(PLAYOUT_MAX_DELAY_NS as f64);
+            .min(PLAYOUT_PEAK_JITTER_TRACK_CAP_NS);
         self.last_arrival_ns = now_ns;
         self.last_pts_us = pts_us;
 
-        // Zero-tax LAN/USB invariant: clean low-jitter paths render immediately with 0.0ms tax.
+        // Ultra-low-latency & active interactive input bypass: 0.0ms immediate presentation.
+        let interactive_recent = last_user_input_ns > 0
+            && now_ns.saturating_sub(last_user_input_ns) < PLAYOUT_INTERACTIVE_INPUT_WINDOW_NS;
+        if ultra_low_latency
+            || (interactive_recent && self.peak_jitter_ns < PLAYOUT_INTERACTIVE_MAX_JITTER_NS)
+        {
+            self.last_scheduled_render_ns = now_ns;
+            return None;
+        }
+
+        // Passive viewing zero-tax invariant: clean paths (< 22ms peak jitter) render immediately.
         if self.peak_jitter_ns < PLAYOUT_JITTER_ACTIVATION_NS as f64 {
             self.last_scheduled_render_ns = now_ns;
             return None;
@@ -320,13 +370,22 @@ pub(crate) fn compute_max_input_size(width: u16, height: u16) -> i32 {
 pub(crate) struct NdkTelemetry {
     output: Mutex<OutputState>,
     pub fallback_triggered: AtomicBool,
+    pub ndk_decoder_active: AtomicBool,
+    pub ultra_low_latency: AtomicBool,
+    pub last_user_input_ns: AtomicI64,
+    pub feeder_queue_depth: AtomicU8,
+    pub playout_delay_ms_x10: AtomicU16,
 }
 
 const MAX_IN_FLIGHT: usize = 32;
+const MAX_DECODE_US_SAMPLES: usize = 32;
+const FPS_WINDOW_NS: i64 = 1_000_000_000;
 
 struct OutputState {
-    in_flight: VecDeque<(VideoFrameHeader, i64)>,
+    in_flight: VecDeque<(VideoFrameHeader, i64, i64)>,
     gop_start_ns: i64,
+    decode_us_samples: VecDeque<u16>,
+    render_timestamps_ns: VecDeque<i64>,
     rendered: NdkTelemetrySnapshot,
 }
 
@@ -335,6 +394,8 @@ impl Default for OutputState {
         Self {
             in_flight: VecDeque::with_capacity(MAX_IN_FLIGHT),
             gop_start_ns: 0,
+            decode_us_samples: VecDeque::with_capacity(MAX_DECODE_US_SAMPLES),
+            render_timestamps_ns: VecDeque::with_capacity(144),
             rendered: NdkTelemetrySnapshot::default(),
         }
     }
@@ -351,6 +412,12 @@ pub(crate) struct NdkTelemetrySnapshot {
     pub fallback_triggered: bool,
     /// CLOCK_MONOTONIC when the keyframe this output depends on entered the feeder queue.
     pub gop_start_ns: i64,
+    pub ndk_decoder_active: bool,
+    pub ultra_low_latency_active: bool,
+    pub feeder_queue_depth: u8,
+    pub playout_delay_ms_x10: u16,
+    pub decode_time_us_p95: u16,
+    pub rendered_fps: u8,
 }
 
 impl NdkTelemetry {
@@ -358,12 +425,51 @@ impl NdkTelemetry {
         self.output.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn set_ultra_low_latency(&self, enabled: bool) {
+        self.ultra_low_latency.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn is_ultra_low_latency(&self) -> bool {
+        self.ultra_low_latency.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn record_user_input_ns(&self, now_ns: i64) {
+        if now_ns > 0 {
+            self.last_user_input_ns.store(now_ns, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn last_user_input_ns(&self) -> i64 {
+        self.last_user_input_ns.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_decoder_active(&self, active: bool) {
+        self.ndk_decoder_active.store(active, Ordering::Release);
+        if !active {
+            self.feeder_queue_depth.store(0, Ordering::Relaxed);
+            self.playout_delay_ms_x10.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn set_feeder_queue_depth(&self, depth: usize) {
+        self.feeder_queue_depth
+            .store(depth.min(usize::from(u8::MAX)) as u8, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_playout_delay_ms_x10(&self, ms_x10: u16) {
+        self.playout_delay_ms_x10.store(ms_x10, Ordering::Relaxed);
+    }
+
     pub(crate) fn reset_for_attach(&self) {
         let mut state = self.output();
         state.in_flight.clear();
         state.gop_start_ns = 0;
+        state.decode_us_samples.clear();
+        state.render_timestamps_ns.clear();
         state.rendered = NdkTelemetrySnapshot::default();
         self.fallback_triggered.store(false, Ordering::Release);
+        self.feeder_queue_depth.store(0, Ordering::Relaxed);
+        self.playout_delay_ms_x10.store(0, Ordering::Relaxed);
     }
 
     /// Register BEFORE queueInputBuffer: the drain thread may beat its return.
@@ -374,7 +480,7 @@ impl NdkTelemetry {
         while state
             .in_flight
             .iter()
-            .any(|(h, _)| h.pts_us == header.pts_us)
+            .any(|(h, _, _)| h.pts_us == header.pts_us)
         {
             header.pts_us = header.pts_us.wrapping_add(1);
         }
@@ -385,21 +491,57 @@ impl NdkTelemetry {
             state.gop_start_ns = received_ns;
         }
         let gop_start_ns = state.gop_start_ns;
-        state.in_flight.push_back((header, gop_start_ns));
+        state
+            .in_flight
+            .push_back((header, gop_start_ns, received_ns));
         header.pts_us
     }
 
     /// Only a successful release for this exact PTS can publish frame identity.
+    #[allow(dead_code)]
     fn record_output_rendered(&self, pts_us: i64) -> bool {
+        self.record_output_rendered_at(pts_us, 0)
+    }
+
+    fn record_output_rendered_at(&self, pts_us: i64, render_ns: i64) -> bool {
         let mut state = self.output();
         let Some(index) = state
             .in_flight
             .iter()
-            .position(|(h, _)| h.pts_us == pts_us as u64)
+            .position(|(h, _, _)| h.pts_us == pts_us as u64)
         else {
             return false;
         };
-        let (header, gop_start_ns) = state.in_flight.remove(index).unwrap();
+        let (header, gop_start_ns, enqueue_ns) = state.in_flight.remove(index).unwrap();
+        if render_ns > 0 && enqueue_ns > 0 && render_ns >= enqueue_ns {
+            let decode_us = ((render_ns - enqueue_ns) / 1_000).min(i64::from(u16::MAX)) as u16;
+            if state.decode_us_samples.len() >= MAX_DECODE_US_SAMPLES {
+                state.decode_us_samples.pop_front();
+            }
+            state.decode_us_samples.push_back(decode_us);
+        }
+        if render_ns > 0 {
+            state.render_timestamps_ns.push_back(render_ns);
+            while let Some(&oldest) = state.render_timestamps_ns.front() {
+                if render_ns.saturating_sub(oldest) > FPS_WINDOW_NS {
+                    state.render_timestamps_ns.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+        let decode_time_us_p95 = if state.decode_us_samples.is_empty() {
+            0
+        } else {
+            let mut sorted: Vec<u16> = state.decode_us_samples.iter().copied().collect();
+            sorted.sort_unstable();
+            let p95_idx = ((sorted.len() * 95).div_ceil(100))
+                .saturating_sub(1)
+                .min(sorted.len() - 1);
+            sorted[p95_idx]
+        };
+        let rendered_fps = state.render_timestamps_ns.len().min(usize::from(u8::MAX)) as u8;
+
         let first = !state.rendered.first_frame_rendered;
         state.rendered = NdkTelemetrySnapshot {
             decoded_frames: state.rendered.decoded_frames + 1,
@@ -410,14 +552,53 @@ impl NdkTelemetry {
             active_height: u32::from(header.height),
             gop_start_ns,
             fallback_triggered: false,
+            ndk_decoder_active: self.ndk_decoder_active.load(Ordering::Acquire),
+            ultra_low_latency_active: self.ultra_low_latency.load(Ordering::Acquire),
+            feeder_queue_depth: self.feeder_queue_depth.load(Ordering::Relaxed),
+            playout_delay_ms_x10: self.playout_delay_ms_x10.load(Ordering::Relaxed),
+            decode_time_us_p95,
+            rendered_fps,
         };
         first
     }
 
     pub(crate) fn snapshot(&self) -> NdkTelemetrySnapshot {
+        let base = self.output().rendered;
         NdkTelemetrySnapshot {
             fallback_triggered: self.fallback_triggered.load(Ordering::Acquire),
-            ..self.output().rendered
+            ndk_decoder_active: self.ndk_decoder_active.load(Ordering::Acquire),
+            ultra_low_latency_active: self.ultra_low_latency.load(Ordering::Acquire),
+            feeder_queue_depth: self.feeder_queue_depth.load(Ordering::Relaxed),
+            playout_delay_ms_x10: self.playout_delay_ms_x10.load(Ordering::Relaxed),
+            ..base
+        }
+    }
+
+    /// Snapshot variant using live monotonic `now_ns` so `rendered_fps` decays cleanly to `0`
+    /// when the desktop is static and no new output buffers have rendered in the last second.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn snapshot_at(&self, now_ns: i64) -> NdkTelemetrySnapshot {
+        let mut state = self.output();
+        if now_ns > 0 {
+            while let Some(&oldest) = state.render_timestamps_ns.front() {
+                if now_ns.saturating_sub(oldest) > FPS_WINDOW_NS {
+                    state.render_timestamps_ns.pop_front();
+                } else {
+                    break;
+                }
+            }
+            state.rendered.rendered_fps =
+                state.render_timestamps_ns.len().min(usize::from(u8::MAX)) as u8;
+        }
+        let base = state.rendered;
+        drop(state);
+        NdkTelemetrySnapshot {
+            fallback_triggered: self.fallback_triggered.load(Ordering::Acquire),
+            ndk_decoder_active: self.ndk_decoder_active.load(Ordering::Acquire),
+            ultra_low_latency_active: self.ultra_low_latency.load(Ordering::Acquire),
+            feeder_queue_depth: self.feeder_queue_depth.load(Ordering::Relaxed),
+            playout_delay_ms_x10: self.playout_delay_ms_x10.load(Ordering::Relaxed),
+            ..base
         }
     }
 }
@@ -531,12 +712,24 @@ impl FeederQueue {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn push_frame(
         &mut self,
         header: VideoFrameHeader,
         payload: Bytes,
         received_ns: i64,
     ) -> QueuePushOutcome {
+        self.push_frame_with_limit(header, payload, received_ns, MAX_FEEDER_QUEUE_FRAMES)
+    }
+
+    pub(crate) fn push_frame_with_limit(
+        &mut self,
+        header: VideoFrameHeader,
+        payload: Bytes,
+        received_ns: i64,
+        max_frames: usize,
+    ) -> QueuePushOutcome {
+        let limit = max_frames.clamp(1, MAX_FEEDER_QUEUE_FRAMES);
         if self.closed {
             return QueuePushOutcome::Closed;
         }
@@ -544,14 +737,14 @@ impl FeederQueue {
             // Latest-IDR semantics: flush obsolete older-GOP / stale backlog so fresh IDR renders immediately.
             self.frames
                 .retain(|(h, _, _)| h.gop_id == header.gop_id && h.frame_id > header.frame_id);
-            while self.frames.len() >= MAX_FEEDER_QUEUE_FRAMES {
+            while self.frames.len() >= limit {
                 self.frames.pop_back();
             }
             self.frames.push_front((header, payload, received_ns));
             return QueuePushOutcome::Enqueued;
         }
 
-        if self.frames.len() >= MAX_FEEDER_QUEUE_FRAMES {
+        if self.frames.len() >= limit {
             if header.is_disposable() {
                 self.record_skipped_disposable(header.gop_id, header.frame_id);
                 return QueuePushOutcome::DroppedDisposable;
@@ -608,7 +801,6 @@ impl FeederQueue {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.frames.len()
     }
@@ -899,7 +1091,7 @@ mod imp {
     }
 
     #[cfg(target_os = "android")]
-    fn now_monotonic_ns() -> i64 {
+    pub(crate) fn now_monotonic_ns() -> i64 {
         let mut ts = Timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -915,7 +1107,7 @@ mod imp {
     }
 
     #[cfg(not(target_os = "android"))]
-    fn now_monotonic_ns() -> i64 {
+    pub(crate) fn now_monotonic_ns() -> i64 {
         static EPOCH: OnceLock<Instant> = OnceLock::new();
         EPOCH
             .get_or_init(Instant::now)
@@ -1180,9 +1372,10 @@ mod imp {
             }
 
             let spec = NdkFormatSpec::from_key(cfg);
-            let configured = self.try_configure(codec, mime.as_ptr(), spec, true, true)
-                || self.try_configure(codec, mime.as_ptr(), spec, true, false)
-                || self.try_configure(codec, mime.as_ptr(), spec, false, false);
+            let configured = self.try_configure(codec, mime.as_ptr(), spec, true, true, true)
+                || self.try_configure(codec, mime.as_ptr(), spec, true, false, true)
+                || self.try_configure(codec, mime.as_ptr(), spec, false, false, true)
+                || self.try_configure(codec, mime.as_ptr(), spec, false, false, false);
 
             if !configured {
                 unsafe {
@@ -1236,21 +1429,27 @@ mod imp {
                                 continue;
                             }
                             let now_ns = now_monotonic_ns();
-                            let scheduled_ns = playout_pacer.compute_render_timestamp_ns(
+                            let ultra_low = drain_telemetry.is_ultra_low_latency();
+                            let last_input_ns = drain_telemetry.last_user_input_ns();
+                            let scheduled_ns = playout_pacer.compute_render_timestamp_ns_with_mode(
                                 now_ns,
                                 info.presentation_time_us,
                                 target_frame_interval_ns,
+                                ultra_low,
+                                last_input_ns,
                             );
                             let release_status = unsafe {
-                                if let Some(release_at) = syms.codec_release_output_buffer_at_time {
-                                    // Clean LAN/USB (`None`): present immediately at `now_ns` (0.0ms tax).
-                                    // Cellular bursts (`Some(ts)`): smooth across VSync slots (<= 65ms).
-                                    release_at(
-                                        codec_ptr,
-                                        idx as usize,
-                                        scheduled_ns.unwrap_or(now_ns),
-                                    )
+                                if let Some(ts) = scheduled_ns
+                                    && let Some(release_at) =
+                                        syms.codec_release_output_buffer_at_time
+                                {
+                                    let delay_x10 = ((ts.saturating_sub(now_ns)) / 100_000)
+                                        .clamp(0, i64::from(u16::MAX))
+                                        as u16;
+                                    drain_telemetry.set_playout_delay_ms_x10(delay_x10);
+                                    release_at(codec_ptr, idx as usize, ts)
                                 } else {
+                                    drain_telemetry.set_playout_delay_ms_x10(0);
                                     (syms.codec_release_output_buffer)(
                                         codec_ptr,
                                         idx as usize,
@@ -1261,7 +1460,7 @@ mod imp {
                             if release_status == AMEDIA_OK {
                                 produced_flag.store(true, Ordering::Release);
                                 let was_first = drain_telemetry
-                                    .record_output_rendered(info.presentation_time_us);
+                                    .record_output_rendered_at(info.presentation_time_us, now_ns);
                                 if was_first {
                                     let snap = drain_telemetry.snapshot();
                                     on_first_frame(snap.active_width, snap.active_height);
@@ -1309,6 +1508,7 @@ mod imp {
             spec: NdkFormatSpec,
             include_operating_rate: bool,
             include_profile: bool,
+            include_vendor_ll: bool,
         ) -> bool {
             let fmt = unsafe { (self.syms.format_new)() };
             if fmt.is_null() {
@@ -1320,18 +1520,33 @@ mod imp {
                 (self.syms.format_set_int32)(fmt, c"height".as_ptr(), spec.height);
                 (self.syms.format_set_int32)(fmt, c"max-input-size".as_ptr(), spec.max_input_size);
                 (self.syms.format_set_int32)(fmt, c"low-latency".as_ptr(), 1);
-                // Qualcomm OMX / MediaTek vendor low-latency keys required on Android 12/HarmonyOS
-                // where OMX.qcom ignores standard Codec2 "low-latency" and buffers 3-5 frames.
-                (self.syms.format_set_int32)(
-                    fmt,
-                    c"vendor.qti-ext-dec-low-latency.enable".as_ptr(),
-                    1,
-                );
-                (self.syms.format_set_int32)(
-                    fmt,
-                    c"vendor.rtc-ext-dec-low-latency.enable".as_ptr(),
-                    1,
-                );
+                if include_vendor_ll {
+                    // Qualcomm OMX / MediaTek / Exynos / HiSilicon vendor low-latency keys required
+                    // where vendor HALs ignore standard Codec2 "low-latency" and buffer 3-5 frames.
+                    (self.syms.format_set_int32)(
+                        fmt,
+                        c"vendor.qti-ext-dec-low-latency.enable".as_ptr(),
+                        1,
+                    );
+                    (self.syms.format_set_int32)(
+                        fmt,
+                        c"vendor.rtc-ext-dec-low-latency.enable".as_ptr(),
+                        1,
+                    );
+                    (self.syms.format_set_int32)(
+                        fmt,
+                        c"vendor.mtk-ext-dec-low-latency.enable".as_ptr(),
+                        1,
+                    );
+                    (self.syms.format_set_int32)(fmt, c"vdec-lowlatency".as_ptr(), 1);
+                    (self.syms.format_set_int32)(fmt, c"vendor.sec-dec-output.delay".as_ptr(), 0);
+                    (self.syms.format_set_int32)(
+                        fmt,
+                        c"vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req"
+                            .as_ptr(),
+                        1,
+                    );
+                }
                 (self.syms.format_set_int32)(fmt, c"frame-rate".as_ptr(), spec.frame_rate);
                 if include_operating_rate {
                     (self.syms.format_set_int32)(
@@ -1631,6 +1846,7 @@ mod imp {
                                     break (None, guard.config());
                                 }
                                 if let Some(next) = guard.pop_next() {
+                                    worker.telemetry.set_feeder_queue_depth(guard.len());
                                     break (Some(next), guard.config());
                                 }
                                 guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -1657,6 +1873,7 @@ mod imp {
                 return None;
             };
 
+            telemetry.set_decoder_active(true);
             Some(Self {
                 queue,
                 telemetry,
@@ -1691,14 +1908,16 @@ mod imp {
                 return SubmitOutcome::DroppedAwaitingKeyframe;
             }
 
-            let received_ns = if header.is_keyframe() {
-                now_monotonic_ns()
-            } else {
-                0
-            };
+            let received_ns = now_monotonic_ns();
+            let queue_limit = super::effective_feeder_queue_limit(
+                self.telemetry.is_ultra_low_latency(),
+                received_ns,
+                self.telemetry.last_user_input_ns(),
+            );
             let (lock, cvar) = &*self.queue;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let res = q.push_frame(header, payload, received_ns);
+            let res = q.push_frame_with_limit(header, payload, received_ns, queue_limit);
+            self.telemetry.set_feeder_queue_depth(q.len());
             match res {
                 QueuePushOutcome::Enqueued => {
                     cvar.notify_one();
@@ -1758,11 +1977,14 @@ mod imp {
 
     impl Drop for NdkVideoDecoder {
         fn drop(&mut self) {
+            self.telemetry.set_decoder_active(false);
             self.shutdown_and_join();
         }
     }
 }
 
+#[cfg(target_os = "android")]
+pub(crate) use imp::now_monotonic_ns;
 #[cfg(target_os = "android")]
 pub use imp::{NdkCallbacks, NdkVideoDecoder};
 
@@ -1907,6 +2129,114 @@ mod tests {
             pacer.compute_render_timestamp_ns(after_idle_ns, after_idle_pts, frame_interval_ns),
             None
         );
+    }
+
+    #[test]
+    fn adaptive_playout_pacer_interactive_and_ultra_low_latency_bypass_and_tight_limits() {
+        let mut pacer = AdaptivePlayoutPacer::default();
+        let frame_interval_ns: i64 = 16_666_667;
+        let mut now_ns: i64 = 10_000_000_000;
+        let mut pts_us: i64 = 1_000_000;
+
+        // Seed baseline frame.
+        assert_eq!(
+            pacer.compute_render_timestamp_ns_with_mode(
+                now_ns,
+                pts_us,
+                frame_interval_ns,
+                false,
+                0
+            ),
+            None
+        );
+
+        // 1. Ultra-low-latency mode MUST bypass smoothing with 0ms even on a 50ms stall!
+        now_ns += frame_interval_ns + 50_000_000;
+        pts_us += 16_667;
+        assert_eq!(
+            pacer.compute_render_timestamp_ns_with_mode(now_ns, pts_us, frame_interval_ns, true, 0),
+            None,
+            "ultra_low_latency must force 0ms immediate releaseOutputBuffer even after 50ms stall"
+        );
+
+        // 2. Active interactive input (< 5s ago) with < 20ms jitter forces 0ms bypass & queue cap = 2.
+        let mut pacer2 = AdaptivePlayoutPacer::default();
+        let t0: i64 = 20_000_000_000;
+        assert_eq!(
+            pacer2.compute_render_timestamp_ns_with_mode(t0, 100_000, frame_interval_ns, false, t0),
+            None
+        );
+        // 15ms jitter (< 20ms) with input 1s ago -> 0ms bypass!
+        assert_eq!(
+            pacer2.compute_render_timestamp_ns_with_mode(
+                t0 + frame_interval_ns + 15_000_000,
+                116_667,
+                frame_interval_ns,
+                false,
+                t0,
+            ),
+            None
+        );
+        assert_eq!(effective_feeder_queue_limit(true, t0, 0), 2);
+        assert_eq!(
+            effective_feeder_queue_limit(false, t0 + 1_000_000_000, t0),
+            2
+        );
+        assert_eq!(
+            effective_feeder_queue_limit(false, t0 + 6_000_000_000, t0),
+            3
+        );
+
+        // 3. Passive mode clamps playout delay <= 24ms and decays quickly at 0.85x per frame.
+        let mut pacer3 = AdaptivePlayoutPacer::default();
+        let p0: i64 = 30_000_000_000;
+        assert_eq!(
+            pacer3.compute_render_timestamp_ns(p0, 200_000, frame_interval_ns),
+            None
+        );
+        // 25ms stall (>= 22ms activation): activates with delay <= 24ms, then decays < 22ms next frame!
+        let arrival1 = p0 + frame_interval_ns + 25_000_000;
+        let ts1 = pacer3
+            .compute_render_timestamp_ns(arrival1, 216_667, frame_interval_ns)
+            .expect("25ms passive stall activates smoothing");
+        assert!(ts1 - arrival1 <= PLAYOUT_MAX_DELAY_NS);
+        // Next normal frame: 25ms * 0.85 = 21.25ms < 22ms -> immediately returns to 0ms!
+        let arrival2 = arrival1 + frame_interval_ns;
+        assert_eq!(
+            pacer3.compute_render_timestamp_ns(arrival2, 233_334, frame_interval_ns),
+            None
+        );
+
+        // 4. NdkTelemetry records decode_time_us_p95, rendered_fps, and latency flags accurately.
+        let tel = NdkTelemetry::default();
+        tel.set_decoder_active(true);
+        tel.set_ultra_low_latency(true);
+        tel.set_feeder_queue_depth(2);
+        tel.set_playout_delay_ms_x10(0);
+        for i in 1..=10u64 {
+            let enq_ns = (i as i64) * 16_000_000;
+            let hdr = VideoFrameHeader {
+                gop_id: 1,
+                frame_id: i as u32,
+                pts_us: i * 16_000,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                flags: if i == 1 { VIDEO_FLAG_KEYFRAME } else { 0 },
+            };
+            let pts = tel.register_input(hdr, enq_ns);
+            let _ = tel.record_output_rendered_at(pts as i64, enq_ns + 4_500_000);
+        }
+        let snap = tel.snapshot();
+        assert!(snap.ndk_decoder_active);
+        assert!(snap.ultra_low_latency_active);
+        assert_eq!(snap.feeder_queue_depth, 2);
+        assert_eq!(snap.playout_delay_ms_x10, 0);
+        assert_eq!(snap.decode_time_us_p95, 4_500);
+        assert_eq!(snap.rendered_fps, 10);
+        // After > 1s with no new frames rendered, snapshot_at() decays rendered_fps cleanly to 0.
+        let static_snap = tel.snapshot_at(2_000_000_000);
+        assert_eq!(static_snap.rendered_fps, 0);
     }
 
     #[test]
