@@ -219,7 +219,7 @@ impl FastInputSender {
 
             if inner.queue.len() < coalescable_limit {
                 inner.queue.push_back(pkt);
-            } else if let Some(last_pd) = inner.queue.iter_mut().rev().find(|q| {
+            } else if let Some(last_pd) = inner.queue.back_mut().filter(|q| {
                 q.op == FastInputOp::PointerDelta as u8
                     && (q.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
                         == (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
@@ -7540,6 +7540,91 @@ mod tests {
         assert_eq!(tracker.resolve(&p5), Some((0.0, -33_000.0)));
         assert_eq!(tracker.last_seq(), None);
         assert_eq!(tracker.resolve(&p6), Some((3.5, 4.5)));
+    }
+
+    #[test]
+    fn fast_input_pointer_delta_overflow_never_coalesces_past_reset_or_button() {
+        // Minimum capacity = FAST_INPUT_RELIABLE_RESERVE + 1, so use + 4 => coalescable_limit = 4.
+        let cap = FAST_INPUT_RELIABLE_RESERVE + 4;
+        let (tx, mut rx) = fast_input_channel(cap);
+        let make_pd = |dx: f32, dy: f32, aux: u16| FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: POINTER_DELTA_FLAG_RAW_RELATIVE,
+            aux,
+            f0: dx,
+            f1: dy,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+
+        // Fill coalescable_limit (= 4) slots so the queue ends with [..., cum(32_000), reset(0x05)].
+        assert!(enqueue_fast_input(&tx, make_pd(10_000.0, 0.0, 1)));
+        assert!(enqueue_fast_input(&tx, make_pd(10_000.0, 0.0, 2)));
+        assert!(enqueue_fast_input(&tx, make_pd(12_000.0, 0.0, 3)));
+        // 4th packet crosses > 32_768.0 -> non-cumulative reset frame at tail of queue.
+        assert!(enqueue_fast_input(&tx, make_pd(1_000.0, 0.0, 4)));
+        // Queue is now at coalescable_limit (4). Next post-reset cumulative delta MUST go into
+        // overflow_pointer_delta rather than skipping backwards past the reset frame to mutate #3!
+        assert!(enqueue_fast_input(&tx, make_pd(10.0, -5.0, 5)));
+        // A second post-reset cumulative delta coalesces into overflow_pointer_delta cleanly.
+        assert!(enqueue_fast_input(&tx, make_pd(2.5, 1.5, 6)));
+
+        let mut drained = Vec::new();
+        while let Some(p) = rx.try_recv() {
+            drained.push(p);
+        }
+        assert_eq!(drained.len(), 5);
+        assert_eq!(drained[2].aux, 3);
+        assert_eq!(
+            drained[2].f2, 32_000.0,
+            "pre-reset PointerDelta must never be overwritten by post-reset delta"
+        );
+        assert_eq!(drained[3].aux, 4);
+        assert_eq!(
+            drained[3].flags, POINTER_DELTA_FLAG_RAW_RELATIVE,
+            "reset frame must stay non-cumulative ahead of post-reset deltas"
+        );
+        assert_eq!(drained[4].aux, 6);
+        assert_eq!(
+            drained[4].flags,
+            POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE
+        );
+        assert_eq!((drained[4].f0, drained[4].f1), (12.5, -3.5));
+        assert_eq!((drained[4].f2, drained[4].f3), (12.5, -3.5));
+
+        let mut tracker = vela_protocol::PointerDeltaCumTracker::new();
+        let mut total_x = 0.0f64;
+        let mut total_y = 0.0f64;
+        for p in &drained {
+            let (dx, dy) = tracker.resolve(p).expect("every packet resolves cleanly");
+            total_x += f64::from(dx);
+            total_y += f64::from(dy);
+        }
+        assert!((total_x - 33_012.5).abs() < 1e-3);
+        assert!((total_y - (-3.5)).abs() < 1e-3);
+
+        // Also verify PointerDelta at saturation never coalesces backwards past a queued PointerButton.
+        let (tx2, mut rx2) = fast_input_channel(FAST_INPUT_RELIABLE_RESERVE + 2);
+        let btn = FastInputPacket::pointer_button(
+            0.5,
+            0.5,
+            vela_protocol::MouseButton::Left,
+            true,
+            false,
+        );
+        assert!(enqueue_fast_input(&tx2, make_pd(4.0, 0.0, 10)));
+        assert!(enqueue_fast_input(&tx2, btn));
+        // Queue is at coalescable_limit (2) with tail = PointerButton; delta must stay AFTER btn.
+        assert!(enqueue_fast_input(&tx2, make_pd(6.0, 0.0, 11)));
+        let p0 = rx2.try_recv().unwrap();
+        let p1 = rx2.try_recv().unwrap();
+        let p2 = rx2.try_recv().unwrap();
+        assert_eq!(p0.aux, 10);
+        assert_eq!(p0.f0, 4.0);
+        assert_eq!(p1, btn);
+        assert_eq!(p2.aux, 11);
+        assert_eq!(p2.f0, 6.0);
     }
 
     #[test]
