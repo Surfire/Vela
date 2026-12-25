@@ -287,6 +287,23 @@ internal class StillFrameGuard {
         return videoGeneration
     }
 
+    /**
+     * Resets video-dimension and GOP/frame ordering baselines when entering a host-driven
+     * secure-desktop still stream (Windows Winlogon lock screen or UAC SecurePrompt), where
+     * `LockGdiPump` may cap resolution (e.g. 1080p on a 4K monitor) and emit independent still
+     * sequence numbers while live desktop video capture is paused.
+     */
+    @Synchronized
+    fun onSecureDesktopStillModeEntered(): Long {
+        hasVideoFrame = false
+        latestVideoGopId = 0
+        latestVideoFrameId = 0
+        activeWidth = 0
+        activeHeight = 0
+        videoGeneration += 1L
+        return videoGeneration
+    }
+
     @Synchronized
     fun isGenerationCurrent(expectedGeneration: Long, activeGuard: StillFrameGuard? = this): Boolean =
         activeGuard === this && expectedGeneration == videoGeneration
@@ -565,15 +582,19 @@ internal data class VideoFallbackAction<S>(
 )
 
 /**
- * Pure JVM-testable gate deciding whether an incoming `StillFrame` PNG should cover `SurfaceView`:
+ * Pure JVM-testable gate deciding whether an incoming `StillFrame` should cover `SurfaceView`:
  * - Kotlin MediaCodec path (`!ndkActive`): allowed (`onVideoFrame` updates `StillFrameGuard`
  *   synchronously per frame).
  * - NDK Zero-GC path (`ndkActive`): ONLY allowed when the remote host is locked (Windows Winlogon
- *   GDI lock-screen fallback). Normal unlocked desktop streaming renders directly on the HWC
- *   `SurfaceView` without 250ms-polled `ImageView` overlays that cause stale-frame and layer flicker.
+ *   lock screen) OR actively capturing a Windows UAC Secure Desktop (`DesktopState::SecurePrompt`
+ *   with `canCaptureSecureDesktop == true`). Normal unlocked desktop streaming renders directly on
+ *   the HWC `SurfaceView` without 250ms-polled `ImageView` overlays.
  */
-internal fun shouldAcceptStillOverlay(ndkActive: Boolean, isRemoteLocked: Boolean): Boolean =
-    !ndkActive || isRemoteLocked
+internal fun shouldAcceptStillOverlay(
+    ndkActive: Boolean,
+    isRemoteLocked: Boolean,
+    isSecurePromptCaptureActive: Boolean = false
+): Boolean = !ndkActive || isRemoteLocked || isSecurePromptCaptureActive
 
 internal class PendingLockedStillFrame(
     val guard: StillFrameGuard,

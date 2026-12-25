@@ -416,4 +416,40 @@ class StillFrameGuardTest {
         buffer.clear()
         org.junit.Assert.assertNull(buffer.takeForGuard(conn2Guard))
     }
+
+    @Test
+    fun uacSecurePromptAcceptsCappedStillInNdkModeAndClearsOnInteractiveVideoResume() {
+        val guard = StillFrameGuard()
+        val buffer = PendingLockedStillBuffer()
+        val pool = StillBitmapPoolTracker<String>(capacity = 3)
+        val uacJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x42)
+
+        // 1. Live unlocked 4K desktop video is running in NDK mode.
+        guard.onVideoFrame(gopId = 12, frameId = 450, width = 3840, height = 2160)
+        assertFalse(shouldAcceptStillOverlay(ndkActive = true, isRemoteLocked = false, isSecurePromptCaptureActive = false))
+
+        // 2. UAC opens on Windows; 1080p-capped StillFrame arrives before DesktopStateV2(SECURE_PROMPT) drains on Main.
+        buffer.stash(guard, gopId = 1, frameId = 1, width = 1920, height = 1080, payload = uacJpeg)
+
+        // 3. DesktopStateV2(SECURE_PROMPT, canCaptureSecureDesktop=true) arrives on Main:
+        //    NDK still overlay is now allowed, guard resets 4K/GOP baseline, and stashed UAC still flushes!
+        assertTrue(shouldAcceptStillOverlay(ndkActive = true, isRemoteLocked = false, isSecurePromptCaptureActive = true))
+        guard.onSecureDesktopStillModeEntered()
+        val flushed = buffer.takeForGuard(guard)
+        assertTrue("Stashed UAC still must flush when SECURE_PROMPT activates", flushed != null)
+        val genSnapshot = guard.snapshotIfAccepted(flushed!!.gopId, flushed.frameId, flushed.width, flushed.height)
+        assertTrue("1080p-capped UAC still must be accepted after 4K desktop video", genSnapshot != null)
+        val slot = pool.selectSlotForDecode { true }
+        val seq = pool.commitDecodedPending(slot.slotIndex, "uac_still_1")
+        assertTrue(pool.tryMarkDisplayed(seq, "uac_still_1"))
+        org.junit.Assert.assertEquals(seq, pool.visibleSeq)
+
+        // 4. UAC closes -> DesktopStateV2(INTERACTIVE) disables NDK still overlay; first 4K HEVC frame hides overlay cleanly.
+        assertFalse(shouldAcceptStillOverlay(ndkActive = true, isRemoteLocked = false, isSecurePromptCaptureActive = false))
+        val resumedGen = guard.onVideoFrame(gopId = 13, frameId = 1, width = 3840, height = 2160)
+        assertFalse(guard.isGenerationCurrent(genSnapshot!!))
+        assertTrue(guard.isGenerationCurrent(resumedGen))
+        assertTrue(pool.tryHide(seq))
+        org.junit.Assert.assertEquals(0L, pool.visibleSeq)
+    }
 }

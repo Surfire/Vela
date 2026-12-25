@@ -329,7 +329,10 @@ class WindowsLockUnlockPolicyTest {
         for (os in listOf("windows", "macos")) {
             val uac = WindowsLockUnlockPolicy.resolveDesktopState(
                 hostOs = os,
-                desktopState = DesktopStateV2Payload(state = DesktopStateKind.SECURE_PROMPT),
+                desktopState = DesktopStateV2Payload(
+                    state = DesktopStateKind.SECURE_PROMPT,
+                    canCaptureSecureDesktop = true
+                ),
                 legacyLocked = false,
                 screenSharingAvailable = true,
                 hostProtocolExtVersion = 2,
@@ -339,10 +342,56 @@ class WindowsLockUnlockPolicyTest {
             assertFalse(uac.isLocked)
             assertFalse(uac.showUnlockBar)
             assertFalse(uac.showWindowsUnlockBar)
+            assertFalse(uac.showAccessDeniedCard)
             assertTrue(uac.showSecurePromptPill)
             assertTrue(uac.keepLiveStream)
             assertEquals(WindowsLockUnlockPolicy.SECURE_PROMPT_PILL_TEXT, uac.statusBannerText)
         }
+
+        // 5b. Windows user-mode secure_prompt (canCaptureSecureDesktop=false): honest non-blocking service hint
+        val winUserModeUac = WindowsLockUnlockPolicy.resolveDesktopState(
+            hostOs = "windows",
+            desktopState = DesktopStateV2Payload(
+                state = DesktopStateKind.SECURE_PROMPT,
+                canCaptureSecureDesktop = false
+            ),
+            legacyLocked = false,
+            screenSharingAvailable = false,
+            hostProtocolExtVersion = 2,
+            hostSupportsDesktopStateV2 = true
+        )
+        assertEquals(LockScreenMode.SECURE_PROMPT, winUserModeUac.mode)
+        assertFalse(winUserModeUac.isLocked)
+        assertFalse(winUserModeUac.showUnlockBar)
+        assertFalse(winUserModeUac.showAccessDeniedCard)
+        assertTrue(winUserModeUac.showSecurePromptPill)
+        assertEquals(
+            WindowsLockUnlockPolicy.WINDOWS_SECURE_PROMPT_SERVICE_REQUIRED_PILL_TEXT,
+            winUserModeUac.statusBannerText
+        )
+
+        // Trailing legacy ScreenLockState (including locked=false) must never clobber authoritative DesktopStateV2
+        assertTrue(
+            WindowsLockUnlockPolicy.shouldIgnoreLegacyScreenLockState(
+                supportsDesktopStateV2 = true,
+                desktopStateV2 = DesktopStateV2Payload(
+                    state = DesktopStateKind.SECURE_PROMPT,
+                    canCaptureSecureDesktop = true
+                )
+            )
+        )
+        assertFalse(
+            WindowsLockUnlockPolicy.shouldIgnoreLegacyScreenLockState(
+                supportsDesktopStateV2 = true,
+                desktopStateV2 = null
+            )
+        )
+        assertFalse(
+            WindowsLockUnlockPolicy.shouldIgnoreLegacyScreenLockState(
+                supportsDesktopStateV2 = false,
+                desktopStateV2 = DesktopStateV2Payload(state = DesktopStateKind.SECURE_PROMPT)
+            )
+        )
 
         // 6. access_denied: OS-specific actionable remediation card
         val macDenied = WindowsLockUnlockPolicy.resolveDesktopState(
