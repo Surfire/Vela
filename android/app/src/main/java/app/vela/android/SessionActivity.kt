@@ -10218,6 +10218,20 @@ class SessionActivity : FragmentActivity() {
                         slot.remoteScale = dc.scale.coerceIn(1, 4)
                         slot.negotiatedColorPrimaries = dc.colorPrimaries
                         slot.negotiatedColorTransfer = dc.colorTransfer
+                        val geometryInvalidated = dc.width > 0 && dc.height > 0 &&
+                            slot.remoteDisplayGeometry.onDisplayChanged(dc.width, dc.height)
+                        if (geometryInvalidated) {
+                            if (isActive) {
+                                syncActiveRemoteDisplayGeometry(slot)
+                            }
+                            if (slot.supportsDisplayGeometryV2) {
+                                slotClient.sendProtocolExtensionCapabilities(
+                                    version = 2,
+                                    supportsDesktopStateV2 = true,
+                                    supportsDisplayGeometryV2 = true
+                                )
+                            }
+                        }
                         if (isActive) {
                             val nextScale = dc.scale.coerceIn(1, 4)
                             videoCursorOverlay?.resetLocalPredictionHold()

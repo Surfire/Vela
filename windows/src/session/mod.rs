@@ -5604,6 +5604,12 @@ async fn handle_session_with_options(
                             active_device_name.clone(),
                             is_actually_virtual,
                         );
+                        platform.refresh_shared_geometry(
+                            desktop_coordinator.epoch(),
+                            active_device_name
+                                .as_deref()
+                                .map(|dev| (dev, current_enc_width, current_enc_height)),
+                        );
                         if is_actually_virtual != was_virtual_before {
                             active_display_id = if is_actually_virtual {
                                 "virtual".to_string()
@@ -5650,6 +5656,11 @@ async fn handle_session_with_options(
                                 current_enc_scale,
                             );
                             session.send_control(&displays_msg).await?;
+                        }
+                        if peer_ext_caps.lock().map(|g| g.2).unwrap_or(false)
+                            && let Some(geom_store) = platform.shared_display_geometry()
+                        {
+                            session.send_control(&geom_store.to_wire_message()).await?;
                         }
 
                         if has_completed_hello && !video_paused {
@@ -5870,6 +5881,13 @@ async fn handle_session_with_options(
                         }
                     }
 
+                    platform.refresh_shared_geometry(
+                        desktop_coordinator.epoch(),
+                        active_device_name
+                            .as_deref()
+                            .map(|dev| (dev, current_enc_width, current_enc_height)),
+                    );
+
                     let effective_color =
                         effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
                     let desktop_is_hdr =
@@ -5905,6 +5923,11 @@ async fn handle_session_with_options(
                         current_enc_scale,
                     );
                     session.send_control(&displays_msg).await?;
+                    if peer_ext_caps.lock().map(|g| g.2).unwrap_or(false)
+                        && let Some(geom_store) = platform.shared_display_geometry()
+                    {
+                        session.send_control(&geom_store.to_wire_message()).await?;
+                    }
 
                     if client_cursor_enabled && !video_paused {
                         restart_cursor_pump(
