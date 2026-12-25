@@ -837,9 +837,13 @@ mod windows_impl {
                         (WasapiLoopbackWaitStrategy::EventDriven { timeout_ms }, Some(ev)) => {
                             let _ = unsafe { WaitForSingleObject(ev.0, timeout_ms) };
                         }
-                        (WasapiLoopbackWaitStrategy::PolledFallback { sleep_ms }, _)
-                        | (_, None) => {
+                        (WasapiLoopbackWaitStrategy::PolledFallback { sleep_ms }, _) => {
                             std::thread::sleep(Duration::from_millis(sleep_ms));
+                        }
+                        (WasapiLoopbackWaitStrategy::EventDriven { .. }, None) => {
+                            std::thread::sleep(Duration::from_millis(
+                                super::WASAPI_POLL_FALLBACK_SLEEP_MS,
+                            ));
                         }
                     }
                     continue;
