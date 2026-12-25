@@ -66,7 +66,9 @@ use crate::windows_mgr::{SavedWindowRect, resolve_strict_display_target};
 use anyhow::Result;
 use base64::Engine as _;
 use bytes::Bytes;
-use input_worker::{SessionInputState, elapsed_ms, spawn_fast_input_task};
+use input_worker::{
+    FastInputTaskHooks, SessionInputState, elapsed_ms, spawn_fast_input_task_with_hooks,
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -892,7 +894,7 @@ impl ClipboardDedup {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum AutoFollowTrigger {
+pub(crate) enum AutoFollowTrigger {
     Immediate,
     AfterInputDelay,
 }
@@ -2319,13 +2321,25 @@ async fn handle_session_with_options(
         })
     };
 
-    let fast_input_task = spawn_fast_input_task(
+    let (auto_follow_tx, mut auto_follow_rx) = mpsc::channel::<AutoFollowTrigger>(16);
+    let (gdi_input_tx, mut gdi_input_rx) = mpsc::channel::<()>(8);
+    let active_display_is_virtual = Arc::new(AtomicBool::new(true));
+    let input_state = Arc::new(tokio::sync::Mutex::new(SessionInputState::new(
+        session_start,
+    )));
+    let fast_input_task = spawn_fast_input_task_with_hooks(
         Arc::clone(&session),
         Arc::clone(&platform),
         session_start,
         Arc::clone(&desktop_coordinator),
         Arc::clone(&last_remote_input_ms),
         host_auth.clone(),
+        FastInputTaskHooks {
+            input_state: Arc::clone(&input_state),
+            auto_follow_tx: Some(auto_follow_tx.clone()),
+            gdi_input_tx: Some(gdi_input_tx),
+            active_display_is_virtual: Arc::clone(&active_display_is_virtual),
+        },
     );
     let file_accept_task = file_transfer::spawn_file_accept_task(
         Arc::clone(&session),
@@ -2335,7 +2349,6 @@ async fn handle_session_with_options(
     let client_mic_task =
         client_mic::spawn_client_mic_task(Arc::clone(&session), Arc::clone(&client_mic));
 
-    let (auto_follow_tx, mut auto_follow_rx) = mpsc::channel::<AutoFollowTrigger>(16);
     let auto_follow_task = {
         let sess_af = Arc::clone(&session);
         let plat_af = Arc::clone(&platform);
@@ -2668,35 +2681,21 @@ async fn handle_session_with_options(
                 );
 
                 if !is_paused {
-                    let (step, base_dims, ladder_downscaled) = {
+                    let step = {
                         let mut guard = ladder_ref.lock().unwrap_or_else(|e| e.into_inner());
-                        let s = guard.on_sample(now, is_congested, bitrate_reduced, can_upscale);
-                        (s, guard.base_dimensions(), guard.is_downscaled())
-                    };
-                    if four_k_guard.base_dimensions() != base_dims {
-                        four_k_guard.reset_base(base_dims.0, base_dims.1);
-                    }
-                    if let Some((new_w, new_h, stepped_down)) = step {
-                        let reason = if stepped_down {
-                            "congestion_resolution"
-                        } else {
-                            "recovery"
-                        };
-                        last_adaptation_reason = reason;
-                        let _ = res_tx.try_send((new_w, new_h, reason));
-                    } else if !ladder_downscaled
-                        && let Some((new_w, new_h, stepped_down)) = four_k_guard.on_sample(
+                        crate::capture::coordinate_resolution_step(
+                            &mut guard,
+                            &mut four_k_guard,
                             now,
                             !has_vdd_abr.load(Ordering::Relaxed),
+                            is_congested,
+                            bitrate_reduced,
+                            can_upscale,
                             action.target_bitrate_kbps,
                             action.target_fps,
                         )
-                    {
-                        let reason = if stepped_down {
-                            "4k_bitrate_downscale"
-                        } else {
-                            "4k_bitrate_restore"
-                        };
+                    };
+                    if let Some((new_w, new_h, reason)) = step {
                         last_adaptation_reason = reason;
                         let _ = res_tx.try_send((new_w, new_h, reason));
                     } else if is_congested {
@@ -2793,7 +2792,6 @@ async fn handle_session_with_options(
     let mut last_lock_app_dismiss: Option<Instant> = None;
     let display_thumb_flight = ThumbnailSingleFlight::new();
     let window_thumb_flight = ThumbnailSingleFlight::new();
-    let mut input_state = SessionInputState::new(session_start);
 
     // Default to `true` so frame 0 hides the host cursor consistently on handshake/reconnect when
     // modern clients render the remote cursor overlay; `ClientCapabilities { supports_client_cursor: false }`
@@ -2880,12 +2878,23 @@ async fn handle_session_with_options(
 
     let session_result: Result<()> = async {
         'session_loop: loop {
+            active_display_is_virtual.store(
+                active_display_id.eq_ignore_ascii_case("virtual"),
+                Ordering::Release,
+            );
             let (msg, from_agent_follow) = {
                 let recv_fut = session.recv_control();
                 tokio::pin!(recv_fut);
                 loop {
                     tokio::select! {
                         biased;
+                        Some(()) = gdi_input_rx.recv() => {
+                            if !desktop_coordinator.state().is_interactive()
+                                && let Some(ref pump) = gdi_pump
+                            {
+                                pump.notify_input();
+                            }
+                        },
                         Some(()) = emergency_stop_rx.recv() => {
                             warn!("Double-Esc emergency stop triggered during active Agent session");
                             // 1. Immediately clear local pending input/state (<5ms).
@@ -2982,7 +2991,7 @@ async fn handle_session_with_options(
                         Some((snap, action)) = desktop_transition_rx.recv() => {
                             uac_guard_unfreeze_deadline = None;
                             if action.changed {
-                                input_state.reset_lock_wake_cooldown();
+                                input_state.lock().await.reset_lock_wake_cooldown();
                             }
                             if should_auto_dismiss_lock_app_for_snapshot(
                                 &snap,
@@ -4049,7 +4058,7 @@ async fn handle_session_with_options(
                         let locked_l = Arc::clone(&is_locked_flag);
                         let coord_l = Arc::clone(&desktop_coordinator);
                         let trans_tx = desktop_transition_tx.clone();
-                        let unlock_canceller_l = input_state.unlock_canceller();
+                        let unlock_canceller_l = input_state.lock().await.unlock_canceller();
                         let seed_lock = initial_lock;
                         lock_pump_task = Some(tokio::spawn(async move {
                             let mut last_lock = seed_lock;
@@ -4719,6 +4728,8 @@ async fn handle_session_with_options(
                 }
                 ControlMessage::Input(event) => {
                     if input_state
+                        .lock()
+                        .await
                         .handle_input_event(
                             event,
                             &session,
@@ -5410,15 +5421,21 @@ async fn handle_session_with_options(
                             .await?;
                         continue;
                     }
-                    let wake_curtain_first = input_state.should_wake_lock_curtain_now();
-                    match input_state.spawn_winlogon_unlock_attempt(
-                        secret,
-                        wake_curtain_first,
-                        auto_submit,
-                        true,
-                        &platform,
-                        &last_remote_input_ms,
-                    ) {
+                    let (wake_curtain_first, unlock_res) = {
+                        let st = input_state.lock().await;
+                        let wake = st.should_wake_lock_curtain_now();
+                        let res = st.spawn_winlogon_unlock_attempt(
+                            secret,
+                            wake,
+                            auto_submit,
+                            true,
+                            &platform,
+                            &last_remote_input_ms,
+                        );
+                        (wake, res)
+                    };
+                    let _ = wake_curtain_first;
+                    match unlock_res {
                         Ok(()) => {
                             session
                                 .send_control(&ControlMessage::UnlockSessionResponse {
@@ -6250,7 +6267,7 @@ async fn handle_session_with_options(
 
     // Guaranteed structured session teardown (always runs on disconnect OR control error):
     // Immediately cancel any in-flight Winlogon unlock typing thread bound to this session.
-    input_state.cancel_session_unlock();
+    input_state.lock().await.cancel_session_unlock();
     client_mic.set_live_sink(None);
     rtc_caps_task.abort();
     display_thumb_flight.abort();

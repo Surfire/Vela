@@ -701,6 +701,21 @@ impl EncodeResolutionLadder {
         *self = Self::new(base_width, base_height);
     }
 
+    /// Returns the long-edge dimension that the next upscale step would move to, if downscaled.
+    pub fn next_upscale_long_edge(&self) -> Option<u16> {
+        self.rung_index
+            .checked_sub(1)
+            .map(|next_idx| self.rungs[next_idx])
+    }
+
+    /// Records an external MFT resolution transition (e.g. from [`FourKBitrateDownscaleGuard`])
+    /// so both guards share the [`RESOLUTION_RESTART_COOLDOWN`] (`45s`) window.
+    pub fn record_external_step(&mut self, now: std::time::Instant) {
+        self.last_step_at = Some(now);
+        self.congested_since = None;
+        self.healthy_since = None;
+    }
+
     /// Evaluates one telemetry tick.
     ///
     /// - Enforces [`RESOLUTION_RESTART_COOLDOWN`] (`45s`) between consecutive MFT restarts.
@@ -817,6 +832,50 @@ impl FourKBitrateDownscaleGuard {
         self.active_long_edge.is_some()
     }
 
+    /// Syncs this guard's active ceiling & 45s restart cooldown after an external resolution step
+    /// (e.g. from [`EncodeResolutionLadder`]) so neither guard flaps back-to-back or gets stranded.
+    pub fn sync_external_transition(
+        &mut self,
+        now: std::time::Instant,
+        active_w: u16,
+        active_h: u16,
+    ) {
+        let base_long = self.base_width.max(self.base_height);
+        let active_long = active_w.max(active_h);
+        self.active_long_edge = if active_long < base_long {
+            Some(active_long)
+        } else {
+            None
+        };
+        self.low_bitrate_since = None;
+        self.high_bitrate_since = None;
+        self.last_transition_at = Some(now);
+    }
+
+    /// Returns `true` when `EncodeResolutionLadder` must not upscale to `candidate_long_edge`
+    /// because this 4K physical display's bitrate is still below [`FOUR_K_RESTORE_BITRATE_KBPS`]
+    /// (`24 Mbps`) and `candidate_long_edge` exceeds the active 4K guard ceiling.
+    pub fn blocks_upscale(
+        &self,
+        is_physical_display: bool,
+        active_bitrate_kbps: u32,
+        candidate_long_edge: Option<u16>,
+    ) -> bool {
+        if !is_physical_display || !self.is_4k_display() {
+            return false;
+        }
+        if active_bitrate_kbps >= FOUR_K_RESTORE_BITRATE_KBPS {
+            return false;
+        }
+        let Some(candidate) = candidate_long_edge else {
+            return false;
+        };
+        match self.active_long_edge {
+            Some(ceiling) => candidate > ceiling,
+            None => false,
+        }
+    }
+
     pub fn current_dimensions(&self) -> (u16, u16) {
         match self.active_long_edge {
             None => (self.base_width, self.base_height),
@@ -895,6 +954,62 @@ impl FourKBitrateDownscaleGuard {
         self.high_bitrate_since = None;
         None
     }
+}
+
+/// Coordinates [`EncodeResolutionLadder`] and [`FourKBitrateDownscaleGuard`] on one ABR tick:
+/// - Keeps `four_k_guard` synced to `ladder.base_dimensions()`.
+/// - Shares the 45s MFT restart cooldown across both guards.
+/// - Prevents `EncodeResolutionLadder` from upscaling a 4K physical display above `four_k_guard`'s
+///   ceiling while bitrate is still `< 24 Mbps`, and syncs `four_k_guard` on every ladder step.
+#[allow(clippy::too_many_arguments)]
+pub fn coordinate_resolution_step(
+    ladder: &mut EncodeResolutionLadder,
+    four_k_guard: &mut FourKBitrateDownscaleGuard,
+    now: std::time::Instant,
+    is_physical_display: bool,
+    is_congested: bool,
+    bitrate_reduced: bool,
+    can_upscale: bool,
+    active_bitrate_kbps: u32,
+    fps: u8,
+) -> Option<(u16, u16, &'static str)> {
+    let base_dims = ladder.base_dimensions();
+    if four_k_guard.base_dimensions() != base_dims {
+        four_k_guard.reset_base(base_dims.0, base_dims.1);
+    }
+
+    let allow_ladder_upscale = can_upscale
+        && !four_k_guard.blocks_upscale(
+            is_physical_display,
+            active_bitrate_kbps,
+            ladder.next_upscale_long_edge(),
+        );
+    if let Some((new_w, new_h, stepped_down)) =
+        ladder.on_sample(now, is_congested, bitrate_reduced, allow_ladder_upscale)
+    {
+        four_k_guard.sync_external_transition(now, new_w, new_h);
+        let reason = if stepped_down {
+            "congestion_resolution"
+        } else {
+            "recovery"
+        };
+        return Some((new_w, new_h, reason));
+    }
+
+    if !ladder.is_downscaled()
+        && let Some((new_w, new_h, stepped_down)) =
+            four_k_guard.on_sample(now, is_physical_display, active_bitrate_kbps, fps)
+    {
+        ladder.record_external_step(now);
+        let reason = if stepped_down {
+            "4k_bitrate_downscale"
+        } else {
+            "4k_bitrate_restore"
+        };
+        return Some((new_w, new_h, reason));
+    }
+
+    None
 }
 
 /// Probes whether WGC + Media Foundation hardware encoding is available on this host.
@@ -5679,6 +5794,177 @@ mod tests {
         assert_eq!(
             guard_60.on_sample(t0 + std::time::Duration::from_secs(6), true, 15_000, 60),
             Some((1920, 1080, true))
+        );
+    }
+
+    #[test]
+    fn coordinated_resolution_step_shares_cooldown_and_blocks_sub_24mbps_4k_upscale() {
+        let t0 = std::time::Instant::now();
+        let mut ladder = EncodeResolutionLadder::new(3840, 2160);
+        let mut four_k = FourKBitrateDownscaleGuard::new(1920, 1080);
+
+        // 1. Ladder steps down 4K -> 1920x1080 after 15s congestion.
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t0,
+                true,
+                true,
+                true,
+                false,
+                10_000,
+                60,
+            ),
+            None
+        );
+        let t1 = t0 + RESOLUTION_DOWNSCALE_HOLD;
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t1,
+                true,
+                true,
+                true,
+                false,
+                10_000,
+                60,
+            ),
+            Some((1920, 1080, "congestion_resolution"))
+        );
+        // four_k must now be synced to 1920 ceiling & 45s cooldown.
+        assert!(four_k.is_downscaled());
+
+        // 2. Congestion clears at 10 Mbps (>= 6 Mbps ladder threshold, but < 24 Mbps 4K restore threshold):
+        //    even after cooldown + upscale hold, ladder MUST NOT upscale back to 4K!
+        let t2 = t1 + RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t2,
+                true,
+                false,
+                false,
+                true,
+                10_000,
+                60,
+            ),
+            None
+        );
+        let t3 = t2 + RESOLUTION_UPSCALE_HOLD + std::time::Duration::from_secs(5);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t3,
+                true,
+                false,
+                false,
+                true,
+                10_000,
+                60,
+            ),
+            None
+        );
+        assert_eq!(ladder.current_dimensions(), (1920, 1080));
+
+        // 3. Once bitrate recovers >= 24 Mbps for 8s, ladder restores native 4K and clears four_k.
+        let t4 = t3 + std::time::Duration::from_secs(1);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t4,
+                true,
+                false,
+                false,
+                true,
+                25_000,
+                60,
+            ),
+            None
+        );
+        let t5 = t4 + RESOLUTION_UPSCALE_HOLD;
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t5,
+                true,
+                false,
+                false,
+                true,
+                25_000,
+                60,
+            ),
+            Some((3840, 2160, "recovery"))
+        );
+        assert!(!four_k.is_downscaled());
+
+        // 4. Immediately after ladder restores 4K, shared 45s cooldown prevents four_k from
+        //    triggering an immediate back-to-back MFT restart even if bitrate dips < 18 Mbps.
+        let t6 = t5 + std::time::Duration::from_secs(1);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t6,
+                true,
+                false,
+                false,
+                false,
+                12_000,
+                60,
+            ),
+            None
+        );
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t6 + FOUR_K_DOWNSCALE_HOLD,
+                true,
+                false,
+                false,
+                false,
+                12_000,
+                60,
+            ),
+            None
+        );
+
+        // 5. After 45s cooldown elapses, four_k downscales to 1080p and sets ladder cooldown too.
+        let t7 = t5 + RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t7,
+                true,
+                false,
+                false,
+                false,
+                12_000,
+                60,
+            ),
+            Some((1920, 1080, "4k_bitrate_downscale"))
+        );
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t7 + RESOLUTION_DOWNSCALE_HOLD,
+                true,
+                true,
+                true,
+                false,
+                4_000,
+                60,
+            ),
+            None,
+            "shared 45s cooldown must prevent ladder from restarting immediately after four_k step"
         );
     }
 }

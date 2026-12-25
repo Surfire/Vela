@@ -714,14 +714,29 @@ impl FastInputStylusGate {
     }
 }
 
+/// Session-level hooks shared between the Stream-0 control loop and `spawn_fast_input_task` so
+/// `FastInputOp::PointerButton (6)` and `FastInputOp::Key (7)` achieve 1:1 behavioral parity with
+/// `ControlMessage::Input`:
+/// - `input_state`: shared `SessionInputState` (click-up `probe_editable_focus_after_click`,
+///   `FocusRequiredNotice`, `unlock_typing_active` Return suppression, SAS chord, button/key masks)
+/// - `auto_follow_tx`: nudges `AutoFollowTrigger::AfterInputDelay` on non-drag clicks & keys
+/// - `gdi_input_tx`: notifies `LockGdiPump::notify_input()` on non-interactive desktops
+/// - `active_display_is_virtual`: enforces `ClientPermissionTier::VirtualOnly` on live display ID
+pub(crate) struct FastInputTaskHooks {
+    pub(crate) input_state: Arc<tokio::sync::Mutex<SessionInputState>>,
+    pub(crate) auto_follow_tx: Option<tokio::sync::mpsc::Sender<super::AutoFollowTrigger>>,
+    pub(crate) gdi_input_tx: Option<tokio::sync::mpsc::Sender<()>>,
+    pub(crate) active_display_is_virtual: Arc<AtomicBool>,
+}
+
 /// Spawns the dedicated binary `FastInputPacket` (`0x05`) receiver task for one `VelaSession`.
 ///
 /// Cumulative `0x15` `PointerDelta` gap recovery is already performed authoritatively inside
 /// `VelaSession::recv_fast_input()`.
-/// Routes fast pointer/scroll/stylus/button/key input through [`DesktopCoordinator::required_input_policy`]
-/// (`DefaultOnly` on `Interactive`, `WinlogonOnly` on `PreLogon | Locked | SecurePrompt` once
-/// unfrozen, and blocked on `Transitioning | AccessDenied`), bypasses `FocusArbitrator` on
-/// `PreLogon | Locked`, and restricts virtual gamepads strictly to `Interactive`.
+/// Routes `FastInputOp::PointerButton (6)` and `FastInputOp::Key (7)` through the shared
+/// [`SessionInputState::handle_input_event`] path for 1:1 parity with `ControlMessage::Input`,
+/// and enforces both `ObserveOnly` and `VirtualOnly` permission tiers on all `FastInputOp`s.
+#[cfg(test)]
 pub(crate) fn spawn_fast_input_task(
     session: Arc<VelaSession>,
     platform: Arc<dyn HostPlatform>,
@@ -730,13 +745,71 @@ pub(crate) fn spawn_fast_input_task(
     last_remote_input_ms: Arc<AtomicU64>,
     host_auth: Option<Arc<HostAuthManager>>,
 ) -> tokio::task::JoinHandle<()> {
+    let hooks = FastInputTaskHooks {
+        input_state: Arc::new(tokio::sync::Mutex::new(SessionInputState::new(
+            session_start,
+        ))),
+        auto_follow_tx: None,
+        gdi_input_tx: None,
+        active_display_is_virtual: Arc::new(AtomicBool::new(true)),
+    };
+    spawn_fast_input_task_with_hooks(
+        session,
+        platform,
+        session_start,
+        desktop_coordinator,
+        last_remote_input_ms,
+        host_auth,
+        hooks,
+    )
+}
+
+pub(crate) fn spawn_fast_input_task_with_hooks(
+    session: Arc<VelaSession>,
+    platform: Arc<dyn HostPlatform>,
+    session_start: Instant,
+    desktop_coordinator: Arc<DesktopCoordinator>,
+    last_remote_input_ms: Arc<AtomicU64>,
+    host_auth: Option<Arc<HostAuthManager>>,
+    hooks: FastInputTaskHooks,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stylus_gate = FastInputStylusGate::new();
         while let Ok(pkt) = session.recv_fast_input().await {
             if let Some(ref auth) = host_auth
                 && let Some(peer_id) = session.peer_auth_id()
-                && auth.permission_tier(peer_id) == ClientPermissionTier::ObserveOnly
             {
+                match auth.permission_tier(peer_id) {
+                    ClientPermissionTier::ObserveOnly => continue,
+                    ClientPermissionTier::VirtualOnly
+                        if !hooks.active_display_is_virtual.load(Ordering::Acquire) =>
+                    {
+                        continue;
+                    }
+                    ClientPermissionTier::VirtualOnly | ClientPermissionTier::FullControl => {}
+                }
+            }
+            if let Some(ev) = pkt.decode_pointer_button().or_else(|| pkt.decode_key()) {
+                let should_auto_follow = {
+                    let mut st = hooks.input_state.lock().await;
+                    st.handle_input_event(
+                        ev,
+                        &session,
+                        &platform,
+                        &desktop_coordinator,
+                        &last_remote_input_ms,
+                    )
+                    .await
+                    .unwrap_or(false)
+                };
+                if should_auto_follow && let Some(ref af_tx) = hooks.auto_follow_tx {
+                    let _ = af_tx.try_send(super::AutoFollowTrigger::AfterInputDelay);
+                }
+                if !desktop_coordinator.state().is_interactive()
+                    && let Some(ref gdi_tx) = hooks.gdi_input_tx
+                {
+                    let _ = gdi_tx.try_send(());
+                }
                 continue;
             }
             let target_missing = platform.is_display_target_missing();
@@ -749,28 +822,6 @@ pub(crate) fn spawn_fast_input_task(
                 last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                 platform.record_remote_input();
                 platform.inject_fast_input_with_policy(&pkt, DesktopSwitchPolicy::DefaultOnly);
-                continue;
-            }
-            if let Some(InputEvent::Key {
-                mac_keycode,
-                modifiers,
-                down,
-            }) = pkt.decode_key()
-                && is_sas_key_chord(mac_keycode, modifiers)
-            {
-                if !desktop_coordinator.allows_sas_chord() {
-                    continue;
-                }
-                last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
-                platform.record_remote_input();
-                platform.inject_input(&InputEvent::Key {
-                    mac_keycode,
-                    modifiers,
-                    down,
-                });
-                if down {
-                    platform.wake_lock_monitor();
-                }
                 continue;
             }
             let input_policy = if target_missing {
@@ -1671,5 +1722,193 @@ mod tests {
         assert_eq!(injected.len(), 2);
         assert_eq!(injected[0].1, DesktopSwitchPolicy::WinlogonOnly);
         assert_eq!(injected[1].1, DesktopSwitchPolicy::WinlogonOnly);
+    }
+
+    #[tokio::test]
+    async fn fast_input_button_and_key_share_focus_probe_auto_follow_notice_and_gdi_parity() {
+        struct ParityMockPlatform {
+            require_borrow: AtomicBool,
+            probed_clicks: Mutex<Vec<(i32, i32)>>,
+            injected: Mutex<Vec<InputEvent>>,
+        }
+
+        impl HostPlatform for ParityMockPlatform {
+            fn host_name(&self) -> String {
+                "ParityHost".into()
+            }
+            fn p2p_endpoint_id(&self) -> String {
+                String::new()
+            }
+            fn downloads_dir(&self) -> PathBuf {
+                PathBuf::new()
+            }
+            fn display_status(&self) -> DisplayModeStatus {
+                DisplayModeStatus::default()
+            }
+            fn clipboard_sync_enabled(&self) -> bool {
+                false
+            }
+            fn inject_input(&self, event: &InputEvent) {
+                self.injected.lock().unwrap().push(event.clone());
+            }
+            fn inject_fast_input(&self, _pkt: &FastInputPacket) {}
+            fn switch_space(&self, _direction: i8) {}
+            fn pinch_zoom(&self, _scale_delta: f32, _x_norm: f32, _y_norm: f32) {}
+            fn list_windows(&self) -> Vec<WindowInfo> {
+                Vec::new()
+            }
+            fn pull_window(&self, _window_id: u32) {}
+            fn return_window(&self, _window_id: u32) {}
+            fn return_all_windows(&self) {}
+            fn focus_window(&self, _window_id: u32) {}
+            fn set_clipboard_text(&self, _text: &str) {}
+            fn set_clipboard_image(&self, _mime: &str, _bytes: &[u8]) {}
+            fn check_focus_click(&self, _force_borrow: bool) -> FocusDecision {
+                if self.require_borrow.load(Ordering::SeqCst) {
+                    FocusDecision::RequireBorrow
+                } else {
+                    FocusDecision::Allow
+                }
+            }
+            fn probe_editable_focus_after_click(
+                &self,
+                screen_x: i32,
+                screen_y: i32,
+                _monitor_bounds: (i32, i32, i32, i32),
+            ) {
+                self.probed_clicks
+                    .lock()
+                    .unwrap()
+                    .push((screen_x, screen_y));
+            }
+        }
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let accept_task = tokio::spawn({
+            let srv = Arc::clone(&server);
+            async move { Arc::new(srv.accept().await.unwrap()) }
+        });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .expect("negotiate ext_v3");
+        let server_session = accept_task.await.unwrap();
+        // Drain client's ProtocolExtensionCapabilities on server side so peer_ext_version=3 is set.
+        let _ = server_session.recv_control().await.unwrap();
+        client.set_peer_ext_version(vela_protocol::PROTOCOL_EXTENSION_VERSION_V3);
+
+        let platform = Arc::new(ParityMockPlatform {
+            require_borrow: AtomicBool::new(false),
+            probed_clicks: Mutex::new(Vec::new()),
+            injected: Mutex::new(Vec::new()),
+        });
+        let desktop_coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &crate::lock_screen::LockStateSnapshot::default(),
+            crate::lock_screen::DesktopCapabilities::default(),
+        ));
+        let last_remote = Arc::new(AtomicU64::new(0));
+        let input_state = Arc::new(tokio::sync::Mutex::new(SessionInputState::new(
+            Instant::now(),
+        )));
+        let (af_tx, mut af_rx) = tokio::sync::mpsc::channel(8);
+        let (gdi_tx, mut gdi_rx) = tokio::sync::mpsc::channel(8);
+        let active_is_virtual = Arc::new(AtomicBool::new(true));
+
+        let task = spawn_fast_input_task_with_hooks(
+            Arc::clone(&server_session),
+            Arc::clone(&platform) as Arc<dyn HostPlatform>,
+            Instant::now(),
+            Arc::clone(&desktop_coord),
+            Arc::clone(&last_remote),
+            None,
+            FastInputTaskHooks {
+                input_state: Arc::clone(&input_state),
+                auto_follow_tx: Some(af_tx),
+                gdi_input_tx: Some(gdi_tx),
+                active_display_is_virtual: Arc::clone(&active_is_virtual),
+            },
+        );
+
+        // 1. Non-drag FastInputOp::PointerButton down+up probes editable focus AND triggers auto-follow.
+        client
+            .send_fast_input(FastInputPacket::pointer_button(
+                0.5,
+                0.5,
+                MouseButton::Left,
+                true,
+                false,
+            ))
+            .await
+            .unwrap();
+        client
+            .send_fast_input(FastInputPacket::pointer_button(
+                0.5,
+                0.5,
+                MouseButton::Left,
+                false,
+                false,
+            ))
+            .await
+            .unwrap();
+        let trigger = tokio::time::timeout(Duration::from_secs(2), af_rx.recv())
+            .await
+            .expect("auto-follow must trigger on fast PointerButton click-up");
+        assert!(matches!(
+            trigger,
+            Some(crate::session::AutoFollowTrigger::AfterInputDelay)
+        ));
+        assert_eq!(
+            platform.probed_clicks.lock().unwrap().len(),
+            1,
+            "click-up must probe editable focus for Android soft keyboard"
+        );
+
+        // 2. Under RequireBorrow, FastInputOp::Key down emits FocusRequiredNotice (not silent drop).
+        platform.require_borrow.store(true, Ordering::SeqCst);
+        client
+            .send_fast_input(FastInputPacket::key(0, 0, true))
+            .await
+            .unwrap();
+        let notice = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("FocusRequiredNotice timeout")
+            .expect("recv FocusRequiredNotice");
+        assert!(matches!(notice, ControlMessage::FocusRequiredNotice { .. }));
+
+        // 3. On non-interactive Locked desktop, FastInputOp::Key notifies gdi_input_tx.
+        platform.require_borrow.store(false, Ordering::SeqCst);
+        let lock_snap = crate::lock_screen::resolve_lock_state_v3(
+            Some("Winlogon"),
+            true,
+            false,
+            None,
+            None,
+            None,
+            true,
+            "alice".into(),
+        );
+        let _ = desktop_coord.on_state_change(&lock_snap);
+        let _ = desktop_coord.mark_lock_still_delivered(desktop_coord.epoch());
+        client
+            .send_fast_input(FastInputPacket::key(0, 0, true))
+            .await
+            .unwrap();
+        let gdi_hit = tokio::time::timeout(Duration::from_secs(2), gdi_rx.recv())
+            .await
+            .expect("gdi_input_tx must fire on Locked desktop fast key");
+        assert_eq!(gdi_hit, Some(()));
+
+        task.abort();
+        drop(client);
     }
 }
