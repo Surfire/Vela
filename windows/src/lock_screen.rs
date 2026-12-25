@@ -1300,9 +1300,76 @@ pub fn switch_current_thread_to_winlogon_desktop_only() -> bool {
 /// Requires `LocalSystem` privileges and registry policy
 /// `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\SoftwareSASGeneration` (`>= 1`,
 /// configured to `3` by `service::install_service`).
+/// Pure testable security gate deciding whether it is safe to send a single non-credential
+/// `VK_SPACE` curtain-dismiss keystroke onto `WinSta0\Default` to dismiss Windows 10/11's UWP
+/// `LockApp.exe` ("Windows 默认锁屏界面") into `WinSta0\Winlogon` (`LogonUI.exe`).
+///
+/// Strictly requires ALL three OS invariants:
+/// 1. `wts_locked == Some(true)` (OS confirms `WTS_SESSIONSTATE_LOCK` is active),
+/// 2. Active input desktop is `Default`,
+/// 3. Foreground window process basename on `Default` is strictly `LockApp.exe`.
+///
+/// NEVER allows dismissing or injecting onto an unlocked `Default` desktop or any user app.
+pub fn should_dismiss_lock_app_curtain(
+    wts_locked: Option<bool>,
+    desktop_name: Option<&str>,
+    foreground_exe_name: Option<&str>,
+) -> bool {
+    wts_locked == Some(true)
+        && desktop_name.is_some_and(is_default_interactive_desktop_name)
+        && foreground_exe_name.is_some_and(|exe| exe.trim().eq_ignore_ascii_case("LockApp.exe"))
+}
+
+/// Dismisses Windows 10/11's UWP `LockApp.exe` lock curtain on `Default` via a single
+/// non-credential `VK_SPACE` ONLY when [`should_dismiss_lock_app_curtain`] holds against live
+/// Win32 OS truth. Returns `true` when `LockApp.exe` was verified and dismissed.
+pub fn dismiss_lock_app_curtain_if_verified() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::dismiss_lock_app_curtain_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Directly invokes `sas.dll!SendSAS(FALSE)` in the current process (effective in Session 0
+/// `VelaHostService`; called by the Session-0 SAS relay thread or as a fallback).
+pub fn trigger_sas_in_current_process() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        windows_impl::trigger_sas_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("SendSAS is only supported on Windows")
+    }
+}
+
+/// Triggers the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) to wake `Winlogon`:
+/// 1. If Windows 10/11 UWP `LockApp.exe` is currently displaying the lock curtain on `Default`
+///    while `WTS_SESSIONSTATE_LOCK` is active, dismisses `LockApp.exe` cleanly via a verified
+///    non-credential `VK_SPACE` so `OpenInputDesktop` switches to `WinSta0\Winlogon`.
+/// 2. Relays `SendSAS(FALSE)` to Session-0 `VelaHostService` (`Global\VelaHostSasRequest`),
+///    falling back to in-process `SendSAS(FALSE)` when running in Session 0 or standalone.
 pub fn trigger_secure_attention_sequence() -> anyhow::Result<()> {
     #[cfg(windows)]
     {
+        let dismissed = windows_impl::dismiss_lock_app_curtain_win32();
+        if crate::service::current_windows_session_id() == Some(0) {
+            return windows_impl::trigger_sas_win32();
+        }
+        if crate::service::signal_session0_sas_request() {
+            tracing::info!(
+                dismissed_lock_app = dismissed,
+                "Relayed SendSAS(FALSE) request to Session-0 VelaHostService"
+            );
+            return Ok(());
+        }
+        if dismissed {
+            return Ok(());
+        }
         windows_impl::trigger_sas_win32()
     }
     #[cfg(not(windows))]
@@ -1909,6 +1976,115 @@ mod windows_impl {
                     active: active_name.unwrap_or_else(|| "Unknown".to_string()),
                 }))
         }
+    }
+
+    pub fn dismiss_lock_app_curtain_win32() -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+            MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+
+        let (desktop_name, open_denied) = query_input_desktop_name();
+        if open_denied {
+            return false;
+        }
+        let (wts_locked, _, _) = query_wts_session_lock_and_user();
+        if wts_locked != Some(true)
+            || !desktop_name
+                .as_deref()
+                .is_some_and(super::is_default_interactive_desktop_name)
+        {
+            return false;
+        }
+        if switch_current_thread_desktop_result_win32(DesktopSwitchPolicy::DefaultOnly).is_err() {
+            return false;
+        }
+        let fg_exe = unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                None
+            } else {
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == 0 {
+                    None
+                } else if let Ok(proc_h) =
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                {
+                    let mut buf = vec![0u16; 512];
+                    let mut len = buf.len() as u32;
+                    let ok = QueryFullProcessImageNameW(
+                        proc_h,
+                        PROCESS_NAME_WIN32,
+                        PWSTR(buf.as_mut_ptr()),
+                        &mut len,
+                    )
+                    .is_ok();
+                    let _ = CloseHandle(proc_h);
+                    if ok && len > 0 {
+                        let full = String::from_utf16_lossy(&buf[..len as usize]);
+                        std::path::Path::new(&full)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(ToString::to_string)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        if !super::should_dismiss_lock_app_curtain(
+            wts_locked,
+            desktop_name.as_deref(),
+            fg_exe.as_deref(),
+        ) {
+            return false;
+        }
+        let vk_space: u16 = 0x20;
+        let scan = unsafe { MapVirtualKeyW(u32::from(vk_space), MAPVK_VK_TO_VSC) } as u16;
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk_space),
+                        wScan: scan,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk_space),
+                        wScan: scan,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+        info!(
+            "Dismissed Windows LockApp.exe curtain via VK_SPACE (WTS locked on Default) to reveal Winlogon"
+        );
+        true
     }
 
     pub fn trigger_sas_win32() -> Result<()> {
@@ -2907,5 +3083,47 @@ mod tests {
             "Condvar stop should join promptly, got {:?}",
             stop_start.elapsed()
         );
+    }
+
+    #[test]
+    fn should_dismiss_lock_app_curtain_enforces_strict_triple_security_gate() {
+        // Positive: WTS locked + Default desktop + LockApp.exe foreground.
+        assert!(should_dismiss_lock_app_curtain(
+            Some(true),
+            Some("Default"),
+            Some("LockApp.exe")
+        ));
+        assert!(should_dismiss_lock_app_curtain(
+            Some(true),
+            Some("default"),
+            Some("  lockapp.exe ")
+        ));
+
+        // Negative: NEVER dismiss when unlocked, unknown WTS, non-LockApp process, or already on Winlogon.
+        assert!(!should_dismiss_lock_app_curtain(
+            Some(false),
+            Some("Default"),
+            Some("LockApp.exe")
+        ));
+        assert!(!should_dismiss_lock_app_curtain(
+            None,
+            Some("Default"),
+            Some("LockApp.exe")
+        ));
+        assert!(!should_dismiss_lock_app_curtain(
+            Some(true),
+            Some("Default"),
+            Some("notepad.exe")
+        ));
+        assert!(!should_dismiss_lock_app_curtain(
+            Some(true),
+            Some("Default"),
+            None
+        ));
+        assert!(!should_dismiss_lock_app_curtain(
+            Some(true),
+            Some("Winlogon"),
+            Some("LockApp.exe")
+        ));
     }
 }

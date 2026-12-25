@@ -1289,6 +1289,10 @@ impl HostPlatform for LiveWindowsPlatform {
         }
     }
 
+    fn dismiss_lock_app_curtain_if_needed(&self) -> bool {
+        lock_screen::dismiss_lock_app_curtain_if_verified()
+    }
+
     fn capture_lock_screen_frame(&self, gop_id: u32, frame_id: u32) -> Option<EncodedStillFrame> {
         self.capture_lock_screen_frame_checked(gop_id, frame_id)
             .ok()
