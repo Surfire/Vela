@@ -439,6 +439,22 @@ class RemoteDisplayGeometryState {
         dpiPercent = if (isLegacyWindowsNoV2) 100 else (lastFallbackScale.coerceIn(1, 4) * 100)
     }
 
+    /**
+     * Invalidates stale cached geometry when `DisplayChanged` flips orientation
+     * (e.g. Portrait virtual display rotated to Landscape) before a fresh `DisplayGeometryV2`
+     * arrives, preventing swapped-axis (~2.1x X / ~0.47x Y) pointer prediction & cursor jumping.
+     */
+    fun onDisplayChanged(width: Int, height: Int): Boolean {
+        if (!hasGeometry || width <= 0 || height <= 0 || width == height || physicalWidth == physicalHeight) {
+            return false
+        }
+        val incomingLandscape = width > height
+        val cachedLandscape = physicalWidth > physicalHeight
+        if (incomingLandscape == cachedLandscape) return false
+        reset()
+        return true
+    }
+
     fun reset() {
         physicalWidth = 0
         physicalHeight = 0

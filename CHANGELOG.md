@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **音频端到端延迟大幅压缩**：`core/vela-ffi` 在 `AaudioPcmSink` 内置纯 Rust `rusty-opus` 同步解码（含原生 Opus PLC）并通过 `nativeAaudioWriteOpus` JNI 直通，消除 Android `MediaCodec` 异步 IPC 与双层环形缓冲叠加；AAudio 水位收紧至 `12ms / 45ms / 20ms`（HAL `burst × 2`）；桌面音频 `AudioJitterBuffer` 收紧至 `12–35ms` 单点控制并增加头部主动追帧（24kHz Live TTS 免受影响）。
   - **Windows 20ms 事件驱动 WASAPI 音频**：`windows/src/audio.rs` 启用 `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` + `20ms` 缓冲与 `RestrictedLowDelay` Opus 编码（不支持事件驱动的设备平滑回退 20ms 轮询）。
   - **游戏模式与传输层去堆积**：`core/vela-transport` 引入 `BoundedAudioRxQueue`（稳态 8 包 / 突发 12 包，满时丢旧保新）并加快零丢包 RTT 抖动后 `30 -> 60fps` 恢复；Android 检测到手柄输入自动开启 `ultraLowLatencyMode`（`AdaptivePlayoutPacer` 0ms 直通 + `BoundedVideoFrameQueue(maxFrames=2)`），常态播放节拍上限同步收紧至 `32/45ms`。
+- **Windows 横竖屏切换鼠标指针几何同步修复**
+  - 修复 Windows `SetOrientation` 与 `DisplayTargetControl` 切换虚拟屏方向（如竖屏 `1200×2600` 切横屏 `2600×1200`）时未同步刷新并推送 `DisplayGeometryV2` 与 `HostDisplaysUpdate` 的问题，并在 Android `DisplayChanged` 方向翻转时主动失效旧方向逻辑尺寸缓存，彻底消除横屏左右 2.1× 过快、上下 0.46× 迟钝及指针回弹乱跳。
 - **macOS 远程锁屏解锁、`SCStream 1003` 与本地黑屏幕帘根治（#122, #123）**
   - **修复休眠/代理屏解锁 `CoreGraphicsErrorDomain 1003`**：`wakeDisplayNatively()` 保持 `2.0s` 活跃断言并在解锁入口主动唤醒屏幕；`startCapture()` 与运行期自愈统一覆盖 `.transitioning` 过渡态，第 1 次（`0.25s`）唤醒重解析重试，第 2 次（`+0.50s`，总计 `0.75s < 1.5s` 看门狗）自动回退创建 `CGVirtualDisplay`。
   - **根治回到 Mac 旁黑屏与切屏列表缺失**：检测到本地物理硬件 HID（`CGEventSource.secondsSinceLastEventType(.hidSystemState, ...) < 1.0s`）或再次锁屏/合盖时，自动释放暂停的 `screensharingd` Loopback RFB 幕帘、唤醒实体屏并刷新 `HostDisplaysUpdate`；`screensDidWake` / `didWake` 同步刷新屏幕列表。
