@@ -901,9 +901,9 @@ impl GccController {
         let healthy_idle_recovery = loss_rate <= 0.005
             && self.usage == BandwidthUsage::Normal
             && !wire_bottlenecked
-            && !self
+            && self
                 .last_real_congestion_backoff_at
-                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(10));
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10));
         let healthy_idle_floor = if rtt < crate::rtc::router::ROUTER_LAN_CLEAN_RTT_MAX {
             crate::abr::ABR_APP_LIMITED_CEILING_KBPS
         } else {
