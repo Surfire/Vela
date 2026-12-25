@@ -1685,6 +1685,7 @@ struct ActiveVideoHandles {
     keyframe_unfrozen_tx: mpsc::Sender<u64>,
     peer_ext_caps: Arc<Mutex<(u16, bool, bool)>>,
     is_wan_flag: Arc<AtomicBool>,
+    is_desktop_client_flag: Arc<AtomicBool>,
 }
 
 impl ActiveVideoHandles {
@@ -1694,6 +1695,7 @@ impl ActiveVideoHandles {
         keyframe_unfrozen_tx: mpsc::Sender<u64>,
         peer_ext_caps: Arc<Mutex<(u16, bool, bool)>>,
         is_wan_flag: Arc<AtomicBool>,
+        is_desktop_client_flag: Arc<AtomicBool>,
     ) -> Self {
         Self {
             started: None,
@@ -1708,6 +1710,7 @@ impl ActiveVideoHandles {
             keyframe_unfrozen_tx,
             peer_ext_caps,
             is_wan_flag,
+            is_desktop_client_flag,
         }
     }
 
@@ -1796,6 +1799,13 @@ impl ActiveVideoHandles {
             Some(ctx.capture_target_tx.clone()),
         ) {
             started.control.set_is_wan(is_wan);
+            let still_overlay_enabled = self.is_desktop_client_flag.load(Ordering::Acquire)
+                && !color_profile.is_hdr_pq()
+                && !self.video_paused_flag.load(Ordering::Acquire)
+                && self.desktop_coordinator.state().is_interactive();
+            started
+                .control
+                .set_still_overlay_enabled(still_overlay_enabled);
             {
                 let sess_pacer = Arc::clone(ctx.session);
                 started
@@ -1966,9 +1976,12 @@ impl ActiveVideoHandles {
             let sess_s = Arc::clone(ctx.session);
             let paused_s = Arc::clone(&self.video_paused_flag);
             let coord_s = Arc::clone(&self.desktop_coordinator);
+            let profile_is_hdr = color_profile.is_hdr_pq();
             self.still_pump = Some(tokio::spawn(async move {
                 while let Some(mut still) = s_rx.recv().await {
-                    if paused_s.load(Ordering::Acquire) || !coord_s.can_publish_video(capture_epoch)
+                    if paused_s.load(Ordering::Acquire)
+                        || profile_is_hdr
+                        || !coord_s.can_publish_video(capture_epoch)
                     {
                         continue;
                     }
@@ -2476,6 +2489,7 @@ async fn handle_session_with_options(
     let is_wan_flag = Arc::new(AtomicBool::new(!crate::audio::is_lan_or_usb_path(
         initial_policy.path_kind,
     )));
+    let is_desktop_client_flag = Arc::new(AtomicBool::new(false));
     let active_audio_kbps = Arc::new(AtomicU32::new(0));
     let audio_stream_gen = Arc::new(AtomicU64::new(0));
     session.set_audio_bitrate_kbps(0);
@@ -2485,6 +2499,7 @@ async fn handle_session_with_options(
         keyframe_unfrozen_tx.clone(),
         Arc::clone(&peer_ext_caps),
         Arc::clone(&is_wan_flag),
+        Arc::clone(&is_desktop_client_flag),
     );
     let abr_task = {
         let sess_abr = Arc::clone(&session);
@@ -3672,6 +3687,7 @@ async fn handle_session_with_options(
                     uac_guard_unfreeze_deadline = None;
                     video_paused = false;
                     is_agent_client = false;
+                    is_desktop_client_flag.store(false, Ordering::Release);
                     if emergency_stop_mounted {
                         platform.stop_emergency_stop_monitor();
                         emergency_stop_mounted = false;
@@ -4182,6 +4198,8 @@ async fn handle_session_with_options(
                         form_factor.eq_ignore_ascii_case("desktop-windows"),
                     );
                     is_agent_client = form_factor.trim().eq_ignore_ascii_case("agent");
+                    let is_desktop_client = crate::capture::is_desktop_form_factor(&form_factor);
+                    is_desktop_client_flag.store(is_desktop_client, Ordering::Release);
                     if is_agent_client && !emergency_stop_mounted {
                         platform.start_emergency_stop_monitor(emergency_stop_tx.clone());
                         emergency_stop_mounted = true;
@@ -4236,6 +4254,16 @@ async fn handle_session_with_options(
                         new_effective_color,
                         desktop_is_hdr,
                     );
+                    if let Some(ctrl) = video_handles.control() {
+                        ctrl.set_still_overlay_enabled(
+                            crate::capture::should_enable_still_overlay(
+                                &form_factor,
+                                new_profile.is_hdr_pq(),
+                                video_paused,
+                                is_interactive_now,
+                            ),
+                        );
+                    }
                     if has_completed_hello
                         && is_interactive_now
                         && new_effective_color != prev_effective_color
@@ -5929,6 +5957,7 @@ async fn handle_session_with_options(
                             warm_pause_deadline = None;
                             video_handles.stop().await;
                         } else if let Some(ctrl) = video_handles.control() {
+                            ctrl.set_still_overlay_enabled(false);
                             ctrl.set_paused(true);
                             warm_pause_deadline =
                                 Some(tokio::time::Instant::now() + warm_pause_grace);
@@ -5966,6 +5995,21 @@ async fn handle_session_with_options(
                             if desktop_coordinator.state().is_interactive() {
                                 let abr_max_fps = session.abr_caps().1;
                                 if let Some(ctrl) = video_handles.control() {
+                                    let effective_color = effective_video_color_mode(
+                                        current_color_mode,
+                                        client_supports_hevc_10bit,
+                                    );
+                                    let desktop_is_hdr = platform
+                                        .is_active_display_hdr(active_device_name.as_deref());
+                                    let profile = resolve_capture_color_profile(
+                                        current_codec,
+                                        effective_color,
+                                        desktop_is_hdr,
+                                    );
+                                    ctrl.set_still_overlay_enabled(
+                                        is_desktop_client_flag.load(Ordering::Acquire)
+                                            && !profile.is_hdr_pq(),
+                                    );
                                     ctrl.set_target_fps(abr_max_fps);
                                     ctrl.set_target_bitrate_kbps(resume_kbps);
                                     ctrl.set_hide_cursor(client_cursor_enabled);
@@ -14300,6 +14344,7 @@ mod tests {
             keyframe_unfrozen_tx,
             Arc::new(Mutex::new((0, false, false))),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
         );
         let ctx = VideoRestartContext {
             session: &session,
@@ -14617,5 +14662,146 @@ mod tests {
             &unlocked_default,
             true
         ));
+    }
+
+    #[tokio::test]
+    async fn still_overlay_gate_tracks_desktop_vs_mobile_and_pause_transitions() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "MacBook Pro Retina".into(),
+                width: 2880,
+                height: 1800,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let latest_ctrl = || platform.video_control.lock().unwrap().clone();
+
+        // Default before ClientCapabilities: still overlay MUST stay OFF.
+        let ctrl = latest_ctrl().expect("active capture control after Hello");
+        assert!(
+            !ctrl.is_still_overlay_enabled(),
+            "still overlay must default to OFF before Desktop ClientCapabilities"
+        );
+
+        // Desktop viewer (macOS sends form_factor="desktop") in SDR -> enables still overlay!
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 120,
+                form_factor: "desktop".into(),
+                display_placement: "right".into(),
+                supports_hevc_10bit: false,
+                supports_hevc_444: false,
+                supports_client_cursor: true,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: None,
+                color_transfer: None,
+            })
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !latest_ctrl().is_some_and(|c| c.is_still_overlay_enabled())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            latest_ctrl().is_some_and(|c| c.is_still_overlay_enabled()),
+            "desktop SDR ClientCapabilities must enable still_overlay_enabled"
+        );
+
+        // VideoStreamControl(paused=true) -> disables still overlay; paused=false -> re-enables.
+        client
+            .send_control(&ControlMessage::VideoStreamControl { paused: true })
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while latest_ctrl().is_some_and(|c| c.is_still_overlay_enabled())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !latest_ctrl().unwrap().is_still_overlay_enabled(),
+            "paused video must disable still_overlay_enabled"
+        );
+
+        client
+            .send_control(&ControlMessage::VideoStreamControl { paused: false })
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !latest_ctrl().is_some_and(|c| c.is_still_overlay_enabled())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            latest_ctrl().unwrap().is_still_overlay_enabled(),
+            "resuming desktop SDR video must re-enable still_overlay_enabled"
+        );
+
+        // Phone / Agent ClientCapabilities -> MUST turn still overlay strictly OFF.
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 120,
+                form_factor: "phone".into(),
+                display_placement: "corner".into(),
+                supports_hevc_10bit: false,
+                supports_hevc_444: false,
+                supports_client_cursor: true,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: None,
+                color_transfer: None,
+            })
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while latest_ctrl().is_some_and(|c| c.is_still_overlay_enabled())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !latest_ctrl().unwrap().is_still_overlay_enabled(),
+            "phone ClientCapabilities must disable still_overlay_enabled"
+        );
+
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        server.close();
     }
 }
