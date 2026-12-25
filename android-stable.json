@@ -1,0 +1,8 @@
+{
+  "version": "0.8.4",
+  "version_code": 46,
+  "sha256": "cb32499663c59416365fc4c9cf99042ea75bb78fcb3bdac9ff97954004509b7d",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-android-arm64.apk",
+  "notes": "Vela v0.8.4 正式版（build 45）：跨版本鼠标不跟手/回跳与四角死区彻底根治（协议能力门控向后兼容 <=0.8.2、单调 input_echo_seq 防旧回声拉回、向上取整虚拟桌面量化、PerMonitorV2 2D SetCursorPos 与真实 WM_DISPLAYCHANGE 订阅）· Windows 与 macOS 统一锁屏/登出/登录全生命周期架构（6 态无死锁 DesktopState、PreLogon 与 UnlockSessionRequest/Response、Windows 服务 SendSAS 修复与 tscon 合并、macOS Host 本机回环 RFB 解锁桥与锁屏 CGVirtualDisplay 自动回收、四端跨平台解锁栏与无闪烁 SoftReconnect）",
+  "min_sdk": 29
+}

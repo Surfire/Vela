@@ -1,0 +1,8 @@
+{
+  "version": "0.8.5-rc.1",
+  "version_code": 50,
+  "sha256": "c8e2642c1037946899482981ef1ad8a3e56cfbd652a6d3cc932ca33069e8d17e",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.8.5-rc.1/Vela-android-arm64.apk",
+  "notes": "Vela v0.8.5-rc.1 候选版：彻底根治 Windows 锁屏 10 秒重连死循环与 6 FPS 静态 PNG 洪峰（1080p JPEG Q80 + 像素哈希去重 + WAN 背压限速 + force_refresh、Android 按连接隔离登录静帧与全通道探活）、Windows 11 Win+L LockApp.exe 自动唤醒与 Session-0 SendSAS 中继、大幅压缩解锁及解锁后首帧恢复耗时、新增 Windows UAC 安全桌面（SecurePrompt）实时画面与免中断直接点击控制，并全面打通 Windows / macOS / Android 物理屏「拉取窗口 / 归还窗口」体验",
+  "min_sdk": 29
+}

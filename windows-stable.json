@@ -1,0 +1,13 @@
+{
+  "version": "0.8.4",
+  "build": "46",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-0.8.4-win64-setup.exe",
+  "sha256": "eecdf413a9fa7d0eb5afe665e9619cbc8f2d411d6df17f13aaeeee5d4a6f2413",
+  "size": 8327544,
+  "portable_url": "https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-windows-x64-portable.zip",
+  "portable_sha256": "86c71f0dd9a8e01891887a423581a098beca09add7b5306a9537286f91a11e87",
+  "portable_size": 10188385,
+  "exe_sha256": "8db2ada5793c018bf0be247a08f258a676c0cd8f6c8144f597d000f49a165ef9",
+  "notes": "Vela v0.8.4 正式版（build 45）：跨版本鼠标不跟手/回跳与四角死区彻底根治（协议能力门控向后兼容 <=0.8.2、单调 input_echo_seq 防旧回声拉回、向上取整虚拟桌面量化、PerMonitorV2 2D SetCursorPos 与真实 WM_DISPLAYCHANGE 订阅）· Windows 与 macOS 统一锁屏/登出/登录全生命周期架构（6 态无死锁 DesktopState、PreLogon 与 UnlockSessionRequest/Response、Windows 服务 SendSAS 修复与 tscon 合并、macOS Host 本机回环 RFB 解锁桥与锁屏 CGVirtualDisplay 自动回收、四端跨平台解锁栏与无闪烁 SoftReconnect）",
+  "min_windows": "10.0.19041"
+}

@@ -1,0 +1,13 @@
+{
+  "version": "0.8.5-rc.1",
+  "build": "50",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.8.5-rc.1/Vela-0.8.5-rc.1-win64-setup.exe",
+  "sha256": "308274034201bc108ad5019bbfa67a4f360c82b5949bd9783eb7e2c4d076b6f8",
+  "size": 8403910,
+  "portable_url": "https://github.com/Surfire/Vela/releases/download/v0.8.5-rc.1/Vela-windows-x64-portable.zip",
+  "portable_sha256": "aab3c7c478acd6dd4e3808e5d9bfded125ac16d107b66b4293a9e4f86c65f617",
+  "portable_size": 10318129,
+  "exe_sha256": "297f00cec2657195f43190901661fb1b51140d609855eb22c616b2bb63c688e5",
+  "notes": "Vela v0.8.5-rc.1 候选版：彻底根治 Windows 锁屏 10 秒重连死循环与 6 FPS 静态 PNG 洪峰（1080p JPEG Q80 + 像素哈希去重 + WAN 背压限速 + force_refresh、Android 按连接隔离登录静帧与全通道探活）、Windows 11 Win+L LockApp.exe 自动唤醒与 Session-0 SendSAS 中继、大幅压缩解锁及解锁后首帧恢复耗时、新增 Windows UAC 安全桌面（SecurePrompt）实时画面与免中断直接点击控制，并全面打通 Windows / macOS / Android 物理屏「拉取窗口 / 归还窗口」体验",
+  "min_windows": "10.0.19041"
+}
