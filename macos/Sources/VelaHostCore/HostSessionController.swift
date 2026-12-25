@@ -1996,6 +1996,14 @@ public final class HostSessionController: @unchecked Sendable {
         let liveTier = activeClientPermissionTier()
         if let denial = Self.checkPermissionTier(liveTier, for: msg, activeDisplayTargetId: activeDisplayTargetId) {
             print("[vela-host] Permission tier \(liveTier.wireName) blocked fast control message: \(denial)")
+            if let err = ProtocolCodec.agentErrorJSON(
+                requestId: Self.requestId(for: msg),
+                code: "TIER_DENIED",
+                message: denial,
+                retryable: false
+            ) {
+                sendControl(err)
+            }
             return
         }
         let desktopState = fastDesktopStateLock.withLock { $0 }

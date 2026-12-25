@@ -197,37 +197,47 @@ final class Stage2LowLatencyMacHostTests: XCTestCase {
             "Input": ["Key": ["mac_keycode": 36, "modifiers": 0, "down": true]]
         ]))
         let borrowControlJSON = try XCTUnwrap(ProtocolCodec.encodeJSON([
-            "ConfirmFocusBorrow": ["x_norm": 0.5, "y_norm": 0.5, "button": "Left"]
+            "Input": ["ConfirmFocusBorrow": ["x_norm": 0.5, "y_norm": 0.5, "button": "Left"]]
         ]))
+        XCTAssertNotNil(ProtocolCodec.decodeControl(borrowControlJSON))
         let telemetryJSON = try XCTUnwrap(ProtocolCodec.clientMediaTelemetryJSON(VelaClientMediaTelemetry(renderedFps: 120)))
 
-        // 1. ObserveOnly blocks ALL FastInput (1, 6, 7) and fast control (.key, .confirmFocusBorrow),
-        //    but ALLOWS ClientMediaTelemetry without emitting AgentError("TIER_DENIED").
+        // 1. ObserveOnly blocks ALL FastInput (1, 6, 7) silently, blocks Stream-0 fast control (.key, .confirmFocusBorrow)
+        //    with AgentError("TIER_DENIED"), and ALLOWS ClientMediaTelemetry without TIER_DENIED.
         tierBox.set(.observeOnly)
         ctrl.testHandleFastInputSync(moveFastWire)
         ctrl.testHandleFastInputSync(btnFastWire)
         ctrl.testHandleFastInputSync(keyFastWire)
+        XCTAssertTrue(rec.snapshot.controls.isEmpty, "Binary FastInput denials must stay silent without AgentError spam")
+
         ctrl.testHandleFfiEventSync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: keyControlJSON)
         ctrl.testHandleFfiEventSync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: borrowControlJSON)
-        ctrl.testHandleFfiEventSync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: telemetryJSON)
+        let obsDeniedErrors = rec.snapshot.controls.compactMap { String(data: $0, encoding: .utf8) }
+        XCTAssertEqual(obsDeniedErrors.count, 2, "Denied Stream-0 .key and .confirmFocusBorrow must emit AgentError(TIER_DENIED)")
+        XCTAssertTrue(obsDeniedErrors.allSatisfy { $0.contains("\"AgentError\"") && $0.contains("\"TIER_DENIED\"") })
 
+        rec.clear()
+        ctrl.testHandleFfiEventSync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: telemetryJSON)
         let obsSnap = rec.snapshot
         XCTAssertTrue(obsSnap.inputs.isEmpty, "ObserveOnly must block all fast input & fast control; got \(obsSnap.inputs)")
         XCTAssertEqual(obsSnap.telemetryCount, 1, "ObserveOnly must whitelist ClientMediaTelemetry")
         XCTAssertTrue(obsSnap.controls.isEmpty, "ObserveOnly must not emit TIER_DENIED for ClientMediaTelemetry")
         XCTAssertNil(HostSessionController.checkPermissionTier(.observeOnly, for: .clientMediaTelemetry(VelaClientMediaTelemetry()), activeDisplayTargetId: "primary"))
 
-        // 2. VirtualOnly allows FastInput 6/7 & .key when activeDisplayTargetId == "virtual",
-        //    but blocks ConfirmFocusBorrow even on "virtual", and blocks ALL FastInput when on "primary".
+        // 2. VirtualOnly allows FastInput 6/7 when activeDisplayTargetId == "virtual",
+        //    blocks ConfirmFocusBorrow with TIER_DENIED even on "virtual", and blocks ALL FastInput + Stream-0 .key on "primary".
         rec.clear()
         tierBox.set(.virtualOnly)
         ctrl.testHandleFastInputSync(btnFastWire)
         ctrl.testHandleFastInputSync(keyFastWire)
         ctrl.testHandleFfiEventSync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: borrowControlJSON)
-        let virtAllowed = rec.snapshot.inputs
-        XCTAssertEqual(virtAllowed, ["fast_6", "fast_7"], "VirtualOnly on virtual display must allow FastInput 6/7 and block ConfirmFocusBorrow")
+        let virtSnap = rec.snapshot
+        XCTAssertEqual(virtSnap.inputs, ["fast_6", "fast_7"], "VirtualOnly on virtual display must allow FastInput 6/7 and block ConfirmFocusBorrow")
+        let virtBorrowErrors = virtSnap.controls.compactMap { String(data: $0, encoding: .utf8) }
+        XCTAssertEqual(virtBorrowErrors.count, 1)
+        XCTAssertTrue(virtBorrowErrors[0].contains("\"AgentError\"") && virtBorrowErrors[0].contains("\"TIER_DENIED\""))
 
-        // Switch to primary display (locked/primary state) -> VirtualOnly must block FastInput 6/7 and .key
+        // Switch to primary display (locked/primary state) -> VirtualOnly must block FastInput 6/7 silently and Stream-0 .key with TIER_DENIED
         rec.clear()
         ctrl.testTriggerScreenLockedSync(snapshot: MacDesktopSystemSnapshot(
             screenIsLocked: true,
@@ -237,10 +247,16 @@ final class Stage2LowLatencyMacHostTests: XCTestCase {
             suggestedUsername: ""
         ))
         XCTAssertEqual(ctrl.currentActiveDisplayTargetId, "primary")
+        rec.clear()
         ctrl.testHandleFastInputSync(btnFastWire)
         ctrl.testHandleFastInputSync(keyFastWire)
+        XCTAssertTrue(rec.snapshot.controls.isEmpty)
         ctrl.testHandleFfiEventSync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: keyControlJSON)
-        XCTAssertTrue(rec.snapshot.inputs.isEmpty, "VirtualOnly must block FastInput and fast control while active display is primary")
+        let primaryDenied = rec.snapshot
+        XCTAssertTrue(primaryDenied.inputs.isEmpty, "VirtualOnly must block FastInput and fast control while active display is primary")
+        let primaryKeyErrors = primaryDenied.controls.compactMap { String(data: $0, encoding: .utf8) }
+        XCTAssertEqual(primaryKeyErrors.count, 1)
+        XCTAssertTrue(primaryKeyErrors[0].contains("\"AgentError\"") && primaryKeyErrors[0].contains("\"TIER_DENIED\""))
     }
 
     // MARK: - VirtualDisplayManager Exact 1:1 Logical Alignment
