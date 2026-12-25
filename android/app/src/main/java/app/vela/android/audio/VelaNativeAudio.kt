@@ -341,6 +341,12 @@ internal class AaudioPcmSink(
                     if (tryReopenNativeAndWriteOpusLocked(opusBytes)) {
                         resetRouteRetryState()
                         nativeHandled = true
+                    } else if (nativeHandle != 0L && nativeOpusDisabled) {
+                        // Reopened AAudio handle is healthy, only native Opus decode returned -2:
+                        // keep AAudio active for MediaCodec -> writePcm() without leaking handle or falling back to AudioTrack.
+                        resetRouteRetryState()
+                        bridgeErrCode = 0
+                        unsupportedDecode = true
                     }
                 }
             }

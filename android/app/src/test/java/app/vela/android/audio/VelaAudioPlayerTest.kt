@@ -1101,6 +1101,44 @@ class VelaAudioPlayerTest {
         assertTrue(sink.isUsingFallback)
         assertFalse(sink.supportsNativeOpus())
         sink.release()
+
+        // 4. Regression: -1 (disconnect) -> reopen succeeds (handle 802L) -> writeOpus returns -2:
+        //    must close ONLY old handle 801L, keep reopened 802L active for MediaCodec -> writePcm(),
+        //    disable native Opus, and NEVER flip usingFallback=true or leak handle 802L!
+        val reopenClosed = mutableListOf<Long>()
+        val reopenPcmWrites = AtomicInteger(0)
+        var reopenOpens = 0
+        val reopenBridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long {
+                reopenOpens += 1
+                return if (reopenOpens == 1) 801L else 802L
+            }
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int {
+                assertEquals("PCM fallback must write to reopened handle 802L", 802L, handle)
+                reopenPcmWrites.incrementAndGet()
+                return count
+            }
+            override fun writeOpus(handle: Long, opusBytes: ByteArray?, sampleRate: Int, channels: Int): Int {
+                return if (handle == 801L) -1 else -2
+            }
+            override fun setMuted(handle: Long, muted: Boolean) {}
+            override fun close(handle: Long) {
+                reopenClosed += handle
+            }
+        }
+        val reopenSink = AaudioPcmSink(bridge = reopenBridge, sleepMs = {})
+        assertTrue(reopenSink.configure(48_000, 2))
+        assertTrue(reopenSink.supportsNativeOpus())
+        assertFalse(reopenSink.writeOpus(opusPayload))
+        assertEquals("Only dead handle 801L must be closed during reopen", listOf(801L), reopenClosed)
+        assertTrue("Reopened AAudio handle 802L must stay active", reopenSink.isUsingNativeAaudio)
+        assertFalse("Must NOT flip to AudioTrack fallback when reopened AAudio only returned -2", reopenSink.isUsingFallback)
+        assertFalse("Native Opus must be disabled after -2", reopenSink.supportsNativeOpus())
+        val pcm = ByteArray(16) { 0x11 }
+        assertTrue(reopenSink.writePcm(pcm, pcm.size))
+        assertEquals(1, reopenPcmWrites.get())
+        reopenSink.release()
+        assertEquals("Release must close reopened handle 802L cleanly (zero leak)", listOf(801L, 802L), reopenClosed)
     }
 
     @Test
