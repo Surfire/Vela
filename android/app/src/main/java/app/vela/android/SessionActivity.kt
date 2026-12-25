@@ -1661,6 +1661,7 @@ class SessionActivity : FragmentActivity() {
     // Cross-OS Lock-Screen remote unlock state (macOS QUIC/RFB + Windows live Winlogon SAS/QUIC/Biometric)
     private var isMacLocked by mutableStateOf(false)
     private val remoteLockedFlag = AtomicBoolean(false)
+    private val remoteSecurePromptStillFlag = AtomicBoolean(false)
     private val pendingLockedStillBuffer = PendingLockedStillBuffer()
     private var macScreenSharingAvailable by mutableStateOf(true)
     private var activeDesktopStateV2 by mutableStateOf<DesktopStateV2Payload?>(null)
@@ -3217,6 +3218,11 @@ class SessionActivity : FragmentActivity() {
         helloAckedForCurrentConn = slot.helloAcked
         isMacLocked = slot.remoteLocked
         remoteLockedFlag.set(slot.remoteLocked)
+        remoteSecurePromptStillFlag.set(
+            slot.desktopStateV2?.let {
+                it.state == DesktopStateKind.SECURE_PROMPT && it.canCaptureSecureDesktop
+            } == true
+        )
         pendingLockedStillBuffer.clear()
         macScreenSharingAvailable = slot.screenSharingAvailable
         activeDesktopStateV2 = slot.desktopStateV2
@@ -3281,6 +3287,7 @@ class SessionActivity : FragmentActivity() {
     private fun clearLockStateForActiveHost() {
         isMacLocked = false
         remoteLockedFlag.set(false)
+        remoteSecurePromptStillFlag.set(false)
         pendingLockedStillBuffer.clear()
         activeDesktopStateV2 = null
         quicUnlockSubmitting = false
@@ -3315,6 +3322,11 @@ class SessionActivity : FragmentActivity() {
         }
         isMacLocked = slot.remoteLocked
         remoteLockedFlag.set(slot.remoteLocked)
+        remoteSecurePromptStillFlag.set(
+            slot.desktopStateV2?.let {
+                it.state == DesktopStateKind.SECURE_PROMPT && it.canCaptureSecureDesktop
+            } == true
+        )
         pendingLockedStillBuffer.clear()
         macScreenSharingAvailable = slot.screenSharingAvailable
         activeDesktopStateV2 = slot.desktopStateV2
@@ -10392,6 +10404,7 @@ class SessionActivity : FragmentActivity() {
                                 }
                                 isMacLocked = true
                                 remoteLockedFlag.set(true)
+                                remoteSecurePromptStillFlag.set(false)
                                 windowsUnlockError = ""
                                 quicUnlockError = ""
                                 biometricAutoUnlock.ensureLockEpoch(currentVaultHostKey())
@@ -10405,6 +10418,9 @@ class SessionActivity : FragmentActivity() {
                                         stopRfbUnlock(hideUi = true)
                                     }
                                     if (decision.keepLiveStream) {
+                                        if (previousDesktop?.state != payload.state) {
+                                            slot.connection.stillFrameGuard.onSecureDesktopStillModeEntered()
+                                        }
                                         flushPendingLockedStillIfReady(slot)
                                         if (slot.helloAcked) {
                                             slotClient.requestKeyframe()
@@ -10423,6 +10439,7 @@ class SessionActivity : FragmentActivity() {
                             DesktopStateKind.ACCESS_DENIED -> {
                                 isMacLocked = true
                                 remoteLockedFlag.set(true)
+                                remoteSecurePromptStillFlag.set(false)
                                 pendingLockedStillBuffer.clear()
                                 quicUnlockSubmitting = false
                                 showWindowsPasswordDialog = false
@@ -10437,7 +10454,8 @@ class SessionActivity : FragmentActivity() {
                             DesktopStateKind.SECURE_PROMPT -> {
                                 isMacLocked = false
                                 remoteLockedFlag.set(false)
-                                pendingLockedStillBuffer.clear()
+                                val captureSecure = payload.canCaptureSecureDesktop
+                                remoteSecurePromptStillFlag.set(captureSecure)
                                 quicUnlockSubmitting = false
                                 showWindowsPasswordDialog = false
                                 cancelActiveBiometricPrompt()
@@ -10445,19 +10463,33 @@ class SessionActivity : FragmentActivity() {
                                 if (showRfbUnlockUi || rfbConnected || rfbConnecting) {
                                     stopRfbUnlock(hideUi = true)
                                 }
+                                if (captureSecure) {
+                                    if (previousDesktop?.state != DesktopStateKind.SECURE_PROMPT) {
+                                        slot.connection.stillFrameGuard.onSecureDesktopStillModeEntered()
+                                    }
+                                    flushPendingLockedStillIfReady(slot)
+                                    if (slot.helloAcked) {
+                                        slotClient.requestKeyframe()
+                                    }
+                                } else {
+                                    pendingLockedStillBuffer.clear()
+                                }
                             }
                             DesktopStateKind.TRANSITIONING -> {
                                 // Retain last rendered still/video frame (zero black flash!)
                                 isMacLocked = false
                                 remoteLockedFlag.set(true)
+                                remoteSecurePromptStillFlag.set(false)
                                 flushPendingLockedStillIfReady(slot)
                                 showWindowsPasswordDialog = false
                                 cancelActiveBiometricPrompt()
                                 clearPendingUnlockRetry()
                             }
                             DesktopStateKind.INTERACTIVE -> {
+                                val prevSecurePrompt = previousDesktop?.state == DesktopStateKind.SECURE_PROMPT
                                 isMacLocked = false
                                 remoteLockedFlag.set(false)
+                                remoteSecurePromptStillFlag.set(false)
                                 pendingLockedStillBuffer.clear()
                                 quicUnlockSubmitting = false
                                 quicUnlockError = ""
@@ -10486,6 +10518,12 @@ class SessionActivity : FragmentActivity() {
                                         }
                                     }
                                     showToast(WindowsLockUnlockPolicy.unlockedToastText(activeHostOs), 1800L)
+                                } else if (prevSecurePrompt) {
+                                    // Keep last UAC still visible until the first live HEVC frame renders
+                                    // (FrameSurfacePresenter hides stillOverlayView on first video frame).
+                                    if (videoDecodeRoute.ndkActive && slot.helloAcked) {
+                                        slotClient.requestKeyframe()
+                                    }
                                 }
                             }
                         }
@@ -10530,9 +10568,13 @@ class SessionActivity : FragmentActivity() {
                             slot.rfbSuggestedUsername = suggestedUser
                         }
                         // If a v2 host already provided authoritative DesktopStateV2, do not let a
-                        // trailing legacy ScreenLockState downgrade PRE_LOGON/SECURE_PROMPT/ACCESS_DENIED/TRANSITIONING.
-                        val hasAuthoritativeV2 = slot.supportsDesktopStateV2 && slot.desktopStateV2 != null
-                        if (hasAuthoritativeV2 && locked) {
+                        // trailing legacy ScreenLockState (including locked=false alongside SECURE_PROMPT)
+                        // downgrade PRE_LOGON/SECURE_PROMPT/ACCESS_DENIED/TRANSITIONING.
+                        if (WindowsLockUnlockPolicy.shouldIgnoreLegacyScreenLockState(
+                                supportsDesktopStateV2 = slot.supportsDesktopStateV2,
+                                desktopStateV2 = slot.desktopStateV2
+                            )
+                        ) {
                             if (isActive) {
                                 macScreenSharingAvailable = sharingAvail
                                 if (suggestedUser.isNotBlank() && rfbSuggestedUsername.isBlank()) {
@@ -12098,7 +12140,12 @@ class SessionActivity : FragmentActivity() {
 
     private fun flushPendingLockedStillIfReady(slot: HostSessionSlot<Surface>) {
         val pending = pendingLockedStillBuffer.takeForGuard(slot.connection.stillFrameGuard) ?: return
-        if (shouldAcceptStillOverlay(videoDecodeRoute.ndkActive, remoteLockedFlag.get())) {
+        if (shouldAcceptStillOverlay(
+                ndkActive = videoDecodeRoute.ndkActive,
+                isRemoteLocked = remoteLockedFlag.get(),
+                isSecurePromptCaptureActive = remoteSecurePromptStillFlag.get()
+            )
+        ) {
             presenter?.submitStillFrame(
                 pending.guard, pending.gopId, pending.frameId, pending.width, pending.height, pending.payload
             )
@@ -12119,15 +12166,21 @@ class SessionActivity : FragmentActivity() {
         slot.recordInboundTraffic(generation, SystemClock.uptimeMillis())
         // In NDK zero-GC mode, never cover the live HWC SurfaceView with 250ms-polled desktop
         // StillFrame PNGs (which caused stale-frame-over-motion and layer-composition flicker);
-        // only render StillFrame in NDK mode while the remote host is locked (Winlogon GDI preview).
+        // only render StillFrame in NDK mode while the remote host is locked (Winlogon GDI preview)
+        // or actively streaming a Windows UAC SecurePrompt (canCaptureSecureDesktop=true).
         // First-frame notification fires inside FrameSurfacePresenter ONLY when accepted, decoded,
         // and bound visible onto stillOverlayView.
-        if (shouldAcceptStillOverlay(videoDecodeRoute.ndkActive, remoteLockedFlag.get())) {
+        if (shouldAcceptStillOverlay(
+                ndkActive = videoDecodeRoute.ndkActive,
+                isRemoteLocked = remoteLockedFlag.get(),
+                isSecurePromptCaptureActive = remoteSecurePromptStillFlag.get()
+            )
+        ) {
             pendingLockedStillBuffer.clear()
             presenter?.submitStillFrame(guard, gopId, frameId, width, height, payload)
         } else if (videoDecodeRoute.ndkActive) {
-            // UniStream StillFrame can arrive before DesktopStateV2(Locked|PreLogon) drains on Main.
-            // Stash at most 1 connection-scoped frame so a deduplicated static login still is never lost.
+            // UniStream StillFrame can arrive before DesktopStateV2(Locked|PreLogon|SecurePrompt) drains on Main.
+            // Stash at most 1 connection-scoped frame so a deduplicated static login/UAC still is never lost.
             pendingLockedStillBuffer.stash(guard, gopId, frameId, width, height, payload)
         }
     }
