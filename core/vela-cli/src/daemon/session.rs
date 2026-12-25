@@ -31,7 +31,7 @@ use vela_transport::{ReceivedMedia, UsbTransportPriority, VelaSession, connect_r
 
 use crate::core::ApiResponse;
 use crate::core::coords::{CoordSpace, rect_norm_to_norm1000, to_wire_norm, wire_norm_to_norm1000};
-use crate::core::grid::overlay_norm1000_grid;
+use crate::core::grid::overlay_norm1000_grid_for_format;
 use crate::core::instant::InstantCommand;
 use crate::core::keymap::parse_key_combo;
 use crate::core::safety::{ActionContext, ExecutionMode, GateDecision, SafetyGate};
@@ -952,13 +952,12 @@ impl RemoteAgentSession {
             .snapshot_waiters
             .insert(req_id, tx);
 
-        let effective_format = if grid { StillFormat::Png } else { format };
         let req = ControlMessage::SnapshotRequest {
             request_id: req_id,
             display_id,
             window_id,
             max_width: if max_width == 0 { 1280 } else { max_width },
-            format: effective_format,
+            format,
         };
         if let Err(e) = self.session.send_control(&req).await {
             self.state
@@ -1007,16 +1006,17 @@ impl RemoteAgentSession {
         };
         let capture_and_transport_ms = ms_since(t0);
 
-        let (final_bytes, gridded) = if grid && hdr.format == StillFormat::Png {
-            match overlay_norm1000_grid(&raw_bytes) {
-                Ok(overlaid) => (overlaid, true),
-                Err(_) => (raw_bytes.to_vec(), false),
-            }
-        } else {
-            (raw_bytes.to_vec(), false)
-        };
+        let (final_bytes, gridded, saved_format) =
+            if grid && matches!(hdr.format, StillFormat::Png | StillFormat::Jpeg) {
+                match overlay_norm1000_grid_for_format(&raw_bytes, hdr.format) {
+                    Ok(overlaid) => (overlaid, true, StillFormat::Png),
+                    Err(_) => (raw_bytes.to_vec(), false, hdr.format),
+                }
+            } else {
+                (raw_bytes.to_vec(), false, hdr.format)
+            };
 
-        let ext = match hdr.format {
+        let ext = match saved_format {
             StillFormat::Png => "png",
             StillFormat::WebP => "webp",
             StillFormat::Jpeg => "jpg",
@@ -1041,7 +1041,7 @@ impl RemoteAgentSession {
             path: dest.display().to_string(),
             width: hdr.width,
             height: hdr.height,
-            format: format!("{:?}", hdr.format).to_ascii_lowercase(),
+            format: format!("{saved_format:?}").to_ascii_lowercase(),
             bytes: final_bytes.len(),
             gridded,
         };
@@ -2990,7 +2990,7 @@ impl RemoteAgentSession {
         let t_verify = Instant::now();
         let end_observation = if observe_end && failed_error.is_none() {
             let obs = self
-                .state_observe(out_path, None, None, 1280, 5, 120, StillFormat::Png, false)
+                .state_observe(out_path, None, None, 1280, 5, 120, StillFormat::Jpeg, false)
                 .await;
             obs.data
         } else {

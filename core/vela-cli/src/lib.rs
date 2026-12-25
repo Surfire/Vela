@@ -184,8 +184,54 @@ pub mod core {
         use flate2::Compression;
         use flate2::read::ZlibDecoder;
         use flate2::write::ZlibEncoder;
+        use vela_protocol::StillFormat;
+        use zune_jpeg::JpegDecoder;
+        use zune_jpeg::zune_core::colorspace::ColorSpace;
+        use zune_jpeg::zune_core::options::DecoderOptions;
 
         const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+        pub fn overlay_norm1000_grid_for_format(
+            bytes: &[u8],
+            format: StillFormat,
+        ) -> Result<Vec<u8>, String> {
+            match format {
+                StillFormat::Png => overlay_norm1000_grid(bytes),
+                StillFormat::Jpeg => overlay_norm1000_grid_jpeg(bytes),
+                StillFormat::WebP => Err("grid overlay is not supported for WebP".into()),
+            }
+        }
+
+        pub fn overlay_norm1000_grid_jpeg(jpeg_bytes: &[u8]) -> Result<Vec<u8>, String> {
+            if jpeg_bytes.len() < 4 || jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
+                return Err("input is not a valid JPEG".into());
+            }
+            let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+            let mut decoder = JpegDecoder::new_with_options(jpeg_bytes, options);
+            let mut pixels = decoder
+                .decode()
+                .map_err(|e| format!("JPEG decode failed: {e}"))?;
+            let info = decoder
+                .info()
+                .ok_or_else(|| "missing JPEG header info".to_string())?;
+            let width = usize::from(info.width);
+            let height = usize::from(info.height);
+            if width == 0 || height == 0 {
+                return Err("invalid JPEG dimensions".into());
+            }
+            let expected = width
+                .checked_mul(height)
+                .and_then(|px| px.checked_mul(3))
+                .ok_or_else(|| "JPEG pixel buffer size overflow".to_string())?;
+            if pixels.len() < expected {
+                return Err(format!(
+                    "decoded JPEG buffer shorter than expected ({} < {expected})",
+                    pixels.len()
+                ));
+            }
+            draw_norm1000_overlay(&mut pixels[..expected], width, height, 3);
+            encode_png(&pixels[..expected], width as u32, height as u32, 2, 3)
+        }
 
         pub fn overlay_norm1000_grid(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
             if png_bytes.len() < 33 || png_bytes[..8] != PNG_SIG {
@@ -1262,3 +1308,40 @@ pub mod plugin;
 pub mod process_group;
 pub mod readiness;
 pub mod store;
+
+#[cfg(test)]
+mod tests {
+    use super::core::grid::{overlay_norm1000_grid, overlay_norm1000_grid_for_format};
+    use base64::Engine;
+    use vela_protocol::StillFormat;
+
+    // Real 40x30 baseline JPEG (RGB #182838) generated via ImageIO/sips.
+    const SAMPLE_40X30_JPEG_B64: &str = "/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAKKADAAQAAAABAAAAHgAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAHgAoAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwQDAwMEBQQEBAQFBwUFBQUFBwgHBwcHBwcICAgICAgICAoKCgoKCgsLCwsLDQ0NDQ0NDQ0NDf/bAEMBAgICAwMDBgMDBg0JBwkNDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDf/dAAQAA//aAAwDAQACEQMRAD8A/JOiiivrD5sKKKKACiiigD//0PyTooor6w+bCiiigAooooA//9k=";
+
+    #[test]
+    fn grid_overlay_renders_cleanly_on_jpeg_and_png_snapshots() {
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(SAMPLE_40X30_JPEG_B64)
+            .expect("decode sample jpeg b64");
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+
+        let gridded_from_jpeg =
+            overlay_norm1000_grid_for_format(&jpeg, StillFormat::Jpeg).expect("grid on jpeg");
+        // Output is crisp PNG with preserved 40x30 dimensions.
+        assert_eq!(&gridded_from_jpeg[..8], b"\x89PNG\r\n\x1a\n");
+        let w = u32::from_be_bytes(gridded_from_jpeg[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(gridded_from_jpeg[20..24].try_into().unwrap());
+        assert_eq!((w, h), (40, 30));
+
+        // PNG path continues to work cleanly too.
+        let gridded_from_png =
+            overlay_norm1000_grid_for_format(&gridded_from_jpeg, StillFormat::Png)
+                .expect("grid on png");
+        assert_eq!(&gridded_from_png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_ne!(gridded_from_png, gridded_from_jpeg);
+
+        // Invalid JPEG fails cleanly.
+        assert!(overlay_norm1000_grid_for_format(b"not-a-jpeg", StillFormat::Jpeg).is_err());
+        assert!(overlay_norm1000_grid(b"not-a-png").is_err());
+    }
+}

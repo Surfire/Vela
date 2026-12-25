@@ -30,6 +30,10 @@ pub const LOCK_STILL_MAX_LONG_EDGE: u32 = 1920;
 /// falling back cleanly to opaque PNG when WIC JPEG is unavailable.
 pub const LOCK_STILL_JPEG_QUALITY: f32 = 0.80;
 
+/// WIC JPEG quality (`0.82`) used for on-demand `SnapshotRequest` captures (`StillFormat::Jpeg`),
+/// balancing crisp UI text with ~15-25x smaller wire payloads vs CPU PNG.
+pub const ON_DEMAND_SNAPSHOT_JPEG_QUALITY: f32 = 0.82;
+
 /// Maximum encoded PNG payload size (6 MiB safety guard matching transport/mobile memory budgets).
 pub const STILL_MAX_PAYLOAD_BYTES: usize = 6 * 1024 * 1024;
 
@@ -212,6 +216,98 @@ where
         },
         payload,
     })
+}
+
+/// Builds an on-demand snapshot [`EncodedStillFrame`] for `ControlMessage::SnapshotRequest`,
+/// honoring `StillFormat::Png` losslessly when requested, encoding `StillFormat::Jpeg` (and
+/// `StillFormat::WebP` fallback on Windows) via `jpeg_encoder` at `jpeg_quality` with clean
+/// fallback to opaque `StillFormat::Png` if JPEG encoding fails or exceeds payload limits.
+#[allow(clippy::too_many_arguments)]
+pub fn build_on_demand_snapshot_with<J>(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    max_long_edge: u32,
+    format: StillFormat,
+    jpeg_quality: f32,
+    jpeg_encoder: J,
+) -> Result<EncodedStillFrame>
+where
+    J: FnOnce(&[u8], u32, u32, usize, f32) -> Result<Vec<u8>>,
+{
+    let (buf, out_w, out_h, out_stride) =
+        downscale_bgra_if_needed(bgra, src_w, src_h, stride, max_long_edge)?;
+    let width = u16::try_from(out_w).context("snapshot width exceeds u16::MAX")?;
+    let height = u16::try_from(out_h).context("snapshot height exceeds u16::MAX")?;
+
+    if matches!(format, StillFormat::Jpeg | StillFormat::WebP) {
+        let q = png_util::clamp_jpeg_quality(jpeg_quality);
+        if let Ok(jpeg) = jpeg_encoder(&buf, out_w, out_h, out_stride, q)
+            && png_util::is_valid_jpeg_bytes(&jpeg)
+            && jpeg.len() <= STILL_MAX_PAYLOAD_BYTES
+        {
+            return Ok(EncodedStillFrame {
+                header: StillFrameHeader {
+                    gop_id,
+                    frame_id,
+                    width,
+                    height,
+                    format: StillFormat::Jpeg,
+                },
+                payload: Bytes::from(jpeg),
+            });
+        }
+    }
+
+    let payload = png_util::encode_bgra_to_png(&buf, out_w, out_h, out_stride, true)?;
+    if payload.len() > STILL_MAX_PAYLOAD_BYTES {
+        bail!(
+            "encoded snapshot PNG {} bytes exceeds {} byte guard ({width}x{height})",
+            payload.len(),
+            STILL_MAX_PAYLOAD_BYTES
+        );
+    }
+    Ok(EncodedStillFrame {
+        header: StillFrameHeader {
+            gop_id,
+            frame_id,
+            width,
+            height,
+            format: StillFormat::Png,
+        },
+        payload,
+    })
+}
+
+/// Builds an on-demand snapshot [`EncodedStillFrame`] using native Windows WIC JPEG at quality
+/// `0.82` for `StillFormat::Jpeg` (and `StillFormat::WebP` fallback), falling back cleanly to
+/// opaque PNG on WIC failure, and honoring `StillFormat::Png` losslessly when requested.
+#[allow(clippy::too_many_arguments)]
+pub fn build_on_demand_snapshot(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    max_long_edge: u32,
+    format: StillFormat,
+) -> Result<EncodedStillFrame> {
+    build_on_demand_snapshot_with(
+        gop_id,
+        frame_id,
+        bgra,
+        src_w,
+        src_h,
+        stride,
+        max_long_edge,
+        format,
+        ON_DEMAND_SNAPSHOT_JPEG_QUALITY,
+        png_util::encode_bgra_to_jpeg,
+    )
 }
 
 /// Builds a compact Winlogon lock-screen [`EncodedStillFrame`] (1080p cap, native Windows WIC
@@ -864,5 +960,100 @@ mod tests {
         assert_eq!(png_still.header.height, 1080);
         assert_eq!(png_still.header.format, StillFormat::Png);
         assert_eq!(&png_still.payload[..8], &PNG_SIGNATURE);
+    }
+
+    #[test]
+    fn build_on_demand_snapshot_honors_jpeg_webp_and_png_with_fallback() {
+        let src_w = 2560u32;
+        let src_h = 1440u32;
+        let stride = (src_w as usize) * 4;
+        let bgra = vec![0x7Au8; stride * (src_h as usize)];
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9];
+
+        // 1. StillFormat::Jpeg encodes via JPEG encoder at 0.82 quality and returns Jpeg header.
+        let mut seen_dims = (0u32, 0u32);
+        let mut seen_q = 0.0f32;
+        let jpeg_snap = build_on_demand_snapshot_with(
+            vela_protocol::SNAPSHOT_GOP_ID,
+            41,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            1280,
+            StillFormat::Jpeg,
+            ON_DEMAND_SNAPSHOT_JPEG_QUALITY,
+            |_buf, w, h, _stride, q| {
+                seen_dims = (w, h);
+                seen_q = q;
+                Ok(fake_jpeg.clone())
+            },
+        )
+        .expect("jpeg snapshot");
+        assert_eq!(seen_dims, (1280, 720));
+        assert!((seen_q - 0.82).abs() < 1e-6);
+        assert_eq!(jpeg_snap.header.format, StillFormat::Jpeg);
+        assert_eq!(
+            (jpeg_snap.header.width, jpeg_snap.header.height),
+            (1280, 720)
+        );
+        assert!(png_util::is_valid_jpeg_bytes(&jpeg_snap.payload));
+
+        // 2. StillFormat::WebP falls back to StillFormat::Jpeg on Windows.
+        let webp_snap = build_on_demand_snapshot_with(
+            vela_protocol::SNAPSHOT_GOP_ID,
+            42,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            1280,
+            StillFormat::WebP,
+            ON_DEMAND_SNAPSHOT_JPEG_QUALITY,
+            |_buf, _w, _h, _stride, _q| Ok(fake_jpeg.clone()),
+        )
+        .expect("webp->jpeg snapshot");
+        assert_eq!(webp_snap.header.format, StillFormat::Jpeg);
+        assert!(png_util::is_valid_jpeg_bytes(&webp_snap.payload));
+
+        // 3. StillFormat::Png honors lossless PNG without invoking JPEG encoder.
+        let mut jpeg_called = false;
+        let png_snap = build_on_demand_snapshot_with(
+            vela_protocol::SNAPSHOT_GOP_ID,
+            43,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            1280,
+            StillFormat::Png,
+            ON_DEMAND_SNAPSHOT_JPEG_QUALITY,
+            |_buf, _w, _h, _stride, _q| {
+                jpeg_called = true;
+                Ok(fake_jpeg.clone())
+            },
+        )
+        .expect("png snapshot");
+        assert!(!jpeg_called);
+        assert_eq!(png_snap.header.format, StillFormat::Png);
+        assert_eq!((png_snap.header.width, png_snap.header.height), (1280, 720));
+        assert_eq!(&png_snap.payload[..8], &PNG_SIGNATURE);
+
+        // 4. WIC JPEG failure falls back cleanly to StillFormat::Png.
+        let fallback_snap = build_on_demand_snapshot_with(
+            vela_protocol::SNAPSHOT_GOP_ID,
+            44,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            1280,
+            StillFormat::Jpeg,
+            ON_DEMAND_SNAPSHOT_JPEG_QUALITY,
+            |_buf, _w, _h, _stride, _q| anyhow::bail!("simulated WIC JPEG failure"),
+        )
+        .expect("jpeg->png fallback snapshot");
+        assert_eq!(fallback_snap.header.format, StillFormat::Png);
+        assert_eq!(&fallback_snap.payload[..8], &PNG_SIGNATURE);
     }
 }

@@ -1324,7 +1324,7 @@ impl HostPlatform for LiveWindowsPlatform {
         display_id: Option<&str>,
         window_id: Option<u32>,
         max_width: u16,
-        _format: StillFormat,
+        format: StillFormat,
     ) -> Result<EncodedStillFrame, (String, String, bool)> {
         let bounds = if let Some(raw) = display_id
             && !raw.trim().is_empty()
@@ -1343,7 +1343,7 @@ impl HostPlatform for LiveWindowsPlatform {
         } else {
             self.resolved_monitor_bounds()
         };
-        capture_on_demand_snapshot(request_id, bounds, window_id, max_width)
+        capture_on_demand_snapshot(request_id, bounds, window_id, max_width, format)
             .map_err(|e| ("CAPTURE_FAILED".into(), e.to_string(), true))
     }
 
