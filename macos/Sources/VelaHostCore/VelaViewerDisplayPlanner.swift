@@ -53,7 +53,7 @@ public enum VelaViewerDisplayMode: String, Codable, CaseIterable, Sendable, Equa
 }
 
 /// Concrete remote display target computed by `VelaViewerDisplayPlanner`.
-public struct VelaViewerDisplayTarget: Sendable, Equatable {
+public struct VelaViewerDisplayTarget: Sendable, Equatable, Hashable {
     public let width: UInt16
     public let height: UInt16
     public let scale: UInt8
@@ -81,6 +81,70 @@ public enum VelaViewerDisplayPlanner {
     public static let minHeight: UInt16 = 720
     public static let maxWidth: UInt16 = 3840
     public static let maxHeight: UInt16 = 2400
+
+    /// Aspect-ratio threshold separating `16:10` / notched MacBook / `3:2` canvases (`< 1.69`)
+    /// from `16:9` / ultra-wide canvases (`>= 1.69`).
+    public static let aspect16x9Threshold: CGFloat = 1.69
+
+    /// Discrete `16:10` HiDPI (`200%` DPI) VDD rungs supported by Windows virtual displays
+    /// (`MttVdd` / `SudoVDA`), ordered ascending by physical width.
+    public static let windowsVdd16x10RetinaRungs: [VelaViewerDisplayTarget] = [
+        VelaViewerDisplayTarget(width: 2560, height: 1600, scale: 2, orientation: .landscape),
+        VelaViewerDisplayTarget(width: 2880, height: 1800, scale: 2, orientation: .landscape),
+        VelaViewerDisplayTarget(width: 3200, height: 2000, scale: 2, orientation: .landscape),
+        VelaViewerDisplayTarget(width: 3840, height: 2400, scale: 2, orientation: .landscape),
+    ]
+
+    /// Discrete `16:9` HiDPI (`200%` DPI) VDD rungs supported by Windows virtual displays.
+    public static let windowsVdd16x9RetinaRungs: [VelaViewerDisplayTarget] = [
+        VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 2, orientation: .landscape),
+    ]
+
+    /// Discrete `16:10` `100%` DPI (`scale = 1`) VDD rungs supported by Windows virtual displays.
+    public static let windowsVdd16x10StandardRungs: [VelaViewerDisplayTarget] = [
+        VelaViewerDisplayTarget(width: 1920, height: 1200, scale: 1, orientation: .landscape),
+        VelaViewerDisplayTarget(width: 2560, height: 1600, scale: 1, orientation: .landscape),
+    ]
+
+    /// Discrete `16:9` `100%` DPI (`scale = 1`) VDD rungs supported by Windows virtual displays.
+    public static let windowsVdd16x9StandardRungs: [VelaViewerDisplayTarget] = [
+        VelaViewerDisplayTarget(width: 1920, height: 1080, scale: 1, orientation: .landscape),
+        VelaViewerDisplayTarget(width: 2560, height: 1440, scale: 1, orientation: .landscape),
+    ]
+
+    /// Picks the nearest discrete rung by target physical width from a non-empty ladder.
+    private static func nearestRung(
+        in rungs: [VelaViewerDisplayTarget],
+        targetWidth: CGFloat
+    ) -> VelaViewerDisplayTarget {
+        var best = rungs[0]
+        var bestDiff = abs(CGFloat(best.width) - targetWidth)
+        for rung in rungs.dropFirst() {
+            let diff = abs(CGFloat(rung.width) - targetWidth)
+            if diff < bestDiff {
+                best = rung
+                bestDiff = diff
+            }
+        }
+        return best
+    }
+
+    /// Quantizes a macOS viewer canvas to a discrete Windows VDD rung (`16:10` vs `16:9`) so
+    /// dragging a window never spams arbitrary invalid pixel dimensions into `MttVdd`
+    /// (`DISP_CHANGE_BADMODE`) or causes DWM black flashes.
+    public static func quantizedWindowsVddTarget(
+        aspect: CGFloat,
+        targetPhysicalWidth: CGFloat,
+        scale: UInt8
+    ) -> VelaViewerDisplayTarget {
+        let is16x10Family = aspect < aspect16x9Threshold
+        if scale >= 2 {
+            let ladder = is16x10Family ? windowsVdd16x10RetinaRungs : windowsVdd16x9RetinaRungs
+            return nearestRung(in: ladder, targetWidth: targetPhysicalWidth)
+        }
+        let ladder = is16x10Family ? windowsVdd16x10StandardRungs : windowsVdd16x9StandardRungs
+        return nearestRung(in: ladder, targetWidth: targetPhysicalWidth)
+    }
 
     /// Computes target remote `(width, height, scale, orientation)` for the viewer canvas.
     ///
@@ -127,6 +191,9 @@ public enum VelaViewerDisplayPlanner {
             let targetLong = isFullScreen
                 ? min(max(safeW, 1920), 2560)
                 : min(max(safeW * (safeBacking >= 1.5 ? 1.5 : 1.0), 1680), 2560)
+            if normalizedOs == "windows" {
+                return quantizedWindowsVddTarget(aspect: aspect, targetPhysicalWidth: targetLong, scale: 1)
+            }
             let dims = clampEvenDimensions(width: targetLong, height: targetLong / aspect)
             return VelaViewerDisplayTarget(
                 width: dims.width,
@@ -136,6 +203,9 @@ public enum VelaViewerDisplayPlanner {
             )
 
         case .retina2x:
+            if normalizedOs == "windows" {
+                return quantizedWindowsVddTarget(aspect: aspect, targetPhysicalWidth: rawPhysW, scale: 2)
+            }
             let dims = clampEvenDimensions(width: rawPhysW, height: rawPhysH)
             return VelaViewerDisplayTarget(
                 width: dims.width,
@@ -166,10 +236,9 @@ public enum VelaViewerDisplayPlanner {
             }
 
             // Windows (and unknown desktop) Hosts:
-            // Standard Windows VDD drivers expose {1920×1080, 2560×1440, 2560×1600, 3840×2160}
-            // with integer scale {1 = 100%, 2 = 200%}. Match the Mac's logical desktop width so
-            // icons & text look nearly 1:1 identical to macOS (never 70%-tiny 2560@1x on a 14" MBP,
-            // and never 141%-giant 2560@2x!).
+            // Match the client canvas aspect family (`16:10` vs `16:9`) and quantize strictly onto
+            // discrete VDD rungs so MacBook Pro `16:10` displays get native-aspect Retina sharpness
+            // without letterboxing or `DISP_CHANGE_BADMODE` resize spam.
             let macLogicalW: CGFloat = {
                 if let scr = screenLogicalSize, scr.width.isFinite, scr.width >= 640 {
                     return scr.width
@@ -178,19 +247,18 @@ public enum VelaViewerDisplayPlanner {
             }()
 
             if macLogicalW > 2100 {
-                // 27" 5K / 2560×1440 logical desktop Mac -> 2560×1440 @ 100% matches Mac 1:1.
-                return VelaViewerDisplayTarget(width: 2560, height: 1440, scale: 1, orientation: .landscape)
+                // 27" 5K / 2560pt logical desktop Mac -> 2560×1440 (16:9) or 2560×1600 (16:10) @ 100%.
+                return quantizedWindowsVddTarget(aspect: aspect, targetPhysicalWidth: 2560, scale: 1)
             }
 
-            // MacBook Air/Pro (1440..1800pt logical) or 4K Display (1920pt logical):
-            // Both `3840×2160 @ 200%` and `1920×1080 @ 100%` yield an exact `1920×1080` logical
-            // Windows desktop (~94% match to 1800pt MBP — virtually identical icon size to macOS!).
-            // Use true Retina `3840×2160 @ 200%` on Retina displays (unless explicitly on a low-bandwidth
-            // windowed link where `1920×1080 @ 100%` delivers 4x lighter stream with identical icon size).
+            // Retina MacBook Air/Pro or 4K Display:
+            // Use discrete `16:10` (`2560×1600`..`3840×2400 @ 2x`) or `16:9` (`3840×2160 @ 2x`)
+            // Retina VDD rungs on LAN or fullscreen; drop to matching-aspect `1920×1200` / `1920×1080`
+            // `@ 1x` on non-Retina screens or low-bandwidth WAN windowed sessions.
             if safeBacking >= 1.5 && (isFullScreen || !preferLowBandwidth) {
-                return VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 2, orientation: .landscape)
+                return quantizedWindowsVddTarget(aspect: aspect, targetPhysicalWidth: rawPhysW, scale: 2)
             }
-            return VelaViewerDisplayTarget(width: 1920, height: 1080, scale: 1, orientation: .landscape)
+            return quantizedWindowsVddTarget(aspect: aspect, targetPhysicalWidth: 1920, scale: 1)
 
         case .hd1080p, .qhd1440p, .uhd4k:
             return VelaViewerDisplayTarget(width: 1920, height: 1080, scale: 1, orientation: .landscape)
@@ -222,14 +290,17 @@ public enum VelaViewerDisplayPlanner {
         }
 
         // 2. Symmetric guard: if the viewer requested 200% Retina DPI (`scale == 2`) on a >=2880px
-        // display (e.g. 3840×2160) and Windows restored a stale saved profile with `scale == 1`
-        // (microscopic 100% icons on 4K!), immediately send `SetOrientation(..., scale: 2)` so the
-        // host applies 200% DPI AND updates its persisted workspace profile cleanly.
+        // display (or on an intentionally requested discrete Retina rung like `2560×1600 @ 2x`) and
+        // Windows restored a stale saved profile with `scale == 1` (microscopic 100% icons!),
+        // immediately send `SetOrientation(..., scale: 2)` so the host applies 200% DPI cleanly.
         let longEdge = max(resolvedWidth, resolvedHeight)
+        let hostHonoredRequestedResolution = requestedTarget.map {
+            $0.width == resolvedWidth && $0.height == resolvedHeight
+        } ?? false
         if let requested = requestedTarget,
            requested.scale >= 2,
            resolvedScale == 1,
-           longEdge >= minRetinaAutoPhysicalWidth {
+           (longEdge >= minRetinaAutoPhysicalWidth || hostHonoredRequestedResolution) {
             return VelaViewerDisplayTarget(
                 width: resolvedWidth & ~1,
                 height: resolvedHeight & ~1,
@@ -238,11 +309,17 @@ public enum VelaViewerDisplayPlanner {
             )
         }
 
-        // 3. If we requested 4K Retina (`3840×2160 @ 2x`) in `.auto` mode and the host fell back to
+        // 3. If we requested a larger Retina target in `.auto` mode and the host fell back to
         // a smaller resolution (e.g. `1920×1080` or `2560×1600`) while keeping `scale = 2` (giant icons!),
-        // drop to `1920×1080 @ scale = 1` (preserving the Mac-matched logical icon size cleanly).
+        // drop to `scale = 1`. Do NOT downscale when the host honored our intentionally requested
+        // discrete Retina rung (such as `2560×1600 @ 2x`).
         guard mode == .auto else { return nil }
         guard resolvedScale >= 2 else { return nil }
+        if let requested = requestedTarget,
+           requested.scale >= 2,
+           hostHonoredRequestedResolution {
+            return nil
+        }
         guard longEdge < minRetinaAutoPhysicalWidth else { return nil }
         if resolvedWidth >= 2400 {
             return VelaViewerDisplayTarget(width: 1920, height: 1080, scale: 1, orientation: .landscape)

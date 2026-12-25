@@ -13,9 +13,9 @@ final class VelaDesktopClientTests: XCTestCase {
     // MARK: - VelaViewerDisplayPlanner Tests
 
     func testDisplayPlannerAutoMatchesMacLogicalScaleOnWindowsAndMacHosts() {
-        // Retina 14" MacBook Pro (1800×1169 logical, 2x Retina) connecting to Windows:
-        // Requests 3840×2160 @ 200% DPI (= 1920×1080 logical -> 94% 1:1 match to Mac icon scale!).
-        let winTarget = VelaViewerDisplayPlanner.plan(
+        // Retina 14" MacBook Pro (16:10 windowed 1200×760 @ 2x) connecting to Windows:
+        // Snaps to discrete 16:10 HiDPI VDD rung 2560×1600 @ 200% (no 16:9 letterboxing).
+        let win16x10Target = VelaViewerDisplayPlanner.plan(
             mode: .auto,
             logicalSize: CGSize(width: 1200, height: 760),
             backingScale: 2.0,
@@ -23,7 +23,18 @@ final class VelaDesktopClientTests: XCTestCase {
             hostOs: "windows",
             screenLogicalSize: CGSize(width: 1800, height: 1169)
         )
-        XCTAssertEqual(winTarget, VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 2, orientation: .landscape))
+        XCTAssertEqual(win16x10Target, VelaViewerDisplayTarget(width: 2560, height: 1600, scale: 2, orientation: .landscape))
+
+        // 16:9 Retina display connecting to Windows -> 3840×2160 @ 200% DPI.
+        let win16x9Target = VelaViewerDisplayPlanner.plan(
+            mode: .auto,
+            logicalSize: CGSize(width: 1920, height: 1080),
+            backingScale: 2.0,
+            isFullScreen: true,
+            hostOs: "windows",
+            screenLogicalSize: CGSize(width: 1920, height: 1080)
+        )
+        XCTAssertEqual(win16x9Target, VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 2, orientation: .landscape))
 
         // macOS Host (CGVirtualDisplay supports custom Retina dims) -> exact 1:1 native Retina pixels.
         let macTarget = VelaViewerDisplayPlanner.plan(
@@ -806,7 +817,8 @@ final class VelaDesktopClientTests: XCTestCase {
         let fourthHost = VelaSavedHost(id: "win-2", name: "RenderNode", hostOs: "windows", lanIp: "192.168.1.40")
         let fifthHost = VelaSavedHost(id: "win-3", name: "ExtraHost", hostOs: "windows", lanIp: "192.168.1.50")
 
-        // 1. Open v0.6 Mac host, receive HostDisplaysUpdate defaulting to "virtual" -> viewer auto-requests "primary" once
+        // 1. Open v0.6 Mac host with preferredDisplayTarget == nil, receive HostDisplaysUpdate defaulting to "virtual"
+        //    -> viewer honors Host's activeDisplayId ("virtual") without overriding it back to "primary".
         let open1 = pool.openSlot(for: macHost)
         XCTAssertFalse(open1.atCapacity)
         XCTAssertTrue(pool.isSlotActive("mac-1"))
@@ -824,7 +836,8 @@ final class VelaDesktopClientTests: XCTestCase {
             activeDisplayId: "virtual",
             virtualSupported: true
         )
-        XCTAssertEqual(initialCmds, [VelaViewerSlotCommand(slotId: "mac-1", kind: .displayTarget("primary"))])
+        XCTAssertTrue(initialCmds.isEmpty, "Unset preferredDisplayTarget must honor Host's activeDisplayId")
+        XCTAssertEqual(pool.slot(for: "mac-1")?.activeDisplayId, "virtual")
 
         // 2. Open 2nd host (Windows v0.6): outgoing v0.6 mac-1 MUST receive VideoStreamControl(paused: true) + AudioControl(false)
         let open2 = pool.openSlot(for: winHost)
@@ -3059,5 +3072,556 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(items[0].1, "/tmp/vela_file_77.tmp")
         XCTAssertEqual(items[0].2, 4096)
         XCTAssertEqual(items[0].3, "deadbeef")
+    }
+
+    // MARK: - Retina macOS Viewer Pillars (Bonjour LAN Merge, RTT WAN Route, Virtual Default, 16:10 Rungs, Atomic Still Dismiss)
+
+    func testSavedHostBonjourLanMergePreservesFallbacksAndBlocksSpoofing() {
+        let fpA = String(repeating: "a1", count: 32)
+        let fpB = String(repeating: "b2", count: 32)
+        let saved = VelaSavedHost(
+            id: "win-saved-1",
+            name: "Workstation",
+            hostOs: "windows",
+            lanIp: "192.168.1.50",
+            tailscaleIp: "100.64.0.50",
+            port: 47890,
+            fingerprint: fpA,
+            p2pEndpointId: String(repeating: "c3", count: 32)
+        )
+
+        let discoveredOther = VelaDiscoveredHost(
+            id: fpB,
+            name: "OtherPC",
+            hostOs: "windows",
+            lanIp: "192.168.1.77",
+            tailscaleIp: "",
+            port: 47890,
+            fingerprint: fpB
+        )
+        let discoveredLive = VelaDiscoveredHost(
+            id: fpA,
+            name: "Workstation",
+            hostOs: "windows",
+            lanIp: "192.168.1.88",
+            tailscaleIp: "",
+            port: 47892,
+            fingerprint: fpA
+        )
+
+        // 1. Fingerprint match merges live Bonjour LAN IP & port first while keeping Tailscale + P2P fallbacks.
+        let merged = VelaViewerSessionPool.ephemeralDialHost(
+            for: saved,
+            mergingDiscovered: [discoveredOther, discoveredLive]
+        )
+        XCTAssertEqual(merged.lanIp, "192.168.1.88")
+        XCTAssertEqual(merged.port, 47892)
+        XCTAssertEqual(merged.tailscaleIp, "100.64.0.50")
+        XCTAssertEqual(merged.p2pEndpointId, saved.p2pEndpointId)
+        XCTAssertEqual(merged.candidatesCSV, "192.168.1.88:47892,100.64.0.50:47892")
+        // Original saved struct is untouched (ephemeral only).
+        XCTAssertEqual(saved.lanIp, "192.168.1.50")
+
+        // 2. Pinned saved host MUST reject a spoofed mDNS advertisement with matching name but empty/wrong fingerprint.
+        let spoofedSameName = VelaDiscoveredHost(
+            id: "spoof-1",
+            name: "Workstation",
+            hostOs: "windows",
+            lanIp: "192.168.1.250",
+            tailscaleIp: "",
+            port: 47890,
+            fingerprint: ""
+        )
+        let unmerged = VelaViewerSessionPool.ephemeralDialHost(
+            for: saved,
+            mergingDiscovered: [spoofedSameName, discoveredOther]
+        )
+        XCTAssertEqual(unmerged.lanIp, "192.168.1.50", "Spoofed mDNS without matching fingerprint must be ignored")
+        XCTAssertEqual(unmerged.port, 47890)
+
+        // 3. Unpinned saved host (fingerprint == "") matches unique Bonjour host by name + OS.
+        let unpinned = VelaSavedHost(
+            id: "win-unpinned",
+            name: "Workstation",
+            hostOs: "windows",
+            lanIp: "",
+            tailscaleIp: "100.64.0.50",
+            port: 47890,
+            fingerprint: ""
+        )
+        let mergedByName = VelaViewerSessionPool.ephemeralDialHost(
+            for: unpinned,
+            mergingDiscovered: [discoveredLive]
+        )
+        XCTAssertEqual(mergedByName.lanIp, "192.168.1.88")
+        XCTAssertEqual(mergedByName.tailscaleIp, "100.64.0.50")
+    }
+
+    func testMeasuredRttDrivesIsLikelyWanRouteWithHysteresis() {
+        let pool = VelaViewerSessionPool()
+        let host = VelaSavedHost(
+            id: "win-ts",
+            name: "Tailscale-PC",
+            hostOs: "windows",
+            tailscaleIp: "100.64.0.12"
+        )
+        let open = pool.openSlot(for: host)
+        // Initial address hint over Tailscale CGNAT starts as WAN before first RTT sample arrives.
+        let conn = pool.markSlotTransportConnected(
+            epoch: open.connectionEpoch,
+            remote: "100.64.0.12:47890",
+            fingerprint: String(repeating: "e5", count: 32),
+            isLikelyWanRoute: true
+        )
+        XCTAssertEqual(conn?.isLikelyWanRoute, true)
+        XCTAssertEqual(pool.slot(for: "win-ts")?.isLikelyWanRoute, true)
+
+        // 1-2 low-RTT pongs (< 10ms) do not flip yet; 3rd sustained pong flips WAN -> LAN!
+        let p1 = pool.recordPong(epoch: open.connectionEpoch, measuredRttMs: 3, bitrateKbps: 35_000, screenMaxHz: 120, now: 100)
+        XCTAssertEqual(p1?.isLikelyWanRoute, true)
+        XCTAssertEqual(p1?.didChangeWanRoute, false)
+
+        // Deadband sample (12ms, between 10 and 15ms) resets streak and preserves current WAN state.
+        let pDead = pool.recordPong(epoch: open.connectionEpoch, measuredRttMs: 12, bitrateKbps: 35_000, screenMaxHz: 120, now: 102)
+        XCTAssertEqual(pDead?.isLikelyWanRoute, true)
+        XCTAssertEqual(pDead?.didChangeWanRoute, false)
+
+        // 3 consecutive < 10ms samples flip isLikelyWanRoute to false (LAN).
+        for i in 0..<2 {
+            let p = pool.recordPong(epoch: open.connectionEpoch, measuredRttMs: 4, bitrateKbps: 35_000, screenMaxHz: 120, now: 104 + Double(i * 2))
+            XCTAssertEqual(p?.isLikelyWanRoute, true)
+            XCTAssertEqual(p?.didChangeWanRoute, false)
+        }
+        let flippedLan = pool.recordPong(epoch: open.connectionEpoch, measuredRttMs: 4, bitrateKbps: 35_000, screenMaxHz: 120, now: 108)
+        XCTAssertEqual(flippedLan?.isLikelyWanRoute, false)
+        XCTAssertEqual(flippedLan?.didChangeWanRoute, true)
+        XCTAssertEqual(pool.slot(for: "win-ts")?.isLikelyWanRoute, false)
+
+        // Single high-RTT blip (25ms) followed by 5ms does NOT flip back to WAN.
+        let blip = pool.recordPong(epoch: open.connectionEpoch, measuredRttMs: 25, bitrateKbps: 30_000, screenMaxHz: 120, now: 110)
+        XCTAssertEqual(blip?.isLikelyWanRoute, false)
+        XCTAssertEqual(blip?.didChangeWanRoute, false)
+        let recover = pool.recordPong(epoch: open.connectionEpoch, measuredRttMs: 5, bitrateKbps: 35_000, screenMaxHz: 120, now: 112)
+        XCTAssertEqual(recover?.isLikelyWanRoute, false)
+
+        // 3 consecutive >= 15ms samples flip LAN -> WAN.
+        for i in 0..<2 {
+            let p = pool.recordPong(epoch: open.connectionEpoch, measuredRttMs: 18, bitrateKbps: 20_000, screenMaxHz: 120, now: 114 + Double(i * 2))
+            XCTAssertEqual(p?.isLikelyWanRoute, false)
+            XCTAssertEqual(p?.didChangeWanRoute, false)
+        }
+        let flippedWan = pool.recordPong(epoch: open.connectionEpoch, measuredRttMs: 18, bitrateKbps: 20_000, screenMaxHz: 120, now: 118)
+        XCTAssertEqual(flippedWan?.isLikelyWanRoute, true)
+        XCTAssertEqual(flippedWan?.didChangeWanRoute, true)
+        XCTAssertEqual(pool.slot(for: "win-ts")?.isLikelyWanRoute, true)
+    }
+
+    func testDisplayTargetHonorsHostVirtualWhenUnsetAndRespectsExplicitChoice() {
+        let pool = VelaViewerSessionPool()
+        let displays = [
+            VelaHostDisplayInfo(id: "virtual", name: "虚拟副屏", width: 2880, height: 1800, scale: 2, isPrimary: false, isVirtual: true),
+            VelaHostDisplayInfo(id: "primary", name: "Display 1", width: 2560, height: 1440, scale: 1, isPrimary: true, isVirtual: false),
+        ]
+
+        // 1. preferredDisplayTarget == nil -> honors Windows Host's activeDisplayId == "virtual" (no override!)
+        let defaultHost = VelaSavedHost(
+            id: "win-default",
+            name: "Win-Default",
+            hostOs: "windows",
+            lanIp: "192.168.1.30",
+            preferredDisplayTarget: nil
+        )
+        XCTAssertNil(defaultHost.explicitDisplayTarget)
+        _ = pool.openSlot(for: defaultHost)
+        pool.updateSlot("win-default") { $0.isConnecting = false; $0.isConnected = true }
+        let defaultCmds = pool.handleHostDisplaysUpdate(
+            slotId: "win-default",
+            displays: displays,
+            activeDisplayId: "virtual",
+            virtualSupported: true
+        )
+        XCTAssertTrue(defaultCmds.isEmpty, "Must honor Host's virtual display when preferredDisplayTarget is nil")
+        XCTAssertEqual(pool.slot(for: "win-default")?.activeDisplayId, "virtual")
+
+        // 2. Explicit preferredDisplayTarget == "primary" -> switches away from "virtual" to "primary"
+        let explicitPrimary = VelaSavedHost(
+            id: "win-primary",
+            name: "Win-Primary",
+            hostOs: "windows",
+            lanIp: "192.168.1.31",
+            preferredDisplayTarget: "primary"
+        )
+        XCTAssertEqual(explicitPrimary.explicitDisplayTarget, "primary")
+        _ = pool.openSlot(for: explicitPrimary)
+        pool.updateSlot("win-primary") { $0.isConnecting = false; $0.isConnected = true }
+        let primaryCmds = pool.handleHostDisplaysUpdate(
+            slotId: "win-primary",
+            displays: displays,
+            activeDisplayId: "virtual",
+            virtualSupported: true
+        )
+        XCTAssertEqual(primaryCmds, [VelaViewerSlotCommand(slotId: "win-primary", kind: .displayTarget("primary"))])
+        XCTAssertEqual(pool.slot(for: "win-primary")?.activeDisplayId, "primary")
+
+        // 3. Explicit preferredDisplayTarget == "virtual" -> switches from "primary" to "virtual"
+        let explicitVirtual = VelaSavedHost(
+            id: "win-virtual",
+            name: "Win-Virtual",
+            hostOs: "windows",
+            lanIp: "192.168.1.32",
+            preferredDisplayTarget: "virtual"
+        )
+        _ = pool.openSlot(for: explicitVirtual)
+        pool.updateSlot("win-virtual") { $0.isConnecting = false; $0.isConnected = true }
+        let virtualCmds = pool.handleHostDisplaysUpdate(
+            slotId: "win-virtual",
+            displays: displays,
+            activeDisplayId: "primary",
+            virtualSupported: true
+        )
+        XCTAssertEqual(virtualCmds, [VelaViewerSlotCommand(slotId: "win-virtual", kind: .displayTarget("virtual"))])
+        XCTAssertEqual(pool.slot(for: "win-virtual")?.activeDisplayId, "virtual")
+    }
+
+    func testDisplayPlanner16x10RetinaVddRungsAndDiscreteResizeQuantization() {
+        // 16:10 / notched MacBook Pro Retina rungs on Windows Host:
+        // 2560×1600@2x, 2880×1800@2x, 3200×2000@2x, 3840×2400@2x
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.plan(
+                mode: .auto,
+                logicalSize: CGSize(width: 1200, height: 760),
+                backingScale: 2.0,
+                isFullScreen: false,
+                hostOs: "windows",
+                screenLogicalSize: CGSize(width: 1512, height: 982)
+            ),
+            VelaViewerDisplayTarget(width: 2560, height: 1600, scale: 2, orientation: .landscape)
+        )
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.plan(
+                mode: .auto,
+                logicalSize: CGSize(width: 1440, height: 900),
+                backingScale: 2.0,
+                isFullScreen: true,
+                hostOs: "windows",
+                screenLogicalSize: CGSize(width: 1440, height: 900)
+            ),
+            VelaViewerDisplayTarget(width: 2880, height: 1800, scale: 2, orientation: .landscape)
+        )
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.plan(
+                mode: .auto,
+                logicalSize: CGSize(width: 1728, height: 1117),
+                backingScale: 2.0,
+                isFullScreen: true,
+                hostOs: "windows",
+                screenLogicalSize: CGSize(width: 1728, height: 1117)
+            ),
+            VelaViewerDisplayTarget(width: 3200, height: 2000, scale: 2, orientation: .landscape)
+        )
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.plan(
+                mode: .auto,
+                logicalSize: CGSize(width: 1800, height: 1169),
+                backingScale: 2.0,
+                isFullScreen: true,
+                hostOs: "windows",
+                screenLogicalSize: CGSize(width: 1800, height: 1169)
+            ),
+            VelaViewerDisplayTarget(width: 3840, height: 2400, scale: 2, orientation: .landscape)
+        )
+
+        // 3:2 canvas maps to 16:10 family (closest standard VDD aspect, never 16:9 letterbox).
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.plan(
+                mode: .auto,
+                logicalSize: CGSize(width: 1200, height: 800),
+                backingScale: 2.0,
+                isFullScreen: false,
+                hostOs: "windows",
+                screenLogicalSize: CGSize(width: 1512, height: 982)
+            ),
+            VelaViewerDisplayTarget(width: 2560, height: 1600, scale: 2, orientation: .landscape)
+        )
+
+        // Low-bandwidth WAN windowed mode drops 16:10 to 1920×1200@1x and 16:9 to 1920×1080@1x,
+        // while fullscreen retains Retina @2x.
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.plan(
+                mode: .auto,
+                logicalSize: CGSize(width: 1200, height: 760),
+                backingScale: 2.0,
+                isFullScreen: false,
+                hostOs: "windows",
+                screenLogicalSize: CGSize(width: 1512, height: 982),
+                preferLowBandwidth: true
+            ),
+            VelaViewerDisplayTarget(width: 1920, height: 1200, scale: 1, orientation: .landscape)
+        )
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.plan(
+                mode: .auto,
+                logicalSize: CGSize(width: 1280, height: 720),
+                backingScale: 2.0,
+                isFullScreen: false,
+                hostOs: "windows",
+                screenLogicalSize: CGSize(width: 1920, height: 1080),
+                preferLowBandwidth: true
+            ),
+            VelaViewerDisplayTarget(width: 1920, height: 1080, scale: 1, orientation: .landscape)
+        )
+
+        // Continuous window dragging within a rung quantizes to the EXACT same discrete VDD target
+        // in both `.auto` and `.retina2x` (preventing arbitrary DISP_CHANGE_BADMODE resize spam).
+        let dragSizes = [
+            CGSize(width: 1180, height: 740),
+            CGSize(width: 1225, height: 768),
+            CGSize(width: 1280, height: 800),
+            CGSize(width: 1320, height: 826),
+        ]
+        for mode in [VelaViewerDisplayMode.auto, .retina2x] {
+            let targets = dragSizes.map {
+                VelaViewerDisplayPlanner.plan(
+                    mode: mode,
+                    logicalSize: $0,
+                    backingScale: 2.0,
+                    isFullScreen: false,
+                    hostOs: "windows",
+                    screenLogicalSize: CGSize(width: 1512, height: 982)
+                )
+            }
+            XCTAssertEqual(Set(targets).count, 1, "Window drag within one rung must not spam distinct targets in \(mode)")
+            XCTAssertEqual(targets.first, VelaViewerDisplayTarget(width: 2560, height: 1600, scale: 2, orientation: .landscape))
+        }
+
+        // Corrective fallback MUST accept intentionally requested 2560×1600@2x rung without downscaling,
+        // and MUST restore scale=2 if Windows applied a stale scale=1 profile for 2560×1600.
+        let requested2560 = VelaViewerDisplayTarget(width: 2560, height: 1600, scale: 2, orientation: .landscape)
+        XCTAssertNil(
+            VelaViewerDisplayPlanner.correctiveFallbackTarget(
+                mode: .auto,
+                requestedTarget: requested2560,
+                resolvedWidth: 2560,
+                resolvedHeight: 1600,
+                resolvedScale: 2
+            )
+        )
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.correctiveFallbackTarget(
+                mode: .auto,
+                requestedTarget: requested2560,
+                resolvedWidth: 2560,
+                resolvedHeight: 1600,
+                resolvedScale: 1
+            ),
+            requested2560
+        )
+    }
+
+    @MainActor
+    func testAtomicStillDismissAndJpegStillFrameDecode() async throws {
+        // 1. Encode a real JPEG still (StillFormat::Jpeg = 3) and verify wire header + ImageIO decode.
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: 8,
+            height: 8,
+            bitsPerComponent: 8,
+            bytesPerRow: 32,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.9, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        let cgImg = try XCTUnwrap(ctx.makeImage())
+
+        let jpegData = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(
+            jpegData as CFMutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ))
+        CGImageDestinationAddImage(dest, cgImg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        // Build 13-byte big-endian StillFrameHeader (gop=1, frame=2, 8x8, format=3 Jpeg) + JPEG payload.
+        var wire = Data()
+        var gopBE = UInt32(1).bigEndian
+        var frameBE = UInt32(2).bigEndian
+        var wBE = UInt16(8).bigEndian
+        var hBE = UInt16(8).bigEndian
+        wire.append(Data(bytes: &gopBE, count: 4))
+        wire.append(Data(bytes: &frameBE, count: 4))
+        wire.append(Data(bytes: &wBE, count: 2))
+        wire.append(Data(bytes: &hBE, count: 2))
+        wire.append(UInt8(3)) // StillFormat::Jpeg
+        wire.append(jpegData as Data)
+
+        let decodedStill = try XCTUnwrap(VelaDecodedStillFrame.decode(wire))
+        XCTAssertEqual(decodedStill.format, 3)
+        XCTAssertEqual(decodedStill.width, 8)
+        XCTAssertEqual(decodedStill.height, 8)
+
+        // 2. Encode 2 real HEVC frames via VideoToolbox.
+        let width: Int32 = 320
+        let height: Int32 = 180
+        final class EncodedCollector: @unchecked Sendable {
+            var frames: [(isKey: Bool, annexB: Data)] = []
+        }
+        let collector = EncodedCollector()
+        var compSessionOpt: VTCompressionSession?
+        let createSt = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &compSessionOpt
+        )
+        XCTAssertEqual(createSt, noErr)
+        let compSession = try XCTUnwrap(compSessionOpt)
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTCompressionSessionPrepareToEncodeFrames(compSession)
+
+        for idx in 0..<2 {
+            var pbOpt: CVPixelBuffer?
+            let pbSt = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                Int(width),
+                Int(height),
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                nil,
+                &pbOpt
+            )
+            XCTAssertEqual(pbSt, noErr)
+            let pb = try XCTUnwrap(pbOpt)
+            let pts = CMTime(value: CMTimeValue(idx) * 16_666, timescale: 1_000_000)
+            let props: CFDictionary? = idx == 0 ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
+            let encSt = VTCompressionSessionEncodeFrame(
+                compSession,
+                imageBuffer: pb,
+                presentationTimeStamp: pts,
+                duration: .invalid,
+                frameProperties: props,
+                infoFlagsOut: nil
+            ) { status, _, sb in
+                guard status == noErr, let sb else { return }
+                let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
+                let isKey = !((atts?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false)
+                var annexB = Data()
+                let sc: [UInt8] = [0, 0, 0, 1]
+                if isKey, let fmt = CMSampleBufferGetFormatDescription(sb) {
+                    var cnt = 0
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &cnt, nalUnitHeaderLengthOut: nil)
+                    for psIdx in 0..<cnt {
+                        var ptr: UnsafePointer<UInt8>?
+                        var sz = 0
+                        if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: psIdx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &sz, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let ptr {
+                            annexB.append(contentsOf: sc)
+                            annexB.append(ptr, count: sz)
+                        }
+                    }
+                }
+                if let bb = CMSampleBufferGetDataBuffer(sb) {
+                    var totalLen = 0
+                    var dataPtr: UnsafeMutablePointer<CChar>?
+                    if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr, let dataPtr {
+                        var off = 0
+                        while off + 4 <= totalLen {
+                            let nalLen = Int((UInt32(UInt8(bitPattern: dataPtr[off])) << 24)
+                                | (UInt32(UInt8(bitPattern: dataPtr[off + 1])) << 16)
+                                | (UInt32(UInt8(bitPattern: dataPtr[off + 2])) << 8)
+                                | UInt32(UInt8(bitPattern: dataPtr[off + 3])))
+                            off += 4
+                            if nalLen > 0 && off + nalLen <= totalLen {
+                                annexB.append(contentsOf: sc)
+                                annexB.append(UnsafeRawPointer(dataPtr.advanced(by: off)).assumingMemoryBound(to: UInt8.self), count: nalLen)
+                                off += nalLen
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                }
+                if !annexB.isEmpty {
+                    collector.frames.append((isKey, annexB))
+                }
+            }
+            XCTAssertEqual(encSt, noErr)
+        }
+        VTCompressionSessionCompleteFrames(compSession, untilPresentationTimeStamp: .invalid)
+        VTCompressionSessionInvalidate(compSession)
+        XCTAssertEqual(collector.frames.count, 2)
+
+        // 3. Present JPEG still, then resume motion with live HEVC frame -> verify atomic combined callback!
+        let layer = AVSampleBufferDisplayLayer()
+        let pipeline = VelaViewerVideoPipeline(hdrDisplayLayer: layer)
+
+        var stillImages: [CGImage?] = []
+        var sdrOnlyCount = 0
+        var atomicCombinedCount = 0
+
+        pipeline.onStillImageReady = { img in
+            stillImages.append(img)
+        }
+        pipeline.onPresentSdrPixelBuffer = { pb in
+            if pb != nil { sdrOnlyCount += 1 }
+        }
+        pipeline.onPresentSdrPixelBufferAndClearStill = { pb in
+            if pb != nil { atomicCombinedCount += 1 }
+        }
+
+        pipeline.enqueueStillFrame(decodedStill)
+        pipeline.drainBackgroundQueuesForTesting()
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(stillImages.count, 1)
+        XCTAssertEqual(stillImages[0]?.width, 8)
+        XCTAssertEqual(stillImages[0]?.height, 8)
+
+        // First live SDR frame after still MUST use the atomic combined callback ONCE (no separate nil still dispatch).
+        pipeline.enqueueVideoFrame(
+            VelaDecodedVideoFrame(
+                gopId: 2,
+                frameId: 1,
+                ptsUs: 16_666,
+                width: UInt16(width),
+                height: UInt16(height),
+                codec: .hevc,
+                flags: 0x01,
+                annexB: collector.frames[0].annexB
+            )
+        )
+        pipeline.drainBackgroundQueuesForTesting()
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(atomicCombinedCount, 1, "First live SDR frame must dismiss still overlay atomically")
+        XCTAssertEqual(sdrOnlyCount, 0)
+        XCTAssertEqual(stillImages.count, 1, "Must not dispatch a separate onStillImageReady(nil) when atomic callback handled it")
+
+        // Subsequent live SDR frame uses normal onPresentSdrPixelBuffer only.
+        pipeline.enqueueVideoFrame(
+            VelaDecodedVideoFrame(
+                gopId: 2,
+                frameId: 2,
+                ptsUs: 33_332,
+                width: UInt16(width),
+                height: UInt16(height),
+                codec: .hevc,
+                flags: 0x00,
+                annexB: collector.frames[1].annexB
+            )
+        )
+        pipeline.drainBackgroundQueuesForTesting()
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(atomicCombinedCount, 1)
+        XCTAssertEqual(sdrOnlyCount, 1)
     }
 }
