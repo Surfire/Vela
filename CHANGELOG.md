@@ -5,6 +5,34 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.5-rc.1] - 2026-12-25
+
+> **Vela v0.8.5-rc.1 候选版（build 50）：彻底根治 Windows 锁屏 10 秒重连死循环与 6 FPS 静态 PNG 洪峰（1080p JPEG Q80 + 像素哈希去重 + WAN 背压限速 + `force_refresh`、Android 按连接隔离登录静帧与全通道探活）、Windows 11 `Win+L` `LockApp.exe` 自动唤醒与 Session-0 `SendSAS` 中继、大幅压缩解锁及解锁后首帧恢复耗时、新增 Windows UAC 安全桌面（`SecurePrompt`）实时画面与免中断直接点击控制，并全面打通 Windows / macOS / Android 物理屏「拉取窗口 / 归还窗口」体验**
+
+### 核心更新（简体中文）
+
+- **Windows 锁屏稳定性、Windows 11 `Win+L` 与解锁提速（#108–#112, #115）**
+  - **彻底消除锁屏静态 PNG 洪峰与 10 秒重连循环**：Windows `LockGdiPump` 改为 1080p 封顶 WIC JPEG (Q80，自动回退 PNG) 并引入 FNV-1a 内容哈希去重（静止锁屏仅发 1 帧、闲置退避至 350ms、WAN 单帧 `in_flight` 背压与 `<1ms` Condvar 停止），彻底保护 QUIC Stream 0（`Ping`/`Pong` 与 `UnlockSessionRequest`）；`RequestKeyframe` 与后台恢复自动触发 `force_refresh()` 防止黑屏。
+  - **Windows 11 `Win+L` `LockApp.exe` 锁屏幕布自动唤醒与 Session-0 `SendSAS` 中继**：Session-0 `VelaHostService` 通过 `LocalSystem`+`Admins` 专属事件（`Global\VelaHostSasRequest`）在 Session 0 可靠执行 `SendSAS(FALSE)`；在严格三重核验（`WTS_SESSIONSTATE_LOCK == true` + 输入桌面为 `Default` + 前台进程为 `LockApp.exe`）下发送非凭据唤醒键揭开锁屏幕布切入 `WinSta0\Winlogon`，绝不向 `Default` 注入任何凭据。
+  - **解锁序列与解锁后首帧恢复提速**：`run_winlogon_unlock_sequence_with_readiness` 接入 Win32 `GetGUIThreadInfo` 凭据就绪探测并压缩固定等待（最坏 `955ms + 22ms/字` 降至 `450ms + 8ms/字`，就绪态仅 `100ms`），保留逐操作 `Winlogon` 桌面校验与即时取消；`WM_WTSSESSION_CHANGE` 直接唤醒 `LockStateMonitor`（`40ms` 爆发轮询）消除 0–350ms 盲等。
+  - **Android 登录静帧隔离与探活修复**：按连接隔离 `StillFrameGuard` 并增加 `PendingLockedStillBuffer` 消除 NDK 模式下首帧登录静帧与 `DesktopStateV2` 到达顺序竞态；在 `onSlotStillFrame` / `onSlotCursorUpdate` / `onSlotAudioFrame` 统一刷新 `lastInboundTrafficAtMs`，并打通静默断路与会话交接重拨链路。
+- **Windows UAC 安全桌面（`SecurePrompt`）无缝查看与直接点击控制（#114）**
+  - **服务模式直控 UAC**：Windows `LocalSystem` 服务模式下进入 `DesktopState::SecurePrompt` 时绕过 `FocusArbitrator` 误拦截、以 `100ms` 响应周期与输入即时唤醒推送去重 UAC 画面（保留 `250ms` 精确安全防误触窗与 `WinlogonOnly` 围栏），点击「是(Y)」/「否(N)」或键入快捷键后秒级恢复 4K HEVC 桌面流；普通用户模式如实提示需系统服务运行。
+  - **Android NDK 模式 UAC 渲染与状态保护**：扩展 `shouldAcceptStillOverlay` 与 `StillFrameGuard.onSecureDesktopStillModeEntered()` 支持 4K 桌面切入 1080p UAC 静帧，防止遗留 `ScreenLockState(locked=false)` 覆盖权威 `DesktopStateV2(SECURE_PROMPT)`，顶部展示非遮挡安全桌面提示胶囊且保持解锁栏隐藏。
+- **物理屏「拉取窗口 / 归还窗口」全端一致性修复（#113）**
+  - **Windows Host**：新增 `bring_window_to_front_win32`（`AttachThreadInput` + `SW_RESTORE` + `HWND_TOP` + `SetForegroundWindow`）突破 `ForegroundLockTimeout` 限制，支持单屏还原置顶与多屏跨物理屏拉取/归位原屏。
+  - **macOS Host & Android 客户端**：解除 macOS `HostSessionController` `.pullWindow`/`.focusWindow` 对 `"virtual"` 的硬限制并同步目标屏列表；Android 窗口全览按物理/虚拟屏自适应文案（「当前屏幕」「当前屏」「点击拉入当前屏」「归位原屏」）并隐藏物理屏下的误导性「副屏为空」横幅。
+- **跨端连接、采集与传输可靠性加固（#84–#107）**
+  - 加固 Windows RDP 标记 ACL、会话交接、服务身份与原位升级，优化 ABR 冷启动与关键帧恢复、Android 生命周期/文件接收校验与 macOS 权限/更新提示。
+
+### Highlights (English)
+
+- **Windows Lock-Screen Stability, Win11 `Win+L` & Fast Unlock (#108–#112, #115)**: Eliminated the 6 FPS static lock-screen PNG flood and 10s reconnect loop by encoding 1080p-capped WIC JPEG (Q80, PNG fallback) with FNV-1a content-hash deduplication, idle backoff, WAN single-frame `in_flight` backpressure, and `force_refresh()` on `RequestKeyframe`/resume; added Session-0 `Global\VelaHostSasRequest` relay for `SendSAS(FALSE)` and a strict triple-verified (`WTS locked` + `Default` + `LockApp.exe`) non-credential curtain dismiss so manual `Win+L` immediately reveals `WinSta0\Winlogon`; compressed Winlogon unlock fixed waits (`955ms + 22ms/char` -> `450ms + 8ms/char`, `100ms` when caret ready) with `WM_WTSSESSION_CHANGE` Condvar wakeups while preserving all Winlogon security boundaries; and scoped Android `StillFrameGuard` per connection with `PendingLockedStillBuffer` and multi-channel `recordInboundTraffic` liveness updates.
+- **Seamless Windows UAC Secure Desktop (`SecurePrompt`) Viewing & Control (#114)**: Enabled live `SecurePrompt` still rendering and direct mouse/keyboard control in `LocalSystem` service mode (`100ms` active cadence + input wakeup, `FocusArbitrator` bypass during `SecurePrompt`, exact `250ms` guard unfreeze, honest non-service fallback) and fixed Android NDK mode to render 1080p UAC stills after 4K video without legacy `ScreenLockState` clobbering `DesktopStateV2`.
+- **Consistent Physical-Display Window Pull / Focus / Return (#113)**: Fixed `PullWindow`/`FocusWindow`/`ReturnWindow`/`ReturnAllWindows` on physical monitors across Windows (`AttachThreadInput` foreground raise + true physical display tracking), macOS (`activeWindowTargetBoundsAndId()` removing the `"virtual"`-only guard), and Android (display-adaptive Window Overview labels and virtual-only empty banner gating).
+
+---
+
 ## [0.8.4] - 2026-12-21
 
 > **Vela v0.8.4 正式版（build 45）：跨版本鼠标不跟手/回跳与四角死区彻底根治（协议能力门控向后兼容 `<=0.8.2`、单调 `input_echo_seq` 防旧回声拉回、向上取整虚拟桌面量化、PerMonitorV2 2D `SetCursorPos` 与真实 `WM_DISPLAYCHANGE` 订阅）· Windows 与 macOS 统一锁屏/登出/登录全生命周期架构（6 态无死锁 `DesktopState`、`PreLogon` 与 `UnlockSessionRequest/Response`、Windows 服务 `SendSAS` 修复与 `tscon` 合并、macOS Host 本机回环 RFB 解锁桥与锁屏 `CGVirtualDisplay` 自动回收、四端跨平台解锁栏与无闪烁 `SoftReconnect`）**
