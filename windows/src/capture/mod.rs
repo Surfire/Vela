@@ -542,6 +542,14 @@ pub fn should_enable_still_overlay(
     is_desktop_form_factor(form_factor) && !is_hdr && !video_paused && is_interactive
 }
 
+/// Maximum duration a Phase 2 `D3D11_MAP_FLAG_DO_NOT_WAIT` staging readback may stay `Pending`
+/// before being cancelled so a wedged/stalled D3D11 UMD driver can never spin indefinitely.
+pub const STILL_READBACK_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Maximum consecutive `StillReadbackPoll::Pending` polls (~50 × 4ms = ~200ms) before cancelling
+/// an in-flight staging readback and marking that static frame skipped until new motion arrives.
+pub const STILL_READBACK_MAX_PENDING_POLLS: u32 = 50;
+
 /// Result of polling a non-blocking 2-phase GPU staging readback for an idle still frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StillReadbackPoll {
@@ -1807,7 +1815,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
         let mut info_dropped_disp: u64 = 0;
         let mut info_dropped_ref: u64 = 0;
         let mut still_debouncer = StillFrameDebouncer::with_delay(still_idle_delay);
-        let mut pending_still_readback: Option<(u32, u32)> = None;
+        let mut pending_still_readback: Option<(u32, u32, std::time::Instant, u32)> = None;
         let mut consecutive_errors: u32 = 0;
         let mut needs_recovery = false;
         let mut was_paused = false;
@@ -1970,7 +1978,9 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                         && !stx.is_closed()
                         && !worker.is_busy()
                     {
-                        if let Some((gop_id, frame_id)) = pending_still_readback {
+                        if let Some((gop_id, frame_id, started_at, pending_polls)) =
+                            pending_still_readback
+                        {
                             // Phase 2: non-blocking DO_NOT_WAIT poll of the staging texture.
                             let mut buf = worker.acquire_buffer();
                             match pipeline.poll_still_readback_into(&mut buf) {
@@ -2001,8 +2011,24 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                                     }
                                 }
                                 Ok(StillReadbackPoll::Pending) => {
-                                    // GPU still drawing — 0.0ms stall; retry on the next 4ms idle tick.
+                                    // GPU still drawing — 0.0ms stall; retry up to bounded cap.
                                     worker.recycle_buffer(buf);
+                                    let next_polls = pending_polls.saturating_add(1);
+                                    if next_polls >= STILL_READBACK_MAX_PENDING_POLLS
+                                        || started_at.elapsed() >= STILL_READBACK_POLL_TIMEOUT
+                                    {
+                                        pending_still_readback = None;
+                                        pipeline.cancel_still_readback();
+                                        still_debouncer.mark_emitted(gop_id, frame_id);
+                                        tracing::debug!(
+                                            "[vela-win-capture] cancelled wedged still readback after {} polls ({}ms)",
+                                            next_polls,
+                                            started_at.elapsed().as_millis()
+                                        );
+                                    } else {
+                                        pending_still_readback =
+                                            Some((gop_id, frame_id, started_at, next_polls));
+                                    }
                                 }
                                 Ok(StillReadbackPoll::NotAvailable) => {
                                     worker.recycle_buffer(buf);
@@ -2019,10 +2045,11 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                         } else if let Some((gop_id, frame_id)) =
                             still_debouncer.peek_due_still(std::time::Instant::now())
                         {
-                            // Phase 1: issue non-blocking GPU scale + CopyResource into staging.
+                            // Phase 1: issue non-blocking GPU scale + CopyResource + Flush into staging.
                             match pipeline.begin_still_readback() {
                                 Ok(true) => {
-                                    pending_still_readback = Some((gop_id, frame_id));
+                                    pending_still_readback =
+                                        Some((gop_id, frame_id, std::time::Instant::now(), 0));
                                 }
                                 Ok(false) => {}
                                 Err(err) => {
@@ -2725,7 +2752,12 @@ mod windows_pipeline {
                 .ok_or_else(|| anyhow!("still BGRA staging texture missing"))?
                 .clone();
 
-            unsafe { res.context.CopyResource(&staging, &copy_source) };
+            unsafe {
+                res.context.CopyResource(&staging, &copy_source);
+                // Non-blocking submit so the GPU executes the staging copy during the 4ms idle
+                // sleep even when no further desktop video frames are queued behind it.
+                res.context.Flush();
+            }
             res.pending_still = Some(PendingStillStaging {
                 width: copy_desc.Width,
                 height: copy_desc.Height,
@@ -5363,6 +5395,78 @@ mod tests {
             let _ = h.join();
 
             assert_eq!(begins.load(Ordering::Relaxed), 0);
+            assert!(s_rx.try_recv().is_err());
+        }
+
+        // Case 4: Wedged driver returning Pending indefinitely -> MUST cancel after bounded cap
+        // and NOT re-trigger endlessly on the same static frame.
+        {
+            let control = CaptureControl::new(60, 25_000, false);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(8);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let (b_c, p_c, c_c) = (
+                Arc::clone(&begins),
+                Arc::clone(&polls),
+                Arc::clone(&cancels),
+            );
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps: 25_000,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(TwoPhaseStillPipeline {
+                            poll_count: 0,
+                            pending_polls_before_ready: usize::MAX,
+                            interrupt_with_motion: false,
+                            color_profile: CaptureColorProfile::Sdr8Bit420Bt709,
+                            begin_calls: Arc::clone(&b_c),
+                            poll_calls: Arc::clone(&p_c),
+                            cancel_calls: Arc::clone(&c_c),
+                            in_flight: false,
+                            in_flight_polls: 0,
+                        })
+                    },
+                );
+            });
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while cancels.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Wait a few extra ticks to confirm it stays quiescent instead of re-beginning.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            control.stop();
+            let _ = h.join();
+
+            assert_eq!(
+                begins.load(Ordering::Relaxed),
+                1,
+                "cancelled wedged readback must not endlessly re-begin on the same static frame"
+            );
+            assert_eq!(
+                cancels.load(Ordering::Relaxed),
+                1,
+                "wedged Pending readback must be cancelled once after bounded retry budget"
+            );
+            assert!(polls.load(Ordering::Relaxed) <= (STILL_READBACK_MAX_PENDING_POLLS as usize));
             assert!(s_rx.try_recv().is_err());
         }
     }
