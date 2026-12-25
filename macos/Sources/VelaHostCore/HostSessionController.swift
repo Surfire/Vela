@@ -154,8 +154,11 @@ public final class HostSessionController: @unchecked Sendable {
     /// Reserved `StillFrame (0x02)` `gop_id` for host-side loopback RFB lock-screen previews
     /// (distinct from `SNAPSHOT_GOP_ID = UInt32.max` and normal live video GOPs).
     public static let lockScreenStillGopId: UInt32 = UInt32.max - 1
-    /// Bounded `SCStream` self-heal backoff delays after unexpected `stream(_:didStopWithError:)`.
-    public static let scStreamSelfHealDelaysSec: [TimeInterval] = [0.25, 0.75, 2.00]
+    /// Bounded `SCStream` self-heal backoff delays after `startCapture()` failure or unexpected
+    /// `stream(_:didStopWithError:)`. Attempts 1+2 (`0.25s + 0.50s = 0.75s`) fit inside the `1.5s`
+    /// post-unlock transition watchdog so sleeping/proxy displays fall back to `CGVirtualDisplay`
+    /// before the client sees a dead screen.
+    public static let scStreamSelfHealDelaysSec: [TimeInterval] = [0.25, 0.50, 1.50]
     /// Active-session desktop/SecurePrompt/console polling cadence (zero idle timer when disconnected).
     public static let desktopStatePollIntervalMs: Int = 350
 
@@ -2293,14 +2296,21 @@ public final class HostSessionController: @unchecked Sendable {
                 print("[vela-host] Failed to start capture (grant Screen Recording permission): \(error)")
                 let nsErr = error as NSError
                 VelaDiagnosticLog.log("capture", level: "ERROR", "Failed to start capture displayID=\(target.displayID) domain=\(nsErr.domain) code=\(nsErr.code): \(nsErr.localizedDescription)")
-                let desc = nsErr.localizedDescription.lowercased()
-                if nsErr.code == -3801 || desc.contains("declined") || desc.contains("permission") || desc.contains("tcc") {
+                if Self.isTccCaptureError(nsErr) {
                     if let notice = ProtocolCodec.focusRequiredNotice(
                         reason: "Mac 缺少录屏权限：请在系统设置 → 隐私与安全性 → 录屏与系统录音 中重新勾选 Vela Host",
                         xNorm: -1.0,
                         yNorm: -1.0
                     ) {
                         self?.sendControl(notice)
+                    }
+                } else {
+                    self?.workQueue.async { [weak self] in
+                        self?.handleCaptureStreamFailedOnWorkQueue(
+                            displayID: target.displayID,
+                            error: nsErr,
+                            source: "start_capture"
+                        )
                     }
                 }
             }
@@ -3601,9 +3611,15 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    private static let nativeWakeAssertionState = OSAllocatedUnfairLock<(id: IOPMAssertionID, generation: UInt64)>(
+        initialState: (0, 0)
+    )
+
     /// Declares native local user activity via IOKit (`IOPMAssertionDeclareUserActivity`,
     /// equivalent to `caffeinate -u`) so a sleeping Mac display & screensaver wake immediately
-    /// before RFB lock-screen unlock runs.
+    /// before RFB lock-screen unlock and post-unlock capture run.
+    /// Holds the assertion briefly (`2.0s`) instead of releasing synchronously on the same microsecond
+    /// so `powerd` / WindowServer reliably completes display wake.
     public static func wakeDisplayNatively() {
         var assertionID: IOPMAssertionID = 0
         let status = IOPMAssertionDeclareUserActivity(
@@ -3611,8 +3627,27 @@ public final class HostSessionController: @unchecked Sendable {
             kIOPMUserActiveLocal,
             &assertionID
         )
-        if status == kIOReturnSuccess && assertionID != 0 {
-            IOPMAssertionRelease(assertionID)
+        guard status == kIOReturnSuccess && assertionID != 0 else { return }
+        let capturedAssertionID = assertionID
+        let (previousID, gen) = nativeWakeAssertionState.withLock { state -> (IOPMAssertionID, UInt64) in
+            let prev = state.id
+            state.generation &+= 1
+            state.id = capturedAssertionID
+            return (prev, state.generation)
+        }
+        if previousID != 0 {
+            IOPMAssertionRelease(previousID)
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+            let toRelease = nativeWakeAssertionState.withLock { state -> IOPMAssertionID in
+                guard state.generation == gen else { return 0 }
+                let id = state.id
+                state.id = 0
+                return id
+            }
+            if toRelease != 0 {
+                IOPMAssertionRelease(toRelease)
+            }
         }
     }
 
@@ -4113,18 +4148,75 @@ public final class HostSessionController: @unchecked Sendable {
         scStreamSelfHealWorkItem = nil
     }
 
+    /// Classifies ScreenCaptureKit TCC permission denial errors that require user action
+    /// rather than automatic retry or virtual-display fallback.
+    public static func isTccCaptureError(_ error: NSError) -> Bool {
+        let desc = error.localizedDescription.lowercased()
+        return error.code == -3801
+            || desc.contains("declined")
+            || desc.contains("permission")
+            || desc.contains("tcc")
+    }
+
+    /// Classifies transient or sleeping/proxy-display capture failures (for example macOS
+    /// `CoreGraphicsErrorDomain code=1003` where WindowServer reports
+    /// `WSDisplayStreamGetDisplay: display = NULL` on a sleeping or `screensharingd` proxy display,
+    /// or `SCStreamErrorDomain code=-3815` when a display disappears).
+    public static func isNonCapturableDisplayError(_ error: NSError) -> Bool {
+        if isTccCaptureError(error) {
+            return false
+        }
+        if error.domain == "CoreGraphicsErrorDomain" && error.code == 1003 {
+            return true
+        }
+        if error.code == -3815 {
+            return true
+        }
+        let desc = error.localizedDescription.lowercased()
+        let reason = (error.userInfo[NSLocalizedFailureReasonErrorKey] as? String)?.lowercased() ?? ""
+        return desc.contains("start stream failed")
+            || reason.contains("stream is nil")
+            || desc.contains("找不到任何要捕捉的显示器")
+    }
+
+    public static func shouldSelfHealCaptureError(_ error: NSError) -> Bool {
+        !isTccCaptureError(error)
+    }
+
+    public static func shouldFallbackToVirtualOnCaptureFailure(
+        error: NSError,
+        attemptNumber: Int,
+        activeDisplayTargetId: String,
+        virtualSupported: Bool
+    ) -> Bool {
+        attemptNumber >= 2
+            && isNonCapturableDisplayError(error)
+            && activeDisplayTargetId != "virtual"
+            && virtualSupported
+    }
+
     private func handleCaptureStreamStoppedWithError(displayID: CGDirectDisplayID, error: NSError) {
+        handleCaptureStreamFailedOnWorkQueue(displayID: displayID, error: error, source: "stream_stopped")
+    }
+
+    private func handleCaptureStreamFailedOnWorkQueue(
+        displayID: CGDirectDisplayID,
+        error: NSError,
+        source: String
+    ) {
         lastStartedCaptureConfig = nil
-        guard isClientConnected,
+        guard Self.shouldSelfHealCaptureError(error),
+              isClientConnected,
               !isVideoStreamPaused,
-              MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState) else {
+              MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState)
+                || currentDesktopState == .transitioning else {
             return
         }
         guard scStreamSelfHealAttempt < Self.scStreamSelfHealDelaysSec.count else {
             VelaDiagnosticLog.log(
                 "capture",
                 level: "ERROR",
-                "SCStream self-heal exhausted (\(Self.scStreamSelfHealDelaysSec.count) retries) displayID=\(displayID) code=\(error.code)"
+                "SCStream self-heal exhausted (\(Self.scStreamSelfHealDelaysSec.count) retries) source=\(source) displayID=\(displayID) domain=\(error.domain) code=\(error.code)"
             )
             return
         }
@@ -4135,7 +4227,7 @@ public final class HostSessionController: @unchecked Sendable {
         VelaDiagnosticLog.log(
             "capture",
             level: "WARN",
-            "Scheduling SCStream self-heal attempt \(attemptNum)/\(Self.scStreamSelfHealDelaysSec.count) in \(delay)s displayID=\(displayID) code=\(error.code)"
+            "Scheduling SCStream self-heal attempt \(attemptNum)/\(Self.scStreamSelfHealDelaysSec.count) in \(delay)s source=\(source) displayID=\(displayID) domain=\(error.domain) code=\(error.code)"
         )
         cancelScStreamSelfHeal()
         let item = DispatchWorkItem { [weak self] in
@@ -4144,8 +4236,64 @@ public final class HostSessionController: @unchecked Sendable {
             guard self.isClientConnected,
                   self.sessionGeneration == gen,
                   !self.isVideoStreamPaused,
-                  MacDesktopStateMachine.allowsNormalUserSessionInput(self.currentDesktopState),
+                  MacDesktopStateMachine.allowsNormalUserSessionInput(self.currentDesktopState)
+                    || self.currentDesktopState == .transitioning,
                   self.activeStreamTarget != nil else { return }
+
+            Self.wakeDisplayNatively()
+
+            if Self.shouldFallbackToVirtualOnCaptureFailure(
+                error: error,
+                attemptNumber: attemptNum,
+                activeDisplayTargetId: self.activeDisplayTargetId,
+                virtualSupported: Self.isVirtualDisplaySupported()
+            ) {
+                VelaDiagnosticLog.log(
+                    "capture",
+                    level: "WARN",
+                    "Display \(displayID) remained uncapturable (domain=\(error.domain) code=\(error.code)); falling back to CGVirtualDisplay"
+                )
+                let activated = self.activateDisplayTarget(
+                    "virtual",
+                    virtualSpec: self.requestedVirtualSpec,
+                    allowVirtualFallback: true
+                )
+                self.activeDisplayTargetId = activated.targetId
+                self.activeDisplayID = activated.displayID
+                self.updateCachedDisplayBounds(activated.bounds, displayID: activated.displayID)
+                self.activeStreamTarget = (activated.displayID, activated.streamWidth, activated.streamHeight, self.currentCodec)
+                self.activeDisplayScale = activated.scale
+                self.activeDisplayOrientation = activated.orientation
+                self.emitDisplayChanged(
+                    width: activated.streamWidth,
+                    height: activated.streamHeight,
+                    scale: activated.scale,
+                    orientation: activated.orientation
+                )
+                self.emitHostDisplaysUpdate()
+            } else if self.activeDisplayTargetId != "virtual" {
+                // Re-resolve active physical target in case waking replaced a sleep-proxy displayID.
+                let refreshed = self.activateDisplayTarget(
+                    self.activeDisplayTargetId,
+                    virtualSpec: self.requestedVirtualSpec,
+                    allowVirtualFallback: true
+                )
+                if refreshed.displayID != self.activeDisplayID || refreshed.targetId != self.activeDisplayTargetId {
+                    self.activeDisplayTargetId = refreshed.targetId
+                    self.activeDisplayID = refreshed.displayID
+                    self.updateCachedDisplayBounds(refreshed.bounds, displayID: refreshed.displayID)
+                    self.activeStreamTarget = (refreshed.displayID, refreshed.streamWidth, refreshed.streamHeight, self.currentCodec)
+                    self.activeDisplayScale = refreshed.scale
+                    self.activeDisplayOrientation = refreshed.orientation
+                    self.emitDisplayChanged(
+                        width: refreshed.streamWidth,
+                        height: refreshed.streamHeight,
+                        scale: refreshed.scale,
+                        orientation: refreshed.orientation
+                    )
+                    self.emitHostDisplaysUpdate()
+                }
+            }
             self.startActiveCaptureStream(forceRestart: true)
         }
         scStreamSelfHealWorkItem = item
@@ -4262,6 +4410,9 @@ public final class HostSessionController: @unchecked Sendable {
         VelaDiagnosticLog.log("session", "Screen unlocked; entering Transitioning state (desiredTarget=\(self.desiredDisplayTarget))")
         // Pause loopback RFB without disconnecting so screensharingd does not auto-relock across roaming.
         self.pauseRfbBridgeIfConnected()
+        // Wake sleeping displays before restoring display target and starting SCStream so
+        // WindowServer exits sleep-proxy displays (CoreGraphicsErrorDomain code=1003).
+        Self.wakeDisplayNatively()
         guard self.isClientConnected else {
             self.releaseUnlockDisplayAwakeAssertion()
             let unlockedSnap = overrideSnapshot ?? MacDesktopSystemSnapshot(
