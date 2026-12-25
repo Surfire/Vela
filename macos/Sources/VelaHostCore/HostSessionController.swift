@@ -294,7 +294,8 @@ public final class HostSessionController: @unchecked Sendable {
     internal var onCaptureStartInvokedForTest: (@Sendable (Int) -> Void)?
     internal var onControlSentForTest: (@Sendable (Data) -> Void)?
     internal var onStillSentForTest: (@Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ data: Data) -> Void)?
-    internal var onAudioSentForTest: (@Sendable (_ seq: UInt32, _ ptsUs: UInt64, _ sampleRate: UInt32, _ channels: UInt8, _ codec: UInt8, _ data: Data) -> Void)?
+    internal var onAudioPcmSubmittedForTest: (@Sendable (_ ptsUs: UInt64, _ sampleRate: UInt32, _ channels: UInt8, _ samples: [Float], _ numFrames: Int) -> Void)?
+    internal var onClientMediaTelemetryForTest: (@Sendable (_ telemetry: VelaClientMediaTelemetry, _ formattedLog: String) -> Void)?
     internal var systemSnapshotProviderForTest: (@Sendable (_ screenSharingAvailable: Bool, _ activeDisplayTargetId: String) -> MacDesktopSystemSnapshot)?
     internal var localHidIdleProviderForTest: (@Sendable () -> TimeInterval)?
     internal var screenSharingProbeForTest: (@Sendable () -> Bool)?
@@ -799,8 +800,8 @@ public final class HostSessionController: @unchecked Sendable {
             onStill: { [weak self] gopId, frameId, w, h, fmt, payload in
                 self?.sendStill(gopId: gopId, frameId: frameId, width: w, height: h, format: fmt, data: payload)
             },
-            onAudio: { [weak self] seq, ptsUs, sampleRate, channels, codec, data in
-                self?.sendAudioFrame(seq: seq, ptsUs: ptsUs, sampleRate: sampleRate, channels: channels, codec: codec, data: data)
+            onAudioPcm: { [weak self] ptsUs, sampleRate, channels, pcmF32, numFrames in
+                self?.submitAudioPcmF32(ptsUs: ptsUs, sampleRate: sampleRate, channels: channels, pcmF32: pcmF32, numFrames: numFrames)
             }
         ), telemetry: resolvedTelemetry)
         self.capturePipeline?.onObservedDimensionMismatch = { [weak self] displayID, observedWidth, observedHeight in
@@ -1674,9 +1675,10 @@ public final class HostSessionController: @unchecked Sendable {
                 return
             }
             switch msg {
-            case .pointerMove, .pointerDelta, .pointerButton, .confirmFocusBorrow, .scroll, .pinchZoom, .switchSpace:
-                // Keep ALL pointer/gesture mutations strictly FIFO with binary `FastInput` on `inputFastQueue`
-                // so clicks/drags are never overtaken by subsequent pointer deltas while `workQueue` runs AX/window IPC.
+            case .pointerMove, .pointerDelta, .pointerButton, .confirmFocusBorrow, .scroll, .pinchZoom, .switchSpace, .key, .textCommit:
+                // Keep ALL pointer, gesture, and keyboard mutations strictly FIFO with binary `FastInput`
+                // on `inputFastQueue` so clicks, drags, and typing are never blocked by 80-240ms synchronous
+                // AX/window IPC on `workQueue` and never reorder relative to each other.
                 inputFastQueue.async { [weak self] in
                     self?.handleFastPointerControl(msg)
                 }
@@ -1887,10 +1889,28 @@ public final class HostSessionController: @unchecked Sendable {
         let desktopState = fastDesktopStateLock.withLock { $0 }
         if !MacDesktopStateMachine.allowsNormalUserSessionInput(desktopState) {
             if (desktopState == .locked || desktopState == .preLogon),
-               pkt.op == .pointerMove,
                let rfb = activeUnpausedRfbBridge() {
-                let mask = rfbButtonMaskLock.withLock { $0 }
-                _ = rfb.sendPointer(xNorm: pkt.f0, yNorm: pkt.f1, buttonMask: mask)
+                switch pkt.op {
+                case .pointerMove:
+                    let mask = rfbButtonMaskLock.withLock { $0 }
+                    _ = rfb.sendPointer(xNorm: pkt.f0, yNorm: pkt.f1, buttonMask: mask)
+                case .pointerButton:
+                    if let decoded = pkt.decodePointerButton() {
+                        let bit = Self.rfbButtonMaskBit(for: decoded.button)
+                        let mask: UInt8 = rfbButtonMaskLock.withLock { current in
+                            if decoded.down { current |= bit } else { current &= ~bit }
+                            return current
+                        }
+                        _ = rfb.sendPointer(xNorm: Float(decoded.xNorm), yNorm: Float(decoded.yNorm), buttonMask: mask)
+                    }
+                case .key:
+                    if let decoded = pkt.decodeKey(),
+                       let keysym = MacLoopbackRfbBridge.x11Keysym(forMacKeycode: decoded.macKeycode, modifiers: decoded.modifiers) {
+                        _ = rfb.sendKey(keysym: keysym, down: decoded.down)
+                    }
+                default:
+                    break
+                }
             }
             return
         }
@@ -1937,12 +1957,31 @@ public final class HostSessionController: @unchecked Sendable {
             // macOS does not support virtual gamepad injection without kernel/DriverKit extensions;
             // silently drop high-rate gamepad state packets without error.
             break
+        case .pointerButton:
+            guard let decoded = pkt.decodePointerButton() else { return }
+            processPointerButtonControl(
+                x: decoded.xNorm,
+                y: decoded.yNorm,
+                button: decoded.button,
+                down: decoded.down,
+                useCurrentPos: decoded.useCurrentPos,
+                bounds: bounds,
+                dispatchWorkToWorkQueue: true
+            )
+        case .key:
+            guard let decoded = pkt.decodeKey() else { return }
+            processKeyControl(
+                macKeycode: decoded.macKeycode,
+                modifiers: decoded.modifiers,
+                down: decoded.down,
+                dispatchWorkToWorkQueue: true
+            )
         }
     }
 
-    /// Handles pointer/gesture `ControlMessage` events serially on `inputFastQueue` in strict FIFO
-    /// order with binary `FastInputPacket` moves/deltas/scrolls, hopping asynchronously to `workQueue`
-    /// only for heavy window-baseline / AX editable-focus probes.
+    /// Handles pointer/gesture/keyboard `ControlMessage` events serially on `inputFastQueue` in strict FIFO
+    /// order with binary `FastInputPacket` events, hopping asynchronously to `workQueue` only for heavy
+    /// window-baseline / auto-follow / AX editable-focus probes.
     private func handleFastPointerControl(_ msg: IncomingControl) {
         guard !isEmergencyStopInputBlocked() else { return }
         let desktopState = fastDesktopStateLock.withLock { $0 }
@@ -1960,6 +1999,10 @@ public final class HostSessionController: @unchecked Sendable {
                         return current
                     }
                     _ = rfb.sendPointer(xNorm: Float(x), yNorm: Float(y), buttonMask: mask)
+                case let .key(code, mods, down):
+                    if let keysym = MacLoopbackRfbBridge.x11Keysym(forMacKeycode: code, modifiers: mods) {
+                        _ = rfb.sendKey(keysym: keysym, down: down)
+                    }
                 default:
                     break
                 }
@@ -1997,8 +2040,93 @@ public final class HostSessionController: @unchecked Sendable {
         case let .pinchZoom(delta, x, y):
             inputEngine.pinchZoom(scaleDelta: delta, xNorm: x, yNorm: y, displayBounds: bounds)
 
+        case let .key(code, mods, down):
+            processKeyControl(
+                macKeycode: code,
+                modifiers: mods,
+                down: down,
+                dispatchWorkToWorkQueue: true
+            )
+
+        case let .textCommit(text, bracketed):
+            processTextCommitControl(
+                text: text,
+                bracketed: bracketed,
+                desktopState: desktopState,
+                dispatchWorkToWorkQueue: true
+            )
+
         default:
             break
+        }
+    }
+
+    private func processKeyControl(
+        macKeycode code: UInt16,
+        modifiers mods: UInt32,
+        down: Bool,
+        dispatchWorkToWorkQueue: Bool
+    ) {
+        if down {
+            if dispatchWorkToWorkQueue {
+                workQueue.async { [weak self] in
+                    self?.baselineKnownWindowsIfRemoteWasIdle()
+                }
+            } else {
+                baselineKnownWindowsIfRemoteWasIdle()
+            }
+        }
+        if inputEngine.handleKey(macKeycode: code, modifiers: mods, down: down) {
+            if dispatchWorkToWorkQueue {
+                workQueue.async { [weak self] in
+                    self?.recordRemoteInput(scheduleAutoFollow: true)
+                }
+            } else {
+                recordRemoteInput(scheduleAutoFollow: true)
+            }
+        }
+    }
+
+    private func processTextCommitControl(
+        text: String,
+        bracketed: Bool,
+        desktopState state: VelaDesktopStateKind,
+        dispatchWorkToWorkQueue: Bool
+    ) {
+        guard !text.isEmpty else { return }
+        if !inputEngine.isMacPhysicalHidActive() {
+            if dispatchWorkToWorkQueue {
+                workQueue.async { [weak self] in
+                    self?.baselineKnownWindowsIfRemoteWasIdle()
+                }
+            } else {
+                baselineKnownWindowsIfRemoteWasIdle()
+            }
+        }
+        let injectionResult = inputEngine.injectUnicodeText(
+            text,
+            bracketedPasteIfMultiline: bracketed,
+            secureInputActive: state == .securePrompt
+        )
+        if injectionResult.didInject {
+            let hasNewline = text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
+            if dispatchWorkToWorkQueue {
+                workQueue.async { [weak self] in
+                    self?.recordRemoteInput(scheduleAutoFollow: hasNewline)
+                }
+            } else {
+                recordRemoteInput(scheduleAutoFollow: hasNewline)
+            }
+        } else if injectionResult.shouldNotifyFocusRequired {
+            if let notice = ProtocolCodec.focusRequiredNotice(
+                reason: "Mac 物理键鼠活跃中，远端文字已保留在草稿，未写入本机窗口",
+                xNorm: -1.0,
+                yNorm: -1.0
+            ) {
+                sendControl(notice)
+            }
+        } else if case let .failed(reason) = injectionResult {
+            VelaDiagnosticLog.log("input", level: "WARN", "TextCommit injection failed reason=\(reason) utf16=\(text.utf16.count)")
         }
     }
 
@@ -2677,40 +2805,24 @@ public final class HostSessionController: @unchecked Sendable {
                 return
             }
             onNormalUserInputInvokedForTest?("key")
-            if down {
-                baselineKnownWindowsIfRemoteWasIdle()
-            }
-            if inputEngine.handleKey(macKeycode: code, modifiers: mods, down: down) {
-                recordRemoteInput(scheduleAutoFollow: true)
-            }
+            processKeyControl(
+                macKeycode: code,
+                modifiers: mods,
+                down: down,
+                dispatchWorkToWorkQueue: false
+            )
 
         case let .textCommit(text, bracketed):
             guard !text.isEmpty else { return }
             let state = currentDesktopState
             guard MacDesktopStateMachine.allowsNormalUserSessionInput(state) else { return }
             onNormalUserInputInvokedForTest?("textCommit")
-            if !inputEngine.isMacPhysicalHidActive() {
-                baselineKnownWindowsIfRemoteWasIdle()
-            }
-            let injectionResult = inputEngine.injectUnicodeText(
-                text,
-                bracketedPasteIfMultiline: bracketed,
-                secureInputActive: state == .securePrompt
+            processTextCommitControl(
+                text: text,
+                bracketed: bracketed,
+                desktopState: state,
+                dispatchWorkToWorkQueue: false
             )
-            if injectionResult.didInject {
-                let hasNewline = text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
-                recordRemoteInput(scheduleAutoFollow: hasNewline)
-            } else if injectionResult.shouldNotifyFocusRequired {
-                if let notice = ProtocolCodec.focusRequiredNotice(
-                    reason: "Mac 物理键鼠活跃中，远端文字已保留在草稿，未写入本机窗口",
-                    xNorm: -1.0,
-                    yNorm: -1.0
-                ) {
-                    sendControl(notice)
-                }
-            } else if case let .failed(reason) = injectionResult {
-                VelaDiagnosticLog.log("input", level: "WARN", "TextCommit injection failed reason=\(reason) utf16=\(text.utf16.count)")
-            }
 
         case let .semanticTap(x, y):
             guard MacDesktopStateMachine.allowsNormalUserSessionInput(currentDesktopState) else { return }
@@ -3255,9 +3367,9 @@ public final class HostSessionController: @unchecked Sendable {
             self.peerSupportsDisplayGeometryV2 = supportsDisplayGeometryV2
             print("[vela-host] Negotiated ProtocolExtensionCapabilities v\(version) desktopV2=\(supportsDesktopStateV2) displayGeomV2=\(supportsDisplayGeometryV2)")
             if let ack = ProtocolCodec.protocolExtensionCapabilitiesJSON(
-                version: 2,
+                version: 3,
                 supportsDesktopStateV2: true,
-                supportsDisplayGeometryV2: false
+                supportsDisplayGeometryV2: true
             ) {
                 sendControl(ack)
             }
@@ -3272,6 +3384,9 @@ public final class HostSessionController: @unchecked Sendable {
                 secret: secret,
                 autoSubmit: autoSubmit
             )
+
+        case let .clientMediaTelemetry(mediaTelemetry):
+            handleClientMediaTelemetry(mediaTelemetry)
 
         case let .ping(tsUs):
             let currentKbps = capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps
@@ -5910,7 +6025,20 @@ public final class HostSessionController: @unchecked Sendable {
 
     internal func testHandleFfiEventSync(kind: UInt32, data: Data = Data()) {
         handleFfiEvent(kind: kind, data: data)
+        inputFastQueue.sync {}
         workQueue.sync {}
+    }
+
+    internal func testDispatchFfiEventAsync(kind: UInt32, data: Data = Data()) {
+        handleFfiEvent(kind: kind, data: data)
+    }
+
+    internal func testWaitForInputFastQueueSync() {
+        inputFastQueue.sync {}
+    }
+
+    internal func testEnqueueWorkQueueBlock(_ block: @escaping @Sendable () -> Void) {
+        workQueue.async(execute: block)
     }
 
     internal func testWaitForWorkQueueSync() {
@@ -5966,17 +6094,27 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    private func sendAudioFrame(seq _: UInt32, ptsUs: UInt64, sampleRate: UInt32, channels: UInt8, codec: UInt8, data: Data) {
-        let wireSeq: UInt32 = audioSendLock.withLock {
-            outboundAudioSeq &+= 1
-            return outboundAudioSeq
+    private func handleClientMediaTelemetry(_ t: VelaClientMediaTelemetry) {
+        let playoutMs = String(format: "%.1f", Double(t.playoutDelayMsX10) / 10.0)
+        let ringMs = String(format: "%.1f", Double(t.aaudioRingMsX10) / 10.0)
+        let summary = "ndk_active=\(t.ndkDecoderActive) ull=\(t.ultraLowLatencyActive) feeder_q=\(t.feederQueueDepth) playout_ms=\(playoutMs) decode_p95_us=\(t.decodeTimeUsP95) fps=\(t.renderedFps) aaudio_bound=\(t.aaudioDirectBound) aaudio_excl=\(t.aaudioExclusive) aaudio_ring_ms=\(ringMs) aaudio_underruns=\(t.aaudioUnderruns) ptr_dgram=\(t.pointerDeltaDgramSent) ptr_stream=\(t.pointerDeltaStreamSent)"
+        VelaDiagnosticLog.log("client-media", summary)
+        onClientMediaTelemetryForTest?(t, summary)
+    }
+
+    private func submitAudioPcmF32(
+        ptsUs: UInt64,
+        sampleRate: UInt32,
+        channels: UInt8,
+        pcmF32: UnsafeBufferPointer<Float>,
+        numFrames: Int
+    ) {
+        guard numFrames > 0, let base = pcmF32.baseAddress else { return }
+        if let hook = onAudioPcmSubmittedForTest {
+            hook(ptsUs, sampleRate, channels, Array(pcmF32), numFrames)
         }
-        onAudioSentForTest?(wireSeq, ptsUs, sampleRate, channels, codec, data)
         guard let h = currentServerHandle() else { return }
-        let accepted: Bool = data.withUnsafeBytes { buf in
-            guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
-            return vela_server_send_audio_frame(h, wireSeq, ptsUs, sampleRate, channels, codec, base, data.count)
-        }
+        let accepted = vela_server_submit_audio_pcm_f32(h, ptsUs, sampleRate, channels, base, numFrames)
         if !accepted {
             let now = ProcessInfo.processInfo.systemUptime
             let warnCount: UInt64? = audioSendLock.withLock {
@@ -5992,7 +6130,7 @@ public final class HostSessionController: @unchecked Sendable {
                 VelaDiagnosticLog.log(
                     "audio",
                     level: "WARN",
-                    "Dropped outbound 0x03 audio frame (queue full or disconnected) seq=\(wireSeq) sr=\(sampleRate) ch=\(channels) codec=\(codec) bytes=\(data.count) totalDrops=\(count)"
+                    "Dropped outbound PCM audio chunk (rusty-opus / queue full or disconnected) ptsUs=\(ptsUs) sr=\(sampleRate) ch=\(channels) frames=\(numFrames) totalDrops=\(count)"
                 )
             }
         }

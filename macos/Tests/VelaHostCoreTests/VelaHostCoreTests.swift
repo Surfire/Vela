@@ -1441,39 +1441,38 @@ final class VelaHostCoreTests: XCTestCase {
 
     // MARK: - Wave 2: AudioToolbox Opus/PCM16, Bi-Directional Clipboard, File Transfer & P2P Pairing
 
-    func testAudioCaptureEncoderSyntheticSineWaveOpusAndPCM16Fallback() throws {
-        struct CapturedAudioPacket: Sendable {
-            let seq: UInt32
+    func testAudioCaptureEncoderDirectPcmFloat32SubmissionAndSampleBufferNormalization() throws {
+        struct CapturedPcmChunk: Sendable {
             let ptsUs: UInt64
             let sampleRate: UInt32
             let channels: UInt8
-            let codec: UInt8
-            let data: Data
+            let samples: [Float]
+            let numFrames: Int
         }
 
-        final class PacketSink: @unchecked Sendable {
+        final class PcmSink: @unchecked Sendable {
             private let lock = NSLock()
-            private var storage: [CapturedAudioPacket] = []
-            func append(_ pkt: CapturedAudioPacket) {
-                lock.withLock { storage.append(pkt) }
+            private var storage: [CapturedPcmChunk] = []
+            func append(_ chunk: CapturedPcmChunk) {
+                lock.withLock { storage.append(chunk) }
             }
-            var packets: [CapturedAudioPacket] {
+            var chunks: [CapturedPcmChunk] {
                 lock.withLock { storage }
             }
         }
 
-        // 1. Default encoder (prefers native AudioToolbox Opus, cleanly falls back to PCM16 if unavailable)
-        let sink = PacketSink()
-        let encoder = AudioCaptureEncoder(preferOpus: true) { seq, ptsUs, sampleRate, channels, codec, data in
-            sink.append(CapturedAudioPacket(
-                seq: seq,
+        // 1. Direct interleaved 48kHz stereo Float32 submission emits immediately (zero 20ms priming swallow)
+        let sink = PcmSink()
+        let encoder = AudioCaptureEncoder { ptsUs, sampleRate, channels, pcmBuf, numFrames in
+            sink.append(CapturedPcmChunk(
                 ptsUs: ptsUs,
                 sampleRate: sampleRate,
                 channels: channels,
-                codec: codec,
-                data: data
+                samples: Array(pcmBuf),
+                numFrames: numFrames
             ))
         }
+        XCTAssertEqual(encoder.codec, .opus)
 
         // Generate 5 x 20ms (4800 stereo frames = 9600 floats) of 440Hz / 880Hz stereo sine wave
         let totalFrames = AudioCaptureEncoder.framesPerPacket * 5
@@ -1485,66 +1484,86 @@ final class VelaHostCoreTests: XCTestCase {
             interleaved.append(0.35 * sinf(2.0 * .pi * 880.0 * t))
         }
 
-        // Feed in irregular chunks to verify 960-frame accumulation
+        // Feed in irregular chunks and verify exact 1:1 immediate PCM delivery with zero dropped frames
         encoder.processInterleavedFloat32(samples: Array(interleaved[0..<1000]), ptsUs: 1_000_000)
         encoder.processInterleavedFloat32(samples: Array(interleaved[1000..<4500]), ptsUs: 1_010_416)
         encoder.processInterleavedFloat32(samples: Array(interleaved[4500..<interleaved.count]), ptsUs: 1_046_875)
 
-        let produced = sink.packets
-        XCTAssertGreaterThanOrEqual(produced.count, 4, "Expected >=4 encoded 20ms packets from 100ms audio, got \(produced.count)")
-        for (idx, pkt) in produced.enumerated() {
-            XCTAssertEqual(pkt.seq, UInt32(idx + 1), "Audio seq must be strictly monotonic starting at 1")
-            XCTAssertEqual(pkt.sampleRate, 48_000)
-            XCTAssertEqual(pkt.channels, 2)
-            XCTAssertTrue(pkt.codec == VelaAudioCodec.opus.rawValue || pkt.codec == VelaAudioCodec.pcm16.rawValue)
-            XCTAssertGreaterThan(pkt.data.count, 0)
+        let produced = sink.chunks
+        XCTAssertEqual(produced.count, 3)
+        let deliveredFrames = produced.reduce(0) { $0 + $1.numFrames }
+        XCTAssertEqual(deliveredFrames, totalFrames, "Direct PCM submission must not swallow any priming block")
+        for (idx, chunk) in produced.enumerated() {
+            XCTAssertEqual(chunk.sampleRate, 48_000)
+            XCTAssertEqual(chunk.channels, 2)
+            XCTAssertEqual(chunk.samples.count, chunk.numFrames * 2)
             if idx > 0 {
-                XCTAssertGreaterThan(pkt.ptsUs, produced[idx - 1].ptsUs)
+                XCTAssertGreaterThan(chunk.ptsUs, produced[idx - 1].ptsUs)
             }
         }
 
-        // 2. Also verify CMSampleBuffer (non-interleaved stereo Float32, matching ScreenCaptureKit) path
-        let sbSink = PacketSink()
-        let sbEncoder = AudioCaptureEncoder(preferOpus: true) { seq, ptsUs, sampleRate, channels, codec, data in
-            sbSink.append(CapturedAudioPacket(
-                seq: seq,
+        // 2. Verify CMSampleBuffer (non-interleaved stereo Float32, matching ScreenCaptureKit) path
+        let sbSink = PcmSink()
+        let sbEncoder = AudioCaptureEncoder { ptsUs, sampleRate, channels, pcmBuf, numFrames in
+            sbSink.append(CapturedPcmChunk(
                 ptsUs: ptsUs,
                 sampleRate: sampleRate,
                 channels: channels,
-                codec: codec,
-                data: data
+                samples: Array(pcmBuf),
+                numFrames: numFrames
             ))
         }
         let sb = try makeNonInterleavedStereoFloat32SampleBuffer(frameCount: AudioCaptureEncoder.framesPerPacket * 3)
         sbEncoder.process(sampleBuffer: sb)
-        let sbPackets = sbSink.packets
-        XCTAssertGreaterThanOrEqual(sbPackets.count, 2)
-        for (idx, pkt) in sbPackets.enumerated() {
-            XCTAssertEqual(pkt.seq, UInt32(idx + 1))
-            XCTAssertGreaterThan(pkt.data.count, 0)
-        }
+        let sbChunks = sbSink.chunks
+        XCTAssertEqual(sbChunks.count, 1)
+        XCTAssertEqual(sbChunks.first?.numFrames, AudioCaptureEncoder.framesPerPacket * 3)
+        XCTAssertEqual(sbChunks.first?.sampleRate, 48_000)
+        XCTAssertEqual(sbChunks.first?.channels, 2)
 
-        // 3. Explicit PCM16 fallback path produces exact 3840-byte 20ms stereo packets
-        let pcmSink = PacketSink()
-        let pcmEncoder = AudioCaptureEncoder(preferOpus: false) { seq, ptsUs, sampleRate, channels, codec, data in
-            pcmSink.append(CapturedAudioPacket(
-                seq: seq,
+        // 3. Verify mono -> stereo upmix and 44.1kHz -> 48kHz resampling
+        let resampleSink = PcmSink()
+        let resampleEncoder = AudioCaptureEncoder { ptsUs, sampleRate, channels, pcmBuf, numFrames in
+            resampleSink.append(CapturedPcmChunk(
                 ptsUs: ptsUs,
                 sampleRate: sampleRate,
                 channels: channels,
-                codec: codec,
-                data: data
+                samples: Array(pcmBuf),
+                numFrames: numFrames
             ))
         }
-        XCTAssertEqual(pcmEncoder.codec, .pcm16)
-        pcmEncoder.processInterleavedFloat32(samples: Array(interleaved[0..<(960 * 2 * 3)]), ptsUs: 500_000)
-        XCTAssertEqual(pcmSink.packets.count, 3)
-        for (idx, pkt) in pcmSink.packets.enumerated() {
-            XCTAssertEqual(pkt.seq, UInt32(idx + 1))
-            XCTAssertEqual(pkt.codec, VelaAudioCodec.pcm16.rawValue)
-            XCTAssertEqual(pkt.data.count, 960 * 2 * 2)
-            XCTAssertEqual(pkt.ptsUs, 500_000 + UInt64(idx) * 20_000)
+        let mono441 = [Float](repeating: 0.25, count: 441)
+        resampleEncoder.processInterleavedFloat32(samples: mono441, ptsUs: 500_000, sampleRate: 44_100, channels: 1)
+        XCTAssertEqual(resampleSink.chunks.count, 1)
+        XCTAssertEqual(resampleSink.chunks.first?.sampleRate, 48_000)
+        XCTAssertEqual(resampleSink.chunks.first?.channels, 2)
+        XCTAssertEqual(resampleSink.chunks.first?.numFrames, 480)
+        XCTAssertEqual(resampleSink.chunks.first?.samples.first ?? 0, 0.25, accuracy: 0.001)
+        XCTAssertEqual(resampleSink.chunks.first?.samples[1] ?? 0, 0.25, accuracy: 0.001)
+
+        // 4. Verify oversized submissions are cleanly chunked <= maxFramesPerSubmission with advancing PTS
+        let chunkSink = PcmSink()
+        let chunkEncoder = AudioCaptureEncoder { ptsUs, sampleRate, channels, pcmBuf, numFrames in
+            chunkSink.append(CapturedPcmChunk(
+                ptsUs: ptsUs,
+                sampleRate: sampleRate,
+                channels: channels,
+                samples: Array(pcmBuf),
+                numFrames: numFrames
+            ))
         }
+        let bigFrames = AudioCaptureEncoder.maxFramesPerSubmission + 1200
+        let bigPcm = [Float](repeating: 0.1, count: bigFrames * 2)
+        chunkEncoder.processInterleavedFloat32(samples: bigPcm, ptsUs: 2_000_000)
+        XCTAssertEqual(chunkSink.chunks.count, 2)
+        XCTAssertEqual(chunkSink.chunks[0].numFrames, AudioCaptureEncoder.maxFramesPerSubmission)
+        XCTAssertEqual(chunkSink.chunks[0].ptsUs, 2_000_000)
+        XCTAssertEqual(chunkSink.chunks[1].numFrames, 1200)
+        XCTAssertEqual(chunkSink.chunks[1].ptsUs, 2_100_000)
+
+        // 5. Verify PCM16 utility still encodes exact little-endian Int16 bytes
+        let pcm16 = AudioCaptureEncoder.encodePCM16LittleEndian(Array(interleaved[0..<(960 * 2)]))
+        XCTAssertEqual(pcm16.count, 960 * 2 * 2)
     }
 
     private func makeNonInterleavedStereoFloat32SampleBuffer(frameCount: Int) throws -> CMSampleBuffer {
@@ -3245,17 +3264,17 @@ final class VelaHostCoreTests: XCTestCase {
     func testAudioCaptureEncoderPtsDriftResetOnSilenceGapAndRingWraparound() {
         final class PtsSink: @unchecked Sendable {
             private let lock = NSLock()
-            private var ptsList: [UInt64] = []
-            func append(_ pts: UInt64) { lock.withLock { ptsList.append(pts) } }
-            var values: [UInt64] { lock.withLock { ptsList } }
+            private var ptsList: [(ptsUs: UInt64, numFrames: Int)] = []
+            func append(_ pts: UInt64, _ frames: Int) { lock.withLock { ptsList.append((pts, frames)) } }
+            var values: [(ptsUs: UInt64, numFrames: Int)] { lock.withLock { ptsList } }
         }
 
         let sink = PtsSink()
-        let encoder = AudioCaptureEncoder(preferOpus: false) { _, ptsUs, _, _, _, _ in
-            sink.append(ptsUs)
+        let encoder = AudioCaptureEncoder { ptsUs, _, _, _, numFrames in
+            sink.append(ptsUs, numFrames)
         }
 
-        // Feed 25 consecutive 512-frame chunks (non-960-aligned) to force multiple ring-buffer wraparounds.
+        // Feed 25 consecutive 512-frame chunks (direct PCM submission emits each chunk immediately without drift).
         let chunkFrames = 512
         let chunkFloats = [Float](repeating: 0.1, count: chunkFrames * 2)
         var cursorFrames: UInt64 = 0
@@ -3266,21 +3285,22 @@ final class VelaHostCoreTests: XCTestCase {
         }
 
         let preGap = sink.values
-        XCTAssertEqual(preGap.count, (25 * 512) / 960) // 13 packets, 320 leftover frames in ring
+        XCTAssertEqual(preGap.count, 25)
         for i in 1..<preGap.count {
-            let delta = Int64(preGap[i]) - Int64(preGap[i - 1])
-            XCTAssertTrue(abs(delta - 20_000) <= 50, "Expected ~20ms PTS step without drift, got \(delta)us")
+            let delta = Int64(preGap[i].ptsUs) - Int64(preGap[i - 1].ptsUs)
+            XCTAssertTrue(abs(delta - 10_667) <= 5, "Expected ~10.67ms PTS step without drift, got \(delta)us")
+            XCTAssertEqual(preGap[i].numFrames, chunkFrames)
         }
 
-        // Now inject a 250ms silence gap (>40ms threshold) while 320 frames remain in the ring buffer.
-        // Encoder must discard stale partial frames and re-anchor cleanly to 5_000_000us!
+        // Now inject a >250ms silence gap: encoder must re-anchor cleanly to 5_000_000us.
         let postGapPts: UInt64 = 5_000_000
         let fullPacketFloats = [Float](repeating: 0.2, count: AudioCaptureEncoder.framesPerPacket * 2)
         encoder.processInterleavedFloat32(samples: fullPacketFloats, ptsUs: postGapPts)
 
         let allPts = sink.values
         XCTAssertEqual(allPts.count, preGap.count + 1)
-        XCTAssertEqual(allPts.last, postGapPts)
+        XCTAssertEqual(allPts.last?.ptsUs, postGapPts)
+        XCTAssertEqual(allPts.last?.numFrames, AudioCaptureEncoder.framesPerPacket)
     }
 
     @MainActor
