@@ -6424,4 +6424,90 @@ mod tests {
         }));
         assert_eq!(q.stats.depth, 2);
     }
+
+    #[test]
+    fn fast_input_pointer_button_and_key_match_control_input_1_to_1() {
+        let bounds = (0, 0, 1920, 1080);
+
+        // 1. PointerButton (op=6): Left/Right/Middle, down/up, absolute & use_current_pos.
+        for &(button, down, use_current_pos, x_norm, y_norm) in &[
+            (MouseButton::Left, true, false, 0.25f32, 0.75f32),
+            (MouseButton::Right, false, false, 0.50f32, 0.50f32),
+            (MouseButton::Middle, true, true, 0.10f32, 0.20f32),
+        ] {
+            let pkt =
+                FastInputPacket::pointer_button(x_norm, y_norm, button, down, use_current_pos);
+            assert_eq!(pkt.op, FastInputOp::PointerButton as u8);
+            let decoded = pkt.decode_pointer_button().expect("decode PointerButton");
+            let expected = InputEvent::PointerButton {
+                x_norm,
+                y_norm,
+                button,
+                down,
+                use_current_pos,
+            };
+            assert_eq!(decoded, expected);
+
+            let mut vc_fast = VirtualCursorState::default();
+            let mut vc_ctrl = VirtualCursorState::default();
+            let mut rel_fast = RelativeMouseAccumulator::default();
+            let mut rel_ctrl = RelativeMouseAccumulator::default();
+            let res_fast = dispatch_fast_input_with_state_and_geometry(
+                &pkt,
+                bounds,
+                &mut vc_fast,
+                &mut rel_fast,
+                None,
+                false,
+            );
+            let res_ctrl = dispatch_input_event_with_state_and_geometry(
+                &expected,
+                bounds,
+                &mut vc_ctrl,
+                &mut rel_ctrl,
+                None,
+                false,
+            );
+            assert_eq!(res_fast, res_ctrl);
+        }
+
+        // 2. Key (op=7): mac_keycode + full 32-bit modifiers (low/high 16-bit split) + down/up.
+        for &(mac_keycode, modifiers, down) in &[
+            (0u16, 0u32, true),
+            (36u16, 0x001F_0001u32, true),
+            (53u16, 0xDEAD_BEEFu32, false),
+        ] {
+            let pkt = FastInputPacket::key(mac_keycode, modifiers, down);
+            assert_eq!(pkt.op, FastInputOp::Key as u8);
+            let decoded = pkt.decode_key().expect("decode Key");
+            let expected = InputEvent::Key {
+                mac_keycode,
+                modifiers,
+                down,
+            };
+            assert_eq!(decoded, expected);
+
+            let mut vc_fast = VirtualCursorState::default();
+            let mut vc_ctrl = VirtualCursorState::default();
+            let mut rel_fast = RelativeMouseAccumulator::default();
+            let mut rel_ctrl = RelativeMouseAccumulator::default();
+            let res_fast = dispatch_fast_input_with_state_and_geometry(
+                &pkt,
+                bounds,
+                &mut vc_fast,
+                &mut rel_fast,
+                None,
+                false,
+            );
+            let res_ctrl = dispatch_input_event_with_state_and_geometry(
+                &expected,
+                bounds,
+                &mut vc_ctrl,
+                &mut rel_ctrl,
+                None,
+                false,
+            );
+            assert_eq!(res_fast, res_ctrl);
+        }
+    }
 }

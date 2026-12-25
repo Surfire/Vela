@@ -75,10 +75,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use vela_protocol::{
-    AppIconEntry, AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader,
-    DisplayThumbnailEntry, FastInputPacket, GamepadKind, GuideAnnotation, InputEvent, Orientation,
-    PROTOCOL_VERSION, StillFormat, VideoCodec, WindowInfo, WindowLocationEntry,
-    WindowThumbnailEntry,
+    AppIconEntry, AudioCodec, ControlMessage, CursorUpdateHeader, DisplayThumbnailEntry,
+    FastInputPacket, GamepadKind, GuideAnnotation, InputEvent, Orientation, PROTOCOL_VERSION,
+    StillFormat, VideoCodec, WindowInfo, WindowLocationEntry, WindowThumbnailEntry,
 };
 use vela_transport::abr::{ABR_HARD_MAX_KBPS, AbrAction, TransportStatsSample};
 use vela_transport::rtc::VideoTransportMode;
@@ -232,8 +231,8 @@ pub const RESOLUTION_UPSCALE_MIN_BITRATE_KBPS: u32 = 6_000;
 /// Minimum server-side deduplication cooldown (`400ms`) for client `RequestKeyframe` bursts.
 pub const KEYFRAME_REQUEST_MIN_COOLDOWN_MS: u64 = 400;
 
-/// Returns the active wire audio bitrate in kbps (`96` for Opus, `1650` for PCM16, `0` when
-/// muted/disabled), ready to forward into `VelaSession::set_audio_bitrate_kbps(...)`.
+/// Returns the active wire audio bitrate in kbps (`128` for unified Opus, `1650` for PCM16
+/// fallback, `0` when muted/disabled), ready to forward into `VelaSession::set_audio_bitrate_kbps`.
 pub fn active_audio_bitrate_kbps(audio_enabled: bool, codec: AudioCodec) -> u32 {
     if !audio_enabled {
         0
@@ -246,20 +245,14 @@ pub fn active_audio_bitrate_kbps(audio_enabled: bool, codec: AudioCodec) -> u32 
 }
 
 /// Atomically reconciles the live session audio bitrate accounting on a LAN/USB <-> WAN path roam.
-/// When audio streaming is active (`active_audio_kbps > 0`), switches immediately between WAN Opus
-/// (`96` kbps) and LAN/USB PCM16 (`1650` kbps) and forwards the new bitrate to `VelaSession`;
-/// when audio is muted (`0`), preserves `0` without racing against concurrent mute transitions.
+/// All paths (LAN, USB, and WAN) use unified `128 kbps` `RestrictedLowDelay` Opus; when audio is
+/// muted (`0`), preserves `0` without racing against concurrent mute transitions.
 pub(crate) fn sync_session_audio_bitrate_on_path_change(
     session: &VelaSession,
     active_audio_kbps: &AtomicU32,
-    is_wan: bool,
+    _is_wan: bool,
 ) -> u32 {
-    let expected_codec = if is_wan {
-        AudioCodec::Opus
-    } else {
-        AudioCodec::Pcm16
-    };
-    let next_kbps = active_audio_bitrate_kbps(true, expected_codec);
+    let next_kbps = active_audio_bitrate_kbps(true, AudioCodec::Opus);
     let mut cur = active_audio_kbps.load(Ordering::Acquire);
     let applied = loop {
         if cur == 0 {
@@ -512,7 +505,8 @@ pub trait HostPlatform: Send + Sync + 'static {
     ) -> Option<StartedVideoSession> {
         self.start_video_session(req, video_tx, still_tx)
     }
-    fn start_audio_stream(&self, _tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {}
+    fn start_audio_stream(&self, _tx: crate::audio::AudioRingSender, _frame_10ms: Arc<AtomicBool>) {
+    }
     fn stop_audio_stream(&self) {}
     fn start_cursor_tracker(&self, _tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {}
     fn stop_cursor_tracker(&self) {}
@@ -2217,6 +2211,10 @@ async fn handle_session_with_options(
     came_from_supersede: bool,
     host_auth: Option<Arc<HostAuthManager>>,
 ) -> Result<()> {
+    // Keep Windows system timer resolution at 1ms for the entire connected streaming session so
+    // `tokio::time::sleep_until` and the `vela-rtc` pacer wake at 1ms instead of 15.625ms.
+    let _high_res_timer = crate::service::HighResolutionTimerGuard::acquire_1ms();
+    let audio_frame_10ms_flag = Arc::new(AtomicBool::new(session.can_send_audio_datagram()));
     let remote_addr = session.remote_label();
     let initial_caps = InitialVideoCapabilities {
         max_bitrate_kbps: ABR_HARD_MAX_KBPS,
@@ -2510,6 +2508,7 @@ async fn handle_session_with_options(
         let audio_kbps_abr = Arc::clone(&active_audio_kbps);
         let status_tx_abr = status_tx.clone();
         let ladder_ref = Arc::clone(&resolution_ladder);
+        let has_vdd_abr = Arc::clone(&has_vdd_flag);
         let res_tx = res_change_tx.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -2526,6 +2525,7 @@ async fn handle_session_with_options(
                 transport_mode_wire(sess_abr.video_transport_mode()).to_string();
             let mut last_adaptation_reason = "cold_start";
             let mut path_baseline_kbps = initial_policy.initial_bitrate_kbps;
+            let mut four_k_guard = crate::capture::FourKBitrateDownscaleGuard::new(1920, 1080);
             loop {
                 tick.tick().await;
                 if sess_abr.is_closed() {
@@ -2668,15 +2668,34 @@ async fn handle_session_with_options(
                 );
 
                 if !is_paused {
-                    let step = ladder_ref
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .on_sample(now, is_congested, bitrate_reduced, can_upscale);
+                    let (step, base_dims, ladder_downscaled) = {
+                        let mut guard = ladder_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        let s = guard.on_sample(now, is_congested, bitrate_reduced, can_upscale);
+                        (s, guard.base_dimensions(), guard.is_downscaled())
+                    };
+                    if four_k_guard.base_dimensions() != base_dims {
+                        four_k_guard.reset_base(base_dims.0, base_dims.1);
+                    }
                     if let Some((new_w, new_h, stepped_down)) = step {
                         let reason = if stepped_down {
                             "congestion_resolution"
                         } else {
                             "recovery"
+                        };
+                        last_adaptation_reason = reason;
+                        let _ = res_tx.try_send((new_w, new_h, reason));
+                    } else if !ladder_downscaled
+                        && let Some((new_w, new_h, stepped_down)) = four_k_guard.on_sample(
+                            now,
+                            !has_vdd_abr.load(Ordering::Relaxed),
+                            action.target_bitrate_kbps,
+                            action.target_fps,
+                        )
+                    {
+                        let reason = if stepped_down {
+                            "4k_bitrate_downscale"
+                        } else {
+                            "4k_bitrate_restore"
                         };
                         last_adaptation_reason = reason;
                         let _ = res_tx.try_send((new_w, new_h, reason));
@@ -4368,6 +4387,15 @@ async fn handle_session_with_options(
                     supports_display_geometry_v2,
                 } => {
                     let negotiated_ver = version.max(1);
+                    session.set_peer_ext_version(negotiated_ver);
+                    audio_frame_10ms_flag.store(
+                        crate::audio::select_audio_opus_cadence(
+                            negotiated_ver,
+                            session.can_send_audio_datagram(),
+                        )
+                        .is_10ms(),
+                        Ordering::Release,
+                    );
                     if let Ok(mut caps) = peer_ext_caps.lock() {
                         *caps = (
                             negotiated_ver,
@@ -4379,7 +4407,7 @@ async fn handle_session_with_options(
                     if !sent_ext_caps_ack {
                         session
                             .send_control(&ControlMessage::ProtocolExtensionCapabilities {
-                                version: 2,
+                                version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
                                 supports_desktop_state_v2: true,
                                 supports_display_geometry_v2: true,
                             })
@@ -4399,7 +4427,9 @@ async fn handle_session_with_options(
                         session.send_control(&geom_store.to_wire_message()).await?;
                     }
                     info!(
-                        "Negotiated ProtocolExtensionCapabilities: peer_v{version} (ack=v2), desktop_v2={supports_desktop_state_v2}, geometry_v2={supports_display_geometry_v2}"
+                        "Negotiated ProtocolExtensionCapabilities: peer_v{version} (ack=v{}), desktop_v2={supports_desktop_state_v2}, geometry_v2={supports_display_geometry_v2}, audio_10ms={}",
+                        vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                        audio_frame_10ms_flag.load(Ordering::Acquire),
                     );
                 }
                 ControlMessage::RtcMediaCapabilities {
@@ -4920,32 +4950,41 @@ async fn handle_session_with_options(
                             task.abort();
                         }
                         platform.stop_audio_stream();
-                        let (a_tx, mut a_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(32);
-                        platform.start_audio_stream(a_tx);
+                        let use_10ms = crate::audio::select_audio_opus_cadence(
+                            session.peer_ext_version(),
+                            session.can_send_audio_datagram(),
+                        )
+                        .is_10ms();
+                        audio_frame_10ms_flag.store(use_10ms, Ordering::Release);
+                        let (a_tx, mut a_rx) =
+                            crate::audio::audio_ring_channel(crate::audio::AUDIO_RING_CAPACITY);
+                        platform.start_audio_stream(a_tx, Arc::clone(&audio_frame_10ms_flag));
                         let sess_a = Arc::clone(&session);
-                        let is_wan_a = Arc::clone(&is_wan_flag);
                         let audio_kbps_a = Arc::clone(&active_audio_kbps);
                         let audio_gen_a = Arc::clone(&audio_stream_gen);
-                        let initial_codec = if is_wan_a.load(Ordering::Acquire) {
-                            AudioCodec::Opus
-                        } else {
-                            AudioCodec::Pcm16
-                        };
-                        let initial_audio_kbps = active_audio_bitrate_kbps(true, initial_codec);
+                        let initial_audio_kbps = active_audio_bitrate_kbps(true, AudioCodec::Opus);
                         audio_kbps_a.store(initial_audio_kbps, Ordering::Release);
                         sess_a.set_audio_bitrate_kbps(initial_audio_kbps);
                         audio_pump_task = Some(tokio::spawn(async move {
                             let mut transcoder = crate::audio::WanAudioTranscoder::default();
-                            while let Some((hdr, payload)) = a_rx.recv().await {
-                                let prefer_opus = is_wan_a.load(Ordering::Acquire);
-                                let (wire_hdr, wire_payload) =
-                                    transcoder.process_packet(hdr, payload, prefer_opus);
+                            while let Some(pkt) = a_rx.recv().await {
+                                let (wire_hdr, wire_payload) = transcoder
+                                    .process_packet_with_cadence(
+                                        pkt.header,
+                                        pkt.payload,
+                                        true,
+                                        pkt.frame_10ms,
+                                    );
                                 let live_kbps = active_audio_bitrate_kbps(true, wire_hdr.codec);
                                 if audio_kbps_a.swap(live_kbps, Ordering::AcqRel) != live_kbps {
                                     sess_a.set_audio_bitrate_kbps(live_kbps);
                                 }
                                 if sess_a
-                                    .send_audio_frame(wire_hdr, wire_payload)
+                                    .send_audio_frame_with_cadence(
+                                        wire_hdr,
+                                        wire_payload,
+                                        pkt.frame_10ms,
+                                    )
                                     .await
                                     .is_err()
                                 {
@@ -5275,6 +5314,26 @@ async fn handle_session_with_options(
                 }
                 ControlMessage::LiveSessionEvent { .. }
                 | ControlMessage::WindowLocationsResponse { .. } => {}
+                ControlMessage::ClientMediaTelemetry {
+                    ndk_decoder_active,
+                    ultra_low_latency_active,
+                    feeder_queue_depth,
+                    playout_delay_ms_x10,
+                    decode_time_us_p95,
+                    rendered_fps,
+                    aaudio_direct_bound,
+                    aaudio_exclusive,
+                    aaudio_ring_ms_x10,
+                    aaudio_underruns,
+                    pointer_delta_dgram_sent,
+                    pointer_delta_stream_sent,
+                } => {
+                    info!(
+                        "[client-telemetry] ndk={ndk_decoder_active} ull={ultra_low_latency_active} feeder_q={feeder_queue_depth} playout={:.1}ms dec_p95={decode_time_us_p95}us fps={rendered_fps} aaudio_direct={aaudio_direct_bound} aaudio_excl={aaudio_exclusive} aaudio_ring={:.1}ms aaudio_underruns={aaudio_underruns} ptr_dgram={pointer_delta_dgram_sent} ptr_stream={pointer_delta_stream_sent}",
+                        f64::from(playout_delay_ms_x10) / 10.0,
+                        f64::from(aaudio_ring_ms_x10) / 10.0,
+                    );
+                }
                 ControlMessage::RequestKeyframe => {
                     let rtt = session.rtt();
                     if keyframe_req_dedup.should_accept(Instant::now(), rtt) {
@@ -6313,6 +6372,7 @@ mod tests {
     use crate::updater::sha256_hex_bytes;
     use input_worker::MAC_KEYCODE_RETURN;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use vela_protocol::AudioFrameHeader;
     use vela_protocol::{
         AudioCodec, FastInputOp, GAMEPAD_BTN_SOUTH, GAMEPAD_BTN_TOUCHPAD, GamepadState,
         MouseButton, StillFormat, StillFrameHeader, VIDEO_FLAG_KEYFRAME, VideoFrameHeader,
@@ -6974,9 +7034,13 @@ mod tests {
             };
             Some(StartedVideoSession::new(ctrl, join_handle))
         }
-        fn start_audio_stream(&self, tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {
+        fn start_audio_stream(
+            &self,
+            tx: crate::audio::AudioRingSender,
+            _frame_10ms: Arc<AtomicBool>,
+        ) {
             self.audio_on.store(true, Ordering::SeqCst);
-            let _ = tx.try_send((
+            let _ = tx.push(
                 AudioFrameHeader {
                     seq: 1,
                     pts_us: 20_000,
@@ -6985,7 +7049,8 @@ mod tests {
                     codec: AudioCodec::Pcm16,
                 },
                 Bytes::from(vec![0u8; 64]),
-            ));
+                false,
+            );
         }
         fn stop_audio_stream(&self) {
             self.audio_on.store(false, Ordering::SeqCst);
@@ -13346,7 +13411,7 @@ mod tests {
 
     #[test]
     fn active_audio_bitrate_kbps_reports_opus_pcm16_and_muted_truthfully() {
-        assert_eq!(active_audio_bitrate_kbps(true, AudioCodec::Opus), 96);
+        assert_eq!(active_audio_bitrate_kbps(true, AudioCodec::Opus), 128);
         assert_eq!(active_audio_bitrate_kbps(true, AudioCodec::Pcm16), 1_650);
         assert_eq!(active_audio_bitrate_kbps(false, AudioCodec::Opus), 0);
         assert_eq!(active_audio_bitrate_kbps(false, AudioCodec::Pcm16), 0);
@@ -13664,9 +13729,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_audio_bitrate_tracks_enable_mute_and_wan_opus_lan_pcm16_transitions() {
+    async fn session_audio_bitrate_tracks_enable_mute_and_unified_opus_transitions() {
         struct AudioBitratePlatform {
-            audio_tx: Mutex<Option<mpsc::Sender<(AudioFrameHeader, Bytes)>>>,
+            audio_tx: Mutex<Option<crate::audio::AudioRingSender>>,
         }
 
         impl HostPlatform for AudioBitratePlatform {
@@ -13698,7 +13763,11 @@ mod tests {
             fn focus_window(&self, _window_id: u32) {}
             fn set_clipboard_text(&self, _text: &str) {}
             fn set_clipboard_image(&self, _mime: &str, _bytes: &[u8]) {}
-            fn start_audio_stream(&self, tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {
+            fn start_audio_stream(
+                &self,
+                tx: crate::audio::AudioRingSender,
+                _frame_10ms: Arc<AtomicBool>,
+            ) {
                 *self.audio_tx.lock().unwrap() = Some(tx);
             }
             fn stop_audio_stream(&self) {
@@ -13749,7 +13818,8 @@ mod tests {
         // 1. Freshly connected session with audio disabled must account 0 kbps (not 96 kbps default).
         assert_eq!(server_session.audio_bitrate_kbps(), 0);
 
-        // 2. Enabling audio on LAN/loopback accounts 1650 kbps (PCM16) immediately and on PCM16 packet.
+        // 2. Enabling audio on LAN/loopback accounts 128 kbps (unified RestrictedLowDelay Opus)
+        //    immediately and transcodes 48kHz stereo PCM16 into Opus on the wire.
         client
             .send_control(&ControlMessage::AudioControl { enabled: true })
             .await
@@ -13763,7 +13833,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(pong, ControlMessage::Pong { ts_us: 102, .. }));
-        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
+        assert_eq!(server_session.audio_bitrate_kbps(), 128);
 
         let a_tx = platform
             .audio_tx
@@ -13771,7 +13841,7 @@ mod tests {
             .unwrap()
             .clone()
             .expect("audio_tx must be active");
-        a_tx.send((
+        assert!(a_tx.push(
             AudioFrameHeader {
                 seq: 1,
                 pts_us: 20_000,
@@ -13780,33 +13850,8 @@ mod tests {
                 codec: AudioCodec::Pcm16,
             },
             Bytes::from(vec![0u8; 3_840]),
-        ))
-        .await
-        .unwrap();
-        let media_pcm = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            media_pcm,
-            ReceivedMedia::Audio { header, .. } if header.codec == AudioCodec::Pcm16
+            false,
         ));
-        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
-
-        // 3. Switching to WAN Opus packet updates VelaSession audio bitrate accounting to 96 kbps,
-        //    and switching back to LAN PCM16 updates it back to 1650 kbps.
-        a_tx.send((
-            AudioFrameHeader {
-                seq: 2,
-                pts_us: 40_000,
-                sample_rate: 48_000,
-                channels: 2,
-                codec: AudioCodec::Opus,
-            },
-            Bytes::from_static(&[0xFC, 0x10, 0x20, 0x30]),
-        ))
-        .await
-        .unwrap();
         let media_opus = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
             .unwrap()
@@ -13815,43 +13860,43 @@ mod tests {
             media_opus,
             ReceivedMedia::Audio { header, .. } if header.codec == AudioCodec::Opus
         ));
-        assert_eq!(server_session.audio_bitrate_kbps(), 96);
+        assert_eq!(server_session.audio_bitrate_kbps(), 128);
 
-        a_tx.send((
+        // 3. Pre-encoded Opus packet stays 128 kbps on wire.
+        assert!(a_tx.push(
             AudioFrameHeader {
-                seq: 3,
-                pts_us: 60_000,
+                seq: 2,
+                pts_us: 40_000,
                 sample_rate: 48_000,
                 channels: 2,
-                codec: AudioCodec::Pcm16,
+                codec: AudioCodec::Opus,
             },
-            Bytes::from(vec![0u8; 3_840]),
-        ))
-        .await
-        .unwrap();
-        let media_pcm2 = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            Bytes::from_static(&[0xFC, 0x10, 0x20, 0x30]),
+            false,
+        ));
+        let media_opus2 = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
             .unwrap()
             .unwrap();
         assert!(matches!(
-            media_pcm2,
-            ReceivedMedia::Audio { header, .. } if header.codec == AudioCodec::Pcm16
+            media_opus2,
+            ReceivedMedia::Audio { header, .. } if header.codec == AudioCodec::Opus
         ));
-        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
+        assert_eq!(server_session.audio_bitrate_kbps(), 128);
 
-        // 4. Path-roam helper reconciles WAN Opus (96) <-> LAN PCM16 (1650) atomically on active audio,
+        // 4. Path-roam helper reconciles unified Opus (128) across WAN & LAN on active audio,
         //    and preserves 0 when muted.
         let tracked_kbps = AtomicU32::new(1_650);
         assert_eq!(
             sync_session_audio_bitrate_on_path_change(&server_session, &tracked_kbps, true),
-            96
+            128
         );
-        assert_eq!(server_session.audio_bitrate_kbps(), 96);
+        assert_eq!(server_session.audio_bitrate_kbps(), 128);
         assert_eq!(
             sync_session_audio_bitrate_on_path_change(&server_session, &tracked_kbps, false),
-            1_650
+            128
         );
-        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
+        assert_eq!(server_session.audio_bitrate_kbps(), 128);
         let muted_kbps = AtomicU32::new(0);
         assert_eq!(
             sync_session_audio_bitrate_on_path_change(&server_session, &muted_kbps, true),
@@ -13859,9 +13904,10 @@ mod tests {
         );
         assert_eq!(server_session.audio_bitrate_kbps(), 0);
         // Restore active state before testing AudioControl mute end-to-end.
-        server_session.set_audio_bitrate_kbps(1_650);
+        server_session.set_audio_bitrate_kbps(128);
 
         // 5. Disabling audio (mute) drops VelaSession audio bitrate accounting back to 0 kbps.
+        a_tx.close();
         drop(a_tx);
         client
             .send_control(&ControlMessage::AudioControl { enabled: false })
@@ -13966,26 +14012,29 @@ mod tests {
             "PreLogon must NEVER start wasted WgcMfPipeline"
         );
 
-        // 2. Negotiate ProtocolExtensionCapabilities v2 -> ack is v2 and DesktopStateV2 reports PreLogon!
+        // 2. Negotiate ProtocolExtensionCapabilities v3 -> ack is v3 and DesktopStateV2 reports PreLogon!
         client
             .send_control(&ControlMessage::ProtocolExtensionCapabilities {
-                version: 2,
+                version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
                 supports_desktop_state_v2: true,
                 supports_display_geometry_v2: true,
             })
             .await
             .unwrap();
-        let mut saw_v2_ack = false;
+        let mut saw_v3_ack = false;
         let mut saw_prelogon = false;
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !(saw_v2_ack && saw_prelogon) && Instant::now() < deadline {
+        while !(saw_v3_ack && saw_prelogon) && Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(500), client.recv_control())
                 .await
                 .unwrap()
                 .unwrap()
             {
-                ControlMessage::ProtocolExtensionCapabilities { version: 2, .. } => {
-                    saw_v2_ack = true;
+                ControlMessage::ProtocolExtensionCapabilities {
+                    version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                    ..
+                } => {
+                    saw_v3_ack = true;
                 }
                 ControlMessage::DesktopStateV2 {
                     state: vela_protocol::DesktopStateKind::PreLogon,
@@ -13997,7 +14046,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(saw_v2_ack && saw_prelogon);
+        assert!(saw_v3_ack && saw_prelogon);
 
         // 3. SetOrientation & DisplayTargetControl("virtual") while PreLogon save desired spec
         //    WITHOUT calling ensure_virtual_display or starting WgcMfPipeline.

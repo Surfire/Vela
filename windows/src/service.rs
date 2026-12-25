@@ -60,6 +60,95 @@ pub const INVALID_SESSION_ID: u32 = 0xFFFF_FFFF;
 /// Graceful shutdown timeout (ms) before the service supervisor falls back to `TerminateProcess`.
 pub const SESSION_AGENT_GRACEFUL_SHUTDOWN_MS: u32 = 3_000;
 
+#[cfg(windows)]
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(uperiod: u32) -> u32;
+    fn timeEndPeriod(uperiod: u32) -> u32;
+}
+
+/// RAII session-scoped Windows multimedia timer resolution guard (`timeBeginPeriod(1)` /
+/// `timeEndPeriod(1)`).
+///
+/// While a remote streaming session is connected, raising the Windows system timer resolution
+/// from the default 15.625ms tick to 1ms lets `tokio::time::sleep_until` and the `vela-rtc`
+/// micro-burst pacer wake on time instead of truncating pacer tokens by up to 87% on Tailscale/WAN.
+/// Restores the timer period automatically on `Drop` so idle hosts never waste battery.
+#[derive(Debug)]
+pub struct HighResolutionTimerGuard {
+    period_ms: u32,
+    active: bool,
+}
+
+impl HighResolutionTimerGuard {
+    /// Acquires a 1ms system timer period for the lifetime of this guard.
+    pub fn acquire_1ms() -> Self {
+        Self::new(1)
+    }
+
+    /// Acquires the requested timer period (`1..=16` ms) on Windows; no-op on non-Windows hosts.
+    pub fn new(period_ms: u32) -> Self {
+        let clamped = period_ms.clamp(1, 16);
+        #[cfg(windows)]
+        {
+            // TIMERR_NOERROR == 0
+            let rc = unsafe { timeBeginPeriod(clamped) };
+            let active = rc == 0;
+            if active {
+                tracing::debug!(
+                    "[vela-win-timer] Acquired session-scoped timeBeginPeriod({clamped}ms)"
+                );
+            } else {
+                tracing::warn!("[vela-win-timer] timeBeginPeriod({clamped}ms) failed with rc={rc}");
+            }
+            Self {
+                period_ms: clamped,
+                active,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {
+                period_ms: clamped,
+                active: false,
+            }
+        }
+    }
+
+    /// Returns the requested timer period in milliseconds.
+    pub fn period_ms(&self) -> u32 {
+        self.period_ms
+    }
+
+    /// Returns `true` when `timeBeginPeriod` succeeded and `timeEndPeriod` will run on `Drop`.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+impl Drop for HighResolutionTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            #[cfg(windows)]
+            {
+                let rc = unsafe { timeEndPeriod(self.period_ms) };
+                if rc != 0 {
+                    tracing::warn!(
+                        "[vela-win-timer] timeEndPeriod({}ms) failed with rc={rc}",
+                        self.period_ms
+                    );
+                } else {
+                    tracing::debug!(
+                        "[vela-win-timer] Released session-scoped timeEndPeriod({}ms)",
+                        self.period_ms
+                    );
+                }
+            }
+            self.active = false;
+        }
+    }
+}
+
 /// Returns the protected directory (`%ProgramFiles%\Vela`) where the elevated service binary is staged.
 pub fn staged_service_dir() -> PathBuf {
     #[cfg(windows)]
@@ -3304,5 +3393,21 @@ mod tests {
             resolve_service_update_channel(UpdateChannel::Prerelease, true, "0.8.5"),
             UpdateChannel::Prerelease
         );
+    }
+
+    #[test]
+    fn high_resolution_timer_guard_clamps_period_and_drops_cleanly() {
+        let guard_1ms = HighResolutionTimerGuard::acquire_1ms();
+        assert_eq!(guard_1ms.period_ms(), 1);
+        #[cfg(windows)]
+        assert!(guard_1ms.is_active());
+        #[cfg(not(windows))]
+        assert!(!guard_1ms.is_active());
+        drop(guard_1ms);
+
+        let guard_clamped_low = HighResolutionTimerGuard::new(0);
+        assert_eq!(guard_clamped_low.period_ms(), 1);
+        let guard_clamped_high = HighResolutionTimerGuard::new(50);
+        assert_eq!(guard_clamped_high.period_ms(), 16);
     }
 }

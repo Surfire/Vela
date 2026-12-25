@@ -14,10 +14,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use vela_protocol::{
-    ControlMessage, FastInputOp, FastInputPacket, InputEvent, MouseButton,
-    POINTER_DELTA_FLAG_CUMULATIVE,
-};
+use vela_protocol::{ControlMessage, FastInputOp, FastInputPacket, InputEvent, MouseButton};
 use vela_transport::{ClientPermissionTier, HostAuthManager, VelaSession};
 use zeroize::Zeroizing;
 
@@ -619,13 +616,18 @@ impl Drop for SessionInputState {
     }
 }
 
-/// Tracks active stylus contact/range across `FastInputPacket` (`0x05`) delivery so pen lift
-/// (`!CONTACT`) and range exit (`!HOVER && !CONTACT`) transitions are ALWAYS forwarded even if
-/// local physical HID triggers `FocusDecision::RequireBorrow` mid-stroke.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Tracks active stylus contact/range plus active `FastInputOp::PointerButton` / `FastInputOp::Key`
+/// holds across `FastInputPacket` (`0x05`) delivery so pen lifts, button releases, and key releases
+/// for already-pressed inputs are ALWAYS forwarded even if local physical HID triggers
+/// `FocusDecision::RequireBorrow` mid-hold (1:1 parity with `SessionInputState::handle_input_event`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FastInputStylusGate {
     pen_in_contact: bool,
     pen_in_range: bool,
+    active_button_mask: u8,
+    suppressed_button_mask: u8,
+    active_keycodes: HashSet<u16>,
+    suppressed_keycodes: HashSet<u16>,
 }
 
 impl FastInputStylusGate {
@@ -642,6 +644,10 @@ impl FastInputStylusGate {
         if is_locked {
             self.pen_in_contact = false;
             self.pen_in_range = false;
+            self.active_button_mask = 0;
+            self.suppressed_button_mask = 0;
+            self.active_keycodes.clear();
+            self.suppressed_keycodes.clear();
             return false;
         }
         if matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState)) {
@@ -666,150 +672,53 @@ impl FastInputStylusGate {
             self.pen_in_range = pkt_range;
             return true;
         }
+        if let Some(InputEvent::PointerButton { button, down, .. }) = pkt.decode_pointer_button() {
+            let bit = mouse_button_bit(button);
+            if down {
+                if focus_decision == FocusDecision::RequireBorrow {
+                    self.suppressed_button_mask |= bit;
+                    return false;
+                }
+                self.suppressed_button_mask &= !bit;
+                self.active_button_mask |= bit;
+                return true;
+            }
+            if (self.suppressed_button_mask & bit) != 0 {
+                self.suppressed_button_mask &= !bit;
+                return false;
+            }
+            let was_active = (self.active_button_mask & bit) != 0;
+            self.active_button_mask &= !bit;
+            return was_active || focus_decision != FocusDecision::RequireBorrow;
+        }
+        if let Some(InputEvent::Key {
+            mac_keycode, down, ..
+        }) = pkt.decode_key()
+        {
+            if down {
+                if focus_decision == FocusDecision::RequireBorrow {
+                    self.suppressed_keycodes.insert(mac_keycode);
+                    return false;
+                }
+                self.suppressed_keycodes.remove(&mac_keycode);
+                self.active_keycodes.insert(mac_keycode);
+                return true;
+            }
+            if self.suppressed_keycodes.remove(&mac_keycode) {
+                return false;
+            }
+            let was_active = self.active_keycodes.remove(&mac_keycode);
+            return was_active || focus_decision != FocusDecision::RequireBorrow;
+        }
         focus_decision != FocusDecision::RequireBorrow
-    }
-}
-
-/// Lossless cumulative `PointerDelta` gap-recovery state for unreliable `0x15` datagrams.
-///
-/// When `FastInputPacket::flags` carries [`POINTER_DELTA_FLAG_CUMULATIVE`] (`0x02`), `aux` holds a
-/// monotonic wrapping `u16` sequence number, `(f0, f1)` carry the incremental `(dx, dy)` for that
-/// packet, and `(f2, f3)` carry monotonic cumulative `(cum_dx, cum_dy)` totals.
-///
-/// - Consecutive packets (`diff == 1`) pass `(f0, f1)` directly at full `f32` precision.
-/// - Dropped datagrams (`diff > 1`) recover exact net displacement `(cum - last_cum)` automatically
-///   on the very next arriving packet.
-/// - Duplicate or out-of-order datagrams (`diff == 0 || diff >= 32_768`) are rejected with zero
-///   double-counting.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PointerDeltaCumState {
-    last: Option<(u16, f32, f32)>,
-    gaps_recovered: u64,
-    packets_recovered: u64,
-    out_of_order_dropped: u64,
-}
-
-impl PointerDeltaCumState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn reset(&mut self) {
-        self.last = None;
-    }
-
-    pub fn gaps_recovered(&self) -> u64 {
-        self.gaps_recovered
-    }
-
-    pub fn packets_recovered(&self) -> u64 {
-        self.packets_recovered
-    }
-
-    pub fn out_of_order_dropped(&self) -> u64 {
-        self.out_of_order_dropped
-    }
-
-    /// Advances cumulative baseline for a suppressed/dropped `PointerDelta` packet (e.g. during
-    /// `FocusDecision::RequireBorrow` or desktop freeze) without emitting displacement, so resuming
-    /// never replays suppressed motion in one jump.
-    pub fn discard_packet(&mut self, pkt: &FastInputPacket) {
-        if (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) == 0 {
-            self.last = None;
-            return;
-        }
-        if pkt.aux == 0 || !pkt.f2.is_finite() || !pkt.f3.is_finite() {
-            return;
-        }
-        let seq = pkt.aux;
-        match self.last {
-            None => {
-                self.last = Some((seq, pkt.f2, pkt.f3));
-            }
-            Some((prev_seq, _, _)) => {
-                let diff = seq.wrapping_sub(prev_seq);
-                if diff != 0 && diff < 32_768 {
-                    self.last = Some((seq, pkt.f2, pkt.f3));
-                }
-            }
-        }
-    }
-
-    /// Resolves one incoming `PointerDelta` packet into `(effective_pkt, recovered_missing_packets)`,
-    /// returning `None` for duplicate or stale out-of-order packets.
-    pub fn resolve(&mut self, pkt: &FastInputPacket) -> Option<(FastInputPacket, u64)> {
-        if (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) == 0 {
-            self.last = None;
-            return Some((*pkt, 0));
-        }
-        let inc_x = if pkt.f0.is_finite() { pkt.f0 } else { 0.0 };
-        let inc_y = if pkt.f1.is_finite() { pkt.f1 } else { 0.0 };
-        let cum_x = pkt.f2;
-        let cum_y = pkt.f3;
-        if pkt.aux == 0 || !cum_x.is_finite() || !cum_y.is_finite() {
-            let mut out = *pkt;
-            out.f0 = inc_x;
-            out.f1 = inc_y;
-            return Some((out, 0));
-        }
-
-        let seq = pkt.aux;
-        match self.last {
-            None => {
-                self.last = Some((seq, cum_x, cum_y));
-                let mut out = *pkt;
-                out.f0 = inc_x;
-                out.f1 = inc_y;
-                Some((out, 0))
-            }
-            Some((prev_seq, prev_cum_x, prev_cum_y)) => {
-                let diff = seq.wrapping_sub(prev_seq);
-                if diff == 0 || diff >= 32_768 {
-                    self.out_of_order_dropped = self.out_of_order_dropped.saturating_add(1);
-                    return None;
-                }
-                let (out_dx, out_dy, recovered) = if diff == 1 {
-                    (inc_x, inc_y, 0)
-                } else {
-                    let rec_dx = cum_x - prev_cum_x;
-                    let rec_dy = cum_y - prev_cum_y;
-                    let valid = rec_dx.is_finite()
-                        && rec_dy.is_finite()
-                        && rec_dx.abs() <= 100_000.0
-                        && rec_dy.abs() <= 100_000.0;
-                    if valid {
-                        // Treat 65535 -> 1 zero-skip sequence wrap with matching delta as normal.
-                        let is_zero_skip_wrap = prev_seq == u16::MAX
-                            && seq == 1
-                            && (rec_dx - inc_x).abs() < 1e-2
-                            && (rec_dy - inc_y).abs() < 1e-2;
-                        if is_zero_skip_wrap {
-                            (inc_x, inc_y, 0)
-                        } else {
-                            let missing = u64::from(diff - 1);
-                            self.gaps_recovered = self.gaps_recovered.saturating_add(1);
-                            self.packets_recovered = self.packets_recovered.saturating_add(missing);
-                            (rec_dx, rec_dy, missing)
-                        }
-                    } else {
-                        (inc_x, inc_y, 0)
-                    }
-                };
-                self.last = Some((seq, cum_x, cum_y));
-                let mut out = *pkt;
-                out.f0 = out_dx;
-                out.f1 = out_dy;
-                Some((out, recovered))
-            }
-        }
     }
 }
 
 /// Spawns the dedicated binary `FastInputPacket` (`0x05`) receiver task for one `VelaSession`.
 ///
 /// Cumulative `0x15` `PointerDelta` gap recovery is already performed authoritatively inside
-/// `VelaSession::recv_fast_input()`, so zero duplicate `PointerDeltaCumState` runs here.
-/// Routes fast pointer/scroll/stylus input through [`DesktopCoordinator::required_input_policy`]
+/// `VelaSession::recv_fast_input()`.
+/// Routes fast pointer/scroll/stylus/button/key input through [`DesktopCoordinator::required_input_policy`]
 /// (`DefaultOnly` on `Interactive`, `WinlogonOnly` on `PreLogon | Locked | SecurePrompt` once
 /// unfrozen, and blocked on `Transitioning | AccessDenied`), bypasses `FocusArbitrator` on
 /// `PreLogon | Locked`, and restricts virtual gamepads strictly to `Interactive`.
@@ -840,6 +749,28 @@ pub(crate) fn spawn_fast_input_task(
                 last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                 platform.record_remote_input();
                 platform.inject_fast_input_with_policy(&pkt, DesktopSwitchPolicy::DefaultOnly);
+                continue;
+            }
+            if let Some(InputEvent::Key {
+                mac_keycode,
+                modifiers,
+                down,
+            }) = pkt.decode_key()
+                && is_sas_key_chord(mac_keycode, modifiers)
+            {
+                if !desktop_coordinator.allows_sas_chord() {
+                    continue;
+                }
+                last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
+                platform.record_remote_input();
+                platform.inject_input(&InputEvent::Key {
+                    mac_keycode,
+                    modifiers,
+                    down,
+                });
+                if down {
+                    platform.wake_lock_monitor();
+                }
                 continue;
             }
             let input_policy = if target_missing {
@@ -1371,88 +1302,37 @@ mod tests {
     }
 
     #[test]
-    fn cumulative_pointer_delta_recovers_dropped_datagrams_and_rejects_out_of_order() {
-        let mut state = PointerDeltaCumState::new();
-        let make_pkt = |seq: u16, dx: f32, dy: f32, cum_x: f32, cum_y: f32| FastInputPacket {
-            op: FastInputOp::PointerDelta as u8,
-            flags: POINTER_DELTA_FLAG_CUMULATIVE | vela_protocol::POINTER_DELTA_FLAG_RAW_RELATIVE,
-            aux: seq,
-            f0: dx,
-            f1: dy,
-            f2: cum_x,
-            f3: cum_y,
-            f4: 0.0,
-        };
+    fn fast_input_gate_preserves_button_and_key_release_parity_under_focus_borrow() {
+        let mut gate = FastInputStylusGate::new();
 
-        // 1. Initial packet initializes baseline without jumping by prior cum totals.
-        let (p1, rec1) = state
-            .resolve(&make_pkt(10, 4.0, -2.0, 1004.0, 498.0))
-            .expect("first packet must pass");
-        assert_eq!(rec1, 0);
-        assert!((p1.f0 - 4.0).abs() < 1e-6);
-        assert!((p1.f1 - -2.0).abs() < 1e-6);
+        // Active PointerButton press allowed -> release MUST still pass even under RequireBorrow.
+        let btn_down = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Left, true, false);
+        let btn_up = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Left, false, false);
+        assert!(gate.should_forward(&btn_down, false, FocusDecision::Allow));
+        assert!(gate.should_forward(&btn_up, false, FocusDecision::RequireBorrow));
 
-        // 2. Packets 11 (+5, +3) and 12 (+7, -1) are dropped in flight; packet 13 (+2, +4) arrives!
-        //    Exact net displacement: dx = 5 + 7 + 2 = 14, dy = 3 - 1 + 4 = 6.
-        let (p13, rec13) = state
-            .resolve(&make_pkt(13, 2.0, 4.0, 1018.0, 504.0))
-            .expect("gap packet must recover missing delta");
-        assert_eq!(rec13, 2);
-        assert!((p13.f0 - 14.0).abs() < 1e-6);
-        assert!((p13.f1 - 6.0).abs() < 1e-6);
-        assert_eq!(state.gaps_recovered(), 1);
-        assert_eq!(state.packets_recovered(), 2);
+        // Suppressed PointerButton press under RequireBorrow -> matching release is also suppressed.
+        let rbtn_down = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Right, true, true);
+        let rbtn_up = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Right, false, true);
+        assert!(!gate.should_forward(&rbtn_down, false, FocusDecision::RequireBorrow));
+        assert!(!gate.should_forward(&rbtn_up, false, FocusDecision::Allow));
 
-        // 3. Delayed out-of-order packet 12 and duplicate packet 13 MUST be dropped (0 double-count).
-        assert!(
-            state
-                .resolve(&make_pkt(12, 7.0, -1.0, 1016.0, 500.0))
-                .is_none()
-        );
-        assert!(
-            state
-                .resolve(&make_pkt(13, 2.0, 4.0, 1018.0, 504.0))
-                .is_none()
-        );
-        assert_eq!(state.out_of_order_dropped(), 2);
+        // Active Key press allowed -> key release MUST still pass even under RequireBorrow.
+        let key_down = FastInputPacket::key(0, 0x0001_0002, true);
+        let key_up = FastInputPacket::key(0, 0x0001_0002, false);
+        assert!(gate.should_forward(&key_down, false, FocusDecision::Allow));
+        assert!(gate.should_forward(&key_up, false, FocusDecision::RequireBorrow));
 
-        // 4. 16-bit wraparound across 65535 -> 0 -> 2 with packet 0 & 1 dropped recovers cleanly.
-        state.reset();
-        let _ = state
-            .resolve(&make_pkt(65_535, 1.0, 1.0, 50.0, 20.0))
-            .unwrap();
-        let (p_wrap, rec_wrap) = state
-            .resolve(&make_pkt(2, 3.0, -1.0, 62.0, 15.0))
-            .expect("wraparound gap must recover");
-        assert_eq!(rec_wrap, 2);
-        assert!((p_wrap.f0 - 12.0).abs() < 1e-6);
-        assert!((p_wrap.f1 - -5.0).abs() < 1e-6);
-
-        // 5. Suppressed packets discarded during RequireBorrow advance baseline without jump on resume.
-        state.discard_packet(&make_pkt(3, 50.0, 50.0, 112.0, 65.0));
-        let (p4, rec4) = state
-            .resolve(&make_pkt(4, 3.0, 2.0, 115.0, 67.0))
-            .expect("post-suppression packet must emit only its own delta");
-        assert_eq!(rec4, 0);
-        assert!((p4.f0 - 3.0).abs() < 1e-6);
-        assert!((p4.f1 - 2.0).abs() < 1e-6);
-
-        // 6. aux == 0 with CUMULATIVE flag passes through as incremental without poisoning baseline.
-        let mut aux_zero_state = PointerDeltaCumState::new();
-        let (z1, zr1) = aux_zero_state
-            .resolve(&make_pkt(0, 2.5, -1.5, 2.5, -1.5))
-            .expect("first aux==0 packet must pass");
-        let (z2, zr2) = aux_zero_state
-            .resolve(&make_pkt(0, 3.0, 4.0, 5.5, 2.5))
-            .expect("second aux==0 packet must not be dropped as duplicate");
-        assert_eq!((zr1, zr2), (0, 0));
-        assert!((z1.f0 - 2.5).abs() < 1e-6 && (z1.f1 - -1.5).abs() < 1e-6);
-        assert!((z2.f0 - 3.0).abs() < 1e-6 && (z2.f1 - 4.0).abs() < 1e-6);
+        // Suppressed Key press under RequireBorrow -> matching release is also suppressed.
+        let sup_down = FastInputPacket::key(13, 0, true);
+        let sup_up = FastInputPacket::key(13, 0, false);
+        assert!(!gate.should_forward(&sup_down, false, FocusDecision::RequireBorrow));
+        assert!(!gate.should_forward(&sup_up, false, FocusDecision::Allow));
     }
 
     #[tokio::test]
-    async fn recv_fast_input_and_pointer_delta_cum_state_are_idempotent_across_drops_borrow_and_reconnect()
-     {
+    async fn recv_fast_input_is_idempotent_across_drops_borrow_and_reconnect() {
+        use vela_protocol::POINTER_DELTA_FLAG_CUMULATIVE;
         let make_pkt = |seq: u16, dx: f32, dy: f32, cum_x: f32, cum_y: f32| FastInputPacket {
             op: FastInputOp::PointerDelta as u8,
             flags: POINTER_DELTA_FLAG_CUMULATIVE | vela_protocol::POINTER_DELTA_FLAG_RAW_RELATIVE,

@@ -166,6 +166,10 @@ impl CaptureColorProfile {
 ///   linear scRGB capture -> BT.2020 PQ P010).
 /// - When `VideoColorMode::Chroma444` is requested on Windows MF NV12/P010, honestly resolves to
 ///   [`CaptureColorProfile::Sdr8Bit420Bt709`] (4:2:0) rather than misreporting 4:4:4 flags.
+/// - [`CaptureColorProfile::Sdr10Bit420Bt709`] is intentionally gated off for `VideoColorMode::Auto`
+///   SDR desktops: several Android hardware HEVC decoders only validate 10-bit Main10 for HDR10 PQ
+///   BT.2020 or apply erroneous HDR tone-mapping to SDR 10-bit streams, so SDR desktops stay on
+///   universally safe 8-bit BT.709 NV12 until an explicit client-verified SDR-10bit mode is opted in.
 /// - H.264 always resolves to [`CaptureColorProfile::Sdr8Bit420Bt709`].
 pub fn resolve_capture_color_profile(
     codec: VideoCodec,
