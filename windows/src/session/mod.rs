@@ -664,6 +664,11 @@ pub trait HostPlatform: Send + Sync + 'static {
     /// Event-driven wakeup for the lock monitor (e.g. on `WTS_SESSION_UNLOCK`) so interactive
     /// recovery does not wait for the next 350ms poll tick.
     fn wake_lock_monitor(&self) {}
+    /// Dismisses Windows 10/11's UWP `LockApp.exe` curtain on `Default` ONLY when `WTS_SESSION_LOCK`
+    /// is active and `LockApp.exe` is verified foreground, revealing `WinSta0\Winlogon`.
+    fn dismiss_lock_app_curtain_if_needed(&self) -> bool {
+        false
+    }
     fn capture_lock_screen_frame(&self, _gop_id: u32, _frame_id: u32) -> Option<EncodedStillFrame> {
         None
     }
@@ -945,6 +950,18 @@ pub fn lock_still_content_fingerprint(still: &EncodedStillFrame) -> u64 {
         mix(&mut h, b);
     }
     h
+}
+
+/// Returns `true` when Windows 10/11 has locked the session (`WTS_SESSIONSTATE_LOCK`) while
+/// `OpenInputDesktop()` is still on `Default` (typically UWP `LockApp.exe` wallpaper curtain),
+/// so the `LocalSystem` host should safely dismiss `LockApp.exe` into `WinSta0\Winlogon`.
+fn should_auto_dismiss_lock_app_for_snapshot(
+    snap: &LockStateSnapshot,
+    can_switch_desktop: bool,
+) -> bool {
+    can_switch_desktop
+        && snap.locked
+        && crate::lock_screen::is_default_interactive_desktop_name(&snap.desktop_name)
 }
 
 /// Pure-Rust change detector and WAN rate/backpressure pacer for [`LockGdiPump`].
@@ -2739,6 +2756,7 @@ async fn handle_session_with_options(
     let mut active_app_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut lock_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut gdi_pump: Option<LockGdiPump> = None;
+    let mut last_lock_app_dismiss: Option<Instant> = None;
     let display_thumb_flight = ThumbnailSingleFlight::new();
     let window_thumb_flight = ThumbnailSingleFlight::new();
     let mut input_state = SessionInputState::new(session_start);
@@ -2931,6 +2949,20 @@ async fn handle_session_with_options(
                             uac_guard_unfreeze_deadline = None;
                             if action.changed {
                                 input_state.reset_lock_wake_cooldown();
+                            }
+                            if should_auto_dismiss_lock_app_for_snapshot(
+                                &snap,
+                                desktop_coordinator.capabilities().can_switch_desktop,
+                            ) && last_lock_app_dismiss
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(1_500))
+                            {
+                                last_lock_app_dismiss = Some(Instant::now());
+                                let plat_d = Arc::clone(&platform);
+                                tokio::task::spawn_blocking(move || {
+                                    if plat_d.dismiss_lock_app_curtain_if_needed() {
+                                        plat_d.wake_lock_monitor();
+                                    }
+                                });
                             }
                             if session
                                 .send_control(&lock_snapshot_to_control_message(&snap))
@@ -3962,6 +3994,17 @@ async fn handle_session_with_options(
                             lock_still_unfrozen_tx.clone(),
                             initial_epoch,
                         ));
+                    } else if should_auto_dismiss_lock_app_for_snapshot(
+                        &initial_lock,
+                        desktop_coordinator.capabilities().can_switch_desktop,
+                    ) {
+                        last_lock_app_dismiss = Some(Instant::now());
+                        let plat_d = Arc::clone(&platform);
+                        tokio::task::spawn_blocking(move || {
+                            if plat_d.dismiss_lock_app_curtain_if_needed() {
+                                plat_d.wake_lock_monitor();
+                            }
+                        });
                     }
 
                     if lock_pump_task.is_none() {
@@ -5243,6 +5286,12 @@ async fn handle_session_with_options(
                                     "Windows host requires VelaHostService (LocalSystem) privileges to unlock Winlogon",
                                 )
                             } else if desktop_coordinator.state().is_legacy_screen_locked() {
+                                let plat_d = Arc::clone(&platform);
+                                tokio::task::spawn_blocking(move || {
+                                    if plat_d.dismiss_lock_app_curtain_if_needed() {
+                                        plat_d.wake_lock_monitor();
+                                    }
+                                });
                                 (
                                     "WINLOGON_NOT_READY",
                                     "Windows is locked. Use Ctrl+Alt+Del to open the sign-in screen.",
@@ -14531,5 +14580,42 @@ mod tests {
             stop_start.elapsed()
         );
         server.close();
+    }
+
+    #[test]
+    fn auto_dismiss_lock_app_gate_triggers_only_when_locked_on_default_with_system_privilege() {
+        let locked_default = LockStateSnapshot {
+            locked: true,
+            state: DesktopState::Locked,
+            desktop_name: "Default".into(),
+            service_unlock_available: true,
+            ..LockStateSnapshot::default()
+        };
+        assert!(should_auto_dismiss_lock_app_for_snapshot(
+            &locked_default,
+            true
+        ));
+        assert!(
+            !should_auto_dismiss_lock_app_for_snapshot(&locked_default, false),
+            "unprivileged user mode must never auto-dismiss"
+        );
+
+        let locked_winlogon = LockStateSnapshot {
+            locked: true,
+            state: DesktopState::Locked,
+            desktop_name: "Winlogon".into(),
+            service_unlock_available: true,
+            ..LockStateSnapshot::default()
+        };
+        assert!(!should_auto_dismiss_lock_app_for_snapshot(
+            &locked_winlogon,
+            true
+        ));
+
+        let unlocked_default = LockStateSnapshot::default();
+        assert!(!should_auto_dismiss_lock_app_for_snapshot(
+            &unlocked_default,
+            true
+        ));
     }
 }

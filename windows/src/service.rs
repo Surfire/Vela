@@ -736,6 +736,26 @@ fn refresh_marker_acl(
     Ok(())
 }
 
+/// Named auto-reset event created by Session-0 `VelaHostService` with a `LocalSystem`+`Admins`
+/// DACL so `--session-agent` (Session 1/2/3) can relay `SendSAS(FALSE)` into Session 0 where
+/// Windows actually honors `sas.dll!SendSAS(FALSE)`.
+pub const SESSION0_SAS_REQUEST_EVENT: &str = r"Global\VelaHostSasRequest";
+
+/// Strict SDDL granting access ONLY to `LocalSystem` (`SY`) and `Built-in Administrators` (`BA`).
+pub const SESSION0_SAS_EVENT_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+
+/// Signals Session-0 `VelaHostService` to invoke `sas.dll!SendSAS(FALSE)` in Session 0.
+pub fn signal_session0_sas_request() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::signal_named_event_win32(SESSION0_SAS_REQUEST_EVENT)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(windows)]
 pub(crate) use windows_impl::enumerate_wts_sessions;
 
@@ -2624,6 +2644,34 @@ mod windows_impl {
                 .ok()
         };
 
+        let sas_event_guard = create_acl_auto_reset_event(
+            super::SESSION0_SAS_REQUEST_EVENT,
+            super::SESSION0_SAS_EVENT_SDDL,
+        )
+        .map(HandleGuard);
+        let sas_stop = Arc::new(AtomicBool::new(false));
+        let sas_relay_thread = sas_event_guard.as_ref().and_then(|evt| {
+            let sas_raw = evt.0.0 as isize;
+            let stop_bg = Arc::clone(&sas_stop);
+            std::thread::Builder::new()
+                .name("vela-sas-relay".to_string())
+                .spawn(move || {
+                    let h = HANDLE(sas_raw as *mut c_void);
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        let wait = unsafe { WaitForSingleObject(h, 500) };
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if wait == WAIT_OBJECT_0
+                            && let Err(err) = crate::lock_screen::trigger_sas_in_current_process()
+                        {
+                            warn!("Session-0 SendSAS relay failed: {err:#}");
+                        }
+                    }
+                })
+                .ok()
+        });
+
         let supervisor_wake_guard = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
             .ok()
             .map(HandleGuard);
@@ -2758,6 +2806,17 @@ mod windows_impl {
 
         SERVICE_SUPERVISOR_WAKE_EVENT_RAW.store(0, Ordering::Release);
         drop(supervisor_wake_guard);
+
+        sas_stop.store(true, Ordering::SeqCst);
+        if let Some(ref sas_evt) = sas_event_guard {
+            unsafe {
+                let _ = SetEvent(sas_evt.0);
+            }
+        }
+        if let Some(handle) = sas_relay_thread {
+            let _ = handle.join();
+        }
+        drop(sas_event_guard);
 
         updater_stop.store(true, Ordering::SeqCst);
         if let Some(ref trig) = trigger_event_guard {

@@ -484,6 +484,9 @@ impl SessionInputState {
                         modifiers,
                         down,
                     });
+                    if down {
+                        platform.wake_lock_monitor();
+                    }
                     return Ok(false);
                 }
                 let Some(policy) = input_policy else {
