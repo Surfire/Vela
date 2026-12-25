@@ -5,6 +5,7 @@ import CoreVideo
 import Foundation
 import ImageIO
 import os
+import QuartzCore
 
 /// Thread-safe mutable slot-routing handle shared between a live `VelaClientBridge` callback
 /// closure and `VelaDesktopViewerViewModel`. Atomically updated when `reconcilePersistedHost`
@@ -132,6 +133,8 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
     public var remoteResolvedScale: UInt8
     public var didAutoCorrectDpiForSession: Bool
     public var isLikelyWanRoute: Bool
+    public var wanRouteCandidate: Bool?
+    public var wanRouteCandidateStreak: Int
     public var lastAppliedRefreshHz: UInt16
     public var autoRefreshCandidateHz: UInt16
     public var autoRefreshCandidateStreak: Int
@@ -226,6 +229,8 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
         self.remoteResolvedScale = 1
         self.didAutoCorrectDpiForSession = false
         self.isLikelyWanRoute = false
+        self.wanRouteCandidate = nil
+        self.wanRouteCandidateStreak = 0
         self.lastAppliedRefreshHz = 0
         self.autoRefreshCandidateHz = 0
         self.autoRefreshCandidateStreak = 0
@@ -567,19 +572,25 @@ public struct VelaViewerPongOutcome: Sendable, Equatable {
     public let measuredRttMs: Int?
     public let bitrateKbps: UInt32
     public let desiredRefreshHzUpdate: UInt16?
+    public let isLikelyWanRoute: Bool
+    public let didChangeWanRoute: Bool
 
     public init(
         slotId: String,
         isActive: Bool,
         measuredRttMs: Int?,
         bitrateKbps: UInt32,
-        desiredRefreshHzUpdate: UInt16?
+        desiredRefreshHzUpdate: UInt16?,
+        isLikelyWanRoute: Bool = false,
+        didChangeWanRoute: Bool = false
     ) {
         self.slotId = slotId
         self.isActive = isActive
         self.measuredRttMs = measuredRttMs
         self.bitrateKbps = bitrateKbps
         self.desiredRefreshHzUpdate = desiredRefreshHzUpdate
+        self.isLikelyWanRoute = isLikelyWanRoute
+        self.didChangeWanRoute = didChangeWanRoute
     }
 }
 
@@ -904,6 +915,8 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
                 entry.savedHost.p2pEndpointId = recoveredP2p
             }
             entry.isLikelyWanRoute = isLikelyWanRoute
+            entry.wanRouteCandidate = nil
+            entry.wanRouteCandidateStreak = 0
             entry.isStandby = !isActive
             if !entry.isConnected {
                 entry.isConnecting = true
@@ -989,6 +1002,13 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
     public static let autoRefreshRequiredConsecutivePongs: Int = 5
     public static let autoRefreshSwitchCooldownSec: TimeInterval = 30.0
 
+    /// Schmitt-trigger RTT thresholds for classifying `isLikelyWanRoute` from live measured `Pong`
+    /// RTT instead of static IP prefix alone (`< 10ms` sustained -> LAN, `>= 15ms` sustained -> WAN,
+    /// `10..<15ms` deadband preserves current classification).
+    public static let wanRouteLanRttThresholdMs: Int = 10
+    public static let wanRouteWanRttThresholdMs: Int = 15
+    public static let wanRouteRequiredConsecutivePongs: Int = 3
+
     /// Atomically records heartbeat `Pong` telemetry and computes any auto refresh-rate adjustment
     /// under a single lock acquisition (eliminating `updateSlot` -> `activeSlot` lock re-entrancy),
     /// applying Schmitt-trigger RTT hysteresis, consecutive-Pong debouncing, and a cooldown window.
@@ -1005,8 +1025,35 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
                 return nil
             }
             let isActive = (activeSlotIdStorage == slotId)
+            var didChangeWanRoute = false
             if let measuredRttMs {
                 entry.liveRttMs = measuredRttMs
+                let candidateIsWan: Bool?
+                if measuredRttMs < Self.wanRouteLanRttThresholdMs {
+                    candidateIsWan = false
+                } else if measuredRttMs >= Self.wanRouteWanRttThresholdMs {
+                    candidateIsWan = true
+                } else {
+                    candidateIsWan = nil
+                }
+
+                if let candidateIsWan, candidateIsWan != entry.isLikelyWanRoute {
+                    if entry.wanRouteCandidate == candidateIsWan {
+                        entry.wanRouteCandidateStreak += 1
+                    } else {
+                        entry.wanRouteCandidate = candidateIsWan
+                        entry.wanRouteCandidateStreak = 1
+                    }
+                    if entry.wanRouteCandidateStreak >= Self.wanRouteRequiredConsecutivePongs {
+                        entry.isLikelyWanRoute = candidateIsWan
+                        entry.wanRouteCandidate = nil
+                        entry.wanRouteCandidateStreak = 0
+                        didChangeWanRoute = true
+                    }
+                } else {
+                    entry.wanRouteCandidate = nil
+                    entry.wanRouteCandidateStreak = 0
+                }
             }
             entry.remoteBitrateKbps = bitrateKbps
             var desiredHzUpdate: UInt16?
@@ -1053,7 +1100,9 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
                 isActive: isActive,
                 measuredRttMs: measuredRttMs,
                 bitrateKbps: bitrateKbps,
-                desiredRefreshHzUpdate: desiredHzUpdate
+                desiredRefreshHzUpdate: desiredHzUpdate,
+                isLikelyWanRoute: entry.isLikelyWanRoute,
+                didChangeWanRoute: didChangeWanRoute
             )
         }
     }
@@ -1324,11 +1373,15 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
                 }
             } else if !entry.didApplyInitialDisplayTarget {
                 entry.didApplyInitialDisplayTarget = true
-                let desiredTarget = entry.savedHost.resolvedDisplayTarget
-                let targetAvailable = displays.contains { $0.id == desiredTarget }
-                if desiredTarget != activeDisplayId && targetAvailable {
-                    entry.activeDisplayId = desiredTarget
-                    cmds.append(VelaViewerSlotCommand(slotId: slotId, kind: .displayTarget(desiredTarget)))
+                // Only override the Host's active display when the user explicitly saved a display
+                // preference (`"primary"`, `"virtual"`, or `"physical:<id>"`). When `preferredDisplayTarget`
+                // is `nil`, honor the Host's `activeDisplayId` (e.g. `"virtual"` on Windows VDD).
+                if let desiredTarget = entry.savedHost.explicitDisplayTarget {
+                    let targetAvailable = displays.contains { $0.id == desiredTarget }
+                    if desiredTarget != activeDisplayId && targetAvailable {
+                        entry.activeDisplayId = desiredTarget
+                        cmds.append(VelaViewerSlotCommand(slotId: slotId, kind: .displayTarget(desiredTarget)))
+                    }
                 }
             }
 
@@ -1354,6 +1407,41 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             dial.port = discovered.port
         }
         return dial
+    }
+
+    /// Matches a saved host against live Bonjour-discovered LAN hosts and ephemerally merges the
+    /// live LAN `ip:port` candidate first while preserving saved Tailscale / P2P fallbacks.
+    ///
+    /// Security: when `saved.fingerprint` is pinned, ONLY an exact canonical 64-hex TLS fingerprint
+    /// match is accepted (never name-only matching, preventing unauthenticated mDNS hijacking).
+    /// Persisted `VelaSavedHostsStore` entries are never mutated.
+    public static func ephemeralDialHost(
+        for saved: VelaSavedHost,
+        mergingDiscovered discoveredHosts: [VelaDiscoveredHost]
+    ) -> VelaSavedHost {
+        guard !discoveredHosts.isEmpty else { return saved }
+        let savedFp = saved.fingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let match: VelaDiscoveredHost?
+        if !savedFp.isEmpty {
+            match = discoveredHosts.first { disc in
+                !disc.fingerprint.isEmpty && disc.fingerprint.lowercased() == savedFp
+            }
+        } else {
+            let savedName = saved.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let savedOs = saved.hostOs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !savedName.isEmpty else { return saved }
+            let nameMatches = discoveredHosts.filter { disc in
+                let discName = disc.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard discName == savedName else { return false }
+                if savedOs != "unknown" && !savedOs.isEmpty && disc.hostOs != "unknown" && !disc.hostOs.isEmpty {
+                    return disc.hostOs == savedOs
+                }
+                return true
+            }
+            match = nameMatches.count == 1 ? nameMatches.first : nil
+        }
+        guard let match else { return saved }
+        return ephemeralDialHost(from: saved, discovered: match)
     }
 
     /// Rekeys a temporary slot ID when `VelaSavedHostsStore.upsert` resolves an existing persisted host ID.
@@ -1694,6 +1782,8 @@ private extension VelaViewerHostSlotState {
         self.remoteResolvedScale = source.remoteResolvedScale
         self.didAutoCorrectDpiForSession = source.didAutoCorrectDpiForSession
         self.isLikelyWanRoute = source.isLikelyWanRoute
+        self.wanRouteCandidate = source.wanRouteCandidate
+        self.wanRouteCandidateStreak = source.wanRouteCandidateStreak
         self.lastAppliedRefreshHz = source.lastAppliedRefreshHz
         self.autoRefreshCandidateHz = source.autoRefreshCandidateHz
         self.autoRefreshCandidateStreak = source.autoRefreshCandidateStreak
@@ -2140,12 +2230,16 @@ private final class LatestDecodedFrameSlot: @unchecked Sendable {
     private let lock = NSLock()
     private var pendingBuffer: CVPixelBuffer?
     private var pendingGeneration: UInt64 = 0
+    private var pendingClearStill: Bool = false
     private var scheduled = false
 
-    func storeAndShouldSchedule(_ buffer: CVPixelBuffer, generation: UInt64) -> Bool {
+    func storeAndShouldSchedule(_ buffer: CVPixelBuffer, generation: UInt64, clearStill: Bool) -> Bool {
         lock.withLock {
             pendingBuffer = buffer
             pendingGeneration = generation
+            if clearStill {
+                pendingClearStill = true
+            }
             if scheduled {
                 return false
             }
@@ -2154,14 +2248,16 @@ private final class LatestDecodedFrameSlot: @unchecked Sendable {
         }
     }
 
-    func take(expectedGeneration: UInt64) -> CVPixelBuffer? {
+    func take(expectedGeneration: UInt64) -> (pixelBuffer: CVPixelBuffer, clearStill: Bool)? {
         lock.withLock {
             scheduled = false
             let buf = pendingBuffer
             let gen = pendingGeneration
+            let clearStill = pendingClearStill
             pendingBuffer = nil
-            guard gen == expectedGeneration else { return nil }
-            return buf
+            pendingClearStill = false
+            guard gen == expectedGeneration, let buf else { return nil }
+            return (buf, clearStill)
         }
     }
 
@@ -2169,6 +2265,7 @@ private final class LatestDecodedFrameSlot: @unchecked Sendable {
         lock.withLock {
             pendingBuffer = nil
             pendingGeneration = 0
+            pendingClearStill = false
             scheduled = false
         }
     }
@@ -2211,6 +2308,9 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
     public var onStats: (@MainActor @Sendable (VelaViewerVideoStats) -> Void)?
     public var onRequestKeyframe: (@MainActor @Sendable () -> Void)?
     public var onPresentSdrPixelBuffer: (@MainActor @Sendable (CVPixelBuffer?) -> Void)?
+    /// Atomic combined callback invoked when a live SDR frame supersedes an active still overlay
+    /// (or on full clear) so both layers commit inside one MainActor `CATransaction` with zero flash.
+    public var onPresentSdrPixelBufferAndClearStill: (@MainActor @Sendable (CVPixelBuffer?) -> Void)?
     public var onHdrModeChanged: (@MainActor @Sendable (Bool) -> Void)?
     public var onStillImageReady: (@MainActor @Sendable (CGImage?) -> Void)?
 
@@ -2267,9 +2367,16 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
             guard let self, self.isGenerationCurrent(resetGen) else { return }
             MainActor.assumeIsolated {
                 if removingDisplayedImage {
-                    self.onPresentSdrPixelBuffer?(nil)
-                    self.onStillImageReady?(nil)
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    if let combined = self.onPresentSdrPixelBufferAndClearStill {
+                        combined(nil)
+                    } else {
+                        self.onPresentSdrPixelBuffer?(nil)
+                        self.onStillImageReady?(nil)
+                    }
                     self.onHdrModeChanged?(false)
+                    CATransaction.commit()
                 }
             }
         }
@@ -2382,8 +2489,28 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
             return
 
         case let .decoded(pixelBuffer, isTenBit):
+            // Update GOP/frame anchor and determine whether an active still overlay must be
+            // cleared atomically with this live frame (zero 120Hz churn when no still is active).
+            guard isGenerationCurrent(generation) else { return }
+            let shouldClearStill: Bool = stillSyncLock.withLock { state in
+                state.latestGopId = frame.gopId
+                state.latestFrameId = frame.frameId
+                guard state.stillOverlayActive else { return false }
+                state.stillOverlayActive = false
+                return true
+            }
+
             if isTenBit {
                 presentUncompressedHdrLocked(pixelBuffer, generation: generation)
+                if shouldClearStill {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.isGenerationCurrent(generation) else { return }
+                        guard self.stillSyncLock.withLock({ !$0.stillOverlayActive }) else { return }
+                        MainActor.assumeIsolated {
+                            self.onStillImageReady?(nil)
+                        }
+                    }
+                }
             } else {
                 if lastEmittedTenBit {
                     DispatchQueue.main.async { [weak self] in
@@ -2393,34 +2520,32 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
                         }
                     }
                 }
-                if latestSdrFrame.storeAndShouldSchedule(pixelBuffer, generation: generation) {
+                if latestSdrFrame.storeAndShouldSchedule(
+                    pixelBuffer,
+                    generation: generation,
+                    clearStill: shouldClearStill
+                ) {
                     DispatchQueue.main.async { [weak self] in
                         guard let self,
                               self.isGenerationCurrent(generation),
-                              let latest = self.latestSdrFrame.take(expectedGeneration: generation) else { return }
+                              let taken = self.latestSdrFrame.take(expectedGeneration: generation) else { return }
                         MainActor.assumeIsolated {
-                            self.onPresentSdrPixelBuffer?(latest)
+                            let clearStill = taken.clearStill
+                                && self.stillSyncLock.withLock { !$0.stillOverlayActive }
+                            if clearStill, let combined = self.onPresentSdrPixelBufferAndClearStill {
+                                combined(taken.pixelBuffer)
+                            } else if clearStill {
+                                // Commit SDR buffer presentation and still-overlay dismissal inside
+                                // ONE MainActor CATransaction (zero 1-frame stale flash).
+                                CATransaction.begin()
+                                CATransaction.setDisableActions(true)
+                                self.onPresentSdrPixelBuffer?(taken.pixelBuffer)
+                                self.onStillImageReady?(nil)
+                                CATransaction.commit()
+                            } else {
+                                self.onPresentSdrPixelBuffer?(taken.pixelBuffer)
+                            }
                         }
-                    }
-                }
-            }
-
-            // Clear any idle lossless still overlay as soon as live motion resumes, skipping
-            // MainActor dispatches completely when no still overlay is active (zero 120Hz churn).
-            guard isGenerationCurrent(generation) else { return }
-            let shouldClearStill: Bool = stillSyncLock.withLock { state in
-                state.latestGopId = frame.gopId
-                state.latestFrameId = frame.frameId
-                guard state.stillOverlayActive else { return false }
-                state.stillOverlayActive = false
-                return true
-            }
-            if shouldClearStill {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.isGenerationCurrent(generation) else { return }
-                    guard self.stillSyncLock.withLock({ !$0.stillOverlayActive }) else { return }
-                    MainActor.assumeIsolated {
-                        self.onStillImageReady?(nil)
                     }
                 }
             }

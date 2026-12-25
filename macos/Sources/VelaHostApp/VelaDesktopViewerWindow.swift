@@ -330,6 +330,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         videoPipeline.onPresentSdrPixelBuffer = { [weak self] pixelBuffer in
             self?.canvasView.presentSdrPixelBuffer(pixelBuffer)
         }
+        videoPipeline.onPresentSdrPixelBufferAndClearStill = { [weak self] pixelBuffer in
+            self?.canvasView.presentSdrPixelBuffer(pixelBuffer, clearingStillOverlay: true)
+        }
         videoPipeline.onHdrModeChanged = { [weak self] enabled in
             self?.canvasView.setHdrMode(enabled)
         }
@@ -394,15 +397,19 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     func connectToSavedHost(_ host: VelaSavedHost) {
-        hostNameInput = host.name
-        hostAddress = host.candidatesCSV ?? ""
-        pinnedFingerprint = host.fingerprint
-        p2pEndpointId = host.p2pEndpointId
-        pairingToken = host.pairingToken
-        displayMode = host.displayMode
-        preferredRefreshHz = host.preferredRefreshHz
-        audioEnabled = host.audioEnabled
-        startSlotConnection(for: host)
+        let dialHost = VelaViewerSessionPool.ephemeralDialHost(
+            for: host,
+            mergingDiscovered: discoveredHosts
+        )
+        hostNameInput = dialHost.name
+        hostAddress = dialHost.candidatesCSV ?? ""
+        pinnedFingerprint = dialHost.fingerprint
+        p2pEndpointId = dialHost.p2pEndpointId
+        pairingToken = dialHost.pairingToken
+        displayMode = dialHost.displayMode
+        preferredRefreshHz = dialHost.preferredRefreshHz
+        audioEnabled = dialHost.audioEnabled
+        startSlotConnection(for: dialHost)
     }
 
     func connectToDiscoveredHost(_ host: VelaDiscoveredHost) {
@@ -542,14 +549,18 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     private func startSlotConnection(for host: VelaSavedHost) {
-        let candidatesCSV = host.candidatesCSV
-        let trimmedP2P = host.p2pEndpointId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dialHost = VelaViewerSessionPool.ephemeralDialHost(
+            for: host,
+            mergingDiscovered: discoveredHosts
+        )
+        let candidatesCSV = dialHost.candidatesCSV
+        let trimmedP2P = dialHost.p2pEndpointId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard candidatesCSV != nil || !trimmedP2P.isEmpty else {
             statusText = "请输入目标电脑 IP:端口 或粘贴配对码"
             return
         }
 
-        let openRes = inputLifecycleCoordinator.openSlot(for: host) { [weak self] outgoingId, release in
+        let openRes = inputLifecycleCoordinator.openSlot(for: dialHost) { [weak self] outgoingId, release in
             self?.sendReleasedInput(release, toSlotId: outgoingId)
         }
         if openRes.atCapacity {
@@ -567,7 +578,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         executeSlotCommands(openRes.commands)
         resetSharedDecoderAndCanvas(removingDisplayedImage: true)
 
-        launchBridgeDial(slotId: openRes.slotId, epoch: openRes.connectionEpoch, host: host)
+        launchBridgeDial(slotId: openRes.slotId, epoch: openRes.connectionEpoch, host: dialHost)
     }
 
     /// Immediately cancels an in-flight connecting tab: cancels the underlying bridge, bumps the
@@ -640,7 +651,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 "viewer",
                 "Auto-reconnect dial host=\(dialRes.slot.hostName) attempt=\(attempt)/\(total) epoch=\(dialRes.connectionEpoch)"
             )
-            self.launchBridgeDial(slotId: dialRes.slotId, epoch: dialRes.connectionEpoch, host: dialRes.slot.savedHost)
+            let dialHost = VelaViewerSessionPool.ephemeralDialHost(
+                for: dialRes.slot.savedHost,
+                mergingDiscovered: self.discoveredHosts
+            )
+            self.launchBridgeDial(slotId: dialRes.slotId, epoch: dialRes.connectionEpoch, host: dialHost)
         }
         autoReconnectTasksBySlot[slotId] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -655,7 +670,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         guard let retryRes = sessionPool.retrySlot(slotId) else { return }
         executeSlotCommands(retryRes.commands)
         resetSharedDecoderAndCanvas(removingDisplayedImage: true)
-        launchBridgeDial(slotId: retryRes.slotId, epoch: retryRes.connectionEpoch, host: retryRes.slot.savedHost)
+        let dialHost = VelaViewerSessionPool.ephemeralDialHost(
+            for: retryRes.slot.savedHost,
+            mergingDiscovered: discoveredHosts
+        )
+        launchBridgeDial(slotId: retryRes.slotId, epoch: retryRes.connectionEpoch, host: dialHost)
         restoreCanvasFocusIfNeeded()
     }
 
@@ -1405,6 +1424,19 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
         let resolvedOs = hostOsOverride ?? host?.hostOs ?? activeHostOs
         let resolvedMode = modeOverride ?? host?.displayMode ?? displayMode
+        let preferLowBandwidth: Bool = {
+            if let slotId = host?.id ?? activeHostId, let slot = sessionPool.slot(for: slotId) {
+                return slot.isLikelyWanRoute
+            }
+            if let host {
+                let addr = host.lanIp.isEmpty ? host.tailscaleIp : host.lanIp
+                if !addr.isEmpty {
+                    return Self.isWanRemoteAddress(addr)
+                }
+                return !host.p2pEndpointId.isEmpty
+            }
+            return false
+        }()
         return VelaViewerDisplayPlanner.plan(
             mode: resolvedMode,
             logicalSize: logicalSize,
@@ -1412,7 +1444,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             isFullScreen: isFullScreen,
             hostOs: resolvedOs,
             screenLogicalSize: screen?.frame.size,
-            preferLowBandwidth: false
+            preferLowBandwidth: preferLowBandwidth
         )
     }
 
@@ -1755,6 +1787,16 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                     "Auto refresh-rate switch host=\(hostName) targetHz=\(desiredHzUpdate) rtt=\(measuredRtt ?? 0)ms"
                 )
                 _ = bridges[outcome.slotId]?.sendControlJSON(hzMsg)
+            }
+            if outcome.didChangeWanRoute {
+                let hostName = sessionPool.slot(for: outcome.slotId)?.hostName ?? outcome.slotId
+                VelaDiagnosticLog.log(
+                    "viewer",
+                    "Route class updated host=\(hostName) wan=\(outcome.isLikelyWanRoute) rtt=\(measuredRtt ?? 0)ms"
+                )
+                if outcome.isActive && displayMode.adaptsToWindowResize {
+                    applyCurrentDisplayTargetToRemote(force: false)
+                }
             }
             if outcome.isActive {
                 if let measuredRtt { liveRttMs = measuredRtt }

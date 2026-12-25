@@ -17,11 +17,17 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
     public var preferredDisplayTarget: String?
     public var lastConnectedAt: TimeInterval
 
-    /// PC/macOS Desktop Viewer defaults to `"primary"` (direct control of host's main display)
-    /// until the user explicitly switches to `"virtual"` or `"physical:<id>"` for this host.
-    public var resolvedDisplayTarget: String {
+    /// Explicit display target chosen by the user (`"primary"`, `"virtual"`, or `"physical:<id>"`),
+    /// or `nil` when the user has not explicitly picked a display (meaning the viewer honors the
+    /// remote Host's active display target, such as `"virtual"` on Windows VDD).
+    public var explicitDisplayTarget: String? {
         let trimmed = preferredDisplayTarget?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? "primary" : trimmed
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Display target label fallback (`"primary"` when no explicit preference is saved).
+    public var resolvedDisplayTarget: String {
+        explicitDisplayTarget ?? "primary"
     }
 
     public init(

@@ -19,8 +19,25 @@ use vela_protocol::{StillFormat, StillFrameHeader};
 /// Visual stillness duration before emitting a crisp lossless still overlay (matches macOS Vela).
 pub const STILL_IDLE_DELAY: Duration = Duration::from_millis(250);
 
-/// Maximum long edge (in pixels) for emitted still-frame PNGs so decode/upload stays fast on mobile.
-pub const STILL_MAX_LONG_EDGE: u32 = 2560;
+/// Maximum long edge (in pixels) for emitted still-frame overlays.
+/// Supports 1:1 Retina displays (2880x1800, 3200x2000, 3840x2160, 3840x2400) with zero
+/// nearest-neighbor downscaling.
+pub const STILL_MAX_LONG_EDGE: u32 = 3840;
+
+/// WIC JPEG quality (`0.92`) used for WAN idle still-frame sharpen overlays (`StillFormat::Jpeg`),
+/// keeping Retina text crisp while shrinking wire payloads from 2–4 MB PNG to ~200–400 KB.
+pub const WAN_STILL_JPEG_QUALITY: f32 = 0.92;
+
+/// Bitrate budget threshold (`15_000 kbps` = 15 Mbps) below which idle still overlays switch from
+/// lossless 4:4:4 PNG to high-quality JPEG (`q=0.92`) to protect WAN / constrained links.
+pub const STILL_WAN_BITRATE_THRESHOLD_KBPS: u32 = 15_000;
+
+/// Returns `true` when idle still overlays should encode high-quality JPEG (`q=0.92`) instead of
+/// lossless 4:4:4 PNG to avoid multi-megabyte bursts over WAN or constrained links.
+#[inline]
+pub fn should_use_wan_still_jpeg(is_wan: bool, target_bitrate_kbps: u32) -> bool {
+    is_wan || target_bitrate_kbps < STILL_WAN_BITRATE_THRESHOLD_KBPS
+}
 
 /// Maximum long edge (in pixels) for Winlogon lock-screen preview frames (1080p cap keeps
 /// sign-in UI crisp while shrinking payload size and WAN bandwidth by ~15–30x vs 4K/2.5K PNG).
@@ -154,6 +171,69 @@ pub fn build_still_frame_png(
         },
         payload,
     })
+}
+
+/// Builds an idle still-frame overlay for the active transport path:
+/// - On LAN (`!is_wan`): lossless 4:4:4 `StillFormat::Png`.
+/// - On WAN (`is_wan`): high-quality `StillFormat::Jpeg` (`q=0.92`) via `jpeg_encoder` (~200–400 KB
+///   so WAN still-sharpen arrives in <120ms without congesting Tailscale/4G), falling back cleanly
+///   to lossless `StillFormat::Png` if WIC JPEG is unavailable or fails.
+#[allow(clippy::too_many_arguments)]
+pub fn build_still_frame_for_path_with<J>(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    max_long_edge: u32,
+    is_wan: bool,
+    jpeg_encoder: J,
+) -> Result<EncodedStillFrame>
+where
+    J: FnOnce(&[u8], u32, u32, usize, f32) -> Result<Vec<u8>>,
+{
+    if !is_wan {
+        return build_still_frame_png(gop_id, frame_id, bgra, src_w, src_h, stride, max_long_edge);
+    }
+    build_on_demand_snapshot_with(
+        gop_id,
+        frame_id,
+        bgra,
+        src_w,
+        src_h,
+        stride,
+        max_long_edge,
+        StillFormat::Jpeg,
+        WAN_STILL_JPEG_QUALITY,
+        jpeg_encoder,
+    )
+}
+
+/// Builds an idle still-frame overlay using lossless PNG on LAN and native Windows WIC JPEG
+/// (`q=0.92`, PNG fallback) on WAN.
+#[allow(clippy::too_many_arguments)]
+pub fn build_still_frame_for_path(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    max_long_edge: u32,
+    is_wan: bool,
+) -> Result<EncodedStillFrame> {
+    build_still_frame_for_path_with(
+        gop_id,
+        frame_id,
+        bgra,
+        src_w,
+        src_h,
+        stride,
+        max_long_edge,
+        is_wan,
+        png_util::encode_bgra_to_jpeg,
+    )
 }
 
 /// Builds a compact Winlogon lock-screen [`EncodedStillFrame`] capped at `max_long_edge`
@@ -417,7 +497,7 @@ impl StillFrameDebouncer {
 }
 
 /// Raw BGRA still-frame job handed from the capture thread to [`StillFrameWorker`] for off-thread
-/// PNG compression (zero 40-150ms stalls on the 60-120fps capture loop).
+/// PNG/JPEG compression (zero 40-150ms stalls on the 60-120fps capture loop).
 #[derive(Debug)]
 pub struct StillEncodeJob {
     pub gop_id: u32,
@@ -426,6 +506,7 @@ pub struct StillEncodeJob {
     pub height: u32,
     pub stride: usize,
     pub max_long_edge: u32,
+    pub is_wan: bool,
     pub bgra: Vec<u8>,
 }
 
@@ -481,7 +562,7 @@ impl StillFrameWorker {
                     };
 
                     if !still_tx.is_closed() {
-                        match build_still_frame_png(
+                        match build_still_frame_for_path(
                             job.gop_id,
                             job.frame_id,
                             &job.bgra,
@@ -489,10 +570,13 @@ impl StillFrameWorker {
                             job.height,
                             job.stride,
                             job.max_long_edge,
+                            job.is_wan,
                         ) {
                             Ok(still) => {
                                 tracing::debug!(
-                                    "[vela-win-still-enc] encoded 250ms still PNG: gop={} id={} {}x{} bytes={}",
+                                    "[vela-win-still-enc] encoded 250ms still {:?} (wan={}): gop={} id={} {}x{} bytes={}",
+                                    still.header.format,
+                                    job.is_wan,
                                     still.header.gop_id,
                                     still.header.frame_id,
                                     still.header.width,
@@ -503,7 +587,7 @@ impl StillFrameWorker {
                             }
                             Err(err) => {
                                 tracing::debug!(
-                                    "[vela-win-still-enc] still PNG skipped: {err:#}"
+                                    "[vela-win-still-enc] still encode skipped: {err:#}"
                                 );
                             }
                         }
@@ -763,8 +847,15 @@ mod tests {
     }
 
     #[test]
-    fn build_still_frame_png_caps_4k_and_forces_opaque_alpha() {
-        let src_w = 3200u32;
+    fn build_still_frame_png_preserves_retina_4k_caps_5k_and_forces_opaque_alpha() {
+        assert_eq!(STILL_MAX_LONG_EDGE, 3840);
+        // Zero point-downscale for 1:1 Retina and 4K resolutions:
+        for (w, h) in [(2880u32, 1800u32), (3200, 2000), (3840, 2160), (3840, 2400)] {
+            assert_eq!(cap_still_dimensions(w, h, STILL_MAX_LONG_EDGE), (w, h));
+        }
+
+        // 2880x1800 Retina frame encodes 1:1 without downscaling and forces opaque alpha.
+        let src_w = 2880u32;
         let src_h = 1800u32;
         let stride = (src_w as usize) * 4;
         let mut bgra = vec![0u8; stride * (src_h as usize)];
@@ -776,17 +867,112 @@ mod tests {
         }
 
         let still = build_still_frame_png(7, 42, &bgra, src_w, src_h, stride, STILL_MAX_LONG_EDGE)
-            .expect("build still frame");
+            .expect("build 1:1 Retina still frame");
         assert_eq!(still.header.gop_id, 7);
         assert_eq!(still.header.frame_id, 42);
-        assert_eq!(still.header.width, 2560);
-        assert_eq!(still.header.height, 1440);
+        assert_eq!(still.header.width, 2880);
+        assert_eq!(still.header.height, 1800);
         assert_eq!(still.header.format, StillFormat::Png);
         assert!(still.payload.len() <= STILL_MAX_PAYLOAD_BYTES);
 
         let (dw, dh, rgba) = decode_png_rgba(&still.payload);
-        assert_eq!((dw, dh), (2560, 1440));
+        assert_eq!((dw, dh), (2880, 1800));
         assert_eq!(&rgba[0..4], &[30, 20, 10, 255]);
+
+        // Above 3840px (e.g. 5K 5120x2880) still caps cleanly to 3840x2160.
+        assert_eq!(
+            cap_still_dimensions(5120, 2880, STILL_MAX_LONG_EDGE),
+            (3840, 2160)
+        );
+    }
+
+    #[test]
+    fn build_still_frame_for_path_selects_lan_png_vs_wan_high_q_jpeg_and_fallback() {
+        assert!(!should_use_wan_still_jpeg(false, 25_000));
+        assert!(!should_use_wan_still_jpeg(
+            false,
+            STILL_WAN_BITRATE_THRESHOLD_KBPS
+        ));
+        assert!(should_use_wan_still_jpeg(
+            false,
+            STILL_WAN_BITRATE_THRESHOLD_KBPS - 1
+        ));
+        assert!(should_use_wan_still_jpeg(true, 45_000));
+
+        let src_w = 2880u32;
+        let src_h = 1800u32;
+        let stride = (src_w as usize) * 4;
+        let bgra = vec![0x55u8; stride * (src_h as usize)];
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9];
+
+        // 1. LAN (!is_wan) -> lossless 4:4:4 PNG at 1:1 2880x1800, never calls JPEG encoder.
+        let mut jpeg_called = false;
+        let lan_still = build_still_frame_for_path_with(
+            4,
+            10,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            STILL_MAX_LONG_EDGE,
+            false,
+            |_buf, _w, _h, _stride, _q| {
+                jpeg_called = true;
+                Ok(fake_jpeg.clone())
+            },
+        )
+        .expect("LAN PNG still");
+        assert!(!jpeg_called);
+        assert_eq!(lan_still.header.format, StillFormat::Png);
+        assert_eq!(
+            (lan_still.header.width, lan_still.header.height),
+            (2880, 1800)
+        );
+        assert_eq!(&lan_still.payload[..8], &PNG_SIGNATURE);
+
+        // 2. WAN (is_wan) -> high-quality JPEG (q=0.92) at 1:1 2880x1800.
+        let mut seen_dims = (0u32, 0u32);
+        let mut seen_q = 0.0f32;
+        let wan_still = build_still_frame_for_path_with(
+            4,
+            11,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            STILL_MAX_LONG_EDGE,
+            true,
+            |_buf, w, h, _stride, q| {
+                seen_dims = (w, h);
+                seen_q = q;
+                Ok(fake_jpeg.clone())
+            },
+        )
+        .expect("WAN JPEG still");
+        assert_eq!(seen_dims, (2880, 1800));
+        assert!((seen_q - WAN_STILL_JPEG_QUALITY).abs() < 1e-6);
+        assert_eq!(wan_still.header.format, StillFormat::Jpeg);
+        assert_eq!(
+            (wan_still.header.width, wan_still.header.height),
+            (2880, 1800)
+        );
+        assert_eq!(wan_still.payload.as_ref(), fake_jpeg.as_slice());
+
+        // 3. WAN fallback -> falls back cleanly to lossless PNG if WIC JPEG fails.
+        let wan_fallback = build_still_frame_for_path_with(
+            4,
+            12,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            STILL_MAX_LONG_EDGE,
+            true,
+            |_buf, _w, _h, _stride, _q| anyhow::bail!("simulated WIC failure"),
+        )
+        .expect("WAN JPEG->PNG fallback");
+        assert_eq!(wan_fallback.header.format, StillFormat::Png);
+        assert_eq!(&wan_fallback.payload[..8], &PNG_SIGNATURE);
     }
 
     #[test]
@@ -880,6 +1066,7 @@ mod tests {
                 height: 4,
                 stride: 32,
                 max_long_edge: STILL_MAX_LONG_EDGE,
+                is_wan: false,
                 bgra: buf,
             })
             .expect("queued");

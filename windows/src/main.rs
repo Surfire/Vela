@@ -1502,17 +1502,16 @@ impl HostPlatform for LiveWindowsPlatform {
             ..CaptureExtras::default()
         };
         let control = CaptureControl::new(req.fps, req.bitrate_kbps, req.hide_cursor);
-        // Disable unsolicited 250ms PNG still-overlay readbacks during normal unlocked HEVC/H.264
-        // streaming (matching macOS CapturePipeline.autoStillOverlayEnabled = false): avoids
-        // synchronous D3D11_MAP_READ GPU stalls on the 120Hz capture thread and layer-flip
-        // flicker on mobile clients while keeping LockGdiPump Winlogon PNG streaming active.
-        let _ = still_tx;
+        // Plumb `still_tx` into the capture loop; still-overlay readback stays dynamically gated
+        // OFF by `control.is_still_overlay_enabled()` (default `false`) for mobile/agent/HDR
+        // sessions and activates ONLY for interactive Desktop Viewers in SDR mode via 2-phase
+        // non-blocking `D3D11_MAP_FLAG_DO_NOT_WAIT` staging readback.
         let handle = spawn_capture_loop_with_events(
             cfg,
             extras,
             Arc::clone(&control),
             video_tx,
-            None,
+            still_tx,
             target_event_tx,
         );
         Some(StartedVideoSession::new(control, Some(handle)))

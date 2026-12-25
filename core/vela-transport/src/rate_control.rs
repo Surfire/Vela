@@ -33,6 +33,10 @@ pub const STARTUP_RELAY_OR_UNKNOWN_KBPS: u32 = 4_000;
 pub const STARTUP_AUDIO_RESERVE_KBPS: u32 = 96;
 /// Upper sanity clamp for externally reported audio bitrate (covers uncompressed 48kHz PCM16 + header overhead).
 pub const MAX_AUDIO_BITRATE_KBPS: u32 = 4_000;
+/// Observed RTT ceiling (`< 10ms`) for promoting any direct UDP socket (including Tailscale CGNAT
+/// `100.64.0.0/10` or local direct IPv6) to `TransportPathKind::LanDirect` based on live physics
+/// rather than hard-excluding CGNAT IP prefixes.
+pub const DIRECT_MEASURED_LAN_MAX_RTT: Duration = Duration::from_millis(10);
 /// Observed RTT ceiling for promoting WAN direct startup from 6 Mbps to 8 Mbps.
 pub const STARTUP_GOOD_WAN_MAX_RTT: Duration = Duration::from_millis(60);
 /// Observed RTT threshold above which even direct paths start conservatively at 4 Mbps / 30 fps.
