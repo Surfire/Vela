@@ -1908,7 +1908,45 @@ mod tests {
             .expect("gdi_input_tx must fire on Locked desktop fast key");
         assert_eq!(gdi_hit, Some(()));
 
+        // 4. VirtualOnly permission tier blocks FastInput immediately when active_display_is_virtual flips false.
         task.abort();
+        let auth = Arc::new(HostAuthManager::new(None, false).expect("in-memory auth"));
+        let peer_id = server_session
+            .peer_auth_id()
+            .unwrap_or("test-peer")
+            .to_string();
+        auth.enroll_peer(peer_id.clone(), None, Some("vonly-client".into()))
+            .expect("enroll peer");
+        auth.set_permission_tier(&peer_id, ClientPermissionTier::VirtualOnly)
+            .expect("set VirtualOnly tier");
+        let auth_task = spawn_fast_input_task_with_hooks(
+            Arc::clone(&server_session),
+            Arc::clone(&platform) as Arc<dyn HostPlatform>,
+            Instant::now(),
+            Arc::clone(&desktop_coord),
+            Arc::clone(&last_remote),
+            Some(Arc::clone(&auth)),
+            FastInputTaskHooks {
+                input_state: Arc::clone(&input_state),
+                auto_follow_tx: None,
+                gdi_input_tx: None,
+                active_display_is_virtual: Arc::clone(&active_is_virtual),
+            },
+        );
+        active_is_virtual.store(false, Ordering::Release);
+        let before_count = platform.injected.lock().unwrap().len();
+        client
+            .send_fast_input(FastInputPacket::key(13, 0, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            platform.injected.lock().unwrap().len(),
+            before_count,
+            "VirtualOnly must drop FastInput immediately when active_display_is_virtual=false"
+        );
+
+        auth_task.abort();
         drop(client);
     }
 }

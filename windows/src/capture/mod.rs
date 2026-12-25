@@ -834,6 +834,8 @@ impl FourKBitrateDownscaleGuard {
 
     /// Syncs this guard's active ceiling & 45s restart cooldown after an external resolution step
     /// (e.g. from [`EncodeResolutionLadder`]) so neither guard flaps back-to-back or gets stranded.
+    /// Clamps the tracked floor to `>= 1920` so `EncodeResolutionLadder` can always recover
+    /// `1280 -> 1600 -> 1920` once congestion clears.
     pub fn sync_external_transition(
         &mut self,
         now: std::time::Instant,
@@ -843,7 +845,7 @@ impl FourKBitrateDownscaleGuard {
         let base_long = self.base_width.max(self.base_height);
         let active_long = active_w.max(active_h);
         self.active_long_edge = if active_long < base_long {
-            Some(active_long)
+            Some(active_long.max(1920))
         } else {
             None
         };
@@ -854,11 +856,13 @@ impl FourKBitrateDownscaleGuard {
 
     /// Returns `true` when `EncodeResolutionLadder` must not upscale to `candidate_long_edge`
     /// because this 4K physical display's bitrate is still below [`FOUR_K_RESTORE_BITRATE_KBPS`]
-    /// (`24 Mbps`) and `candidate_long_edge` exceeds the active 4K guard ceiling.
+    /// (`24 Mbps`) and `candidate_long_edge` exceeds the bitrate-appropriate 4K downscale ceiling
+    /// (`1920` or `2560`). Never blocks `1280 -> 1600 -> 1920` recovery.
     pub fn blocks_upscale(
         &self,
         is_physical_display: bool,
         active_bitrate_kbps: u32,
+        fps: u8,
         candidate_long_edge: Option<u16>,
     ) -> bool {
         if !is_physical_display || !self.is_4k_display() {
@@ -870,9 +874,10 @@ impl FourKBitrateDownscaleGuard {
         let Some(candidate) = candidate_long_edge else {
             return false;
         };
-        match self.active_long_edge {
-            Some(ceiling) => candidate > ceiling,
-            None => false,
+        if self.active_long_edge.is_some() {
+            candidate > self.target_downscale_long_edge(active_bitrate_kbps, fps)
+        } else {
+            false
         }
     }
 
@@ -982,6 +987,7 @@ pub fn coordinate_resolution_step(
         && !four_k_guard.blocks_upscale(
             is_physical_display,
             active_bitrate_kbps,
+            fps,
             ladder.next_upscale_long_edge(),
         );
     if let Some((new_w, new_h, stepped_down)) =
@@ -5966,5 +5972,103 @@ mod tests {
             None,
             "shared 45s cooldown must prevent ladder from restarting immediately after four_k step"
         );
+    }
+
+    #[test]
+    fn four_k_guard_allows_1280_to_1600_to_1920_recovery_at_20mbps_while_blocking_4k() {
+        let t0 = std::time::Instant::now();
+        let mut ladder = EncodeResolutionLadder::new(3840, 2160);
+        let mut four_k = FourKBitrateDownscaleGuard::new(3840, 2160);
+
+        // Step ladder all the way down: 3840 -> 1920 -> 1600 -> 1280.
+        let mut now = t0;
+        for expected_long in [1920u16, 1600u16, 1280u16] {
+            let _ = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                true,
+                true,
+                false,
+                4_000,
+                60,
+            );
+            now += RESOLUTION_DOWNSCALE_HOLD;
+            let step = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                true,
+                true,
+                false,
+                4_000,
+                60,
+            );
+            assert_eq!(step.map(|(w, h, _)| w.max(h)), Some(expected_long));
+            now += RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
+        }
+        assert_eq!(ladder.current_long_edge(), 1280);
+
+        // Congestion clears at 20 Mbps (< 24 Mbps 4K restore threshold):
+        // Ladder MUST recover 1280 -> 1600 -> 1920 cleanly!
+        for expected_long in [1600u16, 1920u16] {
+            let _ = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                false,
+                false,
+                true,
+                20_000,
+                60,
+            );
+            now += RESOLUTION_UPSCALE_HOLD;
+            let step = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                false,
+                false,
+                true,
+                20_000,
+                60,
+            );
+            assert_eq!(step.map(|(w, h, _)| w.max(h)), Some(expected_long));
+            now += RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
+        }
+        assert_eq!(ladder.current_long_edge(), 1920);
+
+        // Next upscale rung is 3840 (4K): MUST remain blocked at 20 Mbps (< 24 Mbps)!
+        let _ = coordinate_resolution_step(
+            &mut ladder,
+            &mut four_k,
+            now,
+            true,
+            false,
+            false,
+            true,
+            20_000,
+            60,
+        );
+        now += RESOLUTION_UPSCALE_HOLD + std::time::Duration::from_secs(5);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                false,
+                false,
+                true,
+                20_000,
+                60,
+            ),
+            None
+        );
+        assert_eq!(ladder.current_long_edge(), 1920);
     }
 }

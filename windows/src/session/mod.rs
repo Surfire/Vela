@@ -2878,14 +2878,14 @@ async fn handle_session_with_options(
 
     let session_result: Result<()> = async {
         'session_loop: loop {
-            active_display_is_virtual.store(
-                active_display_id.eq_ignore_ascii_case("virtual"),
-                Ordering::Release,
-            );
             let (msg, from_agent_follow) = {
                 let recv_fut = session.recv_control();
                 tokio::pin!(recv_fut);
                 loop {
+                    active_display_is_virtual.store(
+                        active_display_id.eq_ignore_ascii_case("virtual"),
+                        Ordering::Release,
+                    );
                     tokio::select! {
                         biased;
                         Some(()) = gdi_input_rx.recv() => {
@@ -3050,6 +3050,7 @@ async fn handle_session_with_options(
                                     });
                                 active_target_is_virtual = false;
                                 active_display_id = "primary".to_string();
+                                active_display_is_virtual.store(false, Ordering::Release);
                                 active_device_name = prim_dev;
                                 has_vdd_flag.store(false, Ordering::Relaxed);
                                 current_enc_width = prim_w;
@@ -3142,6 +3143,10 @@ async fn handle_session_with_options(
                                         active_target_is_virtual = false;
                                         active_vdd_hz = None;
                                         active_display_id = eid;
+                                        active_display_is_virtual.store(
+                                            active_display_id.eq_ignore_ascii_case("virtual"),
+                                            Ordering::Release,
+                                        );
                                         has_vdd_flag.store(false, Ordering::Relaxed);
                                         platform.bind_session_display_target(edev.clone(), false);
                                         (ew, eh, escale, eorient, edev)
@@ -3193,6 +3198,7 @@ async fn handle_session_with_options(
                                             active_target_is_virtual = true;
                                             active_vdd_hz = Some(current_target_hz);
                                             active_display_id = "virtual".to_string();
+                                            active_display_is_virtual.store(true, Ordering::Release);
                                             has_vdd_flag.store(edev.is_some(), Ordering::Relaxed);
                                             platform.bind_session_display_target(edev.clone(), true);
                                             (ew, eh, escale, eorient, edev)
@@ -3241,6 +3247,10 @@ async fn handle_session_with_options(
                                                 let monitors = platform.enumerate_displays();
                                                 display_id_for_device(&monitors, edev.as_deref())
                                             };
+                                            active_display_is_virtual.store(
+                                                active_display_id.eq_ignore_ascii_case("virtual"),
+                                                Ordering::Release,
+                                            );
                                             (ew, eh, escale, eorient, edev)
                                         }
                                     };
@@ -3468,6 +3478,7 @@ async fn handle_session_with_options(
                                     active_device_name = Some(device_name.clone());
                                     active_target_is_virtual = true;
                                     active_display_id = "virtual".to_string();
+                                    active_display_is_virtual.store(true, Ordering::Release);
                                     has_vdd_flag.store(true, Ordering::Relaxed);
                                     platform.bind_session_display_target(Some(device_name), true);
                                     if dims_changed && width >= 2 && height >= 2 {
@@ -3554,6 +3565,10 @@ async fn handle_session_with_options(
                                     active_target_is_virtual = false;
                                     active_vdd_hz = None;
                                     active_display_id = resolved_id;
+                                    active_display_is_virtual.store(
+                                        active_display_id.eq_ignore_ascii_case("virtual"),
+                                        Ordering::Release,
+                                    );
                                     has_vdd_flag.store(false, Ordering::Relaxed);
                                     platform.bind_session_display_target(device_name, false);
                                     if width >= 2 && height >= 2 {
@@ -3817,6 +3832,7 @@ async fn handle_session_with_options(
                         active_target_is_virtual = false;
                         active_vdd_hz = None;
                         active_display_id = "primary".to_string();
+                        active_display_is_virtual.store(false, Ordering::Release);
                         has_vdd_flag.store(false, Ordering::Relaxed);
                         (ew, eh, escale, eorient, edev, dmsg)
                     } else if wants_physical {
@@ -3849,6 +3865,10 @@ async fn handle_session_with_options(
                         }
                         active_target_is_virtual = false;
                         active_display_id = eid;
+                        active_display_is_virtual.store(
+                            active_display_id.eq_ignore_ascii_case("virtual"),
+                            Ordering::Release,
+                        );
                         has_vdd_flag.store(false, Ordering::Relaxed);
                         platform.bind_session_display_target(edev.clone(), false);
                         let dmsg = build_session_displays_update(
@@ -3918,6 +3938,10 @@ async fn handle_session_with_options(
                             }
                             display_id_for_device(&monitors, edev.as_deref())
                         };
+                        active_display_is_virtual.store(
+                            active_display_id.eq_ignore_ascii_case("virtual"),
+                            Ordering::Release,
+                        );
                         let dmsg = build_session_displays_update(
                             &platform,
                             &active_display_id,
@@ -5535,6 +5559,10 @@ async fn handle_session_with_options(
                         current_enc_orientation = resolved_orientation;
                         active_device_name = resolved_dev;
                         active_display_id = eid;
+                        active_display_is_virtual.store(
+                            active_display_id.eq_ignore_ascii_case("virtual"),
+                            Ordering::Release,
+                        );
                         has_vdd_flag.store(false, Ordering::Relaxed);
                         platform.bind_session_display_target(active_device_name.clone(), false);
 
@@ -5693,6 +5721,10 @@ async fn handle_session_with_options(
                                 let monitors = platform.enumerate_displays();
                                 display_id_for_device(&monitors, active_device_name.as_deref())
                             };
+                            active_display_is_virtual.store(
+                                active_display_id.eq_ignore_ascii_case("virtual"),
+                                Ordering::Release,
+                            );
                         }
 
                         let effective_color = effective_video_color_mode(
@@ -5878,6 +5910,10 @@ async fn handle_session_with_options(
                             active_target_is_virtual = false;
                             active_vdd_hz = None;
                             active_display_id = eid;
+                            active_display_is_virtual.store(
+                                active_display_id.eq_ignore_ascii_case("virtual"),
+                                Ordering::Release,
+                            );
                             has_vdd_flag.store(false, Ordering::Relaxed);
                             platform.bind_session_display_target(active_device_name.clone(), false);
                         }
@@ -5954,6 +5990,10 @@ async fn handle_session_with_options(
                                 let monitors = platform.enumerate_displays();
                                 display_id_for_device(&monitors, active_device_name.as_deref())
                             };
+                            active_display_is_virtual.store(
+                                active_display_id.eq_ignore_ascii_case("virtual"),
+                                Ordering::Release,
+                            );
                         }
                     }
 
