@@ -296,6 +296,7 @@ public final class HostSessionController: @unchecked Sendable {
     internal var onStillSentForTest: (@Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ data: Data) -> Void)?
     internal var onAudioSentForTest: (@Sendable (_ seq: UInt32, _ ptsUs: UInt64, _ sampleRate: UInt32, _ channels: UInt8, _ codec: UInt8, _ data: Data) -> Void)?
     internal var systemSnapshotProviderForTest: (@Sendable (_ screenSharingAvailable: Bool, _ activeDisplayTargetId: String) -> MacDesktopSystemSnapshot)?
+    internal var localHidIdleProviderForTest: (@Sendable () -> TimeInterval)?
     internal var screenSharingProbeForTest: (@Sendable () -> Bool)?
     internal var rfbBridgeFactoryForTest: (@Sendable () -> any MacLoopbackRfbTransporting)?
     internal var onVirtualDisplayTeardownForTest: (@Sendable () -> Void)?
@@ -3849,6 +3850,22 @@ public final class HostSessionController: @unchecked Sendable {
                     suggestedUsername: NSUserName()
                 )
             }
+            let isPausedRfb = self.rfbBridgeLock.withLock {
+                guard let bridge = self.rfbBridgeStorage else { return false }
+                return bridge.isConnected && bridge.isPaused
+            }
+            let localHidIdle: TimeInterval
+            if isPausedRfb {
+                if let testProvider = self.localHidIdleProviderForTest {
+                    localHidIdle = testProvider()
+                } else if self.systemSnapshotProviderForTest != nil {
+                    localHidIdle = .greatestFiniteMagnitude
+                } else {
+                    localHidIdle = InputAndAXEngine.localPhysicalHidIdleSeconds()
+                }
+            } else {
+                localHidIdle = .greatestFiniteMagnitude
+            }
             self.workQueue.async { [weak self] in
                 guard let self, self.isClientConnected else { return }
                 let outcome = self.refreshDesktopStateOnWorkQueue(snapshot: snap, emitIfChanged: true)
@@ -3856,6 +3873,26 @@ public final class HostSessionController: @unchecked Sendable {
                     self.syncCursorTrackerState()
                     if outcome.previousState == .transitioning && MacDesktopStateMachine.allowsNormalUserSessionInput(outcome.state) {
                         self.finishPostUnlockPromotionEffects()
+                    }
+                }
+                if Self.shouldReleasePausedRfbKeepAliveOnLocalHid(
+                    isRfbConnectedAndPaused: isPausedRfb,
+                    desktopState: outcome.state,
+                    localPhysicalHidIdleSeconds: localHidIdle
+                ) {
+                    VelaDiagnosticLog.log(
+                        "rfb",
+                        "Local Mac HID detected (idle=\(String(format: "%.2f", localHidIdle))s); releasing paused loopback RFB to restore physical displays"
+                    )
+                    self.teardownRfbBridgeNow()
+                    Self.wakeDisplayNatively()
+                    let gen = self.sessionGeneration
+                    self.workQueue.asyncAfter(deadline: .now() + 0.40) { [weak self] in
+                        guard let self, self.isClientConnected, self.sessionGeneration == gen else { return }
+                        DispatchQueue.main.async { [weak self] in
+                            self?.refreshScreenNamesCacheOnMain()
+                        }
+                        self.emitHostDisplaysUpdate()
                     }
                 }
             }
@@ -4148,6 +4185,22 @@ public final class HostSessionController: @unchecked Sendable {
         scStreamSelfHealWorkItem = nil
     }
 
+    /// Returns `true` when a post-unlock paused Loopback RFB (`screensharingd`) keep-alive
+    /// should be released because the user physically walked up to the Mac and pressed local
+    /// hardware keyboard/mouse/trackpad input. Releasing `screensharingd` drops macOS's
+    /// remote-unlock display curtain so the physical Built-in/HDMI monitors light up immediately.
+    public static func shouldReleasePausedRfbKeepAliveOnLocalHid(
+        isRfbConnectedAndPaused: Bool,
+        desktopState: VelaDesktopStateKind,
+        localPhysicalHidIdleSeconds: TimeInterval,
+        thresholdSec: TimeInterval = 1.0
+    ) -> Bool {
+        isRfbConnectedAndPaused
+            && MacDesktopStateMachine.allowsNormalUserSessionInput(desktopState)
+            && localPhysicalHidIdleSeconds >= 0
+            && localPhysicalHidIdleSeconds < thresholdSec
+    }
+
     /// Classifies ScreenCaptureKit TCC permission denial errors that require user action
     /// rather than automatic retry or virtual-display fallback.
     public static func isTccCaptureError(_ error: NSError) -> Bool {
@@ -4158,12 +4211,21 @@ public final class HostSessionController: @unchecked Sendable {
             || desc.contains("tcc")
     }
 
+    /// Classifies `SCStreamError.userStopped` (`-3817`), where the user explicitly stopped
+    /// screen capture from macOS Control Center / menu bar and Vela must not fight them.
+    public static func isUserStoppedCaptureError(_ error: NSError) -> Bool {
+        let desc = error.localizedDescription.lowercased()
+        return error.code == -3817
+            || desc.contains("user stopped")
+            || desc.contains("用户已停止")
+    }
+
     /// Classifies transient or sleeping/proxy-display capture failures (for example macOS
     /// `CoreGraphicsErrorDomain code=1003` where WindowServer reports
     /// `WSDisplayStreamGetDisplay: display = NULL` on a sleeping or `screensharingd` proxy display,
     /// or `SCStreamErrorDomain code=-3815` when a display disappears).
     public static func isNonCapturableDisplayError(_ error: NSError) -> Bool {
-        if isTccCaptureError(error) {
+        if isTccCaptureError(error) || isUserStoppedCaptureError(error) {
             return false
         }
         if error.domain == "CoreGraphicsErrorDomain" && error.code == 1003 {
@@ -4180,7 +4242,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     public static func shouldSelfHealCaptureError(_ error: NSError) -> Bool {
-        !isTccCaptureError(error)
+        !isTccCaptureError(error) && !isUserStoppedCaptureError(error)
     }
 
     public static func shouldFallbackToVirtualOnCaptureFailure(
@@ -4359,6 +4421,18 @@ public final class HostSessionController: @unchecked Sendable {
         self.lastStartedCaptureConfig = nil
         self.inputEngine.resetPressedButtons()
         _ = self.capturePipeline?.enqueueStop()
+
+        // Drop any stale paused Loopback RFB keep-alive from a previous unlock when the screen
+        // locks again (e.g. lid close or local lock), so `screensharingd` does not trap physical
+        // displays in a black-screen curtain across subsequent local unlocks.
+        let hasPausedRfb = self.rfbBridgeLock.withLock {
+            guard let bridge = self.rfbBridgeStorage else { return false }
+            return bridge.isConnected && bridge.isPaused
+        }
+        if hasPausedRfb {
+            VelaDiagnosticLog.log("rfb", "Releasing stale paused loopback RFB on screen lock")
+            self.teardownRfbBridgeNow()
+        }
 
         // Preserve desired display target & virtual spec for automatic post-unlock restore.
         if MacDesktopStateMachine.allowsNormalUserSessionInput(self.currentDesktopState) {
@@ -4551,11 +4625,15 @@ public final class HostSessionController: @unchecked Sendable {
             object: nil,
             queue: nil
         ) { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshScreenNamesCacheOnMain()
+            }
             self?.workQueue.async { [weak self] in
                 guard let self else { return }
                 VelaDiagnosticLog.log("power", "NSWorkspace.screensDidWakeNotification clientConnected=\(self.isClientConnected)")
                 guard self.isClientConnected else { return }
                 let outcome = self.refreshDesktopStateOnWorkQueue(emitIfChanged: true)
+                self.emitHostDisplaysUpdate()
                 if MacDesktopStateMachine.allowsNormalUserSessionInput(outcome.state),
                    !self.isVideoStreamPaused,
                    self.activeStreamTarget != nil {
@@ -4568,12 +4646,16 @@ public final class HostSessionController: @unchecked Sendable {
             object: nil,
             queue: nil
         ) { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshScreenNamesCacheOnMain()
+            }
             self?.workQueue.async { [weak self] in
                 guard let self else { return }
                 VelaDiagnosticLog.log("power", "NSWorkspace.didWakeNotification clientConnected=\(self.isClientConnected)")
                 self.publishCurrentDirectEndpoints(force: false)
                 guard self.isClientConnected else { return }
                 let outcome = self.refreshDesktopStateOnWorkQueue(emitIfChanged: true)
+                self.emitHostDisplaysUpdate()
                 if MacDesktopStateMachine.allowsNormalUserSessionInput(outcome.state),
                    !self.isVideoStreamPaused {
                     if self.activeDisplayTargetId == "virtual",

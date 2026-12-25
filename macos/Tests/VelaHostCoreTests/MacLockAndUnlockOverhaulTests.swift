@@ -1009,5 +1009,54 @@ final class MacLockAndUnlockOverhaulTests: XCTestCase {
                 virtualSupported: true
             )
         )
+
+        let userStopped3817 = NSError(
+            domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain",
+            code: -3817,
+            userInfo: [NSLocalizedDescriptionKey: "用户已停止流播放"]
+        )
+        XCTAssertTrue(HostSessionController.isUserStoppedCaptureError(userStopped3817))
+        XCTAssertFalse(HostSessionController.shouldSelfHealCaptureError(userStopped3817))
+        XCTAssertFalse(
+            HostSessionController.shouldFallbackToVirtualOnCaptureFailure(
+                error: userStopped3817,
+                attemptNumber: 2,
+                activeDisplayTargetId: "primary",
+                virtualSupported: true
+            )
+        )
+    }
+
+    func testPausedRfbKeepAliveReleasesOnLocalPhysicalHidActivityOnlyWhenUnlocked() {
+        XCTAssertTrue(
+            HostSessionController.shouldReleasePausedRfbKeepAliveOnLocalHid(
+                isRfbConnectedAndPaused: true,
+                desktopState: .interactive,
+                localPhysicalHidIdleSeconds: 0.25
+            ),
+            "Walking up and typing/moving on the Mac must release paused screensharingd curtain"
+        )
+        XCTAssertFalse(
+            HostSessionController.shouldReleasePausedRfbKeepAliveOnLocalHid(
+                isRfbConnectedAndPaused: true,
+                desktopState: .interactive,
+                localPhysicalHidIdleSeconds: 2.5
+            ),
+            "Purely remote sessions with idle local Mac HID must preserve paused RFB keepalive"
+        )
+        XCTAssertFalse(
+            HostSessionController.shouldReleasePausedRfbKeepAliveOnLocalHid(
+                isRfbConnectedAndPaused: false,
+                desktopState: .interactive,
+                localPhysicalHidIdleSeconds: 0.1
+            )
+        )
+        XCTAssertFalse(
+            HostSessionController.shouldReleasePausedRfbKeepAliveOnLocalHid(
+                isRfbConnectedAndPaused: true,
+                desktopState: .locked,
+                localPhysicalHidIdleSeconds: 0.1
+            )
+        )
     }
 }
