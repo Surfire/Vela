@@ -928,4 +928,86 @@ final class MacLockAndUnlockOverhaulTests: XCTestCase {
         XCTAssertEqual(stillNilClears, 0, "Session-handoff reset must preserve displayed still frame")
         XCTAssertEqual(sdrNilClears, 0, "Session-handoff reset must preserve displayed SDR frame")
     }
+
+    func testSecurityPromptOwnerNamesExcludesUniversalAccessAuthWarn() {
+        XCTAssertTrue(MacDesktopSystemProbe.securityPromptOwnerNames.contains("SecurityAgent"))
+        XCTAssertTrue(MacDesktopSystemProbe.securityPromptOwnerNames.contains("CoreAuthUI"))
+        XCTAssertFalse(
+            MacDesktopSystemProbe.securityPromptOwnerNames.contains("universalAccessAuthWarn"),
+            "Informational layer-0 TCC sheet universalAccessAuthWarn must not trap remote sessions in secure_prompt"
+        )
+    }
+
+    func testCaptureErrorClassificationAndVirtualDisplayFallbackPolicy() {
+        let cg1003 = NSError(
+            domain: "CoreGraphicsErrorDomain",
+            code: 1003,
+            userInfo: [
+                NSLocalizedDescriptionKey: "Start stream failed",
+                NSLocalizedFailureReasonErrorKey: "The stream is nil.",
+            ]
+        )
+        let sc3815 = NSError(
+            domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain",
+            code: -3815,
+            userInfo: [NSLocalizedDescriptionKey: "Display vanished"]
+        )
+        let tcc3801 = NSError(
+            domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain",
+            code: -3801,
+            userInfo: [NSLocalizedDescriptionKey: "The user declined TCCs for application"]
+        )
+
+        XCTAssertTrue(HostSessionController.isNonCapturableDisplayError(cg1003))
+        XCTAssertTrue(HostSessionController.shouldSelfHealCaptureError(cg1003))
+        XCTAssertTrue(HostSessionController.isNonCapturableDisplayError(sc3815))
+        XCTAssertTrue(HostSessionController.shouldSelfHealCaptureError(sc3815))
+        XCTAssertTrue(HostSessionController.isTccCaptureError(tcc3801))
+        XCTAssertFalse(HostSessionController.isNonCapturableDisplayError(tcc3801))
+        XCTAssertFalse(HostSessionController.shouldSelfHealCaptureError(tcc3801))
+
+        // Attempt 1 wakes and retries the requested physical/primary display first.
+        XCTAssertFalse(
+            HostSessionController.shouldFallbackToVirtualOnCaptureFailure(
+                error: cg1003,
+                attemptNumber: 1,
+                activeDisplayTargetId: "physical:148",
+                virtualSupported: true
+            )
+        )
+        // Attempt 2 falls back to CGVirtualDisplay when physical/primary stays uncapturable.
+        XCTAssertTrue(
+            HostSessionController.shouldFallbackToVirtualOnCaptureFailure(
+                error: cg1003,
+                attemptNumber: 2,
+                activeDisplayTargetId: "physical:148",
+                virtualSupported: true
+            )
+        )
+        XCTAssertTrue(
+            HostSessionController.shouldFallbackToVirtualOnCaptureFailure(
+                error: cg1003,
+                attemptNumber: 2,
+                activeDisplayTargetId: "primary",
+                virtualSupported: true
+            )
+        )
+        // Already on virtual or TCC denial must not trigger fallback.
+        XCTAssertFalse(
+            HostSessionController.shouldFallbackToVirtualOnCaptureFailure(
+                error: cg1003,
+                attemptNumber: 2,
+                activeDisplayTargetId: "virtual",
+                virtualSupported: true
+            )
+        )
+        XCTAssertFalse(
+            HostSessionController.shouldFallbackToVirtualOnCaptureFailure(
+                error: tcc3801,
+                attemptNumber: 2,
+                activeDisplayTargetId: "primary",
+                virtualSupported: true
+            )
+        )
+    }
 }
