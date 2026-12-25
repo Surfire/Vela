@@ -54,6 +54,12 @@ pub enum VideoTransportMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtcRoutingPolicy {
     Auto,
+    /// Like [`Self::Auto`], keeps clean LAN/USB (`rtt < 15ms`) 100% on zero-tax `StreamPerFrame`,
+    /// but enters paced `VelaRtc` immediately on frame #1 whenever the path is non-LAN
+    /// (`rtt >= 15ms`) and `VelaRtc` is negotiated (`max_datagram >= 1080`). Prevents unpaced
+    /// 4K cold-start bursts over 20–60ms WAN paths while still returning cleanly to
+    /// `StreamPerFrame` after roaming onto clean LAN (`rtt < 15ms && loss <= 0.05%` for `>= 5s`).
+    AutoPreferRtcOnWan,
     ForceStream,
     ForceRtcIfNegotiated,
 }
@@ -202,6 +208,15 @@ impl AdaptiveVideoRouter {
             VideoTransportMode::StreamPerFrame => {
                 self.clean_since = None;
 
+                // Cold-start WAN pacing guard (`AutoPreferRtcOnWan`): on non-LAN paths
+                // (`rtt >= 15ms`), engage paced `VelaRtc` immediately on frame #1 so the initial
+                // 4K IDR never blasts unpaced `StreamPerFrame` packets into a finite WAN/5G pipe
+                // before Rule 1B can react. Zero-loss `< 15ms` LAN/USB stays 100% on zero-tax
+                // `StreamPerFrame`.
+                let enter_for_wan_cold_start = self.policy
+                    == RtcRoutingPolicy::AutoPreferRtcOnWan
+                    && rtt >= ROUTER_LAN_CLEAN_RTT_MAX;
+
                 // Rule 1A (High-RTT WAN): enter `VelaRtc` when `rtt >= 80ms` persists for `>= 2s`.
                 let enter_for_wan_rtt = if rtt >= ROUTER_WAN_RTT_TRIGGER {
                     let start = *self.wan_rtt_since.get_or_insert(now);
@@ -223,7 +238,7 @@ impl AdaptiveVideoRouter {
                         false
                     };
 
-                if enter_for_wan_rtt || enter_for_hol_loss {
+                if enter_for_wan_cold_start || enter_for_wan_rtt || enter_for_hol_loss {
                     self.wan_rtt_since = None;
                     self.loss_hol_since = None;
                     self.transition_to(VideoTransportMode::VelaRtc);
@@ -824,5 +839,74 @@ mod tests {
             VideoTransportMode::StreamPerFrame
         );
         assert_eq!(router.mode_switches(), 2);
+    }
+
+    #[test]
+    fn wan_cold_start_enters_paced_rtc_immediately_while_lan_stays_zero_tax_stream() {
+        let mut wan_router = AdaptiveVideoRouter::new(RtcRoutingPolicy::AutoPreferRtcOnWan);
+        negotiate(&mut wan_router);
+        let t0 = Instant::now();
+
+        // On 30ms WAN with negotiated VelaRtc and max_datagram >= 1080, enter paced VelaRtc
+        // immediately on frame #1 (0ms wait) so 4K MFT IDR never blasts unpaced StreamPerFrame.
+        assert_eq!(
+            wan_router.evaluate(t0, Duration::from_millis(30), 0.0, Some(1080)),
+            VideoTransportMode::VelaRtc
+        );
+        assert_eq!(wan_router.mode_switches(), 1);
+
+        // Insufficient datagram MTU (< 1080) still falls back safely to StreamPerFrame.
+        assert_eq!(
+            wan_router.evaluate(
+                t0 + Duration::from_millis(50),
+                Duration::from_millis(30),
+                0.0,
+                Some(1079),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+
+        // Re-acquiring >= 1080 datagram on 30ms WAN immediately re-engages paced VelaRtc.
+        assert_eq!(
+            wan_router.evaluate(
+                t0 + Duration::from_millis(100),
+                Duration::from_millis(30),
+                0.0,
+                Some(1150),
+            ),
+            VideoTransportMode::VelaRtc
+        );
+
+        // Roaming onto clean LAN (< 15ms, 0% loss for >= 5s) returns to zero-tax StreamPerFrame.
+        let t_lan = t0 + Duration::from_secs(1);
+        assert_eq!(
+            wan_router.evaluate(t_lan, Duration::from_millis(3), 0.0, Some(1150)),
+            VideoTransportMode::VelaRtc
+        );
+        assert_eq!(
+            wan_router.evaluate(
+                t_lan + Duration::from_secs(5),
+                Duration::from_millis(3),
+                0.0,
+                Some(1150),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+
+        // Fresh cold start on clean < 10ms LAN/USB stays 100% on zero-tax StreamPerFrame.
+        let mut lan_router = AdaptiveVideoRouter::new(RtcRoutingPolicy::AutoPreferRtcOnWan);
+        negotiate(&mut lan_router);
+        for step in 0..20u64 {
+            assert_eq!(
+                lan_router.evaluate(
+                    t0 + Duration::from_millis(step * 100),
+                    Duration::from_millis(3),
+                    0.0,
+                    Some(1150),
+                ),
+                VideoTransportMode::StreamPerFrame
+            );
+        }
+        assert_eq!(lan_router.mode_switches(), 0);
     }
 }

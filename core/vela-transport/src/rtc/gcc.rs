@@ -890,12 +890,33 @@ impl GccController {
         self.last_increase_at = Some(now);
 
         // Application-limited & zero-ACK blind-ramp guard (RFC 8888 / WebRTC GCC):
-        // - Whenever actual send rate is well below current target (< 55%), NEVER blindly ramp
-        //   upward past `1.15 * acked_receive_kbps` (or 6 Mbps when no acked ceiling is proven yet,
-        //   capped at 20 Mbps on high-bandwidth links).
+        // - Whenever actual send rate is well below current target (< 55%), cap blind probing,
+        //   EXCEPT when the link is clean (`loss <= 0.5%`, `Normal` delay, not wire-bottlenecked,
+        //   and no recent real congestion backoff within 10s): floor the idle recovery ceiling at
+        //   `8 Mbps` (WAN) / `20 Mbps` (LAN) so a static desktop that previously backed off to
+        //   `2 Mbps / 30fps` recovers cleanly instead of deadlocking at `1.15 * 253 kbps`.
         // - Whenever active loss exceeds 1% on a bandwidth-limited path (`acked_receive_kbps`
         //   proven), never probe upward past `0.95 * acked` into shallow-policer tail-drop.
-        let mut ramp_cap = acked_upper_kbps.map_or(self.max_kbps, |upper| self.max_kbps.min(upper));
+        const GCC_HEALTHY_IDLE_WAN_FLOOR_KBPS: u32 = 8_000;
+        let healthy_idle_recovery = loss_rate <= 0.005
+            && self.usage == BandwidthUsage::Normal
+            && !wire_bottlenecked
+            && !self
+                .last_real_congestion_backoff_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(10));
+        let healthy_idle_floor = if rtt < crate::rtc::router::ROUTER_LAN_CLEAN_RTT_MAX {
+            crate::abr::ABR_APP_LIMITED_CEILING_KBPS
+        } else {
+            GCC_HEALTHY_IDLE_WAN_FLOOR_KBPS.max(crate::abr::ABR_MEASURED_CEILING_MIN_KBPS)
+        }
+        .clamp(self.min_kbps, self.max_kbps);
+        let effective_acked_upper = if app_limited_idle && healthy_idle_recovery {
+            acked_upper_kbps.map(|upper| upper.max(healthy_idle_floor))
+        } else {
+            acked_upper_kbps
+        };
+        let mut ramp_cap =
+            effective_acked_upper.map_or(self.max_kbps, |upper| self.max_kbps.min(upper));
         if loss_rate > 0.01
             && let Some(acked) = acked_receive_kbps
         {
@@ -917,11 +938,14 @@ impl GccController {
         if let Some(send_kbps) = actual_send_kbps {
             let app_limited_rate = u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 55;
             if app_limited_rate {
-                let idle_cap = acked_receive_kbps
+                let mut idle_cap = acked_receive_kbps
                     .map(|acked| {
                         (((f64::from(acked)) * 1.15).round() as u32).clamp(self.min_kbps, 20_000)
                     })
                     .unwrap_or(crate::abr::ABR_MEASURED_CEILING_MIN_KBPS);
+                if healthy_idle_recovery {
+                    idle_cap = idle_cap.max(healthy_idle_floor);
+                }
                 ramp_cap = ramp_cap.min(idle_cap);
             } else if acked_receive_kbps.is_none() && send_kbps >= 500 {
                 ramp_cap = ramp_cap.min(crate::abr::ABR_MEASURED_CEILING_MIN_KBPS);
@@ -997,7 +1021,10 @@ impl GccController {
             self.promote_60_since = None;
             self.current_fps = self.max_fps;
         } else if self.current_fps <= ABR_MIN_FPS {
-            if self.current_kbps >= promote_to_60_kbps && loss_rate <= 0.005 && !app_limited_idle {
+            if self.current_kbps >= promote_to_60_kbps
+                && loss_rate <= 0.005
+                && (!app_limited_idle || !constrained_bottleneck)
+            {
                 let since = *self.promote_60_since.get_or_insert(now);
                 let required_dwell = if self
                     .last_fps_drop_at
@@ -1544,14 +1571,24 @@ mod tests {
 
     #[test]
     fn gcc_app_limited_below_6mbps_holds_ceiling_and_fps_hysteresis_stops_30_60_thrash() {
-        // Reproduce live 13:52:15 & 13:52:32 sawtooth: idle 122–264 kbps desktop with proven
-        // 2,671 kbps acked delivery must NOT blindly leap +1,000 kbps/200ms to 4,000k / 60fps.
-        let mut gcc = GccController::new(2_000, 50_000, 60);
+        // Reproduce live 13:52:15 & 13:52:32 sawtooth: after a real policer congestion backoff on
+        // a 2.67 Mbps pipe, an idle 200 kbps desktop with proven 2,671 kbps acked delivery must
+        // NOT blindly leap +1,000 kbps/200ms to 4,000k / 60fps during the 10s post-congestion window.
+        let mut gcc = GccController::new(3_500, 50_000, 60);
         let t0 = Instant::now();
-        gcc.seed_rate(2_000, 30, t0);
+        // Trigger real congestion backoff on the 2.67 Mbps policer (severe loss + wire deficit).
+        let fb0 = make_feedback(1, 0.12, Vec::new());
+        let after_cut = gcc.on_feedback_with_rates(
+            &fb0,
+            t0 + Duration::from_millis(250),
+            Duration::from_millis(42),
+            Some(3_500),
+            Some(2_671),
+        );
+        assert_eq!(after_cut.target_fps, 30);
 
-        let mut peak_idle = 2_000u32;
-        for step in 1..=20u32 {
+        let mut peak_idle = after_cut.target_bitrate_kbps;
+        for step in 2..=20u32 {
             let fb = make_feedback(step, 0.0, Vec::new());
             let act = gcc.on_feedback_with_rates(
                 &fb,
@@ -1563,18 +1600,19 @@ mod tests {
             peak_idle = peak_idle.max(act.target_bitrate_kbps);
             assert_eq!(
                 act.target_fps, 30,
-                "idle 2.67 Mbps bottleneck must stay stably at 30fps without 30<->60fps thrash (kbps={})",
+                "recently congested 2.67 Mbps bottleneck must stay stably at 30fps without 30<->60fps thrash (kbps={})",
                 act.target_bitrate_kbps
             );
         }
         assert!(
             peak_idle <= 3_300,
-            "app-limited idle desktop must stay bounded near 1.15 * acked (3,072k), got {peak_idle}"
+            "recently congested idle desktop must stay bounded near 1.15 * acked (3,072k), got {peak_idle}"
         );
 
-        // Active motion proving 6 Mbps delivery unlocks 60fps cleanly once >= 4,800 kbps.
+        // Active motion proving 6 Mbps delivery unlocks 60fps cleanly once >= 4,800 kbps
+        // (after `GCC_FPS_POST_DROP_DWELL` = 4s following the earlier 60 -> 30fps drop).
         let mut promoted_60 = false;
-        for step in 21..=45u32 {
+        for step in 21..=60u32 {
             let fb = make_feedback(step, 0.0, Vec::new());
             let act = gcc.on_feedback_with_rates(
                 &fb,
@@ -1591,6 +1629,56 @@ mod tests {
             promoted_60,
             "active >= 4.8 Mbps clean stream must promote to 60fps"
         );
+    }
+
+    #[test]
+    fn gcc_idle_recovery_escapes_2mbps_30fps_deadlock_on_clean_wan_and_lan() {
+        // Regression for GCC idle recovery deadlock: when desktop goes idle (`send = 253 kbps`,
+        // `acked = 253 kbps`, `0%` loss, `Normal` delay), GCC previously clamped `idle_cap` and
+        // `acked_upper_kbps` to `2_000 kbps` and blocked `30 -> 60fps` promotion forever.
+        let mut gcc_wan = GccController::new(2_000, 50_000, 60);
+        let t0 = Instant::now();
+        gcc_wan.seed_rate(2_000, 30, t0);
+
+        let mut last_wan = gcc_wan.current_action();
+        for step in 1..=60u32 {
+            let fb = make_feedback(step, 0.0, Vec::new());
+            last_wan = gcc_wan.on_feedback_with_rates(
+                &fb,
+                t0 + Duration::from_millis(u64::from(step) * 250),
+                Duration::from_millis(30),
+                Some(253),
+                Some(253),
+            );
+        }
+        assert!(
+            last_wan.target_bitrate_kbps >= 8_000,
+            "clean 30ms WAN idle desktop must recover from 2 Mbps deadlock to >= 8,000 kbps, got {last_wan:?}"
+        );
+        assert_eq!(
+            last_wan.target_fps, 60,
+            "clean 30ms WAN idle desktop must promote 30 -> 60fps once bitrate recovers, got {last_wan:?}"
+        );
+
+        // On clean < 15ms LAN, idle recovery reaches 20,000 kbps / 60fps.
+        let mut gcc_lan = GccController::new(2_000, 50_000, 60);
+        gcc_lan.seed_rate(2_000, 30, t0);
+        let mut last_lan = gcc_lan.current_action();
+        for step in 1..=80u32 {
+            let fb = make_feedback(step, 0.0, Vec::new());
+            last_lan = gcc_lan.on_feedback_with_rates(
+                &fb,
+                t0 + Duration::from_millis(u64::from(step) * 250),
+                Duration::from_millis(3),
+                Some(253),
+                Some(253),
+            );
+        }
+        assert!(
+            last_lan.target_bitrate_kbps >= 20_000,
+            "clean 3ms LAN idle desktop must recover from 2 Mbps deadlock to >= 20,000 kbps, got {last_lan:?}"
+        );
+        assert_eq!(last_lan.target_fps, 60);
     }
 
     #[test]
