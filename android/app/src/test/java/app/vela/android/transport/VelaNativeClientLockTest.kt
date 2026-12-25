@@ -759,17 +759,18 @@ class VelaNativeClientLockTest {
         assertEquals(0, bridge.totalFastInputs.get())
 
         // Once queue drains, next delta flushes coalesced total (3.5 + 6.5 + 2.0 = 12.0, -1.5 + 4.5 - 1.0 = 2.0)
-        // with independent non-zero seq (1) and POINTER_DELTA_FLAG_RAW_RELATIVE (0x01) | POINTER_DELTA_FLAG_CUMULATIVE (0x02)!
+        // preserving caller inputSeq (12) and POINTER_DELTA_FLAG_RAW_RELATIVE (0x01) so Rust FastInputSender
+        // remains the single source of truth for cumulative stamping & input_echo_seq stays synchronized!
         bridge.fastInputAccepts = true
         client.sendFastPointerDelta(2.0f, -1.0f, inputSeq = 12, rawRelative = true)
         assertEquals(0, bridge.totalControlWrites.get())
         assertEquals(
-            listOf("op=2,flags=3,aux=1,f0=12.0,f1=2.0"),
+            listOf("op=2,flags=1,aux=12,f0=12.0,f1=2.0"),
             bridge.recordedFastInputs.toList()
         )
         val firstDelta = bridge.recordedFastPackets.last()
-        assertEquals(12.0f, firstDelta.f2, 0.0001f)
-        assertEquals(2.0f, firstDelta.f3, 0.0001f)
+        assertEquals(0.0f, firstDelta.f2, 0.0001f)
+        assertEquals(0.0f, firstDelta.f3, 0.0001f)
 
         // Saturated absolute PointerMove replaces stale pending move in place without Stream-0 fallback,
         // and flushes cleanly right before a discrete sendPointerButton click!
@@ -793,63 +794,29 @@ class VelaNativeClientLockTest {
     }
 
     @Test
-    fun pointerDeltaCumulativeFlagIndependentSeqWrapAndPrecisionReset() {
+    fun pointerDeltaPreservesCallerInputSeqAndRawRelativeFlagForRustSingleSourceOfTruth() {
         val bridge = FakeNativeBridge()
         val client = VelaNativeClient(bridge)
         assertTrue(client.connect(listOf("192.168.1.10:47890"), "", noopCallback))
 
-        // First delta sets CUMULATIVE (0x02) + seq=1 and accumulates (10.5, -4.25)
-        client.sendFastPointerDelta(10.5f, -4.25f, inputSeq = 0, rawRelative = false)
-        // Second delta preserves RAW_RELATIVE (0x01) | CUMULATIVE (0x02), seq=2, cumulative (20.5, -2.25)
-        client.sendFastPointerDelta(10.0f, 2.0f, inputSeq = 0, rawRelative = true)
+        // Kotlin passes rawRelative flag & caller inputSeq cleanly without duplicating cumulative state
+        client.sendFastPointerDelta(10.5f, -4.25f, inputSeq = 42, rawRelative = false)
+        client.sendFastPointerDelta(10.0f, 2.0f, inputSeq = 43, rawRelative = true)
         assertEquals(2, bridge.recordedFastPackets.size)
         val p1 = bridge.recordedFastPackets[0]
         assertEquals(VelaNativeClient.FAST_INPUT_OP_POINTER_DELTA, p1.op)
-        assertEquals(VelaNativeClient.POINTER_DELTA_FLAG_CUMULATIVE, p1.flags)
-        assertEquals(1, p1.aux)
+        assertEquals(0, p1.flags)
+        assertEquals(42, p1.aux)
         assertEquals(10.5f, p1.f0, 0.0001f)
         assertEquals(-4.25f, p1.f1, 0.0001f)
-        assertEquals(10.5f, p1.f2, 0.0001f)
-        assertEquals(-4.25f, p1.f3, 0.0001f)
+        assertEquals(0f, p1.f2, 0.0001f)
+        assertEquals(0f, p1.f3, 0.0001f)
 
         val p2 = bridge.recordedFastPackets[1]
-        assertEquals(
-            VelaNativeClient.POINTER_DELTA_FLAG_RAW_RELATIVE or VelaNativeClient.POINTER_DELTA_FLAG_CUMULATIVE,
-            p2.flags
-        )
-        assertEquals(2, p2.aux)
-        assertEquals(20.5f, p2.f2, 0.0001f)
-        assertEquals(-2.25f, p2.f3, 0.0001f)
-
-        // Exceeding > 32768f emits 1 reliable non-cumulative 0x05 delta (no 0x02 flag, aux=0)
-        // and resets (cumDx, cumDy) to (0f, 0f) so the next delta starts fresh.
-        client.sendFastPointerDelta(32_760f, 0f, rawRelative = true)
-        val resetPkt = bridge.recordedFastPackets[2]
-        assertEquals(VelaNativeClient.POINTER_DELTA_FLAG_RAW_RELATIVE, resetPkt.flags)
-        assertEquals(0, resetPkt.aux)
-        assertEquals(32_760f, resetPkt.f0, 0.0001f)
-        assertEquals(0f, resetPkt.f2, 0.0001f)
-        assertEquals(0f, resetPkt.f3, 0.0001f)
-
-        // Next delta after reset resumes cumulative mode with seq=3 and fresh cum=(1.5, -2.5)
-        client.sendFastPointerDelta(1.5f, -2.5f, rawRelative = false)
-        val postReset = bridge.recordedFastPackets[3]
-        assertEquals(VelaNativeClient.POINTER_DELTA_FLAG_CUMULATIVE, postReset.flags)
-        assertEquals(3, postReset.aux)
-        assertEquals(1.5f, postReset.f2, 0.0001f)
-        assertEquals(-2.5f, postReset.f3, 0.0001f)
-
-        // Verify 16-bit sequence wraps 65535 -> 1 (never 0)
-        bridge.recordedFastPackets.clear()
-        for (i in 0 until 65_534) {
-            client.sendFastPointerDelta(0.01f, 0f, rawRelative = false)
-        }
-        assertTrue(bridge.recordedFastPackets.all { p ->
-            (p.flags and VelaNativeClient.POINTER_DELTA_FLAG_CUMULATIVE) == 0 || p.aux in 1..65535
-        })
-        val wrappedIdx = bridge.recordedFastPackets.indexOfFirst { it.aux == 65535 }
-        assertTrue("Sequence must reach 65535", wrappedIdx >= 0)
-        assertEquals(1, bridge.recordedFastPackets[wrappedIdx + 1].aux)
+        assertEquals(VelaNativeClient.POINTER_DELTA_FLAG_RAW_RELATIVE, p2.flags)
+        assertEquals(43, p2.aux)
+        assertEquals(10.0f, p2.f0, 0.0001f)
+        assertEquals(2.0f, p2.f1, 0.0001f)
 
         client.disconnect()
     }
@@ -928,7 +895,15 @@ class VelaNativeClientLockTest {
         bridge.mediaTelemetrySnapshot = snapshot
         val fetched = client.getMediaTelemetrySnapshot()
         assertNotNull(fetched)
-        assertTrue(client.sendClientMediaTelemetry(fetched!!))
+
+        // Defense-in-depth: MUST drop ClientMediaTelemetry when peerExtVersion < 3 (e.g. v0.8.6 ext_v2 peer)
+        client.peerExtVersion = 2
+        assertFalse(client.sendClientMediaTelemetry(fetched!!))
+        assertEquals(0, bridge.totalControlWrites.get())
+
+        client.peerExtVersion = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V3
+        assertTrue(client.sendClientMediaTelemetry(fetched))
+        assertEquals(1, bridge.totalControlWrites.get())
 
         val root = JSONObject(bridge.lastControlJson)
         val body = root.getJSONObject("ClientMediaTelemetry")

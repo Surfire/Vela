@@ -1162,27 +1162,20 @@ class GoldenControlVectorsTest {
         assertEquals(738, d1.encodedHeight)
         assertTrue(d1.isVirtual)
 
-        // 3. sendFastPointerDelta cumulative (0x02) + rawRelative (0x01) flag packing and independent seq
+        // 3. sendFastPointerDelta rawRelative flag packing (bit 0 = 0x01) & caller inputSeq preservation
         client.sendFastPointerDelta(dx = 12.5f, dy = -4.0f, inputSeq = 42, rawRelative = false)
         val autoDelta = bridge.lastFastInput!!
         assertEquals(VelaNativeClient.FAST_INPUT_OP_POINTER_DELTA, autoDelta.op)
-        assertEquals(VelaNativeClient.POINTER_DELTA_FLAG_CUMULATIVE, autoDelta.flags)
-        assertEquals(1, autoDelta.aux)
+        assertEquals(0, autoDelta.flags)
+        assertEquals(42, autoDelta.aux)
         assertEquals(12.5f, autoDelta.f0, 1e-5f)
         assertEquals(-4.0f, autoDelta.f1, 1e-5f)
-        assertEquals(12.5f, autoDelta.f2, 1e-5f)
-        assertEquals(-4.0f, autoDelta.f3, 1e-5f)
 
         client.sendFastPointerDelta(dx = 12.5f, dy = -4.0f, inputSeq = 43, rawRelative = true)
         val rawDelta = bridge.lastFastInput!!
         assertEquals(VelaNativeClient.FAST_INPUT_OP_POINTER_DELTA, rawDelta.op)
-        assertEquals(
-            VelaNativeClient.POINTER_DELTA_FLAG_RAW_RELATIVE or VelaNativeClient.POINTER_DELTA_FLAG_CUMULATIVE,
-            rawDelta.flags
-        )
-        assertEquals(2, rawDelta.aux)
-        assertEquals(25.0f, rawDelta.f2, 1e-5f)
-        assertEquals(-8.0f, rawDelta.f3, 1e-5f)
+        assertEquals(VelaNativeClient.POINTER_DELTA_FLAG_RAW_RELATIVE, rawDelta.flags)
+        assertEquals(43, rawDelta.aux)
 
         client.disconnect()
     }

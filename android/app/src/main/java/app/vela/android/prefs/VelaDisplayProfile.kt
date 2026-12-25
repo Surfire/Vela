@@ -117,9 +117,10 @@ object VelaDisplayProfile {
         val longContainer = maxOf(safeW, safeH).toDouble()
         val aspectRatio = longContainer / shortContainer
 
-        // NATIVE targets 16px-aligned 1:1 physical panel pixels across all form factors (e.g.
-        // 2800x1264 on vivo V2547A 2800x1260 phones) to eliminate double non-integer scaling.
-        // On tablets, STANDARD also targets exact 1:1 physical panel pixels (e.g. 2560x1600 @2x).
+        // NATIVE targets 2px even-aligned 1:1 physical panel pixels across all form factors (e.g.
+        // exact 2800x1260 on vivo V2547A and 2960x1848 on 13" tablets) so Windows MttVdd and macOS
+        // CGVirtualDisplay match 1:1 with zero fractional rescaling.
+        // On tablets, STANDARD also targets 16px-aligned 1:1 physical panel pixels (e.g. 2560x1600 @2x).
         val baseShortPx = if (preset == DisplayZoomPreset.NATIVE) {
             shortContainer.coerceIn(MIN_SHORT_PX.toDouble(), MAX_SHORT_PX.toDouble())
         } else if (formFactor == DeviceFormFactor.TABLET) {
@@ -150,8 +151,16 @@ object VelaDisplayProfile {
             longPx *= downScale
         }
 
-        val alignedShort = align16(shortPx, MIN_SHORT_PX, MAX_SHORT_PX)
-        val alignedLong = align16(longPx, MIN_LONG_PX, MAX_LONG_PX)
+        val alignedShort = if (preset == DisplayZoomPreset.NATIVE) {
+            alignEven(shortPx, MIN_SHORT_PX, MAX_SHORT_PX)
+        } else {
+            align16(shortPx, MIN_SHORT_PX, MAX_SHORT_PX)
+        }
+        val alignedLong = if (preset == DisplayZoomPreset.NATIVE) {
+            alignEven(longPx, MIN_LONG_PX, MAX_LONG_PX)
+        } else {
+            align16(longPx, MIN_LONG_PX, MAX_LONG_PX)
+        }
 
         val pixelWidth = if (isPortrait) alignedShort else alignedLong
         val pixelHeight = if (isPortrait) alignedLong else alignedShort
@@ -189,6 +198,11 @@ object VelaDisplayProfile {
         val aspectDelta = abs(newAspect - prevAspect) / prevAspect
 
         return widthDelta > threshold || heightDelta > threshold || aspectDelta > threshold
+    }
+
+    private fun alignEven(value: Double, min: Int, max: Int): Int {
+        val rounded = (value / 2.0).roundToInt() * 2
+        return rounded.coerceIn(min, max)
     }
 
     private fun align16(value: Double, min: Int, max: Int): Int {

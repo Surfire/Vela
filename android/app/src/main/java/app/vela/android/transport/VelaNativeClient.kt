@@ -184,9 +184,6 @@ class VelaNativeClient internal constructor(
     private var pendingDeltaY: Float = 0f
     private var pendingDeltaFlags: Int = 0
     private var pendingDeltaSeq: Int = 0
-    private var pointerDeltaSeq: Int = 0
-    private var pointerDeltaCumX: Float = 0f
-    private var pointerDeltaCumY: Float = 0f
 
     val isPermanentlyClosed: Boolean
         get() = permanentlyClosed.get()
@@ -555,6 +552,7 @@ class VelaNativeClient internal constructor(
      * built from the 12-element native snapshot.
      */
     fun sendClientMediaTelemetry(snapshot: LongArray): Boolean {
+        if (peerExtVersion < PROTOCOL_EXTENSION_VERSION_V3) return false
         val json = buildClientMediaTelemetryJson(snapshot) ?: return false
         return sendControlJson(json)
     }
@@ -600,55 +598,6 @@ class VelaNativeClient internal constructor(
         bridge.sendFastInput(h, op, flags, aux, f0, f1, f2, f3, f4)
     }
 
-    private fun emitPointerDeltaLocked(
-        dx: Float,
-        dy: Float,
-        baseFlags: Int
-    ): Boolean {
-        val nextCumX = pointerDeltaCumX + dx
-        val nextCumY = pointerDeltaCumY + dy
-        val exceedPrecisionWindow =
-            kotlin.math.abs(nextCumX) > POINTER_DELTA_CUM_RESET_THRESHOLD ||
-                kotlin.math.abs(nextCumY) > POINTER_DELTA_CUM_RESET_THRESHOLD
-        if (exceedPrecisionWindow) {
-            // Emit one reliable non-cumulative 0x05 delta frame to resynchronize host
-            // PointerDeltaCumTracker without f32 precision drift, then reset accumulator to (0, 0).
-            val sent = sendFastInput(
-                FAST_INPUT_OP_POINTER_DELTA,
-                baseFlags,
-                0,
-                dx,
-                dy,
-                0f,
-                0f,
-                0f
-            )
-            if (sent) {
-                pointerDeltaCumX = 0f
-                pointerDeltaCumY = 0f
-            }
-            return sent
-        }
-        val nextSeq = if (pointerDeltaSeq >= 65535 || pointerDeltaSeq <= 0) 1 else pointerDeltaSeq + 1
-        val flags = baseFlags or POINTER_DELTA_FLAG_CUMULATIVE
-        val sent = sendFastInput(
-            FAST_INPUT_OP_POINTER_DELTA,
-            flags,
-            nextSeq,
-            dx,
-            dy,
-            nextCumX,
-            nextCumY,
-            0f
-        )
-        if (sent) {
-            pointerDeltaSeq = nextSeq
-            pointerDeltaCumX = nextCumX
-            pointerDeltaCumY = nextCumY
-        }
-        return sent
-    }
-
     fun sendFastPointerMove(xNorm: Float, yNorm: Float, inputSeq: Int = 0) {
         if (!xNorm.isFinite() || !yNorm.isFinite()) return
         val seq = inputSeq and 0xFFFF
@@ -660,7 +609,17 @@ class VelaNativeClient internal constructor(
         if (closingCount.get() > 0 || handle == 0L) return
         synchronized(pendingPointerLock) {
             if (pendingDeltaActive) {
-                if (emitPointerDeltaLocked(pendingDeltaX, pendingDeltaY, pendingDeltaFlags)) {
+                if (sendFastInput(
+                        FAST_INPUT_OP_POINTER_DELTA,
+                        pendingDeltaFlags,
+                        pendingDeltaSeq,
+                        pendingDeltaX,
+                        pendingDeltaY,
+                        0f,
+                        0f,
+                        0f
+                    )
+                ) {
                     pendingDeltaActive = false
                     pendingDeltaX = 0f
                     pendingDeltaY = 0f
@@ -694,9 +653,17 @@ class VelaNativeClient internal constructor(
         rawRelative: Boolean = false
     ) {
         if (!dx.isFinite() || !dy.isFinite() || (dx == 0f && dy == 0f)) return
-        if (closingCount.get() > 0 || handle == 0L) return
-        val baseFlags = if (rawRelative) POINTER_DELTA_FLAG_RAW_RELATIVE else 0
+        val flags = if (rawRelative) POINTER_DELTA_FLAG_RAW_RELATIVE else 0
         val seq = inputSeq and 0xFFFF
+        // Rust `FastInputSender::enqueue` is the single source of truth for cumulative `(f2, f3)`
+        // stamping and `> 32768f` reliable `0x05` resets; Kotlin passes caller `inputSeq` untouched
+        // so `CursorUpdateHeader.input_echo_seq` stays synchronized with local cursor prediction.
+        if (!hasPendingPointerMotion) {
+            if (sendFastInput(FAST_INPUT_OP_POINTER_DELTA, flags, seq, dx, dy, 0f, 0f, 0f)) {
+                return
+            }
+        }
+        if (closingCount.get() > 0 || handle == 0L) return
         synchronized(pendingPointerLock) {
             if (pendingMoveActive) {
                 if (sendFastInput(
@@ -714,9 +681,18 @@ class VelaNativeClient internal constructor(
                     pendingMoveSeq = 0
                 }
             }
-            if (pendingDeltaActive && pendingDeltaFlags != baseFlags) {
+            if (pendingDeltaActive && pendingDeltaFlags != flags) {
                 if (!pendingMoveActive &&
-                    emitPointerDeltaLocked(pendingDeltaX, pendingDeltaY, pendingDeltaFlags)
+                    sendFastInput(
+                        FAST_INPUT_OP_POINTER_DELTA,
+                        pendingDeltaFlags,
+                        pendingDeltaSeq,
+                        pendingDeltaX,
+                        pendingDeltaY,
+                        0f,
+                        0f,
+                        0f
+                    )
                 ) {
                     pendingDeltaActive = false
                     pendingDeltaX = 0f
@@ -725,12 +701,12 @@ class VelaNativeClient internal constructor(
                     pendingDeltaSeq = 0
                 }
             }
-            val canMerge = pendingDeltaActive && pendingDeltaFlags == baseFlags
+            val canMerge = pendingDeltaActive && pendingDeltaFlags == flags
             val totalDx = if (canMerge) pendingDeltaX + dx else dx
             val totalDy = if (canMerge) pendingDeltaY + dy else dy
             val mergedSeq = if (seq != 0) seq else if (canMerge) pendingDeltaSeq else 0
             if (!pendingMoveActive && (!pendingDeltaActive || canMerge) &&
-                emitPointerDeltaLocked(totalDx, totalDy, baseFlags)
+                sendFastInput(FAST_INPUT_OP_POINTER_DELTA, flags, mergedSeq, totalDx, totalDy, 0f, 0f, 0f)
             ) {
                 pendingDeltaActive = false
                 pendingDeltaX = 0f
@@ -743,7 +719,7 @@ class VelaNativeClient internal constructor(
                 pendingDeltaActive = true
                 pendingDeltaX = totalDx
                 pendingDeltaY = totalDy
-                pendingDeltaFlags = baseFlags
+                pendingDeltaFlags = flags
                 pendingDeltaSeq = mergedSeq
                 hasPendingPointerMotion = true
             }
@@ -775,7 +751,17 @@ class VelaNativeClient internal constructor(
                 pendingMoveSeq = 0
             }
             if (pendingDeltaActive) {
-                if (!emitPointerDeltaLocked(pendingDeltaX, pendingDeltaY, pendingDeltaFlags)) {
+                if (!sendFastInput(
+                        FAST_INPUT_OP_POINTER_DELTA,
+                        pendingDeltaFlags,
+                        pendingDeltaSeq,
+                        pendingDeltaX,
+                        pendingDeltaY,
+                        0f,
+                        0f,
+                        0f
+                    )
+                ) {
                     hasPendingPointerMotion = true
                     return false
                 }
@@ -791,6 +777,7 @@ class VelaNativeClient internal constructor(
     }
 
     private fun clearPendingPointerMotion() {
+        if (!hasPendingPointerMotion) return
         synchronized(pendingPointerLock) {
             pendingMoveActive = false
             pendingMoveX = 0f
@@ -801,9 +788,6 @@ class VelaNativeClient internal constructor(
             pendingDeltaY = 0f
             pendingDeltaFlags = 0
             pendingDeltaSeq = 0
-            pointerDeltaSeq = 0
-            pointerDeltaCumX = 0f
-            pointerDeltaCumY = 0f
             hasPendingPointerMotion = false
         }
     }
@@ -1563,7 +1547,6 @@ class VelaNativeClient internal constructor(
 
         const val POINTER_DELTA_FLAG_RAW_RELATIVE = 0x01
         const val POINTER_DELTA_FLAG_CUMULATIVE = 0x02
-        const val POINTER_DELTA_CUM_RESET_THRESHOLD = 32_768f
 
         const val PROTOCOL_EXTENSION_VERSION_V3 = 3
         const val MEDIA_TELEMETRY_SNAPSHOT_LEN = 12
