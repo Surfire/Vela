@@ -33,6 +33,9 @@ internal interface AudioPcmSink {
     fun writePcm(pcmBytes: ByteArray, size: Int): Boolean
     fun supportsNativeOpus(): Boolean = false
     fun writeOpus(opusBytes: ByteArray?): Boolean = false
+    fun currentNativeHandle(): Long = 0L
+    fun getNativeTelemetry(): LongArray? = null
+    fun setNativeHandleChangedListener(listener: ((Long) -> Unit)?) {}
     fun setPlaybackSpeed(rate: Float) {}
     fun drainAndStop() {}
     fun pauseAndFlush()
@@ -406,12 +409,26 @@ internal class AudioJitterBuffer(
     private var pendingRestartSeq: Int = 0
     private var pendingRestartPtsUs: Long = 0L
     private var ewmaJitterMs: Float = 0f
+    private var passThroughMode: Boolean = false
 
     var targetDelayMs: Int = DEFAULT_TARGET_DELAY_MS.coerceIn(minTargetDelayMs, maxTargetDelayMs)
         private set
 
+    val isPassThroughMode: Boolean
+        get() = passThroughMode
+
     val size: Int
         get() = packets.size
+
+    fun setPassThroughMode(enabled: Boolean) {
+        if (passThroughMode == enabled) return
+        passThroughMode = enabled
+        targetDelayMs = if (enabled) {
+            0
+        } else {
+            DEFAULT_TARGET_DELAY_MS.coerceIn(minTargetDelayMs, maxTargetDelayMs)
+        }
+    }
 
     fun reset() {
         packets.clear()
@@ -432,7 +449,11 @@ internal class AudioJitterBuffer(
         pendingRestartSeq = 0
         pendingRestartPtsUs = 0L
         ewmaJitterMs = 0f
-        targetDelayMs = DEFAULT_TARGET_DELAY_MS.coerceIn(minTargetDelayMs, maxTargetDelayMs)
+        targetDelayMs = if (passThroughMode) {
+            0
+        } else {
+            DEFAULT_TARGET_DELAY_MS.coerceIn(minTargetDelayMs, maxTargetDelayMs)
+        }
     }
 
     fun offer(packet: AudioPacket, nowMs: Long) {
@@ -552,7 +573,7 @@ internal class AudioJitterBuffer(
         if (!primed) {
             val bufferedMs = bufferedDurationMs()
             val waitedMs = (nowMs - firstBufferedAtMs).coerceAtLeast(0L)
-            if (!forceDrain && bufferedMs < targetDelayMs && waitedMs < targetDelayMs) {
+            if (!forceDrain && !passThroughMode && bufferedMs < targetDelayMs && waitedMs < targetDelayMs) {
                 return AudioPlayoutStep.Wait((targetDelayMs - waitedMs).coerceIn(1L, maxTargetDelayMs.toLong()))
             }
             primed = true
@@ -598,8 +619,12 @@ internal class AudioJitterBuffer(
             gapStartedAtMs = nowMs
         }
         val gapWaitMs = (nowMs - gapStartedAtMs).coerceAtLeast(0L)
-        val allowWaitMs = targetDelayMs.coerceIn(minTargetDelayMs, maxTargetDelayMs).toLong()
-        if (bufferedMs < targetDelayMs * 2 && gapWaitMs < allowWaitMs) {
+        val allowWaitMs = if (passThroughMode) {
+            0L
+        } else {
+            targetDelayMs.coerceIn(minTargetDelayMs, maxTargetDelayMs).toLong()
+        }
+        if (!passThroughMode && bufferedMs < targetDelayMs * 2 && gapWaitMs < allowWaitMs) {
             return AudioPlayoutStep.Wait((allowWaitMs - gapWaitMs).coerceIn(1L, allowWaitMs))
         }
 
@@ -657,9 +682,14 @@ internal class AudioJitterBuffer(
             val actualDeltaMs = (nowMs - lastArrivalMs).coerceAtLeast(0L).toFloat()
             val transitVariationMs = abs(actualDeltaMs - expectedDeltaMs).coerceAtMost(80f)
             ewmaJitterMs += (transitVariationMs - ewmaJitterMs) / 16f
-            // Target depth = baseline 15ms + 2 * jitter, strictly clamped into [15ms, 25ms].
-            targetDelayMs = (minTargetDelayMs + (ewmaJitterMs * 2f).roundToInt())
-                .coerceIn(minTargetDelayMs, maxTargetDelayMs)
+            // Target depth = baseline 12ms + 2 * jitter, strictly clamped into [12ms, 35ms]
+            // (or 0ms in pass-through mode when AAudio's native SPSC ring absorbs jitter).
+            targetDelayMs = if (passThroughMode) {
+                0
+            } else {
+                (minTargetDelayMs + (ewmaJitterMs * 2f).roundToInt())
+                    .coerceIn(minTargetDelayMs, maxTargetDelayMs)
+            }
         }
         lastArrivalMs = nowMs
         lastPtsUs = packet.ptsUs
@@ -836,6 +866,28 @@ class VelaAudioPlayer internal constructor(
     fun isMuted(): Boolean = muted.get()
 
     fun getPlaybackSpeed(): Float = playbackSpeed
+
+    fun isLiveSpeechActive(): Boolean = isLiveSpeechFormat(activeSampleRate, activeChannels)
+
+    /** Returns the active native AAudio handle when eligible for direct Rust binding, or `0L`. */
+    fun currentDirectAaudioHandle(): Long {
+        if (released.get() || muted.get()) return 0L
+        if (abs(playbackSpeed - DEFAULT_PLAYBACK_SPEED) > 0.01f) return 0L
+        if (isLiveSpeechActive()) return 0L
+        return pcmSink.currentNativeHandle()
+    }
+
+    /** Registers a callback fired whenever the underlying native AAudio handle opens, reopens, or closes. */
+    fun setDirectAaudioHandleListener(listener: ((Long) -> Unit)?) {
+        pcmSink.setNativeHandleChangedListener(listener)
+    }
+
+    /** Returns live 6-element AAudio telemetry array when native AAudio is active, or `null`. */
+    fun getNativeAudioTelemetry(): LongArray? = pcmSink.getNativeTelemetry()
+
+    internal fun isJitterBufferPassThrough(): Boolean = bufferLock.withLock {
+        jitterBuffer.isPassThroughMode
+    }
 
     /**
      * Adjusts pitch-preserving speech playback rate (`0.85x..1.5x`) off the UI thread.
@@ -1284,12 +1336,20 @@ class VelaAudioPlayer internal constructor(
         return ok
     }
 
+    private fun syncJitterPassThroughModeLocked(codec: Int) {
+        val enablePassThrough = codec == CODEC_OPUS && useNativeOpusFastPath()
+        bufferLock.withLock {
+            jitterBuffer.setPassThroughMode(enablePassThrough)
+        }
+    }
+
     private fun ensurePipelineLocked(codec: Int, sampleRate: Int, channels: Int): Boolean {
         val formatChanged = activeCodec != codec ||
             activeSampleRate != sampleRate ||
             activeChannels != channels
 
         if (!formatChanged && activeSampleRate > 0) {
+            syncJitterPassThroughModeLocked(codec)
             if (codec == CODEC_PCM16 || useNativeOpusFastPath() || opusDecoder != null) {
                 return true
             }
@@ -1314,6 +1374,7 @@ class VelaAudioPlayer internal constructor(
             activeCodec = codec
             activeSampleRate = sampleRate
             activeChannels = channels
+            syncJitterPassThroughModeLocked(codec)
             true
         } catch (_: Throwable) {
             releaseHardwareLocked()
@@ -1418,6 +1479,9 @@ class VelaAudioPlayer internal constructor(
         activeCodec = 0
         activeSampleRate = 0
         activeChannels = 0
+        bufferLock.withLock {
+            jitterBuffer.setPassThroughMode(false)
+        }
         appliedPlaybackSpeed = DEFAULT_PLAYBACK_SPEED
         lastSpeechWriteAtMs = -1L
         speechIdleStopped = false

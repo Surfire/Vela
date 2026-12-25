@@ -222,4 +222,48 @@ class VelaDisplayProfileTest {
         assertEquals(DisplayZoomPreset.STANDARD, DisplayZoomPreset.fromKey(null))
         assertEquals(DisplayZoomPreset.STANDARD, DisplayZoomPreset.fromKey("unknown"))
     }
+
+    @Test
+    fun phoneNativeProfileMatches1To1PhysicalDimensionsAndEffectivePresetPolicy() {
+        // vivo V2547A 2800x1260 @ 3.0x
+        val landNative = VelaDisplayProfile.computeTargetVirtualDisplay(2800, 1260, 3.0f, DisplayZoomPreset.NATIVE)
+        assertEquals(DeviceFormFactor.PHONE, landNative.formFactor)
+        assertFalse(landNative.isPortrait)
+        assertEquals(2800, landNative.pixelWidth)
+        assertEquals(1264, landNative.pixelHeight)
+        assertSpecInvariants(2800, 1260, landNative)
+
+        val portNative = VelaDisplayProfile.computeTargetVirtualDisplay(1260, 2800, 3.0f, DisplayZoomPreset.NATIVE)
+        assertEquals(DeviceFormFactor.PHONE, portNative.formFactor)
+        assertTrue(portNative.isPortrait)
+        assertEquals(1264, portNative.pixelWidth)
+        assertEquals(2800, portNative.pixelHeight)
+        assertSpecInvariants(1260, 2800, portNative)
+
+        // STANDARD portrait phone stays STANDARD for readable desktop use
+        assertEquals(
+            DisplayZoomPreset.STANDARD,
+            VelaDisplayProfile.resolveEffectivePreset(DisplayZoomPreset.STANDARD, 1260, 2800, 3.0f, gameModeActive = false)
+        )
+        // STANDARD landscape phone upgrades to NATIVE 1:1
+        assertEquals(
+            DisplayZoomPreset.NATIVE,
+            VelaDisplayProfile.resolveEffectivePreset(DisplayZoomPreset.STANDARD, 2800, 1260, 3.0f, gameModeActive = false)
+        )
+        // Phone in game mode upgrades to NATIVE 1:1 even in portrait
+        assertEquals(
+            DisplayZoomPreset.NATIVE,
+            VelaDisplayProfile.resolveEffectivePreset(DisplayZoomPreset.STANDARD, 1260, 2800, 3.0f, gameModeActive = true)
+        )
+        // Explicit COMFORT in landscape (non-game) stays COMFORT
+        assertEquals(
+            DisplayZoomPreset.COMFORT,
+            VelaDisplayProfile.resolveEffectivePreset(DisplayZoomPreset.COMFORT, 2800, 1260, 3.0f, gameModeActive = false)
+        )
+        // Tablet stays on its chosen preset (STANDARD is already 1:1 on tablets)
+        assertEquals(
+            DisplayZoomPreset.STANDARD,
+            VelaDisplayProfile.resolveEffectivePreset(DisplayZoomPreset.STANDARD, 2560, 1600, 2.0f, gameModeActive = true)
+        )
+    }
 }

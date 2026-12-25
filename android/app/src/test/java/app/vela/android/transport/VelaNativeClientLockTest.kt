@@ -4,6 +4,7 @@ import android.view.Surface
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.ConcurrentHashMap
@@ -42,6 +43,26 @@ class VelaNativeClientLockTest {
         @Volatile
         var fastInputAccepts: Boolean = true
         val recordedFastInputs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val recordedFastPackets = java.util.Collections.synchronizedList(ArrayList<FastPacketRecord>())
+        @Volatile
+        var lastVideoUltraLowLatency: Boolean? = null
+        @Volatile
+        var lastBoundAaudioHandle: Long = -1L
+        @Volatile
+        var pendingInboundAudioBytes: Long = 0L
+        @Volatile
+        var mediaTelemetrySnapshot: LongArray? = null
+
+        data class FastPacketRecord(
+            val op: Int,
+            val flags: Int,
+            val aux: Int,
+            val f0: Float,
+            val f1: Float,
+            val f2: Float,
+            val f3: Float,
+            val f4: Float
+        )
 
         override fun connect(
             endpoints: Array<String>,
@@ -100,8 +121,33 @@ class VelaNativeClientLockTest {
             if (!checkLive(handle)) return false
             if (!fastInputAccepts) return false
             recordedFastInputs.add("op=$op,flags=$flags,aux=$aux,f0=$f0,f1=$f1")
+            recordedFastPackets.add(FastPacketRecord(op, flags, aux, f0, f1, f2, f3, f4))
             totalFastInputs.incrementAndGet()
             return true
+        }
+
+        override fun setVideoUltraLowLatency(handle: Long, enabled: Boolean): Boolean {
+            if (!checkLive(handle)) return false
+            lastVideoUltraLowLatency = enabled
+            return true
+        }
+
+        override fun bindDirectAaudioSink(clientHandle: Long, aaudioHandle: Long): Boolean {
+            if (!checkLive(clientHandle)) return false
+            lastBoundAaudioHandle = aaudioHandle
+            return true
+        }
+
+        override fun takeInboundAudioBytes(handle: Long): Long {
+            if (!checkLive(handle)) return 0L
+            val v = pendingInboundAudioBytes
+            pendingInboundAudioBytes = 0L
+            return v
+        }
+
+        override fun getMediaTelemetrySnapshot(handle: Long): LongArray? {
+            if (!checkLive(handle)) return null
+            return mediaTelemetrySnapshot
         }
 
         override fun rebindNetwork(handle: Long): Boolean = checkLive(handle)
@@ -713,14 +759,17 @@ class VelaNativeClientLockTest {
         assertEquals(0, bridge.totalFastInputs.get())
 
         // Once queue drains, next delta flushes coalesced total (3.5 + 6.5 + 2.0 = 12.0, -1.5 + 4.5 - 1.0 = 2.0)
-        // with latest inputSeq (12) and preserved POINTER_DELTA_FLAG_RAW_RELATIVE (0x01)!
+        // with independent non-zero seq (1) and POINTER_DELTA_FLAG_RAW_RELATIVE (0x01) | POINTER_DELTA_FLAG_CUMULATIVE (0x02)!
         bridge.fastInputAccepts = true
         client.sendFastPointerDelta(2.0f, -1.0f, inputSeq = 12, rawRelative = true)
         assertEquals(0, bridge.totalControlWrites.get())
         assertEquals(
-            listOf("op=2,flags=1,aux=12,f0=12.0,f1=2.0"),
+            listOf("op=2,flags=3,aux=1,f0=12.0,f1=2.0"),
             bridge.recordedFastInputs.toList()
         )
+        val firstDelta = bridge.recordedFastPackets.last()
+        assertEquals(12.0f, firstDelta.f2, 0.0001f)
+        assertEquals(2.0f, firstDelta.f3, 0.0001f)
 
         // Saturated absolute PointerMove replaces stale pending move in place without Stream-0 fallback,
         // and flushes cleanly right before a discrete sendPointerButton click!
@@ -741,5 +790,164 @@ class VelaNativeClientLockTest {
         client.disconnect()
         assertEquals(0, bridge.useAfterFreeViolations.get())
         assertEquals(0, bridge.liveCount())
+    }
+
+    @Test
+    fun pointerDeltaCumulativeFlagIndependentSeqWrapAndPrecisionReset() {
+        val bridge = FakeNativeBridge()
+        val client = VelaNativeClient(bridge)
+        assertTrue(client.connect(listOf("192.168.1.10:47890"), "", noopCallback))
+
+        // First delta sets CUMULATIVE (0x02) + seq=1 and accumulates (10.5, -4.25)
+        client.sendFastPointerDelta(10.5f, -4.25f, inputSeq = 0, rawRelative = false)
+        // Second delta preserves RAW_RELATIVE (0x01) | CUMULATIVE (0x02), seq=2, cumulative (20.5, -2.25)
+        client.sendFastPointerDelta(10.0f, 2.0f, inputSeq = 0, rawRelative = true)
+        assertEquals(2, bridge.recordedFastPackets.size)
+        val p1 = bridge.recordedFastPackets[0]
+        assertEquals(VelaNativeClient.FAST_INPUT_OP_POINTER_DELTA, p1.op)
+        assertEquals(VelaNativeClient.POINTER_DELTA_FLAG_CUMULATIVE, p1.flags)
+        assertEquals(1, p1.aux)
+        assertEquals(10.5f, p1.f0, 0.0001f)
+        assertEquals(-4.25f, p1.f1, 0.0001f)
+        assertEquals(10.5f, p1.f2, 0.0001f)
+        assertEquals(-4.25f, p1.f3, 0.0001f)
+
+        val p2 = bridge.recordedFastPackets[1]
+        assertEquals(
+            VelaNativeClient.POINTER_DELTA_FLAG_RAW_RELATIVE or VelaNativeClient.POINTER_DELTA_FLAG_CUMULATIVE,
+            p2.flags
+        )
+        assertEquals(2, p2.aux)
+        assertEquals(20.5f, p2.f2, 0.0001f)
+        assertEquals(-2.25f, p2.f3, 0.0001f)
+
+        // Exceeding > 32768f emits 1 reliable non-cumulative 0x05 delta (no 0x02 flag, aux=0)
+        // and resets (cumDx, cumDy) to (0f, 0f) so the next delta starts fresh.
+        client.sendFastPointerDelta(32_760f, 0f, rawRelative = true)
+        val resetPkt = bridge.recordedFastPackets[2]
+        assertEquals(VelaNativeClient.POINTER_DELTA_FLAG_RAW_RELATIVE, resetPkt.flags)
+        assertEquals(0, resetPkt.aux)
+        assertEquals(32_760f, resetPkt.f0, 0.0001f)
+        assertEquals(0f, resetPkt.f2, 0.0001f)
+        assertEquals(0f, resetPkt.f3, 0.0001f)
+
+        // Next delta after reset resumes cumulative mode with seq=3 and fresh cum=(1.5, -2.5)
+        client.sendFastPointerDelta(1.5f, -2.5f, rawRelative = false)
+        val postReset = bridge.recordedFastPackets[3]
+        assertEquals(VelaNativeClient.POINTER_DELTA_FLAG_CUMULATIVE, postReset.flags)
+        assertEquals(3, postReset.aux)
+        assertEquals(1.5f, postReset.f2, 0.0001f)
+        assertEquals(-2.5f, postReset.f3, 0.0001f)
+
+        // Verify 16-bit sequence wraps 65535 -> 1 (never 0)
+        bridge.recordedFastPackets.clear()
+        for (i in 0 until 65_534) {
+            client.sendFastPointerDelta(0.01f, 0f, rawRelative = false)
+        }
+        assertTrue(bridge.recordedFastPackets.all { p ->
+            (p.flags and VelaNativeClient.POINTER_DELTA_FLAG_CUMULATIVE) == 0 || p.aux in 1..65535
+        })
+        val wrappedIdx = bridge.recordedFastPackets.indexOfFirst { it.aux == 65535 }
+        assertTrue("Sequence must reach 65535", wrappedIdx >= 0)
+        assertEquals(1, bridge.recordedFastPackets[wrappedIdx + 1].aux)
+
+        client.disconnect()
+    }
+
+    @Test
+    fun fastInputOp6And7GatedOnExtV3WithPendingMotionFlushAndFull32BitModifiers() {
+        val bridge = FakeNativeBridge()
+        val client = VelaNativeClient(bridge)
+        assertTrue(client.connect(listOf("192.168.1.10:47890"), "", noopCallback))
+
+        // Peer ext_version = 2 -> PointerButton and Key MUST stay on Stream-0 JSON
+        client.peerExtVersion = 2
+        client.sendPointerButton(0.25f, 0.75f, "Right", down = true, useCurrentPos = true)
+        client.sendKey(0x24, 0x0002_0001, down = true)
+        assertEquals(0, bridge.recordedFastPackets.size)
+        assertEquals(2, bridge.totalControlWrites.get())
+
+        // Peer ext_version = 3 -> PointerButton (op=6) and Key (op=7) use fast input,
+        // flushing pending pointer motion first!
+        client.peerExtVersion = 3
+        bridge.fastInputAccepts = false
+        client.sendFastPointerMove(0.4f, 0.6f, inputSeq = 9)
+        bridge.fastInputAccepts = true
+        client.sendPointerButton(0.25f, 0.75f, "Right", down = true, useCurrentPos = true)
+        assertEquals(2, bridge.recordedFastPackets.size)
+        assertEquals(VelaNativeClient.FAST_INPUT_OP_POINTER_MOVE, bridge.recordedFastPackets[0].op)
+        val btn = bridge.recordedFastPackets[1]
+        assertEquals(VelaNativeClient.FAST_INPUT_OP_POINTER_BUTTON, btn.op)
+        assertEquals(
+            VelaNativeClient.FAST_INPUT_FLAG_DOWN or VelaNativeClient.FAST_INPUT_FLAG_USE_CURRENT_POS,
+            btn.flags
+        )
+        assertEquals(1, btn.aux) // Right = 1
+        assertEquals(0.25f, btn.f0, 0.0001f)
+        assertEquals(0.75f, btn.f1, 0.0001f)
+
+        // Key (op=7) flushes pending delta and preserves full unsigned 32-bit modifiers (0xDEAD_BEEF)
+        bridge.recordedFastPackets.clear()
+        bridge.fastInputAccepts = false
+        client.sendFastPointerDelta(3.0f, -2.0f)
+        bridge.fastInputAccepts = true
+        val fullMods = 0xDEAD_BEEF.toInt()
+        client.sendKey(0x24, fullMods, down = false)
+        assertEquals(2, bridge.recordedFastPackets.size)
+        assertEquals(VelaNativeClient.FAST_INPUT_OP_POINTER_DELTA, bridge.recordedFastPackets[0].op)
+        val key = bridge.recordedFastPackets[1]
+        assertEquals(VelaNativeClient.FAST_INPUT_OP_KEY, key.op)
+        assertEquals(0, key.flags)
+        assertEquals(0x24, key.aux)
+        assertEquals(0xBEEF.toFloat(), key.f0, 0.0001f)
+        assertEquals(0xDEAD.toFloat(), key.f1, 0.0001f)
+        assertEquals(2, bridge.totalControlWrites.get())
+
+        // Disconnect resets peerExtVersion back to 0
+        client.disconnect()
+        assertEquals(0, client.peerExtVersion)
+    }
+
+    @Test
+    fun clientMediaTelemetryFormattingAndNewNativeWrappersMatchRustContract() {
+        val bridge = FakeNativeBridge()
+        val client = VelaNativeClient(bridge)
+        assertTrue(client.connect(listOf("192.168.1.10:47890"), "", noopCallback))
+
+        assertTrue(client.setVideoUltraLowLatency(true))
+        assertEquals(true, bridge.lastVideoUltraLowLatency)
+
+        assertTrue(client.bindDirectAaudioSink(777L))
+        assertEquals(777L, bridge.lastBoundAaudioHandle)
+
+        bridge.pendingInboundAudioBytes = 4096L
+        assertEquals(4096L, client.takeInboundAudioBytes())
+        assertEquals(0L, client.takeInboundAudioBytes())
+
+        val snapshot = longArrayOf(1L, 1L, 2L, 15L, 3200L, 120L, 1L, 1L, 95L, 4L, 1024L, 3L)
+        bridge.mediaTelemetrySnapshot = snapshot
+        val fetched = client.getMediaTelemetrySnapshot()
+        assertNotNull(fetched)
+        assertTrue(client.sendClientMediaTelemetry(fetched!!))
+
+        val root = JSONObject(bridge.lastControlJson)
+        val body = root.getJSONObject("ClientMediaTelemetry")
+        assertTrue(body.getBoolean("ndk_decoder_active"))
+        assertTrue(body.getBoolean("ultra_low_latency_active"))
+        assertEquals(2, body.getInt("feeder_queue_depth"))
+        assertEquals(15, body.getInt("playout_delay_ms_x10"))
+        assertEquals(3200, body.getInt("decode_time_us_p95"))
+        assertEquals(120, body.getInt("rendered_fps"))
+        assertTrue(body.getBoolean("aaudio_direct_bound"))
+        assertTrue(body.getBoolean("aaudio_exclusive"))
+        assertEquals(95, body.getInt("aaudio_ring_ms_x10"))
+        assertEquals(4L, body.getLong("aaudio_underruns"))
+        assertEquals(1024L, body.getLong("pointer_delta_dgram_sent"))
+        assertEquals(3L, body.getLong("pointer_delta_stream_sent"))
+
+        // Short snapshot safely rejected
+        assertFalse(client.sendClientMediaTelemetry(longArrayOf(1L, 2L)))
+
+        client.disconnect()
     }
 }
