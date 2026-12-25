@@ -5,6 +5,28 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.6] - 2026-12-25
+
+> **Vela v0.8.6（build 52）：端到端超低延迟音频与 GTA 游戏模式（纯 Rust Opus 同步解码直通 AAudio、`12–35ms` 单点抖动缓冲与主动追帧、Windows 20ms 事件驱动 WASAPI 环回、手柄活动自动触发 0ms 播放节拍直通与 GCC 零丢包快速恢复 60fps）· macOS 远程锁屏解锁与黑屏幕帘彻底根治（修复 `SCStream 1003` 自动唤醒与虚拟屏回退、本地硬件键盘/触控板即刻解除 `screensharingd` 幕帘、移除 `universalAccessAuthWarn` 误判“UAC 安全输入模式”常驻、尊重 `-3817` 手动停止共享并完善唤醒切屏热刷新）**
+
+### 核心更新（简体中文）
+
+- **超低延迟音频管线与游戏模式（#121）**
+  - **音频端到端延迟大幅压缩**：`core/vela-ffi` 在 `AaudioPcmSink` 内置纯 Rust `rusty-opus` 同步解码（含原生 Opus PLC）并通过 `nativeAaudioWriteOpus` JNI 直通，消除 Android `MediaCodec` 异步 IPC 与双层环形缓冲叠加；AAudio 水位收紧至 `12ms / 45ms / 20ms`（HAL `burst × 2`）；桌面音频 `AudioJitterBuffer` 收紧至 `12–35ms` 单点控制并增加头部主动追帧（24kHz Live TTS 免受影响）。
+  - **Windows 20ms 事件驱动 WASAPI 音频**：`windows/src/audio.rs` 启用 `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` + `20ms` 缓冲与 `RestrictedLowDelay` Opus 编码（不支持事件驱动的设备平滑回退 20ms 轮询）。
+  - **游戏模式与传输层去堆积**：`core/vela-transport` 引入 `BoundedAudioRxQueue`（稳态 8 包 / 突发 12 包，满时丢旧保新）并加快零丢包 RTT 抖动后 `30 -> 60fps` 恢复；Android 检测到手柄输入自动开启 `ultraLowLatencyMode`（`AdaptivePlayoutPacer` 0ms 直通 + `BoundedVideoFrameQueue(maxFrames=2)`），常态播放节拍上限同步收紧至 `32/45ms`。
+- **macOS 远程锁屏解锁、`SCStream 1003` 与本地黑屏幕帘根治（#122, #123）**
+  - **修复休眠/代理屏解锁 `CoreGraphicsErrorDomain 1003`**：`wakeDisplayNatively()` 保持 `2.0s` 活跃断言并在解锁入口主动唤醒屏幕；`startCapture()` 与运行期自愈统一覆盖 `.transitioning` 过渡态，第 1 次（`0.25s`）唤醒重解析重试，第 2 次（`+0.50s`，总计 `0.75s < 1.5s` 看门狗）自动回退创建 `CGVirtualDisplay`。
+  - **根治回到 Mac 旁黑屏与切屏列表缺失**：检测到本地物理硬件 HID（`CGEventSource.secondsSinceLastEventType(.hidSystemState, ...) < 1.0s`）或再次锁屏/合盖时，自动释放暂停的 `screensharingd` Loopback RFB 幕帘、唤醒实体屏并刷新 `HostDisplaysUpdate`；`screensDidWake` / `didWake` 同步刷新屏幕列表。
+  - **消除「UAC 安全输入模式」常驻误报与尊重手动停止共享**：从 `securityPromptOwnerNames` 移除普通层（`layer=0`）`universalAccessAuthWarn` 弹窗，并排除 `SCStreamError.userStopped (-3817)` 不再自动重拉采集流。
+
+### Highlights (English)
+
+- **Ultra-Low-Latency Audio & Game Mode (#121)**: Added pure-Rust `rusty-opus` synchronous decode with native PLC directly inside `AaudioPcmSink` (`nativeAaudioWriteOpus` JNI fast-path), tightened AAudio watermarks (`12/45/20ms`, HAL `burst * 2`), tightened desktop `AudioJitterBuffer` to `12–35ms` with active head-trim catch-up, switched Windows WASAPI loopback to 20ms `EVENTCALLBACK` + `RestrictedLowDelay` Opus, added bounded drop-oldest `BoundedAudioRxQueue` + faster zero-loss RTT-spike `30 -> 60fps` GCC recovery, and wired automatic gamepad `ultraLowLatencyMode` (`0ms` playout bypass + `BoundedVideoFrameQueue(maxFrames=2)`).
+- **macOS Post-Unlock `SCStream 1003` Recovery & Local-HID Curtain Release (#122, #123)**: Held `IOPMAssertionDeclareUserActivity` for `2.0s` in `wakeDisplayNatively()`, unified `SCStream` start/runtime self-heal across `.transitioning` with automatic `0.75s` `CGVirtualDisplay` fallback on `CoreGraphicsErrorDomain 1003` / `-3815`, automatically released paused `screensharingd` keep-alive on local physical Mac HID or re-lock so physical displays never stay trapped black, excluded `universalAccessAuthWarn` from `.securePrompt` and `SCStreamError.userStopped (-3817)` from auto-restart, and refreshed `HostDisplaysUpdate` on display/system wake.
+
+---
+
 ## [0.8.5] - 2026-12-25
 
 > **Vela v0.8.5 正式版（build 51）：Vela Retina Engine 全面落地（局域网 Happy Eyeballs 150ms 宽限与 Bonjour 实时合并、实测 RTT 路径分级、MacBook 16:10 虚拟屏 200% Retina DPI 离散档位、WAN 首帧直入 Paced VelaRtc 消除 45Mbps 炸包与 GCC 静止 2Mbps 码率死锁、Windows 桌面端 SDR 250ms 4:4:4/高画质 JPEG 零停顿静止锐化与 macOS 单事务防闪清图）· Windows 20× 极速快照（GDI Halftone + WIC JPEG Q82）与 LocalSystem 零 UAC 静默自更新通道修复（RC 自动跟测 + `--trigger-update`）· 完整包含 v0.8.5-rc.1 锁屏/Win+L/UAC/物理屏拉取窗口修复**
