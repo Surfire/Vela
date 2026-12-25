@@ -3822,8 +3822,162 @@ fn reconcile_reliable_cursor_with_datagram(
     }
 }
 
+/// Steady-state bounded Host -> Client audio queue depth (`8 * 20ms = 160ms`).
+/// Whenever a stalled consumer lets queued packets age past `AUDIO_RX_STALE_DROP_AGE`, oldest
+/// stale packets are evicted so playback never accumulates >160ms of transport backlog.
+const MAX_AUDIO_RX_QUEUE_PACKETS: usize = 8;
+/// Short-burst headroom (`12` packets) for instantaneous loopback/QUIC bursts (`< 40ms` old)
+/// before hard-capping by dropping oldest packets (replacing the old 64-packet / 1.28s channel).
+const MAX_AUDIO_RX_BURST_PACKETS: usize = 12;
+const AUDIO_RX_STALE_DROP_AGE: Duration = Duration::from_millis(40);
+
+struct BoundedAudioRxInner {
+    queue: VecDeque<(Instant, AudioFrameHeader, Bytes)>,
+    closed: bool,
+    dropped_stale: u64,
+}
+
+struct BoundedAudioRxState {
+    inner: std::sync::Mutex<BoundedAudioRxInner>,
+    notify: Notify,
+    sender_count: AtomicUsize,
+    steady_capacity: usize,
+    burst_capacity: usize,
+}
+
+struct BoundedAudioRxSender {
+    state: Arc<BoundedAudioRxState>,
+}
+
+impl Clone for BoundedAudioRxSender {
+    fn clone(&self) -> Self {
+        self.state.sender_count.fetch_add(1, Ordering::Relaxed);
+        Self {
+            state: self.state.clone(),
+        }
+    }
+}
+
+impl Drop for BoundedAudioRxSender {
+    fn drop(&mut self) {
+        if self.state.sender_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            {
+                let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.closed = true;
+            }
+            self.state.notify.notify_waiters();
+        }
+    }
+}
+
+impl BoundedAudioRxSender {
+    /// Non-blocking freshness-preserving enqueue: evicts the oldest stale packet(s) whenever a
+    /// stalled consumer lets the queue reach `steady_capacity` (8 packets / 160ms) with aged
+    /// entries, and hard-caps even 0ms bursts at `burst_capacity` (12 packets).
+    fn push_fresh(&self, item: (AudioFrameHeader, Bytes)) {
+        self.push_fresh_at(item, Instant::now());
+    }
+
+    fn push_fresh_at(&self, item: (AudioFrameHeader, Bytes), now: Instant) {
+        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return;
+        }
+        while guard.queue.len() >= self.state.burst_capacity {
+            guard.queue.pop_front();
+            guard.dropped_stale = guard.dropped_stale.saturating_add(1);
+        }
+        while guard.queue.len() >= self.state.steady_capacity {
+            let oldest_stale = guard.queue.front().is_some_and(|(enqueued_at, _, _)| {
+                now.saturating_duration_since(*enqueued_at) >= AUDIO_RX_STALE_DROP_AGE
+            });
+            if !oldest_stale {
+                break;
+            }
+            guard.queue.pop_front();
+            guard.dropped_stale = guard.dropped_stale.saturating_add(1);
+        }
+        guard.queue.push_back((now, item.0, item.1));
+        drop(guard);
+        self.state.notify.notify_one();
+    }
+}
+
+struct BoundedAudioRxReceiver {
+    state: Arc<BoundedAudioRxState>,
+}
+
+impl BoundedAudioRxReceiver {
+    fn try_recv(
+        &self,
+    ) -> Result<(AudioFrameHeader, Bytes), tokio::sync::mpsc::error::TryRecvError> {
+        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, header, payload)) = guard.queue.pop_front() {
+            Ok((header, payload))
+        } else if guard.closed {
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        } else {
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        }
+    }
+
+    /// Cancel-safe async receive for `tokio::select!`.
+    async fn recv(&self) -> Option<(AudioFrameHeader, Bytes)> {
+        loop {
+            let notified = self.state.notify.notified();
+            tokio::pin!(notified);
+            // Register waiter before inspecting the queue so a concurrent push cannot be missed.
+            notified.as_mut().enable();
+            {
+                let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, header, payload)) = guard.queue.pop_front() {
+                    return Some((header, payload));
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn dropped_stale(&self) -> u64 {
+        self.state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_stale
+    }
+}
+
+fn bounded_audio_rx_channel(
+    steady_capacity: usize,
+    burst_capacity: usize,
+) -> (BoundedAudioRxSender, BoundedAudioRxReceiver) {
+    let steady = steady_capacity.max(1);
+    let burst = burst_capacity.max(steady);
+    let state = Arc::new(BoundedAudioRxState {
+        inner: std::sync::Mutex::new(BoundedAudioRxInner {
+            queue: VecDeque::with_capacity(burst),
+            closed: false,
+            dropped_stale: 0,
+        }),
+        notify: Notify::new(),
+        sender_count: AtomicUsize::new(1),
+        steady_capacity: steady,
+        burst_capacity: burst,
+    });
+    (
+        BoundedAudioRxSender {
+            state: state.clone(),
+        },
+        BoundedAudioRxReceiver { state },
+    )
+}
+
 struct MediaReceivers {
-    audio_rx: mpsc::Receiver<(AudioFrameHeader, Bytes)>,
+    audio_rx: BoundedAudioRxReceiver,
     video_rx: mpsc::Receiver<(VideoFrameHeader, Bytes)>,
     still_rx: mpsc::Receiver<(StillFrameHeader, Bytes)>,
     disposable_skip_rx: mpsc::Receiver<(u32, u32)>,
@@ -3955,7 +4109,8 @@ impl VelaSession {
         // Keep Stream 0 control (clicks, key events, Ping/Pong) strictly above video & file transfer
         // and just below real-time audio (`i32::MAX`).
         ctrl_send.set_priority(i32::MAX - 1);
-        let (audio_tx, audio_rx) = mpsc::channel(64);
+        let (audio_tx, audio_rx) =
+            bounded_audio_rx_channel(MAX_AUDIO_RX_QUEUE_PACKETS, MAX_AUDIO_RX_BURST_PACKETS);
         let (video_tx, video_rx) = mpsc::channel(64);
         let (still_tx, still_rx) = mpsc::channel(8);
         let (disposable_skip_tx, disposable_skip_rx) = mpsc::channel(64);
@@ -4117,7 +4272,7 @@ impl VelaSession {
                                 uni.stop(0);
                                 return;
                             };
-                            let _ = audio_tx.send((header, Bytes::from(body))).await;
+                            audio_tx.push_fresh((header, Bytes::from(body)));
                         }
                         UniStreamKind::FastInput => {
                             let Ok(_fast_permit) = fast_input_sem.try_acquire_owned() else {
@@ -13389,5 +13544,70 @@ mod tests {
         assert_eq!(late_settle.y_norm, 0.45);
         assert_eq!(late_settle.input_echo_seq, 50);
         assert!(pos_guard_expired.is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_audio_rx_queue_drops_oldest_stale_packets_beyond_8_packets() {
+        use vela_protocol::AudioCodec;
+
+        assert_eq!(MAX_AUDIO_RX_QUEUE_PACKETS, 8);
+        let (tx, rx) =
+            bounded_audio_rx_channel(MAX_AUDIO_RX_QUEUE_PACKETS, MAX_AUDIO_RX_BURST_PACKETS);
+        let t0 = Instant::now();
+
+        // Simulate a 400ms consumer stall while 20 real-time audio packets (20ms cadence) arrive.
+        for seq in 1..=20u32 {
+            let hdr = AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 20_000,
+                codec: AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+            };
+            tx.push_fresh_at(
+                (hdr, Bytes::from(vec![seq as u8; 4])),
+                t0 + Duration::from_millis(u64::from(seq) * 20),
+            );
+        }
+        assert_eq!(
+            rx.dropped_stale(),
+            12,
+            "12 oldest stale audio packets must be dropped to bound backlog to 8 packets (160ms)"
+        );
+
+        // Draining the queue yields strictly the 8 freshest packets (seq 13..=20) in FIFO order.
+        let mut received_seqs = Vec::new();
+        while let Ok((hdr, payload)) = rx.try_recv() {
+            assert_eq!(payload[0], hdr.seq as u8);
+            received_seqs.push(hdr.seq);
+        }
+        assert_eq!(received_seqs, (13..=20).collect::<Vec<u32>>());
+
+        // Async recv wakes immediately on new push and returns None cleanly once all senders drop.
+        let tx_clone = tx.clone();
+        let waiter = tokio::spawn(async move {
+            let first = rx.recv().await.map(|(h, _)| h.seq);
+            let closed = rx.recv().await;
+            (first, closed)
+        });
+        tokio::task::yield_now().await;
+        tx_clone.push_fresh((
+            AudioFrameHeader {
+                seq: 21,
+                pts_us: 420_000,
+                codec: AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            Bytes::from_static(b"fresh"),
+        ));
+        drop(tx_clone);
+        drop(tx);
+        let (first, closed) = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("recv must not hang")
+            .expect("task join");
+        assert_eq!(first, Some(21));
+        assert!(closed.is_none());
     }
 }
