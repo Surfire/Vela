@@ -20,16 +20,87 @@ const PCM16_RING_MASK: usize = PCM16_RING_CAPACITY - 1;
 const MAX_CHANNELS: usize = 2;
 /// Short linear ramp (~0.67ms @ 48kHz) applied on underrun/mute to avoid audible step clicks.
 const UNDERRUN_FADE_FRAMES: usize = 32;
-/// Short linear crossfade ramp (~0.67ms @ 48kHz) applied across `>120ms` burst-trim skips.
+/// Short linear crossfade ramp (~0.67ms @ 48kHz) applied across `>45ms` burst-trim skips.
 const TRIM_CROSSFADE_FRAMES: usize = 32;
 /// Bounded stack chunk size used by lock-free hardware callbacks (zero heap allocations).
 const CALLBACK_CHUNK_SAMPLES: usize = 512;
-/// Target AAudio pre-roll watermark (40ms) so hardware callbacks never chatter on normal Wi-Fi jitter.
-const AAUDIO_PREROLL_MS: usize = 40;
-/// Consumer-side latency ceiling (120ms): if a Wi-Fi stall dumps a burst of reliable QUIC packets
-/// into the ring, trim excess oldest frames smoothly back to 60ms so A/V lip-sync never stays lagged.
-const AAUDIO_MAX_LATENCY_MS: usize = 120;
-const AAUDIO_TRIM_TARGET_MS: usize = 60;
+/// Target AAudio pre-roll watermark (12ms) — keeps latency ultra-low without stacking on Kotlin's
+/// single-point jitter buffer.
+pub(crate) const AAUDIO_PREROLL_MS: usize = 12;
+/// Consumer-side latency ceiling (45ms): if a Wi-Fi stall dumps a burst of reliable QUIC packets
+/// into the ring, trim excess oldest frames smoothly back to 20ms so A/V lip-sync never stays lagged.
+pub(crate) const AAUDIO_MAX_LATENCY_MS: usize = 45;
+pub(crate) const AAUDIO_TRIM_TARGET_MS: usize = 20;
+/// Target AAudio HAL buffer size in hardware bursts (2 bursts = lowest stable double-buffered HAL).
+pub(crate) const AAUDIO_HAL_BUFFER_BURSTS: i32 = 2;
+
+/// Computes the target AAudio HAL buffer size in frames (`>= burst * 2`), returning `None` if the
+/// HAL reported a non-positive burst size.
+pub(crate) fn target_hal_buffer_frames(frames_per_burst: i32) -> Option<i32> {
+    if frames_per_burst <= 0 {
+        return None;
+    }
+    Some(frames_per_burst.saturating_mul(AAUDIO_HAL_BUFFER_BURSTS))
+}
+
+/// Producer-only persistent pure-Rust Opus decoder + reusable scratch buffers.
+/// Strictly confined behind `AaudioSharedState::producer_state` and NEVER touched by the real-time
+/// AAudio hardware callback thread.
+struct OpusProducerDecoder {
+    sample_rate: i32,
+    channels: usize,
+    decoder: rusty_opus::OpusDecoder,
+    f32_scratch: Vec<f32>,
+    i16_scratch: Vec<i16>,
+}
+
+impl OpusProducerDecoder {
+    fn new(sample_rate: i32, channels: usize) -> Result<Self, rusty_opus::Error> {
+        let decoder = rusty_opus::OpusDecoder::new(sample_rate, channels)?;
+        // RFC 6716 max packet duration is 120ms (5,760 frames @ 48kHz -> 11,520 stereo samples).
+        let max_samples = ((sample_rate as usize / 1000) * 120).saturating_mul(channels);
+        Ok(Self {
+            sample_rate,
+            channels,
+            decoder,
+            f32_scratch: vec![0.0f32; max_samples],
+            i16_scratch: vec![0i16; max_samples],
+        })
+    }
+
+    fn decode_into_i16(&mut self, opus_bytes: Option<&[u8]>) -> Result<&[i16], rusty_opus::Error> {
+        let (input, frame_size) = match opus_bytes {
+            Some(bytes) if !bytes.is_empty() => (bytes, (self.sample_rate as usize / 1000) * 120),
+            // Null or empty slice requests a 20ms Opus native PLC concealment frame.
+            _ => (&[][..], (self.sample_rate as usize) / 50),
+        };
+        let max_samples = frame_size.saturating_mul(self.channels);
+        let decoded_frames =
+            self.decoder
+                .decode(input, frame_size, &mut self.f32_scratch[..max_samples])?;
+        let sample_count = decoded_frames
+            .saturating_mul(self.channels)
+            .min(self.i16_scratch.len());
+        for (dst, &src) in self.i16_scratch[..sample_count]
+            .iter_mut()
+            .zip(&self.f32_scratch[..sample_count])
+        {
+            *dst = if src.is_finite() {
+                (src * 32_768.0)
+                    .round()
+                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+            } else {
+                0
+            };
+        }
+        Ok(&self.i16_scratch[..sample_count])
+    }
+}
+
+#[derive(Default)]
+struct ProducerState {
+    opus: Option<OpusProducerDecoder>,
+}
 
 /// Lock-free single-producer / single-consumer PCM16 ring buffer built purely on atomics
 /// (zero `unsafe` code; compiles to plain `ldrh`/`strh` on ARM64 with batch `Acquire`/`Release`).
@@ -132,8 +203,10 @@ impl Pcm16SpscRing {
 /// Shared state accessed concurrently by JNI producer calls and the real-time AAudio callback.
 pub(crate) struct AaudioSharedState {
     pub(crate) ring: Pcm16SpscRing,
-    /// Serializes JNI producer calls only; NEVER touched by the real-time AAudio callback thread.
-    pub(crate) producer_lock: Mutex<()>,
+    /// Serializes JNI producer calls & owns optional pure-Rust Opus decoder; NEVER touched by the
+    /// real-time AAudio callback thread.
+    producer_state: Mutex<ProducerState>,
+    pub(crate) sample_rate: usize,
     pub(crate) channels: usize,
     /// Pre-roll threshold in samples (`0` disables pre-roll for deterministic unit tests).
     pub(crate) preroll_samples: usize,
@@ -153,7 +226,7 @@ pub(crate) struct AaudioSharedState {
 impl AaudioSharedState {
     #[cfg(test)]
     pub(crate) fn new(channels: usize) -> Self {
-        Self::with_watermarks(channels, 0, 0, 0)
+        Self::with_watermarks(0, channels, 0, 0, 0)
     }
 
     pub(crate) fn with_preroll(channels: usize, sample_rate: usize) -> Self {
@@ -164,10 +237,11 @@ impl AaudioSharedState {
         let trim_target = ((sr * AAUDIO_TRIM_TARGET_MS) / 1000 * ch)
             .max(preroll)
             .min(max_lat);
-        Self::with_watermarks(ch, preroll, max_lat, trim_target)
+        Self::with_watermarks(sr, ch, preroll, max_lat, trim_target)
     }
 
     fn with_watermarks(
+        sample_rate: usize,
         channels: usize,
         preroll_samples: usize,
         max_latency_samples: usize,
@@ -179,7 +253,8 @@ impl AaudioSharedState {
         let aligned_trim = (trim_target_samples / ch) * ch;
         Self {
             ring: Pcm16SpscRing::new(),
-            producer_lock: Mutex::new(()),
+            producer_state: Mutex::new(ProducerState::default()),
+            sample_rate,
             channels: ch,
             preroll_samples: aligned_preroll,
             max_latency_samples: aligned_max,
@@ -200,10 +275,75 @@ impl AaudioSharedState {
         if self.disconnected.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
             return -1;
         }
-        let _guard = self.producer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .producer_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.disconnected.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
             return -1;
         }
+        let written = self.ring.push_aligned(pcm, self.channels);
+        if written == 0 && pcm.len() >= self.channels {
+            self.full_ring_drops.fetch_add(1, Ordering::Relaxed);
+        }
+        written.min(i32::MAX as usize) as i32
+    }
+
+    /// Producer-side zero-IPC pure-Rust Opus decode (or native 20ms PLC when `opus_bytes` is
+    /// `None` / empty) directly into the lock-free AAudio SPSC ring.
+    ///
+    /// Return codes:
+    /// - `> 0`: PCM16 samples (`frames * channels`) written into the ring.
+    /// - `0`: ring temporarily full (whole-frame drop; stream healthy).
+    /// - `-1`: AAudio stream disconnected or stopped.
+    /// - `-2`: unsupported/mismatched `sample_rate`/`channels` or Opus decode error (stream still
+    ///   alive so caller can fall back cleanly to `MediaCodec`).
+    pub(crate) fn write_opus(
+        &self,
+        opus_bytes: Option<&[u8]>,
+        sample_rate: i32,
+        channels: i32,
+    ) -> i32 {
+        if self.disconnected.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return -1;
+        }
+        if !matches!(sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000)
+            || !(1..=MAX_CHANNELS as i32).contains(&channels)
+        {
+            return -2;
+        }
+        let ch = channels as usize;
+        if ch != self.channels
+            || (self.sample_rate != 0 && sample_rate as usize != self.sample_rate)
+        {
+            return -2;
+        }
+
+        let mut producer = self
+            .producer_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.disconnected.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return -1;
+        }
+
+        let needs_init = producer
+            .opus
+            .as_ref()
+            .is_none_or(|dec| dec.sample_rate != sample_rate || dec.channels != ch);
+        if needs_init {
+            let Ok(dec) = OpusProducerDecoder::new(sample_rate, ch) else {
+                return -2;
+            };
+            producer.opus = Some(dec);
+        }
+
+        let Some(dec) = producer.opus.as_mut() else {
+            return -2;
+        };
+        let Ok(pcm) = dec.decode_into_i16(opus_bytes) else {
+            return -2;
+        };
         let written = self.ring.push_aligned(pcm, self.channels);
         if written == 0 && pcm.len() >= self.channels {
             self.full_ring_drops.fetch_add(1, Ordering::Relaxed);
@@ -765,15 +905,15 @@ mod imp {
                 return None;
             }
 
-            // Tune HAL buffer size to 3 hardware bursts (~6-12ms) to prevent HAL xruns while
-            // keeping our SPSC ring pre-roll as the primary jitter shock absorber.
+            // Tune HAL buffer size to 2 hardware bursts (~4-8ms) for minimum stable double-buffered
+            // HAL latency while keeping our SPSC ring pre-roll as the jitter shock absorber.
             if let (Some(get_burst), Some(set_buf)) = (
                 syms.stream_get_frames_per_burst,
                 syms.stream_set_buffer_size_in_frames,
             ) {
                 let burst = unsafe { get_burst(stream) };
-                if burst > 0 {
-                    let _ = unsafe { set_buf(stream, burst.saturating_mul(3)) };
+                if let Some(target_frames) = super::target_hal_buffer_frames(burst) {
+                    let _ = unsafe { set_buf(stream, target_frames) };
                 }
             }
 
@@ -794,6 +934,15 @@ mod imp {
 
         pub(crate) fn write_pcm16(&self, pcm: &[i16]) -> i32 {
             self.shared.write_pcm16(pcm)
+        }
+
+        pub(crate) fn write_opus(
+            &self,
+            opus_bytes: Option<&[u8]>,
+            sample_rate: i32,
+            channels: i32,
+        ) -> i32 {
+            self.shared.write_opus(opus_bytes, sample_rate, channels)
         }
 
         pub(crate) fn set_muted(&self, muted: bool) {
@@ -998,29 +1147,37 @@ mod tests {
     }
 
     #[test]
-    fn preroll_holds_silence_until_40ms_buffered_then_plays_smoothly() {
+    fn preroll_holds_silence_until_12ms_buffered_then_plays_smoothly() {
         let state = AaudioSharedState::with_preroll(2, 48_000);
-        // 40ms @ 48kHz stereo = 1920 frames = 3840 samples
-        assert_eq!(state.preroll_samples, 3840);
+        // Tightened watermarks @ 48kHz stereo:
+        // 12ms pre-roll = 576 frames = 1152 samples
+        // 45ms max latency = 2160 frames = 4320 samples
+        // 20ms trim target = 960 frames = 1920 samples
+        assert_eq!(state.preroll_samples, 1_152);
+        assert_eq!(state.max_latency_samples, 4_320);
+        assert_eq!(state.trim_target_samples, 1_920);
+        assert_eq!(super::target_hal_buffer_frames(192), Some(384));
+        assert_eq!(super::target_hal_buffer_frames(0), None);
+        assert_eq!(super::target_hal_buffer_frames(-1), None);
 
-        // Push only 20ms (1920 samples) -> callback must hold silence without counting an underrun
-        let chunk_20ms = vec![4_000i16; 1920];
-        assert_eq!(state.write_pcm16(&chunk_20ms), 1920);
+        // Push only 10ms (960 samples < 12ms) -> callback must hold silence without counting an underrun
+        let chunk_10ms = vec![4_000i16; 960];
+        assert_eq!(state.write_pcm16(&chunk_10ms), 960);
         let mut out = vec![99i16; 384];
         assert!(state.render_callback_buffer(&mut out));
         assert!(out.iter().all(|&s| s == 0));
         assert_eq!(state.underrun_callbacks.load(Ordering::Relaxed), 0);
-        assert_eq!(state.ring.available_read(), 1920);
+        assert_eq!(state.ring.available_read(), 960);
 
-        // Push second 20ms (reaches 40ms watermark) -> callback now primes and emits real PCM!
-        assert_eq!(state.write_pcm16(&chunk_20ms), 1920);
+        // Push second 10ms (20ms >= 12ms watermark) -> callback now primes and emits real PCM!
+        assert_eq!(state.write_pcm16(&chunk_10ms), 960);
         assert!(state.render_callback_buffer(&mut out));
         assert!(out.iter().all(|&s| s == 4_000));
         assert_eq!(state.underrun_callbacks.load(Ordering::Relaxed), 0);
 
-        // Push a 240ms burst (12 x 20ms packets) -> consumer trims excess >120ms back to ~60ms
+        // Push a 120ms burst (6 x 20ms packets) -> consumer trims excess >45ms back to ~20ms
         // while keeping exact stereo L/R phase alignment!
-        for _ in 0..12 {
+        for _ in 0..6 {
             let burst: Vec<i16> = (0..960).flat_map(|_| [1234i16, -5678i16]).collect();
             let _ = state.write_pcm16(&burst);
         }
@@ -1186,5 +1343,62 @@ mod tests {
         // Contrast: genuine stream disconnect still returns -1.
         state.mark_disconnected();
         assert_eq!(state.write_pcm16(&frame_20ms), -1);
+    }
+
+    #[test]
+    fn rusty_opus_encode_decode_aaudio_ring_roundtrip_and_plc() {
+        let state = AaudioSharedState::with_preroll(2, 48_000);
+        let mut encoder =
+            rusty_opus::OpusEncoder::new(48_000, 2, rusty_opus::Application::Audio).unwrap();
+        let mut opus_out = vec![0u8; 4_000];
+
+        // Generate 3 consecutive 20ms stereo 440Hz sine frames so Opus encoder/decoder warm up.
+        let mut decoded_peak = 0i32;
+        for frame_idx in 0..3usize {
+            let mut pcm_in = vec![0.0f32; 960 * 2];
+            for i in 0..960usize {
+                let t = ((frame_idx * 960 + i) as f32) / 48_000.0;
+                let s = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5;
+                pcm_in[i * 2] = s;
+                pcm_in[i * 2 + 1] = -s;
+            }
+            let encoded_len = encoder.encode(&pcm_in, 960, &mut opus_out).unwrap();
+            assert!(encoded_len > 0);
+            let written = state.write_opus(Some(&opus_out[..encoded_len]), 48_000, 2);
+            assert_eq!(
+                written, 1_920,
+                "20ms @ 48kHz stereo Opus decode must push 1920 PCM16 samples"
+            );
+
+            let mut rendered = vec![0i16; 1_920];
+            assert!(state.render_callback_buffer(&mut rendered));
+            for &s in &rendered {
+                decoded_peak = decoded_peak.max(i32::from(s).abs());
+            }
+        }
+        assert!(
+            decoded_peak > 4_000,
+            "decoded 440Hz sine must produce audible non-zero PCM in AAudio ring, peak={decoded_peak}"
+        );
+
+        // Null/empty Opus packet triggers 20ms native PLC concealment (1,920 samples) cleanly.
+        assert_eq!(state.write_opus(None, 48_000, 2), 1_920);
+        let mut plc_out = vec![0i16; 1_920];
+        assert!(state.render_callback_buffer(&mut plc_out));
+        assert!(
+            plc_out.iter().any(|&s| s != 0),
+            "Opus PLC after active sine must extrapolate non-zero concealment waveform"
+        );
+        assert_eq!(state.write_opus(Some(&[]), 48_000, 2), 1_920);
+        assert!(state.render_callback_buffer(&mut plc_out));
+
+        // Unsupported sample rate or mismatched stream channels return -2 (non-fatal MediaCodec fallback).
+        assert_eq!(state.write_opus(None, 44_100, 2), -2);
+        assert_eq!(state.write_opus(None, 48_000, 1), -2);
+        assert_eq!(state.write_opus(None, 24_000, 2), -2);
+
+        // Disconnected stream returns -1 (fatal stream error).
+        state.mark_disconnected();
+        assert_eq!(state.write_opus(None, 48_000, 2), -1);
     }
 }

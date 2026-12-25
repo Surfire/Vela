@@ -78,4 +78,61 @@ class BoundedVideoFrameQueueTest {
         }
         assertEquals((1L..8L).toList(), remainingPts)
     }
+
+    @Test
+    fun ultraLowLatencyModeEnforcesDepthTwoAndPreservesReferenceChainIntegrity() {
+        val queue = BoundedVideoFrameQueue(maxFrames = 8)
+        assertEquals(8, queue.effectiveMaxFrames)
+
+        queue.ultraLowLatencyMode = true
+        assertEquals(2, queue.effectiveMaxFrames)
+
+        // 1. Enqueue [K1, D2(disposable)] -> incoming reference P3 evicts stale disposable D2 cleanly!
+        assertEquals(
+            EnqueueResult.ENQUEUED,
+            queue.enqueue(PendingVideoFrame(ptsUs = 1L, isKeyframe = true, payload = byteArrayOf(1)))
+        )
+        assertEquals(
+            EnqueueResult.ENQUEUED,
+            queue.enqueue(PendingVideoFrame(ptsUs = 2L, isKeyframe = false, payload = byteArrayOf(2), isDisposable = true))
+        )
+        assertEquals(2, queue.size)
+
+        assertEquals(
+            EnqueueResult.ENQUEUED,
+            queue.enqueue(PendingVideoFrame(ptsUs = 3L, isKeyframe = false, payload = byteArrayOf(3), isDisposable = false))
+        )
+        assertEquals(2, queue.size)
+
+        // 2. Incoming disposable D4 when queue holds [K1, P3] (no disposables) is dropped without touching K1/P3!
+        assertEquals(
+            EnqueueResult.DROPPED_DISPOSABLE,
+            queue.enqueue(PendingVideoFrame(ptsUs = 4L, isKeyframe = false, payload = byteArrayOf(4), isDisposable = true))
+        )
+        assertEquals(2, queue.size)
+
+        // Verify [K1, P3] survived intact
+        assertEquals(1L, queue.pollFirst()!!.ptsUs)
+        assertEquals(3L, queue.pollFirst()!!.ptsUs)
+        assertTrue(queue.isEmpty())
+
+        // 3. Reference P-frame overflow at depth 2 MUST request keyframe (never silently drop reference P-frame!)
+        assertEquals(
+            EnqueueResult.ENQUEUED,
+            queue.enqueue(PendingVideoFrame(ptsUs = 10L, isKeyframe = true, payload = byteArrayOf(10)))
+        )
+        assertEquals(
+            EnqueueResult.ENQUEUED,
+            queue.enqueue(PendingVideoFrame(ptsUs = 11L, isKeyframe = false, payload = byteArrayOf(11)))
+        )
+        assertEquals(
+            EnqueueResult.OVERFLOW_NEEDS_KEYFRAME,
+            queue.enqueue(PendingVideoFrame(ptsUs = 12L, isKeyframe = false, payload = byteArrayOf(12)))
+        )
+        assertTrue(queue.isEmpty())
+
+        // 4. Disabling ultraLowLatencyMode restores full 8-frame burst capacity.
+        queue.ultraLowLatencyMode = false
+        assertEquals(8, queue.effectiveMaxFrames)
+    }
 }

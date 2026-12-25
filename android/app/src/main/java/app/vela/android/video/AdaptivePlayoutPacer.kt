@@ -11,11 +11,14 @@ package app.vela.android.video
 internal class AdaptivePlayoutPacer {
     companion object {
         const val JITTER_ACTIVATION_THRESHOLD_NS = 4_000_000L // 4ms
-        const val MAX_PLAYOUT_DELAY_NS = 65_000_000L          // 65ms
-        const val MAX_SCHEDULE_AHEAD_NS = 80_000_000L         // 80ms
+        const val MAX_PLAYOUT_DELAY_NS = 32_000_000L          // 32ms
+        const val MAX_SCHEDULE_AHEAD_NS = 45_000_000L         // 45ms
         const val IDLE_RESET_GAP_NS = 250_000_000L            // 250ms
         const val JITTER_DECAY = 0.96
     }
+
+    @Volatile
+    var ultraLowLatencyMode: Boolean = false
 
     private var hasLast = false
     private var lastArrivalNs = 0L
@@ -36,6 +39,9 @@ internal class AdaptivePlayoutPacer {
     }
 
     fun computeRenderTimestampNs(nowNs: Long, ptsUs: Long, targetFrameIntervalNs: Long): Long? {
+        if (ultraLowLatencyMode) {
+            return null
+        }
         val dtPtsNs = if (hasLast) (ptsUs - lastPtsUs) * 1_000L else 0L
         val dtArrivalNs = if (hasLast) nowNs - lastArrivalNs else 0L
         if (!hasLast || dtArrivalNs > IDLE_RESET_GAP_NS || dtPtsNs <= 0L || dtPtsNs > IDLE_RESET_GAP_NS) {
@@ -66,7 +72,7 @@ internal class AdaptivePlayoutPacer {
         var ptsTargetNs = anchorArrivalNs + ptsOffsetNs + playoutDelayNs
         if (ptsTargetNs < nowNs) {
             // Re-anchor cleanly when a late burst arrives past its prior target so drift never accumulates.
-            anchorArrivalNs = nowNs - ptsOffsetNs
+            anchorArrivalNs = nowNs - ptsOffsetNs - playoutDelayNs
             ptsTargetNs = nowNs
         }
         val minIntervalNs = (targetFrameIntervalNs * 85L) / 100L
