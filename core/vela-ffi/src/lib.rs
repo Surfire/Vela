@@ -73,6 +73,11 @@ pub(crate) fn is_coalescable_fast_input(pkt: &FastInputPacket) -> bool {
     }
 }
 
+/// Maximum absolute cumulative pointer delta before emitting a reliable non-cumulative `0x05`
+/// reset frame (`f2=0, f3=0`, `POINTER_DELTA_FLAG_CUMULATIVE` cleared) and zeroing the sender
+/// accumulator. Keeps `f32` cumulative coordinates in high-precision range (`<= 32_768.0`).
+const POINTER_DELTA_CUM_RESET_LIMIT: f64 = 32_768.0;
+
 struct FastInputQueueInner {
     queue: VecDeque<FastInputPacket>,
     overflow_pointer_delta: Option<FastInputPacket>,
@@ -82,7 +87,6 @@ struct FastInputQueueInner {
     pointer_delta_cum_x: f64,
     pointer_delta_cum_y: f64,
     pointer_delta_seq: u16,
-    last_pointer_delta_seq: Option<u16>,
 }
 
 struct FastInputQueueShared {
@@ -117,7 +121,6 @@ pub(crate) fn fast_input_channel(capacity: usize) -> (FastInputSender, FastInput
             pointer_delta_cum_x: 0.0,
             pointer_delta_cum_y: 0.0,
             pointer_delta_seq: 0,
-            last_pointer_delta_seq: None,
         }),
         notify: Notify::new(),
     });
@@ -131,7 +134,7 @@ pub(crate) fn fast_input_channel(capacity: usize) -> (FastInputSender, FastInput
 
 impl FastInputSender {
     fn next_pointer_delta_seq(inner: &mut FastInputQueueInner, caller_aux: u16) -> u16 {
-        let seq = if caller_aux != 0 && inner.last_pointer_delta_seq != Some(caller_aux) {
+        if caller_aux != 0 {
             inner.pointer_delta_seq = caller_aux;
             caller_aux
         } else {
@@ -141,9 +144,7 @@ impl FastInputSender {
             }
             inner.pointer_delta_seq = next;
             next
-        };
-        inner.last_pointer_delta_seq = Some(seq);
-        seq
+        }
     }
 
     fn coalesce_pointer_delta(dst: &mut FastInputPacket, incoming: &FastInputPacket) {
@@ -172,22 +173,45 @@ impl FastInputSender {
         if pkt.op == FastInputOp::PointerDelta as u8 {
             let dx = if pkt.f0.is_finite() { pkt.f0 } else { 0.0 };
             let dy = if pkt.f1.is_finite() { pkt.f1 } else { 0.0 };
-            inner.pointer_delta_cum_x += f64::from(dx);
-            inner.pointer_delta_cum_y += f64::from(dy);
+            let next_cum_x = inner.pointer_delta_cum_x + f64::from(dx);
+            let next_cum_y = inner.pointer_delta_cum_y + f64::from(dy);
+            let reset_cum = next_cum_x.abs() > POINTER_DELTA_CUM_RESET_LIMIT
+                || next_cum_y.abs() > POINTER_DELTA_CUM_RESET_LIMIT;
             let seq = Self::next_pointer_delta_seq(&mut inner, pkt.aux);
-            pkt.flags = (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
-                | POINTER_DELTA_FLAG_CUMULATIVE
-                | (pkt.flags & !(POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE));
             pkt.aux = seq;
             pkt.f0 = dx;
             pkt.f1 = dy;
-            pkt.f2 = inner.pointer_delta_cum_x as f32;
-            pkt.f3 = inner.pointer_delta_cum_y as f32;
+            if reset_cum {
+                inner.pointer_delta_cum_x = 0.0;
+                inner.pointer_delta_cum_y = 0.0;
+                pkt.flags &= !POINTER_DELTA_FLAG_CUMULATIVE;
+                pkt.f2 = 0.0;
+                pkt.f3 = 0.0;
+            } else {
+                inner.pointer_delta_cum_x = next_cum_x;
+                inner.pointer_delta_cum_y = next_cum_y;
+                pkt.flags |= POINTER_DELTA_FLAG_CUMULATIVE;
+                pkt.f2 = next_cum_x as f32;
+                pkt.f3 = next_cum_y as f32;
+            }
 
             // If an overflow PointerDelta is still pending, coalesce directly into it so
             // PointerDelta sequence numbers stay strictly monotonic.
             if let Some(ref mut pending) = inner.overflow_pointer_delta {
-                Self::coalesce_pointer_delta(pending, &pkt);
+                if (pending.flags & POINTER_DELTA_FLAG_CUMULATIVE) == 0 && !reset_cum {
+                    // Keep an already-pending non-cumulative reset boundary intact so the host
+                    // tracker always resets reliably on `0x05` without stale cumulative totals.
+                    pending.f0 += dx;
+                    pending.f1 += dy;
+                    pending.f2 = 0.0;
+                    pending.f3 = 0.0;
+                    pending.aux = pkt.aux;
+                    pending.flags = pkt.flags & !POINTER_DELTA_FLAG_CUMULATIVE;
+                    inner.pointer_delta_cum_x = 0.0;
+                    inner.pointer_delta_cum_y = 0.0;
+                } else {
+                    Self::coalesce_pointer_delta(pending, &pkt);
+                }
                 drop(inner);
                 self.shared.notify.notify_one();
                 return true;
@@ -199,6 +223,7 @@ impl FastInputSender {
                 q.op == FastInputOp::PointerDelta as u8
                     && (q.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
                         == (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
+                    && (reset_cum || (q.flags & POINTER_DELTA_FLAG_CUMULATIVE) != 0)
             }) {
                 Self::coalesce_pointer_delta(last_pd, &pkt);
             } else {
@@ -248,6 +273,8 @@ impl FastInputReceiver {
     pub(crate) async fn recv(&mut self) -> Option<FastInputPacket> {
         loop {
             let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pkt) = Self::pop_locked(&mut inner) {
@@ -716,6 +743,8 @@ impl HostAudioReceiver {
     pub(crate) async fn recv(&mut self) -> Option<(AudioFrameHeader, Bytes, bool)> {
         loop {
             let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(item) = inner.queue.pop_front() {
@@ -7423,6 +7452,127 @@ mod tests {
         assert!((sum_inc_y - expected_dy).abs() < 1e-3);
         assert!((sum_tracked_x - expected_dx).abs() < 1e-3);
         assert!((sum_tracked_y - expected_dy).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fast_input_pointer_delta_resets_above_32768_and_preserves_caller_aux() {
+        let (tx, mut rx) = fast_input_channel(64);
+        let make = |dx: f32, dy: f32, aux: u16, raw: bool| FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: if raw {
+                POINTER_DELTA_FLAG_RAW_RELATIVE
+            } else {
+                0
+            },
+            aux,
+            f0: dx,
+            f1: dy,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+
+        // 1. Caller-supplied non-zero aux is preserved (even across non-sequential jumps).
+        assert!(enqueue_fast_input(&tx, make(20_000.0, -500.0, 42, true)));
+        // 2. aux == 0 falls back to internal wrapping non-zero counter continuing from 42 -> 43.
+        assert!(enqueue_fast_input(&tx, make(12_000.0, 200.0, 0, true)));
+        // 3. Crossing > 32_768.0 emits a non-cumulative reset frame (0x02 cleared, f2=0, f3=0)
+        //    while still preserving caller's non-zero aux and RAW_RELATIVE flag.
+        assert!(enqueue_fast_input(&tx, make(1_000.0, 50.0, 100, true)));
+        // 4. Subsequent frame starts a fresh cumulative baseline from 0.0.
+        assert!(enqueue_fast_input(&tx, make(12.5, -7.25, 101, true)));
+        // 5. Negative Y crossing < -32_768.0 also triggers a non-cumulative reset.
+        assert!(enqueue_fast_input(&tx, make(0.0, -33_000.0, 102, false)));
+        // 6. Frame after Y reset restarts cumulative baseline cleanly at (3.5, 4.5).
+        assert!(enqueue_fast_input(&tx, make(3.5, 4.5, 103, false)));
+
+        let p1 = rx.try_recv().unwrap();
+        assert_eq!(
+            p1.flags,
+            POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE
+        );
+        assert_eq!(p1.aux, 42);
+        assert_eq!((p1.f2, p1.f3), (20_000.0, -500.0));
+
+        let p2 = rx.try_recv().unwrap();
+        assert_eq!(
+            p2.flags,
+            POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE
+        );
+        assert_eq!(p2.aux, 43);
+        assert_eq!((p2.f2, p2.f3), (32_000.0, -300.0));
+
+        let p3 = rx.try_recv().unwrap();
+        assert_eq!(
+            p3.flags, POINTER_DELTA_FLAG_RAW_RELATIVE,
+            "> 32_768.0 reset MUST clear POINTER_DELTA_FLAG_CUMULATIVE so transport uses reliable 0x05"
+        );
+        assert_eq!(p3.aux, 100);
+        assert_eq!((p3.f0, p3.f1), (1_000.0, 50.0));
+        assert_eq!((p3.f2, p3.f3), (0.0, 0.0));
+
+        let p4 = rx.try_recv().unwrap();
+        assert_eq!(
+            p4.flags,
+            POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE
+        );
+        assert_eq!(p4.aux, 101);
+        assert_eq!((p4.f2, p4.f3), (12.5, -7.25));
+
+        let p5 = rx.try_recv().unwrap();
+        assert_eq!(p5.flags, 0);
+        assert_eq!(p5.aux, 102);
+        assert_eq!((p5.f0, p5.f1), (0.0, -33_000.0));
+        assert_eq!((p5.f2, p5.f3), (0.0, 0.0));
+
+        let p6 = rx.try_recv().unwrap();
+        assert_eq!(p6.flags, POINTER_DELTA_FLAG_CUMULATIVE);
+        assert_eq!(p6.aux, 103);
+        assert_eq!((p6.f2, p6.f3), (3.5, 4.5));
+
+        // Feed all 6 packets through host PointerDeltaCumTracker: zero jumps, exact total.
+        let mut tracker = vela_protocol::PointerDeltaCumTracker::new();
+        assert_eq!(tracker.resolve(&p1), Some((20_000.0, -500.0)));
+        assert_eq!(tracker.resolve(&p2), Some((12_000.0, 200.0)));
+        assert_eq!(tracker.resolve(&p3), Some((1_000.0, 50.0)));
+        assert_eq!(tracker.last_seq(), None);
+        assert_eq!(tracker.resolve(&p4), Some((12.5, -7.25)));
+        assert_eq!(tracker.resolve(&p5), Some((0.0, -33_000.0)));
+        assert_eq!(tracker.last_seq(), None);
+        assert_eq!(tracker.resolve(&p6), Some((3.5, 4.5)));
+    }
+
+    #[test]
+    fn host_audio_and_fast_input_receiver_wake_on_sender_close() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (audio_tx, mut audio_rx) = host_audio_channel(4);
+            let audio_task = tokio::spawn(async move { audio_rx.recv().await });
+            tokio::task::yield_now().await;
+            audio_tx.close_sender();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), audio_task)
+                    .await
+                    .expect("HostAudioReceiver::recv must not miss close_sender wakeup")
+                    .unwrap()
+                    .is_none()
+            );
+
+            let (input_tx, mut input_rx) = fast_input_channel(16);
+            let input_task = tokio::spawn(async move { input_rx.recv().await });
+            tokio::task::yield_now().await;
+            drop(input_tx);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), input_task)
+                    .await
+                    .expect("FastInputReceiver::recv must not miss Drop wakeup")
+                    .unwrap()
+                    .is_none()
+            );
+        });
     }
 
     #[test]

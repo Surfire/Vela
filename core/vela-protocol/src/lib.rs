@@ -4169,6 +4169,52 @@ mod tests {
     }
 
     #[test]
+    fn pointer_delta_cum_tracker_non_cumulative_reset_prevents_jump_on_next_cumulative() {
+        let mut tracker = PointerDeltaCumTracker::new();
+        let make_cum = |seq: u16, dx: f32, dy: f32, cx: f32, cy: f32| FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: POINTER_DELTA_FLAG_CUMULATIVE | POINTER_DELTA_FLAG_RAW_RELATIVE,
+            aux: seq,
+            f0: dx,
+            f1: dy,
+            f2: cx,
+            f3: cy,
+            f4: 0.0,
+        };
+
+        // Accumulate close to the 32_768.0 reset threshold.
+        assert_eq!(
+            tracker.resolve(&make_cum(10, 32_760.0, -100.0, 32_760.0, -100.0)),
+            Some((32_760.0, -100.0))
+        );
+        // Reliable 0x05 non-cumulative reset frame (0x02 absent, f2=0, f3=0, aux preserved).
+        let reset_pkt = FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: POINTER_DELTA_FLAG_RAW_RELATIVE,
+            aux: 11,
+            f0: 20.0,
+            f1: 5.0,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        assert_eq!(tracker.resolve(&reset_pkt), Some((20.0, 5.0)));
+        assert_eq!(tracker.last_seq(), None);
+
+        // Next cumulative packet restarts from 0.0 with zero negative jump.
+        assert_eq!(
+            tracker.resolve(&make_cum(12, 4.5, -2.5, 4.5, -2.5)),
+            Some((4.5, -2.5))
+        );
+        // Subsequent drop after reset recovers cleanly from the new baseline.
+        // Packet 13 (dx=3.0, dy=1.5 -> cum=(7.5, -1.0)) dropped; packet 14 arrives.
+        assert_eq!(
+            tracker.resolve(&make_cum(14, 2.5, 1.0, 10.0, 0.0)),
+            Some((5.5, 2.5))
+        );
+    }
+
+    #[test]
     fn pointer_delta_cum_tracker_diff_one_uses_exact_inc_without_f32_drift() {
         let mut tracker = PointerDeltaCumTracker::new();
         let make = |seq: u16, dx: f32, dy: f32, cx: f32, cy: f32| FastInputPacket {

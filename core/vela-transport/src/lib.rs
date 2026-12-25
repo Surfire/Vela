@@ -5461,6 +5461,14 @@ impl VelaSession {
     }
 
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), TransportError> {
+        // Defense-in-depth `ext_v3` gate: `v0.8.6` (`ext_version <= 2`) peers do not understand
+        // discriminant 66 (`ClientMediaTelemetry`) and drop Stream 0 with
+        // `UnknownControlDiscriminant(66)`. Drop silently when racing a reconnect to a legacy peer.
+        if matches!(msg, ControlMessage::ClientMediaTelemetry { .. })
+            && self.peer_ext_version() < PROTOCOL_EXTENSION_VERSION_V3
+        {
+            return Ok(());
+        }
         let encoded = encode_control(msg)?;
         let mut send = self.ctrl_send.lock().await;
         if let ControlMessage::UnlockSessionRequest { request_id, .. } = msg {
@@ -14115,7 +14123,36 @@ mod tests {
             ControlMessage::Input(key_pkt.decode_key().unwrap())
         );
 
-        // 2. Once host advertises ext_v3, PointerButton (6) and Key (7) deliver over persistent 0x05!
+        // Defense-in-depth: `ClientMediaTelemetry` (discriminant 66) MUST be silently dropped
+        // without error or wire emission while peer is v0.8.6 (`peer_ext_version == 2`).
+        let telemetry = ControlMessage::ClientMediaTelemetry {
+            ndk_decoder_active: true,
+            ultra_low_latency_active: true,
+            feeder_queue_depth: 1,
+            playout_delay_ms_x10: 12,
+            decode_time_us_p95: 2500,
+            rendered_fps: 120,
+            aaudio_direct_bound: true,
+            aaudio_exclusive: true,
+            aaudio_ring_ms_x10: 90,
+            aaudio_underruns: 0,
+            pointer_delta_dgram_sent: 64,
+            pointer_delta_stream_sent: 1,
+        };
+        client.send_control(&telemetry).await.unwrap();
+        let sentinel_ping = ControlMessage::Ping { ts_us: 42_424 };
+        client.send_control(&sentinel_ping).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), host.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            sentinel_ping,
+            "v2 peer must never receive ClientMediaTelemetry over Stream 0"
+        );
+
+        // 2. Once host advertises ext_v3, PointerButton (6), Key (7), and ClientMediaTelemetry
+        //    deliver cleanly!
         host.send_control(&ControlMessage::ProtocolExtensionCapabilities {
             version: PROTOCOL_EXTENSION_VERSION_V3,
             supports_desktop_state_v2: true,
@@ -14125,6 +14162,15 @@ mod tests {
         .unwrap();
         let _ = client.recv_control().await.unwrap();
         assert!(client.supports_fast_input_v3());
+        client.send_control(&telemetry).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), host.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            telemetry,
+            "v3 peer must receive ClientMediaTelemetry cleanly"
+        );
         client.send_fast_input(btn_pkt).await.unwrap();
         client.send_fast_input(key_pkt).await.unwrap();
         let rx_btn = tokio::time::timeout(Duration::from_secs(2), host.recv_fast_input())
