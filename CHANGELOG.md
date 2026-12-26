@@ -5,6 +5,30 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.7-rc.1] - 2026-12-26
+
+> **Vela v0.8.7-rc.1 候选版（build 53）：第一性原理全链路低延迟音频/控制与游戏画质重构（`ext_v3` 10ms `RestrictedLowDelay` Opus + `0x19` 冗余音频 Datagram、Android Rust 直喂 `AAUDIO_USAGE_GAME` 单层环、修复 Rust NDK 硬解 `0ms` 低延迟直出 Split-Brain 与天玑/三星/麒麟扩展键、根治 LAN `stream <-> rtc` 横跳与 Windows `15.625ms` 定时器截断、新增手机 `NATIVE` 原生 1:1 点对点超清档位与 Windows 4K 低带宽自动 GPU 下采样、新增免 ADB 12 项端侧媒体遥测回传）**
+
+### 核心更新（简体中文）
+
+- **游戏画质与高码率稳态重构（#126）**
+  - **终结局域网无故横跳与零丢包断崖掉码率**：`AdaptiveVideoRouter` 引入 `lan_proven` 锁态消除 `6–9ms` Wi-Fi 单包抖动误切 `VelaRtc`；`GccController` 新增 `max(600ms, 2×RTT)` 突发预热窗口保护零丢包起播与 `Overusing` 平滑退避，退出 `VelaRtc` 彻底清空滑窗且禁止静止低流量污染 `StreamPerFrame` 120s 上限与空闲 `ewma_rtt_ms` 膨胀。
+  - **解除 Windows Tailscale 令牌截断并升级编码画质**：Windows 新增会话级 RAII `timeBeginPeriod(1)` 消除 `15.625ms` 唤醒丢令牌；`FramePacer` 保留 `2×1080 B` 弱网下限并将上限放宽至 `16×1080 B`（`max_batch=16`）；Windows MFT 硬编提升 `QualityVsSpeed` 至 `58`、放宽 `>=10 Mbps` VBV 裕度至 `1.35×`、修正升/降码率更新顺序，并新增与 `EncodeResolutionLadder` 协同冷却的 4K 低带宽自动 GPU 下采样保护。
+  - **手机 `NATIVE` 原生 1:1 点对点显示档位**：Android 新增 2px 偶数对齐的 `DisplayZoomPreset.NATIVE`（如 `2800×1260` 精确对齐 Windows `MttVdd` 与 macOS `CGVirtualDisplay` 1:1 像素，横屏/游戏模式自动启用，竖屏保留清晰默认字号）。
+- **控制跟手度与输入零阻塞（#126）**
+  - **修复 Android NDK 硬解 `0ms` 直出 Split-Brain**：将超低延迟开关、交互活跃期感知（`FeederQueue=2` + `0ms` 立即送显）及联发科天玑/三星/麒麟低延迟扩展键直接下沉至 Rust `NdkVideoDecoder`。
+  - **零 HOL 相对鼠标与 `ext_v3` 点击/按键快车道**：在 Rust `FastInputSender` 单点维护累计 `0x02`（走 `0x15` Datagram）与 `>32768` 可靠 `0x05` 归零，修复 `diff==1` 长时 `f32` 准星漂移；`ext_v3` 下点击与按键走持久 `0x05` 专用流并与 `SessionInputState` 保持 IME 焦点、自动跟随、权限分级与锁屏回车防重 1:1 一致；macOS `.key` 迁入 `inputFastQueue`。
+- **端到端极速音频与免 ADB 遥测闭环（#126）**
+  - **双端统一 `rusty-opus` `RestrictedLowDelay` + `10ms` `0x19` 冗余 Datagram**：macOS 经 `vela-ffi` 直接以纯 Rust `rusty-opus` 替代滞留 20–26.5ms 首块的 `AudioToolbox`；Windows 全路径统一 Opus + `10ms` WASAPI 直出；双端改深度 `3` 丢旧发送环，对 `ext_v3` 对端启用 `0x19` 单包冗余音频 Datagram（旧版 `v0.8.6` 自动回退 `20ms` `0x03`）。
+  - **Android 前台槽位 Rust 直喂 `AAudio`**：切换 `AAUDIO_USAGE_GAME (14)` + 水位 `8/14/26ms` + 真正 `nativeFlush`，前台活跃非 TTS 槽位零 JNI 折返直通单层环，遇蓝牙/USB 断连（`-1`/`-2`）自动解绑回退重建。
+  - **`ext_v3` 端侧媒体遥测与日志降噪**：`ProtocolExtensionCapabilities` 升至 `v3`，每 5s 回传 12 项 `ClientMediaTelemetry`（NDK/AAudio/Datagram 实时指标）落盘主机日志；`iroh` 非 QUIC 杂散 UDP Initial AEAD 失败按 IP 聚合降为 `debug!`。
+
+### Highlights (English)
+
+- **First-Principles Low-Latency Audio, Control & Game Visual Quality (#126)**: Added `ext_v3` (`ProtocolExtensionCapabilities.version = 3`, 100% backward-compatible with `v0.8.6` `v2` peers) with 12-field `ClientMediaTelemetry`, `10ms` `RestrictedLowDelay` Opus + `0x19` redundant audio datagrams, `FastInputOp` `PointerButton`/`Key` on persistent `0x05`, `lan_proven` router latch & GCC burst warmup, Windows session-scoped `timeBeginPeriod(1)` + `16x1080` max pacer burst + `QualityVsSpeed=58` + 4K low-bitrate auto-downscale, Android Rust NDK `0ms` interactive playout + direct foreground `AAUDIO_USAGE_GAME` sink + even-aligned `NATIVE` 1:1 phone display profile, macOS pure-Rust Opus PCM capture & fast-queue keyboard routing, and per-IP `iroh` stray-UDP noise downgrade.
+
+---
+
 ## [0.8.6] - 2026-12-25
 
 > **Vela v0.8.6（build 52）：端到端超低延迟音频与 GTA 游戏模式（纯 Rust Opus 同步解码直通 AAudio、`12–35ms` 单点抖动缓冲与主动追帧、Windows 20ms 事件驱动 WASAPI 环回、手柄活动自动触发 0ms 播放节拍直通与 GCC 零丢包快速恢复 60fps）· macOS 远程锁屏解锁与黑屏幕帘彻底根治（修复 `SCStream 1003` 自动唤醒与虚拟屏回退、本地硬件键盘/触控板即刻解除 `screensharingd` 幕帘、移除 `universalAccessAuthWarn` 误判“UAC 安全输入模式”常驻、尊重 `-3817` 手动停止共享并完善唤醒切屏热刷新）**

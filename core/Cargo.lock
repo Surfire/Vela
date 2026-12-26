@@ -3510,7 +3510,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vela-cli"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3530,7 +3530,7 @@ dependencies = [
 
 [[package]]
 name = "vela-domain"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -3542,7 +3542,7 @@ dependencies = [
 
 [[package]]
 name = "vela-ffi"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "bytes",
  "jni 0.21.1",
@@ -3558,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "vela-protocol"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "bytes",
  "postcard",
@@ -3569,7 +3569,7 @@ dependencies = [
 
 [[package]]
 name = "vela-rfb"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "aes",
  "flate2",
@@ -3583,7 +3583,7 @@ dependencies = [
 
 [[package]]
 name = "vela-transport"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "bytes",
  "criterion",
