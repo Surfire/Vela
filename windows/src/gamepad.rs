@@ -7,7 +7,7 @@
 //! The live kernel bus backend (`VigemGamepadBackend`) is gated behind `#[cfg(windows)]`.
 
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -812,12 +812,145 @@ impl GamepadBackend for SimulatedGamepadBackend {
     }
 }
 
+/// Maximum queued ViGEmBus updates per burst on the dedicated OS worker thread.
+#[cfg_attr(not(windows), allow(dead_code))]
+const VIGEM_WORKER_QUEUE_CAP: usize = 64;
+
+/// Returns `true` if any analog stick or trigger returned to neutral `0` between `prev` and `next`,
+/// marking an edge that must never be dropped or overwritten during coalescing.
+#[inline]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn gamepad_analog_returned_to_zero(prev: &GamepadState, next: &GamepadState) -> bool {
+    (prev.lx != 0.0 && next.lx == 0.0)
+        || (prev.ly != 0.0 && next.ly == 0.0)
+        || (prev.rx != 0.0 && next.rx == 0.0)
+        || (prev.ry != 0.0 && next.ry == 0.0)
+        || (prev.lt != 0 && next.lt == 0)
+        || (prev.rt != 0 && next.rt == 0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct QueuedGamepadUpdate {
+    pub state: GamepadState,
+    pub edge: bool,
+}
+
+/// Bounded coalescing queue feeding the dedicated Windows ViGEmBus OS worker thread.
+///
+/// - Discrete button changes, neutral resets, and analog return-to-zero edges are ALWAYS preserved
+///   in exact FIFO order.
+/// - Consecutive steady-analog updates on the same slot (identical button bitmask, no return-to-zero)
+///   coalesce in-place to the latest sample so 5G packet bursts never stall or lag behind old stick
+///   positions while ViGEmBus `DeviceIoControl` / `GetOverlappedResult` completes off-Tokio.
+#[derive(Debug, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct GamepadWorkerQueue {
+    queue: VecDeque<QueuedGamepadUpdate>,
+    last_enqueued: [Option<GamepadState>; GAMEPAD_MAX_SLOTS as usize],
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl GamepadWorkerQueue {
+    pub(crate) fn enqueue(&mut self, state: GamepadState) {
+        if state.slot >= GAMEPAD_MAX_SLOTS {
+            return;
+        }
+        let idx = state.slot as usize;
+        let is_edge = match self.last_enqueued[idx] {
+            None => true,
+            Some(prev) => {
+                prev.buttons != state.buttons || gamepad_analog_returned_to_zero(&prev, &state)
+            }
+        };
+        self.last_enqueued[idx] = Some(state);
+
+        if !is_edge {
+            for queued in self.queue.iter_mut().rev() {
+                if queued.state.slot == state.slot {
+                    if !queued.edge && queued.state.buttons == state.buttons {
+                        queued.state = state;
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if self.queue.len() >= VIGEM_WORKER_QUEUE_CAP {
+            // Prefer evicting the oldest non-edge analog sample before ever touching a discrete edge.
+            if let Some(pos) = self.queue.iter().position(|item| !item.edge) {
+                self.queue.remove(pos);
+            } else {
+                self.queue.pop_front();
+            }
+        }
+        self.queue.push_back(QueuedGamepadUpdate {
+            state,
+            edge: is_edge,
+        });
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<GamepadState> {
+        self.queue.pop_front().map(|item| item.state)
+    }
+
+    pub(crate) fn clear_slot(&mut self, slot: u8) {
+        if slot >= GAMEPAD_MAX_SLOTS {
+            return;
+        }
+        self.queue.retain(|item| item.state.slot != slot);
+        self.last_enqueued[slot as usize] = None;
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.queue.clear();
+        self.last_enqueued = [None; GAMEPAD_MAX_SLOTS as usize];
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+/// Deduplicates quantized Xbox 360 / DualShock 4 wire reports per slot so identical sub-LSB float
+/// stick changes never issue redundant kernel `DeviceIoControl` (`GetOverlappedResult`) calls.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum QuantizedGamepadReport {
+    #[default]
+    None,
+    Xbox360(X360MappedReport),
+    DualShock4(Ds4MappedReport),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl QuantizedGamepadReport {
+    pub(crate) fn update_x360(&mut self, report: X360MappedReport) -> bool {
+        if *self == Self::Xbox360(report) {
+            return false;
+        }
+        *self = Self::Xbox360(report);
+        true
+    }
+
+    pub(crate) fn update_ds4(&mut self, report: Ds4MappedReport) -> bool {
+        if *self == Self::DualShock4(report) {
+            return false;
+        }
+        *self = Self::DualShock4(report);
+        true
+    }
+}
+
 #[cfg(windows)]
 pub use vigem_impl::VigemGamepadBackend;
 
 #[cfg(windows)]
 mod vigem_impl {
     use super::*;
+    use std::sync::Condvar;
     use std::thread::JoinHandle;
     use tracing::{debug, info, warn};
 
@@ -888,6 +1021,7 @@ mod vigem_impl {
             target: vigem_client::Xbox360Wired<Arc<vigem_client::Client>>,
             rumble_tx: Arc<Mutex<mpsc::Sender<GamepadRumbleEvent>>>,
             notify_thread: Option<JoinHandle<()>>,
+            last_report: QuantizedGamepadReport,
         },
         /// Note: `vigem-client v0.1.4` implements `DualShock4Wired::{new, plugin, wait_ready,
         /// update, unplug}` under `unstable_ds4` but does not yet expose DS4 rumble notification
@@ -895,6 +1029,7 @@ mod vigem_impl {
         /// Y, 8-way HAT, L2/R2 digital+analog, PS & Touchpad special buttons) are supported.
         DualShock4 {
             target: vigem_client::DualShock4Wired<Arc<vigem_client::Client>>,
+            last_report: QuantizedGamepadReport,
         },
     }
 
@@ -916,14 +1051,29 @@ mod vigem_impl {
 
         fn update_state(&mut self, state: &GamepadState) {
             match self {
-                Self::Xbox360 { target, .. } => {
-                    let report: vigem_client::XGamepad = to_x360_report(state).into();
+                Self::Xbox360 {
+                    target,
+                    last_report,
+                    ..
+                } => {
+                    let mapped = to_x360_report(state);
+                    if !last_report.update_x360(mapped) {
+                        return;
+                    }
+                    let report: vigem_client::XGamepad = mapped.into();
                     if let Err(err) = target.update(&report) {
                         debug!("ViGEmBus Xbox360 slot {} update failed: {err}", state.slot);
                     }
                 }
-                Self::DualShock4 { target } => {
-                    let report: vigem_client::DS4Report = to_ds4_report(state).into();
+                Self::DualShock4 {
+                    target,
+                    last_report,
+                } => {
+                    let mapped = to_ds4_report(state);
+                    if !last_report.update_ds4(mapped) {
+                        return;
+                    }
+                    let report: vigem_client::DS4Report = mapped.into();
                     if let Err(err) = target.update(&report) {
                         debug!(
                             "ViGEmBus DualShock4 slot {} update failed: {err}",
@@ -950,7 +1100,7 @@ mod vigem_impl {
                         let _ = handle.join();
                     }
                 }
-                Self::DualShock4 { mut target } => {
+                Self::DualShock4 { mut target, .. } => {
                     let _ = target.update(&vigem_client::DS4Report::default());
                     let _ = target.unplug();
                     drop(target);
@@ -965,16 +1115,78 @@ mod vigem_impl {
         slots: [Option<VigemTarget>; GAMEPAD_MAX_SLOTS as usize],
     }
 
-    /// Live Windows `ViGEmBus` virtual gamepad backend supporting up to 4 Xbox 360 / DualShock 4
-    /// slots with lazy bus attachment and zero-leak teardown.
     #[derive(Default)]
+    struct VigemMailboxInner {
+        queue: GamepadWorkerQueue,
+        shutdown: bool,
+    }
+
+    struct VigemMailbox {
+        inner: Mutex<VigemMailboxInner>,
+        notify: Condvar,
+    }
+
+    /// Live Windows `ViGEmBus` virtual gamepad backend supporting up to 4 Xbox 360 / DualShock 4
+    /// slots with lazy bus attachment, quantized report dedup, a dedicated non-Tokio OS worker
+    /// thread for blocking `GetOverlappedResult` IOCTLs, and zero-leak teardown.
     pub struct VigemGamepadBackend {
-        state: Mutex<VigemState>,
+        state: Arc<Mutex<VigemState>>,
+        mailbox: Arc<VigemMailbox>,
+        worker: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl Default for VigemGamepadBackend {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl VigemGamepadBackend {
         pub fn new() -> Self {
-            Self::default()
+            let state = Arc::new(Mutex::new(VigemState::default()));
+            let mailbox = Arc::new(VigemMailbox {
+                inner: Mutex::new(VigemMailboxInner::default()),
+                notify: Condvar::new(),
+            });
+            let worker_state = Arc::clone(&state);
+            let worker_mailbox = Arc::clone(&mailbox);
+            let handle = std::thread::Builder::new()
+                .name("vela-vigem-worker".to_string())
+                .spawn(move || {
+                    loop {
+                        let next_state = {
+                            let mut guard = worker_mailbox
+                                .inner
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(st) = guard.queue.pop_front() {
+                                    break Some(st);
+                                }
+                                if guard.shutdown {
+                                    break None;
+                                }
+                                guard = worker_mailbox
+                                    .notify
+                                    .wait(guard)
+                                    .unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let Some(st) = next_state else {
+                            break;
+                        };
+                        let mut guard = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(target) = guard.slots[st.slot as usize].as_mut() {
+                            target.update_state(&st);
+                        }
+                    }
+                })
+                .ok();
+            Self {
+                state,
+                mailbox,
+                worker: Mutex::new(handle),
+            }
         }
 
         fn ensure_client(&self) -> Result<Arc<vigem_client::Client>, vigem_client::Error> {
@@ -1112,6 +1324,7 @@ mod vigem_impl {
                         target,
                         rumble_tx: shared_tx,
                         notify_thread,
+                        last_report: QuantizedGamepadReport::None,
                     }
                 }
                 GamepadKind::DualShock4 => {
@@ -1130,7 +1343,10 @@ mod vigem_impl {
                             message: format!("无法挂载虚拟 DualShock 4 手柄: {err}"),
                         };
                     }
-                    VigemTarget::DualShock4 { target }
+                    VigemTarget::DualShock4 {
+                        target,
+                        last_report: QuantizedGamepadReport::None,
+                    }
                 }
             };
 
@@ -1159,6 +1375,10 @@ mod vigem_impl {
             if slot >= GAMEPAD_MAX_SLOTS {
                 return;
             }
+            {
+                let mut m = self.mailbox.inner.lock().unwrap_or_else(|e| e.into_inner());
+                m.queue.clear_slot(slot);
+            }
             let removed = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let removed = guard.slots[slot as usize].take();
@@ -1180,6 +1400,18 @@ mod vigem_impl {
             if state.slot >= GAMEPAD_MAX_SLOTS {
                 return;
             }
+            if self
+                .worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                let mut m = self.mailbox.inner.lock().unwrap_or_else(|e| e.into_inner());
+                m.queue.enqueue(*state);
+                drop(m);
+                self.mailbox.notify.notify_one();
+                return;
+            }
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(target) = guard.slots[state.slot as usize].as_mut() {
                 target.update_state(state);
@@ -1187,6 +1419,10 @@ mod vigem_impl {
         }
 
         fn disconnect_all(&self) {
+            {
+                let mut m = self.mailbox.inner.lock().unwrap_or_else(|e| e.into_inner());
+                m.queue.clear_all();
+            }
             let drained: Vec<VigemTarget> = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.client = None;
@@ -1200,6 +1436,15 @@ mod vigem_impl {
 
     impl Drop for VigemGamepadBackend {
         fn drop(&mut self) {
+            {
+                let mut m = self.mailbox.inner.lock().unwrap_or_else(|e| e.into_inner());
+                m.queue.clear_all();
+                m.shutdown = true;
+            }
+            self.mailbox.notify.notify_one();
+            if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = handle.join();
+            }
             self.disconnect_all();
         }
     }
@@ -1659,5 +1904,90 @@ mod tests {
             VIGEMBUS_INACTIVE_MESSAGE
         );
         assert_ne!(VIGEMBUS_MISSING_MESSAGE, VIGEMBUS_INACTIVE_MESSAGE);
+    }
+
+    #[test]
+    fn gamepad_worker_queue_coalesces_steady_analog_and_preserves_discrete_edges() {
+        let mut q = GamepadWorkerQueue::default();
+
+        // 1. First state (button press) is always an edge.
+        let s1 = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH,
+            lx: 0.2,
+            ..Default::default()
+        };
+        q.enqueue(s1);
+        // 2. 20 steady-analog drags with same buttons coalesce into 1 single latest analog item!
+        for i in 1..=20 {
+            q.enqueue(GamepadState {
+                slot: 0,
+                buttons: GAMEPAD_BTN_SOUTH,
+                lx: 0.2 + (i as f32) * 0.03,
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            q.len(),
+            2,
+            "20 steady drags must coalesce into 1 item after edge"
+        );
+
+        // 3. Return-to-zero on lx is preserved as a discrete edge (not coalesced away).
+        let zero_lx = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH,
+            lx: 0.0,
+            ..Default::default()
+        };
+        q.enqueue(zero_lx);
+
+        // 4. Button release is preserved as a discrete edge.
+        let rel = GamepadState {
+            slot: 0,
+            buttons: 0,
+            lx: 0.0,
+            ..Default::default()
+        };
+        q.enqueue(rel);
+
+        assert_eq!(q.pop_front(), Some(s1));
+        let coalesced_drag = q.pop_front().unwrap();
+        assert!((coalesced_drag.lx - 0.8).abs() < 1e-5);
+        assert_eq!(q.pop_front(), Some(zero_lx));
+        assert_eq!(q.pop_front(), Some(rel));
+        assert_eq!(q.pop_front(), None);
+    }
+
+    #[test]
+    fn quantized_gamepad_report_deduplicates_identical_sub_lsb_updates() {
+        let mut x360 = QuantizedGamepadReport::None;
+        let base = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH,
+            lx: 0.5,
+            ly: -0.25,
+            rt: 128,
+            ..Default::default()
+        };
+        let sub_lsb = GamepadState {
+            lx: 0.5 + 1e-6,
+            ..base
+        };
+        let distinct = GamepadState { lx: 0.51, ..base };
+        assert!(x360.update_x360(to_x360_report(&base)));
+        assert!(
+            !x360.update_x360(to_x360_report(&sub_lsb)),
+            "identical quantized Xbox360 report must be deduplicated"
+        );
+        assert!(x360.update_x360(to_x360_report(&distinct)));
+
+        let mut ds4 = QuantizedGamepadReport::None;
+        assert!(ds4.update_ds4(to_ds4_report(&base)));
+        assert!(
+            !ds4.update_ds4(to_ds4_report(&sub_lsb)),
+            "identical quantized DS4 report must be deduplicated"
+        );
+        assert!(ds4.update_ds4(to_ds4_report(&distinct)));
     }
 }

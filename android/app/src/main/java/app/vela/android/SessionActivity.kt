@@ -287,6 +287,12 @@ data class MacWindowItem(
  * horizontal edge-Back gestures are never hijacked on the canvas; localized side-edge exclusion
  * is owned solely by `VirtualGamepadOverlay` on its own Compose controls when explicitly enabled.
  */
+internal fun shouldRequestUnbufferedTouchDispatch(
+    actionMasked: Int,
+    virtualGamepadVisible: Boolean,
+    virtualGamepadEditMode: Boolean
+): Boolean = actionMasked == MotionEvent.ACTION_DOWN && virtualGamepadVisible && !virtualGamepadEditMode
+
 internal fun computeCanvasSystemGestureExclusionRects(
     preset: GesturePreset,
     virtualGamepadVisible: Boolean
@@ -4007,6 +4013,21 @@ class SessionActivity : FragmentActivity() {
     private fun resetRemoteInputActivity() {
         lastRemoteInputAtMs = 0L
         lastPublishedRemoteInputAtMs = 0L
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        if (ev != null) {
+            val snap = sessionStore.current
+            if (shouldRequestUnbufferedTouchDispatch(
+                    actionMasked = ev.actionMasked,
+                    virtualGamepadVisible = snap.virtualGamepadVisible,
+                    virtualGamepadEditMode = snap.virtualGamepadEditMode
+                )
+            ) {
+                window?.decorView?.requestUnbufferedDispatch(ev)
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -9793,7 +9814,7 @@ class SessionActivity : FragmentActivity() {
                         slot.remoteScale = ackScale
                         sendCurrentClientCapabilities(slotClient)
                         slotClient.sendProtocolExtensionCapabilities(
-                            version = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V3,
+                            version = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V4,
                             supportsDesktopStateV2 = true,
                             supportsDisplayGeometryV2 = true
                         )
@@ -10012,7 +10033,7 @@ class SessionActivity : FragmentActivity() {
                             // Request a fresh DisplayGeometryV2 snapshot whenever active display or
                             // virtual display orientation changes so fractional DPI stays authoritative.
                             slotClient.sendProtocolExtensionCapabilities(
-                                version = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V3,
+                                version = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V4,
                                 supportsDesktopStateV2 = true,
                                 supportsDisplayGeometryV2 = true
                             )
@@ -10369,7 +10390,7 @@ class SessionActivity : FragmentActivity() {
                             }
                             if (slot.supportsDisplayGeometryV2) {
                                 slotClient.sendProtocolExtensionCapabilities(
-                                    version = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V3,
+                                    version = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V4,
                                     supportsDesktopStateV2 = true,
                                     supportsDisplayGeometryV2 = true
                                 )

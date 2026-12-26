@@ -1659,9 +1659,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             if let hzMsg = ProtocolCodec.refreshRateControl(targetHz: outcome.targetRefreshHz) {
                 _ = bridges[finalSlotId]?.sendControlJSON(hzMsg)
             }
-            // Negotiate v0.9+ ext_v3 capabilities (DesktopStateV2 / DisplayGeometryV2 / 10ms audio datagram / binary input) right after HelloAck.
+            // Negotiate v0.9+ ext_v4 capabilities (DesktopStateV2 / DisplayGeometryV2 / 10ms audio datagram / binary input / dual-path gamepad) right after HelloAck.
             if let extCaps = ProtocolCodec.protocolExtensionCapabilitiesJSON(
-                version: 3,
+                version: 4,
                 supportsDesktopStateV2: true,
                 supportsDisplayGeometryV2: true
             ) {

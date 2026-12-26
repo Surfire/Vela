@@ -641,7 +641,7 @@ where
         };
         let _ = session.send_control(&caps).await;
         let ext_caps = ControlMessage::ProtocolExtensionCapabilities {
-            version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+            version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V4,
             supports_desktop_state_v2: true,
             supports_display_geometry_v2: true,
         };

@@ -1308,7 +1308,7 @@ class VelaNativeClient internal constructor(
     }
 
     fun sendProtocolExtensionCapabilities(
-        version: Int = PROTOCOL_EXTENSION_VERSION_V3,
+        version: Int = PROTOCOL_EXTENSION_VERSION_V4,
         supportsDesktopStateV2: Boolean = true,
         supportsDisplayGeometryV2: Boolean = true
     ): Boolean {
@@ -1549,6 +1549,7 @@ class VelaNativeClient internal constructor(
         const val POINTER_DELTA_FLAG_CUMULATIVE = 0x02
 
         const val PROTOCOL_EXTENSION_VERSION_V3 = 3
+        const val PROTOCOL_EXTENSION_VERSION_V4 = 4
         const val MEDIA_TELEMETRY_SNAPSHOT_LEN = 12
 
         fun buildClientMediaTelemetryJson(snapshot: LongArray): String? {

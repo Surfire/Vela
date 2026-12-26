@@ -5,6 +5,27 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.7-rc.4] - 2026-12-26
+
+> **Vela v0.8.7-rc.4 候选版（build 56）：5G 蜂窝音频抗抖动与虚拟手柄端到端低延迟优化（Android AAudio 自适应抗抖动水位 + 受控 Opus PLC + `0x19` 突发丢包前帧恢复消除 5G 音频卡顿/断续；协议 `ext_v4` 虚拟手柄边沿 `0x15 + 0x05` 双通道零队头阻塞、FFI 摇杆实时合并、Android 零根重组绘制与非缓冲触控分发、Windows ViGEmBus 独立非阻塞工作线程与量化去重）**
+
+### 核心更新（简体中文）
+
+- **5G 蜂窝音频抗抖动与连贯性优化**
+  - **AAudio 原子打包自适应水位（LAN 零延迟开销）**：将 `preroll / trim / max` 水位打包进单一 `AtomicU64` 由回调无锁一次性读取；局域网继续保持 `8 / 14 / 26 ms` 极速基线，仅在连续音频流实测出现 RFC 3550 传输抖动或连续欠载时自动平滑扩充至最高 `36 / 48 / 72 ms` 并于稳定后缓慢回落，同时彻底免疫 WASAPI 静音停顿误判，并修复 `20 ms` 音频流的自裁剪陷阱。
+  - **突发丢包恢复与受控 Opus PLC**：`0x19` 冗余音频数据报在 `gap ∈ [2, 64]` 连续丢包时仍恢复 `prev_opus`（`seq - 1`），剩余未恢复的 `1–3` 帧在已 primed 且缓冲未超限时自动由原生 Opus PLC 补帧，彻底消除 5G 蜂窝每秒十余次欠载导致的卡顿与杂音。
+- **虚拟手柄全链路端到端延迟压缩**
+  - **协议 `ext_v4` 双通道零 HOL 按键/扳机边沿**：按键按下/抬起、扳机与摇杆归零在协商 `ext_v4` 后先以 `0x15` 不可靠数据报零队头阻塞投递、同时保留 `0x05` 可靠流兜底，接收端采用无回绕 `u64` 代际状态机去重并严格要求 `0x15` 连续步进，既杜绝 5G `0x05` 丢包卡死按键，又保证极速轻点（`Down` 丢包后 `Up` 先到）绝不被吞键，且稳态摇杆在数据报缓冲瞬满时不再溢出污染 `0x05`。
+  - **Android 零延迟触控与零重组渲染**：`SessionActivity.dispatchTouchEvent` 在虚拟手柄激活且非编辑态时对 `ACTION_DOWN` 请求 `requestUnbufferedDispatch`（消除 60Hz VSYNC 触控批处理延迟）；`VirtualGamepadOverlay` 改为先发送原生帧再更新状态/触发触感，并将摇杆高频绘制下沉至 `Canvas` Draw 阶段与叶节点 `derivedStateOf`，拖动摇杆时根布局重组降为 `0`。
+  - **FFI 实时合并与 Windows ViGEmBus 异步化**：`FastInputSender` 对同槽位同按键稳态摇杆帧就地合并（零 FIFO 积压）；Windows `VigemGamepadBackend` 对 Xbox 360 / DualShock 4 量化报告去重，并将阻塞型 `GetOverlappedResult` 驱动调用卸载到独立 OS 工作线程（保留全部按键/归零边沿顺序、合并同槽位稳态摇杆），不再阻塞 Tokio 输入循环。
+
+### Highlights (English)
+
+- **5G Cellular Audio Anti-Jitter & PLC Continuity**: Packed AAudio watermarks into a single tear-free `AtomicU64` with RFC 3550 transit-jitter and continuous-stream-only underrun adaptation (zero-tax `8/14/26ms` LAN baseline expanding up to `36/48/72ms` on 5G jitter while immune to WASAPI silence pauses and 20ms self-trimming), extended `0x19` `prev_opus` recovery to multi-packet burst gaps (`2..=64`), and added guarded Opus PLC (`1..=3` frames) on primed continuous streams.
+- **End-to-End Virtual Gamepad Latency Optimization (`ext_v4`)**: Added dual-path speculative `0x15` + reliable `0x05` gamepad edge delivery gated on `ProtocolExtensionCapabilities.version >= 4` with unwrapped `u64` generation deduplication (zero 4-bit wraparound aliasing, quick-tap preservation, and no steady-analog spillover onto `0x05`), eager in-place FFI analog coalescing, Android `requestUnbufferedDispatch` + send-before-haptics + draw-phase-only stick rendering (zero root recomposition), and Windows `ViGEmBus` quantized report deduplication offloaded to a dedicated non-Tokio OS worker thread.
+
+---
+
 ## [0.8.7-rc.3] - 2026-12-26
 
 > **Vela v0.8.7-rc.3 候选版（build 55）：移动蜂窝高帧率稳态与全屏游戏切出防错位修复（消除零丢包蜂窝 RTT 抖动下 GCC `4.7–7.8 Mbps -> 2 Mbps` 单拍腰斩锯齿、解除突发丢包恢复后旧 EWMA 对 `FramePacer` 的 `800 kbps` 死锁并加速 FEC 回落、Windows/macOS 采集反压阈值按帧率自适应并保底 `>=15 fps`、修复 Android 切出至竖屏应用在后台触发 `SetOrientation(Portrait)` 导致 Windows 虚拟屏全屏游戏窗口错位的问题）**

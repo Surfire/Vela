@@ -473,10 +473,10 @@ class WindowsLockUnlockPolicyTest {
         val client = VelaNativeClient(bridge)
         assertTrue(client.connect(listOf("127.0.0.1:47890"), "", noopCb))
 
-        // Default ProtocolExtensionCapabilities advertises v3 + desktop_state_v2 + display_geometry_v2
+        // Default ProtocolExtensionCapabilities advertises v4 + desktop_state_v2 + display_geometry_v2
         assertTrue(client.sendProtocolExtensionCapabilities())
         val caps = JSONObject(lastJson).getJSONObject("ProtocolExtensionCapabilities")
-        assertEquals(3, caps.getInt("version"))
+        assertEquals(4, caps.getInt("version"))
         assertTrue(caps.getBoolean("supports_desktop_state_v2"))
         assertTrue(caps.getBoolean("supports_display_geometry_v2"))
 

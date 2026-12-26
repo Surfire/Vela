@@ -14,6 +14,9 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// extension MUST gate strictly on `peer_ext_version >= PROTOCOL_EXTENSION_VERSION_V3` (`>= 3`),
 /// NEVER `>= 2`.
 pub const PROTOCOL_EXTENSION_VERSION_V3: u16 = 3;
+/// Minimum `ProtocolExtensionCapabilities.version` gating v4 dual-path speculative `0x15` +
+/// reliable `0x05` gamepad edge delivery with unwrapped generation deduplication on the receiver.
+pub const PROTOCOL_EXTENSION_VERSION_V4: u16 = 4;
 pub const DEFAULT_PORT: u16 = 47890;
 
 /// RFC 9000 §14 minimum QUIC UDP payload floor (1200 B).
@@ -4304,6 +4307,7 @@ mod tests {
     #[test]
     fn v3_client_media_telemetry_discriminant_66_roundtrip_and_version_gate() {
         assert_eq!(PROTOCOL_EXTENSION_VERSION_V3, 3);
+        assert_eq!(PROTOCOL_EXTENSION_VERSION_V4, 4);
         let msg = ControlMessage::ClientMediaTelemetry {
             ndk_decoder_active: true,
             ultra_low_latency_active: true,

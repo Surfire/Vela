@@ -12,7 +12,8 @@
 //!   callbacks is reclaimed ONLY AFTER `AAudioStream_close` returns (joining the callback thread).
 
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use vela_protocol::{AudioCodec, AudioFrameHeader};
 
@@ -32,8 +33,39 @@ pub(crate) const AAUDIO_PREROLL_MS: usize = 8;
 /// into the ring, trim excess oldest frames smoothly back to 14ms so A/V lip-sync stays tight.
 pub(crate) const AAUDIO_MAX_LATENCY_MS: usize = 26;
 pub(crate) const AAUDIO_TRIM_TARGET_MS: usize = 14;
+/// Upper adaptive jitter headroom on lossy/jittery cellular WAN links (zero-tax on LAN).
+const AAUDIO_ADAPTIVE_MAX_EXTRA_MS: f32 = 28.0;
+const AAUDIO_ADAPTIVE_MAX_PREROLL_MS: usize = 36;
+const AAUDIO_ADAPTIVE_MAX_TRIM_MS: usize = 48;
+const AAUDIO_ADAPTIVE_MAX_CEILING_MS: usize = 72;
+/// Maximum Opus PLC frames synthesized on an unrecovered continuous sequence gap (`gap in 2..=4`).
+const AAUDIO_MAX_PLC_GAP_FRAMES: u32 = 3;
+/// Number of consecutive clean continuous packets before stepping adaptive headroom down by 1ms.
+const AAUDIO_ADAPTIVE_DECAY_CLEAN_PACKETS: u32 = 200;
 /// Target AAudio HAL buffer size in hardware bursts (2 bursts = lowest stable double-buffered HAL).
 pub(crate) const AAUDIO_HAL_BUFFER_BURSTS: i32 = 2;
+
+#[inline]
+fn monotonic_audio_now_us() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+#[inline]
+fn pack_watermarks_frames(preroll: usize, trim: usize, max: usize) -> u64 {
+    let p = preroll.min(usize::from(u16::MAX)) as u64;
+    let t = trim.min(usize::from(u16::MAX)) as u64;
+    let m = max.min(usize::from(u16::MAX)) as u64;
+    p | (t << 16) | (m << 32)
+}
+
+#[inline]
+fn unpack_watermarks_frames(packed: u64) -> (usize, usize, usize) {
+    let preroll = (packed & 0xFFFF) as usize;
+    let trim = ((packed >> 16) & 0xFFFF) as usize;
+    let max = ((packed >> 32) & 0xFFFF) as usize;
+    (preroll, trim, max)
+}
 
 /// Computes the target AAudio HAL buffer size in frames (`>= burst * 2`), returning `None` if the
 /// HAL reported a non-positive burst size.
@@ -115,6 +147,13 @@ impl OpusProducerDecoder {
 #[derive(Default)]
 struct ProducerState {
     opus: Option<OpusProducerDecoder>,
+    last_seq: Option<u32>,
+    last_pts_us: Option<u64>,
+    last_arrival_us: Option<u64>,
+    last_underruns_seen: u64,
+    transit_jitter_ewma_ms: f32,
+    adaptive_extra_ms: f32,
+    clean_packets_since_event: u32,
 }
 
 /// Lock-free single-producer / single-consumer PCM16 ring buffer built purely on atomics
@@ -249,11 +288,15 @@ pub(crate) struct AaudioSharedState {
     producer_state: Mutex<ProducerState>,
     pub(crate) sample_rate: usize,
     pub(crate) channels: usize,
-    /// Pre-roll threshold in samples (`0` disables pre-roll for deterministic unit tests).
+    /// Baseline pre-roll threshold in samples (`0` disables pre-roll for deterministic unit tests).
     pub(crate) preroll_samples: usize,
-    /// Consumer-side latency ceiling in samples (`0` disables burst trimming for deterministic unit tests).
+    /// Baseline consumer-side latency ceiling in samples (`0` disables burst trimming).
     pub(crate) max_latency_samples: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) trim_target_samples: usize,
+    /// Tear-free packed adaptive watermarks in frames: `(preroll: u16 | trim: u16 << 16 | max: u16 << 32)`.
+    /// Updated strictly on the producer thread and loaded once per real-time AAudio callback.
+    watermarks_packed: AtomicU64,
     /// True once the ring has accumulated `preroll_samples`; resets on mute, flush, or sustained underrun.
     pub(crate) primed: AtomicBool,
     pub(crate) muted: AtomicBool,
@@ -297,6 +340,8 @@ impl AaudioSharedState {
         let aligned_preroll = (preroll_samples / ch) * ch;
         let aligned_max = (max_latency_samples / ch) * ch;
         let aligned_trim = (trim_target_samples / ch) * ch;
+        let packed =
+            pack_watermarks_frames(aligned_preroll / ch, aligned_trim / ch, aligned_max / ch);
         Self {
             ring: Pcm16SpscRing::new(),
             producer_state: Mutex::new(ProducerState::default()),
@@ -305,6 +350,7 @@ impl AaudioSharedState {
             preroll_samples: aligned_preroll,
             max_latency_samples: aligned_max,
             trim_target_samples: aligned_trim,
+            watermarks_packed: AtomicU64::new(packed),
             primed: AtomicBool::new(aligned_preroll == 0),
             muted: AtomicBool::new(false),
             disconnected: AtomicBool::new(false),
@@ -399,6 +445,221 @@ impl AaudioSharedState {
         if written == 0 && pcm.len() >= self.channels {
             self.full_ring_drops.fetch_add(1, Ordering::Relaxed);
         }
+        let decoded_frames = dec.last_decoded_frames;
+        if matches!(opus_bytes, Some(b) if !b.is_empty()) {
+            self.publish_adaptive_watermarks(producer.adaptive_extra_ms, decoded_frames);
+        }
+        written.min(i32::MAX as usize) as i32
+    }
+
+    /// Recomputes tear-free packed adaptive watermarks from `extra_ms` and the active stream's
+    /// decoded frame cadence (`last_decoded_frames`), ensuring `max >= trim + frame + 2ms` so
+    /// 20ms streams never self-trim even at `extra_ms == 0` while 10ms LAN stays at 8/14/26ms.
+    fn publish_adaptive_watermarks(&self, extra_ms: f32, last_decoded_frames: usize) {
+        if self.sample_rate == 0 || self.max_latency_samples == 0 {
+            return;
+        }
+        let sr = self.sample_rate;
+        let ch = self.channels.clamp(1, MAX_CHANNELS);
+        let extra = extra_ms.clamp(0.0, AAUDIO_ADAPTIVE_MAX_EXTRA_MS);
+        let preroll_ms = (AAUDIO_PREROLL_MS as f32 + extra).round().clamp(
+            AAUDIO_PREROLL_MS as f32,
+            AAUDIO_ADAPTIVE_MAX_PREROLL_MS as f32,
+        ) as usize;
+        let trim_ms = (AAUDIO_TRIM_TARGET_MS as f32 + extra * 1.2)
+            .round()
+            .clamp(preroll_ms as f32, AAUDIO_ADAPTIVE_MAX_TRIM_MS as f32)
+            as usize;
+        let ceiling_ms = (AAUDIO_MAX_LATENCY_MS as f32 + extra * 1.65)
+            .round()
+            .clamp(trim_ms as f32, AAUDIO_ADAPTIVE_MAX_CEILING_MS as f32)
+            as usize;
+
+        let max_ring_frames = (PCM16_RING_CAPACITY * 3 / 4) / ch;
+        let preroll_frames = ((sr * preroll_ms) / 1000).min(PCM16_RING_CAPACITY / (4 * ch));
+        let trim_frames = ((sr * trim_ms) / 1000)
+            .max(preroll_frames)
+            .min(max_ring_frames);
+        let two_ms_frames = (sr * 2) / 1000;
+        let min_non_self_trim_max = trim_frames
+            .saturating_add(last_decoded_frames)
+            .saturating_add(two_ms_frames);
+        let max_frames = ((sr * ceiling_ms) / 1000)
+            .max(min_non_self_trim_max)
+            .min(max_ring_frames);
+
+        self.watermarks_packed.store(
+            pack_watermarks_frames(preroll_frames, trim_frames, max_frames),
+            Ordering::Release,
+        );
+    }
+
+    /// Returns active `(preroll_samples, trim_target_samples, max_latency_samples)` loaded
+    /// atomically from `watermarks_packed`.
+    #[inline]
+    pub(crate) fn active_watermarks_samples(&self) -> (usize, usize, usize) {
+        let ch = self.channels.clamp(1, MAX_CHANNELS);
+        let (p, t, m) = unpack_watermarks_frames(self.watermarks_packed.load(Ordering::Acquire));
+        (p * ch, t * ch, m * ch)
+    }
+
+    /// Producer-side Opus decode with RFC 3550 transit-jitter adaptation (strictly gated on
+    /// continuous active streams so WASAPI silence pauses never inflate watermarks) and guarded
+    /// Opus PLC for unrecovered `gap in 2..=4` burst drops.
+    pub(crate) fn write_opus_with_header_at(
+        &self,
+        header: AudioFrameHeader,
+        opus_bytes: &[u8],
+        now_us: u64,
+    ) -> i32 {
+        if self.disconnected.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return -1;
+        }
+        let sample_rate = header.sample_rate as i32;
+        let channels = header.channels as i32;
+        if !matches!(sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000)
+            || !(1..=MAX_CHANNELS as i32).contains(&channels)
+        {
+            return -2;
+        }
+        let ch = channels as usize;
+        if ch != self.channels
+            || (self.sample_rate != 0 && sample_rate as usize != self.sample_rate)
+        {
+            return -2;
+        }
+
+        let mut producer = self
+            .producer_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.disconnected.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return -1;
+        }
+
+        let needs_init = producer
+            .opus
+            .as_ref()
+            .is_none_or(|dec| dec.sample_rate != sample_rate || dec.channels != ch);
+        if needs_init {
+            let Ok(dec) = OpusProducerDecoder::new(sample_rate, ch) else {
+                return -2;
+            };
+            producer.opus = Some(dec);
+            producer.last_seq = None;
+            producer.last_pts_us = None;
+            producer.last_arrival_us = None;
+            producer.last_underruns_seen = self.underrun_callbacks.load(Ordering::Relaxed);
+        }
+
+        let last_frames_hint = producer
+            .opus
+            .as_ref()
+            .map_or((sample_rate as usize) / 100, |d| d.last_decoded_frames);
+        let frame_us = if sample_rate > 0 {
+            ((last_frames_hint as u64) * 1_000_000) / (sample_rate as u64)
+        } else {
+            10_000
+        }
+        .max(2_500);
+
+        // Classify whether this packet continues an uninterrupted audio stream (excluding WASAPI
+        // silence pauses where no packets are emitted for hundreds of milliseconds).
+        let (is_continuous, seq_gap) = match (producer.last_seq, producer.last_pts_us) {
+            (Some(prev_seq), Some(prev_pts)) => {
+                let gap = header.seq.wrapping_sub(prev_seq);
+                let pts_delta = header.pts_us.saturating_sub(prev_pts);
+                let max_continuous_pts = (u64::from(gap) * frame_us).saturating_add(25_000);
+                if (1..=8).contains(&gap) && pts_delta <= max_continuous_pts {
+                    (true, gap)
+                } else {
+                    (false, gap)
+                }
+            }
+            _ => (false, 1),
+        };
+
+        let cur_underruns = self.underrun_callbacks.load(Ordering::Relaxed);
+        if is_continuous {
+            if let (Some(prev_pts), Some(prev_arr)) =
+                (producer.last_pts_us, producer.last_arrival_us)
+            {
+                let pts_delta = header.pts_us.saturating_sub(prev_pts);
+                let arr_delta = now_us.saturating_sub(prev_arr);
+                let transit_ms = (arr_delta.abs_diff(pts_delta) as f32 / 1000.0).min(80.0);
+                let alpha = if transit_ms > producer.transit_jitter_ewma_ms {
+                    0.25
+                } else {
+                    0.04
+                };
+                producer.transit_jitter_ewma_ms =
+                    producer.transit_jitter_ewma_ms * (1.0 - alpha) + transit_ms * alpha;
+            }
+            let new_underruns = cur_underruns.saturating_sub(producer.last_underruns_seen);
+            producer.last_underruns_seen = cur_underruns;
+
+            if new_underruns > 0 {
+                producer.adaptive_extra_ms = (producer.adaptive_extra_ms + 8.0)
+                    .max(producer.transit_jitter_ewma_ms * 1.35)
+                    .min(AAUDIO_ADAPTIVE_MAX_EXTRA_MS);
+                producer.clean_packets_since_event = 0;
+            } else if producer.transit_jitter_ewma_ms > 6.0 {
+                let jitter_target = ((producer.transit_jitter_ewma_ms - 4.0) * 1.25)
+                    .clamp(0.0, AAUDIO_ADAPTIVE_MAX_EXTRA_MS);
+                if jitter_target > producer.adaptive_extra_ms {
+                    producer.adaptive_extra_ms = jitter_target;
+                    producer.clean_packets_since_event = 0;
+                }
+            } else if producer.adaptive_extra_ms > 0.0 {
+                producer.clean_packets_since_event =
+                    producer.clean_packets_since_event.saturating_add(1);
+                if producer.clean_packets_since_event >= AAUDIO_ADAPTIVE_DECAY_CLEAN_PACKETS {
+                    producer.adaptive_extra_ms = (producer.adaptive_extra_ms - 1.0).max(0.0);
+                    producer.clean_packets_since_event = 0;
+                }
+            }
+        } else {
+            // Silence pause / stream restart: snapshot underrun baseline without inflating watermarks.
+            producer.last_underruns_seen = cur_underruns;
+        }
+
+        // Guarded Opus PLC for unrecovered burst drops (1..=3 missing frames after `0x19` recovery):
+        // strictly gated on `is_continuous`, `primed == true`, and ring below active ceiling so we
+        // never synthesize ghost syllables during silence pauses or unprimed/burst recovery.
+        let active_max_samples = self.active_watermarks_samples().2;
+        if is_continuous
+            && (2..=4).contains(&seq_gap)
+            && self.primed.load(Ordering::Acquire)
+            && let Some(dec) = producer.opus.as_mut()
+        {
+            let missing = (seq_gap - 1).min(AAUDIO_MAX_PLC_GAP_FRAMES);
+            for _ in 0..missing {
+                if active_max_samples > 0 && self.effective_available_read() >= active_max_samples {
+                    break;
+                }
+                if let Ok(plc_pcm) = dec.decode_into_i16(None) {
+                    let _ = self.ring.push_aligned(plc_pcm, self.channels);
+                }
+            }
+        }
+
+        let Some(dec) = producer.opus.as_mut() else {
+            return -2;
+        };
+        let Ok(pcm) = dec.decode_into_i16(Some(opus_bytes)) else {
+            return -2;
+        };
+        let written = self.ring.push_aligned(pcm, self.channels);
+        if written == 0 && pcm.len() >= self.channels {
+            self.full_ring_drops.fetch_add(1, Ordering::Relaxed);
+        }
+        let decoded_frames = dec.last_decoded_frames;
+
+        producer.last_seq = Some(header.seq);
+        producer.last_pts_us = Some(header.pts_us);
+        producer.last_arrival_us = Some(now_us);
+        self.publish_adaptive_watermarks(producer.adaptive_extra_ms, decoded_frames);
+
         written.min(i32::MAX as usize) as i32
     }
 
@@ -415,6 +676,10 @@ impl AaudioSharedState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         producer.opus = None;
+        producer.last_seq = None;
+        producer.last_pts_us = None;
+        producer.last_arrival_us = None;
+        producer.last_underruns_seen = self.underrun_callbacks.load(Ordering::Relaxed);
         let w = self.ring.write_pos_raw();
         self.flush_to_write_pos.store(w, Ordering::Release);
         self.flush_pending.store(true, Ordering::Release);
@@ -518,10 +783,13 @@ impl AaudioSharedState {
             return false;
         }
         let ch = self.channels.clamp(1, MAX_CHANNELS);
+        // Load all three adaptive watermarks atomically once per hardware callback (tear-free).
+        let (preroll_samples, trim_target_samples, max_latency_samples) =
+            self.active_watermarks_samples();
         if self.flush_pending.swap(false, Ordering::AcqRel) {
             let target = self.flush_to_write_pos.load(Ordering::Acquire);
             self.ring.advance_read_to(target);
-            if self.preroll_samples > 0 {
+            if preroll_samples > 0 {
                 self.primed.store(false, Ordering::Relaxed);
             }
             for slot in self.last_samples.iter().take(ch) {
@@ -545,7 +813,7 @@ impl AaudioSharedState {
         if self.muted.load(Ordering::Acquire) {
             // Drain incoming audio in real time so unmuting never replays stale queued audio.
             let _ = self.ring.skip(usable_samples);
-            if self.preroll_samples > 0 {
+            if preroll_samples > 0 {
                 self.primed.store(false, Ordering::Relaxed);
             }
             let any_nonzero = prev_last.iter().take(ch).any(|&v| v != 0);
@@ -591,23 +859,23 @@ impl AaudioSharedState {
             return true;
         }
 
-        if self.preroll_samples > 0 && !self.primed.load(Ordering::Relaxed) {
-            if self.ring.available_read() < self.preroll_samples {
+        if preroll_samples > 0 && !self.primed.load(Ordering::Relaxed) {
+            if self.ring.available_read() < preroll_samples {
                 emit_silence(&mut emit_chunk, 0, total_samples);
                 return true;
             }
             self.primed.store(true, Ordering::Relaxed);
         }
 
-        // Lock-free consumer-side latency ceiling: if a Wi-Fi stall flushed a large burst into
-        // the ring (>120ms), drop oldest whole stereo frames down to ~60ms on the consumer thread
-        // (preserving strict SPSC single-writer ownership of `read_pos`) and apply a short linear
-        // crossfade ramp from `prev_last` across the splice to avoid hard-cut clicks.
+        // Lock-free consumer-side latency ceiling: if a Wi-Fi/5G stall flushed a burst into
+        // the ring (> active max ceiling), drop oldest whole stereo frames down to the active
+        // trim target on the consumer thread (preserving strict SPSC single-writer ownership of
+        // `read_pos`) and apply a short linear crossfade ramp from `prev_last` across the splice.
         let mut did_trim = false;
-        if self.max_latency_samples > 0 {
+        if max_latency_samples > 0 {
             let avail = self.ring.available_read();
-            if avail > self.max_latency_samples {
-                let excess = avail.saturating_sub(self.trim_target_samples);
+            if avail > max_latency_samples {
+                let excess = avail.saturating_sub(trim_target_samples);
                 let aligned_excess = (excess / ch) * ch;
                 if aligned_excess > 0 && self.ring.skip(aligned_excess) > 0 {
                     did_trim = true;
@@ -696,7 +964,7 @@ impl AaudioSharedState {
 
         if underran {
             self.underrun_callbacks.fetch_add(1, Ordering::Relaxed);
-            if self.preroll_samples > 0 && frames_to_pop == 0 {
+            if preroll_samples > 0 && frames_to_pop == 0 {
                 // Re-arm pre-roll after complete ring exhaustion so recovery builds a smooth
                 // cushion instead of chattering 1-burst-on / 1-burst-off.
                 self.primed.store(false, Ordering::Relaxed);
@@ -737,11 +1005,9 @@ pub(crate) fn route_audio_frame_to_direct_state(
     };
 
     let rc = match header.codec {
-        AudioCodec::Opus => state.write_opus(
-            Some(payload),
-            header.sample_rate as i32,
-            header.channels as i32,
-        ),
+        AudioCodec::Opus => {
+            state.write_opus_with_header_at(header, payload, monotonic_audio_now_us())
+        }
         AudioCodec::Pcm16 => {
             if (state.sample_rate != 0 && header.sample_rate as usize != state.sample_rate)
                 || header.channels as usize != state.channels
@@ -1722,5 +1988,129 @@ mod tests {
             opus_10ms
         ));
         assert!(bound.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn adaptive_watermarks_stay_zero_tax_on_lan_immune_to_silence_and_expand_on_5g_jitter_with_plc()
+    {
+        use vela_protocol::{AudioCodec, AudioFrameHeader};
+
+        let state = AaudioSharedState::with_preroll(2, 48_000);
+        let mut enc_10ms =
+            rusty_opus::OpusEncoder::new(48_000, 2, rusty_opus::Application::RestrictedLowDelay)
+                .unwrap();
+        let mut pcm_10ms = vec![0.0f32; 480 * 2];
+        for i in 0..480 {
+            let v = (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 0.4;
+            pcm_10ms[i * 2] = v;
+            pcm_10ms[i * 2 + 1] = -v;
+        }
+        let mut opus_10ms = vec![0u8; 400];
+        let n10 = enc_10ms.encode(&pcm_10ms, 480, &mut opus_10ms).unwrap();
+        let opus_10ms = &opus_10ms[..n10];
+
+        // 1. Clean LAN 10ms arrival (0ms jitter, 0 underruns): watermarks MUST stay exact 8/14/26ms.
+        let mut drain_10ms = vec![0i16; 960];
+        for i in 0..10u32 {
+            let hdr = AudioFrameHeader {
+                seq: i + 1,
+                pts_us: u64::from(i) * 10_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Opus,
+            };
+            assert_eq!(
+                state.write_opus_with_header_at(hdr, opus_10ms, u64::from(i) * 10_000),
+                960
+            );
+            assert!(state.render_callback_buffer(&mut drain_10ms));
+        }
+        assert_eq!(
+            state.active_watermarks_samples(),
+            (768, 1_344, 2_496),
+            "clean 10ms LAN stream must keep exact 8/14/26ms watermarks (0ms tax)"
+        );
+
+        // 2. WASAPI silence pause (500ms gap + simulated underruns during silence): MUST NOT inflate!
+        state.underrun_callbacks.fetch_add(10, Ordering::Relaxed);
+        let post_silence = AudioFrameHeader {
+            seq: 11,
+            pts_us: 600_000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+        };
+        assert_eq!(
+            state.write_opus_with_header_at(post_silence, opus_10ms, 600_000),
+            960
+        );
+        assert_eq!(
+            state.active_watermarks_samples(),
+            (768, 1_344, 2_496),
+            "WASAPI silence pause must NEVER inflate LAN watermarks"
+        );
+
+        // 3. Guarded Opus PLC on 2-packet continuous gap (seq 11 -> seq 13, 1 missing frame):
+        //    primed == true and ring below ceiling -> synthesizes 1 PLC frame (960) + real frame (960).
+        state.primed.store(true, Ordering::Release);
+        let before_plc = state.effective_available_read();
+        let after_gap = AudioFrameHeader {
+            seq: 13,
+            pts_us: 620_000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+        };
+        assert_eq!(
+            state.write_opus_with_header_at(after_gap, opus_10ms, 620_000),
+            960
+        );
+        assert_eq!(
+            state.effective_available_read() - before_plc,
+            1_920,
+            "continuous gap=2 while primed must push 1 Opus PLC frame + 1 real frame"
+        );
+
+        // 4. 5G cellular jitter (28ms transit spikes + continuous-stream underrun):
+        //    watermarks MUST expand cleanly well above 26ms to prevent sawtooth self-trimming!
+        state.underrun_callbacks.fetch_add(1, Ordering::Relaxed);
+        let mut pts = 620_000u64;
+        let mut arr = 620_000u64;
+        for step in 1..=8u32 {
+            pts += 10_000;
+            arr += if step % 2 == 1 { 38_000 } else { 2_000 };
+            let hdr = AudioFrameHeader {
+                seq: 13 + step,
+                pts_us: pts,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Opus,
+            };
+            let _ = state.write_opus_with_header_at(hdr, opus_10ms, arr);
+            let _ = state.render_callback_buffer(&mut drain_10ms);
+        }
+        let (p_5g, t_5g, m_5g) = state.active_watermarks_samples();
+        assert!(
+            p_5g > 768 && t_5g > 1_344 && m_5g >= 3_840,
+            "5G jitter + continuous underrun must expand watermarks to break sawtooth loop: got ({p_5g}, {t_5g}, {m_5g})"
+        );
+
+        // 5. 20ms Opus stream (960 frames) on LAN MUST raise ceiling >= trim + 20ms + 2ms (36ms = 3456 samples)
+        //    so 20ms streams never self-trim!
+        let state_20ms = AaudioSharedState::with_preroll(2, 48_000);
+        let mut enc_20ms =
+            rusty_opus::OpusEncoder::new(48_000, 2, rusty_opus::Application::Audio).unwrap();
+        let pcm_20ms = vec![0.1f32; 960 * 2];
+        let mut opus_20ms = vec![0u8; 400];
+        let n20 = enc_20ms.encode(&pcm_20ms, 960, &mut opus_20ms).unwrap();
+        assert_eq!(
+            state_20ms.write_opus(Some(&opus_20ms[..n20]), 48_000, 2),
+            1_920
+        );
+        let (_, t20, m20) = state_20ms.active_watermarks_samples();
+        assert!(
+            m20 >= t20 + 1_920 + 192,
+            "20ms Opus stream ceiling ({m20}) must exceed trim ({t20}) + 1 frame + 2ms"
+        );
     }
 }
