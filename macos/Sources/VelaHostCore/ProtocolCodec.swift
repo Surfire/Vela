@@ -2072,7 +2072,7 @@ public enum ProtocolCodec {
     }
 
     public static func protocolExtensionCapabilitiesJSON(
-        version: UInt16 = 3,
+        version: UInt16 = 4,
         supportsDesktopStateV2: Bool = true,
         supportsDisplayGeometryV2: Bool = true
     ) -> Data? {

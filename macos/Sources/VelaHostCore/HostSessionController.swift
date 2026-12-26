@@ -3384,7 +3384,7 @@ public final class HostSessionController: @unchecked Sendable {
             self.peerSupportsDisplayGeometryV2 = supportsDisplayGeometryV2
             print("[vela-host] Negotiated ProtocolExtensionCapabilities v\(version) desktopV2=\(supportsDesktopStateV2) displayGeomV2=\(supportsDisplayGeometryV2)")
             if let ack = ProtocolCodec.protocolExtensionCapabilitiesJSON(
-                version: 3,
+                version: 4,
                 supportsDesktopStateV2: true,
                 supportsDisplayGeometryV2: true
             ) {

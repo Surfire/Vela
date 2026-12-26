@@ -36,6 +36,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -183,7 +185,22 @@ fun VirtualGamepadOverlay(
             swipeReferenceSpeedPxPerSec = swipeRefSpeedPx
         )
     }
-    var visualState by remember(engine) { mutableStateOf(engine.visualState()) }
+    val visualStateHolder = remember(engine) { mutableStateOf(engine.visualState()) }
+    val swipeLookActive by remember(visualStateHolder) {
+        derivedStateOf { visualStateHolder.value.swipeLookActive }
+    }
+    val pressedButtonsState = remember(visualStateHolder) {
+        derivedStateOf { visualStateHolder.value.pressedButtons }
+    }
+    val ltActiveState = remember(visualStateHolder) {
+        derivedStateOf { visualStateHolder.value.lt > 0 }
+    }
+    val rtActiveState = remember(visualStateHolder) {
+        derivedStateOf { visualStateHolder.value.rt > 0 }
+    }
+    val throttleLockedState = remember(visualStateHolder) {
+        derivedStateOf { visualStateHolder.value.throttleLocked }
+    }
 
     LaunchedEffect(stickDeadzone) {
         engine.setStickDeadzone(stickDeadzone)
@@ -195,10 +212,12 @@ fun VirtualGamepadOverlay(
 
     val dispatchFrame: (VirtualGamepadFrame?) -> Unit = remember(engine) {
         { frame ->
-            visualState = engine.visualState()
+            // Network/JNI dispatch MUST run before Compose snapshot writes and haptic IPC
+            // so frame emission never stalls behind UI state invalidation or vibrator Binder calls.
             if (frame != null) {
                 latestOnFrame(frame)
             }
+            visualStateHolder.value = engine.visualState()
         }
     }
 
@@ -216,17 +235,17 @@ fun VirtualGamepadOverlay(
         applyVirtualGamepadResetToken(
             resetToken = resetToken,
             engine = engine,
-            onVisualStateUpdated = { visualState = it },
+            onVisualStateUpdated = { visualStateHolder.value = it },
             onFrame = { latestOnFrame(it) }
         )
     }
 
-    LaunchedEffect(editMode, cleanConfig.rightZoneMode, visualState.swipeLookActive) {
+    LaunchedEffect(editMode, cleanConfig.rightZoneMode, swipeLookActive) {
         if (!editMode &&
             cleanConfig.rightZoneMode == VirtualRightZoneMode.SWIPE_LOOK &&
-            visualState.swipeLookActive
+            swipeLookActive
         ) {
-            while (engine.hasPendingSwipeDecay() || visualState.swipeLookActive) {
+            while (engine.hasPendingSwipeDecay() || visualStateHolder.value.swipeLookActive) {
                 delay(16L)
                 val decayed = engine.onTick(SystemClock.uptimeMillis())
                 if (decayed != null) {
@@ -259,7 +278,7 @@ fun VirtualGamepadOverlay(
         // 1. Background Right-Half SWIPE_LOOK Camera Zone (unoccupied empty space behind foreground controls)
         if (!editMode && cleanConfig.rightZoneMode == VirtualRightZoneMode.SWIPE_LOOK) {
             SwipeLookCameraZone(
-                visualState = visualState,
+                visualStateProvider = { visualStateHolder.value },
                 opacity = controlOpacity,
                 resetToken = resetToken,
                 onSwipeDown = { id, x, y, nowMs ->
@@ -310,25 +329,21 @@ fun VirtualGamepadOverlay(
         ) {
             VirtualThumbstickControl(
                 label = "L",
-                isActive = visualState.leftStickActive,
-                isThumbPressed = (visualState.pressedButtons and VirtualGamepadButtons.LEFT_THUMB) != 0,
-                puckX = visualState.leftPuckX,
-                puckY = visualState.leftPuckY,
-                anchorShiftX = visualState.leftAnchorShiftX,
-                anchorShiftY = visualState.leftAnchorShiftY,
+                isLeft = true,
+                visualStateProvider = { visualStateHolder.value },
                 size = stickSizeDp,
                 opacity = controlOpacity,
                 editMode = editMode,
                 resetToken = resetToken,
                 onDown = { id, x, y, cx, cy, radius, nowMs ->
                     val frame = engine.onLeftStickDown(id, x, y, cx, cy, radius, nowMs)
+                    dispatchFrame(frame)
                     if (latestConfig.hapticOnPress &&
                         frame != null &&
                         (frame.buttons and VirtualGamepadButtons.LEFT_THUMB) != 0
                     ) {
                         VelaHaptics.tick(composeView)
                     }
-                    dispatchFrame(frame)
                 },
                 onMove = { id, x, y, radius, nowMs ->
                     dispatchFrame(engine.onLeftStickMove(id, x, y, radius, nowMs))
@@ -363,7 +378,7 @@ fun VirtualGamepadOverlay(
                 }
             ) {
                 VirtualDpadControl(
-                    pressedMask = visualState.pressedButtons and VirtualGamepadButtons.DPAD_MASK,
+                    pressedMaskProvider = { pressedButtonsState.value and VirtualGamepadButtons.DPAD_MASK },
                     size = dpadSizeDp,
                     opacity = controlOpacity,
                     editMode = editMode,
@@ -372,19 +387,19 @@ fun VirtualGamepadOverlay(
                         val prevMask = engine.currentFrame.buttons and VirtualGamepadButtons.DPAD_MASK
                         val frame = engine.onDpadDown(id, dx, dy, deadzonePx)
                         val nextMask = engine.currentFrame.buttons and VirtualGamepadButtons.DPAD_MASK
+                        dispatchFrame(frame)
                         if (latestConfig.hapticOnPress && nextMask != 0 && nextMask != prevMask) {
                             VelaHaptics.lightTap(composeView)
                         }
-                        dispatchFrame(frame)
                     },
                     onDpadMove = { id, dx, dy, deadzonePx ->
                         val prevMask = engine.currentFrame.buttons and VirtualGamepadButtons.DPAD_MASK
                         val frame = engine.onDpadMove(id, dx, dy, deadzonePx)
                         val nextMask = engine.currentFrame.buttons and VirtualGamepadButtons.DPAD_MASK
+                        dispatchFrame(frame)
                         if (latestConfig.hapticOnPress && nextMask != 0 && nextMask != prevMask) {
                             VelaHaptics.lightTap(composeView)
                         }
-                        dispatchFrame(frame)
                     },
                     onDpadUp = { id ->
                         dispatchFrame(engine.onDpadUp(id))
@@ -418,12 +433,8 @@ fun VirtualGamepadOverlay(
             ) {
                 VirtualThumbstickControl(
                     label = "R",
-                    isActive = visualState.rightStickActive,
-                    isThumbPressed = (visualState.pressedButtons and VirtualGamepadButtons.RIGHT_THUMB) != 0,
-                    puckX = visualState.rightPuckX,
-                    puckY = visualState.rightPuckY,
-                    anchorShiftX = visualState.rightAnchorShiftX,
-                    anchorShiftY = visualState.rightAnchorShiftY,
+                    isLeft = false,
+                    visualStateProvider = { visualStateHolder.value },
                     size = rightStickSizeDp,
                     opacity = controlOpacity,
                     editMode = editMode,
@@ -439,13 +450,13 @@ fun VirtualGamepadOverlay(
                             nowMs = nowMs,
                             lookSensitivity = latestConfig.lookSensitivity
                         )
+                        dispatchFrame(frame)
                         if (latestConfig.hapticOnPress &&
                             frame != null &&
                             (frame.buttons and VirtualGamepadButtons.RIGHT_THUMB) != 0
                         ) {
                             VelaHaptics.tick(composeView)
                         }
-                        dispatchFrame(frame)
                     },
                     onMove = { id, x, y, radius, nowMs ->
                         dispatchFrame(
@@ -490,16 +501,16 @@ fun VirtualGamepadOverlay(
         ) {
             VirtualFaceClusterControl(
                 glyphStyle = cleanConfig.glyphStyle,
-                pressedButtons = visualState.pressedButtons,
+                pressedButtonsState = pressedButtonsState,
                 size = faceSizeDp,
                 opacity = controlOpacity,
                 editMode = editMode,
                 resetToken = resetToken,
                 onButtonDown = { id, mask ->
+                    dispatchFrame(engine.onButtonDown(id, mask))
                     if (latestConfig.hapticOnPress) {
                         VelaHaptics.lightTap(composeView)
                     }
-                    dispatchFrame(engine.onButtonDown(id, mask))
                 },
                 onButtonUp = { id ->
                     dispatchFrame(engine.onButtonUp(id))
@@ -532,22 +543,21 @@ fun VirtualGamepadOverlay(
         ) {
             LeftShoulderCluster(
                 glyphStyle = cleanConfig.glyphStyle,
-                ltActive = visualState.lt > 0,
-                lbActive = (visualState.pressedButtons and VirtualGamepadButtons.LEFT_SHOULDER) != 0,
-                l3Active = (visualState.pressedButtons and VirtualGamepadButtons.LEFT_THUMB) != 0,
+                ltActiveState = ltActiveState,
+                pressedButtonsState = pressedButtonsState,
                 opacity = controlOpacity,
                 editMode = editMode,
                 resetToken = resetToken,
                 onTriggerDown = { id ->
-                    if (latestConfig.hapticOnPress) VelaHaptics.tick(composeView)
                     dispatchFrame(engine.onTriggerDown(id, isRight = false))
+                    if (latestConfig.hapticOnPress) VelaHaptics.tick(composeView)
                 },
                 onTriggerUp = { id ->
                     dispatchFrame(engine.onTriggerUp(id, isRight = false))
                 },
                 onButtonDown = { id, mask ->
-                    if (latestConfig.hapticOnPress) VelaHaptics.lightTap(composeView)
                     dispatchFrame(engine.onButtonDown(id, mask))
+                    if (latestConfig.hapticOnPress) VelaHaptics.lightTap(composeView)
                 },
                 onButtonUp = { id ->
                     dispatchFrame(engine.onButtonUp(id))
@@ -580,28 +590,27 @@ fun VirtualGamepadOverlay(
         ) {
             RightShoulderCluster(
                 glyphStyle = cleanConfig.glyphStyle,
-                rtActive = visualState.rt > 0,
-                throttleLocked = visualState.throttleLocked,
+                rtActiveState = rtActiveState,
+                throttleLockedState = throttleLockedState,
                 showThrottleLockToggle = cleanConfig.enableThrottleLockToggle,
-                rbActive = (visualState.pressedButtons and VirtualGamepadButtons.RIGHT_SHOULDER) != 0,
-                r3Active = (visualState.pressedButtons and VirtualGamepadButtons.RIGHT_THUMB) != 0,
+                pressedButtonsState = pressedButtonsState,
                 opacity = controlOpacity,
                 editMode = editMode,
                 resetToken = resetToken,
                 onTriggerDown = { id ->
-                    if (latestConfig.hapticOnPress) VelaHaptics.tick(composeView)
                     dispatchFrame(engine.onTriggerDown(id, isRight = true))
+                    if (latestConfig.hapticOnPress) VelaHaptics.tick(composeView)
                 },
                 onTriggerUp = { id ->
                     dispatchFrame(engine.onTriggerUp(id, isRight = true))
                 },
                 onToggleThrottleLock = {
-                    if (latestConfig.hapticOnPress) VelaHaptics.confirm(composeView)
                     dispatchFrame(engine.toggleThrottleLock())
+                    if (latestConfig.hapticOnPress) VelaHaptics.confirm(composeView)
                 },
                 onButtonDown = { id, mask ->
-                    if (latestConfig.hapticOnPress) VelaHaptics.lightTap(composeView)
                     dispatchFrame(engine.onButtonDown(id, mask))
+                    if (latestConfig.hapticOnPress) VelaHaptics.lightTap(composeView)
                 },
                 onButtonUp = { id ->
                     dispatchFrame(engine.onButtonUp(id))
@@ -635,15 +644,13 @@ fun VirtualGamepadOverlay(
         ) {
             CenterSystemBarCluster(
                 glyphStyle = cleanConfig.glyphStyle,
-                backActive = (visualState.pressedButtons and VirtualGamepadButtons.BACK) != 0,
-                touchpadActive = (visualState.pressedButtons and VirtualGamepadButtons.TOUCHPAD) != 0,
-                startActive = (visualState.pressedButtons and VirtualGamepadButtons.START) != 0,
+                pressedButtonsState = pressedButtonsState,
                 opacity = controlOpacity,
                 editMode = editMode,
                 resetToken = resetToken,
                 onButtonDown = { id, mask ->
-                    if (latestConfig.hapticOnPress) VelaHaptics.lightTap(composeView)
                     dispatchFrame(engine.onButtonDown(id, mask))
+                    if (latestConfig.hapticOnPress) VelaHaptics.lightTap(composeView)
                 },
                 onButtonUp = { id ->
                     dispatchFrame(engine.onButtonUp(id))
@@ -656,15 +663,15 @@ fun VirtualGamepadOverlay(
             glyphStyle = cleanConfig.glyphStyle,
             opacity = cleanConfig.opacity,
             editMode = editMode,
-            throttleLocked = visualState.throttleLocked,
+            throttleLockedState = throttleLockedState,
             onStepOpacity = { delta ->
                 VelaHaptics.tick(composeView)
                 val nextOpacity = stepVirtualGamepadOpacity(latestConfig.opacity, delta)
                 onConfigChange(latestConfig.copy(opacity = nextOpacity).sanitized())
             },
             onUnlockThrottle = {
-                if (latestConfig.hapticOnPress) VelaHaptics.confirm(composeView)
                 dispatchFrame(engine.setThrottleLocked(false))
+                if (latestConfig.hapticOnPress) VelaHaptics.confirm(composeView)
             },
             onToggleEditMode = {
                 VelaHaptics.tick(composeView)
@@ -828,7 +835,7 @@ private fun AnchoredControlContainer(
 
 @Composable
 private fun SwipeLookCameraZone(
-    visualState: VirtualGamepadVisualState,
+    visualStateProvider: () -> VirtualGamepadVisualState,
     opacity: Float,
     resetToken: Int,
     onSwipeDown: (Long, Float, Float, Long) -> Unit,
@@ -839,6 +846,9 @@ private fun SwipeLookCameraZone(
     val latestOnDown by rememberUpdatedState(onSwipeDown)
     val latestOnMove by rememberUpdatedState(onSwipeMove)
     val latestOnUp by rememberUpdatedState(onSwipeUp)
+    val isActive by remember(visualStateProvider) {
+        derivedStateOf { visualStateProvider().swipeLookActive }
+    }
 
     Box(
         modifier = modifier
@@ -874,13 +884,14 @@ private fun SwipeLookCameraZone(
                 }
             }
     ) {
-        if (visualState.swipeLookActive) {
+        if (isActive) {
             Canvas(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .size(56.dp)
                     .alpha((opacity * 0.7f).coerceIn(0.2f, 0.7f))
             ) {
+                val vs = visualStateProvider()
                 val center = Offset(size.width * 0.5f, size.height * 0.5f)
                 val radius = size.minDimension * 0.38f
                 drawCircle(
@@ -890,8 +901,8 @@ private fun SwipeLookCameraZone(
                     style = Stroke(width = 1.5.dp.toPx())
                 )
                 val indicator = Offset(
-                    x = center.x + visualState.swipeLookX * radius,
-                    y = center.y - visualState.swipeLookY * radius
+                    x = center.x + vs.swipeLookX * radius,
+                    y = center.y - vs.swipeLookY * radius
                 )
                 drawCircle(
                     color = VelaColors.AccentCyan,
@@ -906,12 +917,8 @@ private fun SwipeLookCameraZone(
 @Composable
 private fun VirtualThumbstickControl(
     label: String,
-    isActive: Boolean,
-    isThumbPressed: Boolean,
-    puckX: Float,
-    puckY: Float,
-    anchorShiftX: Float,
-    anchorShiftY: Float,
+    isLeft: Boolean,
+    visualStateProvider: () -> VirtualGamepadVisualState,
     size: Dp,
     opacity: Float,
     editMode: Boolean,
@@ -926,6 +933,16 @@ private fun VirtualThumbstickControl(
     val latestOnDown by rememberUpdatedState(onDown)
     val latestOnMove by rememberUpdatedState(onMove)
     val latestOnUp by rememberUpdatedState(onUp)
+    val thumbMask = if (isLeft) VirtualGamepadButtons.LEFT_THUMB else VirtualGamepadButtons.RIGHT_THUMB
+    val isActiveForLabel by remember(visualStateProvider, isLeft) {
+        derivedStateOf {
+            val vs = visualStateProvider()
+            if (isLeft) vs.leftStickActive else vs.rightStickActive
+        }
+    }
+    val isThumbPressedForLabel by remember(visualStateProvider, thumbMask) {
+        derivedStateOf { (visualStateProvider().pressedButtons and thumbMask) != 0 }
+    }
 
     val pointerModifier = if (!editMode) {
         Modifier.pointerInput(sizePx, travelRadiusPx, resetToken) {
@@ -980,6 +997,15 @@ private fun VirtualThumbstickControl(
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
+            // Read visual state strictly in the Draw phase so 120-240Hz stick drags never trigger
+            // Compose recomposition anywhere in the overlay tree.
+            val vs = visualStateProvider()
+            val isActive = if (isLeft) vs.leftStickActive else vs.rightStickActive
+            val isThumbPressed = (vs.pressedButtons and thumbMask) != 0
+            val puckX = if (isLeft) vs.leftPuckX else vs.rightPuckX
+            val puckY = if (isLeft) vs.leftPuckY else vs.rightPuckY
+            val anchorShiftX = if (isLeft) vs.leftAnchorShiftX else vs.rightAnchorShiftX
+            val anchorShiftY = if (isLeft) vs.leftAnchorShiftY else vs.rightAnchorShiftY
             val (baseCenterX, baseCenterY) = computeThumbstickVisualBaseCenter(
                 centerX = this.size.width * 0.5f,
                 centerY = this.size.height * 0.5f,
@@ -1044,12 +1070,12 @@ private fun VirtualThumbstickControl(
             )
         }
 
-        if (!isActive) {
+        if (!isActiveForLabel) {
             Text(
                 text = label,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = if (isThumbPressed) VelaColors.AccentCyan else VelaColors.TextSecondary
+                color = if (isThumbPressedForLabel) VelaColors.AccentCyan else VelaColors.TextSecondary
             )
         }
     }
@@ -1057,7 +1083,7 @@ private fun VirtualThumbstickControl(
 
 @Composable
 private fun VirtualDpadControl(
-    pressedMask: Int,
+    pressedMaskProvider: () -> Int,
     size: Dp,
     opacity: Float,
     editMode: Boolean,
@@ -1124,6 +1150,7 @@ private fun VirtualDpadControl(
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
+            val pressedMask = pressedMaskProvider()
             val w = this.size.width
             val h = this.size.height
             val armThick = w * 0.31f
@@ -1198,7 +1225,7 @@ private data class FaceButtonSpec(
 @Composable
 private fun VirtualFaceClusterControl(
     glyphStyle: VirtualGamepadGlyphStyle,
-    pressedButtons: Int,
+    pressedButtonsState: State<Int>,
     size: Dp,
     opacity: Float,
     editMode: Boolean,
@@ -1293,6 +1320,7 @@ private fun VirtualFaceClusterControl(
             .then(pointerModifier)
     ) {
         val centerOffsetPx = sizePx * 0.5f
+        val pressedButtons = pressedButtonsState.value
         buttons.forEach { spec ->
             val pressed = (pressedButtons and spec.mask) != 0
             val bx = centerOffsetPx + spec.normOffsetX * orbitRadiusPx - buttonRadiusPx
@@ -1324,9 +1352,8 @@ private fun VirtualFaceClusterControl(
 @Composable
 private fun LeftShoulderCluster(
     glyphStyle: VirtualGamepadGlyphStyle,
-    ltActive: Boolean,
-    lbActive: Boolean,
-    l3Active: Boolean,
+    ltActiveState: State<Boolean>,
+    pressedButtonsState: State<Int>,
     opacity: Float,
     editMode: Boolean,
     resetToken: Int,
@@ -1335,6 +1362,10 @@ private fun LeftShoulderCluster(
     onButtonDown: (Long, Int) -> Unit,
     onButtonUp: (Long) -> Unit
 ) {
+    val ltActive = ltActiveState.value
+    val pressedButtons = pressedButtonsState.value
+    val lbActive = (pressedButtons and VirtualGamepadButtons.LEFT_SHOULDER) != 0
+    val l3Active = (pressedButtons and VirtualGamepadButtons.LEFT_THUMB) != 0
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1387,11 +1418,10 @@ private fun LeftShoulderCluster(
 @Composable
 private fun RightShoulderCluster(
     glyphStyle: VirtualGamepadGlyphStyle,
-    rtActive: Boolean,
-    throttleLocked: Boolean,
+    rtActiveState: State<Boolean>,
+    throttleLockedState: State<Boolean>,
     showThrottleLockToggle: Boolean,
-    rbActive: Boolean,
-    r3Active: Boolean,
+    pressedButtonsState: State<Int>,
     opacity: Float,
     editMode: Boolean,
     resetToken: Int,
@@ -1401,6 +1431,11 @@ private fun RightShoulderCluster(
     onButtonDown: (Long, Int) -> Unit,
     onButtonUp: (Long) -> Unit
 ) {
+    val rtActive = rtActiveState.value
+    val throttleLocked = throttleLockedState.value
+    val pressedButtons = pressedButtonsState.value
+    val rbActive = (pressedButtons and VirtualGamepadButtons.RIGHT_SHOULDER) != 0
+    val r3Active = (pressedButtons and VirtualGamepadButtons.RIGHT_THUMB) != 0
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1472,15 +1507,17 @@ private fun RightShoulderCluster(
 @Composable
 private fun CenterSystemBarCluster(
     glyphStyle: VirtualGamepadGlyphStyle,
-    backActive: Boolean,
-    touchpadActive: Boolean,
-    startActive: Boolean,
+    pressedButtonsState: State<Int>,
     opacity: Float,
     editMode: Boolean,
     resetToken: Int,
     onButtonDown: (Long, Int) -> Unit,
     onButtonUp: (Long) -> Unit
 ) {
+    val pressedButtons = pressedButtonsState.value
+    val backActive = (pressedButtons and VirtualGamepadButtons.BACK) != 0
+    val touchpadActive = (pressedButtons and VirtualGamepadButtons.TOUCHPAD) != 0
+    val startActive = (pressedButtons and VirtualGamepadButtons.START) != 0
     Row(
         modifier = Modifier
             .fillMaxSize()
@@ -1670,7 +1707,7 @@ private fun TopGamepadStatusStrip(
     glyphStyle: VirtualGamepadGlyphStyle,
     opacity: Float,
     editMode: Boolean,
-    throttleLocked: Boolean,
+    throttleLockedState: State<Boolean>,
     onStepOpacity: (Float) -> Unit,
     onUnlockThrottle: () -> Unit,
     onToggleEditMode: () -> Unit,
@@ -1678,6 +1715,7 @@ private fun TopGamepadStatusStrip(
     onCloseOverlay: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val throttleLocked = throttleLockedState.value
     var requestedExpanded by remember { mutableStateOf(false) }
     var idleDimmed by remember { mutableStateOf(false) }
     var interactionSeq by remember { mutableIntStateOf(0) }

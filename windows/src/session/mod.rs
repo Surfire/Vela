@@ -4539,7 +4539,7 @@ async fn handle_session_with_endpoints(
                     if !sent_ext_caps_ack {
                         session
                             .send_control(&ControlMessage::ProtocolExtensionCapabilities {
-                                version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                                version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V4,
                                 supports_desktop_state_v2: true,
                                 supports_display_geometry_v2: true,
                             })
@@ -4560,7 +4560,7 @@ async fn handle_session_with_endpoints(
                     }
                     info!(
                         "Negotiated ProtocolExtensionCapabilities: peer_v{version} (ack=v{}), desktop_v2={supports_desktop_state_v2}, geometry_v2={supports_display_geometry_v2}, audio_10ms={}",
-                        vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                        vela_protocol::PROTOCOL_EXTENSION_VERSION_V4,
                         audio_frame_10ms_flag.load(Ordering::Acquire),
                     );
                 }
@@ -14304,7 +14304,7 @@ mod tests {
                 .unwrap()
             {
                 ControlMessage::ProtocolExtensionCapabilities {
-                    version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                    version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V4,
                     ..
                 } => {
                     saw_v3_ack = true;

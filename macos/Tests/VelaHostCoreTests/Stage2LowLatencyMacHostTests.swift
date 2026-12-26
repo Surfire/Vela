@@ -4,14 +4,14 @@ import XCTest
 @testable import VelaHostCore
 
 final class Stage2LowLatencyMacHostTests: XCTestCase {
-    // MARK: - ProtocolExtensionCapabilities v3
+    // MARK: - ProtocolExtensionCapabilities v4
 
-    func testProtocolExtensionCapabilitiesDefaultAndHostAckAdvertiseVersion3() throws {
+    func testProtocolExtensionCapabilitiesDefaultAndHostAckAdvertiseVersion4() throws {
         let defaultCaps = try XCTUnwrap(ProtocolCodec.protocolExtensionCapabilitiesJSON())
         guard case let .protocolExtensionCapabilities(ver, desktopV2, geomV2) = ProtocolCodec.decodeControl(defaultCaps) else {
             return XCTFail("Expected .protocolExtensionCapabilities")
         }
-        XCTAssertEqual(ver, 3)
+        XCTAssertEqual(ver, 4)
         XCTAssertTrue(desktopV2)
         XCTAssertTrue(geomV2)
 
@@ -25,15 +25,15 @@ final class Stage2LowLatencyMacHostTests: XCTestCase {
         let ctrl = HostSessionController()
         ctrl.onControlSentForTest = { sink.append($0) }
         ctrl.testProcessControlSync(.protocolExtensionCapabilities(
-            version: 3,
+            version: 4,
             supportsDesktopStateV2: true,
             supportsDisplayGeometryV2: true
         ))
 
         let acks = sink.all.compactMap { ProtocolCodec.decodeHostControl($0) }
         XCTAssertTrue(
-            acks.contains(.protocolExtensionCapabilities(version: 3, supportsDesktopStateV2: true, supportsDisplayGeometryV2: true)),
-            "macOS host must advertise ProtocolExtensionCapabilities v3 with desktopV2=true and displayGeomV2=true; got \(acks)"
+            acks.contains(.protocolExtensionCapabilities(version: 4, supportsDesktopStateV2: true, supportsDisplayGeometryV2: true)),
+            "macOS host must advertise ProtocolExtensionCapabilities v4 with desktopV2=true and displayGeomV2=true; got \(acks)"
         )
     }
 
@@ -103,6 +103,24 @@ final class Stage2LowLatencyMacHostTests: XCTestCase {
         }
 
         let ctrl = HostSessionController()
+        // Stub text injection dependencies so `.textCommit` never touches live NSPasteboard
+        // (`DispatchQueue.main.sync`), which would ABBA-deadlock against `testWaitForWorkQueueSync()`
+        // on idle Macs or headless CI runners.
+        ctrl.inputEngine.textInjectionDepsOverrideForTest = InputAndAXEngine.TextInjectionDependencies(
+            frontmostApp: { (pid: 4242, bundleId: "com.apple.TextEdit") },
+            queryFocusedAX: {
+                InputAndAXEngine.AXTextFocusSnapshot(
+                    focusedPid: 4242,
+                    focusedBundleId: "com.apple.TextEdit",
+                    canUseAX: true,
+                    tryAXInsert: { _ in true }
+                )
+            },
+            dispatchCGEventUnicode: { _, _ in true },
+            dispatchTransientClipboardPaste: { _, _, _, _ in .injected(.transientClipboardPaste(text: "")) },
+            isElectronBundle: { _, _ in false },
+            diagnosticLogger: { _, _ in }
+        )
         let recorder = FastRecorder()
         let keyHandled = expectation(description: ".key completes on inputFastQueue while workQueue is blocked")
         let textHandled = expectation(description: ".textCommit completes on workQueue after workQueue unblocks")

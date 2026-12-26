@@ -234,6 +234,26 @@ impl FastInputSender {
             return true;
         }
 
+        if pkt.op == FastInputOp::GamepadState as u8 && is_coalescable_fast_input(&pkt) {
+            let slot = pkt.flags & vela_protocol::GAMEPAD_FLAG_SLOT_MASK;
+            // Eagerly coalesce consecutive steady-analog updates for the same slot & button mask
+            // in-place so high-rate (120-240Hz) stick/trigger drags always send the freshest angle
+            // with zero FIFO backlog, while never crossing a reliable edge or button change.
+            for queued in inner.queue.iter_mut().rev() {
+                if queued.op == FastInputOp::GamepadState as u8
+                    && (queued.flags & vela_protocol::GAMEPAD_FLAG_SLOT_MASK) == slot
+                {
+                    if is_coalescable_fast_input(queued) && queued.aux == pkt.aux {
+                        *queued = pkt;
+                        drop(inner);
+                        self.shared.notify.notify_one();
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+
         if is_coalescable_fast_input(&pkt) && inner.queue.len() >= coalescable_limit {
             return false;
         }
@@ -7327,29 +7347,22 @@ mod tests {
     #[test]
     fn enqueue_fast_input_reserves_capacity_for_reliable_stick_release_under_drag_flood() {
         let (tx, mut rx) = fast_input_channel(256);
-        let drag = vela_protocol::GamepadState {
-            slot: 0,
-            buttons: 0,
-            lx: 0.85,
-            ly: 0.0,
-            rx: 0.0,
-            ry: 0.0,
-            lt: 0,
-            rt: 0,
-        }
-        .to_fast_packet(false);
-
-        let mut accepted_drags = 0usize;
-        for _ in 0..300 {
-            if enqueue_fast_input(&tx, drag) {
-                accepted_drags += 1;
+        // 1. High-rate GamepadState drags eagerly coalesce in-place to the latest sample per slot
+        //    (zero FIFO backlog!), never blocking reliable edges or crossing button transitions.
+        for i in 1..=300u32 {
+            let drag = vela_protocol::GamepadState {
+                slot: 0,
+                buttons: 0,
+                lx: (i as f32) / 300.0,
+                ly: -0.25,
+                rx: 0.0,
+                ry: 0.0,
+                lt: 0,
+                rt: 0,
             }
+            .to_fast_packet(false);
+            assert!(enqueue_fast_input(&tx, drag));
         }
-        assert_eq!(
-            accepted_drags,
-            256 - FAST_INPUT_RELIABLE_RESERVE,
-            "continuous drag motion must stop before exhausting the reliable-edge reserve"
-        );
 
         let reliable_release = vela_protocol::GamepadState {
             slot: 0,
@@ -7364,22 +7377,68 @@ mod tests {
         .to_fast_packet(true);
         assert!(
             enqueue_fast_input(&tx, reliable_release),
-            "reliable stick release must succeed even when continuous drag saturated the non-reserved queue"
+            "reliable stick release must succeed after continuous drag flood"
         );
+
+        // Post-edge analog drag MUST NOT overwrite the pre-edge drag or cross `reliable_release`.
+        let post_edge_drag = vela_protocol::GamepadState {
+            slot: 0,
+            buttons: 0,
+            lx: -0.5,
+            ly: 0.5,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 255,
+        }
+        .to_fast_packet(false);
+        assert!(enqueue_fast_input(&tx, post_edge_drag));
 
         let neutral_without_flag = vela_protocol::GamepadState::default().to_fast_packet(false);
         assert!(
             enqueue_fast_input(&tx, neutral_without_flag),
-            "neutral reset snapshot must succeed using the reliable-edge reserve"
+            "neutral reset snapshot must succeed"
         );
 
         let mut drained = Vec::new();
         while let Some(p) = rx.try_recv() {
             drained.push(p);
         }
-        assert_eq!(drained.len(), accepted_drags + 2);
-        assert_eq!(drained[drained.len() - 2], reliable_release);
-        assert_eq!(drained[drained.len() - 1], neutral_without_flag);
+        assert_eq!(
+            drained.len(),
+            4,
+            "300 continuous drags must coalesce to 1 latest packet ahead of reliable edges"
+        );
+        assert!((drained[0].f0 - 1.0).abs() < 1e-6);
+        assert_eq!(drained[1], reliable_release);
+        assert_eq!(drained[2], post_edge_drag);
+        assert_eq!(drained[3], neutral_without_flag);
+
+        // 2. Non-coalescing PointerMove floods still shed at `256 - FAST_INPUT_RELIABLE_RESERVE`
+        //    so reliable gamepad releases ALWAYS succeed using the reserved tail slots.
+        let pm = FastInputPacket {
+            op: FastInputOp::PointerMove as u8,
+            flags: 0,
+            aux: 0,
+            f0: 0.5,
+            f1: 0.5,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        let mut accepted_moves = 0usize;
+        for _ in 0..300 {
+            if enqueue_fast_input(&tx, pm) {
+                accepted_moves += 1;
+            }
+        }
+        assert_eq!(
+            accepted_moves,
+            256 - FAST_INPUT_RELIABLE_RESERVE,
+            "PointerMove flood must stop before exhausting the reliable-edge reserve"
+        );
+        assert!(enqueue_fast_input(&tx, reliable_release));
+        assert!(enqueue_fast_input(&tx, neutral_without_flag));
     }
 
     #[test]

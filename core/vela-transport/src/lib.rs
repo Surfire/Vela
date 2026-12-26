@@ -19,9 +19,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -36,11 +34,11 @@ use vela_protocol::{
     CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp, FastInputPacket,
     FileStreamHeader, GAMEPAD_FLAG_GEN_MASK, GAMEPAD_FLAG_RELIABLE_EDGE, GAMEPAD_FLAG_SLOT_MASK,
     GAMEPAD_MAX_SLOTS, MAX_CONTROL_MSG_BYTES, POINTER_DELTA_FLAG_CUMULATIVE,
-    PROTOCOL_EXTENSION_VERSION_V3, PointerDeltaCumTracker, QUIC_RFC9000_MIN_UDP_PAYLOAD,
-    RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES, RTC_PROTOCOL_VERSION,
-    RtcCapabilitiesHeader, StillFrameHeader, UniStreamKind, VideoFeedbackDatagram,
-    VideoFrameHeader, decode_control, decode_gamepad_gen, encode_control, encode_gamepad_gen,
-    is_gamepad_gen_stale, unpack_gamepad_triggers,
+    PROTOCOL_EXTENSION_VERSION_V3, PROTOCOL_EXTENSION_VERSION_V4, PointerDeltaCumTracker,
+    QUIC_RFC9000_MIN_UDP_PAYLOAD, RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES,
+    RTC_PROTOCOL_VERSION, RtcCapabilitiesHeader, StillFrameHeader, UniStreamKind,
+    VideoFeedbackDatagram, VideoFrameHeader, decode_control, decode_gamepad_gen, encode_control,
+    encode_gamepad_gen, unpack_gamepad_triggers,
 };
 
 pub use abr::{
@@ -4349,7 +4347,51 @@ pub struct ConnectionStatsSnapshot {
     pub sent_bytes: u64,
 }
 
-const GAMEPAD_GEN_UNSET: u8 = 0xFF;
+#[derive(Debug, Default, Clone, Copy)]
+struct GamepadRxGenState {
+    /// Unwrapped monotonic generation of the latest reliable `0x05` packet received (`0` before any).
+    reliable_gen: u64,
+    /// Unwrapped monotonic generation of the latest emitted gamepad packet (`0` before any).
+    applied_gen: u64,
+}
+
+impl GamepadRxGenState {
+    /// Evaluates cross-channel generation fencing for a `FastInputOp::GamepadState` packet.
+    ///
+    /// - Reliable `0x05`: advances unwrapped `reliable_gen`; drops if already applied speculatively
+    ///   via `0x15` (`reliable_gen <= applied_gen`) so a delayed retransmission can never duplicate
+    ///   an edge or overwrite fresher `0x15` analog stick motion; preserves `step == 0` fallback
+    ///   analog packets when datagrams are unavailable (`reliable_gen == applied_gen`).
+    /// - Unreliable `0x15`: accepts steady analog updates at the currently applied generation
+    ///   (`diff == 0 && applied_gen > 0`) OR a contiguous single-step speculative edge (`diff == 1`
+    ///   with lead `< 14`) so 5G `0x05` HOL stalls cannot delay button presses/releases while
+    ///   non-contiguous jumps (e.g. dropped `A Down` followed by `A Up`) wait for reliable `0x05`
+    ///   and 4-bit wraparound aliasing is structurally impossible.
+    fn accept(&mut self, pkt_gen: u8, via_reliable_stream: bool) -> bool {
+        if via_reliable_stream {
+            let step = pkt_gen.wrapping_sub((self.reliable_gen & 0x0F) as u8) & 0x0F;
+            if step == 0 {
+                return self.reliable_gen >= self.applied_gen;
+            }
+            self.reliable_gen = self.reliable_gen.saturating_add(u64::from(step));
+            if self.reliable_gen <= self.applied_gen {
+                return false;
+            }
+            self.applied_gen = self.reliable_gen;
+            true
+        } else {
+            let diff = pkt_gen.wrapping_sub((self.applied_gen & 0x0F) as u8) & 0x0F;
+            if diff == 0 && self.applied_gen > 0 {
+                true
+            } else if diff == 1 && self.applied_gen.saturating_sub(self.reliable_gen) < 14 {
+                self.applied_gen = self.applied_gen.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct LastGamepadWireState {
@@ -4376,7 +4418,7 @@ impl LastGamepadWireState {
 
 struct FastInputRxState {
     rx: mpsc::Receiver<(FastInputPacket, bool)>,
-    gamepad_reliable_gen: [Option<u8>; GAMEPAD_MAX_SLOTS as usize],
+    gamepad_gen_state: [GamepadRxGenState; GAMEPAD_MAX_SLOTS as usize],
     pointer_delta_tracker: PointerDeltaCumTracker,
 }
 
@@ -4470,12 +4512,6 @@ impl VelaSession {
         let (still_tx, still_rx) = mpsc::channel(8);
         let (disposable_skip_tx, disposable_skip_rx) = mpsc::channel(64);
         let (fast_input_tx, fast_input_rx) = mpsc::channel::<(FastInputPacket, bool)>(256);
-        let rx_gamepad_reliable_gen: Arc<[AtomicU8; GAMEPAD_MAX_SLOTS as usize]> = Arc::new([
-            AtomicU8::new(GAMEPAD_GEN_UNSET),
-            AtomicU8::new(GAMEPAD_GEN_UNSET),
-            AtomicU8::new(GAMEPAD_GEN_UNSET),
-            AtomicU8::new(GAMEPAD_GEN_UNSET),
-        ]);
         let (cursor_tx, cursor_rx) = mpsc::channel(64);
         let (asset_tx, asset_rx) = mpsc::channel(16);
         let (client_audio_tx, client_audio_rx) = mpsc::channel(64);
@@ -4519,7 +4555,6 @@ impl VelaSession {
         let demux_rtc_sender = rtc_sender.clone();
         let demux_rtc_peer_capable = rtc_peer_capable.clone();
         let uni_fast_input_tx = fast_input_tx.clone();
-        let uni_gamepad_reliable_gen = rx_gamepad_reliable_gen.clone();
         let uni_cursor_tx = cursor_tx.clone();
         let uni_dgram_cursor_pos = last_dgram_cursor_pos.clone();
         let binary_asset_sem = Arc::new(tokio::sync::Semaphore::new(
@@ -4545,7 +4580,6 @@ impl VelaSession {
                 let still_tx = still_tx.clone();
                 let disposable_skip_tx = disposable_skip_tx.clone();
                 let fast_input_tx = uni_fast_input_tx.clone();
-                let gamepad_reliable_gen = uni_gamepad_reliable_gen.clone();
                 let cursor_tx = uni_cursor_tx.clone();
                 let dgram_cursor_pos = uni_dgram_cursor_pos.clone();
                 let asset_tx = asset_tx.clone();
@@ -4638,13 +4672,6 @@ impl VelaSession {
                             let mut buf = [0u8; FastInputPacket::WIRE_LEN];
                             while uni.read_exact(&mut buf).await.is_ok() {
                                 if let Ok(pkt) = FastInputPacket::decode(&buf) {
-                                    if matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState))
-                                        && let Some(gen_val) = decode_gamepad_gen(pkt.flags)
-                                    {
-                                        let slot = (pkt.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
-                                        gamepad_reliable_gen[slot]
-                                            .store(gen_val, Ordering::Release);
-                                    }
                                     // Reliable `0x05` carries cumulative `PointerDelta`, scroll,
                                     // button/contact transitions, and stick/trigger zero releases;
                                     // apply natural backpressure rather than silently dropping.
@@ -4825,7 +4852,6 @@ impl VelaSession {
         let dgram_last_shard = rtc_last_shard_at.clone();
         let dgram_cursor_pos = last_dgram_cursor_pos.clone();
         let dgram_path_epoch = path_epoch.clone();
-        let dgram_gamepad_reliable_gen = rx_gamepad_reliable_gen.clone();
         let dgram_handle = tokio::spawn(async move {
             let mut last_fast_seq: Option<u32> = None;
             let mut last_cursor_seq: Option<u32> = None;
@@ -4840,18 +4866,6 @@ impl VelaSession {
                             && is_newer_dgram_seq(dg.seq, last_fast_seq)
                         {
                             last_fast_seq = Some(dg.seq);
-                            if matches!(dg.packet.op_kind(), Ok(FastInputOp::GamepadState))
-                                && let Some(pkt_gen) = decode_gamepad_gen(dg.packet.flags)
-                            {
-                                let slot = (dg.packet.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
-                                let latest =
-                                    dgram_gamepad_reliable_gen[slot].load(Ordering::Acquire);
-                                if latest != GAMEPAD_GEN_UNSET
-                                    && is_gamepad_gen_stale(pkt_gen, latest)
-                                {
-                                    continue;
-                                }
-                            }
                             let _ = fast_input_tx.try_send((dg.packet, false));
                         }
                     }
@@ -4934,17 +4948,18 @@ impl VelaSession {
                         if let Ok(dg) = AudioFrameDatagram::decode_bytes(dgram)
                             && is_newer_dgram_seq(dg.seq, last_audio_seq)
                         {
-                            // Zero-RTT 1-packet redundancy recovery: when exactly 1 packet was
-                            // dropped (`dg.seq == prev + 2`) and `prev_opus` is present, emit the
-                            // recovered missing packet ahead of `curr_opus` in exact seq order.
-                            if let Some(prev_seq) = last_audio_seq
-                                && dg.seq == prev_seq.wrapping_add(2)
-                                && dg.has_prev()
-                            {
-                                dgram_audio_tx.push_fresh((
-                                    dg.prev_audio_frame_header(),
-                                    dg.prev_opus.clone(),
-                                ));
+                            // Zero-RTT redundancy recovery: whenever >=1 packet was dropped
+                            // (`gap in 2..=64`) and `prev_opus` is present, emit the recovered
+                            // `seq - 1` frame ahead of `curr_opus` in exact seq order (recovers
+                            // 1-packet drops completely and cuts 2+ burst drops by 1 frame).
+                            if let Some(prev_seq) = last_audio_seq {
+                                let gap = dg.seq.wrapping_sub(prev_seq);
+                                if (2..=64).contains(&gap) && dg.has_prev() {
+                                    dgram_audio_tx.push_fresh((
+                                        dg.prev_audio_frame_header(),
+                                        dg.prev_opus.clone(),
+                                    ));
+                                }
                             }
                             last_audio_seq = Some(dg.seq);
                             dgram_audio_tx.push_fresh((dg.to_audio_frame_header(), dg.curr_opus));
@@ -5118,7 +5133,7 @@ impl VelaSession {
             }),
             fast_input_rx: Mutex::new(FastInputRxState {
                 rx: fast_input_rx,
-                gamepad_reliable_gen: [None; GAMEPAD_MAX_SLOTS as usize],
+                gamepad_gen_state: [GamepadRxGenState::default(); GAMEPAD_MAX_SLOTS as usize],
                 pointer_delta_tracker: PointerDeltaCumTracker::new(),
             }),
             cursor_rx: Mutex::new(cursor_rx),
@@ -6065,6 +6080,12 @@ impl VelaSession {
         self.peer_ext_version() >= PROTOCOL_EXTENSION_VERSION_V3
     }
 
+    /// Returns `true` when the peer negotiated v4 extensions (`peer_ext_version >= 4`), enabling
+    /// dual-path speculative `0x15` + reliable `0x05` gamepad edge delivery with receiver dedup.
+    pub fn supports_gamepad_dual_path_v4(&self) -> bool {
+        self.peer_ext_version() >= PROTOCOL_EXTENSION_VERSION_V4
+    }
+
     /// Returns `(pointer_delta_dgram_sent, pointer_delta_stream_sent)` counts for this session.
     pub fn pointer_delta_transport_counts(&self) -> (u32, u32) {
         (
@@ -6669,44 +6690,60 @@ impl VelaSession {
             Ok(FastInputOp::PointerButton | FastInputOp::Key) => false,
             _ => false,
         };
+        let is_gamepad = matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState));
         let is_pointer_delta = pkt.op == FastInputOp::PointerDelta as u8;
-
-        if use_datagram
-            && self
+        let datagrams_supported = self
+            .conn
+            .max_datagram_size()
+            .is_some_and(|max| max >= FastInputDatagram::WIRE_LEN);
+        // Helper closure: synchronously assigns monotonic `0x15` seq + enqueues datagram.
+        let try_send_fast_dgram = |packet: FastInputPacket| -> bool {
+            if !datagrams_supported
+                || self.conn.datagram_send_buffer_space() < FastInputDatagram::WIRE_LEN
+            {
+                return false;
+            }
+            let mut seq_guard = self
+                .fast_input_dgram_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let seq = *seq_guard;
+            let dg = FastInputDatagram { seq, packet };
+            let mut wire = [0u8; FastInputDatagram::WIRE_LEN];
+            dg.encode(&mut wire);
+            if self
                 .conn
-                .max_datagram_size()
-                .is_some_and(|max| max >= FastInputDatagram::WIRE_LEN)
-            && self.conn.datagram_send_buffer_space() >= FastInputDatagram::WIRE_LEN
-        {
-            // Serialize sequence assignment + datagram enqueue synchronously so concurrent callers
-            // can never invert `0x15` wire sequence numbers or have newer motion rejected as stale.
-            let sent_via_dgram = {
-                let mut seq_guard = self
-                    .fast_input_dgram_seq
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let seq = *seq_guard;
-                let dg = FastInputDatagram { seq, packet: pkt };
-                let mut wire = [0u8; FastInputDatagram::WIRE_LEN];
-                dg.encode(&mut wire);
-                if self
-                    .conn
-                    .send_datagram(Bytes::copy_from_slice(&wire))
-                    .is_ok()
-                {
-                    *seq_guard = seq.wrapping_add(1);
-                    true
-                } else {
-                    false
-                }
-            };
-            if sent_via_dgram {
+                .send_datagram(Bytes::copy_from_slice(&wire))
+                .is_ok()
+            {
+                *seq_guard = seq.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+
+        if use_datagram {
+            if try_send_fast_dgram(pkt) {
                 if is_pointer_delta {
                     self.pointer_delta_dgram_sent
                         .fetch_add(1, Ordering::Relaxed);
                 }
                 return Ok(());
             }
+            // When QUIC datagrams ARE supported on this connection, never spill an obsolete
+            // steady-analog gamepad frame onto reliable `0x05` just because the datagram buffer
+            // is momentarily full (a fresh sample arrives in ~4-8ms; spilling into `0x05` adds HOL).
+            if is_gamepad && datagrams_supported {
+                return Ok(());
+            }
+        } else if is_gamepad && datagrams_supported && self.supports_gamepad_dual_path_v4() {
+            // Dual-path zero-HOL gamepad edge delivery (ext_v4+): fire a speculative `0x15`
+            // datagram BEFORE awaiting the reliable `0x05` stream lock so button presses, trigger
+            // pulls, and neutral releases arrive in 0.5 RTT even during 5G `0x05` stalls, while
+            // the reliable `0x05` backup guarantees eventual delivery and receiver dedup drops the
+            // duplicate without overwriting fresher analog stick motion.
+            let _ = try_send_fast_dgram(pkt);
         }
 
         let mut wire = [0u8; FastInputPacket::WIRE_LEN];
@@ -6746,11 +6783,7 @@ impl VelaSession {
                 && let Some(pkt_gen) = decode_gamepad_gen(pkt.flags)
             {
                 let slot = (pkt.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
-                if via_reliable_stream {
-                    guard.gamepad_reliable_gen[slot] = Some(pkt_gen);
-                } else if guard.gamepad_reliable_gen[slot]
-                    .is_some_and(|latest| is_gamepad_gen_stale(pkt_gen, latest))
-                {
+                if !guard.gamepad_gen_state[slot].accept(pkt_gen, via_reliable_stream) {
                     continue;
                 }
                 pkt.flags &= !GAMEPAD_FLAG_GEN_MASK;
@@ -14563,5 +14596,255 @@ mod tests {
             btn_pkt.decode_pointer_button()
         );
         assert_eq!(rx_key.decode_key(), key_pkt.decode_key());
+    }
+
+    #[test]
+    fn gamepad_rx_gen_state_dedups_dual_path_preserves_quick_taps_and_survives_wraparound() {
+        let mut st = GamepadRxGenState::default();
+
+        // 1. V4 dual-path edge gen=1 arrives via 0x15 first (0ms HOL), then steady analog stick
+        //    at gen=1, then delayed reliable 0x05 backup for gen=1 MUST be dropped!
+        assert!(st.accept(1, false), "first speculative 0x15 edge accepted");
+        assert!(st.accept(1, false), "steady 0x15 analog at gen=1 accepted");
+        assert!(
+            !st.accept(1, true),
+            "delayed 0x05 backup for already-applied gen=1 must be dropped"
+        );
+
+        // 2. Quick tap: A Down (gen=2, UDP dropped) -> A Up (gen=3, UDP arrives first).
+        //    Non-contiguous 0x15 (diff=2) MUST be rejected so reliable 0x05 delivers A Down -> A Up!
+        assert!(
+            !st.accept(3, false),
+            "non-contiguous 0x15 (gen=3 while applied=1) must not swallow dropped A Down"
+        );
+        assert!(st.accept(2, true), "reliable 0x05 delivers A Down (gen=2)");
+        assert!(st.accept(3, true), "reliable 0x05 delivers A Up (gen=3)");
+        assert!(
+            !st.accept(2, false),
+            "stale delayed 0x15 (gen=2) after gen=3 must be dropped"
+        );
+
+        // 3. 14 contiguous speculative 0x15 edges ahead of stalled 0x05 succeed; 15th holds off
+        //    until 0x05 drains so 4-bit wraparound can never alias!
+        for i in 1u8..=14 {
+            let g = (3u8.wrapping_add(i)) & 0x0F;
+            assert!(
+                st.accept(g, false),
+                "speculative lead {i}/14 (gen={g}) must be accepted"
+            );
+        }
+        let blocked_g = (3u8.wrapping_add(15)) & 0x0F;
+        assert!(
+            !st.accept(blocked_g, false),
+            "15th speculative lead must hold off to prevent 4-bit wraparound aliasing"
+        );
+        // Reliable 0x05 catches up all 14 already-applied edges (dropped as duplicates), then
+        // delivers the 15th edge cleanly and unblocks future wraparound generations!
+        for i in 1u8..=14 {
+            let g = (3u8.wrapping_add(i)) & 0x0F;
+            assert!(
+                !st.accept(g, true),
+                "caught-up 0x05 duplicate {i}/14 (gen={g}) must be dropped"
+            );
+        }
+        assert!(
+            st.accept(blocked_g, true),
+            "15th edge arrives reliably on 0x05 once caught up"
+        );
+        // Continue past 20+ additional generations across multiple 4-bit wraparounds.
+        let mut cur = blocked_g;
+        for _ in 0..24 {
+            cur = cur.wrapping_add(1) & 0x0F;
+            assert!(st.accept(cur, false));
+            assert!(!st.accept(cur, true));
+        }
+
+        // 4. Datagrams-disabled fallback: steady analog on 0x05 with unchanged gen (step=0) passes
+        //    when reliable_gen == applied_gen, but is dropped if a speculative edge is ahead.
+        assert!(
+            st.accept(cur, true),
+            "step=0 0x05 fallback accepted when caught up"
+        );
+        let next = cur.wrapping_add(1) & 0x0F;
+        assert!(st.accept(next, false));
+        assert!(
+            !st.accept(cur, true),
+            "step=0 0x05 fallback dropped when speculative 0x15 edge is already ahead"
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_0x19_burst_loss_recovers_prev_opus_and_v4_gamepad_dual_path_dedups_loopback() {
+        use vela_protocol::{GAMEPAD_BTN_EAST, GAMEPAD_BTN_SOUTH, GamepadState};
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).expect("bind server");
+        let addr = server.local_addr().expect("local_addr");
+        let fp = server.fingerprint_hex().to_string();
+
+        let accept_task = tokio::spawn(async move { server.accept().await.expect("accept") });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        // Negotiate ext_v4 on both directions
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: PROTOCOL_EXTENSION_VERSION_V4,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .unwrap();
+        let host = accept_task.await.unwrap();
+        let _ = host.recv_control().await.unwrap();
+        host.send_control(&ControlMessage::ProtocolExtensionCapabilities {
+            version: PROTOCOL_EXTENSION_VERSION_V4,
+            supports_desktop_state_v2: true,
+            supports_display_geometry_v2: true,
+        })
+        .await
+        .unwrap();
+        let _ = client.recv_control().await.unwrap();
+        assert!(client.supports_gamepad_dual_path_v4());
+        assert!(host.supports_gamepad_dual_path_v4());
+
+        // 1. Audio 0x19 2-packet burst drop (seq=1 arrives, seq=2 & seq=3 dropped, seq=4 arrives
+        //    with prev_opus=pkt3): receiver MUST still recover seq=3 ahead of seq=4!
+        let h1 = AudioFrameHeader {
+            seq: 1,
+            pts_us: 10_000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+        };
+        assert!(
+            host.try_send_audio_datagram(h1, &Bytes::from_static(b"pkt1"), true)
+                .unwrap()
+        );
+        let dg4 = AudioFrameDatagram {
+            seq: 4,
+            pts_us: 40_000,
+            sample_rate_khz: 48,
+            channels: 2,
+            flags: AUDIO_DGRAM_FLAG_FRAME_10MS,
+            curr_opus: Bytes::from_static(b"pkt4"),
+            prev_opus: Bytes::from_static(b"pkt3"),
+        };
+        let mut wire4 = BytesMut::new();
+        dg4.encode(&mut wire4).unwrap();
+        host.conn.send_datagram(wire4.freeze()).unwrap();
+
+        let mut got_audio = Vec::new();
+        for _ in 0..3 {
+            match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+                .await
+                .expect("recv audio timeout")
+                .expect("recv audio")
+            {
+                ReceivedMedia::Audio { header, payload } => {
+                    got_audio.push((header.seq, header.pts_us, payload));
+                }
+                other => panic!("expected Audio, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            got_audio,
+            vec![
+                (1, 10_000, Bytes::from_static(b"pkt1")),
+                (3, 30_000, Bytes::from_static(b"pkt3")),
+                (4, 40_000, Bytes::from_static(b"pkt4")),
+            ],
+            "0x19 burst loss (gap=3) must still recover seq-1 (prev_opus) ahead of curr_opus"
+        );
+
+        // 2. Gamepad v4 dual-path: button edge sends BOTH speculative 0x15 + reliable 0x05,
+        //    and receiver emits EXACTLY ONCE (no duplicate, no stale overwrite by 0x05)!
+        let dgram_seq_before = *client
+            .fast_input_dgram_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let press_a = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH,
+            lx: 0.25,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 255,
+        };
+        let drag_a = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH,
+            lx: 0.85,
+            ly: -0.25,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 255,
+        };
+        let press_b = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH | GAMEPAD_BTN_EAST,
+            lx: 0.85,
+            ly: -0.25,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 255,
+        };
+        client
+            .send_fast_input(press_a.to_fast_packet(true))
+            .await
+            .unwrap();
+        client
+            .send_fast_input(drag_a.to_fast_packet(false))
+            .await
+            .unwrap();
+        client
+            .send_fast_input(press_b.to_fast_packet(false))
+            .await
+            .unwrap();
+        let dgram_seq_after = *client
+            .fast_input_dgram_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            dgram_seq_after - dgram_seq_before,
+            3,
+            "ext_v4 must send speculative 0x15 datagrams for both reliable edges + steady analog"
+        );
+
+        let r1 = GamepadState::from_fast_packet(
+            &tokio::time::timeout(Duration::from_secs(2), host.recv_fast_input())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let r2 = GamepadState::from_fast_packet(
+            &tokio::time::timeout(Duration::from_secs(2), host.recv_fast_input())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let r3 = GamepadState::from_fast_packet(
+            &tokio::time::timeout(Duration::from_secs(2), host.recv_fast_input())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r1, press_a);
+        assert_eq!(r2, drag_a);
+        assert_eq!(r3, press_b);
+        // Ensure zero duplicate 0x05 packets leak through after r3
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), host.recv_fast_input())
+                .await
+                .is_err(),
+            "reliable 0x05 backups must be deduplicated cleanly on receiver"
+        );
     }
 }
