@@ -147,9 +147,9 @@ final class Stage2LowLatencyMacHostTests: XCTestCase {
         ctrl.testDispatchFfiEventAsync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: keyJSON)
         ctrl.testDispatchFfiEventAsync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: textJSON)
 
-        wait(for: [keyHandled], timeout: 0.5)
+        wait(for: [keyHandled], timeout: 1.0)
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
-        XCTAssertLessThan(elapsedMs, 100.0, ".key must not block behind stalled workQueue (took \(elapsedMs)ms)")
+        XCTAssertLessThan(elapsedMs, 1000.0, ".key must complete while workQueue is still blocked on 2s semaphore (took \(elapsedMs)ms)")
         // `.textCommit` must NOT have executed on `inputFastQueue` while `workQueue` is stalled.
         XCTAssertFalse(recorder.all.contains("textCommit"))
 

@@ -4503,6 +4503,7 @@ mod windows_shell {
                             host_os,
                             lan_ip,
                             tailscale_ip,
+                            global_ipv6s: Vec::new(),
                             port: if port == 0 { 47890 } else { port },
                             fingerprint,
                             p2p_endpoint_id: String::new(),
@@ -5297,13 +5298,14 @@ mod windows_shell {
                 LRESULT(0)
             }
             WM_VELA_COMPANION_SELF_SYNC => {
-                match try_handoff_stale_per_user_tray_to_service_binary() {
+                match super::try_handoff_stale_per_user_tray_to_service_binary() {
                     Ok(Some(service_exe)) => {
                         tracing::info!(
                             "Live Companion stale per-user tray handing off to {}",
                             service_exe.display()
                         );
-                        if let Err(err) = spawn_companion_handoff(&service_exe, true, false) {
+                        if let Err(err) = super::spawn_companion_handoff(&service_exe, true, false)
+                        {
                             tracing::warn!("Live Companion handoff failed: {err:#}");
                         } else {
                             unsafe {
