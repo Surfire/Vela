@@ -1,6 +1,7 @@
 package app.vela.android.prefs
 
 import android.content.SharedPreferences
+import app.vela.android.R
 import app.vela.android.transport.DiscoveredVelaHost
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -89,10 +90,10 @@ class HomeHostStateTest {
         assertEquals("h1", manualSelection.heroHost?.id)
         assertEquals(listOf("h2", "h3"), manualSelection.remainingHosts.map { it.id })
 
-        // Resume headline with explicit display name, preferred target fallback, and unknown fallback
-        assertEquals("继续到 MacBook Pro · Studio Display", HomeHostHierarchy.formatResumeHeadline(newest))
-        assertEquals("继续到 Windows Workstation · 虚拟副屏", HomeHostHierarchy.formatResumeHeadline(middle))
-        assertEquals("继续到 Mac Mini", HomeHostHierarchy.formatResumeHeadline(oldest))
+        // Last display label with explicit display name, preferred target fallback, and unknown fallback
+        assertEquals(HomeDisplayLabel.Literal("Studio Display"), HomeHostHierarchy.resolveLastDisplayLabel(newest))
+        assertEquals(HomeDisplayLabel.Resource(R.string.common_virtual_display), HomeHostHierarchy.resolveLastDisplayLabel(middle))
+        assertEquals(null, HomeHostHierarchy.resolveLastDisplayLabel(oldest))
     }
 
     @Test
@@ -157,41 +158,43 @@ class HomeHostStateTest {
         val onlineCard = HomeHostHierarchy.resolveHostCard(onlineHost, discovered, hasCachedPreview = true)
         assertEquals(HomeHostStatus.ONLINE_LAN, onlineCard.status)
         assertEquals(HomeHostPrimaryAction.RESUME_SESSION, onlineCard.primaryAction)
-        assertEquals("继续到 Studio Mac · 虚拟副屏", onlineCard.primaryButtonLabel)
+        assertEquals(null, onlineCard.primaryButtonLabelRes)
+        assertEquals("Studio Mac", onlineCard.resumeHostName)
+        assertEquals(HomeDisplayLabel.Literal("虚拟副屏"), onlineCard.lastDisplayLabel)
+        assertEquals(R.string.home_status_online_lan, onlineCard.statusBadgeLabelRes)
         assertTrue(onlineCard.isLiveLanOnline)
-        assertTrue(onlineCard.previewBadgeLabel.contains("历史快照"))
+        assertEquals(R.string.home_preview_last_screen, onlineCard.previewBadgeLabelRes)
 
         // Offline host WITH cached preview MUST stay OFFLINE and label historical snapshot honestly
         val offlineCard = HomeHostHierarchy.resolveHostCard(offlineHost, discovered, hasCachedPreview = true)
         assertEquals(HomeHostStatus.OFFLINE, offlineCard.status)
         assertEquals(HomeHostPrimaryAction.RETRY_CONNECT, offlineCard.primaryAction)
-        assertEquals("重试连接", offlineCard.primaryButtonLabel)
-        assertEquals("检查配置", offlineCard.secondaryButtonLabel)
+        assertEquals(R.string.home_action_retry_connect, offlineCard.primaryButtonLabelRes)
+        assertEquals(R.string.home_secondary_check_config, offlineCard.secondaryButtonLabelRes)
         assertFalse(offlineCard.isLiveLanOnline)
-        assertTrue(offlineCard.previewBadgeLabel.contains("历史快照"))
-        assertTrue(offlineCard.previewBadgeLabel.contains("非实时在线"))
+        assertEquals(R.string.home_preview_offline, offlineCard.previewBadgeLabelRes)
 
         // Locked host surfaces distinct unlock action
         val lockedCard = HomeHostHierarchy.resolveHostCard(lockedHost, discovered, hasCachedPreview = true)
         assertEquals(HomeHostStatus.HOST_LOCKED, lockedCard.status)
         assertEquals(HomeHostPrimaryAction.UNLOCK_AND_RESUME, lockedCard.primaryAction)
-        assertEquals("连接并解锁", lockedCard.primaryButtonLabel)
+        assertEquals(R.string.home_action_unlock_resume, lockedCard.primaryButtonLabelRes)
         assertFalse(lockedCard.isLiveLanOnline)
 
         // Auth-rejected host surfaces distinct QR re-pair action
         val repairCard = HomeHostHierarchy.resolveHostCard(repairHost, discovered, hasCachedPreview = true)
         assertEquals(HomeHostStatus.NEEDS_REPAIR, repairCard.status)
         assertEquals(HomeHostPrimaryAction.REPAIR_QR_SCAN, repairCard.primaryAction)
-        assertEquals("重新扫码配对", repairCard.primaryButtonLabel)
+        assertEquals(R.string.home_action_repair_qr, repairCard.primaryButtonLabelRes)
         assertFalse(repairCard.isLiveLanOnline)
 
         // Standby paired host without live mDNS NEVER claims live online even when cached preview exists
         val standbyCard = HomeHostHierarchy.resolveHostCard(standbyHost, discovered, hasCachedPreview = true)
         assertEquals(HomeHostStatus.STANDBY_PAIRED, standbyCard.status)
         assertFalse(standbyCard.isLiveLanOnline)
-        assertTrue(standbyCard.previewBadgeLabel.contains("历史快照"))
+        assertEquals(R.string.home_preview_last_screen, standbyCard.previewBadgeLabelRes)
 
-        assertEquals("需要扫码配对", HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL)
+        assertEquals(R.string.home_discovered_requires_qr, HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL_RES)
     }
 
     @Test

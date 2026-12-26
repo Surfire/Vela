@@ -1,6 +1,10 @@
 package app.vela.android.ui
 
+import android.content.Context
 import android.os.Build
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import app.vela.android.R
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -196,7 +200,7 @@ fun BoxScope.SessionLaunchContinuityOverlay(
                     modifier = Modifier.size(22.dp)
                 )
                 Text(
-                    text = if (!uiState.isConnected) "正在连接 ${uiState.hostName}…" else "正在准备虚拟副屏…",
+                    text = if (!uiState.isConnected) stringResource(R.string.overlay_connecting_format, uiState.hostName) else stringResource(R.string.overlay_preparing_virtual),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = VelaColors.TextPrimary
@@ -309,7 +313,7 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
                                 .clickable(onClick = onReturnToHome)
                         ) {
                             Text(
-                                text = "返回扫码",
+                                text = stringResource(R.string.overlay_back_to_scan),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = VelaColors.OnAccent,
@@ -325,7 +329,7 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
                                 .clickable(onClick = onRetryManualReconnect)
                         ) {
                             Text(
-                                text = "重新连接",
+                                text = stringResource(R.string.overlay_reconnect),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = VelaColors.OnAccent,
@@ -348,7 +352,7 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
                                 .clickable(onClick = onOpenManualRfbUnlock)
                         ) {
                             Text(
-                                text = "屏幕共享解锁",
+                                text = stringResource(R.string.overlay_screen_sharing_unlock),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary,
@@ -390,12 +394,12 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
                 )
                 Icon(
                     imageVector = VelaIcons.Waveform,
-                    contentDescription = "手机麦克风传输中",
+                    contentDescription = stringResource(R.string.overlay_cd_mic_active),
                     tint = VelaColors.AccentCyan,
                     modifier = Modifier.size(13.dp)
                 )
                 Text(
-                    text = "麦克风",
+                    text = stringResource(R.string.overlay_mic_badge),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
                     color = VelaColors.TextPrimary
@@ -432,11 +436,11 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
                 Text(notice.reason, fontSize = 13.sp, color = VelaColors.TextPrimary, modifier = Modifier.weight(1f))
                 if (notice.xNorm >= 0f && notice.yNorm >= 0f) {
                     TextButton(onClick = { onConfirmFocusBorrow(notice.xNorm, notice.yNorm) }) {
-                        Text("借用焦点", color = VelaColors.AccentCyan)
+                        Text(stringResource(R.string.overlay_borrow_focus), color = VelaColors.AccentCyan)
                     }
                 }
                 TextButton(onClick = onDismissFocusBorrow) {
-                    Text(if (notice.xNorm >= 0f) "取消" else "知道了", color = VelaColors.TextSecondary)
+                    Text(if (notice.xNorm >= 0f) stringResource(R.string.common_cancel) else stringResource(R.string.overlay_got_it), color = VelaColors.TextSecondary)
                 }
             }
         }
@@ -547,6 +551,7 @@ fun BoxScope.SessionTelemetryHudOverlay(
                             .size(6.dp)
                             .background(pathDotColor, CircleShape)
                     )
+                    val thermalSuffix = stringResource(R.string.overlay_thermal_suffix)
                     Text(
                         text = buildString {
                             append(pathKind.label)
@@ -564,7 +569,7 @@ fun BoxScope.SessionTelemetryHudOverlay(
                                 append(t.formattedBitrate)
                             }
                             if (t.thermalThrottled && health.kind != StreamHealthKind.LOW_FPS) {
-                                append(" · 温控")
+                                append(thermalSuffix)
                             }
                         },
                         fontSize = 10.5.sp,
@@ -594,7 +599,7 @@ fun BoxScope.SessionTelemetryHudOverlay(
                             border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.50f))
                         ) {
                             Text(
-                                text = "刷新画面",
+                                text = stringResource(R.string.overlay_refresh_frame),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = VelaColors.AccentCyan,
@@ -614,7 +619,7 @@ fun BoxScope.SessionTelemetryHudOverlay(
                             border = BorderStroke(0.75.dp, VelaColors.HairlineStrong)
                         ) {
                             Text(
-                                text = "重连",
+                                text = stringResource(R.string.overlay_reconnect_short),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary,
@@ -672,7 +677,7 @@ private fun BoxScope.SessionAxInspectCard(
                     }
                 }
                 Text(
-                    text = snapshot.title.ifBlank { "无障碍语义节点" },
+                    text = snapshot.title.ifBlank { stringResource(R.string.overlay_ax_default_title) },
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary,
@@ -684,7 +689,7 @@ private fun BoxScope.SessionAxInspectCard(
                     onClick = onDismiss,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 ) {
-                    Text("关闭", fontSize = 12.sp, color = VelaColors.TextSecondary)
+                    Text(stringResource(R.string.common_close), fontSize = 12.sp, color = VelaColors.TextSecondary)
                 }
             }
             if (snapshot.text.isNotBlank()) {
@@ -734,7 +739,7 @@ private fun BoxScope.SessionAxInspectCard(
                         modifier = Modifier.height(32.dp)
                     ) {
                         Text(
-                            text = "复制语义文本",
+                            text = stringResource(R.string.overlay_ax_copy),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = VelaColors.OnAccent
@@ -761,7 +766,7 @@ fun BoxScope.SessionIncomingFileOfferOverlay(
     val sizeLabel = if (offer.sizeBytes > 0L) {
         VelaFileTransferUtils.formatByteSize(offer.sizeBytes)
     } else {
-        "未知大小"
+        stringResource(R.string.overlay_file_unknown_size)
     }
     Surface(
         color = VelaColors.GlassPillHigh,
@@ -789,7 +794,7 @@ fun BoxScope.SessionIncomingFileOfferOverlay(
                 )
                 Column(Modifier.weight(1f)) {
                     Text(
-                        text = "收到来自 $hostName 的文件",
+                        text = stringResource(R.string.overlay_file_incoming_format, hostName),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.TextPrimary
@@ -815,13 +820,13 @@ fun BoxScope.SessionIncomingFileOfferOverlay(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     modifier = Modifier.height(34.dp)
                 ) {
-                    Text("拒绝", fontSize = 12.sp, color = VelaColors.TextSecondary)
+                    Text(stringResource(R.string.overlay_file_reject), fontSize = 12.sp, color = VelaColors.TextSecondary)
                 }
                 TextButton(
                     onClick = { onAcceptAndAutoAcceptSession(offer) },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                 ) {
-                    Text("本次自动接收", fontSize = 12.sp, color = VelaColors.TextSecondary)
+                    Text(stringResource(R.string.overlay_file_auto_accept), fontSize = 12.sp, color = VelaColors.TextSecondary)
                 }
                 Spacer(Modifier.weight(1f))
                 Button(
@@ -831,7 +836,7 @@ fun BoxScope.SessionIncomingFileOfferOverlay(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     modifier = Modifier.height(34.dp)
                 ) {
-                    Text("接收", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.OnAccent)
+                    Text(stringResource(R.string.overlay_file_accept), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.OnAccent)
                 }
             }
         }
@@ -888,7 +893,7 @@ fun BoxScope.SessionImeAndVoiceOverlay(
                 OutlinedTextField(
                     value = vText,
                     onValueChange = onVoiceTextChange,
-                    label = { Text("语音预览（终端防误回车）", fontSize = 12.sp) },
+                    label = { Text(stringResource(R.string.overlay_voice_preview_label), fontSize = 12.sp) },
                     shape = RoundedCornerShape(14.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = VelaColors.AccentCyan,
@@ -903,15 +908,15 @@ fun BoxScope.SessionImeAndVoiceOverlay(
                         onClick = { onCommitVoiceOnly(vText) },
                         colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentCyan),
                         shape = RoundedCornerShape(18.dp)
-                    ) { Text("仅填入", color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold) }
+                    ) { Text(stringResource(R.string.overlay_voice_insert_only), color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold) }
                     OutlinedButton(
                         onClick = { onCommitVoiceAndEnter(vText) },
                         border = BorderStroke(1.dp, VelaColors.HairlineStrong),
                         shape = RoundedCornerShape(18.dp)
-                    ) { Text("填入并回车 ↵", color = VelaColors.TextPrimary) }
+                    ) { Text(stringResource(R.string.overlay_voice_insert_enter), color = VelaColors.TextPrimary) }
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = onCancelVoice) {
-                        Text("取消", color = VelaColors.TextSecondary)
+                        Text(stringResource(R.string.common_cancel), color = VelaColors.TextSecondary)
                     }
                 }
             }
@@ -945,6 +950,27 @@ internal fun formatMoreSheetAdvancedSummary(
         if (uiState.relativeMouseForced) add("相对鼠标 (FPS)")
         if (uiState.telemetryHudEnabled) add("遥测开")
         if (!uiState.clientCursorEnabled) add("主机光标")
+    }.joinToString(" · ")
+}
+
+internal fun formatMoreSheetAdvancedSummary(
+    context: Context,
+    uiState: SessionUiState,
+    maxPanelRefreshHz: Int
+): String {
+    val hzLabel = if (uiState.preferredRefreshHz == 60) "60Hz" else context.getString(R.string.overlay_adv_auto_hz_format, maxPanelRefreshHz)
+    val colorLabel = when (uiState.videoColorMode) {
+        "10bit_420" -> "10-bit"
+        "444" -> "4:4:4"
+        "8bit_420" -> "8-bit"
+        else -> context.getString(R.string.overlay_adv_auto_quality)
+    }
+    return buildList {
+        add(hzLabel)
+        add(colorLabel)
+        if (uiState.relativeMouseForced) add(context.getString(R.string.overlay_adv_relative_mouse))
+        if (uiState.telemetryHudEnabled) add(context.getString(R.string.overlay_adv_telemetry_on))
+        if (!uiState.clientCursorEnabled) add(context.getString(R.string.overlay_adv_host_cursor))
     }.joinToString(" · ")
 }
 
@@ -1046,7 +1072,9 @@ fun SessionMoreSheetContent(
         animationSpec = tween(durationMillis = 180),
         label = "moreAdvancedChevron"
     )
+    val context = LocalContext.current
     val advancedSummary = remember(
+        context,
         uiState.preferredRefreshHz,
         uiState.videoColorMode,
         uiState.relativeMouseForced,
@@ -1054,7 +1082,7 @@ fun SessionMoreSheetContent(
         uiState.clientCursorEnabled,
         maxPanelRefreshHz
     ) {
-        formatMoreSheetAdvancedSummary(uiState, maxPanelRefreshHz)
+        formatMoreSheetAdvancedSummary(context, uiState, maxPanelRefreshHz)
     }
 
     Column(
@@ -1120,7 +1148,7 @@ fun SessionMoreSheetContent(
                             }
                         }
                         Text(
-                            text = "${uiState.hostName} · ${if (uiState.isPortrait) "竖屏" else "横屏"}",
+                            text = "${uiState.hostName} · ${if (uiState.isPortrait) stringResource(R.string.quick_switcher_portrait) else stringResource(R.string.quick_switcher_landscape)}",
                             fontSize = 12.sp,
                             color = VelaColors.TextSecondary,
                             maxLines = 1,
@@ -1137,7 +1165,7 @@ fun SessionMoreSheetContent(
                                 .clickable(onClick = onOpenQuickSwitcher)
                         ) {
                             Text(
-                                text = "切换屏幕",
+                                text = stringResource(R.string.overlay_more_switch_display),
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = VelaColors.AccentCyan,
@@ -1154,7 +1182,7 @@ fun SessionMoreSheetContent(
                                 .clickable(onClick = onConnectOtherHost)
                         ) {
                             Text(
-                                text = "+ 多主机",
+                                text = stringResource(R.string.overlay_more_multi_host),
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = VelaColors.AccentCyan,
@@ -1212,7 +1240,7 @@ fun SessionMoreSheetContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = streamHealth.recoveryHint ?: "当前画面帧率异常",
+                            text = streamHealth.recoveryHint ?: stringResource(R.string.overlay_more_fps_abnormal),
                             fontSize = 11.5.sp,
                             color = VelaColors.WarningAmber,
                             maxLines = 2,
@@ -1231,7 +1259,7 @@ fun SessionMoreSheetContent(
                                 border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
                             ) {
                                 Text(
-                                    text = "刷新画面",
+                                    text = stringResource(R.string.overlay_refresh_frame),
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = VelaColors.AccentCyan,
@@ -1251,7 +1279,7 @@ fun SessionMoreSheetContent(
                                 border = BorderStroke(1.dp, VelaColors.HairlineStrong)
                             ) {
                                 Text(
-                                    text = "重连",
+                                    text = stringResource(R.string.overlay_reconnect_short),
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = VelaColors.TextPrimary,
@@ -1288,14 +1316,14 @@ fun SessionMoreSheetContent(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     SessionMoreOptionPillRow(
-                        label = "显示目标",
+                        label = stringResource(R.string.overlay_more_display_target),
                         options = uiState.hostDisplays.map { it.id to it.displayLabel },
                         selectedKey = uiState.activeDisplayId,
                         onSelect = onSelectDisplayTarget
                     )
                     if (!uiState.hostVirtualDisplaySupported && uiState.hostDisplays.none { it.isVirtual }) {
                         Text(
-                            text = "虚拟副屏不可用：请在主机安装虚拟屏驱动（如 MTT VDD / SudoVDA）",
+                            text = stringResource(R.string.overlay_more_virtual_unavailable),
                             color = VelaColors.TextTertiary,
                             fontSize = 11.sp
                         )
@@ -1308,10 +1336,10 @@ fun SessionMoreSheetContent(
         val isManualRotation = uiState.orientationMode == SessionOrientationMode.FORCE_PORTRAIT ||
             uiState.orientationMode == SessionOrientationMode.FORCE_LANDSCAPE
         val orientationLockLabel = when (uiState.orientationMode) {
-            SessionOrientationMode.AUTO -> "锁定方向"
-            SessionOrientationMode.LOCKED -> "已锁方向"
+            SessionOrientationMode.AUTO -> stringResource(R.string.overlay_more_lock_orientation)
+            SessionOrientationMode.LOCKED -> stringResource(R.string.overlay_more_orientation_locked)
             SessionOrientationMode.FORCE_PORTRAIT,
-            SessionOrientationMode.FORCE_LANDSCAPE -> "跟随系统"
+            SessionOrientationMode.FORCE_LANDSCAPE -> stringResource(R.string.overlay_more_follow_system)
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1319,14 +1347,14 @@ fun SessionMoreSheetContent(
         ) {
             SessionQuickActionTile(
                 icon = if (uiState.remoteAudioEnabled) VelaIcons.VolumeOn else VelaIcons.VolumeOff,
-                label = if (uiState.remoteAudioEnabled) "声音开" else "已静音",
+                label = if (uiState.remoteAudioEnabled) stringResource(R.string.overlay_more_sound_on) else stringResource(R.string.overlay_more_muted),
                 active = uiState.remoteAudioEnabled,
                 onClick = onToggleRemoteAudio,
                 modifier = Modifier.weight(1f)
             )
             SessionQuickActionTile(
                 icon = VelaIcons.RotateScreen,
-                label = if (uiState.isPortrait) "转横屏" else "转竖屏",
+                label = if (uiState.isPortrait) stringResource(R.string.overlay_more_to_landscape) else stringResource(R.string.overlay_more_to_portrait),
                 active = isManualRotation,
                 onClick = onRotateOrientation,
                 modifier = Modifier.weight(1f)
@@ -1340,7 +1368,7 @@ fun SessionMoreSheetContent(
             )
             SessionQuickActionTile(
                 icon = VelaIcons.UploadFile,
-                label = "发文件",
+                label = stringResource(R.string.overlay_more_send_file),
                 active = false,
                 enabled = uiState.isConnected,
                 onClick = onSendFileToHost,
@@ -1357,7 +1385,7 @@ fun SessionMoreSheetContent(
                 if (isNarrowScreen) {
                     SessionQuickActionTile(
                         icon = VelaIcons.Waveform,
-                        label = if (uiState.isListeningVoice) "停止语音" else "语音输入",
+                        label = if (uiState.isListeningVoice) stringResource(R.string.overlay_more_stop_voice) else stringResource(R.string.overlay_more_voice_input),
                         active = uiState.isListeningVoice,
                         onClick = onToggleVoice,
                         modifier = Modifier.weight(1f)
@@ -1365,7 +1393,7 @@ fun SessionMoreSheetContent(
                     if (hasSwitcherTargets) {
                         SessionQuickActionTile(
                             icon = VelaIcons.MacMonitor,
-                            label = "切换屏幕",
+                            label = stringResource(R.string.overlay_more_switch_display),
                             active = false,
                             onClick = onOpenQuickSwitcher,
                             modifier = Modifier.weight(1f)
@@ -1373,7 +1401,7 @@ fun SessionMoreSheetContent(
                     } else {
                         SessionQuickActionTile(
                             icon = VelaIcons.WindowStack,
-                            label = "窗口全览",
+                            label = stringResource(R.string.overlay_more_window_overview),
                             active = false,
                             onClick = onOpenWindowsOverview,
                             modifier = Modifier.weight(1f)
@@ -1383,7 +1411,7 @@ fun SessionMoreSheetContent(
                 if (hasPulledWindows) {
                     SessionQuickActionTile(
                         icon = VelaIcons.ReturnWindows,
-                        label = "窗口归位",
+                        label = stringResource(R.string.overlay_more_return_windows),
                         active = false,
                         onClick = onReturnAllWindows,
                         modifier = Modifier.weight(1f)
@@ -1392,7 +1420,7 @@ fun SessionMoreSheetContent(
                 if (isNarrowScreen || hasSwitcherTargets) {
                     SessionQuickActionTile(
                         icon = VelaIcons.CommandKey,
-                        label = if (uiState.showShortcutStrip) "收起快捷键" else "快捷键栏",
+                        label = if (uiState.showShortcutStrip) stringResource(R.string.overlay_more_hide_shortcuts) else stringResource(R.string.overlay_more_show_shortcuts),
                         active = uiState.showShortcutStrip,
                         onClick = onToggleShortcutStrip,
                         modifier = Modifier.weight(1f)
@@ -1433,7 +1461,7 @@ fun SessionMoreSheetContent(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "触控板与手势",
+                            text = stringResource(R.string.overlay_more_touchpad_gestures),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.TextPrimary
@@ -1445,7 +1473,7 @@ fun SessionMoreSheetContent(
                                 border = BorderStroke(0.75.dp, VelaColors.WarningAmber.copy(alpha = 0.45f))
                             ) {
                                 Text(
-                                    text = "三指冲突",
+                                    text = stringResource(R.string.overlay_more_three_finger_conflict),
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = VelaColors.WarningAmber,
@@ -1455,7 +1483,7 @@ fun SessionMoreSheetContent(
                         }
                     }
                     Text(
-                        text = gesturePresetTitle(uiState.touchpadConfig.preset),
+                        text = gesturePresetTitle(context, uiState.touchpadConfig.preset),
                         fontSize = 11.5.sp,
                         color = VelaColors.TextSecondary,
                         maxLines = 1,
@@ -1464,7 +1492,7 @@ fun SessionMoreSheetContent(
                 }
                 Icon(
                     imageVector = VelaIcons.ChevronRight,
-                    contentDescription = "打开触控板与手势设置",
+                    contentDescription = stringResource(R.string.overlay_cd_open_gestures),
                     tint = VelaColors.TextSecondary,
                     modifier = Modifier.size(18.dp)
                 )
@@ -1478,6 +1506,7 @@ fun SessionMoreSheetContent(
             uiState.gamepadEmulationMode
         ) {
             formatGamepadMoreSheetSummary(
+                context = context,
                 connectedDevices = uiState.connectedHardwareGamepads,
                 virtualGamepadVisible = uiState.virtualGamepadVisible,
                 emulationMode = uiState.gamepadEmulationMode
@@ -1513,7 +1542,7 @@ fun SessionMoreSheetContent(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "游戏手柄",
+                            text = stringResource(R.string.overlay_more_gamepad),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.TextPrimary
@@ -1525,7 +1554,7 @@ fun SessionMoreSheetContent(
                                 border = BorderStroke(0.75.dp, VelaColors.ConnectedGreen.copy(alpha = 0.45f))
                             ) {
                                 Text(
-                                    text = "${uiState.connectedHardwareGamepads.size} 实体",
+                                    text = stringResource(R.string.overlay_more_hardware_count_format, uiState.connectedHardwareGamepads.size),
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = VelaColors.ConnectedGreen,
@@ -1541,7 +1570,7 @@ fun SessionMoreSheetContent(
                                 border = BorderStroke(0.75.dp, VelaColors.WarningAmber.copy(alpha = 0.45f))
                             ) {
                                 Text(
-                                    text = "未装驱动",
+                                    text = stringResource(R.string.overlay_more_no_driver),
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = VelaColors.WarningAmber,
@@ -1578,7 +1607,7 @@ fun SessionMoreSheetContent(
                         .clickable { onToggleVirtualGamepad(!uiState.virtualGamepadVisible) }
                 ) {
                     Text(
-                        text = if (uiState.virtualGamepadVisible) "关闭虚拟" else "虚拟手柄",
+                        text = if (uiState.virtualGamepadVisible) stringResource(R.string.overlay_more_close_virtual) else stringResource(R.string.overlay_more_virtual_gamepad),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = if (uiState.virtualGamepadVisible) VelaColors.OnAccent else VelaColors.TextPrimary,
@@ -1587,7 +1616,7 @@ fun SessionMoreSheetContent(
                 }
                 Icon(
                     imageVector = VelaIcons.ChevronRight,
-                    contentDescription = "打开手柄设置",
+                    contentDescription = stringResource(R.string.overlay_cd_open_gamepad),
                     tint = VelaColors.TextSecondary,
                     modifier = Modifier.size(18.dp)
                 )
@@ -1621,13 +1650,13 @@ fun SessionMoreSheetContent(
                 )
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = "后台保活状态",
+                        text = stringResource(R.string.overlay_more_keepalive_status),
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextPrimary
                     )
                     Text(
-                        text = keepalive.summaryLabel,
+                        text = stringResource(keepalive.summaryLabelRes),
                         fontSize = 11.5.sp,
                         color = if (keepalive.isOptimal) VelaColors.TextSecondary else VelaColors.WarningAmber,
                         maxLines = 1,
@@ -1641,7 +1670,7 @@ fun SessionMoreSheetContent(
                         border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
                     ) {
                         Text(
-                            text = if (!keepalive.notificationsGranted) "开启通知" else "去优化",
+                            text = if (!keepalive.notificationsGranted) stringResource(R.string.overlay_more_enable_notifications) else stringResource(R.string.overlay_more_optimize),
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = VelaColors.AccentCyan,
@@ -1651,7 +1680,7 @@ fun SessionMoreSheetContent(
                 } else {
                     Icon(
                         imageVector = VelaIcons.ChevronRight,
-                        contentDescription = "查看后台保活设置",
+                        contentDescription = stringResource(R.string.overlay_cd_view_keepalive),
                         tint = VelaColors.TextSecondary,
                         modifier = Modifier.size(18.dp)
                     )
@@ -1677,7 +1706,7 @@ fun SessionMoreSheetContent(
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "高级设置",
+                            text = stringResource(R.string.overlay_more_advanced_settings),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.TextPrimary
@@ -1692,7 +1721,7 @@ fun SessionMoreSheetContent(
                     }
                     Icon(
                         imageVector = VelaIcons.ChevronDown,
-                        contentDescription = if (advancedExpanded) "收起高级设置" else "展开高级设置",
+                        contentDescription = if (advancedExpanded) stringResource(R.string.overlay_cd_collapse_advanced) else stringResource(R.string.overlay_cd_expand_advanced),
                         tint = VelaColors.TextSecondary,
                         modifier = Modifier
                             .size(18.dp)
@@ -1719,9 +1748,9 @@ fun SessionMoreSheetContent(
                         )
 
                         SessionMoreOptionPillRow(
-                            label = "刷新率",
+                            label = stringResource(R.string.overlay_adv_refresh_rate),
                             options = listOf(
-                                0 to "自动 (${maxPanelRefreshHz}Hz)",
+                                0 to stringResource(R.string.overlay_adv_auto_hz_paren_format, maxPanelRefreshHz),
                                 60 to "60Hz"
                             ),
                             selectedKey = if (uiState.preferredRefreshHz == 60) 60 else 0,
@@ -1729,9 +1758,9 @@ fun SessionMoreSheetContent(
                         )
 
                         SessionMoreOptionPillRow(
-                            label = "色彩画质",
+                            label = stringResource(R.string.overlay_adv_color_quality),
                             options = listOf(
-                                "auto" to "自动",
+                                "auto" to stringResource(R.string.overlay_adv_auto),
                                 "10bit_420" to "10-bit",
                                 "444" to "4:4:4",
                                 "8bit_420" to "8-bit"
@@ -1742,11 +1771,11 @@ fun SessionMoreSheetContent(
 
                         if (showDisplayPlacement) {
                             SessionMoreOptionPillRow(
-                                label = "副屏位置",
+                                label = stringResource(R.string.overlay_adv_display_placement),
                                 options = listOf(
-                                    "right" to "右侧拼接",
-                                    "left" to "左侧拼接",
-                                    "corner" to "独立防误入"
+                                    "right" to stringResource(R.string.overlay_adv_placement_right),
+                                    "left" to stringResource(R.string.overlay_adv_placement_left),
+                                    "corner" to stringResource(R.string.overlay_adv_placement_corner)
                                 ),
                                 selectedKey = uiState.displayPlacement,
                                 onSelect = onSelectDisplayPlacement
@@ -1754,20 +1783,20 @@ fun SessionMoreSheetContent(
                         }
 
                         SessionSwitchRow(
-                            label = "本地低延迟光标",
+                            label = stringResource(R.string.overlay_adv_client_cursor),
                             checked = uiState.clientCursorEnabled,
                             onCheckedChange = onToggleClientCursor
                         )
 
                         SessionSwitchRow(
-                            label = "相对鼠标 (FPS) / Relative Mouse",
+                            label = stringResource(R.string.overlay_adv_relative_mouse_label),
                             checked = uiState.relativeMouseForced,
                             onCheckedChange = onToggleRelativeMouseForced
                         )
 
                         if (!WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)) {
                             SessionSwitchRow(
-                                label = "外接键盘 Ctrl ↔ ⌘ 互换",
+                                label = stringResource(R.string.overlay_adv_swap_ctrl_cmd),
                                 checked = uiState.swapCtrlAndCmd,
                                 onCheckedChange = onToggleSwapCtrlCmd
                             )
@@ -1775,7 +1804,7 @@ fun SessionMoreSheetContent(
 
                         // Client virtual microphone uplink stays hidden until host virtual-mic drivers are available.
                         SessionSwitchRow(
-                            label = "性能遥测浮层 (RTT / FPS)",
+                            label = stringResource(R.string.overlay_adv_telemetry_hud),
                             checked = uiState.telemetryHudEnabled,
                             onCheckedChange = onToggleTelemetryHud
                         )
@@ -1803,13 +1832,13 @@ fun SessionMoreSheetContent(
                                     )
                                     Column(Modifier.weight(1f)) {
                                         Text(
-                                            text = "语义检查当前焦点 (AX)",
+                                            text = stringResource(R.string.overlay_adv_ax_inspect),
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = VelaColors.TextPrimary
                                         )
                                         Text(
-                                            text = "调试用：读取当前 macOS 无障碍节点信息",
+                                            text = stringResource(R.string.overlay_adv_ax_inspect_sub),
                                             fontSize = 11.sp,
                                             color = VelaColors.TextSecondary
                                         )
@@ -1825,8 +1854,8 @@ fun SessionMoreSheetContent(
         // 6. Clean disconnect row
         SessionSheetActionRow(
             icon = VelaIcons.CloseX,
-            title = if (uiState.standbyHostCount > 0) "断开当前主机" else "断开连接",
-            subtitle = if (uiState.standbyHostCount > 0) "其余 ${uiState.standbyHostCount} 台待机主机保持连接" else null,
+            title = if (uiState.standbyHostCount > 0) stringResource(R.string.overlay_more_disconnect_current) else stringResource(R.string.overlay_more_disconnect),
+            subtitle = if (uiState.standbyHostCount > 0) stringResource(R.string.overlay_more_standby_kept_format, uiState.standbyHostCount) else null,
             tint = VelaColors.DestructiveRed,
             onClick = onDisconnect
         )
@@ -1919,7 +1948,7 @@ private fun SessionMultiHostSwitcherCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = if (openCount > 1) "多主机切换（$openCount 台在线）" else "主机切换",
+                    text = if (openCount > 1) stringResource(R.string.overlay_multihost_title_count_format, openCount) else stringResource(R.string.overlay_multihost_title),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     color = VelaColors.TextSecondary
@@ -1933,7 +1962,7 @@ private fun SessionMultiHostSwitcherCard(
                         .clickable(onClick = onConnectOtherHost)
                 ) {
                     Text(
-                        text = "+ 连接其他主机",
+                        text = stringResource(R.string.overlay_multihost_connect_other),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.AccentCyan,
@@ -1961,14 +1990,14 @@ private fun SessionMultiHostSwitcherCard(
                         emptyList()
                     }
                     val statusLabel = when {
-                        host.isActive -> "当前"
+                        host.isActive -> stringResource(R.string.quick_switcher_status_current)
                         host.status == HostSlotStatus.WARM_STANDBY && standbyDisplays.isNotEmpty() ->
-                            "待机 · 秒切 · ${standbyDisplays.size} 屏"
-                        host.status == HostSlotStatus.WARM_STANDBY -> "待机 · 秒切"
-                        host.status == HostSlotStatus.CONNECTING -> "连接中…"
-                        host.status == HostSlotStatus.RECONNECTING -> "重连中…"
-                        host.status == HostSlotStatus.DISCONNECTED -> "已断开"
-                        else -> "点击并行连接"
+                            stringResource(R.string.overlay_multihost_standby_screens_format, standbyDisplays.size)
+                        host.status == HostSlotStatus.WARM_STANDBY -> stringResource(R.string.quick_switcher_status_standby_instant)
+                        host.status == HostSlotStatus.CONNECTING -> stringResource(R.string.overlay_multihost_connecting)
+                        host.status == HostSlotStatus.RECONNECTING -> stringResource(R.string.overlay_multihost_reconnecting)
+                        host.status == HostSlotStatus.DISCONNECTED -> stringResource(R.string.quick_switcher_status_disconnected)
+                        else -> stringResource(R.string.overlay_multihost_tap_parallel)
                     }
                     val osTag = when {
                         host.hostOs.equals("windows", ignoreCase = true) -> "Win"
@@ -2051,7 +2080,7 @@ private fun SessionMultiHostSwitcherCard(
                                         ) {
                                             Icon(
                                                 imageVector = VelaIcons.CloseX,
-                                                contentDescription = "断开 ${host.hostName}",
+                                                contentDescription = stringResource(R.string.overlay_cd_disconnect_host_format, host.hostName),
                                                 tint = VelaColors.TextSecondary,
                                                 modifier = Modifier.size(13.dp)
                                             )

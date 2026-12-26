@@ -67,6 +67,23 @@ if [[ -f "$ROOT/docs/brand/Vela.icns" ]]; then
     cp "$ROOT/docs/brand/Vela.icns" "$APP_DIR/Contents/Resources/Vela.icns"
 fi
 
+shopt -s nullglob
+for res_bundle in "$BIN_DIR"/*.bundle; do
+    cp -R "$res_bundle" "$APP_DIR/Contents/Resources/"
+done
+shopt -u nullglob
+
+mkdir -p "$APP_DIR/Contents/Resources/en.lproj" "$APP_DIR/Contents/Resources/zh-Hans.lproj"
+cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
+"NSScreenCaptureUsageDescription" = "Vela Host needs Screen Recording permission to stream a virtual display in real time to your paired Android device.";
+"NSMicrophoneUsageDescription" = "Vela Live voice assistant needs Microphone permission for real-time voice conversations and barge-in with AI.";
+EOF
+
+cat > "$APP_DIR/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'EOF'
+"NSScreenCaptureUsageDescription" = "Vela Host 需要屏幕录制权限以将虚拟副屏实时串流至已配对的 Android 设备。";
+"NSMicrophoneUsageDescription" = "Vela Live 语音助手需要麦克风权限以支持与 AI 进行实时语音对话和随时语音打断。";
+EOF
+
 mkdir -p "$APP_DIR/Contents/Resources/Licenses"
 for lic_file in LICENSE LICENSE-MIT THIRD_PARTY.md SOURCE.md; do
     if [[ ! -s "$ROOT/$lic_file" ]]; then
@@ -108,9 +125,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Vela Host 需要屏幕录制权限以将虚拟副屏实时串流至已配对的 Android 设备。</string>
+    <string>Vela Host needs Screen Recording permission to stream a virtual display in real time to your paired Android device.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Vela Live 语音助手需要麦克风权限以支持与 AI 进行实时语音对话和随时语音打断。</string>
+    <string>Vela Live voice assistant needs Microphone permission for real-time voice conversations and barge-in with AI.</string>
 </dict>
 </plist>
 EOF
@@ -129,6 +146,11 @@ else
     fi
     echo "[vela] Signing $APP_DIR (identity=$SIGN_IDENTITY)..."
     /usr/bin/xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
+    shopt -s nullglob
+    for res_bundle in "$APP_DIR/Contents/Resources"/*.bundle; do
+        /usr/bin/codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$res_bundle"
+    done
+    shopt -u nullglob
     /usr/bin/codesign --force --sign "$SIGN_IDENTITY" --timestamp=none --identifier "app.vela.cli" "$APP_DIR/Contents/MacOS/vela"
     /usr/bin/codesign --force --sign "$SIGN_IDENTITY" --timestamp=none --identifier "app.vela.host" "$APP_DIR"
     /usr/bin/codesign --verify --deep --strict --all-architectures "$APP_DIR"

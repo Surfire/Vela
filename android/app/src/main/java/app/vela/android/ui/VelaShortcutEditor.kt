@@ -1,5 +1,7 @@
 package app.vela.android.ui
 
+import app.vela.android.R
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -64,13 +66,13 @@ fun VelaShortcutEditorSheetContent(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "自定义快捷键",
+                text = stringResource(R.string.shortcut_editor_title),
                 fontSize = 19.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = VelaColors.TextPrimary
             )
             TextButton(onClick = onResetDefaults) {
-                Text("恢复默认", color = VelaColors.AccentBlue, fontSize = 13.sp)
+                Text(stringResource(R.string.shortcut_editor_reset), color = VelaColors.AccentBlue, fontSize = 13.sp)
             }
         }
 
@@ -91,7 +93,7 @@ fun VelaShortcutEditorSheetContent(
                     singleLine = true,
                     placeholder = {
                         Text(
-                            text = "自定义名称（留空自动生成：$autoLabel，如 聚焦搜索）",
+                            text = stringResource(R.string.shortcut_editor_name_placeholder_format, autoLabel),
                             fontSize = 12.sp,
                             color = VelaColors.TextTertiary,
                             maxLines = 1,
@@ -158,7 +160,7 @@ fun VelaShortcutEditorSheetContent(
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                     ) {
-                        Text("添加", color = VelaColors.OnAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.common_add), color = VelaColors.OnAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
 
@@ -198,7 +200,7 @@ fun VelaShortcutEditorSheetContent(
 
         // Current Shortcuts List (reorder up/down + delete)
         Text(
-            text = "当前快捷键（${shortcuts.size}）",
+            text = stringResource(R.string.shortcut_editor_current_count_format, shortcuts.size),
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             color = VelaColors.TextSecondary
@@ -263,7 +265,7 @@ fun VelaShortcutEditorSheetContent(
                             ) {
                                 Icon(
                                     imageVector = VelaIcons.CloseX,
-                                    contentDescription = "删除",
+                                    contentDescription = stringResource(R.string.common_delete),
                                     tint = VelaColors.DestructiveRed,
                                     modifier = Modifier.size(13.dp)
                                 )

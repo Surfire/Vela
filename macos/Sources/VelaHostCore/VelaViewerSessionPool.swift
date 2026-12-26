@@ -296,7 +296,7 @@ public struct VelaViewerUnlockFormState: Equatable, Sendable {
     public mutating func recordQueuedSubmission(_ requestId: UInt32) {
         pendingRequestId = requestId
         password = ""
-        setStatus("正在发送解锁请求…")
+        setStatus(VelaCoreL10n.string("viewer.unlock.sending"))
     }
 
     public mutating func receiveResponse(
@@ -311,13 +311,13 @@ public struct VelaViewerUnlockFormState: Equatable, Sendable {
               pendingRequestId == requestId else { return }
         pendingRequestId = nil
         if accepted {
-            setStatus(message.isEmpty ? "已提交解锁请求，正在恢复桌面…" : message)
+            setStatus(message.isEmpty ? VelaCoreL10n.string("viewer.unlock.submitted") : message)
         } else if errorCode == "SCREEN_SHARING_DISABLED" {
-            setStatus(message.isEmpty ? "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」" : message, isError: true)
+            setStatus(message.isEmpty ? VelaCoreL10n.string("viewer.unlock.enable_screen_sharing_mac") : message, isError: true)
         } else if errorCode == "AUTH_FAILED" {
-            setStatus("用户名或密码不正确，请重试", isError: true)
+            setStatus(VelaCoreL10n.string("viewer.unlock.bad_credentials"), isError: true)
         } else {
-            setStatus(message.isEmpty ? "远程解锁失败（\(errorCode ?? "UNKNOWN")）" : message, isError: true)
+            setStatus(message.isEmpty ? VelaCoreL10n.format("viewer.unlock.failed_format", errorCode ?? "UNKNOWN") : message, isError: true)
         }
     }
 }

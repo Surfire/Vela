@@ -1,5 +1,7 @@
 package app.vela.android.ui
 
+import app.vela.android.R
+import androidx.compose.ui.res.stringResource
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
@@ -192,7 +194,7 @@ fun VelaQrScannerOverlay(
     ) { granted ->
         hasCameraPermission = granted
         if (!granted) {
-            cameraError = "未授予相机权限，无法扫描二维码"
+            cameraError = context.getString(R.string.qr_error_no_permission)
         } else {
             cameraError = null
         }
@@ -239,7 +241,7 @@ fun VelaQrScannerOverlay(
                     VelaHaptics.confirm(hostView)
                     latestOnScanned(payload)
                 },
-                onInvalidQrDetected = { invalidQrHint = "非 Vela 配对码，请对准电脑端 Vela 二维码" },
+                onInvalidQrDetected = { invalidQrHint = context.getString(R.string.qr_error_invalid_code) },
                 onCameraError = { err -> cameraError = err }
             )
 
@@ -260,7 +262,7 @@ fun VelaQrScannerOverlay(
                     modifier = Modifier.size(44.dp)
                 )
                 Text(
-                    text = cameraError ?: "需要相机权限以扫描电脑配对二维码",
+                    text = cameraError ?: stringResource(R.string.qr_permission_rationale),
                     fontSize = 15.sp,
                     color = VelaColors.TextPrimary,
                     textAlign = TextAlign.Center
@@ -272,7 +274,7 @@ fun VelaQrScannerOverlay(
                             colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentCyan),
                             shape = RoundedCornerShape(22.dp)
                         ) {
-                            Text("授予相机权限", color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold)
+                            Text(stringResource(R.string.qr_grant_camera), color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold)
                         }
                     }
                     if (onPasteInstead != null) {
@@ -281,7 +283,7 @@ fun VelaQrScannerOverlay(
                             shape = RoundedCornerShape(22.dp),
                             border = BorderStroke(1.dp, VelaColors.HairlineStrong)
                         ) {
-                            Text("粘贴配对码", color = VelaColors.TextPrimary)
+                            Text(stringResource(R.string.main_paste_pairing_code), color = VelaColors.TextPrimary)
                         }
                     }
                 }
@@ -303,7 +305,7 @@ fun VelaQrScannerOverlay(
                 border = BorderStroke(1.dp, VelaColors.Hairline)
             ) {
                 Text(
-                    text = "扫码配对",
+                    text = stringResource(R.string.main_scan_qr_pair),
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary,
@@ -323,7 +325,7 @@ fun VelaQrScannerOverlay(
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = VelaIcons.CloseX,
-                        contentDescription = "关闭扫码",
+                        contentDescription = stringResource(R.string.qr_cd_close),
                         tint = VelaColors.TextPrimary,
                         modifier = Modifier.size(20.dp)
                     )
@@ -349,7 +351,7 @@ fun VelaQrScannerOverlay(
                 )
             ) {
                 Text(
-                    text = invalidQrHint ?: "对准电脑端 Vela 配对二维码",
+                    text = invalidQrHint ?: stringResource(R.string.qr_hint_align),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = if (invalidQrHint != null) VelaColors.DestructiveRed else VelaColors.TextPrimary,
@@ -379,7 +381,7 @@ fun VelaQrScannerOverlay(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "改为粘贴配对码",
+                            text = stringResource(R.string.qr_paste_instead),
                             fontSize = 13.sp,
                             color = VelaColors.TextSecondary
                         )
@@ -601,14 +603,14 @@ private class Camera2QrController(
         val handler = ensureBackgroundThread()
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
         if (manager == null) {
-            mainHandler.post { onCameraError("无法访问设备相机服务") }
+            mainHandler.post { onCameraError(context.getString(R.string.qr_error_camera_service)) }
             return
         }
 
         try {
             val cameraId = selectCameraId(manager)
             if (cameraId == null) {
-                mainHandler.post { onCameraError("未检测到可用摄像头") }
+                mainHandler.post { onCameraError(context.getString(R.string.qr_error_no_camera)) }
                 return
             }
 
@@ -619,7 +621,7 @@ private class Camera2QrController(
 
             val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             if (map == null) {
-                mainHandler.post { onCameraError("无法读取相机分辨率配置") }
+                mainHandler.post { onCameraError(context.getString(R.string.qr_error_camera_config)) }
                 return
             }
 
@@ -663,16 +665,16 @@ private class Camera2QrController(
                     override fun onError(camera: CameraDevice, error: Int) {
                         camera.close()
                         if (cameraDevice === camera) cameraDevice = null
-                        mainHandler.post { onCameraError("相机启动失败 (错误码 $error)") }
+                        mainHandler.post { onCameraError(context.getString(R.string.qr_error_camera_start_format, error)) }
                     }
                 },
                 handler
             )
         } catch (se: SecurityException) {
-            mainHandler.post { onCameraError("未授予相机权限，无法扫描二维码") }
+            mainHandler.post { onCameraError(context.getString(R.string.qr_error_no_permission)) }
         } catch (t: Throwable) {
             Log.w(TAG, "openCamera failed", t)
-            mainHandler.post { onCameraError("无法打开相机：${t.message ?: "未知错误"}") }
+            mainHandler.post { onCameraError(context.getString(R.string.qr_error_camera_open_format, t.message ?: context.getString(R.string.common_unknown_error))) }
         }
     }
 
@@ -726,14 +728,14 @@ private class Camera2QrController(
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        mainHandler.post { onCameraError("相机会话配置失败") }
+                        mainHandler.post { onCameraError(context.getString(R.string.qr_error_session_config)) }
                     }
                 },
                 handler
             )
         } catch (t: Throwable) {
             Log.w(TAG, "createCaptureSession failed", t)
-            mainHandler.post { onCameraError("无法启动相机预览") }
+            mainHandler.post { onCameraError(context.getString(R.string.qr_error_preview_start)) }
         }
     }
 

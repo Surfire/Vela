@@ -1,5 +1,7 @@
 package app.vela.android.ui
 
+import app.vela.android.R
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -106,7 +108,7 @@ fun VelaLockUnlockOverlay(
                 if (rfbFrame != null) {
                     Image(
                         bitmap = rfbFrame,
-                        contentDescription = "Mac 锁屏实时画面",
+                        contentDescription = stringResource(R.string.lock_cd_live_frame),
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
@@ -123,7 +125,7 @@ fun VelaLockUnlockOverlay(
                             modifier = Modifier.size(28.dp)
                         )
                         Text(
-                            text = "正在获取 Mac 锁屏画面…",
+                            text = stringResource(R.string.lock_loading_mac_frame),
                             fontSize = 14.sp,
                             color = VelaColors.TextSecondary
                         )
@@ -151,7 +153,7 @@ fun VelaLockUnlockOverlay(
                             .background(VelaColors.ConnectedGreen, CircleShape)
                     )
                     Text(
-                        text = if (isMacLocked) "正在通过屏幕共享解锁 · 解锁后自动切回副屏" else "Mac 屏幕共享模式",
+                        text = stringResource(if (isMacLocked) R.string.lock_banner_mac_unlocking else R.string.lock_banner_mac_sharing),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextPrimary
@@ -182,7 +184,7 @@ fun VelaLockUnlockOverlay(
                                 .clickable { onRetryTypePassword(password) }
                         ) {
                             Text(
-                                text = "填入密码解锁",
+                                text = stringResource(R.string.lock_enter_password_btn),
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = VelaColors.OnAccent,
@@ -198,7 +200,7 @@ fun VelaLockUnlockOverlay(
                                 .clickable(onClick = onBiometricUnlockClick)
                         ) {
                             Text(
-                                text = "指纹重试解锁",
+                                text = stringResource(R.string.lock_biometric_retry_btn),
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = VelaColors.OnAccent,
@@ -215,7 +217,7 @@ fun VelaLockUnlockOverlay(
                             .clickable(onClick = onOpenKeyboard)
                     ) {
                         Text(
-                            text = "键盘",
+                            text = stringResource(R.string.lock_keyboard_btn),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.TextPrimary,
@@ -231,7 +233,7 @@ fun VelaLockUnlockOverlay(
                             .clickable(onClick = onSendEnter)
                     ) {
                         Text(
-                            text = "回车 ↵",
+                            text = stringResource(R.string.lock_enter_key_btn),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.TextPrimary,
@@ -247,7 +249,7 @@ fun VelaLockUnlockOverlay(
                             .clickable(onClick = onDisconnectRfb)
                     ) {
                         Text(
-                            text = "返回",
+                            text = stringResource(R.string.common_back),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.DestructiveRed,
@@ -293,9 +295,9 @@ fun VelaLockUnlockOverlay(
 
                     Text(
                         text = when {
-                            isPreLogon -> "$hostName 登录界面"
-                            isMacLocked -> "$hostName 已锁屏"
-                            else -> "远程解锁 $hostName"
+                            isPreLogon -> stringResource(R.string.lock_title_prelogon_format, hostName)
+                            isMacLocked -> stringResource(R.string.lock_title_locked_format, hostName)
+                            else -> stringResource(R.string.lock_title_remote_unlock_format, hostName)
                         },
                         fontSize = 20.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -306,11 +308,11 @@ fun VelaLockUnlockOverlay(
                     Text(
                         text = when {
                             !screenSharingAvailable ->
-                                "请先在 Mac「系统设置 → 通用 → 共享」中开启「屏幕共享」"
+                                stringResource(R.string.lock_hint_enable_mac_sharing)
                             isQuicMode ->
-                                "输入 Mac 登录密码，通过加密 QUIC 隧道远程解锁后自动切回副屏"
+                                stringResource(R.string.lock_hint_quic_unlock)
                             else ->
-                                "输入 Mac 登录密码，通过系统屏幕共享一键解锁后自动切回副屏"
+                                stringResource(R.string.lock_hint_sharing_unlock)
                         },
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
@@ -338,7 +340,7 @@ fun VelaLockUnlockOverlay(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(10.dp))
-                                Text("正在验证并解锁…", color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold)
+                                Text(stringResource(R.string.lock_verifying), color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold)
                             } else {
                                 Icon(
                                     imageVector = VelaIcons.Lock,
@@ -348,7 +350,7 @@ fun VelaLockUnlockOverlay(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = "指纹 / 面容一键解锁",
+                                    text = stringResource(R.string.lock_biometric_one_tap),
                                     color = VelaColors.OnAccent,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold
@@ -362,7 +364,7 @@ fun VelaLockUnlockOverlay(
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                         ) {
                             Text(
-                                text = "清除已保存密码",
+                                text = stringResource(R.string.lock_clear_saved_password),
                                 color = VelaColors.TextSecondary,
                                 fontSize = 12.sp
                             )
@@ -372,7 +374,7 @@ fun VelaLockUnlockOverlay(
                     OutlinedTextField(
                         value = username,
                         onValueChange = { username = it },
-                        label = { Text("Mac 用户名", fontSize = 13.sp) },
+                        label = { Text(stringResource(R.string.lock_mac_username_label), fontSize = 13.sp) },
                         singleLine = true,
                         enabled = !isConnecting,
                         shape = RoundedCornerShape(14.dp),
@@ -390,7 +392,7 @@ fun VelaLockUnlockOverlay(
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it },
-                        label = { Text("Mac 登录密码", fontSize = 13.sp) },
+                        label = { Text(stringResource(R.string.lock_mac_password_label), fontSize = 13.sp) },
                         singleLine = true,
                         enabled = !isConnecting,
                         visualTransformation = PasswordVisualTransformation(),
@@ -445,7 +447,7 @@ fun VelaLockUnlockOverlay(
                                 )
                             )
                             Text(
-                                text = "用指纹 / 面容记住解锁密码",
+                                text = stringResource(R.string.lock_remember_biometric),
                                 fontSize = 13.sp,
                                 color = VelaColors.TextSecondary
                             )
@@ -490,10 +492,10 @@ fun VelaLockUnlockOverlay(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(10.dp))
-                            Text("正在验证并解锁…", color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold)
+                            Text(stringResource(R.string.lock_verifying), color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold)
                         } else {
                             Text(
-                                text = if (manualCtaPrimary) "解锁 Mac" else "使用手动密码解锁",
+                                text = stringResource(if (manualCtaPrimary) R.string.lock_unlock_mac_btn else R.string.lock_manual_password_btn),
                                 color = if (manualCtaPrimary) VelaColors.OnAccent else VelaColors.TextPrimary,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -514,12 +516,12 @@ fun VelaLockUnlockOverlay(
                             },
                             enabled = !isConnecting && username.isNotBlank() && password.isNotEmpty()
                         ) {
-                            Text("仅查看锁屏画面", color = VelaColors.TextSecondary, fontSize = 13.sp)
+                            Text(stringResource(R.string.lock_view_only_btn), color = VelaColors.TextSecondary, fontSize = 13.sp)
                         }
 
                         TextButton(onClick = onCloseSession) {
                             Text(
-                                text = if (isMacLocked) "断开连接" else "取消",
+                                text = stringResource(if (isMacLocked) R.string.common_disconnect else R.string.common_cancel),
                                 color = VelaColors.DestructiveRed,
                                 fontSize = 13.sp
                             )

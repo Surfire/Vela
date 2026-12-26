@@ -270,7 +270,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         hasScreenSharing: Bool = true,
         isQRExpanded: Bool = true,
         availableRelease: VelaReleaseManifest? = nil,
-        statusMessage: String? = "已是最新版本 v\(VelaUpdater.defaultVersion)"
+        statusMessage: String? = VelaAppL10n.format("menubar.status.up_to_date_short_format", VelaUpdater.defaultVersion)
     ) -> VelaMenuBarViewModel {
         let syntheticFp = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
         let store = VelaUpdateStore.previewInstance(
@@ -343,12 +343,12 @@ final class VelaMenuBarViewModel: ObservableObject {
 
     var statusSummary: String {
         if isConnectedMissingAccessibility {
-            return "等待开启辅助功能"
+            return VelaAppL10n.string("menubar.status.waiting_accessibility")
         }
         if let client = connectedClient, !client.isEmpty {
-            return "已连接 · \(client)"
+            return VelaAppL10n.format("menubar.status.connected_format", client)
         }
-        return "等待扫码连接"
+        return VelaAppL10n.string("menubar.status.waiting_scan")
     }
 
     func refreshStatus() {
@@ -447,7 +447,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         if isRunningFromAppBundle {
             VelaUpdater.relaunchBundle(at: Bundle.main.bundleURL)
         } else {
-            showFeedback("请在终端重新启动 vela-host 以使屏幕录制权限生效")
+            showFeedback(VelaAppL10n.string("menubar.feedback.relaunch_terminal_screen_recording"))
         }
     }
 
@@ -465,20 +465,20 @@ final class VelaMenuBarViewModel: ObservableObject {
             launchAtLogin = SMAppService.mainApp.status == .enabled
         } catch {
             launchAtLogin = SMAppService.mainApp.status == .enabled
-            showFeedback("开机自启状态更新失败")
+            showFeedback(VelaAppL10n.string("menubar.feedback.launch_at_login_failed"))
         }
     }
 
     func copyPairingJSON() {
         guard !pairingToken.isEmpty else {
-            showFeedback("配对码已过期或不可用，请点击「刷新配对码」重新生成")
+            showFeedback(VelaAppL10n.string("menubar.feedback.pairing_code_expired"))
             return
         }
-        copyToPasteboard(pairingInfo.toQRJSONString(), feedback: "已复制配对码")
+        copyToPasteboard(pairingInfo.toQRJSONString(), feedback: VelaAppL10n.string("menubar.feedback.pairing_code_copied"))
     }
 
     func copyFingerprint() {
-        copyToPasteboard(fingerprint, feedback: "已复制证书指纹")
+        copyToPasteboard(fingerprint, feedback: VelaAppL10n.string("menubar.feedback.fingerprint_copied"))
     }
 
     func rotatePairingToken() {
@@ -488,14 +488,14 @@ final class VelaMenuBarViewModel: ObservableObject {
             qrImage = nil
             isQRExpanded = false
             isSettingsQRRevealed = false
-            showFeedback("刷新配对码失败")
+            showFeedback(VelaAppL10n.string("menubar.feedback.refresh_code_failed"))
             return
         }
         pairingToken = newToken
         let payload = pairingInfo.toQRJSONString()
         lastQRPayload = payload
         qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)
-        showFeedback("配对码已刷新，旧二维码立即失效（已配对设备不受影响）")
+        showFeedback(VelaAppL10n.string("menubar.feedback.refresh_code_success"))
     }
 
     func revokeAllAuthorizedPeers() {
@@ -505,7 +505,7 @@ final class VelaMenuBarViewModel: ObservableObject {
             qrImage = nil
             isQRExpanded = false
             isSettingsQRRevealed = false
-            showFeedback("撤销全部授权失败")
+            showFeedback(VelaAppL10n.string("menubar.feedback.revoke_all_failed"))
             return
         }
         pairingToken = newToken
@@ -514,7 +514,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         let payload = pairingInfo.toQRJSONString()
         lastQRPayload = payload
         qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)
-        showFeedback("已撤销所有授权设备、断开当前连接并刷新配对码")
+        showFeedback(VelaAppL10n.string("menubar.feedback.revoke_all_success"))
     }
 
     func revealSettingsQRTemporarily() {
@@ -586,7 +586,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         isAgentConnected = false
         isLocalInteractiveSessionActive = false
         activePeerId = nil
-        showFeedback("已停止远程控制")
+        showFeedback(VelaAppL10n.string("menubar.feedback.remote_stopped"))
     }
 
     func emergencyStopAgent(triggeredScopes: Set<EmergencyStopScope> = [.remoteAgent, .localInteractive]) {
@@ -607,41 +607,41 @@ final class VelaMenuBarViewModel: ObservableObject {
         isLocalInteractiveSessionActive = false
 
         if stoppedRemote && stoppedLocal {
-            showFeedback("已通过双击 Esc 紧急停止本机与远端 AI 会话")
+            showFeedback(VelaAppL10n.string("menubar.feedback.esc_stopped_both"))
         } else if stoppedRemote {
-            showFeedback("已通过双击 Esc 紧急断开 AI 代理")
+            showFeedback(VelaAppL10n.string("menubar.feedback.esc_stopped_agent"))
         } else {
-            showFeedback("已通过双击 Esc 紧急停止本机交互会话")
+            showFeedback(VelaAppL10n.string("menubar.feedback.esc_stopped_local"))
         }
     }
 
     func setActivePermissionTier(_ tier: VelaClientPermissionTier) {
         if controller?.setActiveClientPermissionTier(tier) == true {
             activePermissionTier = tier
-            showFeedback("已切换 AI 权限为：\(tier.displayTitle)")
+            showFeedback(VelaAppL10n.format("menubar.feedback.tier_switched_format", tier.displayTitle))
         } else {
-            showFeedback("当前连接暂不支持修改权限等级")
+            showFeedback(VelaAppL10n.string("menubar.feedback.tier_unsupported"))
         }
     }
 
     func returnAllWindows() {
         controller?.returnAllWindowsNow()
-        showFeedback("已归位所有拉入窗口")
+        showFeedback(VelaAppL10n.string("menubar.feedback.windows_restored"))
     }
 
     func teardownVirtualDisplay() {
         controller?.teardownVirtualDisplayNow()
-        showFeedback("已回收虚拟副屏")
+        showFeedback(VelaAppL10n.string("menubar.feedback.virtual_display_reclaimed"))
     }
 
     func sendFileToPhone() {
         guard connectedClient != nil, let controller else {
-            showFeedback("请先连接手机客户端")
+            showFeedback(VelaAppL10n.string("menubar.feedback.connect_phone_first"))
             return
         }
         let panel = NSOpenPanel()
-        panel.title = "选择要发送到手机的文件"
-        panel.prompt = "发送"
+        panel.title = VelaAppL10n.string("menubar.file_panel.title")
+        panel.prompt = VelaAppL10n.string("menubar.file_panel.prompt")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -651,16 +651,16 @@ final class VelaMenuBarViewModel: ObservableObject {
 
         let filename = ProtocolCodec.sanitizeFilename(url.lastPathComponent)
         isSendingFile = true
-        showFeedback("正在准备发送：\(filename)…")
+        showFeedback(VelaAppL10n.format("menubar.feedback.preparing_file_format", filename))
         controller.sendFileToClient(url: url) { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSendingFile = false
                 switch result {
                 case .success:
-                    self.showFeedback("已发起发送：\(filename)")
+                    self.showFeedback(VelaAppL10n.format("menubar.feedback.sending_file_format", filename))
                 case let .failure(err):
-                    self.showFeedback("发送失败：\(err.localizedDescription)")
+                    self.showFeedback(VelaAppL10n.format("menubar.feedback.send_file_failed_format", err.localizedDescription))
                 }
             }
         }
@@ -816,7 +816,7 @@ struct VelaMenuBarPopoverView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help("刷新网络与权限状态")
+            .help(VelaAppL10n.string("menubar.help.refresh_status"))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -845,17 +845,17 @@ struct VelaMenuBarPopoverView: View {
 
     private var headerStatusText: String {
         if model.isConnectedMissingAccessibility {
-            return "需开启辅助功能"
+            return VelaAppL10n.string("menubar.status.needs_accessibility")
         }
         if model.isConnected && !model.hasScreenRecording {
-            return "需开启屏幕录制"
+            return VelaAppL10n.string("menubar.status.needs_screen_recording")
         }
         if model.isConnected {
             return model.isAgentConnected
-                ? "AI 代理已接入 · \(model.activePermissionTier.displayTitle)"
-                : "远程控制中"
+                ? VelaAppL10n.format("menubar.status.agent_connected_format", model.activePermissionTier.displayTitle)
+                : VelaAppL10n.string("menubar.status.controlling")
         }
-        return "等待扫码连接"
+        return VelaAppL10n.string("menubar.status.waiting_scan")
     }
 
     private func inlineFeedbackBanner(_ text: String) -> some View {
@@ -876,7 +876,7 @@ struct VelaMenuBarPopoverView: View {
     // MARK: - Connected Unified Status Card
 
     private var connectedSessionCard: some View {
-        let clientName = model.connectedClient ?? "已连接设备"
+        let clientName = model.connectedClient ?? VelaAppL10n.string("menubar.connected.default_device")
         return VelaEditorialCard(padding: 12) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
@@ -890,14 +890,14 @@ struct VelaMenuBarPopoverView: View {
                         )
 
                     VStack(alignment: .leading, spacing: 1.5) {
-                        Text(model.isAgentConnected ? "AI 代理 · \(clientName)" : clientName)
+                        Text(model.isAgentConnected ? VelaAppL10n.format("menubar.connected.agent_prefix_format", clientName) : clientName)
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(palette.inkPrimary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Text(model.isAgentConnected
-                             ? "双击 Esc 可随时紧急断开"
-                             : (model.corePermissionsGranted ? "画面与键鼠控制已就绪" : "当前连接设备"))
+                             ? VelaAppL10n.string("menubar.connected.esc_hint")
+                             : (model.corePermissionsGranted ? VelaAppL10n.string("menubar.connected.ready_hint") : VelaAppL10n.string("menubar.connected.current_device")))
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(palette.inkSecondary)
                             .lineLimit(1)
@@ -911,7 +911,7 @@ struct VelaMenuBarPopoverView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "stop.circle.fill")
                                 .font(.system(size: 10.5, weight: .semibold))
-                            Text(model.isAgentConnected ? "紧急断开" : "停止控制")
+                            Text(model.isAgentConnected ? VelaAppL10n.string("menubar.connected.emergency_disconnect") : VelaAppL10n.string("menubar.connected.stop_control"))
                                 .font(.system(size: 11, weight: .semibold))
                         }
                         .foregroundStyle(palette.red)
@@ -924,7 +924,7 @@ struct VelaMenuBarPopoverView: View {
 
                 if model.isAgentConnected {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("AI 权限分级（实时生效）")
+                        Text(VelaAppL10n.string("menubar.connected.ai_tier_title"))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(palette.inkSecondary)
 
@@ -962,11 +962,11 @@ struct VelaMenuBarPopoverView: View {
                                 .foregroundStyle(palette.amber)
                                 .padding(.top, 1)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("画面已连接，开启辅助功能后可控制")
+                                Text(VelaAppL10n.string("menubar.perm.connected_need_accessibility"))
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(palette.inkPrimary)
                                     .fixedSize(horizontal: false, vertical: true)
-                                Text("授权后返回此窗口将自动检测并生效。")
+                                Text(VelaAppL10n.string("menubar.perm.auto_detect_hint"))
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(palette.inkSecondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -982,7 +982,7 @@ struct VelaMenuBarPopoverView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "accessibility")
                                     .font(.system(size: 11, weight: .semibold))
-                                Text("开启辅助功能")
+                                Text(VelaAppL10n.string("menubar.perm.enable_accessibility"))
                                     .font(.system(size: 12, weight: .semibold))
                             }
                             .foregroundStyle(palette.primaryCtaInk)
@@ -993,7 +993,7 @@ struct VelaMenuBarPopoverView: View {
                         .buttonStyle(.plain)
 
                         if !model.hasScreenRecording {
-                            permissionRow(title: "同时需要开启「屏幕录制」", granted: false, action: model.openScreenRecordingSettings)
+                            permissionRow(title: VelaAppL10n.string("menubar.perm.also_need_screen_recording"), granted: false, action: model.openScreenRecordingSettings)
                         }
                     }
                 } else if !model.hasScreenRecording {
@@ -1003,7 +1003,7 @@ struct VelaMenuBarPopoverView: View {
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.amber)
                                 .padding(.top, 1)
-                            Text("设备已连接，开启屏幕录制后即可传输画面")
+                            Text(VelaAppL10n.string("menubar.perm.connected_need_screen_recording"))
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1015,7 +1015,7 @@ struct VelaMenuBarPopoverView: View {
                         Button {
                             model.openScreenRecordingSettings()
                         } label: {
-                            Text("开启屏幕录制")
+                            Text(VelaAppL10n.string("menubar.perm.enable_screen_recording"))
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.primaryCtaInk)
                                 .frame(maxWidth: .infinity)
@@ -1036,7 +1036,7 @@ struct VelaMenuBarPopoverView: View {
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(palette.accent)
                             }
-                            Text(model.isSendingFile ? "正在校验并发送…" : "发送文件到手机…")
+                            Text(model.isSendingFile ? VelaAppL10n.string("menubar.file.sending") : VelaAppL10n.string("menubar.file.send_to_phone"))
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
                             Spacer(minLength: 4)
@@ -1077,7 +1077,7 @@ struct VelaMenuBarPopoverView: View {
                         Image(systemName: "qrcode")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.inkSecondary)
-                        Text("配对新设备与连接详情")
+                        Text(VelaAppL10n.string("menubar.pairing.section_toggle"))
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.inkPrimary)
                         Spacer(minLength: 4)
@@ -1104,14 +1104,14 @@ struct VelaMenuBarPopoverView: View {
 
     private var pairingCard: some View {
         VelaEditorialCard(
-            title: "配对设备",
+            title: VelaAppL10n.string("menubar.pairing.card_title"),
             icon: "qrcode",
             padding: 12,
             trailing: {
                 if !model.tailscaleIp.isEmpty {
-                    VelaStatusPill(text: "异地就绪", tone: .accent, icon: "globe")
+                    VelaStatusPill(text: VelaAppL10n.string("settings.network.badge.remote_ready"), tone: .accent, icon: "globe")
                 } else if !model.lanIp.isEmpty {
-                    VelaStatusPill(text: "局域网就绪", tone: .green, showDot: true)
+                    VelaStatusPill(text: VelaAppL10n.string("menubar.pairing.lan_ready"), tone: .green, showDot: true)
                 }
             }
         ) {
@@ -1148,19 +1148,19 @@ struct VelaMenuBarPopoverView: View {
                     .fill(palette.wellBg)
                     .frame(width: 124, height: 124)
                     .overlay(
-                        Text("二维码不可用")
+                        Text(VelaAppL10n.string("menubar.pairing.qr_unavailable"))
                             .font(.system(size: 10.5))
                             .foregroundStyle(palette.inkTertiary)
                     )
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("用手机上的 Vela 扫码")
+                Text(VelaAppL10n.string("menubar.pairing.scan_prompt"))
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("一次性配对凭证，配对后自动刷新；请勿截屏分享。")
+                Text(VelaAppL10n.string("menubar.pairing.one_time_note"))
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(palette.amber)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1171,7 +1171,7 @@ struct VelaMenuBarPopoverView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.system(size: 9.5, weight: .semibold))
-                        Text("刷新配对码")
+                        Text(VelaAppL10n.string("settings.pairing.refresh_code"))
                             .font(.system(size: 10.5, weight: .semibold))
                     }
                     .foregroundStyle(palette.accent)
@@ -1180,7 +1180,7 @@ struct VelaMenuBarPopoverView: View {
                     .background(palette.accentSoft, in: Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("刷新配对码，旧二维码立即失效（已配对设备不受影响）")
+                .help(VelaAppL10n.string("menubar.pairing.refresh_help"))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -1196,7 +1196,7 @@ struct VelaMenuBarPopoverView: View {
                 HStack(spacing: 4.5) {
                     Image(systemName: model.isQRExpanded ? "chevron.up" : "qrcode")
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text(model.isQRExpanded ? "收起二维码" : "展开二维码")
+                    Text(model.isQRExpanded ? VelaAppL10n.string("menubar.pairing.collapse_qr") : VelaAppL10n.string("menubar.pairing.expand_qr"))
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .foregroundStyle(palette.inkPrimary)
@@ -1216,7 +1216,7 @@ struct VelaMenuBarPopoverView: View {
                 HStack(spacing: 4.5) {
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text("复制配对码")
+                    Text(VelaAppL10n.string("settings.pairing.copy_code"))
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .foregroundStyle(palette.inkPrimary)
@@ -1243,11 +1243,11 @@ struct VelaMenuBarPopoverView: View {
                     Image(systemName: "network")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(palette.inkTertiary)
-                    Text("连接详情")
+                    Text(VelaAppL10n.string("menubar.details.title"))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(palette.inkSecondary)
                     Spacer(minLength: 4)
-                    Text(model.isConnectionDetailsExpanded ? "收起" : "端口、IP 与指纹")
+                    Text(model.isConnectionDetailsExpanded ? VelaAppL10n.string("common.collapse") : VelaAppL10n.string("menubar.details.summary"))
                         .font(.system(size: 10))
                         .foregroundStyle(palette.inkTertiary)
                     Image(systemName: model.isConnectionDetailsExpanded ? "chevron.up" : "chevron.down")
@@ -1260,13 +1260,13 @@ struct VelaMenuBarPopoverView: View {
 
             if model.isConnectionDetailsExpanded {
                 VStack(spacing: 4.5) {
-                    addressLine(label: "UDP", value: ":\(model.port)\(model.isBonjourPublished ? " · mDNS 已广播" : "")")
-                    addressLine(label: "LAN", value: model.lanIp.isEmpty ? "未检测到" : model.lanIp)
+                    addressLine(label: "UDP", value: ":\(model.port)\(model.isBonjourPublished ? VelaAppL10n.string("menubar.details.mdns_suffix") : "")")
+                    addressLine(label: "LAN", value: model.lanIp.isEmpty ? VelaAppL10n.string("common.not_detected") : model.lanIp)
                     if !model.tailscaleIp.isEmpty {
                         addressLine(label: "TS", value: model.tailscaleIp)
                     }
                     HStack(spacing: 6) {
-                        Text("指纹")
+                        Text(VelaAppL10n.string("menubar.details.fingerprint_label"))
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundStyle(palette.inkTertiary)
                             .frame(width: 28, alignment: .leading)
@@ -1283,7 +1283,7 @@ struct VelaMenuBarPopoverView: View {
                                 .foregroundStyle(palette.accent)
                         }
                         .buttonStyle(.plain)
-                        .help("复制完整 SHA-256 证书指纹")
+                        .help(VelaAppL10n.string("menubar.details.copy_fingerprint_help"))
                     }
                 }
                 .padding(.horizontal, 9)
@@ -1323,7 +1323,7 @@ struct VelaMenuBarPopoverView: View {
                             Image(systemName: "checkmark.shield.fill")
                                 .font(.system(size: 13))
                                 .foregroundStyle(palette.green)
-                            Text("系统权限已就绪")
+                            Text(VelaAppL10n.string("menubar.perms.ready_title"))
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
                             Spacer(minLength: 4)
@@ -1343,8 +1343,8 @@ struct VelaMenuBarPopoverView: View {
 
                     if model.isPermissionsExpanded {
                         VelaHairline()
-                        permissionRow(title: "屏幕录制", granted: true, action: model.openScreenRecordingSettings)
-                        permissionRow(title: "辅助功能", granted: true, action: model.openAccessibilitySettings)
+                        permissionRow(title: VelaAppL10n.string("menubar.perms.screen_recording"), granted: true, action: model.openScreenRecordingSettings)
+                        permissionRow(title: VelaAppL10n.string("menubar.perms.accessibility"), granted: true, action: model.openAccessibilitySettings)
                         VelaHairline()
                         contextualScreenSharingRow
                     }
@@ -1359,12 +1359,12 @@ struct VelaMenuBarPopoverView: View {
                         Image(systemName: "exclamationmark.shield.fill")
                             .font(.system(size: 12))
                             .foregroundStyle(palette.amber)
-                        Text("核心权限待开启")
+                        Text(VelaAppL10n.string("menubar.perms.missing_title"))
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.inkPrimary)
                         Spacer(minLength: 4)
                         VelaStatusPill(
-                            text: "缺 \(model.missingCorePermissionCount) 项",
+                            text: VelaAppL10n.format("menubar.perms.missing_count_format", model.missingCorePermissionCount),
                             tone: .amber
                         )
                     }
@@ -1372,10 +1372,10 @@ struct VelaMenuBarPopoverView: View {
                     VelaHairline()
 
                     if !model.hasScreenRecording {
-                        permissionRow(title: "屏幕录制", granted: false, action: model.openScreenRecordingSettings)
+                        permissionRow(title: VelaAppL10n.string("menubar.perms.screen_recording"), granted: false, action: model.openScreenRecordingSettings)
                     }
                     if !model.hasAccessibility {
-                        permissionRow(title: "辅助功能", granted: false, action: model.openAccessibilitySettings)
+                        permissionRow(title: VelaAppL10n.string("menubar.perms.accessibility"), granted: false, action: model.openAccessibilitySettings)
                     }
                     if model.needsScreenRecordingRelaunch {
                         VelaHairline()
@@ -1392,20 +1392,20 @@ struct VelaMenuBarPopoverView: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(model.hasScreenSharing ? palette.green : palette.inkTertiary)
             VStack(alignment: .leading, spacing: 1) {
-                Text("屏幕共享（按需）")
+                Text(VelaAppL10n.string("menubar.perms.screen_sharing_optional"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(palette.inkPrimary)
-                Text("仅锁屏后远程解锁时需要")
+                Text(VelaAppL10n.string("menubar.perms.screen_sharing_hint"))
                     .font(.system(size: 9.5))
                     .foregroundStyle(palette.inkTertiary)
             }
             Spacer(minLength: 4)
             if model.hasScreenSharing {
-                Text("已开启")
+                Text(VelaAppL10n.string("common.enabled"))
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(palette.green)
             } else {
-                Button("设置") {
+                Button(VelaAppL10n.string("common.settings")) {
                     model.openScreenSharingSettings()
                 }
                 .buttonStyle(.plain)
@@ -1423,7 +1423,7 @@ struct VelaMenuBarPopoverView: View {
             Image(systemName: "arrow.clockwise.circle.fill")
                 .font(.system(size: 12))
                 .foregroundStyle(palette.accent)
-            Text("开启屏幕录制后需重启生效")
+            Text(VelaAppL10n.string("menubar.perms.relaunch_needed"))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(palette.inkSecondary)
                 .lineLimit(1)
@@ -1431,7 +1431,7 @@ struct VelaMenuBarPopoverView: View {
             Button {
                 model.relaunchForPermissions()
             } label: {
-                Text("立即重启")
+                Text(VelaAppL10n.string("menubar.perms.relaunch_now"))
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(palette.primaryCtaInk)
                     .padding(.horizontal, 8.5)
@@ -1452,14 +1452,14 @@ struct VelaMenuBarPopoverView: View {
                 .foregroundStyle(palette.inkPrimary)
             Spacer(minLength: 4)
             if granted {
-                Text("已就绪")
+                Text(VelaAppL10n.string("common.ready"))
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(palette.green)
             } else {
                 Button {
                     action()
                 } label: {
-                    Text("前往开启")
+                    Text(VelaAppL10n.string("menubar.perms.go_enable"))
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(palette.amber)
                         .padding(.horizontal, 8)
@@ -1476,10 +1476,10 @@ struct VelaMenuBarPopoverView: View {
     private var quickControlsRow: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                quickActionButton(title: "归位已拉入窗口", icon: "macwindow.on.rectangle") {
+                quickActionButton(title: VelaAppL10n.string("menubar.actions.restore_windows"), icon: "macwindow.on.rectangle") {
                     model.returnAllWindows()
                 }
-                quickActionButton(title: "回收虚拟副屏", icon: "rectangle.on.rectangle.slash") {
+                quickActionButton(title: VelaAppL10n.string("menubar.actions.reclaim_virtual_display"), icon: "rectangle.on.rectangle.slash") {
                     model.teardownVirtualDisplay()
                 }
             }
@@ -1491,7 +1491,7 @@ struct VelaMenuBarPopoverView: View {
                     Image(systemName: "display.2")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(palette.accent)
-                    Text("连接其他电脑…")
+                    Text(VelaAppL10n.string("menubar.actions.connect_other"))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(palette.inkPrimary)
                     Spacer(minLength: 4)
@@ -1539,12 +1539,12 @@ struct VelaMenuBarPopoverView: View {
 
     private var footerSection: some View {
         HStack(spacing: 4) {
-            footerButton(title: "设置…", icon: "gearshape") {
+            footerButton(title: VelaAppL10n.string("menubar.footer.settings"), icon: "gearshape") {
                 model.openSettings(tab: .general)
             }
 
             footerButton(
-                title: "关于",
+                title: VelaAppL10n.string("common.about"),
                 icon: "info.circle",
                 showBadgeDot: updateStore.hasAvailableUpdate
             ) {
@@ -1559,7 +1559,7 @@ struct VelaMenuBarPopoverView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "power")
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text("退出")
+                    Text(VelaAppL10n.string("common.quit"))
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .foregroundStyle(palette.inkSecondary)
@@ -1767,7 +1767,7 @@ enum VelaUIPreviewRenderer {
             hasScreenSharing: true,
             isQRExpanded: false,
             availableRelease: sampleUpdate,
-            statusMessage: "发现新版本 v0.6.2"
+            statusMessage: VelaAppL10n.string("menubar.preview.new_version_sample")
         )
         try renderSnapshot(
             view: VelaMenuBarPopoverView(model: popoverDarkModel)

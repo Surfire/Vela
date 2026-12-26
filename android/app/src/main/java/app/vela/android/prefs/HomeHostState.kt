@@ -1,5 +1,8 @@
 package app.vela.android.prefs
 
+import android.content.Context
+import androidx.annotation.StringRes
+import app.vela.android.R
 import app.vela.android.transport.DiscoveredVelaHost
 
 /**
@@ -26,19 +29,56 @@ enum class HomeHostPrimaryAction {
 }
 
 /**
+ * Display label for the last-used screen on a host: either a host-reported literal name
+ * (e.g. `"Studio Display"`) or a localized `@StringRes` fallback (e.g. virtual/primary display).
+ */
+sealed class HomeDisplayLabel {
+    data class Literal(val text: String) : HomeDisplayLabel()
+    data class Resource(@StringRes val resId: Int) : HomeDisplayLabel()
+
+    fun resolve(context: Context): String = when (this) {
+        is Literal -> text
+        is Resource -> context.getString(resId)
+    }
+}
+
+/**
  * Pure JVM-testable view model for one saved host card on the Home screen.
+ * Carries `@StringRes` identifiers so UI layers resolve localized text through Android resources.
  */
 data class HomeHostCardModel(
     val host: SavedVelaHost,
     val status: HomeHostStatus,
     val primaryAction: HomeHostPrimaryAction,
-    val resumeHeadline: String,
-    val primaryButtonLabel: String,
-    val secondaryButtonLabel: String,
-    val statusBadgeLabel: String,
-    val previewBadgeLabel: String,
+    val resumeHostName: String,
+    val lastDisplayLabel: HomeDisplayLabel?,
+    @StringRes val primaryButtonLabelRes: Int?,
+    @StringRes val secondaryButtonLabelRes: Int,
+    @StringRes val statusBadgeLabelRes: Int,
+    @StringRes val previewBadgeLabelRes: Int?,
     val isLiveLanOnline: Boolean
-)
+) {
+    fun resolveResumeHeadline(context: Context): String {
+        val lastScreen = lastDisplayLabel?.resolve(context)?.takeIf { it.isNotBlank() }
+        return if (lastScreen != null) {
+            context.getString(R.string.home_resume_headline_with_screen, resumeHostName, lastScreen)
+        } else {
+            context.getString(R.string.home_resume_headline_host_only, resumeHostName)
+        }
+    }
+
+    fun resolvePrimaryButtonLabel(context: Context): String =
+        primaryButtonLabelRes?.let { context.getString(it) } ?: resolveResumeHeadline(context)
+
+    fun resolveSecondaryButtonLabel(context: Context): String =
+        context.getString(secondaryButtonLabelRes)
+
+    fun resolveStatusBadgeLabel(context: Context): String =
+        context.getString(statusBadgeLabelRes)
+
+    fun resolvePreviewBadgeLabel(context: Context): String =
+        previewBadgeLabelRes?.let { context.getString(it) } ?: ""
+}
 
 /**
  * Ordered Home host hierarchy: prominent 1-tap resume hero host + remaining saved hosts sorted by
@@ -59,7 +99,8 @@ object HomeHostHierarchy {
     const val OUTCOME_LOCKED = "locked"
     const val OUTCOME_AUTH_REJECTED = "auth_rejected"
 
-    const val DISCOVERED_REQUIRES_QR_LABEL = "需要扫码配对"
+    @StringRes
+    val DISCOVERED_REQUIRES_QR_LABEL_RES: Int = R.string.home_discovered_requires_qr
 
     /**
      * Orders saved hosts by most recently used (`lastConnectedMs` descending, breaking ties by
@@ -103,32 +144,30 @@ object HomeHostHierarchy {
     }
 
     /**
-     * Resolves a human-readable last screen name for [host], returning `null` when unknown so the
-     * hero falls back cleanly to `"继续到 <Host>"`.
+     * Resolves a last-display label for [host], returning `null` when unknown so the
+     * hero falls back cleanly to host-only resume text.
      */
-    fun resolveLastDisplayLabel(host: SavedVelaHost): String? {
+    fun resolveLastDisplayLabel(host: SavedVelaHost): HomeDisplayLabel? {
         val explicit = host.lastDisplayName.trim()
-        if (explicit.isNotEmpty()) return explicit
+        if (explicit.isNotEmpty()) return HomeDisplayLabel.Literal(explicit)
         return when (host.preferredDisplayTarget?.trim()?.lowercase()) {
-            "virtual" -> "虚拟副屏"
-            "primary" -> "主屏"
+            "virtual" -> HomeDisplayLabel.Resource(R.string.common_virtual_display)
+            "primary" -> HomeDisplayLabel.Resource(R.string.common_primary_display)
             null, "" -> null
-            else -> host.preferredDisplayTarget.trim()
+            else -> HomeDisplayLabel.Literal(host.preferredDisplayTarget.trim())
         }
     }
 
     /**
-     * Formats the 1-tap resume hero headline:
-     * `"继续到 <Host> · <上次屏幕>"` when last display name is known,
-     * falling back gracefully to `"继续到 <Host>"` when unknown.
+     * Formats the 1-tap resume hero headline using Android string resources.
      */
-    fun formatResumeHeadline(host: SavedVelaHost): String {
+    fun formatResumeHeadline(context: Context, host: SavedVelaHost): String {
         val cleanName = host.name.trim().ifEmpty { "My Computer" }
-        val lastScreen = resolveLastDisplayLabel(host)
-        return if (!lastScreen.isNullOrBlank()) {
-            "继续到 $cleanName · $lastScreen"
+        val lastScreen = resolveLastDisplayLabel(host)?.resolve(context)?.takeIf { it.isNotBlank() }
+        return if (lastScreen != null) {
+            context.getString(R.string.home_resume_headline_with_screen, cleanName, lastScreen)
         } else {
-            "继续到 $cleanName"
+            context.getString(R.string.home_resume_headline_host_only, cleanName)
         }
     }
 
@@ -145,7 +184,7 @@ object HomeHostHierarchy {
 
     /**
      * Resolves honest reachability status, primary/secondary actions, and historical preview
-     * labeling for [host]. Never treats [hasCachedPreview] as proof that [host] is online.
+     * labeling resource IDs for [host]. Never treats [hasCachedPreview] as proof that [host] is online.
      */
     fun resolveHostCard(
         host: SavedVelaHost,
@@ -154,7 +193,8 @@ object HomeHostHierarchy {
     ): HomeHostCardModel {
         val liveOnLan = isDiscoveredLiveOnLan(host, discoveredHosts)
         val outcome = host.lastSessionOutcome.trim().lowercase()
-        val resumeHeadline = formatResumeHeadline(host)
+        val resumeHostName = host.name.trim().ifEmpty { "My Computer" }
+        val lastDisplayLabel = resolveLastDisplayLabel(host)
 
         val status = when {
             outcome == OUTCOME_AUTH_REJECTED || !host.hasAnyEndpoint -> HomeHostStatus.NEEDS_REPAIR
@@ -172,47 +212,48 @@ object HomeHostHierarchy {
             HomeHostStatus.STANDBY_PAIRED -> HomeHostPrimaryAction.RESUME_SESSION
         }
 
-        val primaryButtonLabel = when (status) {
-            HomeHostStatus.NEEDS_REPAIR -> "重新扫码配对"
-            HomeHostStatus.HOST_LOCKED -> "连接并解锁"
-            HomeHostStatus.OFFLINE -> "重试连接"
+        val primaryButtonLabelRes = when (status) {
+            HomeHostStatus.NEEDS_REPAIR -> R.string.home_action_repair_qr
+            HomeHostStatus.HOST_LOCKED -> R.string.home_action_unlock_resume
+            HomeHostStatus.OFFLINE -> R.string.home_action_retry_connect
             HomeHostStatus.ONLINE_LAN,
-            HomeHostStatus.STANDBY_PAIRED -> resumeHeadline
+            HomeHostStatus.STANDBY_PAIRED -> null
         }
 
-        val secondaryButtonLabel = when (status) {
-            HomeHostStatus.NEEDS_REPAIR -> "编辑配置"
-            HomeHostStatus.HOST_LOCKED -> "配置"
-            HomeHostStatus.OFFLINE -> "检查配置"
+        val secondaryButtonLabelRes = when (status) {
+            HomeHostStatus.NEEDS_REPAIR -> R.string.home_secondary_edit_config
+            HomeHostStatus.HOST_LOCKED -> R.string.home_secondary_config
+            HomeHostStatus.OFFLINE -> R.string.home_secondary_check_config
             HomeHostStatus.ONLINE_LAN,
-            HomeHostStatus.STANDBY_PAIRED -> "配置"
+            HomeHostStatus.STANDBY_PAIRED -> R.string.home_secondary_config
         }
 
-        val statusBadgeLabel = when (status) {
-            HomeHostStatus.ONLINE_LAN -> "局域网在线"
-            HomeHostStatus.HOST_LOCKED -> "主机已锁屏"
-            HomeHostStatus.NEEDS_REPAIR -> "需重新配对"
-            HomeHostStatus.OFFLINE -> "上次离线"
-            HomeHostStatus.STANDBY_PAIRED -> "已配对 · 未确认在线"
+        val statusBadgeLabelRes = when (status) {
+            HomeHostStatus.ONLINE_LAN -> R.string.home_status_online_lan
+            HomeHostStatus.HOST_LOCKED -> R.string.home_status_host_locked
+            HomeHostStatus.NEEDS_REPAIR -> R.string.home_status_needs_repair
+            HomeHostStatus.OFFLINE -> R.string.home_status_offline
+            HomeHostStatus.STANDBY_PAIRED -> R.string.home_status_standby_paired
         }
 
-        val previewBadgeLabel = when {
-            !hasCachedPreview -> ""
-            status == HomeHostStatus.OFFLINE -> "历史快照 · 非实时在线"
-            status == HomeHostStatus.NEEDS_REPAIR -> "历史快照 · 需重新配对"
-            status == HomeHostStatus.HOST_LOCKED -> "历史快照 · 主机已锁屏"
-            else -> "历史快照 · 上次画面"
+        val previewBadgeLabelRes = when {
+            !hasCachedPreview -> null
+            status == HomeHostStatus.OFFLINE -> R.string.home_preview_offline
+            status == HomeHostStatus.NEEDS_REPAIR -> R.string.home_preview_needs_repair
+            status == HomeHostStatus.HOST_LOCKED -> R.string.home_preview_host_locked
+            else -> R.string.home_preview_last_screen
         }
 
         return HomeHostCardModel(
             host = host,
             status = status,
             primaryAction = primaryAction,
-            resumeHeadline = resumeHeadline,
-            primaryButtonLabel = primaryButtonLabel,
-            secondaryButtonLabel = secondaryButtonLabel,
-            statusBadgeLabel = statusBadgeLabel,
-            previewBadgeLabel = previewBadgeLabel,
+            resumeHostName = resumeHostName,
+            lastDisplayLabel = lastDisplayLabel,
+            primaryButtonLabelRes = primaryButtonLabelRes,
+            secondaryButtonLabelRes = secondaryButtonLabelRes,
+            statusBadgeLabelRes = statusBadgeLabelRes,
+            previewBadgeLabelRes = previewBadgeLabelRes,
             isLiveLanOnline = liveOnLan
         )
     }
