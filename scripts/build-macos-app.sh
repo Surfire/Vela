@@ -67,6 +67,41 @@ if [[ -f "$ROOT/docs/brand/Vela.icns" ]]; then
     cp "$ROOT/docs/brand/Vela.icns" "$APP_DIR/Contents/Resources/Vela.icns"
 fi
 
+# Copy SwiftPM-compiled resource bundles (e.g. VelaHost_VelaHostApp.bundle) into Contents/Resources/
+while IFS= read -r -d '' res_bundle; do
+    rm -rf "$APP_DIR/Contents/Resources/$(basename "$res_bundle")"
+    cp -R "$res_bundle" "$APP_DIR/Contents/Resources/"
+done < <(find "$BIN_DIR" -maxdepth 1 -type d -name '*.bundle' -print0)
+
+# Materialize localized InfoPlist.strings (en.lproj / zh-Hans.lproj) from InfoPlist.xcstrings
+INFOPLIST_XCSTRINGS="$MACOS_DIR/Sources/VelaHostApp/Resources/InfoPlist.xcstrings"
+if [[ -f "$INFOPLIST_XCSTRINGS" ]]; then
+    python3 - "$INFOPLIST_XCSTRINGS" "$APP_DIR/Contents/Resources" <<'PY'
+import json, pathlib, sys
+
+catalog_path = pathlib.Path(sys.argv[1])
+resources_dir = pathlib.Path(sys.argv[2])
+catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+strings = catalog.get("strings", {})
+
+by_lang: dict[str, list[tuple[str, str]]] = {}
+for key, entry in strings.items():
+    for lang, loc in entry.get("localizations", {}).items():
+        val = loc.get("stringUnit", {}).get("value")
+        if isinstance(val, str):
+            by_lang.setdefault(lang, []).append((key, val))
+
+def escape_strings_val(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+for lang, pairs in sorted(by_lang.items()):
+    lproj = resources_dir / f"{lang}.lproj"
+    lproj.mkdir(parents=True, exist_ok=True)
+    lines = [f'"{escape_strings_val(k)}" = "{escape_strings_val(v)}";' for k, v in sorted(pairs)]
+    (lproj / "InfoPlist.strings").write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+fi
+
 mkdir -p "$APP_DIR/Contents/Resources/Licenses"
 for lic_file in LICENSE LICENSE-MIT THIRD_PARTY.md SOURCE.md; do
     if [[ ! -s "$ROOT/$lic_file" ]]; then
@@ -108,9 +143,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Vela Host 需要屏幕录制权限以将虚拟副屏实时串流至已配对的 Android 设备。</string>
+    <string>Vela Host requires Screen Recording permission to stream a virtual display in real time to your paired Android or desktop device.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Vela Live 语音助手需要麦克风权限以支持与 AI 进行实时语音对话和随时语音打断。</string>
+    <string>Vela Host requires microphone permission when streaming audio or using voice features.</string>
 </dict>
 </plist>
 EOF

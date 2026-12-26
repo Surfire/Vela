@@ -14,10 +14,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.vela.android.R
 import app.vela.android.input.MacKeyCatalog
 import app.vela.android.input.MacKeySpec
 import app.vela.android.input.MacModifiers
@@ -64,13 +66,13 @@ fun VelaShortcutEditorSheetContent(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "自定义快捷键",
+                text = stringResource(R.string.shortcut_editor_title),
                 fontSize = 19.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = VelaColors.TextPrimary
             )
             TextButton(onClick = onResetDefaults) {
-                Text("恢复默认", color = VelaColors.AccentBlue, fontSize = 13.sp)
+                Text(stringResource(R.string.shortcut_editor_reset), color = VelaColors.AccentBlue, fontSize = 13.sp)
             }
         }
 
@@ -91,7 +93,7 @@ fun VelaShortcutEditorSheetContent(
                     singleLine = true,
                     placeholder = {
                         Text(
-                            text = "自定义名称（留空自动生成：$autoLabel，如 聚焦搜索）",
+                            text = stringResource(R.string.shortcut_editor_placeholder, autoLabel),
                             fontSize = 12.sp,
                             color = VelaColors.TextTertiary,
                             maxLines = 1,
@@ -158,7 +160,7 @@ fun VelaShortcutEditorSheetContent(
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                     ) {
-                        Text("添加", color = VelaColors.OnAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.common_add), color = VelaColors.OnAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
 

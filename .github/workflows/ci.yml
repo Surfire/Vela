@@ -72,6 +72,8 @@ jobs:
           python3 -B scripts/check-version-sync.py --strict
           python3 -B scripts/check-design-tokens.py --self-test
           python3 -B scripts/check-design-tokens.py
+          python3 -B scripts/check-localization.py --self-test
+          python3 -B scripts/check-localization.py
           python3 -B scripts/check-site-and-ui.py --require-node
           python3 -B scripts/collect-baseline.py --self-test
           python3 -B scripts/verify-artifact-metadata.py --self-test

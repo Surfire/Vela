@@ -1,0 +1,287 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Vela</string>
+
+    <!-- Common -->
+    <string name="common_cancel">取消</string>
+    <string name="common_close">关闭</string>
+    <string name="common_got_it">知道了</string>
+    <string name="common_add">添加</string>
+    <string name="common_retry">重试</string>
+    <string name="common_resume">继续</string>
+    <string name="common_unlock">解锁</string>
+    <string name="common_repair">重配对</string>
+    <string name="common_reconnect">重连</string>
+    <string name="common_default_computer_name">我的电脑</string>
+
+    <!-- Colophon -->
+    <string name="colophon_prefix">用爱与</string>
+    <string name="colophon_suffix">打造</string>
+    <string name="colophon_accessibility">用爱与 Gemini 打造</string>
+
+    <!-- Home Header & Navigation -->
+    <string name="home_title_computers">电脑</string>
+    <string name="home_cd_settings">设置</string>
+    <string name="home_cd_scan_qr">扫码配对</string>
+    <string name="home_cd_add_computer">添加新电脑</string>
+    <string name="home_cd_edit_host">编辑主机配置</string>
+    <string name="home_cd_host_action">%1$s：%2$s</string>
+
+    <!-- Home Network Summary -->
+    <string name="home_net_lan_remote_p2p">局域网 · 远程 · P2P</string>
+    <string name="home_net_lan_remote">局域网 · 远程</string>
+    <string name="home_net_lan_p2p">局域网 · P2P</string>
+    <string name="home_net_lan_addr">局域网 · %1$s</string>
+    <string name="home_net_remote_p2p">远程 · P2P</string>
+    <string name="home_net_remote_addr">远程 · %1$s</string>
+    <string name="home_net_p2p_addr">P2P · %1$s…</string>
+    <string name="home_net_empty_hint">扫码或点击右上角 + 添加电脑</string>
+
+    <!-- Home Host Status & Cards -->
+    <string name="home_status_online_lan">局域网在线</string>
+    <string name="home_status_host_locked">已锁屏</string>
+    <string name="home_status_offline">离线</string>
+    <string name="home_status_needs_repair">需重新配对</string>
+    <string name="home_status_standby_paired">已配对</string>
+    <string name="home_preview_badge_cached">历史快照</string>
+    <string name="home_preview_cd_cached">历史快照预览</string>
+    <string name="home_last_display_prefix">%1$s · 上次屏幕：%2$s</string>
+    <string name="home_primary_resume">继续到 %1$s</string>
+    <string name="home_primary_resume_with_screen">继续到 %1$s · %2$s</string>
+    <string name="home_primary_unlock">解锁 %1$s</string>
+    <string name="home_primary_retry">重试连接 %1$s</string>
+    <string name="home_primary_repair">扫码重新配对</string>
+    <string name="home_secondary_edit_host">编辑配置</string>
+    <string name="home_remaining_hosts_title">其他已保存电脑（按最近使用）</string>
+    <string name="home_discovered_default_title">局域网发现的电脑</string>
+    <string name="home_discovered_new_needs_pair">局域网发现的新电脑 · 需要扫码配对</string>
+    <string name="home_discovered_needs_pair">局域网发现的电脑 · 需要扫码配对</string>
+    <string name="home_discovered_fill_title">局域网发现的电脑（点击填入）</string>
+    <string name="home_discovered_requires_qr_badge">需要扫码配对</string>
+    <string name="home_placeholder_ready">副屏就绪</string>
+    <string name="home_placeholder_hint">连接后显示桌面预览</string>
+
+    <!-- First-Run Onboarding -->
+    <string name="onboarding_headline">把手机变成电脑的极速副屏</string>
+    <string name="onboarding_subtitle">打开电脑端 Vela 显示配对二维码，扫码即可完成加密配对；同局域网设备也需扫码配对后方可连接。</string>
+    <string name="onboarding_scan_qr">扫码配对</string>
+    <string name="onboarding_cd_scan_qr">扫码配对电脑</string>
+    <string name="onboarding_paste_code">粘贴配对码</string>
+    <string name="onboarding_manual_add">手动输入</string>
+
+    <!-- Host Config Sheet -->
+    <string name="host_sheet_edit_title">编辑电脑配置</string>
+    <string name="host_sheet_add_title">添加新电脑</string>
+    <string name="host_sheet_subtitle">支持同时配对多台 Mac 与 Windows，扫码或粘贴配对码会自动新增并保留已有电脑。</string>
+    <string name="host_sheet_manual_toggle">手动填写 IP / 端口与高级参数</string>
+    <string name="host_sheet_cd_collapse_manual">收起手动配置</string>
+    <string name="host_sheet_cd_expand_manual">展开手动配置</string>
+    <string name="host_sheet_field_name">电脑名称</string>
+    <string name="host_sheet_field_name_placeholder">例如 MacBook Pro 或 Windows PC</string>
+    <string name="host_sheet_field_lan_ip">局域网 IP</string>
+    <string name="host_sheet_field_lan_ip_placeholder">例如 192.168.1.100</string>
+    <string name="host_sheet_field_remote_ip">远程 / Tailscale IP</string>
+    <string name="host_sheet_field_remote_ip_placeholder">例如 100.64.x.x</string>
+    <string name="host_sheet_field_port">端口</string>
+    <string name="host_sheet_field_fingerprint">安全指纹（首次留空自动绑定）</string>
+    <string name="host_sheet_field_fingerprint_placeholder">64 位十六进制指纹</string>
+    <string name="host_sheet_field_p2p">P2P 节点 ID（可选，扫码自动填入）</string>
+    <string name="host_sheet_field_p2p_placeholder">用于无公网 IP 时的 P2P 打洞兜底</string>
+    <string name="host_sheet_clear_fingerprint">清除指纹</string>
+    <string name="host_sheet_clear_password">清除解锁密码</string>
+    <string name="host_sheet_delete_computer">删除此电脑</string>
+    <string name="host_sheet_save_only">仅保存</string>
+    <string name="host_sheet_save_and_connect">保存并连接</string>
+    <string name="host_sheet_feedback_parsed">已解析配对码并添加到电脑列表</string>
+    <string name="host_sheet_feedback_invalid_clipboard">剪贴板中未找到有效的配对码</string>
+    <string name="host_sheet_feedback_filled_lan">已自动填入局域网发现的 %1$s</string>
+    <string name="host_sheet_feedback_cleared_password">已清除已保存的解锁密码</string>
+    <string name="host_sheet_feedback_endpoint_required">请至少填写局域网 IP、远程 IP 或 P2P 节点 ID</string>
+
+    <!-- Settings Sheet -->
+    <string name="settings_title">设置</string>
+    <string name="settings_language">语言</string>
+    <string name="settings_language_system">跟随系统</string>
+    <string name="settings_language_en">English</string>
+    <string name="settings_language_zh">简体中文</string>
+    <string name="settings_display_zoom">副屏字号</string>
+    <string name="settings_zoom_comfort">舒适大字</string>
+    <string name="settings_zoom_standard">标准</string>
+    <string name="settings_zoom_compact">精细</string>
+    <string name="settings_default_control">默认操控</string>
+    <string name="settings_control_trackpad">触控板</string>
+    <string name="settings_control_direct_touch">直触</string>
+    <string name="settings_gesture_preset">触控板手势预设</string>
+    <string name="settings_gesture_mac_native">macOS 原生</string>
+    <string name="settings_gesture_mac_native_sub">标准 macOS 多指手势（三指切换与调度中心）</string>
+    <string name="settings_gesture_android_compat">Android 兼容</string>
+    <string name="settings_gesture_android_compat_sub">避让系统三指截屏等 ROM 冲突手势</string>
+    <string name="settings_gesture_one_handed">单手胶囊</string>
+    <string name="settings_gesture_one_handed_sub">针对单手拇指优化的快捷胶囊手势</string>
+    <string name="settings_auto_keyboard">点击输入框自动弹键盘</string>
+    <string name="settings_remote_audio_title">远程音频（默认开启）</string>
+    <string name="settings_remote_audio_sub">会话中手机音量键可直接调节远程播放音量</string>
+    <string name="settings_clipboard_sync_title">双向剪贴板同步</string>
+    <string name="settings_clipboard_sync_sub">仅在会话连接期间自动同步文本与图片</string>
+    <string name="settings_swap_ctrl_cmd_title">外接键盘 Ctrl ↔ ⌘ 互换</string>
+    <string name="settings_swap_ctrl_cmd_sub">连接 Mac 时将外接键盘 Ctrl 映射为 Command (⌘)</string>
+    <string name="settings_auto_accept_files_title">自动接收电脑发来的文件</string>
+    <string name="settings_auto_accept_files_sub">关闭时每次接收文件前弹出确认（单文件上限 512MB）</string>
+    <string name="settings_keepalive_title">后台保活（通知与电池无限制）</string>
+    <string name="settings_keepalive_optimal">最佳状态：通知已开启且电池无限制</string>
+    <string name="settings_keepalive_no_notif">未开启通知：后台保活可能被系统回收</string>
+    <string name="settings_keepalive_battery_restricted">电池受限：建议设为无限制以保持后台稳定</string>
+    <string name="settings_keepalive_enable_notif">开启通知</string>
+    <string name="settings_keepalive_open_settings">去设置</string>
+    <string name="settings_keepalive_optimize">去优化</string>
+    <string name="settings_keepalive_cd_battery">打开电池优化设置</string>
+    <string name="settings_keepalive_cd_view">查看后台保活设置</string>
+
+    <!-- Advanced Network -->
+    <string name="settings_network_title">网络与 P2P 打洞（高级）</string>
+    <string name="settings_network_usb_only_summary">仅 USB 有线（ADB）· 不走 Wi-Fi / P2P</string>
+    <string name="settings_network_p2p_auto">P2P 已开启 · 自动全球中继</string>
+    <string name="settings_network_p2p_custom">P2P 已开启 · 自定义中继</string>
+    <string name="settings_network_lan_only">仅局域网与 Tailscale 直连</string>
+    <string name="settings_network_cd_collapse">收起高级网络设置</string>
+    <string name="settings_network_cd_expand">展开高级网络设置</string>
+    <string name="settings_usb_title">USB 有线传输（ADB）</string>
+    <string name="usb_mode_auto_short">优先 USB</string>
+    <string name="usb_mode_auto_sub">插线并开启 USB 调试时自动走有线，拔线无缝切回 Wi-Fi / P2P</string>
+    <string name="usb_mode_only_short">仅 USB</string>
+    <string name="usb_mode_only_sub">强制只走数据线 ADB 通道，完全不走 Wi-Fi / 流量 / P2P</string>
+    <string name="usb_mode_wireless_short">优先无线</string>
+    <string name="usb_mode_wireless_sub">优先 Wi-Fi / 局域网直连，无线不可用时再用 USB 兜底</string>
+    <string name="settings_p2p_enable_title">启用公网 P2P 打洞兜底</string>
+    <string name="settings_p2p_enable_sub">不占 VPN 槽位，可与 FlClash / Tailscale 共存</string>
+    <string name="settings_custom_relay_label">自定义 Relay 中继地址（可选）</string>
+    <string name="settings_custom_relay_placeholder">留空使用自动全球中继</string>
+
+    <!-- Updates & Diagnostics -->
+    <string name="settings_diag_version_title">诊断与版本</string>
+    <string name="update_channel_stable">稳定版</string>
+    <string name="update_channel_beta">测试版</string>
+    <string name="update_found_version">发现新版本 v%1$s</string>
+    <string name="update_current_version">当前版本 v%1$s</string>
+    <string name="update_up_to_date">已是最新版本 (v%1$s)</string>
+    <string name="update_check_failed">检查更新失败：%1$s</string>
+    <string name="update_error_network">网络异常</string>
+    <string name="update_default_notes">包含体验优化与问题修复</string>
+    <string name="update_source_github">来源：GitHub Releases (%1$s)</string>
+    <string name="update_probing_mirror">正在测速优选下载节点…</string>
+    <string name="update_switching_mirror">正在切换更快的下载节点…</string>
+    <string name="update_verified_with_source">校验通过（%1$s），点击安装更新</string>
+    <string name="update_verified">校验通过，点击安装更新</string>
+    <string name="update_download_failed">下载或校验失败</string>
+    <string name="update_apk_expired">安装包已过期，请重新下载</string>
+    <string name="update_allow_unknown_sources">请在系统设置中允许 Vela 安装应用后返回重试</string>
+    <string name="update_installer_failed">无法拉起系统安装器：%1$s</string>
+    <string name="update_btn_switch_mirror">换源</string>
+    <string name="update_btn_install">安装更新</string>
+    <string name="update_btn_download">下载更新</string>
+    <string name="update_btn_checking">检查中…</string>
+    <string name="update_btn_check">检查更新</string>
+    <string name="diag_logs_title">诊断日志</string>
+    <string name="diag_logs_default_sub">已自动脱敏 IP 与配对令牌</string>
+    <string name="diag_logs_generating">正在生成脱敏日志…</string>
+    <string name="diag_logs_exported">已导出 %1$s</string>
+    <string name="diag_logs_share_failed">无法打开分享面板：%1$s</string>
+    <string name="diag_logs_export_failed">导出失败：%1$s</string>
+    <string name="diag_logs_unknown_error">未知错误</string>
+    <string name="diag_logs_storage_error">存储异常</string>
+    <string name="diag_logs_exporting">导出中…</string>
+    <string name="diag_logs_export_btn">导出诊断日志</string>
+
+    <!-- Session Overlays -->
+    <string name="session_connecting_host">正在连接 %1$s…</string>
+    <string name="session_preparing_virtual_display">正在准备虚拟副屏…</string>
+    <string name="session_return_scan">返回扫码</string>
+    <string name="session_manual_rfb_unlock">屏幕共享解锁</string>
+    <string name="session_mic_streaming_cd">手机麦克风传输中</string>
+    <string name="session_mic_label">麦克风</string>
+    <string name="session_focus_borrow">借用焦点</string>
+    <string name="session_hud_thermal">温控</string>
+    <string name="session_refresh_frame">刷新画面</string>
+    <string name="session_ax_default_title">无障碍语义节点</string>
+    <string name="session_ax_copy_text">复制语义文本</string>
+    <string name="session_file_unknown_size">未知大小</string>
+    <string name="session_file_offer_title">收到来自 %1$s 的文件</string>
+    <string name="session_file_reject">拒绝</string>
+    <string name="session_file_auto_accept_session">本次自动接收</string>
+    <string name="session_file_accept">接收</string>
+    <string name="session_voice_preview_label">语音预览（终端防误回车）</string>
+    <string name="session_voice_insert_only">仅填入</string>
+    <string name="session_voice_insert_enter">填入并回车 ↵</string>
+
+    <!-- Session More Sheet -->
+    <string name="session_orientation_portrait">竖屏</string>
+    <string name="session_orientation_landscape">横屏</string>
+    <string name="session_switch_screen">切换屏幕</string>
+    <string name="session_add_multi_host">+ 多主机</string>
+    <string name="session_low_fps_fallback">当前画面帧率异常</string>
+    <string name="session_display_target">显示目标</string>
+    <string name="session_virtual_display_unavailable">虚拟副屏不可用：请在主机安装虚拟屏驱动（如 MTT VDD / SudoVDA）</string>
+    <string name="session_orientation_lock">锁定方向</string>
+    <string name="session_orientation_locked">已锁方向</string>
+    <string name="session_orientation_follow_system">跟随系统</string>
+    <string name="session_audio_on">声音开</string>
+    <string name="session_audio_muted">已静音</string>
+    <string name="session_rotate_landscape">转横屏</string>
+    <string name="session_rotate_portrait">转竖屏</string>
+    <string name="session_send_file">发文件</string>
+    <string name="session_voice_stop">停止语音</string>
+    <string name="session_voice_input">语音输入</string>
+    <string name="session_windows_overview">窗口全览</string>
+    <string name="session_return_windows">窗口归位</string>
+    <string name="session_shortcut_hide">收起快捷键</string>
+    <string name="session_shortcut_show">快捷键栏</string>
+    <string name="session_trackpad_gestures">触控板与手势</string>
+    <string name="session_three_finger_conflict">三指冲突</string>
+    <string name="session_cd_open_gestures">打开触控板与手势设置</string>
+    <string name="session_gamepad_title">游戏手柄</string>
+    <string name="session_gamepad_physical_count">%1$d 实体</string>
+    <string name="session_gamepad_no_driver">未装驱动</string>
+    <string name="session_gamepad_virtual_off">关闭虚拟</string>
+    <string name="session_gamepad_virtual_on">虚拟手柄</string>
+    <string name="session_cd_open_gamepad">打开手柄设置</string>
+    <string name="session_keepalive_status">后台保活状态</string>
+    <string name="session_advanced_settings">高级设置</string>
+    <string name="session_cd_collapse_advanced">收起高级设置</string>
+    <string name="session_cd_expand_advanced">展开高级设置</string>
+    <string name="session_refresh_rate">刷新率</string>
+    <string name="session_refresh_auto">自动 (%1$dHz)</string>
+    <string name="session_color_quality">色彩画质</string>
+    <string name="session_color_auto">自动</string>
+    <string name="session_display_placement">副屏位置</string>
+    <string name="session_placement_right">右侧拼接</string>
+    <string name="session_placement_left">左侧拼接</string>
+    <string name="session_placement_corner">独立防误入</string>
+    <string name="session_client_cursor">本地低延迟光标</string>
+    <string name="session_relative_mouse">相对鼠标 (FPS)</string>
+    <string name="session_telemetry_hud">性能遥测浮层 (RTT / FPS)</string>
+    <string name="session_ax_inspect_title">语义检查当前焦点 (AX)</string>
+    <string name="session_ax_inspect_sub">调试用：读取当前 macOS 无障碍节点信息</string>
+    <string name="session_disconnect_current_host">断开当前主机</string>
+    <string name="session_disconnect">断开连接</string>
+    <string name="session_standby_hosts_kept">其余 %1$d 台待机主机保持连接</string>
+    <string name="session_multi_host_online">多主机切换（%1$d 台在线）</string>
+    <string name="session_host_switcher">主机切换</string>
+    <string name="session_connect_other_host">+ 连接其他主机</string>
+    <string name="session_host_active">当前</string>
+    <string name="session_host_standby_displays">待机 · 秒切 · %1$d 屏</string>
+    <string name="session_host_standby">待机 · 秒切</string>
+    <string name="session_host_connecting">连接中…</string>
+    <string name="session_host_reconnecting">重连中…</string>
+    <string name="session_host_disconnected">已断开</string>
+    <string name="session_host_tap_connect">点击并行连接</string>
+    <string name="session_cd_disconnect_host">断开 %1$s</string>
+    <string name="session_dock_cd_edit_shortcuts">编辑自定义快捷键</string>
+    <string name="session_dock_add_custom">+ 自定义</string>
+
+    <!-- QR Scanner & Shortcut Editor -->
+    <string name="qr_permission_denied">未授予相机权限，无法扫描二维码</string>
+    <string name="qr_invalid_code">非 Vela 配对码，请对准电脑端 Vela 二维码</string>
+    <string name="shortcut_editor_title">自定义快捷键</string>
+    <string name="shortcut_editor_reset">恢复默认</string>
+    <string name="shortcut_editor_placeholder">自定义名称（留空自动生成：%1$s，如 聚焦搜索）</string>
+</resources>

@@ -56,6 +56,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -65,6 +66,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.vela.android.MacWindowItem
+import app.vela.android.R
 import app.vela.android.input.AppAwareShortcutPresets
 import app.vela.android.input.VelaShortcut
 import app.vela.android.session.SessionUiState
@@ -320,11 +322,12 @@ fun BoxScope.SessionBottomDockBar(
                                 .height(18.dp)
                                 .background(VelaColors.Divider)
                         )
+                        val editCustomShortcutsCd = stringResource(R.string.session_dock_cd_edit_shortcuts)
                         Box(
                             modifier = Modifier
                                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .semantics {
-                                    contentDescription = "编辑自定义快捷键"
+                                    contentDescription = editCustomShortcutsCd
                                     role = Role.Button
                                 }
                                 .clickable { onOpenShortcutEditor() },
@@ -336,7 +339,7 @@ fun BoxScope.SessionBottomDockBar(
                                 border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
                             ) {
                                 Text(
-                                    text = "+ 自定义",
+                                    text = stringResource(R.string.session_dock_add_custom),
                                     color = VelaColors.AccentCyan,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,

@@ -1,5 +1,6 @@
 package app.vela.android
 
+import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -30,6 +31,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -55,6 +57,7 @@ import app.vela.android.prefs.HomePreferencesSnapshot
 import app.vela.android.prefs.SavedVelaHost
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VelaHostStore
+import app.vela.android.prefs.VelaLocaleHelper
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.KeepaliveHealthStatus
 import app.vela.android.service.VelaSessionService
@@ -87,6 +90,10 @@ import java.io.File
 class MainActivity : FragmentActivity() {
     private var previewRefreshNonce by mutableIntStateOf(0)
     private var openQrRequestNonce by mutableIntStateOf(0)
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(VelaLocaleHelper.wrapContext(newBase))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -251,6 +258,7 @@ private fun VelaHomeScreen(
     var customRelayUrl by remember { mutableStateOf(homePrefs.customRelayUrl) }
     var usbTransportMode by remember { mutableStateOf(homePrefs.usbTransportMode) }
     var updateChannel by remember { mutableStateOf(VelaUpdateChannel.fromKey(homePrefs.updateChannelKey)) }
+    var appLanguage by remember { mutableStateOf(homePrefs.appLanguage) }
     var showAdvancedNetwork by remember { mutableStateOf(false) }
     var showManualHostForm by remember { mutableStateOf(false) }
 
@@ -279,6 +287,7 @@ private fun VelaHomeScreen(
         customRelayUrl = loadedPrefs.customRelayUrl
         usbTransportMode = loadedPrefs.usbTransportMode
         updateChannel = VelaUpdateChannel.fromKey(loadedPrefs.updateChannelKey)
+        appLanguage = loadedPrefs.appLanguage
         userManuallySelectedHost = false
         manualSelectedHostId = loadedHosts.selectedHostId
         isInitialLoadComplete = true
@@ -417,14 +426,17 @@ private fun VelaHomeScreen(
                 }
                 availableRelease = release
                 if (release != null) {
-                    updateStatusMessage = "发现新版本 v${release.version}"
+                    updateStatusMessage = context.getString(R.string.update_found_version, release.version)
                     updateStatusIsError = false
                 } else {
-                    updateStatusMessage = "已是最新版本 (v${BuildConfig.VERSION_NAME})"
+                    updateStatusMessage = context.getString(R.string.update_up_to_date, BuildConfig.VERSION_NAME)
                     updateStatusIsError = false
                 }
             }.onFailure { err ->
-                updateStatusMessage = "检查更新失败：${err.message ?: "网络异常"}"
+                updateStatusMessage = context.getString(
+                    R.string.update_check_failed,
+                    err.message ?: context.getString(R.string.update_error_network)
+                )
                 updateStatusIsError = true
             }
         }
@@ -437,9 +449,9 @@ private fun VelaHomeScreen(
         activeDownloadDetail = null
         skippedDownloadSources = excludeSources
         updateStatusMessage = if (excludeSources.isEmpty()) {
-            "正在测速优选下载节点…"
+            context.getString(R.string.update_probing_mirror)
         } else {
-            "正在切换更快的下载节点…"
+            context.getString(R.string.update_switching_mirror)
         }
         updateStatusIsError = false
         val job = coroutineScope.launch {
@@ -458,9 +470,9 @@ private fun VelaHomeScreen(
                 downloadedApk = apkFile
                 val doneSource = activeDownloadDetail?.sourceLabel?.takeIf { it.isNotBlank() }
                 updateStatusMessage = if (doneSource != null) {
-                    "校验通过（$doneSource），点击安装更新"
+                    context.getString(R.string.update_verified_with_source, doneSource)
                 } else {
-                    "校验通过，点击安装更新"
+                    context.getString(R.string.update_verified)
                 }
                 updateStatusIsError = false
                 isDownloadingUpdate = false
@@ -468,7 +480,7 @@ private fun VelaHomeScreen(
                 throw ce
             } catch (t: Throwable) {
                 downloadedApk = null
-                updateStatusMessage = t.message ?: "下载或校验失败"
+                updateStatusMessage = t.message ?: context.getString(R.string.update_download_failed)
                 updateStatusIsError = true
                 isDownloadingUpdate = false
             }
@@ -489,12 +501,12 @@ private fun VelaHomeScreen(
     fun installDownloadedApk(apkFile: File) {
         if (!apkFile.isFile) {
             downloadedApk = null
-            updateStatusMessage = "安装包已过期，请重新下载"
+            updateStatusMessage = context.getString(R.string.update_apk_expired)
             updateStatusIsError = true
             return
         }
         if (!VelaUpdateChecker.canRequestPackageInstalls(context)) {
-            updateStatusMessage = "请在系统设置中允许 Vela 安装应用后返回重试"
+            updateStatusMessage = context.getString(R.string.update_allow_unknown_sources)
             updateStatusIsError = false
             try {
                 context.startActivity(VelaUpdateChecker.buildUnknownSourcesSettingsIntent(context))
@@ -505,7 +517,7 @@ private fun VelaHomeScreen(
         try {
             context.startActivity(VelaUpdateChecker.buildInstallIntent(context, apkFile))
         } catch (t: Throwable) {
-            updateStatusMessage = "无法拉起系统安装器：${t.message.orEmpty()}"
+            updateStatusMessage = context.getString(R.string.update_installer_failed, t.message.orEmpty())
             updateStatusIsError = true
         }
     }
@@ -609,10 +621,10 @@ private fun VelaHomeScreen(
         val parsed = VelaPairingPayload.parse(raw)
         return if (parsed != null) {
             applyPairingPayload(parsed, autoConnect = autoConnect)
-            sheetFeedback = "已解析配对码并添加到电脑列表" to false
+            sheetFeedback = context.getString(R.string.host_sheet_feedback_parsed) to false
             true
         } else {
-            sheetFeedback = "剪贴板中未找到有效的配对码" to true
+            sheetFeedback = context.getString(R.string.host_sheet_feedback_invalid_clipboard) to true
             false
         }
     }
@@ -639,17 +651,23 @@ private fun VelaHomeScreen(
     val activeLan = selectedHost?.lanIp.orEmpty()
     val activeRemote = selectedHost?.remoteIp.orEmpty()
     val activeP2p = selectedHost?.p2pEndpointId.orEmpty()
-    val networkLabel = remember(activeLan, activeRemote, activeP2p) {
-        when {
-            activeLan.isNotBlank() && activeRemote.isNotBlank() && activeP2p.isNotBlank() -> "局域网 · 远程 · P2P"
-            activeLan.isNotBlank() && activeRemote.isNotBlank() -> "局域网 · 远程"
-            activeLan.isNotBlank() && activeP2p.isNotBlank() -> "局域网 · P2P"
-            activeLan.isNotBlank() -> "局域网 · $activeLan"
-            activeRemote.isNotBlank() && activeP2p.isNotBlank() -> "远程 · P2P"
-            activeRemote.isNotBlank() -> "远程 · $activeRemote"
-            activeP2p.isNotBlank() -> "P2P · ${activeP2p.take(10)}…"
-            else -> "扫码或点击右上角 + 添加电脑"
-        }
+    val networkLabel = when {
+        activeLan.isNotBlank() && activeRemote.isNotBlank() && activeP2p.isNotBlank() ->
+            stringResource(R.string.home_net_lan_remote_p2p)
+        activeLan.isNotBlank() && activeRemote.isNotBlank() ->
+            stringResource(R.string.home_net_lan_remote)
+        activeLan.isNotBlank() && activeP2p.isNotBlank() ->
+            stringResource(R.string.home_net_lan_p2p)
+        activeLan.isNotBlank() ->
+            stringResource(R.string.home_net_lan_addr, activeLan)
+        activeRemote.isNotBlank() && activeP2p.isNotBlank() ->
+            stringResource(R.string.home_net_remote_p2p)
+        activeRemote.isNotBlank() ->
+            stringResource(R.string.home_net_remote_addr, activeRemote)
+        activeP2p.isNotBlank() ->
+            stringResource(R.string.home_net_p2p_addr, activeP2p.take(10))
+        else ->
+            stringResource(R.string.home_net_empty_hint)
     }
 
     val onPrimaryAction: () -> Unit = {
@@ -707,7 +725,7 @@ private fun VelaHomeScreen(
             ) {
                 CircularIconButton(
                     icon = VelaIcons.Settings,
-                    contentDescription = "设置",
+                    contentDescription = stringResource(R.string.home_cd_settings),
                     showBadgeDot = availableRelease != null,
                     onClick = { showSettingsSheet = true }
                 )
@@ -717,12 +735,12 @@ private fun VelaHomeScreen(
                 ) {
                     CircularIconButton(
                         icon = VelaIcons.QrCode,
-                        contentDescription = "扫码配对",
+                        contentDescription = stringResource(R.string.home_cd_scan_qr),
                         onClick = { showQrScanner = true }
                     )
                     CircularIconButton(
                         icon = VelaIcons.Plus,
-                        contentDescription = "添加新电脑",
+                        contentDescription = stringResource(R.string.home_cd_add_computer),
                         onClick = { openAddHostSheet() }
                     )
                 }
@@ -737,7 +755,7 @@ private fun VelaHomeScreen(
             ) {
                 VelaBrandMark(size = 34.dp)
                 Text(
-                    text = "电脑",
+                    text = stringResource(R.string.home_title_computers),
                     fontSize = 34.sp,
                     fontWeight = FontWeight.Bold,
                     color = VelaColors.TextPrimary,
@@ -800,7 +818,7 @@ private fun VelaHomeScreen(
                 ) {
                     HostPreviewCard(
                         previewBitmap = previewBitmap,
-                        previewBadgeLabel = activeModel.previewBadgeLabel,
+                        previewBadgeLabel = localizedPreviewBadgeLabel(activeModel),
                         onClick = onPrimaryAction,
                         modifier = Modifier
                             .weight(0.54f)
@@ -844,7 +862,7 @@ private fun VelaHomeScreen(
                         if (unpairedDiscoveredHosts.isNotEmpty()) {
                             DiscoveredHostsSection(
                                 hosts = unpairedDiscoveredHosts,
-                                title = "局域网发现的新电脑 · 需要扫码配对",
+                                title = stringResource(R.string.home_discovered_new_needs_pair),
                                 showRequiresPairBadge = true,
                                 onSelectHost = { _ ->
                                     VelaHaptics.tick(hostView)
@@ -869,7 +887,7 @@ private fun VelaHomeScreen(
                 ) {
                     HostPreviewCard(
                         previewBitmap = previewBitmap,
-                        previewBadgeLabel = activeModel.previewBadgeLabel,
+                        previewBadgeLabel = localizedPreviewBadgeLabel(activeModel),
                         onClick = onPrimaryAction,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -910,7 +928,7 @@ private fun VelaHomeScreen(
                     if (unpairedDiscoveredHosts.isNotEmpty()) {
                         DiscoveredHostsSection(
                             hosts = unpairedDiscoveredHosts,
-                            title = "局域网发现的新电脑 · 需要扫码配对",
+                            title = stringResource(R.string.home_discovered_new_needs_pair),
                             showRequiresPairBadge = true,
                             onSelectHost = { _ ->
                                 VelaHaptics.tick(hostView)
@@ -946,13 +964,13 @@ private fun VelaHomeScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = if (editingHostId != null) "编辑电脑配置" else "添加新电脑",
+                    text = stringResource(if (editingHostId != null) R.string.host_sheet_edit_title else R.string.host_sheet_add_title),
                     fontSize = 20.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
                 )
                 Text(
-                    text = "支持同时配对多台 Mac 与 Windows，扫码或粘贴配对码会自动新增并保留已有电脑。",
+                    text = stringResource(R.string.host_sheet_subtitle),
                     fontSize = 13.sp,
                     color = VelaColors.TextSecondary
                 )
@@ -987,7 +1005,7 @@ private fun VelaHomeScreen(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "扫码配对",
+                                text = stringResource(R.string.onboarding_scan_qr),
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary
@@ -1018,7 +1036,7 @@ private fun VelaHomeScreen(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "粘贴配对码",
+                                text = stringResource(R.string.onboarding_paste_code),
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary
@@ -1038,9 +1056,9 @@ private fun VelaHomeScreen(
                 if (discoveredHosts.isNotEmpty()) {
                     DiscoveredHostsSection(
                         hosts = discoveredHosts,
-                        title = "局域网发现的电脑（点击填入）",
+                        title = stringResource(R.string.home_discovered_fill_title),
                         onSelectHost = { host ->
-                            formName = host.hostName.ifBlank { formName.ifBlank { "My Computer" } }
+                            formName = host.hostName.ifBlank { formName.ifBlank { context.getString(R.string.common_default_computer_name) } }
                             formLanIp = host.lanIp
                             formRemoteIp = host.tailscaleIp
                             formPort = host.port.toString()
@@ -1049,7 +1067,7 @@ private fun VelaHomeScreen(
                                 formFingerprint = host.fullFingerprint
                             }
                             showManualHostForm = true
-                            sheetFeedback = "已自动填入局域网发现的 ${host.hostName}" to false
+                            sheetFeedback = context.getString(R.string.host_sheet_feedback_filled_lan, host.hostName) to false
                         }
                     )
                 }
@@ -1073,14 +1091,16 @@ private fun VelaHomeScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "手动填写 IP / 端口与高级参数",
+                                text = stringResource(R.string.host_sheet_manual_toggle),
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary
                             )
                             Icon(
                                 imageVector = if (showManualHostForm) VelaIcons.ChevronDown else VelaIcons.ChevronRight,
-                                contentDescription = if (showManualHostForm) "收起手动配置" else "展开手动配置",
+                                contentDescription = stringResource(
+                                    if (showManualHostForm) R.string.host_sheet_cd_collapse_manual else R.string.host_sheet_cd_expand_manual
+                                ),
                                 tint = VelaColors.TextSecondary,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -1093,38 +1113,38 @@ private fun VelaHomeScreen(
                         VelaSheetField(
                             value = formName,
                             onValueChange = { formName = it },
-                            label = "电脑名称",
-                            placeholder = "例如 MacBook Pro 或 Windows PC"
+                            label = stringResource(R.string.host_sheet_field_name),
+                            placeholder = stringResource(R.string.host_sheet_field_name_placeholder)
                         )
                         VelaSheetField(
                             value = formLanIp,
                             onValueChange = { formLanIp = it },
-                            label = "局域网 IP",
-                            placeholder = "例如 192.168.1.100"
+                            label = stringResource(R.string.host_sheet_field_lan_ip),
+                            placeholder = stringResource(R.string.host_sheet_field_lan_ip_placeholder)
                         )
                         VelaSheetField(
                             value = formRemoteIp,
                             onValueChange = { formRemoteIp = it },
-                            label = "远程 / Tailscale IP",
-                            placeholder = "例如 100.64.x.x"
+                            label = stringResource(R.string.host_sheet_field_remote_ip),
+                            placeholder = stringResource(R.string.host_sheet_field_remote_ip_placeholder)
                         )
                         VelaSheetField(
                             value = formPort,
                             onValueChange = { formPort = it },
-                            label = "端口",
+                            label = stringResource(R.string.host_sheet_field_port),
                             placeholder = "47890"
                         )
                         VelaSheetField(
                             value = formFingerprint,
                             onValueChange = { formFingerprint = it },
-                            label = "安全指纹（首次留空自动绑定）",
-                            placeholder = "64 位十六进制指纹"
+                            label = stringResource(R.string.host_sheet_field_fingerprint),
+                            placeholder = stringResource(R.string.host_sheet_field_fingerprint_placeholder)
                         )
                         VelaSheetField(
                             value = formP2pEndpointId,
                             onValueChange = { formP2pEndpointId = it },
-                            label = "P2P 节点 ID（可选，扫码自动填入）",
-                            placeholder = "用于无公网 IP 时的 P2P 打洞兜底"
+                            label = stringResource(R.string.host_sheet_field_p2p),
+                            placeholder = stringResource(R.string.host_sheet_field_p2p_placeholder)
                         )
                     }
                 }
@@ -1142,7 +1162,7 @@ private fun VelaHomeScreen(
                                 onClick = { formFingerprint = "" },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                             ) {
-                                Text("清除指纹", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                                Text(stringResource(R.string.host_sheet_clear_fingerprint), color = VelaColors.DestructiveRed, fontSize = 13.sp)
                             }
                         }
                         if (hasSavedBiometric) {
@@ -1155,11 +1175,11 @@ private fun VelaHomeScreen(
                                         VelaCredentialVault.clearCredential(context, key)
                                     }
                                     hasSavedBiometric = false
-                                    sheetFeedback = "已清除已保存的解锁密码" to false
+                                    sheetFeedback = context.getString(R.string.host_sheet_feedback_cleared_password) to false
                                 },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                             ) {
-                                Text("清除解锁密码", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                                Text(stringResource(R.string.host_sheet_clear_password), color = VelaColors.DestructiveRed, fontSize = 13.sp)
                             }
                         }
                         editingHostId?.let { idToDelete ->
@@ -1182,7 +1202,7 @@ private fun VelaHomeScreen(
                                 },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                             ) {
-                                Text("删除此电脑", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                                Text(stringResource(R.string.host_sheet_delete_computer), color = VelaColors.DestructiveRed, fontSize = 13.sp)
                             }
                         }
                     }
@@ -1225,7 +1245,7 @@ private fun VelaHomeScreen(
                                     showConfigSheet = false
                                 }
                             } else {
-                                sheetFeedback = "请至少填写局域网 IP、远程 IP 或 P2P 节点 ID" to true
+                                sheetFeedback = context.getString(R.string.host_sheet_feedback_endpoint_required) to true
                             }
                         },
                         shape = RoundedCornerShape(24.dp),
@@ -1234,7 +1254,7 @@ private fun VelaHomeScreen(
                             .weight(1f)
                             .height(48.dp)
                     ) {
-                        Text("仅保存", color = VelaColors.TextPrimary)
+                        Text(stringResource(R.string.host_sheet_save_only), color = VelaColors.TextPrimary)
                     }
                     Button(
                         onClick = {
@@ -1269,7 +1289,7 @@ private fun VelaHomeScreen(
                                     connectSavedHost(saved)
                                 }
                             } else {
-                                sheetFeedback = "请至少填写局域网 IP、远程 IP 或 P2P 节点 ID" to true
+                                sheetFeedback = context.getString(R.string.host_sheet_feedback_endpoint_required) to true
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentCyan),
@@ -1278,7 +1298,7 @@ private fun VelaHomeScreen(
                             .weight(1.3f)
                             .height(48.dp)
                     ) {
-                        Text("保存并连接", fontWeight = FontWeight.SemiBold, color = VelaColors.OnAccent)
+                        Text(stringResource(R.string.host_sheet_save_and_connect), fontWeight = FontWeight.SemiBold, color = VelaColors.OnAccent)
                     }
                 }
             }
@@ -1305,16 +1325,47 @@ private fun VelaHomeScreen(
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
                 Text(
-                    text = "设置",
+                    text = stringResource(R.string.settings_title),
                     fontSize = 20.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
                 )
 
-                // 1. 副屏字号 — 3-pill segmented selector
+                // 0. Language — 3-pill segmented selector (System / English / 简体中文)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "副屏字号",
+                        text = stringResource(R.string.settings_language),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextSecondary
+                    )
+                    SegmentedPillSelector(
+                        options = listOf(
+                            VelaAppPrefs.APP_LANGUAGE_SYSTEM,
+                            VelaAppPrefs.APP_LANGUAGE_ENGLISH,
+                            VelaAppPrefs.APP_LANGUAGE_CHINESE_SIMPLIFIED
+                        ),
+                        selected = appLanguage,
+                        labelOf = { lang ->
+                            when (lang) {
+                                VelaAppPrefs.APP_LANGUAGE_ENGLISH -> stringResource(R.string.settings_language_en)
+                                VelaAppPrefs.APP_LANGUAGE_CHINESE_SIMPLIFIED -> stringResource(R.string.settings_language_zh)
+                                else -> stringResource(R.string.settings_language_system)
+                            }
+                        },
+                        onSelect = { lang ->
+                            if (lang != appLanguage) {
+                                appLanguage = lang
+                                VelaLocaleHelper.applyAppLanguage(context, lang, context as? Activity)
+                            }
+                        }
+                    )
+                }
+
+                // 1. Secondary display text size — 3-pill segmented selector
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.settings_display_zoom),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextSecondary
@@ -1322,7 +1373,7 @@ private fun VelaHomeScreen(
                     SegmentedPillSelector(
                         options = DisplayZoomPreset.entries,
                         selected = zoomPreset,
-                        labelOf = { it.label },
+                        labelOf = { localizedZoomPresetLabel(it) },
                         onSelect = { preset ->
                             zoomPreset = preset
                             VelaAppPrefs.saveDisplayZoomPreset(context, preset)
@@ -1330,10 +1381,10 @@ private fun VelaHomeScreen(
                     )
                 }
 
-                // 2. 默认操控 — 2-pill selector
+                // 2. Default input mode — 2-pill selector
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "默认操控",
+                        text = stringResource(R.string.settings_default_control),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextSecondary
@@ -1341,7 +1392,9 @@ private fun VelaHomeScreen(
                     SegmentedPillSelector(
                         options = listOf(false, true),
                         selected = defaultDirectTouch,
-                        labelOf = { if (it) "直触" else "触控板" },
+                        labelOf = {
+                            stringResource(if (it) R.string.settings_control_direct_touch else R.string.settings_control_trackpad)
+                        },
                         onSelect = { direct ->
                             defaultDirectTouch = direct
                             VelaAppPrefs.saveDefaultDirectTouch(context, direct)
@@ -1349,10 +1402,10 @@ private fun VelaHomeScreen(
                     )
                 }
 
-                // 2b. 触控板手势预设 — 3-pill selector
+                // 2b. Trackpad gesture preset — 3-pill selector
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "触控板手势预设",
+                        text = stringResource(R.string.settings_gesture_preset),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextSecondary
@@ -1360,7 +1413,7 @@ private fun VelaHomeScreen(
                     SegmentedPillSelector(
                         options = GesturePreset.entries,
                         selected = touchpadConfig.preset,
-                        labelOf = { gesturePresetShortLabel(it) },
+                        labelOf = { localizedGesturePresetShortLabel(it) },
                         onSelect = { preset ->
                             val updated = touchpadConfig.copy(preset = preset)
                             touchpadConfig = updated
@@ -1368,13 +1421,13 @@ private fun VelaHomeScreen(
                         }
                     )
                     Text(
-                        text = gesturePresetSubtitle(touchpadConfig.preset),
+                        text = localizedGesturePresetSubtitle(touchpadConfig.preset),
                         fontSize = 12.sp,
                         color = VelaColors.TextSecondary
                     )
                 }
 
-                // 3. 点击输入框自动弹键盘 — Material 3 Switch
+                // 3. Auto-show keyboard on text fields — Material 3 Switch
                 Surface(
                     color = VelaColors.CardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -1389,7 +1442,7 @@ private fun VelaHomeScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "点击输入框自动弹键盘",
+                            text = stringResource(R.string.settings_auto_keyboard),
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.TextPrimary
@@ -1411,7 +1464,7 @@ private fun VelaHomeScreen(
                     }
                 }
 
-                // 4. 远程音频（默认开启）— Material 3 Switch
+                // 4. Remote audio (on by default) — Material 3 Switch
                 Surface(
                     color = VelaColors.CardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -1430,13 +1483,13 @@ private fun VelaHomeScreen(
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             Text(
-                                text = "远程音频（默认开启）",
+                                text = stringResource(R.string.settings_remote_audio_title),
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary
                             )
                             Text(
-                                text = "会话中手机音量键可直接调节远程播放音量",
+                                text = stringResource(R.string.settings_remote_audio_sub),
                                 fontSize = 12.sp,
                                 color = VelaColors.TextSecondary
                             )
@@ -1459,7 +1512,7 @@ private fun VelaHomeScreen(
                     }
                 }
 
-                // 5. 双向剪贴板同步 — Material 3 Switch
+                // 5. Bidirectional clipboard sync — Material 3 Switch
                 Surface(
                     color = VelaColors.CardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -1478,13 +1531,13 @@ private fun VelaHomeScreen(
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             Text(
-                                text = "双向剪贴板同步",
+                                text = stringResource(R.string.settings_clipboard_sync_title),
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary
                             )
                             Text(
-                                text = "仅在会话连接期间自动同步文本与图片",
+                                text = stringResource(R.string.settings_clipboard_sync_sub),
                                 fontSize = 12.sp,
                                 color = VelaColors.TextSecondary
                             )
@@ -1507,7 +1560,7 @@ private fun VelaHomeScreen(
                     }
                 }
 
-                // 5b. 外接键盘 Ctrl <-> ⌘ 互换 (macOS)
+                // 5b. External keyboard Ctrl <-> Cmd swap (macOS)
                 Surface(
                     color = VelaColors.CardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -1526,13 +1579,13 @@ private fun VelaHomeScreen(
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             Text(
-                                text = "外接键盘 Ctrl ↔ ⌘ 互换",
+                                text = stringResource(R.string.settings_swap_ctrl_cmd_title),
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary
                             )
                             Text(
-                                text = "连接 Mac 时将外接键盘 Ctrl 映射为 Command (⌘)",
+                                text = stringResource(R.string.settings_swap_ctrl_cmd_sub),
                                 fontSize = 12.sp,
                                 color = VelaColors.TextSecondary
                             )
@@ -1555,7 +1608,7 @@ private fun VelaHomeScreen(
                     }
                 }
 
-                // 5c. 自动接收电脑发来的文件（默认关闭，需逐次确认）
+                // 5c. Auto-accept files from computer
                 Surface(
                     color = VelaColors.CardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -1574,13 +1627,13 @@ private fun VelaHomeScreen(
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             Text(
-                                text = "自动接收电脑发来的文件",
+                                text = stringResource(R.string.settings_auto_accept_files_title),
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary
                             )
                             Text(
-                                text = "关闭时每次接收文件前弹出确认（单文件上限 512MB）",
+                                text = stringResource(R.string.settings_auto_accept_files_sub),
                                 fontSize = 12.sp,
                                 color = VelaColors.TextSecondary
                             )
@@ -1603,7 +1656,7 @@ private fun VelaHomeScreen(
                     }
                 }
 
-                // 5d. 后台保活（通知与电池无限制）
+                // 5d. Background keepalive (notifications & battery)
                 val keepaliveDot = if (keepaliveHealth.isOptimal) VelaColors.ConnectedGreen else VelaColors.WarningAmber
                 Surface(
                     color = VelaColors.CardSurface,
@@ -1641,13 +1694,13 @@ private fun VelaHomeScreen(
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             Text(
-                                text = "后台保活（通知与电池无限制）",
+                                text = stringResource(R.string.settings_keepalive_title),
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary
                             )
                             Text(
-                                text = keepaliveHealth.summaryLabel,
+                                text = localizedKeepaliveSummary(keepaliveHealth),
                                 fontSize = 12.sp,
                                 color = if (keepaliveHealth.isOptimal) VelaColors.TextSecondary else VelaColors.WarningAmber
                             )
@@ -1659,7 +1712,13 @@ private fun VelaHomeScreen(
                                 border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
                             ) {
                                 Text(
-                                    text = if (!keepaliveHealth.notificationsGranted) "开启通知" else "去设置",
+                                    text = stringResource(
+                                        if (!keepaliveHealth.notificationsGranted) {
+                                            R.string.settings_keepalive_enable_notif
+                                        } else {
+                                            R.string.settings_keepalive_open_settings
+                                        }
+                                    ),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = VelaColors.AccentCyan,
@@ -1669,7 +1728,7 @@ private fun VelaHomeScreen(
                         } else {
                             Icon(
                                 imageVector = VelaIcons.ChevronRight,
-                                contentDescription = "打开电池优化设置",
+                                contentDescription = stringResource(R.string.settings_keepalive_cd_battery),
                                 tint = VelaColors.TextSecondary,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -1677,7 +1736,7 @@ private fun VelaHomeScreen(
                     }
                 }
 
-                // 6. Collapsible 网络与 P2P 打洞（高级）
+                // 6. Collapsible Network & P2P (Advanced)
                 Surface(
                     color = VelaColors.CardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -1698,21 +1757,27 @@ private fun VelaHomeScreen(
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
-                                    text = "网络与 P2P 打洞（高级）",
+                                    text = stringResource(R.string.settings_network_title),
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = VelaColors.TextPrimary
                                 )
                                 Text(
                                     text = if (usbTransportMode == UsbTransportMode.USB_ONLY) {
-                                        "仅 USB 有线（ADB）· 不走 Wi-Fi / P2P"
+                                        stringResource(R.string.settings_network_usb_only_summary)
                                     } else {
                                         val wirelessSummary = if (p2pEnabled) {
-                                            if (customRelayUrl.isBlank()) "P2P 已开启 · 自动全球中继" else "P2P 已开启 · 自定义中继"
+                                            stringResource(
+                                                if (customRelayUrl.isBlank()) {
+                                                    R.string.settings_network_p2p_auto
+                                                } else {
+                                                    R.string.settings_network_p2p_custom
+                                                }
+                                            )
                                         } else {
-                                            "仅局域网与 Tailscale 直连"
+                                            stringResource(R.string.settings_network_lan_only)
                                         }
-                                        "${usbTransportMode.shortLabel} · $wirelessSummary"
+                                        "${localizedUsbModeShortLabel(usbTransportMode)} · $wirelessSummary"
                                     },
                                     fontSize = 12.sp,
                                     color = VelaColors.TextSecondary
@@ -1720,7 +1785,9 @@ private fun VelaHomeScreen(
                             }
                             Icon(
                                 imageVector = if (showAdvancedNetwork) VelaIcons.ChevronDown else VelaIcons.ChevronRight,
-                                contentDescription = if (showAdvancedNetwork) "收起高级网络设置" else "展开高级网络设置",
+                                contentDescription = stringResource(
+                                    if (showAdvancedNetwork) R.string.settings_network_cd_collapse else R.string.settings_network_cd_expand
+                                ),
                                 tint = VelaColors.TextSecondary,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -1740,7 +1807,7 @@ private fun VelaHomeScreen(
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "USB 有线传输（ADB）",
+                                        text = stringResource(R.string.settings_usb_title),
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = VelaColors.TextPrimary
@@ -1748,14 +1815,14 @@ private fun VelaHomeScreen(
                                     SegmentedPillSelector(
                                         options = UsbTransportMode.entries,
                                         selected = usbTransportMode,
-                                        labelOf = { it.shortLabel },
+                                        labelOf = { localizedUsbModeShortLabel(it) },
                                         onSelect = { mode ->
                                             usbTransportMode = mode
                                             VelaAppPrefs.setUsbTransportMode(context, mode)
                                         }
                                     )
                                     Text(
-                                        text = usbTransportMode.subtitle,
+                                        text = localizedUsbModeSubtitle(usbTransportMode),
                                         fontSize = 12.sp,
                                         color = VelaColors.TextSecondary
                                     )
@@ -1771,13 +1838,13 @@ private fun VelaHomeScreen(
                                         verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
                                         Text(
-                                            text = "启用公网 P2P 打洞兜底",
+                                            text = stringResource(R.string.settings_p2p_enable_title),
                                             fontSize = 14.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = VelaColors.TextPrimary
                                         )
                                         Text(
-                                            text = "不占 VPN 槽位，可与 FlClash / Tailscale 共存",
+                                            text = stringResource(R.string.settings_p2p_enable_sub),
                                             fontSize = 12.sp,
                                             color = VelaColors.TextSecondary
                                         )
@@ -1805,15 +1872,15 @@ private fun VelaHomeScreen(
                                         customRelayUrl = url
                                         VelaAppPrefs.setCustomRelayUrl(context, url)
                                     },
-                                    label = "自定义 Relay 中继地址（可选）",
-                                    placeholder = "留空使用自动全球中继"
+                                    label = stringResource(R.string.settings_custom_relay_label),
+                                    placeholder = stringResource(R.string.settings_custom_relay_placeholder)
                                 )
                             }
                         }
                     }
                 }
 
-                // 4. 诊断与版本 — Channel selector, check, verified APK download & diagnostics log export
+                // 7. Diagnostics & Version — Channel selector, check, verified APK download & diagnostics log export
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1821,7 +1888,7 @@ private fun VelaHomeScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "诊断与版本",
+                            text = stringResource(R.string.settings_diag_version_title),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.TextSecondary
@@ -1837,7 +1904,7 @@ private fun VelaHomeScreen(
                     SegmentedPillSelector(
                         options = VelaUpdateChannel.entries,
                         selected = updateChannel,
-                        labelOf = { it.label },
+                        labelOf = { localizedUpdateChannelLabel(it) },
                         onSelect = { channel ->
                             updateChannel = channel
                             VelaAppPrefs.saveUpdateChannelKey(context, channel.key)
@@ -1871,18 +1938,18 @@ private fun VelaHomeScreen(
                                 ) {
                                     Text(
                                         text = if (release != null) {
-                                            "发现新版本 v${release.version}"
+                                            stringResource(R.string.update_found_version, release.version)
                                         } else {
-                                            "当前版本 v${BuildConfig.VERSION_NAME}"
+                                            stringResource(R.string.update_current_version, BuildConfig.VERSION_NAME)
                                         },
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = VelaColors.TextPrimary
                                     )
                                     val subText = updateStatusMessage ?: if (release != null) {
-                                        release.notes.ifBlank { "包含体验优化与问题修复" }
+                                        release.notes.ifBlank { stringResource(R.string.update_default_notes) }
                                     } else {
-                                        "来源：GitHub Releases (${updateChannel.label})"
+                                        stringResource(R.string.update_source_github, localizedUpdateChannelLabel(updateChannel))
                                     }
                                     Text(
                                         text = subText,
@@ -1905,7 +1972,7 @@ private fun VelaHomeScreen(
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                             modifier = Modifier.height(30.dp)
                                         ) {
-                                            Text("换源", fontSize = 12.sp, color = VelaColors.TextPrimary)
+                                            Text(stringResource(R.string.update_btn_switch_mirror), fontSize = 12.sp, color = VelaColors.TextPrimary)
                                         }
                                     }
                                     isDownloadingUpdate -> {
@@ -1923,7 +1990,7 @@ private fun VelaHomeScreen(
                                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                             modifier = Modifier.height(34.dp)
                                         ) {
-                                            Text("安装更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.OnConnectedGreen)
+                                            Text(stringResource(R.string.update_btn_install), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.OnConnectedGreen)
                                         }
                                     }
                                     release != null -> {
@@ -1934,7 +2001,7 @@ private fun VelaHomeScreen(
                                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                             modifier = Modifier.height(34.dp)
                                         ) {
-                                            Text("下载更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.OnAccent)
+                                            Text(stringResource(R.string.update_btn_download), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.OnAccent)
                                         }
                                     }
                                     else -> {
@@ -1953,9 +2020,9 @@ private fun VelaHomeScreen(
                                                     modifier = Modifier.size(14.dp)
                                                 )
                                                 Spacer(Modifier.width(6.dp))
-                                                Text("检查中…", fontSize = 12.sp, color = VelaColors.TextPrimary)
+                                                Text(stringResource(R.string.update_btn_checking), fontSize = 12.sp, color = VelaColors.TextPrimary)
                                             } else {
-                                                Text("检查更新", fontSize = 12.sp, color = VelaColors.TextPrimary)
+                                                Text(stringResource(R.string.update_btn_check), fontSize = 12.sp, color = VelaColors.TextPrimary)
                                             }
                                         }
                                     }
@@ -2005,13 +2072,13 @@ private fun VelaHomeScreen(
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
-                                    text = "诊断日志",
+                                    text = stringResource(R.string.diag_logs_title),
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = VelaColors.TextPrimary
                                 )
                                 Text(
-                                    text = logExportStatus ?: "已自动脱敏 IP 与配对令牌",
+                                    text = logExportStatus ?: stringResource(R.string.diag_logs_default_sub),
                                     fontSize = 12.sp,
                                     color = if (logExportIsError) VelaColors.DestructiveRed else VelaColors.TextSecondary,
                                     maxLines = 2,
@@ -2025,7 +2092,7 @@ private fun VelaHomeScreen(
                                 onClick = {
                                     if (isExportingLogs) return@OutlinedButton
                                     isExportingLogs = true
-                                    logExportStatus = "正在生成脱敏日志…"
+                                    logExportStatus = context.getString(R.string.diag_logs_generating)
                                     logExportIsError = false
                                     coroutineScope.launch {
                                         val result = runCatching {
@@ -2039,14 +2106,20 @@ private fun VelaHomeScreen(
                                                 val shareIntent = VelaDiagnosticLog.buildShareIntent(context, logFile)
                                                 context.startActivity(shareIntent)
                                             }.onSuccess {
-                                                logExportStatus = "已导出 ${logFile.name}"
+                                                logExportStatus = context.getString(R.string.diag_logs_exported, logFile.name)
                                                 logExportIsError = false
                                             }.onFailure { err ->
-                                                logExportStatus = "无法打开分享面板：${err.message ?: "未知错误"}"
+                                                logExportStatus = context.getString(
+                                                    R.string.diag_logs_share_failed,
+                                                    err.message ?: context.getString(R.string.diag_logs_unknown_error)
+                                                )
                                                 logExportIsError = true
                                             }
                                         }.onFailure { err ->
-                                            logExportStatus = "导出失败：${err.message ?: "存储异常"}"
+                                            logExportStatus = context.getString(
+                                                R.string.diag_logs_export_failed,
+                                                err.message ?: context.getString(R.string.diag_logs_storage_error)
+                                            )
                                             logExportIsError = true
                                         }
                                     }
@@ -2064,9 +2137,9 @@ private fun VelaHomeScreen(
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Spacer(Modifier.width(6.dp))
-                                    Text("导出中…", fontSize = 12.sp, color = VelaColors.TextPrimary)
+                                    Text(stringResource(R.string.diag_logs_exporting), fontSize = 12.sp, color = VelaColors.TextPrimary)
                                 } else {
-                                    Text("导出诊断日志", fontSize = 12.sp, color = VelaColors.TextPrimary)
+                                    Text(stringResource(R.string.diag_logs_export_btn), fontSize = 12.sp, color = VelaColors.TextPrimary)
                                 }
                             }
                         }
@@ -2119,7 +2192,7 @@ private fun VelaHomeScreen(
 private fun <T> SegmentedPillSelector(
     options: List<T>,
     selected: T,
-    labelOf: (T) -> String,
+    labelOf: @Composable (T) -> String,
     onSelect: (T) -> Unit
 ) {
     Surface(
@@ -2194,7 +2267,7 @@ private fun HostPreviewCard(
                 ) {
                     Image(
                         bitmap = previewBitmap,
-                        contentDescription = previewBadgeLabel.ifBlank { "历史快照预览" },
+                        contentDescription = previewBadgeLabel.ifBlank { stringResource(R.string.home_preview_cd_cached) },
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -2259,16 +2332,17 @@ private fun RemainingSavedHostsSection(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "其他已保存电脑（按最近使用）",
+                    text = stringResource(R.string.home_remaining_hosts_title),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextSecondary
                 )
+                val addComputerCd = stringResource(R.string.home_cd_add_computer)
                 Box(
                     modifier = Modifier
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .semantics {
-                            contentDescription = "添加新电脑"
+                            contentDescription = addComputerCd
                             role = Role.Button
                         }
                         .clickable(onClick = onAddClick),
@@ -2291,7 +2365,7 @@ private fun RemainingSavedHostsSection(
                                 modifier = Modifier.size(13.dp)
                             )
                             Text(
-                                text = "添加",
+                                text = stringResource(R.string.common_add),
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary
@@ -2305,11 +2379,13 @@ private fun RemainingSavedHostsSection(
                 val statusColor = homeStatusColor(model.status)
                 val lastScreen = HomeHostHierarchy.resolveLastDisplayLabel(model.host)
                 val actionLabel = when (model.primaryAction) {
-                    HomeHostPrimaryAction.REPAIR_QR_SCAN -> "重配对"
-                    HomeHostPrimaryAction.UNLOCK_AND_RESUME -> "解锁"
-                    HomeHostPrimaryAction.RETRY_CONNECT -> "重试"
-                    HomeHostPrimaryAction.RESUME_SESSION -> "继续"
+                    HomeHostPrimaryAction.REPAIR_QR_SCAN -> stringResource(R.string.common_repair)
+                    HomeHostPrimaryAction.UNLOCK_AND_RESUME -> stringResource(R.string.common_unlock)
+                    HomeHostPrimaryAction.RETRY_CONNECT -> stringResource(R.string.common_retry)
+                    HomeHostPrimaryAction.RESUME_SESSION -> stringResource(R.string.common_resume)
                 }
+                val hostStatusLabel = localizedHomeStatusLabel(model.status)
+                val hostActionCd = stringResource(R.string.home_cd_host_action, model.host.name, actionLabel)
                 Surface(
                     color = VelaColors.ElevatedSurface,
                     shape = RoundedCornerShape(14.dp),
@@ -2358,7 +2434,7 @@ private fun RemainingSavedHostsSection(
                             }
                             Text(
                                 text = buildString {
-                                    append(model.statusBadgeLabel)
+                                    append(hostStatusLabel)
                                     if (!lastScreen.isNullOrBlank()) {
                                         append(" · ")
                                         append(lastScreen)
@@ -2374,7 +2450,7 @@ private fun RemainingSavedHostsSection(
                             modifier = Modifier
                                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .semantics {
-                                    contentDescription = "${model.host.name}：$actionLabel"
+                                    contentDescription = hostActionCd
                                     role = Role.Button
                                 }
                                 .clickable { onQuickConnectHost(model) },
@@ -2446,7 +2522,7 @@ private fun HostIdentityBlock(
                         .background(statusColor, CircleShape)
                 )
                 Text(
-                    text = model.statusBadgeLabel,
+                    text = localizedHomeStatusLabel(model.status),
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = statusColor
@@ -2454,7 +2530,7 @@ private fun HostIdentityBlock(
             }
         }
         Text(
-            text = model.host.name.ifBlank { "My Computer" },
+            text = model.host.name.ifBlank { stringResource(R.string.common_default_computer_name) },
             fontSize = 26.sp,
             fontWeight = FontWeight.SemiBold,
             color = VelaColors.TextPrimary,
@@ -2473,7 +2549,7 @@ private fun HostIdentityBlock(
             )
             Text(
                 text = if (!lastScreen.isNullOrBlank()) {
-                    "${model.host.osDisplayLabel} · 上次屏幕：$lastScreen"
+                    stringResource(R.string.home_last_display_prefix, model.host.osDisplayLabel, lastScreen)
                 } else {
                     model.host.osDisplayLabel
                 },
@@ -2513,6 +2589,9 @@ private fun HostPrimaryActionsRow(
     val isRepair = model.primaryAction == HomeHostPrimaryAction.REPAIR_QR_SCAN
     val isOffline = model.primaryAction == HomeHostPrimaryAction.RETRY_CONNECT
     val isLocked = model.primaryAction == HomeHostPrimaryAction.UNLOCK_AND_RESUME
+    val primaryButtonLabel = localizedHomePrimaryButtonLabel(model)
+    val secondaryButtonLabel = localizedHomeSecondaryButtonLabel()
+    val editHostCd = stringResource(R.string.home_cd_edit_host)
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -2531,7 +2610,7 @@ private fun HostPrimaryActionsRow(
                 .heightIn(min = 56.dp)
                 .clip(RoundedCornerShape(28.dp))
                 .semantics {
-                    contentDescription = model.primaryButtonLabel
+                    contentDescription = primaryButtonLabel
                     role = Role.Button
                 }
                 .clickable(onClick = onPrimaryClick)
@@ -2569,7 +2648,7 @@ private fun HostPrimaryActionsRow(
                     Spacer(Modifier.width(7.dp))
                 }
                 Text(
-                    text = model.primaryButtonLabel,
+                    text = primaryButtonLabel,
                     fontSize = 15.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (isRepair) VelaColors.OledBlack else VelaColors.OnAccent,
@@ -2588,7 +2667,7 @@ private fun HostPrimaryActionsRow(
                     .heightIn(min = 56.dp)
                     .clip(RoundedCornerShape(28.dp))
                     .semantics {
-                        contentDescription = model.secondaryButtonLabel
+                        contentDescription = secondaryButtonLabel
                         role = Role.Button
                     }
                     .clickable(onClick = onConfigClick)
@@ -2598,7 +2677,7 @@ private fun HostPrimaryActionsRow(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = model.secondaryButtonLabel,
+                        text = secondaryButtonLabel,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextPrimary,
@@ -2615,7 +2694,7 @@ private fun HostPrimaryActionsRow(
                     .size(56.dp)
                     .clip(CircleShape)
                     .semantics {
-                        contentDescription = "编辑主机配置"
+                        contentDescription = editHostCd
                         role = Role.Button
                     }
                     .clickable(onClick = onConfigClick)
@@ -2668,20 +2747,21 @@ private fun FirstRunOnboardingHero(
             ) {
                 VelaBrandMark(size = 56.dp)
                 Text(
-                    text = "把手机变成电脑的极速副屏",
+                    text = stringResource(R.string.onboarding_headline),
                     fontSize = 21.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary,
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "打开电脑端 Vela 显示配对二维码，扫码即可完成加密配对；同局域网设备也需扫码配对后方可连接。",
+                    text = stringResource(R.string.onboarding_subtitle),
                     fontSize = 13.5.sp,
                     lineHeight = 20.sp,
                     color = VelaColors.TextSecondary,
                     textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(4.dp))
+                val scanQrCd = stringResource(R.string.onboarding_cd_scan_qr)
                 Surface(
                     color = VelaColors.AccentCyan,
                     shape = RoundedCornerShape(28.dp),
@@ -2691,7 +2771,7 @@ private fun FirstRunOnboardingHero(
                         .height(56.dp)
                         .clip(RoundedCornerShape(28.dp))
                         .semantics {
-                            contentDescription = "扫码配对电脑"
+                            contentDescription = scanQrCd
                             role = Role.Button
                         }
                         .clickable(onClick = onScanQrClick)
@@ -2709,7 +2789,7 @@ private fun FirstRunOnboardingHero(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "扫码配对",
+                            text = stringResource(R.string.onboarding_scan_qr),
                             fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = VelaColors.OnAccent
@@ -2743,7 +2823,7 @@ private fun FirstRunOnboardingHero(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "粘贴配对码",
+                                text = stringResource(R.string.onboarding_paste_code),
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary
@@ -2773,7 +2853,7 @@ private fun FirstRunOnboardingHero(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "手动输入",
+                                text = stringResource(R.string.onboarding_manual_add),
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary
@@ -2787,7 +2867,7 @@ private fun FirstRunOnboardingHero(
         if (discoveredHosts.isNotEmpty()) {
             DiscoveredHostsSection(
                 hosts = discoveredHosts,
-                title = "局域网发现的电脑 · 需要扫码配对",
+                title = stringResource(R.string.home_discovered_needs_pair),
                 showRequiresPairBadge = true,
                 onSelectHost = onSelectDiscoveredNeedsQr
             )
@@ -2845,10 +2925,11 @@ private fun CircularIconButton(
 @Composable
 private fun DiscoveredHostsSection(
     hosts: List<DiscoveredVelaHost>,
-    title: String = "局域网发现的电脑",
+    title: String = stringResource(R.string.home_discovered_default_title),
     showRequiresPairBadge: Boolean = false,
     onSelectHost: (DiscoveredVelaHost) -> Unit
 ) {
+    val requiresQrLabel = stringResource(R.string.home_discovered_requires_qr_badge)
     Surface(
         color = VelaColors.CardSurface,
         shape = RoundedCornerShape(16.dp),
@@ -2909,7 +2990,7 @@ private fun DiscoveredHostsSection(
                             )
                             Text(
                                 text = if (showRequiresPairBadge) {
-                                    "${host.lanIp} · ${HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL}"
+                                    "${host.lanIp} · $requiresQrLabel"
                                 } else {
                                     host.lanIp
                                 },
@@ -2945,7 +3026,7 @@ private fun DiscoveredHostsSection(
                                     border = BorderStroke(1.dp, VelaColors.WarningAmber.copy(alpha = 0.45f))
                                 ) {
                                     Text(
-                                        text = HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL,
+                                        text = requiresQrLabel,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = VelaColors.WarningAmber,
@@ -2988,7 +3069,7 @@ private fun MinimalMacWorkspacePlaceholder() {
         ) {
             VelaBrandMark(size = 44.dp)
             Text(
-                text = "副屏就绪",
+                text = stringResource(R.string.home_placeholder_ready),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
                 color = VelaColors.TextSecondary,
@@ -2996,7 +3077,7 @@ private fun MinimalMacWorkspacePlaceholder() {
                 maxLines = 1
             )
             Text(
-                text = "连接后显示桌面预览",
+                text = stringResource(R.string.home_placeholder_hint),
                 fontSize = 11.sp,
                 color = VelaColors.TextTertiary,
                 textAlign = TextAlign.Center,
@@ -3037,4 +3118,85 @@ private fun VelaSheetField(
         ),
         modifier = Modifier.fillMaxWidth()
     )
+}
+
+@Composable
+private fun localizedPreviewBadgeLabel(model: HomeHostCardModel): String =
+    if (model.previewBadgeLabel.isNotBlank()) stringResource(R.string.home_preview_badge_cached) else ""
+
+@Composable
+private fun localizedHomeStatusLabel(status: HomeHostStatus): String = when (status) {
+    HomeHostStatus.ONLINE_LAN -> stringResource(R.string.home_status_online_lan)
+    HomeHostStatus.HOST_LOCKED -> stringResource(R.string.home_status_host_locked)
+    HomeHostStatus.OFFLINE -> stringResource(R.string.home_status_offline)
+    HomeHostStatus.NEEDS_REPAIR -> stringResource(R.string.home_status_needs_repair)
+    HomeHostStatus.STANDBY_PAIRED -> stringResource(R.string.home_status_standby_paired)
+}
+
+@Composable
+private fun localizedHomePrimaryButtonLabel(model: HomeHostCardModel): String {
+    val hostName = model.host.name.ifBlank { stringResource(R.string.common_default_computer_name) }
+    val lastScreen = HomeHostHierarchy.resolveLastDisplayLabel(model.host)
+    return when (model.primaryAction) {
+        HomeHostPrimaryAction.REPAIR_QR_SCAN -> stringResource(R.string.home_primary_repair)
+        HomeHostPrimaryAction.UNLOCK_AND_RESUME -> stringResource(R.string.home_primary_unlock, hostName)
+        HomeHostPrimaryAction.RETRY_CONNECT -> stringResource(R.string.home_primary_retry, hostName)
+        HomeHostPrimaryAction.RESUME_SESSION -> if (!lastScreen.isNullOrBlank()) {
+            stringResource(R.string.home_primary_resume_with_screen, hostName, lastScreen)
+        } else {
+            stringResource(R.string.home_primary_resume, hostName)
+        }
+    }
+}
+
+@Composable
+private fun localizedHomeSecondaryButtonLabel(): String =
+    stringResource(R.string.home_secondary_edit_host)
+
+@Composable
+private fun localizedKeepaliveSummary(health: KeepaliveHealthStatus): String = when {
+    health.isOptimal -> stringResource(R.string.settings_keepalive_optimal)
+    !health.notificationsGranted -> stringResource(R.string.settings_keepalive_no_notif)
+    else -> stringResource(R.string.settings_keepalive_battery_restricted)
+}
+
+@Composable
+private fun localizedZoomPresetLabel(preset: DisplayZoomPreset): String = when (preset) {
+    DisplayZoomPreset.COMFORT -> stringResource(R.string.settings_zoom_comfort)
+    DisplayZoomPreset.STANDARD -> stringResource(R.string.settings_zoom_standard)
+    DisplayZoomPreset.COMPACT -> stringResource(R.string.settings_zoom_compact)
+}
+
+@Composable
+private fun localizedGesturePresetShortLabel(preset: GesturePreset): String = when (preset) {
+    GesturePreset.MAC_NATIVE -> stringResource(R.string.settings_gesture_mac_native)
+    GesturePreset.CHORDED_MODIFIER -> stringResource(R.string.settings_gesture_android_compat)
+    GesturePreset.ONE_HANDED_CAPSULE -> stringResource(R.string.settings_gesture_one_handed)
+}
+
+@Composable
+private fun localizedGesturePresetSubtitle(preset: GesturePreset): String = when (preset) {
+    GesturePreset.MAC_NATIVE -> stringResource(R.string.settings_gesture_mac_native_sub)
+    GesturePreset.CHORDED_MODIFIER -> stringResource(R.string.settings_gesture_android_compat_sub)
+    GesturePreset.ONE_HANDED_CAPSULE -> stringResource(R.string.settings_gesture_one_handed_sub)
+}
+
+@Composable
+private fun localizedUsbModeShortLabel(mode: UsbTransportMode): String = when (mode) {
+    UsbTransportMode.AUTO -> stringResource(R.string.usb_mode_auto_short)
+    UsbTransportMode.USB_ONLY -> stringResource(R.string.usb_mode_only_short)
+    UsbTransportMode.WIRELESS_FIRST -> stringResource(R.string.usb_mode_wireless_short)
+}
+
+@Composable
+private fun localizedUsbModeSubtitle(mode: UsbTransportMode): String = when (mode) {
+    UsbTransportMode.AUTO -> stringResource(R.string.usb_mode_auto_sub)
+    UsbTransportMode.USB_ONLY -> stringResource(R.string.usb_mode_only_sub)
+    UsbTransportMode.WIRELESS_FIRST -> stringResource(R.string.usb_mode_wireless_sub)
+}
+
+@Composable
+private fun localizedUpdateChannelLabel(channel: VelaUpdateChannel): String = when (channel) {
+    VelaUpdateChannel.STABLE -> stringResource(R.string.update_channel_stable)
+    VelaUpdateChannel.PRERELEASE -> stringResource(R.string.update_channel_beta)
 }

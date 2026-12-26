@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -42,6 +43,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import app.vela.android.R
 import app.vela.android.input.TouchpadHapticKind
 
 object VelaColors {
@@ -720,6 +722,7 @@ private val ColophonPillBrush = Brush.horizontalGradient(
  */
 @Composable
 fun VelaLoveGeminiColophon(modifier: Modifier = Modifier) {
+    val colophonA11y = stringResource(R.string.colophon_accessibility)
     Row(
         modifier = modifier
             .clip(CircleShape)
@@ -727,7 +730,7 @@ fun VelaLoveGeminiColophon(modifier: Modifier = Modifier) {
             .border(1.dp, VelaColors.Hairline, CircleShape)
             .padding(horizontal = 12.dp, vertical = 6.dp)
             .clearAndSetSemantics {
-                contentDescription = "用爱和 Gemini 打造"
+                contentDescription = colophonA11y
             },
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -743,7 +746,7 @@ fun VelaLoveGeminiColophon(modifier: Modifier = Modifier) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "用爱和",
+                text = stringResource(R.string.colophon_prefix),
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = VelaColors.TextSecondary
@@ -754,12 +757,15 @@ fun VelaLoveGeminiColophon(modifier: Modifier = Modifier) {
                 fontWeight = FontWeight.SemiBold,
                 color = ColophonAmber
             )
-            Text(
-                text = "打造",
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = VelaColors.TextSecondary
-            )
+            val suffix = stringResource(R.string.colophon_suffix)
+            if (suffix.isNotBlank() && suffix != ".") {
+                Text(
+                    text = suffix,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = VelaColors.TextSecondary
+                )
+            }
         }
         Icon(
             imageVector = VelaIcons.Sparkles,

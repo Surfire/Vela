@@ -260,7 +260,7 @@
           <div class="viewer-form-grid">
             <div class="field-row">
               <label for="v-name" class="row-title" data-zh="备注名称" data-en="Display Name">备注名称</label>
-              <input id="v-name" type="text" class="text-input" placeholder="例如：办公室 Windows / MacBook Pro" />
+              <input id="v-name" type="text" class="text-input" placeholder="例如：办公室 Windows / MacBook Pro" data-zh-placeholder="例如：办公室 Windows / MacBook Pro" data-en-placeholder="e.g. Office Windows / MacBook Pro" />
             </div>
             <div class="field-row">
               <label for="v-addr" class="row-title" data-zh="地址 (IP:端口)" data-en="Address (IP:Port)">地址 (IP:端口)</label>
@@ -268,23 +268,23 @@
             </div>
             <div class="field-row">
               <label for="v-token" class="row-title" data-zh="配对码（首次配对必填，已配对可留空）" data-en="Pairing Token (First-time only)">配对码（首次配对必填，已配对可留空）</label>
-              <input id="v-token" type="password" class="text-input mono-input" placeholder="粘贴目标电脑的一次性配对码" />
+              <input id="v-token" type="password" class="text-input mono-input" placeholder="粘贴目标电脑的一次性配对码" data-zh-placeholder="粘贴目标电脑的一次性配对码" data-en-placeholder="Paste one-time pairing token from target PC" />
             </div>
             <div class="field-row">
               <label for="v-p2p" class="row-title" data-zh="P2P Endpoint ID（可选）" data-en="P2P Endpoint ID (Optional)">P2P Endpoint ID（可选）</label>
-              <input id="v-p2p" type="text" class="text-input mono-input" placeholder="跨网直连 ID" />
+              <input id="v-p2p" type="text" class="text-input mono-input" placeholder="跨网直连 ID" data-zh-placeholder="跨网直连 ID" data-en-placeholder="Direct P2P Endpoint ID" />
             </div>
           </div>
           <div class="viewer-form-footer">
             <div class="field-row">
               <label for="v-mode" class="row-title" data-zh="虚拟副屏分辨率策略" data-en="Display Scale Mode">虚拟副屏分辨率策略</label>
               <select id="v-mode" class="text-input short">
-                <option value="auto">匹配本机比例（推荐）</option>
-                <option value="hd1080p">1080p · 100%</option>
-                <option value="uhd4k">4K 高清 · 200%</option>
-                <option value="qhd1440p">2K (1440p) · 100%</option>
-                <option value="native1x">自适应 · 100%</option>
-                <option value="retina2x">自适应高清 · 200%</option>
+                <option value="auto" data-zh="匹配本机比例（推荐）" data-en="Match Local Aspect (Recommended)">匹配本机比例（推荐）</option>
+                <option value="hd1080p" data-zh="1080p · 100%" data-en="1080p · 100%">1080p · 100%</option>
+                <option value="uhd4k" data-zh="4K 高清 · 200%" data-en="4K HiDPI · 200%">4K 高清 · 200%</option>
+                <option value="qhd1440p" data-zh="2K (1440p) · 100%" data-en="2K (1440p) · 100%">2K (1440p) · 100%</option>
+                <option value="native1x" data-zh="自适应 · 100%" data-en="Adaptive · 100%">自适应 · 100%</option>
+                <option value="retina2x" data-zh="自适应高清 · 200%" data-en="Adaptive HiDPI · 200%">自适应高清 · 200%</option>
               </select>
             </div>
             <div class="inline-actions">
@@ -513,8 +513,8 @@
             <div>
               <label for="opt-channel" class="row-title" data-zh="更新通道" data-en="Update Channel">更新通道</label>
               <select id="opt-channel" class="text-input short">
-                <option value="stable">正式版 Stable</option>
-                <option value="prerelease">抢先测试版 RC</option>
+                <option value="stable" data-zh="正式版 Stable" data-en="Stable">正式版 Stable</option>
+                <option value="prerelease" data-zh="抢先测试版 RC" data-en="Prerelease (RC)">抢先测试版 RC</option>
               </select>
             </div>
             <div class="align-end update-actions">

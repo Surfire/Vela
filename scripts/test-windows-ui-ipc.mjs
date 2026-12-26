@@ -95,6 +95,7 @@ class MockElement {
     this.checked = false;
     this.open = false;
     this.value = "";
+    this.placeholder = "";
     this.type = "";
     this.id = "";
 
@@ -108,6 +109,7 @@ class MockElement {
       else if (key === "checked") this.checked = true;
       else if (key === "open") this.open = true;
       else if (key === "value") this.value = v;
+      else if (key === "placeholder") this.placeholder = v;
       else if (key === "type") this.type = v;
     }
   }
@@ -133,6 +135,7 @@ class MockElement {
     this._attrs.set(key, str);
     if (key === "id") this.id = str;
     else if (key === "class") this.classList._syncFromString(str);
+    else if (key === "placeholder") this.placeholder = str;
   }
 
   addEventListener(eventName, handler) {
@@ -184,6 +187,7 @@ function parseHtmlElements(html) {
   const withoutComments = html.replace(/<!--[\s\S]*?-->/g, "");
   const elements = [];
   const byId = new Map();
+  let htmlEl = new MockElement("html");
   let bodyEl = new MockElement("body");
   let activeSelect = null;
 
@@ -202,13 +206,18 @@ function parseHtmlElements(html) {
     const attrs = parseAttributes(attrText);
     const el = new MockElement(tag, attrs);
 
-    if (tag === "body") {
+    if (tag === "html") {
+      htmlEl = el;
+    } else if (tag === "body") {
       bodyEl = el;
     }
     if (tag === "select") {
       activeSelect = el;
-    } else if (tag === "option" && activeSelect && activeSelect.value === "") {
-      activeSelect.value = el.value;
+    } else if (tag === "option" && activeSelect) {
+      activeSelect.children.push(el);
+      if (activeSelect.value === "") {
+        activeSelect.value = el.value;
+      }
     }
 
     elements.push(el);
@@ -217,11 +226,11 @@ function parseHtmlElements(html) {
     }
   }
 
-  return { bodyEl, elements, byId };
+  return { htmlEl, bodyEl, elements, byId };
 }
 
 function createUiHarness() {
-  const { bodyEl, elements, byId } = parseHtmlElements(indexHtml);
+  const { htmlEl, bodyEl, elements, byId } = parseHtmlElements(indexHtml);
   const postedMessages = [];
   const webviewListeners = new Map();
   let nextTimerId = 1;
@@ -230,6 +239,7 @@ function createUiHarness() {
   const windowListeners = new Map();
   const documentListeners = new Map();
   const document = {
+    documentElement: htmlEl,
     body: bodyEl,
     activeElement: null,
     hidden: false,
@@ -1617,6 +1627,67 @@ check("lost save result leaves the draft retryable and a late result cannot undo
   assert.ok(status.classList.contains("is-saved"));
   relay.dispatchEvent("blur");
   assert.equal(ui.postedMessages.length, 2);
+});
+
+// 16. Switching #opt-lang to `en` updates all [data-zh] text nodes, input placeholders (#v-name,
+//     #v-token, #v-p2p), and select options (#v-mode, #opt-channel) with zero leftover CJK text.
+check("English mode translates all labels, input placeholders, and select options with zero CJK leaks", () => {
+  const ui = createUiHarness();
+  const CJK_RE = /[\u4e00-\u9fff]/;
+
+  // Boot in zh-Hans first and verify Chinese placeholders/options are present.
+  ui.emitFromHost(makeSnapshot({ config: { language: "zh-Hans" } }));
+  assert.match(ui.byId.get("v-name").placeholder, CJK_RE);
+  assert.match(ui.byId.get("v-token").placeholder, CJK_RE);
+  assert.match(ui.byId.get("v-p2p").placeholder, CJK_RE);
+
+  // Switch #opt-lang to `en` directly via user interaction (must update immediately without waiting for snapshot).
+  const optLang = ui.byId.get("opt-lang");
+  optLang.value = "en";
+  optLang.dispatchEvent("change");
+
+  assert.equal(ui.document.documentElement.getAttribute("lang"), "en");
+
+  // Verify input placeholders have zero CJK in English mode.
+  for (const id of ["v-name", "v-token", "v-p2p"]) {
+    const el = ui.byId.get(id);
+    assert.ok(el, `missing input #${id}`);
+    assert.ok(el.placeholder.length > 0, `#${id} placeholder must be non-empty in English mode`);
+    assert.equal(CJK_RE.test(el.placeholder), false, `#${id} placeholder leaked CJK in English mode: ${el.placeholder}`);
+    assert.equal(el.getAttribute("placeholder"), el.placeholder);
+  }
+
+  // Verify #v-mode and #opt-channel options have zero CJK in English mode.
+  for (const selectId of ["v-mode", "opt-channel"]) {
+    const sel = ui.byId.get(selectId);
+    assert.ok(sel && sel.children.length > 0, `missing options in #${selectId}`);
+    for (const opt of sel.children) {
+      assert.ok(opt.textContent.length > 0, `option ${opt.value} in #${selectId} must be non-empty`);
+      assert.equal(
+        CJK_RE.test(opt.textContent),
+        false,
+        `option ${opt.value} in #${selectId} leaked CJK in English mode: ${opt.textContent}`
+      );
+    }
+  }
+
+  // Verify every [data-zh] element in the document has zero CJK in English mode.
+  for (const el of ui.document.querySelectorAll("[data-zh]")) {
+    assert.equal(
+      CJK_RE.test(el.textContent),
+      false,
+      `[data-zh] element (${el.tagName}#${el.id || "anon"}) leaked CJK in English mode: ${el.textContent}`
+    );
+  }
+
+  // Verify switching back to zh-Hans restores Chinese placeholders and options.
+  optLang.value = "zh-Hans";
+  optLang.dispatchEvent("change");
+  assert.equal(ui.document.documentElement.getAttribute("lang"), "zh-CN");
+  assert.match(ui.byId.get("v-name").placeholder, CJK_RE);
+  assert.match(ui.byId.get("v-token").placeholder, CJK_RE);
+  assert.match(ui.byId.get("v-p2p").placeholder, CJK_RE);
+  assert.match(ui.byId.get("opt-channel").children[0].textContent, CJK_RE);
 });
 
 console.log(`[vela] Windows UI IPC contract passed (${assertionsRun} contract suites verified).`);
