@@ -1100,7 +1100,7 @@ mod vigem_impl {
                         let _ = handle.join();
                     }
                 }
-                Self::DualShock4 { mut target } => {
+                Self::DualShock4 { mut target, .. } => {
                     let _ = target.update(&vigem_client::DS4Report::default());
                     let _ = target.unplug();
                     drop(target);

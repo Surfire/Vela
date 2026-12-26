@@ -292,6 +292,7 @@ pub(crate) struct AaudioSharedState {
     pub(crate) preroll_samples: usize,
     /// Baseline consumer-side latency ceiling in samples (`0` disables burst trimming).
     pub(crate) max_latency_samples: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) trim_target_samples: usize,
     /// Tear-free packed adaptive watermarks in frames: `(preroll: u16 | trim: u16 << 16 | max: u16 << 32)`.
     /// Updated strictly on the producer thread and loaded once per real-time AAudio callback.
