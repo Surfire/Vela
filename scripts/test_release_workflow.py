@@ -153,6 +153,28 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
         self.assertIn("sync", text)
         self.assertIn('sleep "$dmg_delay"', text)
 
+    def test_release_yml_scopes_write_permissions_and_attests_release_assets(self) -> None:
+        text = RELEASE_YML.read_text(encoding="utf-8")
+        top = text.split("\njobs:", 1)[0]
+        self.assertIn("contents: read", top)
+        self.assertNotIn("contents: write", top)
+        self.assertNotIn("id-token: write", top)
+        self.assertNotIn("attestations: write", top)
+
+        pub_start = text.index("\n  publish:\n")
+        build_section = text[:pub_start]
+        pub_section = text[pub_start:]
+        self.assertNotIn("contents: write", build_section)
+        self.assertNotIn("id-token: write", build_section)
+        self.assertNotIn("attestations: write", build_section)
+
+        pub_header = pub_section.split("\n    steps:", 1)[0]
+        self.assertIn("contents: write", pub_header)
+        self.assertIn("id-token: write", pub_header)
+        self.assertIn("attestations: write", pub_header)
+        self.assertRegex(pub_section, r"uses:\s*actions/attest-build-provenance@[0-9a-f]{40}\b")
+        self.assertIn("subject-path: release-assets/*", pub_section)
+
     @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "arm64", "needs Apple Silicon macOS")
     def test_community_package_preserves_signed_bundle_identity(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vela-package-identity-test-") as tmp:

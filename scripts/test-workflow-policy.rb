@@ -7,7 +7,7 @@ class WorkflowPolicyError < StandardError; end
 READ = { "contents" => "read" }.freeze
 JOB_GRANTS = {
   "pages.yml" => { "deploy" => { "pages" => "write", "id-token" => "write" } },
-  "release.yml" => { "publish" => { "contents" => "write" } }
+  "release.yml" => { "publish" => { "contents" => "write", "id-token" => "write", "attestations" => "write" } }
 }.freeze
 PAGES_REPOSITORY = "github.repository == 'Surfire/Vela'"
 
