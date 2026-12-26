@@ -11,8 +11,10 @@
 //! - Guarantees UAF-free callback teardown: the raw `Arc<AaudioSharedState>` handed to AAudio's
 //!   callbacks is reclaimed ONLY AFTER `AAudioStream_close` returns (joining the callback thread).
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use vela_protocol::{AudioCodec, AudioFrameHeader};
 
 /// Power-of-two PCM16 ring capacity (32,768 samples = 16,384 stereo frames ≈ 341ms @ 48kHz, 64 KiB).
 pub(crate) const PCM16_RING_CAPACITY: usize = 32_768;
@@ -24,13 +26,12 @@ const UNDERRUN_FADE_FRAMES: usize = 32;
 const TRIM_CROSSFADE_FRAMES: usize = 32;
 /// Bounded stack chunk size used by lock-free hardware callbacks (zero heap allocations).
 const CALLBACK_CHUNK_SAMPLES: usize = 512;
-/// Target AAudio pre-roll watermark (12ms) — keeps latency ultra-low without stacking on Kotlin's
-/// single-point jitter buffer.
-pub(crate) const AAUDIO_PREROLL_MS: usize = 12;
-/// Consumer-side latency ceiling (45ms): if a Wi-Fi stall dumps a burst of reliable QUIC packets
-/// into the ring, trim excess oldest frames smoothly back to 20ms so A/V lip-sync never stays lagged.
-pub(crate) const AAUDIO_MAX_LATENCY_MS: usize = 45;
-pub(crate) const AAUDIO_TRIM_TARGET_MS: usize = 20;
+/// Target AAudio pre-roll watermark (8ms) — tightened for game streaming & direct Rust Opus path.
+pub(crate) const AAUDIO_PREROLL_MS: usize = 8;
+/// Consumer-side latency ceiling (26ms): if a Wi-Fi stall dumps a burst of audio packets
+/// into the ring, trim excess oldest frames smoothly back to 14ms so A/V lip-sync stays tight.
+pub(crate) const AAUDIO_MAX_LATENCY_MS: usize = 26;
+pub(crate) const AAUDIO_TRIM_TARGET_MS: usize = 14;
 /// Target AAudio HAL buffer size in hardware bursts (2 bursts = lowest stable double-buffered HAL).
 pub(crate) const AAUDIO_HAL_BUFFER_BURSTS: i32 = 2;
 
@@ -49,6 +50,7 @@ pub(crate) fn target_hal_buffer_frames(frames_per_burst: i32) -> Option<i32> {
 struct OpusProducerDecoder {
     sample_rate: i32,
     channels: usize,
+    last_decoded_frames: usize,
     decoder: rusty_opus::OpusDecoder,
     f32_scratch: Vec<f32>,
     i16_scratch: Vec<i16>,
@@ -62,6 +64,7 @@ impl OpusProducerDecoder {
         Ok(Self {
             sample_rate,
             channels,
+            last_decoded_frames: (sample_rate as usize) / 50,
             decoder,
             f32_scratch: vec![0.0f32; max_samples],
             i16_scratch: vec![0i16; max_samples],
@@ -69,15 +72,27 @@ impl OpusProducerDecoder {
     }
 
     fn decode_into_i16(&mut self, opus_bytes: Option<&[u8]>) -> Result<&[i16], rusty_opus::Error> {
+        let is_plc = !matches!(opus_bytes, Some(bytes) if !bytes.is_empty());
         let (input, frame_size) = match opus_bytes {
             Some(bytes) if !bytes.is_empty() => (bytes, (self.sample_rate as usize / 1000) * 120),
-            // Null or empty slice requests a 20ms Opus native PLC concealment frame.
-            _ => (&[][..], (self.sample_rate as usize) / 50),
+            // Null or empty slice requests native Opus PLC matching the stream's active cadence
+            // (e.g. 10ms = 480 frames or 20ms = 960 frames @ 48kHz).
+            _ => {
+                let min_frames = (self.sample_rate as usize / 400).max(1);
+                let max_plc_frames = (self.sample_rate as usize / 1000) * 60;
+                (
+                    &[][..],
+                    self.last_decoded_frames.clamp(min_frames, max_plc_frames),
+                )
+            }
         };
         let max_samples = frame_size.saturating_mul(self.channels);
         let decoded_frames =
             self.decoder
                 .decode(input, frame_size, &mut self.f32_scratch[..max_samples])?;
+        if !is_plc && decoded_frames > 0 {
+            self.last_decoded_frames = decoded_frames;
+        }
         let sample_count = decoded_frames
             .saturating_mul(self.channels)
             .min(self.i16_scratch.len());
@@ -132,6 +147,22 @@ impl Pcm16SpscRing {
         let w = self.write_pos.load(Ordering::Acquire);
         let r = self.read_pos.load(Ordering::Acquire);
         w.wrapping_sub(r).min(PCM16_RING_CAPACITY)
+    }
+
+    pub(crate) fn write_pos_raw(&self) -> usize {
+        self.write_pos.load(Ordering::Acquire)
+    }
+
+    /// Consumer-only lock-free advance up to `target_pos` (used to apply producer-requested flush
+    /// strictly on the real-time consumer thread without violating SPSC single-writer ownership).
+    pub(crate) fn advance_read_to(&self, target_pos: usize) {
+        let r = self.read_pos.load(Ordering::Relaxed);
+        let w = self.write_pos.load(Ordering::Acquire);
+        let avail = w.wrapping_sub(r).min(PCM16_RING_CAPACITY);
+        let dist = target_pos.wrapping_sub(r);
+        if dist > 0 && dist <= avail {
+            self.read_pos.store(target_pos, Ordering::Release);
+        }
     }
 
     /// Producer-only batch push (non-blocking), aligned down to whole frames of `frame_stride` samples
@@ -200,6 +231,16 @@ impl Pcm16SpscRing {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AaudioTelemetrySnapshot {
+    pub performance_mode: i32,
+    pub sharing_mode: i32,
+    pub is_exclusive: bool,
+    pub frames_per_burst: i32,
+    pub ring_ms_x10: u16,
+    pub underruns: u32,
+}
+
 /// Shared state accessed concurrently by JNI producer calls and the real-time AAudio callback.
 pub(crate) struct AaudioSharedState {
     pub(crate) ring: Pcm16SpscRing,
@@ -213,11 +254,16 @@ pub(crate) struct AaudioSharedState {
     /// Consumer-side latency ceiling in samples (`0` disables burst trimming for deterministic unit tests).
     pub(crate) max_latency_samples: usize,
     pub(crate) trim_target_samples: usize,
-    /// True once the ring has accumulated `preroll_samples`; resets on mute or sustained underrun.
+    /// True once the ring has accumulated `preroll_samples`; resets on mute, flush, or sustained underrun.
     pub(crate) primed: AtomicBool,
     pub(crate) muted: AtomicBool,
     pub(crate) disconnected: AtomicBool,
     pub(crate) stopped: AtomicBool,
+    pub(crate) flush_pending: AtomicBool,
+    pub(crate) flush_to_write_pos: AtomicUsize,
+    pub(crate) actual_performance_mode: AtomicI32,
+    pub(crate) actual_sharing_mode: AtomicI32,
+    pub(crate) actual_frames_per_burst: AtomicI32,
     pub(crate) underrun_callbacks: AtomicU64,
     pub(crate) full_ring_drops: AtomicU64,
     last_samples: [AtomicI16; MAX_CHANNELS],
@@ -263,6 +309,11 @@ impl AaudioSharedState {
             muted: AtomicBool::new(false),
             disconnected: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            flush_pending: AtomicBool::new(false),
+            flush_to_write_pos: AtomicUsize::new(0),
+            actual_performance_mode: AtomicI32::new(-1),
+            actual_sharing_mode: AtomicI32::new(-1),
+            actual_frames_per_burst: AtomicI32::new(0),
             underrun_callbacks: AtomicU64::new(0),
             full_ring_drops: AtomicU64::new(0),
             last_samples: [AtomicI16::new(0), AtomicI16::new(0)],
@@ -355,6 +406,74 @@ impl AaudioSharedState {
         self.muted.store(muted, Ordering::Release);
     }
 
+    /// Lock-free producer-side flush (for `pauseAndFlush`): resets Opus decoder filter state,
+    /// re-arms pre-roll, and marks all currently queued SPSC samples for immediate consumer-thread
+    /// discard on the next hardware callback without violating SPSC ownership.
+    pub(crate) fn flush(&self) {
+        let mut producer = self
+            .producer_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        producer.opus = None;
+        let w = self.ring.write_pos_raw();
+        self.flush_to_write_pos.store(w, Ordering::Release);
+        self.flush_pending.store(true, Ordering::Release);
+        if self.preroll_samples > 0 {
+            self.primed.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn effective_available_read(&self) -> usize {
+        if self.flush_pending.load(Ordering::Acquire) {
+            let target = self.flush_to_write_pos.load(Ordering::Acquire);
+            self.ring
+                .write_pos_raw()
+                .wrapping_sub(target)
+                .min(PCM16_RING_CAPACITY)
+        } else {
+            self.ring.available_read()
+        }
+    }
+
+    pub(crate) fn set_stream_attributes(
+        &self,
+        performance_mode: i32,
+        sharing_mode: i32,
+        frames_per_burst: i32,
+    ) {
+        self.actual_performance_mode
+            .store(performance_mode, Ordering::Release);
+        self.actual_sharing_mode
+            .store(sharing_mode, Ordering::Release);
+        self.actual_frames_per_burst
+            .store(frames_per_burst, Ordering::Release);
+    }
+
+    pub(crate) fn telemetry_snapshot(&self) -> AaudioTelemetrySnapshot {
+        let perf = self.actual_performance_mode.load(Ordering::Acquire);
+        let sharing = self.actual_sharing_mode.load(Ordering::Acquire);
+        let burst = self.actual_frames_per_burst.load(Ordering::Acquire);
+        let avail_samples = self.effective_available_read();
+        let ring_ms_x10 = if self.sample_rate > 0 && self.channels > 0 {
+            let frames = avail_samples / self.channels;
+            ((frames as u64 * 10_000) / self.sample_rate as u64).min(u64::from(u16::MAX)) as u16
+        } else {
+            0
+        };
+        let underruns = self
+            .underrun_callbacks
+            .load(Ordering::Relaxed)
+            .min(u64::from(u32::MAX)) as u32;
+        AaudioTelemetrySnapshot {
+            performance_mode: perf,
+            sharing_mode: sharing,
+            is_exclusive: sharing == 0,
+            frames_per_burst: burst,
+            ring_ms_x10,
+            underruns,
+        }
+    }
+
     pub(crate) fn mark_disconnected(&self) {
         self.disconnected.store(true, Ordering::Release);
     }
@@ -399,6 +518,16 @@ impl AaudioSharedState {
             return false;
         }
         let ch = self.channels.clamp(1, MAX_CHANNELS);
+        if self.flush_pending.swap(false, Ordering::AcqRel) {
+            let target = self.flush_to_write_pos.load(Ordering::Acquire);
+            self.ring.advance_read_to(target);
+            if self.preroll_samples > 0 {
+                self.primed.store(false, Ordering::Relaxed);
+            }
+            for slot in self.last_samples.iter().take(ch) {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
         let total_frames = total_samples / ch;
         let usable_samples = total_frames * ch;
         if usable_samples == 0 {
@@ -584,6 +713,75 @@ impl AaudioSharedState {
     }
 }
 
+/// Routes an incoming desktop audio packet directly into a bound Rust `AaudioSharedState`
+/// (`libopus` -> SPSC ring -> AAudio) without crossing JNI, atomically updating `inbound_bytes`.
+///
+/// On `-1` (route disconnect / stream closed) or `-2` (sample rate / channel format change or
+/// decode failure), automatically unbinds the direct sink and returns `false` so the caller
+/// forwards the exact packet to Kotlin `onAudioFrame` without dropping a frame.
+pub(crate) fn route_audio_frame_to_direct_state(
+    bound: &Mutex<Option<Arc<AaudioSharedState>>>,
+    inbound_bytes: &AtomicU64,
+    header: AudioFrameHeader,
+    payload: &[u8],
+) -> bool {
+    let sink = {
+        bound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+    };
+    let Some(state) = sink else {
+        return false;
+    };
+
+    let rc = match header.codec {
+        AudioCodec::Opus => state.write_opus(
+            Some(payload),
+            header.sample_rate as i32,
+            header.channels as i32,
+        ),
+        AudioCodec::Pcm16 => {
+            if (state.sample_rate != 0 && header.sample_rate as usize != state.sample_rate)
+                || header.channels as usize != state.channels
+                || !payload.len().is_multiple_of(2)
+            {
+                -2
+            } else {
+                let (chunks, _) = payload.as_chunks::<2>();
+                let sample_count = chunks.len();
+                if sample_count <= 2_048 {
+                    let mut stack_buf = [0i16; 2_048];
+                    for (dst, &chunk) in stack_buf.iter_mut().zip(chunks.iter()) {
+                        *dst = i16::from_le_bytes(chunk);
+                    }
+                    state.write_pcm16(&stack_buf[..sample_count])
+                } else {
+                    let pcm: Vec<i16> = chunks.iter().map(|&c| i16::from_le_bytes(c)).collect();
+                    state.write_pcm16(&pcm)
+                }
+            }
+        }
+    };
+
+    if rc >= 0 {
+        inbound_bytes.fetch_add(
+            (AudioFrameHeader::WIRE_LEN + payload.len()) as u64,
+            Ordering::Relaxed,
+        );
+        true
+    } else {
+        // Auto-unbind on -1 (route disconnect) or -2 (format change / decode fault) so caller
+        // forwards this exact packet to Kotlin for clean reopen / AudioTrack fallback.
+        let mut guard = bound.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &state)) {
+            *guard = None;
+        }
+        false
+    }
+}
+
 #[cfg(target_os = "android")]
 mod imp {
     use std::ffi::{c_char, c_int, c_void};
@@ -601,7 +799,7 @@ mod imp {
     const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
     const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
-    const AAUDIO_USAGE_MEDIA: i32 = 1;
+    const AAUDIO_USAGE_GAME: i32 = 14;
     const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
     const AAUDIO_CALLBACK_RESULT_STOP: i32 = 1;
 
@@ -674,6 +872,8 @@ mod imp {
         stream_get_channel_count: FnStreamGetInt,
         stream_get_sample_rate: Option<FnStreamGetInt>,
         stream_get_frames_per_burst: Option<FnStreamGetInt>,
+        stream_get_performance_mode: Option<FnStreamGetInt>,
+        stream_get_sharing_mode: Option<FnStreamGetInt>,
         stream_set_buffer_size_in_frames: Option<FnStreamSetBufferSize>,
     }
 
@@ -719,6 +919,8 @@ mod imp {
                 stream_get_channel_count: load_sym(lib, b"AAudioStream_getChannelCount\0")?,
                 stream_get_sample_rate: load_sym(lib, b"AAudioStream_getSampleRate\0"),
                 stream_get_frames_per_burst: load_sym(lib, b"AAudioStream_getFramesPerBurst\0"),
+                stream_get_performance_mode: load_sym(lib, b"AAudioStream_getPerformanceMode\0"),
+                stream_get_sharing_mode: load_sym(lib, b"AAudioStream_getSharingMode\0"),
                 stream_set_buffer_size_in_frames: load_sym(
                     lib,
                     b"AAudioStream_setBufferSizeInFrames\0",
@@ -865,7 +1067,7 @@ mod imp {
                 (syms.builder_set_sharing_mode)(builder, sharing_mode);
                 (syms.builder_set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
                 if let Some(set_usage) = syms.builder_set_usage {
-                    set_usage(builder, AAUDIO_USAGE_MEDIA);
+                    set_usage(builder, AAUDIO_USAGE_GAME);
                 }
                 (syms.builder_set_data_callback)(builder, data_cb, raw_user_data as *mut c_void);
                 (syms.builder_set_error_callback)(
@@ -907,15 +1109,24 @@ mod imp {
 
             // Tune HAL buffer size to 2 hardware bursts (~4-8ms) for minimum stable double-buffered
             // HAL latency while keeping our SPSC ring pre-roll as the jitter shock absorber.
-            if let (Some(get_burst), Some(set_buf)) = (
-                syms.stream_get_frames_per_burst,
-                syms.stream_set_buffer_size_in_frames,
-            ) {
-                let burst = unsafe { get_burst(stream) };
-                if let Some(target_frames) = super::target_hal_buffer_frames(burst) {
-                    let _ = unsafe { set_buf(stream, target_frames) };
-                }
+            let actual_burst = syms
+                .stream_get_frames_per_burst
+                .map(|f| unsafe { f(stream) })
+                .unwrap_or(0);
+            if let Some(set_buf) = syms.stream_set_buffer_size_in_frames
+                && let Some(target_frames) = super::target_hal_buffer_frames(actual_burst)
+            {
+                let _ = unsafe { set_buf(stream, target_frames) };
             }
+            let actual_perf = syms
+                .stream_get_performance_mode
+                .map(|f| unsafe { f(stream) })
+                .unwrap_or(-1);
+            let actual_sharing = syms
+                .stream_get_sharing_mode
+                .map(|f| unsafe { f(stream) })
+                .unwrap_or(sharing_mode);
+            shared.set_stream_attributes(actual_perf, actual_sharing, actual_burst);
 
             let start_res = unsafe { (syms.stream_request_start)(stream) };
             if start_res != AAUDIO_OK {
@@ -947,6 +1158,18 @@ mod imp {
 
         pub(crate) fn set_muted(&self, muted: bool) {
             self.shared.set_muted(muted);
+        }
+
+        pub(crate) fn flush(&self) {
+            self.shared.flush();
+        }
+
+        pub(crate) fn shared_state(&self) -> Arc<AaudioSharedState> {
+            self.shared.clone()
+        }
+
+        pub(crate) fn telemetry_snapshot(&self) -> super::AaudioTelemetrySnapshot {
+            self.shared.telemetry_snapshot()
         }
 
         pub(crate) fn close(&self) {
@@ -1147,35 +1370,35 @@ mod tests {
     }
 
     #[test]
-    fn preroll_holds_silence_until_12ms_buffered_then_plays_smoothly() {
+    fn preroll_holds_silence_until_8ms_buffered_then_plays_smoothly() {
         let state = AaudioSharedState::with_preroll(2, 48_000);
-        // Tightened watermarks @ 48kHz stereo:
-        // 12ms pre-roll = 576 frames = 1152 samples
-        // 45ms max latency = 2160 frames = 4320 samples
-        // 20ms trim target = 960 frames = 1920 samples
-        assert_eq!(state.preroll_samples, 1_152);
-        assert_eq!(state.max_latency_samples, 4_320);
-        assert_eq!(state.trim_target_samples, 1_920);
+        // Tightened 8/14/26ms watermarks @ 48kHz stereo:
+        // 8ms pre-roll = 384 frames = 768 samples
+        // 26ms max latency = 1248 frames = 2496 samples
+        // 14ms trim target = 672 frames = 1344 samples
+        assert_eq!(state.preroll_samples, 768);
+        assert_eq!(state.max_latency_samples, 2_496);
+        assert_eq!(state.trim_target_samples, 1_344);
         assert_eq!(super::target_hal_buffer_frames(192), Some(384));
         assert_eq!(super::target_hal_buffer_frames(0), None);
         assert_eq!(super::target_hal_buffer_frames(-1), None);
 
-        // Push only 10ms (960 samples < 12ms) -> callback must hold silence without counting an underrun
-        let chunk_10ms = vec![4_000i16; 960];
-        assert_eq!(state.write_pcm16(&chunk_10ms), 960);
+        // Push only 5ms (480 samples < 8ms) -> callback must hold silence without counting an underrun
+        let chunk_5ms = vec![4_000i16; 480];
+        assert_eq!(state.write_pcm16(&chunk_5ms), 480);
         let mut out = vec![99i16; 384];
         assert!(state.render_callback_buffer(&mut out));
         assert!(out.iter().all(|&s| s == 0));
         assert_eq!(state.underrun_callbacks.load(Ordering::Relaxed), 0);
-        assert_eq!(state.ring.available_read(), 960);
+        assert_eq!(state.ring.available_read(), 480);
 
-        // Push second 10ms (20ms >= 12ms watermark) -> callback now primes and emits real PCM!
-        assert_eq!(state.write_pcm16(&chunk_10ms), 960);
+        // Push second 5ms (10ms >= 8ms watermark) -> callback now primes and emits real PCM!
+        assert_eq!(state.write_pcm16(&chunk_5ms), 480);
         assert!(state.render_callback_buffer(&mut out));
         assert!(out.iter().all(|&s| s == 4_000));
         assert_eq!(state.underrun_callbacks.load(Ordering::Relaxed), 0);
 
-        // Push a 120ms burst (6 x 20ms packets) -> consumer trims excess >45ms back to ~20ms
+        // Push a 120ms burst (6 x 20ms packets) -> consumer trims excess >26ms back to ~14ms
         // while keeping exact stereo L/R phase alignment!
         for _ in 0..6 {
             let burst: Vec<i16> = (0..960).flat_map(|_| [1234i16, -5678i16]).collect();
@@ -1400,5 +1623,104 @@ mod tests {
         // Disconnected stream returns -1 (fatal stream error).
         state.mark_disconnected();
         assert_eq!(state.write_opus(None, 48_000, 2), -1);
+    }
+
+    #[test]
+    fn aaudio_10ms_plc_flush_telemetry_and_direct_sink_auto_unbind() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicU64;
+        use vela_protocol::{AudioCodec, AudioFrameHeader};
+
+        let state = Arc::new(AaudioSharedState::with_preroll(2, 48_000));
+        state.set_stream_attributes(12, 0, 192);
+
+        // Encode 10ms (480 frames/ch) Opus packets using RestrictedLowDelay @ 128 kbps.
+        let mut enc =
+            rusty_opus::OpusEncoder::new(48_000, 2, rusty_opus::Application::RestrictedLowDelay)
+                .expect("opus encoder");
+        enc.bitrate_bps = 128_000;
+        let mut pcm_10ms = vec![0.0f32; 480 * 2];
+        for i in 0..480 {
+            let v = (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 0.4;
+            pcm_10ms[i * 2] = v;
+            pcm_10ms[i * 2 + 1] = v;
+        }
+        let mut pkt = vec![0u8; 400];
+        let n = enc.encode(&pcm_10ms, 480, &mut pkt).expect("encode 10ms");
+        let opus_10ms = &pkt[..n];
+
+        // 10ms Opus decode writes 960 stereo samples (480 frames * 2 ch), and subsequent PLC
+        // MUST follow `last_decoded_frames` and also generate 960 stereo samples (10ms)!
+        assert_eq!(state.write_opus(Some(opus_10ms), 48_000, 2), 960);
+        assert_eq!(state.write_opus(None, 48_000, 2), 960);
+        let snap_pre_flush = state.telemetry_snapshot();
+        assert_eq!(snap_pre_flush.performance_mode, 12);
+        assert_eq!(snap_pre_flush.sharing_mode, 0);
+        assert!(snap_pre_flush.is_exclusive);
+        assert_eq!(snap_pre_flush.frames_per_burst, 192);
+        assert_eq!(snap_pre_flush.ring_ms_x10, 200); // 20.0ms buffered
+
+        // flush() clears effective buffered count immediately, discards pre-flush audio on callback,
+        // and re-arms pre-roll on the consumer thread even if `primed` was raced back to `true`
+        // (zero spurious underruns!).
+        state.flush();
+        state.primed.store(true, Ordering::Release);
+        assert_eq!(state.effective_available_read(), 0);
+        assert_eq!(state.telemetry_snapshot().ring_ms_x10, 0);
+        let mut out = vec![77i16; 384];
+        assert!(state.render_callback_buffer(&mut out));
+        assert!(out.iter().all(|&s| s == 0));
+        assert_eq!(state.ring.available_read(), 0);
+        assert_eq!(
+            state.underrun_callbacks.load(Ordering::Relaxed),
+            0,
+            "consumer-side flush re-arm must prevent false underrun after flush"
+        );
+
+        // Direct sink routing: valid Opus packet handled in Rust and updates inbound byte counter.
+        let bound = Mutex::new(Some(state.clone()));
+        let inbound_bytes = AtomicU64::new(0);
+        let hdr_ok = AudioFrameHeader {
+            seq: 1,
+            pts_us: 10_000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+        };
+        assert!(super::route_audio_frame_to_direct_state(
+            &bound,
+            &inbound_bytes,
+            hdr_ok,
+            opus_10ms
+        ));
+        assert_eq!(
+            inbound_bytes.load(Ordering::Relaxed),
+            (AudioFrameHeader::WIRE_LEN + opus_10ms.len()) as u64
+        );
+        assert!(bound.lock().unwrap().is_some());
+
+        // Format change (-2: 24kHz mismatch) MUST auto-unbind and return false so caller forwards to Kotlin!
+        let hdr_mismatch = AudioFrameHeader {
+            sample_rate: 24_000,
+            ..hdr_ok
+        };
+        assert!(!super::route_audio_frame_to_direct_state(
+            &bound,
+            &inbound_bytes,
+            hdr_mismatch,
+            opus_10ms
+        ));
+        assert!(bound.lock().unwrap().is_none());
+
+        // Re-bind and test route disconnect (-1) auto-unbind + fallback return false!
+        *bound.lock().unwrap() = Some(state.clone());
+        state.mark_disconnected();
+        assert!(!super::route_audio_frame_to_direct_state(
+            &bound,
+            &inbound_bytes,
+            hdr_ok,
+            opus_10ms
+        ));
+        assert!(bound.lock().unwrap().is_none());
     }
 }

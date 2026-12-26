@@ -1268,6 +1268,7 @@ class SessionActivity : FragmentActivity() {
         internal const val ORIENTATION_ESCALATE_DELAY_MS = 450L
         internal const val ORIENTATION_VERIFY_DELAY_MS = 1_200L
         internal const val ACTIVE_HEARTBEAT_PING_INTERVAL_MS = ConnectionLivenessWatchdog.HEARTBEAT_INTERVAL_MS
+        internal const val CLIENT_MEDIA_TELEMETRY_INTERVAL_MS = 5_000L
         internal const val REMOTE_INPUT_UI_SYNC_MIN_INTERVAL_MS = 250L
 
         /**
@@ -1380,6 +1381,11 @@ class SessionActivity : FragmentActivity() {
     }
     private var presenter: FrameSurfacePresenter? = null
     private var audioPlayer: VelaAudioPlayer? = null
+    private val directAaudioBindLock = Any()
+    private var boundDirectAaudioClient: VelaNativeClient? = null
+    private var boundDirectAaudioHandle: Long = 0L
+    @Volatile
+    private var activityForegroundForDirectAudio: Boolean = false
     private var micCapture: VelaMicCapture? = null
     private val micCallbackFence = MicSessionCallbackFence<VelaNativeClient>()
     private val heldHardwareInput = HeldHardwareInputTracker()
@@ -1868,7 +1874,9 @@ class SessionActivity : FragmentActivity() {
             sink = { ev -> dispatchCoalescedInput(ev) },
             seqProvider = { nextPointerInputSeq() }
         )
-        audioPlayer = VelaAudioPlayer(initialMuted = !initialRemoteAudio)
+        audioPlayer = VelaAudioPlayer(initialMuted = !initialRemoteAudio).apply {
+            setDirectAaudioHandleListener { syncDirectAaudioSinkBinding() }
+        }
         clipboardBridge = VelaClipboardBridge(
             context = this,
             isEnabled = { sessionStore.current.isConnected && VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity) },
@@ -2074,6 +2082,8 @@ class SessionActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityForegroundForDirectAudio = true
+        syncDirectAaudioSinkBinding()
         applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
         updateForegroundServiceNotification()
         refreshKeepaliveHealth()
@@ -2122,6 +2132,8 @@ class SessionActivity : FragmentActivity() {
     }
 
     override fun onPause() {
+        activityForegroundForDirectAudio = false
+        unbindDirectAaudioSink()
         val activeSlot = sessionHub.activeSlot
         if (sessionStore.current.isConnected && sessionStore.current.hasFirstFrame && !isMacLocked) {
             captureActiveSurfacePreviewAsync(activeSlot?.hostId, activeSlot?.activeDisplayId.orEmpty())
@@ -2132,6 +2144,8 @@ class SessionActivity : FragmentActivity() {
     }
 
     override fun onStop() {
+        activityForegroundForDirectAudio = false
+        unbindDirectAaudioSink()
         val nowMs = SystemClock.uptimeMillis()
         cancelResumeProbeTimeout()
         backgroundResumeProbe.onEnterBackground(nowMs)
@@ -2307,6 +2321,7 @@ class SessionActivity : FragmentActivity() {
                 sessionHub.detachAllSurfaces()
             }
             presenter?.detachSurface()
+            unbindDirectAaudioSink()
             audioPlayer?.resetStream()
             switchTransitionCoordinator.bindTargetGeneration(
                 token = switchTransitionCoordinator.currentToken,
@@ -2777,10 +2792,63 @@ class SessionActivity : FragmentActivity() {
         return null
     }
 
+    private fun unbindDirectAaudioSink() {
+        val prevClient = synchronized(directAaudioBindLock) {
+            val c = boundDirectAaudioClient
+            boundDirectAaudioClient = null
+            boundDirectAaudioHandle = 0L
+            c
+        }
+        prevClient?.bindDirectAaudioSink(0L)
+    }
+
+    private fun syncDirectAaudioSinkBinding() {
+        val player = audioPlayer
+        val activeSlot = sessionHub.activeSlot
+        val activeClient = activeSlot?.nativeClient
+        val eligible = !intentionalDisconnect &&
+            !isDestroyed &&
+            !isFinishing &&
+            activityForegroundForDirectAudio &&
+            activeSlot != null &&
+            activeSlot.isConnected &&
+            activeSlot.audioEnabled &&
+            activeClient != null &&
+            player != null &&
+            !player.isMuted() &&
+            kotlin.math.abs(player.getPlaybackSpeed() - VelaAudioPlayer.DEFAULT_PLAYBACK_SPEED) <= 0.01f &&
+            !player.isLiveSpeechActive()
+        val targetHandle = if (eligible) player.currentDirectAaudioHandle() else 0L
+        if (!eligible || targetHandle <= 0L) {
+            unbindDirectAaudioSink()
+            return
+        }
+        val prevToUnbind: VelaNativeClient?
+        synchronized(directAaudioBindLock) {
+            if (boundDirectAaudioClient === activeClient && boundDirectAaudioHandle == targetHandle) {
+                return
+            }
+            prevToUnbind = if (boundDirectAaudioClient !== activeClient) boundDirectAaudioClient else null
+            boundDirectAaudioClient = activeClient
+            boundDirectAaudioHandle = targetHandle
+        }
+        prevToUnbind?.bindDirectAaudioSink(0L)
+        if (!activeClient.bindDirectAaudioSink(targetHandle)) {
+            synchronized(directAaudioBindLock) {
+                if (boundDirectAaudioClient === activeClient && boundDirectAaudioHandle == targetHandle) {
+                    boundDirectAaudioClient = null
+                    boundDirectAaudioHandle = 0L
+                }
+            }
+        }
+    }
+
     private fun syncVideoUltraLowLatencyMode() {
         val snap = sessionStore.current
         val gamepadActive = snap.virtualGamepadVisible || snap.connectedHardwareGamepads.isNotEmpty()
-        presenter?.setUltraLowLatencyMode(gamepadActive)
+        val ultraLowLatency = gamepadActive || snap.relativeMouseForced
+        presenter?.setUltraLowLatencyMode(ultraLowLatency)
+        sessionHub.activeSlot?.nativeClient?.setVideoUltraLowLatency(ultraLowLatency)
     }
 
     private fun syncHardwareGamepads(sendProtocolUpdates: Boolean) {
@@ -3019,6 +3087,7 @@ class SessionActivity : FragmentActivity() {
             }
         )
         presenter?.setUltraLowLatencyMode(false)
+        targetClient.setVideoUltraLowLatency(false)
     }
 
     private fun setVirtualGamepadVisible(enabled: Boolean) {
@@ -3398,6 +3467,7 @@ class SessionActivity : FragmentActivity() {
         flushActiveHostInputBeforeTransition()
         releaseMousePointerCapture()
         cancelFirstFrameWatchdog()
+        unbindDirectAaudioSink()
         audioPlayer?.resetStream()
         focusNoticeDismissRunnable?.let { mainHandler.removeCallbacks(it) }
         focusNoticeDismissRunnable = null
@@ -3534,6 +3604,7 @@ class SessionActivity : FragmentActivity() {
             )
         }
         audioPlayer?.setMuted(!incoming.audioEnabled)
+        syncDirectAaudioSinkBinding()
         if (!incoming.hasFirstFrame) {
             val cachedPreview = targetDisplayKey?.let { previewThumbnails[it] }
                 ?: previewThumbnails["host:${incoming.hostId}"]
@@ -3711,6 +3782,7 @@ class SessionActivity : FragmentActivity() {
             projectSlotToSessionStore(nextActive)
             reconcileLockScreenUiForSlot(nextActive)
             audioPlayer?.setMuted(!nextActive.audioEnabled)
+            syncDirectAaudioSinkBinding()
             if (nextActive.isConnected) {
                 if (VelaAppPrefs.isClipboardSyncEnabled(this)) {
                     clipboardBridge?.start()
@@ -5446,7 +5518,16 @@ class SessionActivity : FragmentActivity() {
         val (cw, ch) = currentContainerSize()
         val density = resources.displayMetrics.density
         val preset = VelaAppPrefs.loadDisplayZoomPreset(this)
-        val baseSpec = VelaDisplayProfile.computeTargetVirtualDisplay(cw, ch, density, preset)
+        val snap = sessionStore.current
+        val gamepadActive = snap.virtualGamepadVisible || snap.connectedHardwareGamepads.isNotEmpty()
+        val effectivePreset = VelaDisplayProfile.resolveEffectivePreset(
+            preset = preset,
+            containerW = cw,
+            containerH = ch,
+            density = density,
+            gameModeActive = gamepadActive
+        )
+        val baseSpec = VelaDisplayProfile.computeTargetVirtualDisplay(cw, ch, density, effectivePreset)
         return SessionOrientationGeometry.constrainVirtualDisplayForHardwareDecoder(
             spec = baseSpec,
             limits = hardwareHevcDecoderLimits
@@ -5720,6 +5801,7 @@ class SessionActivity : FragmentActivity() {
         )
         if (attachedNdk) {
             syncNdkVideoConfig()
+            syncVideoUltraLowLatencyMode()
             if (!alreadyAttachedNdk) {
                 presenter?.bindExternalSurfaceForTelemetry(surface)
                 startNdkTelemetryPolling()
@@ -5761,6 +5843,7 @@ class SessionActivity : FragmentActivity() {
         )
         if (attachedNdk) {
             syncNdkVideoConfig()
+            syncVideoUltraLowLatencyMode()
             presenter?.bindExternalSurfaceForTelemetry(surface)
             startNdkTelemetryPolling()
             mainHandler.post {
@@ -5854,11 +5937,26 @@ class SessionActivity : FragmentActivity() {
         val startedAtMs = SystemClock.uptimeMillis()
         livenessWarnShown = false
         telemetryPingJob = lifecycleScope.launch(Dispatchers.IO) {
+            var lastMediaTelemetrySentAtMs = 0L
             while (isActive && sessionStore.current.isConnected && !intentionalDisconnect) {
                 val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
                 val nowMs = SystemClock.uptimeMillis()
                 client.sendPing(nowUs)
                 val activeSlot = sessionHub.activeSlot
+                val directAudioBytes = activeSlot?.nativeClient?.takeInboundAudioBytes() ?: 0L
+                if (directAudioBytes > 0L && activeSlot != null) {
+                    activeSlot.recordInboundTraffic(activeSlot.connectGeneration, nowMs)
+                }
+                if (activeSlot != null &&
+                    activeSlot.protocolExtensionVersion >= VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V3 &&
+                    nowMs - lastMediaTelemetrySentAtMs >= CLIENT_MEDIA_TELEMETRY_INTERVAL_MS
+                ) {
+                    val mediaSnap = activeSlot.nativeClient?.getMediaTelemetrySnapshot()
+                    if (mediaSnap != null && mediaSnap.size >= VelaNativeClient.MEDIA_TELEMETRY_SNAPSHOT_LEN) {
+                        activeSlot.nativeClient?.sendClientMediaTelemetry(mediaSnap)
+                        lastMediaTelemetrySentAtMs = nowMs
+                    }
+                }
                 val isForeground = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                 val lastAliveMs = maxOf(
                     activeSlot?.lastPongAtMs ?: 0L,
@@ -9279,6 +9377,7 @@ class SessionActivity : FragmentActivity() {
                 disconnectAllActiveGamepads(sendDisconnectControl = false)
                 cancelResumeProbeTimeout()
                 backgroundResumeProbe.reset()
+                unbindDirectAaudioSink()
                 audioPlayer?.resetStream()
                 focusNoticeDismissRunnable?.let { mainHandler.removeCallbacks(it) }
                 focusNoticeDismissRunnable = null
@@ -9378,6 +9477,7 @@ class SessionActivity : FragmentActivity() {
                 disconnectAllActiveGamepads(sendDisconnectControl = false)
                 cancelResumeProbeTimeout()
                 backgroundResumeProbe.reset()
+                unbindDirectAaudioSink()
                 audioPlayer?.resetStream()
                 focusNoticeDismissRunnable?.let { mainHandler.removeCallbacks(it) }
                 focusNoticeDismissRunnable = null
@@ -9654,7 +9754,7 @@ class SessionActivity : FragmentActivity() {
                         slot.remoteScale = ackScale
                         sendCurrentClientCapabilities(slotClient)
                         slotClient.sendProtocolExtensionCapabilities(
-                            version = 2,
+                            version = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V3,
                             supportsDesktopStateV2 = true,
                             supportsDisplayGeometryV2 = true
                         )
@@ -9678,6 +9778,7 @@ class SessionActivity : FragmentActivity() {
                                 connectedLabel = ackResult.connectedLabel
                             )
                             audioPlayer?.setMuted(!slot.audioEnabled)
+                            syncDirectAaudioSinkBinding()
                             if (VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity)) {
                                 clipboardBridge?.start()
                             }
@@ -9692,6 +9793,7 @@ class SessionActivity : FragmentActivity() {
                             syncVirtualOrientationForSlotIfNeeded(hostId)
                             applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
                             syncNdkVideoConfig(colorMode = colorMode)
+                            syncVideoUltraLowLatencyMode()
                             videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
                                 if (!slot.surfaceAttached || !videoDecodeRoute.isBoundTo(surface, hostId, generation)) {
                                     attachActiveVideoSurface(surface, allowKeyframeRequest = true)
@@ -9771,6 +9873,7 @@ class SessionActivity : FragmentActivity() {
                             }
                             if (audioSupported) {
                                 audioPlayer?.setMuted(!slot.audioEnabled)
+                                syncDirectAaudioSinkBinding()
                             }
                         }
                         if (osChanged || p2pChanged) {
@@ -9827,6 +9930,7 @@ class SessionActivity : FragmentActivity() {
                         slot.protocolExtensionVersion = caps.version
                         slot.supportsDesktopStateV2 = caps.supportsDesktopStateV2
                         slot.supportsDisplayGeometryV2 = caps.supportsDisplayGeometryV2
+                        slotClient.peerExtVersion = caps.version
                         if (isActive) {
                             activeHostProtocolExtVersion = caps.version
                             activeHostSupportsDesktopStateV2 = caps.supportsDesktopStateV2
@@ -9869,7 +9973,7 @@ class SessionActivity : FragmentActivity() {
                             // Request a fresh DisplayGeometryV2 snapshot whenever active display or
                             // virtual display orientation changes so fractional DPI stays authoritative.
                             slotClient.sendProtocolExtensionCapabilities(
-                                version = 2,
+                                version = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V3,
                                 supportsDesktopStateV2 = true,
                                 supportsDisplayGeometryV2 = true
                             )
@@ -10226,7 +10330,7 @@ class SessionActivity : FragmentActivity() {
                             }
                             if (slot.supportsDisplayGeometryV2) {
                                 slotClient.sendProtocolExtensionCapabilities(
-                                    version = 2,
+                                    version = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V3,
                                     supportsDesktopStateV2 = true,
                                     supportsDisplayGeometryV2 = true
                                 )
@@ -12266,6 +12370,7 @@ class SessionActivity : FragmentActivity() {
         sessionHub.activeSlot?.audioEnabled = nextEnabled
         sessionStore.setRemoteAudioEnabled(nextEnabled)
         audioPlayer?.setMuted(!nextEnabled)
+        syncDirectAaudioSinkBinding()
         client.sendAudioControl(nextEnabled)
         showToast(if (nextEnabled) "声音已开启" else "已静音", 1400L)
     }
@@ -12668,6 +12773,9 @@ class SessionActivity : FragmentActivity() {
         clearPooledRfbBitmaps()
         clipboardBridge?.release()
         clipboardBridge = null
+        activityForegroundForDirectAudio = false
+        unbindDirectAaudioSink()
+        audioPlayer?.setDirectAaudioHandleListener(null)
         audioPlayer?.release()
         audioPlayer = null
         fileTransferRegistry.cleanupAll()

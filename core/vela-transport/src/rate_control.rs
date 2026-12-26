@@ -489,6 +489,18 @@ impl UnifiedRateController {
         &self.gcc
     }
 
+    pub fn set_gcc_pacer_queue_delay_ms(&mut self, delay_ms: u32) {
+        self.gcc.set_pacer_queue_delay_ms(delay_ms);
+    }
+
+    pub fn arm_gcc_burst_warmup(&mut self, now: Instant, rtt: Duration) {
+        self.gcc.arm_burst_warmup(now, rtt);
+    }
+
+    pub fn clear_gcc_history_on_exit(&mut self, now: Instant) {
+        self.gcc.clear_history_on_exit(now);
+    }
+
     pub fn stream(&self) -> &AbrController {
         &self.stream
     }

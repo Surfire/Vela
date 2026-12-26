@@ -1098,9 +1098,9 @@ pub(crate) mod win32 {
                 },
             );
 
-            // Balanced-fast low-latency preset (33/100 -> NVENC P2/P3 class) to sustain 4K@60-120fps
-            // under 99% GPU game loads without heavy lookahead/multi-pass stalls.
-            let v_qvs = VARIANT::from(33u32);
+            // Quality-weighted low-latency preset (58/100 -> NVENC P4 class) for crisp 3D game
+            // texture retention while staying low-latency without multi-pass/lookahead stalls.
+            let v_qvs = VARIANT::from(super::MF_ENCODER_QUALITY_VS_SPEED);
             let quality_vs_speed = codec_api
                 .SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs)
                 .is_ok();
@@ -1476,6 +1476,7 @@ pub(crate) mod win32 {
         pub(crate) enc_width: u16,
         pub(crate) enc_height: u16,
         pub(crate) fps: u32,
+        last_mean_bps: std::sync::atomic::AtomicU32,
         is_shutdown: bool,
     }
 
@@ -1682,6 +1683,9 @@ pub(crate) mod win32 {
                 enc_width,
                 enc_height,
                 fps,
+                last_mean_bps: std::sync::atomic::AtomicU32::new(
+                    super::compute_mf_vbv_caps(bitrate_bps).0,
+                ),
                 is_shutdown: false,
             })
         }
@@ -1690,13 +1694,29 @@ pub(crate) mod win32 {
             if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
                 let bps = kbps.saturating_mul(1000).clamp(500_000, 60_000_000);
                 let (mean_bps, max_bps, vbv_bytes) = super::compute_mf_vbv_caps(bps);
-                let v = VARIANT::from(mean_bps);
-                let v_max = VARIANT::from(max_bps);
-                let v_vbv = VARIANT::from(vbv_bytes);
-                unsafe {
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
+                let prev_mean = self
+                    .last_mean_bps
+                    .swap(mean_bps, std::sync::atomic::Ordering::AcqRel);
+                let order = super::mf_bitrate_update_order(prev_mean, mean_bps);
+                for key in order {
+                    let (guid, val) = match key {
+                        super::BitrateParamKey::MeanBitRate => {
+                            (&CODECAPI_AVEncCommonMeanBitRate, mean_bps)
+                        }
+                        super::BitrateParamKey::MaxBitRate => {
+                            (&CODECAPI_AVEncCommonMaxBitRate, max_bps)
+                        }
+                        super::BitrateParamKey::BufferSize => {
+                            (&CODECAPI_AVEncCommonBufferSize, vbv_bytes)
+                        }
+                    };
+                    let v = VARIANT::from(val);
+                    if let Err(err) = unsafe { codec_api.SetValue(guid, &v) } {
+                        tracing::warn!(
+                            "[vela-win-capture] MFT ICodecAPI::SetValue({key:?}={val}) failed (hr=0x{:08x}): {err}",
+                            err.code().0 as u32
+                        );
+                    }
                 }
             }
         }
@@ -2182,15 +2202,56 @@ pub fn compute_mf_gop_frames(fps: u32, is_wan: bool) -> u32 {
     }
 }
 
+/// Hardware Media Foundation `CODECAPI_AVEncCommonQualityVsSpeed` value (`58/100`, NVENC P4
+/// class): noticeably crisper 3D game texture retention while remaining low-latency without
+/// multi-pass or lookahead stalls.
+pub const MF_ENCODER_QUALITY_VS_SPEED: u32 = 58;
+
+/// Bitrate/VBV `ICodecAPI` parameters updated during in-place [`MfEncoderSession::set_bitrate_kbps`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitrateParamKey {
+    MeanBitRate,
+    MaxBitRate,
+    BufferSize,
+}
+
+/// Computes the required `ICodecAPI::SetValue` update order so hardware MFTs never reject
+/// `MeanBitRate > MaxBitRate`:
+/// - Increasing (or unchanged): raise `MaxBitRate` & `BufferSize` BEFORE `MeanBitRate`.
+/// - Decreasing: lower `MeanBitRate` BEFORE `MaxBitRate` & `BufferSize`.
+pub const fn mf_bitrate_update_order(
+    prev_mean_bps: u32,
+    next_mean_bps: u32,
+) -> [BitrateParamKey; 3] {
+    if next_mean_bps >= prev_mean_bps {
+        [
+            BitrateParamKey::MaxBitRate,
+            BitrateParamKey::BufferSize,
+            BitrateParamKey::MeanBitRate,
+        ]
+    } else {
+        [
+            BitrateParamKey::MeanBitRate,
+            BitrateParamKey::MaxBitRate,
+            BitrateParamKey::BufferSize,
+        ]
+    }
+}
+
 /// Computes bounded Media Foundation bitrate + VBV caps `(mean_bps, max_bps, vbv_buffer_bytes)`
 /// to prevent unguarded IDR/scene-change bursts from flooding LAN Wi-Fi AP rings or WAN links.
 pub fn compute_mf_vbv_caps(bitrate_bps: u32) -> (u32, u32, u32) {
     let mean_bps = bitrate_bps.clamp(500_000, 60_000_000);
-    // 1.15x peak cap (capped at 55 Mbps for <=55 Mbps targets, or mean_bps above) leaves clean
-    // headroom for 4K IDRs while preventing 80-220 Mbps Wi-Fi burst loss spikes.
-    let max_cap = mean_bps.max(55_000_000);
+    // For >= 10 Mbps targets, relax peak cap to 1.35x (capped at 75 Mbps) so rapid 3D camera pans
+    // and complex textures do not macroblock; below 10 Mbps keep a tight 1.15x peak cap to avoid
+    // bursting narrow WAN/cellular queues.
+    let (num, max_cap) = if mean_bps >= 10_000_000 {
+        (27u32, mean_bps.max(75_000_000))
+    } else {
+        (23u32, mean_bps.max(55_000_000))
+    };
     let max_bps = mean_bps
-        .saturating_mul(23)
+        .saturating_mul(num)
         .saturating_div(20)
         .clamp(mean_bps, max_cap);
     // 0.25 s VBV buffer in bytes (mean_bps / 32), bounded to [64 KiB, 2 MiB].
@@ -2220,25 +2281,70 @@ mod tests {
 
     #[test]
     fn compute_mf_vbv_caps_bounds_mean_max_and_vbv_buffer() {
+        assert_eq!(MF_ENCODER_QUALITY_VS_SPEED, 58);
+
+        // < 10 Mbps: tight 1.15x headroom
         let (mean_low, max_low, vbv_low) = compute_mf_vbv_caps(100_000);
         assert_eq!(mean_low, 500_000);
         assert_eq!(max_low, 575_000);
         assert_eq!(vbv_low, 64 * 1024);
 
+        let (mean_8m, max_8m, vbv_8m) = compute_mf_vbv_caps(8_000_000);
+        assert_eq!(mean_8m, 8_000_000);
+        assert_eq!(max_8m, 9_200_000);
+        assert_eq!(vbv_8m, 250_000);
+
+        // >= 10 Mbps: relaxed 1.35x headroom for rapid camera pans
+        let (mean_10m, max_10m, vbv_10m) = compute_mf_vbv_caps(10_000_000);
+        assert_eq!(mean_10m, 10_000_000);
+        assert_eq!(max_10m, 13_500_000);
+        assert_eq!(vbv_10m, 312_500);
+
         let (mean_mid, max_mid, vbv_mid) = compute_mf_vbv_caps(16_000_000);
         assert_eq!(mean_mid, 16_000_000);
-        assert_eq!(max_mid, 18_400_000);
+        assert_eq!(max_mid, 21_600_000);
         assert_eq!(vbv_mid, 500_000);
 
         let (mean_50m, max_50m, vbv_50m) = compute_mf_vbv_caps(50_000_000);
         assert_eq!(mean_50m, 50_000_000);
-        assert_eq!(max_50m, 55_000_000);
+        assert_eq!(max_50m, 67_500_000);
         assert_eq!(vbv_50m, 1_562_500);
 
         let (mean_high, max_high, vbv_high) = compute_mf_vbv_caps(120_000_000);
         assert_eq!(mean_high, 60_000_000);
-        assert_eq!(max_high, 60_000_000);
+        assert_eq!(max_high, 75_000_000);
         assert_eq!(vbv_high, 1_875_000);
+    }
+
+    #[test]
+    fn mf_bitrate_update_order_prevents_mean_exceeding_max() {
+        // Raising bitrate must raise MaxBitRate & BufferSize before MeanBitRate.
+        assert_eq!(
+            mf_bitrate_update_order(10_000_000, 25_000_000),
+            [
+                BitrateParamKey::MaxBitRate,
+                BitrateParamKey::BufferSize,
+                BitrateParamKey::MeanBitRate,
+            ]
+        );
+        // Unchanged bitrate also uses the safe raise-first order.
+        assert_eq!(
+            mf_bitrate_update_order(16_000_000, 16_000_000),
+            [
+                BitrateParamKey::MaxBitRate,
+                BitrateParamKey::BufferSize,
+                BitrateParamKey::MeanBitRate,
+            ]
+        );
+        // Lowering bitrate must lower MeanBitRate before MaxBitRate & BufferSize.
+        assert_eq!(
+            mf_bitrate_update_order(25_000_000, 10_000_000),
+            [
+                BitrateParamKey::MeanBitRate,
+                BitrateParamKey::MaxBitRate,
+                BitrateParamKey::BufferSize,
+            ]
+        );
     }
 
     #[test]

@@ -13,8 +13,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use tracing_subscriber::fmt::writer::MakeWriterExt as _;
 use vela_protocol::{
-    AppIconEntry, AudioFrameHeader, CursorUpdateHeader, DisplayThumbnailEntry, FastInputOp,
-    FastInputPacket, GamepadKind, GamepadState, InputEvent, StillFormat, VideoCodec, WindowInfo,
+    AppIconEntry, CursorUpdateHeader, DisplayThumbnailEntry, FastInputOp, FastInputPacket,
+    GamepadKind, GamepadState, InputEvent, StillFormat, VideoCodec, WindowInfo,
     WindowLocationEntry, WindowThumbnailEntry,
 };
 use vela_transport::{TransportError, VelaServer};
@@ -1520,11 +1520,16 @@ impl HostPlatform for LiveWindowsPlatform {
         Some(StartedVideoSession::new(control, Some(handle)))
     }
 
-    fn start_audio_stream(&self, tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {
+    fn start_audio_stream(
+        &self,
+        tx: vela_win::audio::AudioRingSender,
+        frame_10ms: Arc<std::sync::atomic::AtomicBool>,
+    ) {
         if self.config.read().map(|c| c.audio_enabled).unwrap_or(true) {
-            self.audio.start(move |hdr, payload| {
-                let _ = tx.try_send((hdr, payload));
-            });
+            self.audio
+                .start_with_cadence(false, frame_10ms, move |hdr, payload, is_10ms| {
+                    let _ = tx.push(hdr, payload, is_10ms);
+                });
         }
     }
 

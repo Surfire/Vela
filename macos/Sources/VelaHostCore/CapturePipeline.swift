@@ -40,16 +40,19 @@ public struct EncodedVideoCallback: Sendable {
     public var onVideoBorrowed: BorrowedVideoHandler? { onVideoBuffer }
     public let onStill: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void
     public let onAudio: EncodedAudioHandler?
+    public let onAudioPcm: PcmAudioHandler?
 
     public init(
         onVideo: @escaping EncodedVideoHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
-        onAudio: EncodedAudioHandler? = nil
+        onAudio: EncodedAudioHandler? = nil,
+        onAudioPcm: PcmAudioHandler? = nil
     ) {
         self.onVideo = onVideo
         self.onVideoBuffer = nil
         self.onStill = onStill
         self.onAudio = onAudio
+        self.onAudioPcm = onAudioPcm
     }
 
     /// Direct single-copy video callback receiving a borrowed Annex-B byte view held under
@@ -58,20 +61,23 @@ public struct EncodedVideoCallback: Sendable {
     public init(
         onVideoBuffer: @escaping EncodedVideoBufferHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
-        onAudio: EncodedAudioHandler? = nil
+        onAudio: EncodedAudioHandler? = nil,
+        onAudioPcm: PcmAudioHandler? = nil
     ) {
         self.onVideo = nil
         self.onVideoBuffer = onVideoBuffer
         self.onStill = onStill
         self.onAudio = onAudio
+        self.onAudioPcm = onAudioPcm
     }
 
     public init(
         onVideoBorrowed: @escaping BorrowedVideoHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
-        onAudio: EncodedAudioHandler? = nil
+        onAudio: EncodedAudioHandler? = nil,
+        onAudioPcm: PcmAudioHandler? = nil
     ) {
-        self.init(onVideoBuffer: onVideoBorrowed, onStill: onStill, onAudio: onAudio)
+        self.init(onVideoBuffer: onVideoBorrowed, onStill: onStill, onAudio: onAudio, onAudioPcm: onAudioPcm)
     }
 }
 
@@ -837,9 +843,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public init(callbacks: EncodedVideoCallback, telemetry: SessionTelemetry? = nil) {
         self.callbacks = callbacks
         self.telemetry = telemetry
-        let audioCallback = callbacks.onAudio
-        self.audioEncoder = AudioCaptureEncoder { seq, ptsUs, sampleRate, channels, codec, data in
-            audioCallback?(seq, ptsUs, sampleRate, channels, codec, data)
+        let audioPcmCallback = callbacks.onAudioPcm
+        self.audioEncoder = AudioCaptureEncoder { ptsUs, sampleRate, channels, pcmF32, numFrames in
+            audioPcmCallback?(ptsUs, sampleRate, channels, pcmF32, numFrames)
         }
         super.init()
     }

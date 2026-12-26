@@ -6,7 +6,8 @@ import kotlin.math.roundToInt
 enum class DisplayZoomPreset(val key: String, val label: String) {
     COMFORT("comfort", "舒适大字"),
     STANDARD("standard", "标准"),
-    COMPACT("compact", "精细");
+    COMPACT("compact", "精细"),
+    NATIVE("native", "原生 1:1");
 
     companion object {
         fun fromKey(key: String?): DisplayZoomPreset =
@@ -62,18 +63,44 @@ object VelaDisplayProfile {
                 DisplayZoomPreset.COMFORT -> 448
                 DisplayZoomPreset.STANDARD -> 528
                 DisplayZoomPreset.COMPACT -> 624
+                DisplayZoomPreset.NATIVE -> 640
             }
             DeviceFormFactor.FOLDABLE -> when (preset) {
                 DisplayZoomPreset.COMFORT -> 720
                 DisplayZoomPreset.STANDARD -> 840
                 DisplayZoomPreset.COMPACT -> 960
+                DisplayZoomPreset.NATIVE -> 960
             }
             DeviceFormFactor.TABLET -> when (preset) {
                 DisplayZoomPreset.COMFORT -> 680
                 DisplayZoomPreset.STANDARD -> 800
                 DisplayZoomPreset.COMPACT -> 960
+                DisplayZoomPreset.NATIVE -> 960
             }
         }
+
+    /**
+     * Resolves the effective display preset for a live session container:
+     * - Keeps [DisplayZoomPreset.STANDARD] for readable portrait desktop use on phones.
+     * - Upgrades phones to crisp 1:1 [DisplayZoomPreset.NATIVE] in game mode or when rotating
+     *   a default [DisplayZoomPreset.STANDARD] phone session to landscape.
+     */
+    fun resolveEffectivePreset(
+        preset: DisplayZoomPreset,
+        containerW: Int,
+        containerH: Int,
+        density: Float,
+        gameModeActive: Boolean = false
+    ): DisplayZoomPreset {
+        if (preset == DisplayZoomPreset.NATIVE) return DisplayZoomPreset.NATIVE
+        val safeW = if (containerW > 0) containerW else 1080
+        val safeH = if (containerH > 0) containerH else 2400
+        if (classifyFormFactor(safeW, safeH, density) == DeviceFormFactor.PHONE) {
+            if (gameModeActive) return DisplayZoomPreset.NATIVE
+            if (safeW > safeH && preset == DisplayZoomPreset.STANDARD) return DisplayZoomPreset.NATIVE
+        }
+        return preset
+    }
 
     fun computeTargetVirtualDisplay(
         containerW: Int,
@@ -90,14 +117,19 @@ object VelaDisplayProfile {
         val longContainer = maxOf(safeW, safeH).toDouble()
         val aspectRatio = longContainer / shortContainer
 
-        // On tablets, STANDARD targets exact 1:1 physical panel pixels (e.g. 2560x1600 @2x on
-        // 11" tablets) to eliminate fractional HWC downscale blur and save ~31% encode/decode load.
-        val baseShortPx = if (formFactor == DeviceFormFactor.TABLET) {
+        // NATIVE targets 2px even-aligned 1:1 physical panel pixels across all form factors (e.g.
+        // exact 2800x1260 on vivo V2547A and 2960x1848 on 13" tablets) so Windows MttVdd and macOS
+        // CGVirtualDisplay match 1:1 with zero fractional rescaling.
+        // On tablets, STANDARD also targets 16px-aligned 1:1 physical panel pixels (e.g. 2560x1600 @2x).
+        val baseShortPx = if (preset == DisplayZoomPreset.NATIVE) {
+            shortContainer.coerceIn(MIN_SHORT_PX.toDouble(), MAX_SHORT_PX.toDouble())
+        } else if (formFactor == DeviceFormFactor.TABLET) {
             val nativeShortPx = shortContainer.coerceIn(1200.0, 2160.0)
             when (preset) {
                 DisplayZoomPreset.COMFORT -> (nativeShortPx * 0.85).coerceIn(1024.0, 1800.0)
                 DisplayZoomPreset.STANDARD -> nativeShortPx
                 DisplayZoomPreset.COMPACT -> (nativeShortPx * 1.20).coerceIn(1440.0, 2240.0)
+                DisplayZoomPreset.NATIVE -> shortContainer.coerceIn(MIN_SHORT_PX.toDouble(), MAX_SHORT_PX.toDouble())
             }
         } else {
             targetShortLogicalPt(formFactor, preset) * DEFAULT_SCALE.toDouble()
@@ -119,8 +151,16 @@ object VelaDisplayProfile {
             longPx *= downScale
         }
 
-        val alignedShort = align16(shortPx, MIN_SHORT_PX, MAX_SHORT_PX)
-        val alignedLong = align16(longPx, MIN_LONG_PX, MAX_LONG_PX)
+        val alignedShort = if (preset == DisplayZoomPreset.NATIVE) {
+            alignEven(shortPx, MIN_SHORT_PX, MAX_SHORT_PX)
+        } else {
+            align16(shortPx, MIN_SHORT_PX, MAX_SHORT_PX)
+        }
+        val alignedLong = if (preset == DisplayZoomPreset.NATIVE) {
+            alignEven(longPx, MIN_LONG_PX, MAX_LONG_PX)
+        } else {
+            align16(longPx, MIN_LONG_PX, MAX_LONG_PX)
+        }
 
         val pixelWidth = if (isPortrait) alignedShort else alignedLong
         val pixelHeight = if (isPortrait) alignedLong else alignedShort
@@ -158,6 +198,11 @@ object VelaDisplayProfile {
         val aspectDelta = abs(newAspect - prevAspect) / prevAspect
 
         return widthDelta > threshold || heightDelta > threshold || aspectDelta > threshold
+    }
+
+    private fun alignEven(value: Double, min: Int, max: Int): Int {
+        val rounded = (value / 2.0).roundToInt() * 2
+        return rounded.coerceIn(min, max)
     }
 
     private fun align16(value: Double, min: Int, max: Int): Int {

@@ -252,8 +252,8 @@ bool vela_server_send_still(
     size_t payload_len
 );
 
-/// Enqueues an encoded audio frame (codec: 1=Opus, 2=PCM16) onto the active session's strictly
-/// ordered FIFO audio pump. Returns true if accepted into the bounded queue.
+/// Enqueues an encoded audio frame (codec: 1=Opus, 2=PCM16) onto the active session's depth-3
+/// drop-oldest audio pump. Returns true if accepted.
 bool vela_server_send_audio_frame(
     const VelaServerHandle *handle,
     uint32_t seq,
@@ -263,6 +263,20 @@ bool vela_server_send_audio_frame(
     uint8_t codec,
     const uint8_t *payload,
     size_t len
+);
+
+/// Submits interleaved float32 PCM samples (`num_frames * channels` floats) from the host capture
+/// callback to be encoded with pure-Rust `rusty-opus` (`RestrictedLowDelay`, `128 kbps`) and sent
+/// over the active session (`10ms` + `0x19` redundant datagram when the peer negotiated
+/// `ProtocolExtensionCapabilities.version >= 3` and `max_datagram >= 1080`, or `20ms` over `0x03`
+/// uni-stream for legacy peers).
+bool vela_server_submit_audio_pcm_f32(
+    const VelaServerHandle *handle,
+    uint64_t pts_us,
+    uint32_t sample_rate,
+    uint8_t channels,
+    const float *pcm_f32,
+    size_t num_frames
 );
 
 /// Enqueues a client-rendered cursor update (position/visibility + optional PNG bitmap) onto the

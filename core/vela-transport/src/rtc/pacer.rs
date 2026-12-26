@@ -60,7 +60,7 @@ pub const PACER_DISPOSABLE_MAX_QUEUE_DELAY: Duration = Duration::from_millis(25)
 const PACER_MAX_URGENT_SHARDS: usize = PACER_MAX_QUEUE_SHARDS / 2;
 const PACER_BURST_HORIZON_SECS: f64 = 0.0020; // 2.0ms adaptive burst horizon (absorbs 1.2-1.5ms OS timer slack)
 const PACER_MIN_BURST_BYTES: f64 = (2 * RTC_MAX_DATAGRAM_BYTES) as f64;
-const PACER_MAX_BURST_BYTES: f64 = (6 * RTC_MAX_DATAGRAM_BYTES) as f64;
+const PACER_MAX_BURST_BYTES: f64 = (16 * RTC_MAX_DATAGRAM_BYTES) as f64;
 const PACER_RETRANSMIT_MAX_BURST_BYTES: f64 = (2 * RTC_MAX_DATAGRAM_BYTES) as f64;
 const TOKEN_EPSILON: f64 = 1e-6;
 
@@ -1088,6 +1088,45 @@ mod tests {
         assert!(
             kbps >= 32_000.0,
             "35 Mbps pacer under 1.5ms OS timer slack must sustain >= 32 Mbps, got {kbps:.0} kbps"
+        );
+    }
+
+    #[test]
+    fn high_bitrate_pacer_sustains_50mbps_burst_without_breaking_weak_link_floor() {
+        let t0 = Instant::now();
+        // Weak link (2 Mbps) stays strictly pinned to 2-datagram burst (2,160 B).
+        let weak = FramePacer::new(2_000, t0);
+        assert!(
+            (weak.max_burst_bytes() - (2 * RTC_MAX_DATAGRAM_BYTES) as f64).abs() < 1e-6,
+            "2 Mbps pacer burst must remain 2 datagrams"
+        );
+
+        // 50 Mbps target (62.5 Mbps pacing) polled every 1.5ms OS timer coalescing window
+        // must sustain >= 48 Mbps instead of clipping at ~34.5 Mbps under the old 6-datagram cap.
+        let mut fast = FramePacer::new(50_000, t0);
+        assert!(
+            fast.max_burst_bytes() <= (16 * RTC_MAX_DATAGRAM_BYTES) as f64 + 1e-6,
+            "burst cap must stay <= 16 datagrams (17,280 B)"
+        );
+        for fid in 0..16u32 {
+            fast.enqueue_frame(
+                make_frame(1, fid, 120, RTC_MAX_SHARD_PAYLOAD_BYTES, fid == 0),
+                t0,
+            );
+        }
+        let mut now = t0;
+        let mut bytes_sent = 0usize;
+        let end = t0 + Duration::from_millis(120);
+        while now < end {
+            while let Some(item) = fast.poll_ready(now) {
+                bytes_sent += FramePacer::shard_wire_bytes(&item.shard);
+            }
+            now += Duration::from_micros(1_500);
+        }
+        let kbps = (bytes_sent as f64 * 8.0) / (0.120 * 1000.0);
+        assert!(
+            kbps >= 48_000.0,
+            "50 Mbps pacer under 1.5ms OS timer slack must sustain >= 48 Mbps, got {kbps:.0} kbps"
         );
     }
 }

@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import CoreMedia
 import CoreVideo
@@ -375,45 +376,117 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(decodedPcm?[1] ?? 0, -0.5, accuracy: 0.002)
 
         // 2. Real Apple AudioToolbox Opus encode -> decode round-trip (960 stereo frames = 1920 floats)
-        final class PacketCollector: @unchecked Sendable {
-            let lock = NSLock()
-            var packets: [(codec: UInt8, payload: Data)] = []
-            func append(_ codec: UInt8, _ payload: Data) {
-                lock.withLock { packets.append((codec, payload)) }
-            }
-        }
-        let collector = PacketCollector()
-        let encoder = AudioCaptureEncoder(preferOpus: true) { _, _, _, _, codec, data in
-            collector.append(codec, data)
-        }
         var sine = [Float](repeating: 0, count: AudioCaptureEncoder.framesPerPacket * 2)
         for i in 0..<AudioCaptureEncoder.framesPerPacket {
             let v = sinf(Float(i) * 2.0 * .pi * 440.0 / 48_000.0) * 0.4
             sine[i * 2] = v
             sine[i * 2 + 1] = v
         }
-        // Encode 2 consecutive 20ms packets: packet 1 trims Opus priming (~120 frames = 2.5ms),
-        // packet 2 produces full 960 stereo frames (1920 floats) with non-zero 440Hz signal energy.
-        encoder.processInterleavedFloat32(samples: sine, ptsUs: 0)
-        encoder.processInterleavedFloat32(samples: sine, ptsUs: 20_000)
-        XCTAssertEqual(collector.packets.count, 2)
-        if collector.packets.count == 2 {
-            let p1 = collector.packets[0]
+        let opusPackets = Self.encodeTestOpusPackets(chunks: [sine, sine])
+        XCTAssertEqual(opusPackets.count, 2)
+        if opusPackets.count == 2 {
             let d1 = player.decodeToInterleavedFloat32(
-                VelaDecodedAudioFrame(seq: 1, ptsUs: 0, sampleRate: 48_000, channels: 2, codec: p1.codec, payload: p1.payload)
+                VelaDecodedAudioFrame(seq: 1, ptsUs: 0, sampleRate: 48_000, channels: 2, codec: VelaAudioCodec.opus.rawValue, payload: opusPackets[0])
             )
             XCTAssertNotNil(d1)
             XCTAssertGreaterThan(d1?.count ?? 0, 0)
             XCTAssertEqual((d1?.count ?? 1) % 2, 0)
 
-            let p2 = collector.packets[1]
             let d2 = player.decodeToInterleavedFloat32(
-                VelaDecodedAudioFrame(seq: 2, ptsUs: 20_000, sampleRate: 48_000, channels: 2, codec: p2.codec, payload: p2.payload)
+                VelaDecodedAudioFrame(seq: 2, ptsUs: 20_000, sampleRate: 48_000, channels: 2, codec: VelaAudioCodec.opus.rawValue, payload: opusPackets[1])
             )
             XCTAssertEqual(d2?.count, AudioCaptureEncoder.framesPerPacket * 2)
             let peak = d2?.map { abs($0) }.max() ?? 0
             XCTAssertGreaterThan(peak, 0.1, "Decoded Opus 440Hz sine wave should preserve real signal energy")
         }
+    }
+
+    private static func encodeTestOpusPackets(chunks: [[Float]]) -> [Data] {
+        var inDesc = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var outDesc = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatOpus,
+            mFormatFlags: 0,
+            mBytesPerPacket: 0,
+            mFramesPerPacket: 960,
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 0,
+            mReserved: 0
+        )
+        var convOut: AudioConverterRef?
+        guard AudioConverterNew(&inDesc, &outDesc, &convOut) == noErr, let conv = convOut else {
+            return []
+        }
+        defer { AudioConverterDispose(conv) }
+
+        struct TestCtx {
+            var data: UnsafeMutableRawPointer
+            var byteSize: UInt32
+            var consumed: Bool
+        }
+        var results: [Data] = []
+        var outBuf = [UInt8](repeating: 0, count: 4096)
+        for chunk in chunks {
+            var ioPackets: UInt32 = 1
+            var pktDesc = AudioStreamPacketDescription()
+            let status: OSStatus = chunk.withUnsafeBytes { inRaw in
+                guard let base = inRaw.baseAddress else { return -1 }
+                var ctx = TestCtx(
+                    data: UnsafeMutableRawPointer(mutating: base),
+                    byteSize: UInt32(inRaw.count),
+                    consumed: false
+                )
+                return outBuf.withUnsafeMutableBytes { outRaw in
+                    var outABL = AudioBufferList(
+                        mNumberBuffers: 1,
+                        mBuffers: AudioBuffer(
+                            mNumberChannels: 2,
+                            mDataByteSize: UInt32(outRaw.count),
+                            mData: outRaw.baseAddress
+                        )
+                    )
+                    return AudioConverterFillComplexBuffer(
+                        conv,
+                        { _, ioNumPackets, ioData, _, userData in
+                            guard let userData else { ioNumPackets.pointee = 0; return -50 }
+                            let c = userData.assumingMemoryBound(to: TestCtx.self)
+                            if c.pointee.consumed {
+                                ioNumPackets.pointee = 0
+                                ioData.pointee.mBuffers.mData = nil
+                                ioData.pointee.mBuffers.mDataByteSize = 0
+                                return 0x5645_4C41
+                            }
+                            c.pointee.consumed = true
+                            ioNumPackets.pointee = 960
+                            ioData.pointee.mNumberBuffers = 1
+                            ioData.pointee.mBuffers.mNumberChannels = 2
+                            ioData.pointee.mBuffers.mDataByteSize = c.pointee.byteSize
+                            ioData.pointee.mBuffers.mData = c.pointee.data
+                            return noErr
+                        },
+                        &ctx,
+                        &ioPackets,
+                        &outABL,
+                        &pktDesc
+                    )
+                }
+            }
+            if (status == noErr || status == 0x5645_4C41), ioPackets > 0, pktDesc.mDataByteSize > 0 {
+                results.append(Data(outBuf[0..<Int(pktDesc.mDataByteSize)]))
+            }
+        }
+        return results
     }
 
     // MARK: - Real Hardware VideoToolbox HEVC Encode -> Decode -> Gap Recovery E2E Test
@@ -1557,21 +1630,12 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(player.debugSnapshotForTesting.queuedBufferCount, 1)
 
         // 5. resetStream() flushes queued Host A audio & resets Opus converter cleanly on host switch
-        final class OpusPacketCollector: @unchecked Sendable {
-            let lock = NSLock()
-            var packets: [(codec: UInt8, payload: Data)] = []
-        }
-        let opusCol = OpusPacketCollector()
-        let opusEnc = AudioCaptureEncoder(preferOpus: true) { _, _, _, _, codec, data in
-            opusCol.lock.withLock { opusCol.packets.append((codec, data)) }
-        }
         let tone = (0..<(AudioCaptureEncoder.framesPerPacket * 2)).map { idx in
             sinf(Float(idx / 2) * 2.0 * .pi * 440.0 / 48_000.0) * 0.3
         }
-        opusEnc.processInterleavedFloat32(samples: tone, ptsUs: 0)
-        opusEnc.processInterleavedFloat32(samples: tone, ptsUs: 20_000)
-        if let pkt = opusCol.lock.withLock({ opusCol.packets.last }) {
-            player.enqueue(VelaDecodedAudioFrame(seq: 80, ptsUs: 1_600_000, sampleRate: 48_000, channels: 2, codec: pkt.codec, payload: pkt.payload))
+        let encodedOpus = Self.encodeTestOpusPackets(chunks: [tone, tone])
+        if let pkt = encodedOpus.last {
+            player.enqueue(VelaDecodedAudioFrame(seq: 80, ptsUs: 1_600_000, sampleRate: 48_000, channels: 2, codec: VelaAudioCodec.opus.rawValue, payload: pkt))
             player.drainQueueForTesting()
         }
         let thirdBackend = registry.lock.withLock { registry.created.last }
@@ -1583,7 +1647,7 @@ final class VelaDesktopClientTests: XCTestCase {
         let afterResetSnap = player.debugSnapshotForTesting
         XCTAssertEqual(afterResetSnap.queuedBufferCount, 0)
         XCTAssertEqual(thirdBackend?.lock.withLock { thirdBackend?.flushCount }, 1)
-        if opusCol.lock.withLock({ opusCol.packets.last?.codec == VelaAudioCodec.opus.rawValue }) {
+        if !encodedOpus.isEmpty {
             XCTAssertGreaterThan(afterResetSnap.opusConverterResetCount, preResetOpusResets)
         }
 

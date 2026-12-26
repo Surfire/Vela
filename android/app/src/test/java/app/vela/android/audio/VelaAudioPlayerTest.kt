@@ -1183,8 +1183,51 @@ class VelaAudioPlayerTest {
             assertArrayEquals(pkt1, receivedOpus[0])
             assertTrue("PLC null payload must be sent to native Opus sink", receivedOpus.any { it == null })
             assertTrue("Post-PLC Opus packet must be delivered", receivedOpus.any { it != null && it.contentEquals(pkt3) })
+            assertTrue("Native Opus fast-path must run jitter buffer in 0ms pass-through mode", player.isJitterBufferPassThrough())
         } finally {
             player.release()
         }
+    }
+
+    @Test
+    fun aaudioSinkPauseAndFlushCallsNativeFlushAndNotifiesDirectHandleLifecycle() {
+        val flushedHandles = CopyOnWriteArrayList<Long>()
+        val handleEvents = CopyOnWriteArrayList<Long>()
+        val bridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long = 901L
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = count
+            override fun setMuted(handle: Long, muted: Boolean) {}
+            override fun flush(handle: Long) {
+                flushedHandles.add(handle)
+            }
+            override fun getTelemetry(handle: Long): LongArray = longArrayOf(12L, 0L, 192L, 85L, 0L, 1L)
+            override fun close(handle: Long) {}
+        }
+        val sink = AaudioPcmSink(bridge = bridge, sleepMs = {})
+        sink.setNativeHandleChangedListener { h -> handleEvents.add(h) }
+        assertTrue(sink.configure(48_000, 2))
+        assertEquals(901L, sink.currentNativeHandle())
+        assertEquals(listOf(901L), handleEvents.toList())
+        assertEquals(85L, sink.getNativeTelemetry()?.get(3))
+
+        sink.pauseAndFlush()
+        assertEquals(listOf(901L), flushedHandles.toList())
+
+        sink.release()
+        assertEquals(0L, sink.currentNativeHandle())
+        assertEquals(listOf(901L, 0L), handleEvents.toList())
+    }
+
+    @Test
+    fun audioJitterBufferPassThroughModeDeliversZeroMsDelay() {
+        val jb = AudioJitterBuffer()
+        jb.setPassThroughMode(true)
+        assertEquals(0, jb.targetDelayMs)
+        val p1 = AudioPacket(seq = 1, ptsUs = 0L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_OPUS, payload = byteArrayOf(1))
+        jb.offer(p1, nowMs = 100L)
+        // Immediate Play on first packet with zero priming wait
+        val step = jb.pollNext(nowMs = 100L)
+        assertTrue("Pass-through mode must play first packet immediately", step is AudioPlayoutStep.Play)
+        assertEquals(1, (step as AudioPlayoutStep.Play).packet.seq)
     }
 }

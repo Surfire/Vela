@@ -58,8 +58,9 @@ class TabletPortraitOrientationTest {
                 assertTrue("Landscape width must exceed height", land.pixelWidth > land.pixelHeight)
                 assertEquals("Exact transpose width", land.pixelHeight, port.pixelWidth)
                 assertEquals("Exact transpose height", land.pixelWidth, port.pixelHeight)
-                assertEquals(0, port.pixelWidth % 16)
-                assertEquals(0, port.pixelHeight % 16)
+                val align = if (preset == DisplayZoomPreset.NATIVE) 2 else 16
+                assertEquals(0, port.pixelWidth % align)
+                assertEquals(0, port.pixelHeight % align)
                 assertEquals(0, port.pixelWidth % 2)
                 assertEquals(0, port.pixelHeight % 2)
                 assertEquals(2, port.scale)

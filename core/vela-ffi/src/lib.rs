@@ -73,6 +73,11 @@ pub(crate) fn is_coalescable_fast_input(pkt: &FastInputPacket) -> bool {
     }
 }
 
+/// Maximum absolute cumulative pointer delta before emitting a reliable non-cumulative `0x05`
+/// reset frame (`f2=0, f3=0`, `POINTER_DELTA_FLAG_CUMULATIVE` cleared) and zeroing the sender
+/// accumulator. Keeps `f32` cumulative coordinates in high-precision range (`<= 32_768.0`).
+const POINTER_DELTA_CUM_RESET_LIMIT: f64 = 32_768.0;
+
 struct FastInputQueueInner {
     queue: VecDeque<FastInputPacket>,
     overflow_pointer_delta: Option<FastInputPacket>,
@@ -82,7 +87,6 @@ struct FastInputQueueInner {
     pointer_delta_cum_x: f64,
     pointer_delta_cum_y: f64,
     pointer_delta_seq: u16,
-    last_pointer_delta_seq: Option<u16>,
 }
 
 struct FastInputQueueShared {
@@ -117,7 +121,6 @@ pub(crate) fn fast_input_channel(capacity: usize) -> (FastInputSender, FastInput
             pointer_delta_cum_x: 0.0,
             pointer_delta_cum_y: 0.0,
             pointer_delta_seq: 0,
-            last_pointer_delta_seq: None,
         }),
         notify: Notify::new(),
     });
@@ -131,7 +134,7 @@ pub(crate) fn fast_input_channel(capacity: usize) -> (FastInputSender, FastInput
 
 impl FastInputSender {
     fn next_pointer_delta_seq(inner: &mut FastInputQueueInner, caller_aux: u16) -> u16 {
-        let seq = if caller_aux != 0 && inner.last_pointer_delta_seq != Some(caller_aux) {
+        if caller_aux != 0 {
             inner.pointer_delta_seq = caller_aux;
             caller_aux
         } else {
@@ -141,9 +144,7 @@ impl FastInputSender {
             }
             inner.pointer_delta_seq = next;
             next
-        };
-        inner.last_pointer_delta_seq = Some(seq);
-        seq
+        }
     }
 
     fn coalesce_pointer_delta(dst: &mut FastInputPacket, incoming: &FastInputPacket) {
@@ -172,22 +173,45 @@ impl FastInputSender {
         if pkt.op == FastInputOp::PointerDelta as u8 {
             let dx = if pkt.f0.is_finite() { pkt.f0 } else { 0.0 };
             let dy = if pkt.f1.is_finite() { pkt.f1 } else { 0.0 };
-            inner.pointer_delta_cum_x += f64::from(dx);
-            inner.pointer_delta_cum_y += f64::from(dy);
+            let next_cum_x = inner.pointer_delta_cum_x + f64::from(dx);
+            let next_cum_y = inner.pointer_delta_cum_y + f64::from(dy);
+            let reset_cum = next_cum_x.abs() > POINTER_DELTA_CUM_RESET_LIMIT
+                || next_cum_y.abs() > POINTER_DELTA_CUM_RESET_LIMIT;
             let seq = Self::next_pointer_delta_seq(&mut inner, pkt.aux);
-            pkt.flags = (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
-                | POINTER_DELTA_FLAG_CUMULATIVE
-                | (pkt.flags & !(POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE));
             pkt.aux = seq;
             pkt.f0 = dx;
             pkt.f1 = dy;
-            pkt.f2 = inner.pointer_delta_cum_x as f32;
-            pkt.f3 = inner.pointer_delta_cum_y as f32;
+            if reset_cum {
+                inner.pointer_delta_cum_x = 0.0;
+                inner.pointer_delta_cum_y = 0.0;
+                pkt.flags &= !POINTER_DELTA_FLAG_CUMULATIVE;
+                pkt.f2 = 0.0;
+                pkt.f3 = 0.0;
+            } else {
+                inner.pointer_delta_cum_x = next_cum_x;
+                inner.pointer_delta_cum_y = next_cum_y;
+                pkt.flags |= POINTER_DELTA_FLAG_CUMULATIVE;
+                pkt.f2 = next_cum_x as f32;
+                pkt.f3 = next_cum_y as f32;
+            }
 
             // If an overflow PointerDelta is still pending, coalesce directly into it so
             // PointerDelta sequence numbers stay strictly monotonic.
             if let Some(ref mut pending) = inner.overflow_pointer_delta {
-                Self::coalesce_pointer_delta(pending, &pkt);
+                if (pending.flags & POINTER_DELTA_FLAG_CUMULATIVE) == 0 && !reset_cum {
+                    // Keep an already-pending non-cumulative reset boundary intact so the host
+                    // tracker always resets reliably on `0x05` without stale cumulative totals.
+                    pending.f0 += dx;
+                    pending.f1 += dy;
+                    pending.f2 = 0.0;
+                    pending.f3 = 0.0;
+                    pending.aux = pkt.aux;
+                    pending.flags = pkt.flags & !POINTER_DELTA_FLAG_CUMULATIVE;
+                    inner.pointer_delta_cum_x = 0.0;
+                    inner.pointer_delta_cum_y = 0.0;
+                } else {
+                    Self::coalesce_pointer_delta(pending, &pkt);
+                }
                 drop(inner);
                 self.shared.notify.notify_one();
                 return true;
@@ -195,10 +219,11 @@ impl FastInputSender {
 
             if inner.queue.len() < coalescable_limit {
                 inner.queue.push_back(pkt);
-            } else if let Some(last_pd) = inner.queue.iter_mut().rev().find(|q| {
+            } else if let Some(last_pd) = inner.queue.back_mut().filter(|q| {
                 q.op == FastInputOp::PointerDelta as u8
                     && (q.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
                         == (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
+                    && (reset_cum || (q.flags & POINTER_DELTA_FLAG_CUMULATIVE) != 0)
             }) {
                 Self::coalesce_pointer_delta(last_pd, &pkt);
             } else {
@@ -248,6 +273,8 @@ impl FastInputReceiver {
     pub(crate) async fn recv(&mut self) -> Option<FastInputPacket> {
         loop {
             let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pkt) = Self::pop_locked(&mut inner) {
@@ -627,11 +654,296 @@ fn clear_failed_upload<T>(msg: &ControlMessage, pending: &Mutex<HashMap<u64, T>>
     }
 }
 
+/// Depth-3 drop-oldest outbound host audio queue replacing the legacy `mpsc(256)` FIFO so
+/// transient network stalls never accumulate 5+ seconds of stale audio backlog.
+pub(crate) const HOST_AUDIO_QUEUE_DEPTH: usize = 3;
+
+#[derive(Debug)]
+struct HostAudioQueueInner {
+    queue: VecDeque<(AudioFrameHeader, Bytes, bool)>,
+    capacity: usize,
+    sender_closed: bool,
+    receiver_closed: bool,
+    dropped_oldest: u64,
+}
+
+struct HostAudioQueueShared {
+    inner: Mutex<HostAudioQueueInner>,
+    notify: Notify,
+}
+
+#[derive(Clone)]
+pub(crate) struct HostAudioSender {
+    shared: Arc<HostAudioQueueShared>,
+}
+
+pub(crate) struct HostAudioReceiver {
+    shared: Arc<HostAudioQueueShared>,
+}
+
+pub(crate) fn host_audio_channel(capacity: usize) -> (HostAudioSender, HostAudioReceiver) {
+    let cap = capacity.max(1);
+    let shared = Arc::new(HostAudioQueueShared {
+        inner: Mutex::new(HostAudioQueueInner {
+            queue: VecDeque::with_capacity(cap),
+            capacity: cap,
+            sender_closed: false,
+            receiver_closed: false,
+            dropped_oldest: 0,
+        }),
+        notify: Notify::new(),
+    });
+    (
+        HostAudioSender {
+            shared: shared.clone(),
+        },
+        HostAudioReceiver { shared },
+    )
+}
+
+impl HostAudioSender {
+    pub(crate) fn push_latest(
+        &self,
+        header: AudioFrameHeader,
+        payload: Bytes,
+        frame_10ms: bool,
+    ) -> bool {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.receiver_closed {
+            return false;
+        }
+        while inner.queue.len() >= inner.capacity {
+            inner.queue.pop_front();
+            inner.dropped_oldest = inner.dropped_oldest.saturating_add(1);
+        }
+        inner.queue.push_back((header, payload, frame_10ms));
+        drop(inner);
+        self.shared.notify.notify_one();
+        true
+    }
+
+    pub(crate) fn close_sender(&self) {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sender_closed = true;
+        drop(inner);
+        self.shared.notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dropped_oldest(&self) -> u64 {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_oldest
+    }
+}
+
+impl HostAudioReceiver {
+    pub(crate) async fn recv(&mut self) -> Option<(AudioFrameHeader, Bytes, bool)> {
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(item) = inner.queue.pop_front() {
+                    return Some(item);
+                }
+                if inner.sender_closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for HostAudioReceiver {
+    fn drop(&mut self) {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.receiver_closed = true;
+        inner.queue.clear();
+    }
+}
+
+/// Pure-Rust host Opus encoder (`rusty-opus`, `RestrictedLowDelay`, `128 kbps`) buffering
+/// arbitrary-length interleaved float32 capture callbacks (e.g., macOS `ScreenCaptureKit`) into
+/// exact 10ms frames (for `ext_v3` `0x19` redundant datagram peers) or 20ms frames (for legacy
+/// `0x03` stream peers).
+const HOST_OPUS_BITRATE_BPS: i32 = 128_000;
+
+struct HostOpusPcmEncoder {
+    encoder: Option<rusty_opus::OpusEncoder>,
+    sample_rate: u32,
+    channels: u8,
+    pcm_fifo: VecDeque<f32>,
+    frame_scratch: Vec<f32>,
+    out_scratch: Vec<u8>,
+    next_seq: u32,
+}
+
+impl Default for HostOpusPcmEncoder {
+    fn default() -> Self {
+        Self {
+            encoder: None,
+            sample_rate: 0,
+            channels: 0,
+            pcm_fifo: VecDeque::with_capacity(4_096),
+            frame_scratch: Vec::with_capacity(2_048),
+            out_scratch: vec![0u8; 1_024],
+            next_seq: 1,
+        }
+    }
+}
+
+impl HostOpusPcmEncoder {
+    fn ensure_encoder(&mut self, sample_rate: u32, channels: u8) -> bool {
+        if !matches!(sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000)
+            || !(1..=2).contains(&channels)
+        {
+            return false;
+        }
+        if self.encoder.is_some() && self.sample_rate == sample_rate && self.channels == channels {
+            return true;
+        }
+        let Ok(mut enc) = rusty_opus::OpusEncoder::new(
+            sample_rate as i32,
+            usize::from(channels),
+            rusty_opus::Application::RestrictedLowDelay,
+        ) else {
+            return false;
+        };
+        enc.bitrate_bps = HOST_OPUS_BITRATE_BPS;
+        enc.complexity = 5;
+        enc.use_cbr = false;
+        enc.use_dtx = true;
+        enc.lsb_depth = 16;
+        enc.max_bandwidth = rusty_opus::Bandwidth::Fullband;
+        self.encoder = Some(enc);
+        self.sample_rate = sample_rate;
+        self.channels = channels;
+        self.pcm_fifo.clear();
+        true
+    }
+
+    fn submit_pcm_f32(
+        &mut self,
+        pts_us: u64,
+        sample_rate: u32,
+        channels: u8,
+        pcm_f32: &[f32],
+        frame_10ms: bool,
+        audio_tx: &HostAudioSender,
+    ) -> bool {
+        if pcm_f32.is_empty() || !self.ensure_encoder(sample_rate, channels) {
+            return false;
+        }
+        let ch = usize::from(channels);
+        let frame_samples_per_ch = if frame_10ms {
+            (sample_rate as usize) / 100
+        } else {
+            (sample_rate as usize) / 50
+        };
+        let packet_samples = frame_samples_per_ch * ch;
+        if packet_samples == 0 {
+            return false;
+        }
+        let frame_duration_us = if frame_10ms { 10_000u64 } else { 20_000u64 };
+
+        // Cap buffered backlog strictly to 3 packets so capture stalls never build unbounded FIFO lag.
+        let prior_frames = self.pcm_fifo.len() / ch;
+        let max_fifo_samples = packet_samples * HOST_AUDIO_QUEUE_DEPTH;
+        for &s in pcm_f32 {
+            let clean = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            self.pcm_fifo.push_back(clean);
+        }
+        let mut dropped_samples = 0usize;
+        while self.pcm_fifo.len() > max_fifo_samples {
+            let drop_n = (self.pcm_fifo.len() - max_fifo_samples) / ch * ch;
+            let drop_n = drop_n.max(ch);
+            for _ in 0..drop_n {
+                self.pcm_fifo.pop_front();
+            }
+            dropped_samples = dropped_samples.saturating_add(drop_n);
+        }
+        let dropped_frames = dropped_samples / ch;
+        let base_pts_us = if prior_frames >= dropped_frames {
+            let offset_us = ((prior_frames - dropped_frames) as u64).saturating_mul(1_000_000)
+                / u64::from(sample_rate);
+            pts_us.saturating_sub(offset_us)
+        } else {
+            let offset_us = ((dropped_frames - prior_frames) as u64).saturating_mul(1_000_000)
+                / u64::from(sample_rate);
+            pts_us.saturating_add(offset_us)
+        };
+        // Bound 10ms Opus packets strictly <= 530 B so `20 + curr + prev <= 1080 B` always keeps
+        // 1-packet redundancy intact in `0x19` datagrams; give 20ms `0x03` frames full 1024 B VBR headroom.
+        let out_cap = if frame_10ms {
+            vela_protocol::AudioFrameDatagram::MAX_COMBINED_PAYLOAD_BYTES / 2
+        } else {
+            self.out_scratch.len()
+        };
+
+        let Some(enc) = self.encoder.as_mut() else {
+            return false;
+        };
+        let mut emitted_idx: u64 = 0;
+        let mut ok = true;
+        while self.pcm_fifo.len() >= packet_samples {
+            self.frame_scratch.clear();
+            self.frame_scratch.reserve(packet_samples);
+            for _ in 0..packet_samples {
+                if let Some(s) = self.pcm_fifo.pop_front() {
+                    self.frame_scratch.push(s);
+                }
+            }
+            match enc.encode(
+                &self.frame_scratch,
+                frame_samples_per_ch,
+                &mut self.out_scratch[..out_cap],
+            ) {
+                Ok(n) if n > 0 => {
+                    let seq = self.next_seq;
+                    self.next_seq = self.next_seq.wrapping_add(1).max(1);
+                    let hdr = AudioFrameHeader {
+                        seq,
+                        pts_us: base_pts_us
+                            .saturating_add(emitted_idx.saturating_mul(frame_duration_us)),
+                        sample_rate,
+                        channels,
+                        codec: AudioCodec::Opus,
+                    };
+                    if !audio_tx.push_latest(
+                        hdr,
+                        Bytes::copy_from_slice(&self.out_scratch[..n]),
+                        frame_10ms,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                    emitted_idx += 1;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ok
+    }
+}
+
 #[derive(Clone)]
 struct ActiveSessionSlot {
     session: Arc<VelaSession>,
     control_tx: mpsc::Sender<ControlMessage>,
-    audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
+    audio_tx: HostAudioSender,
+    opus_encoder: Arc<Mutex<HostOpusPcmEncoder>>,
     video_tx: mpsc::Sender<(VideoFrameHeader, Bytes)>,
     still_tx: mpsc::Sender<(StillFrameHeader, Bytes)>,
     cursor_tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>,
@@ -1159,7 +1471,8 @@ pub unsafe extern "C" fn vela_server_start_ex(
 
                     // Bounded ordered FIFO per-session sender pumps (zero per-message `rt.spawn`).
                     let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(256);
-                    let (audio_tx, mut audio_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(256);
+                    let (audio_tx, mut audio_rx) = host_audio_channel(HOST_AUDIO_QUEUE_DEPTH);
+                    let opus_encoder = Arc::new(Mutex::new(HostOpusPcmEncoder::default()));
                     let (video_tx, video_rx) = mpsc::channel::<(VideoFrameHeader, Bytes)>(64);
                     let (still_tx, mut still_rx) = mpsc::channel::<(StillFrameHeader, Bytes)>(4);
                     let (cursor_tx, mut cursor_rx) =
@@ -1196,12 +1509,14 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     {
                         let mut guard = sess_slot.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(prev) = guard.take() {
+                            prev.audio_tx.close_sender();
                             prev.session.close();
                         }
                         *guard = Some(ActiveSessionSlot {
                             session: session.clone(),
                             control_tx,
-                            audio_tx,
+                            audio_tx: audio_tx.clone(),
+                            opus_encoder,
                             video_tx,
                             still_tx,
                             cursor_tx,
@@ -1224,11 +1539,14 @@ pub unsafe extern "C" fn vela_server_start_ex(
                         }
                     });
 
-                    // Strictly ordered FIFO audio sender pump
+                    // Depth-3 drop-oldest audio sender pump (upgrades to 0x19 datagram on ext_v3)
                     let audio_sess = session.clone();
                     let audio_handle = tokio::spawn(async move {
-                        while let Some((hdr, data)) = audio_rx.recv().await {
-                            if audio_sess.send_audio_frame(hdr, data).await.is_err()
+                        while let Some((hdr, data, frame_10ms)) = audio_rx.recv().await {
+                            if audio_sess
+                                .send_audio_frame_with_cadence(hdr, data, frame_10ms)
+                                .await
+                                .is_err()
                                 && audio_sess.is_closed()
                             {
                                 break;
@@ -2353,7 +2671,66 @@ pub unsafe extern "C" fn vela_server_send_audio_frame(
             channels,
             codec,
         };
-        audio_tx.try_send((header, data)).is_ok()
+        audio_tx.push_latest(header, data, false)
+    })
+}
+
+/// Submits interleaved float32 PCM audio (`num_frames * channels` floats) from the host capture
+/// callback for pure-Rust `rusty-opus` (`RestrictedLowDelay`, `128 kbps`) encoding and delivery:
+/// - `ext_v3` peers (`peer_ext_version >= 3 && max_datagram >= 1080`): 10ms frames over `0x19`
+///   redundant audio datagrams.
+/// - Legacy peers (`v0.8.6` `version = 2` or older): 20ms frames over `0x03` uni-streams.
+///
+/// # Safety
+/// `handle` must be null or a live server handle; `pcm_f32` must be readable for
+/// `num_frames * channels` `f32` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_submit_audio_pcm_f32(
+    handle: *const VelaServerHandle,
+    pts_us: u64,
+    sample_rate: u32,
+    channels: u8,
+    pcm_f32: *const f32,
+    num_frames: usize,
+) -> bool {
+    ffi_guard(false, || {
+        if pcm_f32.is_null()
+            || num_frames == 0
+            || !(1..=2).contains(&channels)
+            || !matches!(sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000)
+        {
+            return false;
+        }
+        let Some(total_samples) = num_frames.checked_mul(usize::from(channels)) else {
+            return false;
+        };
+        // Sanity cap: <= 200ms per callback submission.
+        let max_samples = ((sample_rate as usize) / 5).saturating_mul(usize::from(channels));
+        if total_samples > max_samples {
+            return false;
+        }
+        let Some(h) = lookup_server_handle(handle) else {
+            return false;
+        };
+        let Some((session, audio_tx, opus_encoder)) = h
+            .active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| {
+                (
+                    s.session.clone(),
+                    s.audio_tx.clone(),
+                    s.opus_encoder.clone(),
+                )
+            })
+        else {
+            return false;
+        };
+        let pcm = unsafe { slice::from_raw_parts(pcm_f32, total_samples) };
+        let frame_10ms = session.can_send_audio_datagram();
+        let mut enc = opus_encoder.lock().unwrap_or_else(|e| e.into_inner());
+        enc.submit_pcm_f32(pts_us, sample_rate, channels, pcm, frame_10ms, &audio_tx)
     })
 }
 
@@ -4703,9 +5080,10 @@ mod tests {
                 assert_eq!(msg, ControlMessage::Ping { ts_us: expected });
             }
 
-            // Fire 10 audio frames rapidly; bounded FIFO pump opens QUIC streams in strict call order
+            // Fire HOST_AUDIO_QUEUE_DEPTH (3) audio frames rapidly; depth-3 drop-oldest audio pump
+            // preserves all 3 in-budget frames in order without dropping or blocking.
             let audio_payload = b"OPUS20MS";
-            for seq in 1..=10u32 {
+            for seq in 1..=(HOST_AUDIO_QUEUE_DEPTH as u32) {
                 assert!(unsafe {
                     vela_server_send_audio_frame(
                         handle,
@@ -4720,7 +5098,7 @@ mod tests {
                 });
             }
             let mut got_seqs = Vec::new();
-            for _ in 0..10 {
+            for _ in 0..HOST_AUDIO_QUEUE_DEPTH {
                 match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
                     .await
                     .unwrap()
@@ -4731,7 +5109,47 @@ mod tests {
                 }
             }
             got_seqs.sort_unstable();
-            assert_eq!(got_seqs, (1..=10).collect::<Vec<u32>>());
+            assert_eq!(
+                got_seqs,
+                (1..=(HOST_AUDIO_QUEUE_DEPTH as u32)).collect::<Vec<u32>>()
+            );
+
+            // Flooding 10 rapid audio frames into the depth-3 drop-oldest ring must never block and
+            // must always deliver the freshest tail frame (seq 20).
+            for seq in 11..=20u32 {
+                assert!(unsafe {
+                    vela_server_send_audio_frame(
+                        handle,
+                        seq,
+                        seq as u64 * 20_000,
+                        48_000,
+                        2,
+                        AudioCodec::Opus as u8,
+                        audio_payload.as_ptr(),
+                        audio_payload.len(),
+                    )
+                });
+            }
+            let mut saw_latest = false;
+            for _ in 0..10 {
+                match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    ReceivedMedia::Audio { header, .. } => {
+                        if header.seq == 20 {
+                            saw_latest = true;
+                            break;
+                        }
+                    }
+                    other => panic!("expected audio, got {other:?}"),
+                }
+            }
+            assert!(
+                saw_latest,
+                "depth-3 drop-oldest audio pump must deliver freshest tail packet seq=20"
+            );
 
             client.close();
         });
@@ -7037,6 +7455,212 @@ mod tests {
     }
 
     #[test]
+    fn fast_input_pointer_delta_resets_above_32768_and_preserves_caller_aux() {
+        let (tx, mut rx) = fast_input_channel(64);
+        let make = |dx: f32, dy: f32, aux: u16, raw: bool| FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: if raw {
+                POINTER_DELTA_FLAG_RAW_RELATIVE
+            } else {
+                0
+            },
+            aux,
+            f0: dx,
+            f1: dy,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+
+        // 1. Caller-supplied non-zero aux is preserved (even across non-sequential jumps).
+        assert!(enqueue_fast_input(&tx, make(20_000.0, -500.0, 42, true)));
+        // 2. aux == 0 falls back to internal wrapping non-zero counter continuing from 42 -> 43.
+        assert!(enqueue_fast_input(&tx, make(12_000.0, 200.0, 0, true)));
+        // 3. Crossing > 32_768.0 emits a non-cumulative reset frame (0x02 cleared, f2=0, f3=0)
+        //    while still preserving caller's non-zero aux and RAW_RELATIVE flag.
+        assert!(enqueue_fast_input(&tx, make(1_000.0, 50.0, 100, true)));
+        // 4. Subsequent frame starts a fresh cumulative baseline from 0.0.
+        assert!(enqueue_fast_input(&tx, make(12.5, -7.25, 101, true)));
+        // 5. Negative Y crossing < -32_768.0 also triggers a non-cumulative reset.
+        assert!(enqueue_fast_input(&tx, make(0.0, -33_000.0, 102, false)));
+        // 6. Frame after Y reset restarts cumulative baseline cleanly at (3.5, 4.5).
+        assert!(enqueue_fast_input(&tx, make(3.5, 4.5, 103, false)));
+
+        let p1 = rx.try_recv().unwrap();
+        assert_eq!(
+            p1.flags,
+            POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE
+        );
+        assert_eq!(p1.aux, 42);
+        assert_eq!((p1.f2, p1.f3), (20_000.0, -500.0));
+
+        let p2 = rx.try_recv().unwrap();
+        assert_eq!(
+            p2.flags,
+            POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE
+        );
+        assert_eq!(p2.aux, 43);
+        assert_eq!((p2.f2, p2.f3), (32_000.0, -300.0));
+
+        let p3 = rx.try_recv().unwrap();
+        assert_eq!(
+            p3.flags, POINTER_DELTA_FLAG_RAW_RELATIVE,
+            "> 32_768.0 reset MUST clear POINTER_DELTA_FLAG_CUMULATIVE so transport uses reliable 0x05"
+        );
+        assert_eq!(p3.aux, 100);
+        assert_eq!((p3.f0, p3.f1), (1_000.0, 50.0));
+        assert_eq!((p3.f2, p3.f3), (0.0, 0.0));
+
+        let p4 = rx.try_recv().unwrap();
+        assert_eq!(
+            p4.flags,
+            POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE
+        );
+        assert_eq!(p4.aux, 101);
+        assert_eq!((p4.f2, p4.f3), (12.5, -7.25));
+
+        let p5 = rx.try_recv().unwrap();
+        assert_eq!(p5.flags, 0);
+        assert_eq!(p5.aux, 102);
+        assert_eq!((p5.f0, p5.f1), (0.0, -33_000.0));
+        assert_eq!((p5.f2, p5.f3), (0.0, 0.0));
+
+        let p6 = rx.try_recv().unwrap();
+        assert_eq!(p6.flags, POINTER_DELTA_FLAG_CUMULATIVE);
+        assert_eq!(p6.aux, 103);
+        assert_eq!((p6.f2, p6.f3), (3.5, 4.5));
+
+        // Feed all 6 packets through host PointerDeltaCumTracker: zero jumps, exact total.
+        let mut tracker = vela_protocol::PointerDeltaCumTracker::new();
+        assert_eq!(tracker.resolve(&p1), Some((20_000.0, -500.0)));
+        assert_eq!(tracker.resolve(&p2), Some((12_000.0, 200.0)));
+        assert_eq!(tracker.resolve(&p3), Some((1_000.0, 50.0)));
+        assert_eq!(tracker.last_seq(), None);
+        assert_eq!(tracker.resolve(&p4), Some((12.5, -7.25)));
+        assert_eq!(tracker.resolve(&p5), Some((0.0, -33_000.0)));
+        assert_eq!(tracker.last_seq(), None);
+        assert_eq!(tracker.resolve(&p6), Some((3.5, 4.5)));
+    }
+
+    #[test]
+    fn fast_input_pointer_delta_overflow_never_coalesces_past_reset_or_button() {
+        // Minimum capacity = FAST_INPUT_RELIABLE_RESERVE + 1, so use + 4 => coalescable_limit = 4.
+        let cap = FAST_INPUT_RELIABLE_RESERVE + 4;
+        let (tx, mut rx) = fast_input_channel(cap);
+        let make_pd = |dx: f32, dy: f32, aux: u16| FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: POINTER_DELTA_FLAG_RAW_RELATIVE,
+            aux,
+            f0: dx,
+            f1: dy,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+
+        // Fill coalescable_limit (= 4) slots so the queue ends with [..., cum(32_000), reset(0x05)].
+        assert!(enqueue_fast_input(&tx, make_pd(10_000.0, 0.0, 1)));
+        assert!(enqueue_fast_input(&tx, make_pd(10_000.0, 0.0, 2)));
+        assert!(enqueue_fast_input(&tx, make_pd(12_000.0, 0.0, 3)));
+        // 4th packet crosses > 32_768.0 -> non-cumulative reset frame at tail of queue.
+        assert!(enqueue_fast_input(&tx, make_pd(1_000.0, 0.0, 4)));
+        // Queue is now at coalescable_limit (4). Next post-reset cumulative delta MUST go into
+        // overflow_pointer_delta rather than skipping backwards past the reset frame to mutate #3!
+        assert!(enqueue_fast_input(&tx, make_pd(10.0, -5.0, 5)));
+        // A second post-reset cumulative delta coalesces into overflow_pointer_delta cleanly.
+        assert!(enqueue_fast_input(&tx, make_pd(2.5, 1.5, 6)));
+
+        let mut drained = Vec::new();
+        while let Some(p) = rx.try_recv() {
+            drained.push(p);
+        }
+        assert_eq!(drained.len(), 5);
+        assert_eq!(drained[2].aux, 3);
+        assert_eq!(
+            drained[2].f2, 32_000.0,
+            "pre-reset PointerDelta must never be overwritten by post-reset delta"
+        );
+        assert_eq!(drained[3].aux, 4);
+        assert_eq!(
+            drained[3].flags, POINTER_DELTA_FLAG_RAW_RELATIVE,
+            "reset frame must stay non-cumulative ahead of post-reset deltas"
+        );
+        assert_eq!(drained[4].aux, 6);
+        assert_eq!(
+            drained[4].flags,
+            POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE
+        );
+        assert_eq!((drained[4].f0, drained[4].f1), (12.5, -3.5));
+        assert_eq!((drained[4].f2, drained[4].f3), (12.5, -3.5));
+
+        let mut tracker = vela_protocol::PointerDeltaCumTracker::new();
+        let mut total_x = 0.0f64;
+        let mut total_y = 0.0f64;
+        for p in &drained {
+            let (dx, dy) = tracker.resolve(p).expect("every packet resolves cleanly");
+            total_x += f64::from(dx);
+            total_y += f64::from(dy);
+        }
+        assert!((total_x - 33_012.5).abs() < 1e-3);
+        assert!((total_y - (-3.5)).abs() < 1e-3);
+
+        // Also verify PointerDelta at saturation never coalesces backwards past a queued PointerButton.
+        let (tx2, mut rx2) = fast_input_channel(FAST_INPUT_RELIABLE_RESERVE + 2);
+        let btn = FastInputPacket::pointer_button(
+            0.5,
+            0.5,
+            vela_protocol::MouseButton::Left,
+            true,
+            false,
+        );
+        assert!(enqueue_fast_input(&tx2, make_pd(4.0, 0.0, 10)));
+        assert!(enqueue_fast_input(&tx2, btn));
+        // Queue is at coalescable_limit (2) with tail = PointerButton; delta must stay AFTER btn.
+        assert!(enqueue_fast_input(&tx2, make_pd(6.0, 0.0, 11)));
+        let p0 = rx2.try_recv().unwrap();
+        let p1 = rx2.try_recv().unwrap();
+        let p2 = rx2.try_recv().unwrap();
+        assert_eq!(p0.aux, 10);
+        assert_eq!(p0.f0, 4.0);
+        assert_eq!(p1, btn);
+        assert_eq!(p2.aux, 11);
+        assert_eq!(p2.f0, 6.0);
+    }
+
+    #[test]
+    fn host_audio_and_fast_input_receiver_wake_on_sender_close() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (audio_tx, mut audio_rx) = host_audio_channel(4);
+            let audio_task = tokio::spawn(async move { audio_rx.recv().await });
+            tokio::task::yield_now().await;
+            audio_tx.close_sender();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), audio_task)
+                    .await
+                    .expect("HostAudioReceiver::recv must not miss close_sender wakeup")
+                    .unwrap()
+                    .is_none()
+            );
+
+            let (input_tx, mut input_rx) = fast_input_channel(16);
+            let input_task = tokio::spawn(async move { input_rx.recv().await });
+            tokio::task::yield_now().await;
+            drop(input_tx);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), input_task)
+                    .await
+                    .expect("FastInputReceiver::recv must not miss Drop wakeup")
+                    .unwrap()
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
     fn parse_usb_transport_priority_maps_known_and_unknown_codes() {
         assert_eq!(
             parse_usb_transport_priority(0),
@@ -7894,7 +8518,7 @@ mod tests {
             let srv_sess = Arc::new(accept_task.await.unwrap());
 
             let (control_tx, _control_rx) = mpsc::channel(4);
-            let (audio_tx, _audio_rx) = mpsc::channel(4);
+            let (audio_tx, _audio_rx) = host_audio_channel(HOST_AUDIO_QUEUE_DEPTH);
             let (video_tx, video_rx) = mpsc::channel(4);
             let (still_tx, _still_rx) = mpsc::channel(4);
             let (cursor_tx, _cursor_rx) = mpsc::channel(4);
@@ -7903,6 +8527,7 @@ mod tests {
                 session: srv_sess.clone(),
                 control_tx,
                 audio_tx,
+                opus_encoder: Arc::new(Mutex::new(HostOpusPcmEncoder::default())),
                 video_tx: video_tx.clone(),
                 still_tx,
                 cursor_tx,
@@ -9078,5 +9703,188 @@ mod tests {
         assert!(!unsafe { vela_client_send_file(cli_handle, 701, cli_src_c.as_ptr()) });
         unsafe { vela_server_stop(srv_handle) };
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_audio_queue_depth_3_drops_oldest_stale_packets() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = host_audio_channel(HOST_AUDIO_QUEUE_DEPTH);
+            for seq in 1..=10u32 {
+                let hdr = AudioFrameHeader {
+                    seq,
+                    pts_us: u64::from(seq) * 10_000,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    codec: AudioCodec::Opus,
+                };
+                assert!(tx.push_latest(hdr, Bytes::from(vec![seq as u8; 4]), true));
+            }
+            assert_eq!(tx.dropped_oldest(), 7);
+            tx.close_sender();
+            let mut got = Vec::new();
+            while let Some((h, payload, is_10ms)) = rx.recv().await {
+                assert!(is_10ms);
+                assert_eq!(payload[0], h.seq as u8);
+                got.push(h.seq);
+            }
+            assert_eq!(got, vec![8, 9, 10]);
+        });
+    }
+
+    #[test]
+    fn ffi_submit_audio_pcm_f32_encodes_20ms_for_legacy_v2_and_10ms_0x19_for_v3() {
+        let connected = Box::new(AtomicBool::new(false));
+        let connected_ptr = &*connected as *const AtomicBool as *mut c_void;
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(test_cb),
+                connected_ptr,
+            )
+        };
+        assert!(!handle.is_null());
+        let port = unsafe { vela_server_port(handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // Reject invalid inputs cleanly.
+        let dummy = [0.0f32; 4];
+        assert!(!unsafe {
+            vela_server_submit_audio_pcm_f32(std::ptr::null(), 0, 48_000, 2, dummy.as_ptr(), 2)
+        });
+        assert!(!unsafe {
+            vela_server_submit_audio_pcm_f32(handle, 0, 44_100, 2, dummy.as_ptr(), 2)
+        });
+        assert!(!unsafe {
+            vela_server_submit_audio_pcm_f32(handle, 0, 48_000, 3, dummy.as_ptr(), 2)
+        });
+
+        let client_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        client_rt.block_on(async {
+            let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .expect("connect client");
+            // 1. Legacy v0.8.6 peer (ext_version = 2) -> must encode 20ms (960 frames) over 0x03.
+            client
+                .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                    version: 2,
+                    supports_desktop_state_v2: true,
+                    supports_display_geometry_v2: true,
+                })
+                .await
+                .unwrap();
+            for _ in 0..50 {
+                if connected.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(connected.load(Ordering::SeqCst));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // Submit 20ms stereo sine in two 480-frame callbacks (tests cross-chunk accumulation).
+            let mut sine_960 = vec![0.0f32; 960 * 2];
+            for i in 0..960 {
+                let v = (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 0.4;
+                sine_960[i * 2] = v;
+                sine_960[i * 2 + 1] = v;
+            }
+            assert!(unsafe {
+                vela_server_submit_audio_pcm_f32(handle, 1_000, 48_000, 2, sine_960.as_ptr(), 480)
+            });
+            assert!(unsafe {
+                vela_server_submit_audio_pcm_f32(
+                    handle,
+                    11_000,
+                    48_000,
+                    2,
+                    sine_960[960..].as_ptr(),
+                    480,
+                )
+            });
+
+            let mut dec = rusty_opus::OpusDecoder::new(48_000, 2).unwrap();
+            let mut pcm_out = vec![0.0f32; 1920 * 2];
+            match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ReceivedMedia::Audio { header, payload } => {
+                    assert_eq!(header.codec, AudioCodec::Opus);
+                    assert_eq!(header.sample_rate, 48_000);
+                    assert_eq!(header.channels, 2);
+                    assert_eq!(
+                        header.pts_us, 1_000,
+                        "cross-chunk 20ms packet must preserve start PTS of first buffered 10ms chunk"
+                    );
+                    let frames = dec.decode(&payload, 1920, &mut pcm_out).unwrap();
+                    assert_eq!(
+                        frames, 960,
+                        "legacy v2 peer must receive 20ms (960-frame) Opus"
+                    );
+                }
+                other => panic!("expected Audio, got {other:?}"),
+            }
+
+            // 2. Upgrade peer to ext_v3 -> must switch to 10ms (480-frame) Opus over 0x19 datagram!
+            client
+                .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                    version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                    supports_desktop_state_v2: true,
+                    supports_display_geometry_v2: true,
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            // Submit a 512-frame ScreenCaptureKit-style chunk -> emits one 480-frame (10ms) packet!
+            let mut sine_512 = vec![0.0f32; 512 * 2];
+            for i in 0..512 {
+                let v = (2.0 * std::f32::consts::PI * 880.0 * (i as f32) / 48_000.0).sin() * 0.4;
+                sine_512[i * 2] = v;
+                sine_512[i * 2 + 1] = v;
+            }
+            assert!(unsafe {
+                vela_server_submit_audio_pcm_f32(handle, 50_000, 48_000, 2, sine_512.as_ptr(), 512)
+            });
+            match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ReceivedMedia::Audio { header, payload } => {
+                    assert_eq!(header.codec, AudioCodec::Opus);
+                    assert!(
+                        payload.len()
+                            <= vela_protocol::AudioFrameDatagram::MAX_COMBINED_PAYLOAD_BYTES / 2,
+                        "10ms Opus packet must stay <= 530 B so 0x19 curr+prev always fits <= 1080 B"
+                    );
+                    let frames = dec.decode(&payload, 1920, &mut pcm_out).unwrap();
+                    assert_eq!(
+                        frames, 480,
+                        "ext_v3 peer must receive 10ms (480-frame) Opus"
+                    );
+                }
+                other => panic!("expected Audio, got {other:?}"),
+            }
+        });
+
+        unsafe { vela_server_stop(handle) };
     }
 }

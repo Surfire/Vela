@@ -182,6 +182,14 @@ public enum VelaFastInputOp: UInt8, Sendable, Equatable {
     case scroll = 3
     case stylus = 4
     case gamepadState = 5
+    case pointerButton = 6
+    case key = 7
+}
+
+/// Bitfield flags for `FastInputPacket` when `op == .pointerButton` or `op == .key`.
+public enum VelaFastInputFlags {
+    public static let down: UInt8 = 0x01
+    public static let useCurrentPos: UInt8 = 0x02
 }
 
 /// Virtual gamepad emulation profile matching Rust `vela_protocol::GamepadKind`
@@ -293,6 +301,119 @@ public struct FastInputPacket: Sendable, Equatable {
         writeBEFloat(f3, at: 16)
         writeBEFloat(f4, at: 20)
         return Data(bytes)
+    }
+
+    /// Encodes a reliable binary `FastInputOp::PointerButton = 6` packet for persistent `0x05` delivery.
+    public static func pointerButton(
+        xNorm: Float,
+        yNorm: Float,
+        button: VelaMouseButton,
+        down: Bool,
+        useCurrentPos: Bool
+    ) -> FastInputPacket {
+        var flags: UInt8 = 0
+        if down { flags |= VelaFastInputFlags.down }
+        if useCurrentPos { flags |= VelaFastInputFlags.useCurrentPos }
+        let aux: UInt16
+        switch button {
+        case .left: aux = 0
+        case .right: aux = 1
+        case .middle: aux = 2
+        }
+        return FastInputPacket(
+            op: .pointerButton,
+            flags: flags,
+            aux: aux,
+            f0: xNorm.isFinite ? xNorm : 0,
+            f1: yNorm.isFinite ? yNorm : 0
+        )
+    }
+
+    /// Decodes a `FastInputOp::PointerButton (6)` packet into its equivalent `InputEvent::PointerButton` fields.
+    public func decodePointerButton() -> (xNorm: Double, yNorm: Double, button: VelaMouseButton, down: Bool, useCurrentPos: Bool)? {
+        guard op == .pointerButton else { return nil }
+        let button: VelaMouseButton
+        switch aux {
+        case 0: button = .left
+        case 1: button = .right
+        case 2: button = .middle
+        default: return nil
+        }
+        return (
+            xNorm: f0.isFinite ? Double(f0) : 0.0,
+            yNorm: f1.isFinite ? Double(f1) : 0.0,
+            button: button,
+            down: (flags & VelaFastInputFlags.down) != 0,
+            useCurrentPos: (flags & VelaFastInputFlags.useCurrentPos) != 0
+        )
+    }
+
+    /// Encodes a reliable binary `FastInputOp::Key = 7` packet for persistent `0x05` delivery.
+    /// Splits `modifiers: UInt32` into exact low/high `UInt16` integer floats in `(f0, f1)`.
+    public static func key(macKeycode: UInt16, modifiers: UInt32, down: Bool) -> FastInputPacket {
+        FastInputPacket(
+            op: .key,
+            flags: down ? VelaFastInputFlags.down : 0,
+            aux: macKeycode,
+            f0: Float(modifiers & 0xFFFF),
+            f1: Float((modifiers >> 16) & 0xFFFF)
+        )
+    }
+
+    /// Decodes a `FastInputOp::Key (7)` packet into its equivalent `InputEvent::Key` fields.
+    public func decodeKey() -> (macKeycode: UInt16, modifiers: UInt32, down: Bool)? {
+        guard op == .key else { return nil }
+        let lo: UInt32 = (f0.isFinite && f0 >= 0) ? UInt32(min(max(f0, 0), 65535).rounded()) : 0
+        let hi: UInt32 = (f1.isFinite && f1 >= 0) ? UInt32(min(max(f1, 0), 65535).rounded()) : 0
+        return (
+            macKeycode: aux,
+            modifiers: lo | (hi << 16),
+            down: (flags & VelaFastInputFlags.down) != 0
+        )
+    }
+}
+
+/// Compact client media pipeline telemetry (`ControlMessage::ClientMediaTelemetry`, discriminant 66).
+public struct VelaClientMediaTelemetry: Sendable, Equatable {
+    public let ndkDecoderActive: Bool
+    public let ultraLowLatencyActive: Bool
+    public let feederQueueDepth: UInt8
+    public let playoutDelayMsX10: UInt16
+    public let decodeTimeUsP95: UInt16
+    public let renderedFps: UInt8
+    public let aaudioDirectBound: Bool
+    public let aaudioExclusive: Bool
+    public let aaudioRingMsX10: UInt16
+    public let aaudioUnderruns: UInt32
+    public let pointerDeltaDgramSent: UInt32
+    public let pointerDeltaStreamSent: UInt32
+
+    public init(
+        ndkDecoderActive: Bool = false,
+        ultraLowLatencyActive: Bool = false,
+        feederQueueDepth: UInt8 = 0,
+        playoutDelayMsX10: UInt16 = 0,
+        decodeTimeUsP95: UInt16 = 0,
+        renderedFps: UInt8 = 0,
+        aaudioDirectBound: Bool = false,
+        aaudioExclusive: Bool = false,
+        aaudioRingMsX10: UInt16 = 0,
+        aaudioUnderruns: UInt32 = 0,
+        pointerDeltaDgramSent: UInt32 = 0,
+        pointerDeltaStreamSent: UInt32 = 0
+    ) {
+        self.ndkDecoderActive = ndkDecoderActive
+        self.ultraLowLatencyActive = ultraLowLatencyActive
+        self.feederQueueDepth = feederQueueDepth
+        self.playoutDelayMsX10 = playoutDelayMsX10
+        self.decodeTimeUsP95 = decodeTimeUsP95
+        self.renderedFps = renderedFps
+        self.aaudioDirectBound = aaudioDirectBound
+        self.aaudioExclusive = aaudioExclusive
+        self.aaudioRingMsX10 = aaudioRingMsX10
+        self.aaudioUnderruns = aaudioUnderruns
+        self.pointerDeltaDgramSent = pointerDeltaDgramSent
+        self.pointerDeltaStreamSent = pointerDeltaStreamSent
     }
 }
 
@@ -812,6 +933,7 @@ public enum IncomingControl: Sendable {
         secret: String,
         autoSubmit: Bool
     )
+    case clientMediaTelemetry(VelaClientMediaTelemetry)
     case ping(tsUs: UInt64)
     case disconnect
 }
@@ -1196,6 +1318,23 @@ public enum ProtocolCodec {
                 secret: secret,
                 autoSubmit: autoSubmit
             )
+
+        case "ClientMediaTelemetry":
+            guard let o = val as? [String: Any] else { return nil }
+            return .clientMediaTelemetry(VelaClientMediaTelemetry(
+                ndkDecoderActive: (o["ndk_decoder_active"] as? Bool) ?? false,
+                ultraLowLatencyActive: (o["ultra_low_latency_active"] as? Bool) ?? false,
+                feederQueueDepth: clampedUInt8(o["feeder_queue_depth"]),
+                playoutDelayMsX10: clampedUInt16(o["playout_delay_ms_x10"]),
+                decodeTimeUsP95: clampedUInt16(o["decode_time_us_p95"]),
+                renderedFps: clampedUInt8(o["rendered_fps"]),
+                aaudioDirectBound: (o["aaudio_direct_bound"] as? Bool) ?? false,
+                aaudioExclusive: (o["aaudio_exclusive"] as? Bool) ?? false,
+                aaudioRingMsX10: clampedUInt16(o["aaudio_ring_ms_x10"]),
+                aaudioUnderruns: clampedUInt32(o["aaudio_underruns"]),
+                pointerDeltaDgramSent: clampedUInt32(o["pointer_delta_dgram_sent"]),
+                pointerDeltaStreamSent: clampedUInt32(o["pointer_delta_stream_sent"])
+            ))
 
         case "Ping":
             guard let o = val as? [String: Any] else { return nil }
@@ -1933,7 +2072,7 @@ public enum ProtocolCodec {
     }
 
     public static func protocolExtensionCapabilitiesJSON(
-        version: UInt16 = 2,
+        version: UInt16 = 3,
         supportsDesktopStateV2: Bool = true,
         supportsDisplayGeometryV2: Bool = true
     ) -> Data? {
@@ -1942,6 +2081,25 @@ public enum ProtocolCodec {
                 "version": version,
                 "supports_desktop_state_v2": supportsDesktopStateV2,
                 "supports_display_geometry_v2": supportsDisplayGeometryV2,
+            ]
+        ])
+    }
+
+    public static func clientMediaTelemetryJSON(_ telemetry: VelaClientMediaTelemetry) -> Data? {
+        encodeJSON([
+            "ClientMediaTelemetry": [
+                "ndk_decoder_active": telemetry.ndkDecoderActive,
+                "ultra_low_latency_active": telemetry.ultraLowLatencyActive,
+                "feeder_queue_depth": telemetry.feederQueueDepth,
+                "playout_delay_ms_x10": telemetry.playoutDelayMsX10,
+                "decode_time_us_p95": telemetry.decodeTimeUsP95,
+                "rendered_fps": telemetry.renderedFps,
+                "aaudio_direct_bound": telemetry.aaudioDirectBound,
+                "aaudio_exclusive": telemetry.aaudioExclusive,
+                "aaudio_ring_ms_x10": telemetry.aaudioRingMsX10,
+                "aaudio_underruns": telemetry.aaudioUnderruns,
+                "pointer_delta_dgram_sent": telemetry.pointerDeltaDgramSent,
+                "pointer_delta_stream_sent": telemetry.pointerDeltaStreamSent,
             ]
         ])
     }
