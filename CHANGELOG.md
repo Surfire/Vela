@@ -5,6 +5,25 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.7-rc.3] - 2026-12-26
+
+> **Vela v0.8.7-rc.3 候选版（build 55）：移动蜂窝高帧率稳态与全屏游戏切出防错位修复（消除零丢包蜂窝 RTT 抖动下 GCC `4.7–7.8 Mbps -> 2 Mbps` 单拍腰斩锯齿、解除突发丢包恢复后旧 EWMA 对 `FramePacer` 的 `800 kbps` 死锁并加速 FEC 回落、Windows/macOS 采集反压阈值按帧率自适应并保底 `>=15 fps`、修复 Android 切出至竖屏应用在后台触发 `SetOrientation(Portrait)` 导致 Windows 虚拟屏全屏游戏窗口错位的问题）**
+
+### 核心更新（简体中文）
+
+- **移动网络 / 蜂窝热点高帧率稳态修复（#129）**
+  - **消除零丢包 `60 ↔ 30fps` 码率锯齿**：`GccController` 在 `loss <= 0.5%`、延迟平稳且无持续排队时对低发包率（`< 45%` 目标码率）应用受限流免疫单拍 `1.5×acked` 斩杀，并在 `<= 8 Mbps` 低码率段允许单帧排空（`<= 25ms`）下正常爬坡恢复。
+  - **解除突发丢包后 Pacer `800 kbps` 锁死**：`RtcSenderEngine::sync_pacer_rate_with_acked` 改由实时反馈丢包率（`recent_feedback_loss_rate`）控制 `pacer_drain_cap`，`0%` 丢包立即解除限速；`observed_loss_rate > 2.2%` 时衰减系数提升至 `0.35`，避免短暂切站丢包后持续粘着 `19% FEC`。
+  - **Win / Mac 采集反压按帧率自适应**：`30fps` 低码率段将 Pacer 反压跳过阈值从固定 `38ms` 自适应放宽至 `75ms`（不误杀 2 Mbps 单帧正常排空），并将最长跳过间隔由 `120ms`（`8.3 fps`）收紧至 `67ms`（保底 `>= 15 fps`）。
+- **Android 虚拟屏全屏游戏切出防错位（#129）**
+  - `SessionActivity` 仅在前台且持有窗口焦点（`OrientationLayoutReconciler.canSyncHostGeometry`）时同步 `SetOrientation`，切后台/失焦立刻取消待发重算，恢复焦点后采用 `250ms` 稳定防抖，彻底杜绝切去竖屏应用时后台翻转 Windows 虚拟屏（`2600×1200 -> 1200×2600 -> 2600×1200`）导致的 GTA 等全屏游戏画面错位。
+
+### Highlights (English)
+
+- **Cellular High-FPS Stability & Fullscreen Virtual-Display App-Switch Guard (#129)**: Prevented zero-loss cellular RTT jitter from guillotining app-limited GCC targets (`4.7–7.8 Mbps -> 2 Mbps`), switched `FramePacer`'s `pacer_drain_cap` to live receiver feedback loss so 0%-loss recovery immediately lifts the 800 kbps cap while decaying burst-spiked FEC EWMA faster, made Windows & macOS capture ingress backpressure thresholds FPS-adaptive (`38ms @ 60fps`, `75ms @ 30fps`, `67ms` max skip / `>= 15 fps` floor), and gated Android `SetOrientation` strictly on foreground + window focus with a 250ms resume-settle window so switching to portrait apps never flips Windows virtual displays underneath fullscreen games.
+
+---
+
 ## [0.8.7-rc.2] - 2026-12-26
 
 > **Vela v0.8.7-rc.2 候选版（build 54）：网络层与公网直连彻底加固（修复 `DelayBoundedBbr` 在 Tailscale/DERP 浅队列突发丢包下被 `1 MiB` 窗口锁死的问题、在 WAN/`<15 Mbps` 路径关闭未限速 4K 静帧爆灌、全端打通 Windows/macOS 公网 Global IPv6 直连 `HostDirectEndpoints` 绕过 VPN 双重封装与裸 IPv6 括号解析、修复 Windows `config.json` UTF-8 BOM 兼容、GUI 测试版通道直通 Session-0 服务静默升级及旧版用户态托盘自动切换）**
