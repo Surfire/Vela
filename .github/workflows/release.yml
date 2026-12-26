@@ -46,16 +46,11 @@ jobs:
           components: rustfmt, clippy
           targets: aarch64-apple-darwin
 
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+      - name: Cache Rust workspace dependencies
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            core/target
-          key: ${{ runner.os }}-cargo-release-${{ hashFiles('core/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-release-
+          workspaces: core -> target
+          shared-key: "macos-release"
 
       - name: Run core verification gates
         env:
@@ -212,25 +207,19 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
-      - name: Cache Cargo and Gradle dependencies
-        uses: actions/cache@v4
+      - name: Cache Rust workspace dependencies
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            core/target
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-            ~/.m2/repository
-          key: ${{ runner.os }}-android-release-${{ hashFiles('core/Cargo.lock', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/app/build.gradle.kts') }}
-          restore-keys: |
-            ${{ runner.os }}-android-release-
+          workspaces: core -> target
+          shared-key: "android-release"
 
       - name: Ensure Android NDK
         run: |
@@ -347,16 +336,11 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+      - name: Cache Rust workspace dependencies
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            windows/target
-          key: ${{ runner.os }}-cargo-windows-release-${{ hashFiles('windows/Cargo.toml', 'windows/Cargo.lock', 'core/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-windows-release-
+          workspaces: windows -> target
+          shared-key: "windows-release"
 
       - name: Prepare Windows release metadata (version + monotonic build)
         shell: pwsh
