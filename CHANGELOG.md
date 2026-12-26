@@ -5,6 +5,23 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.7-rc.5] - 2026-12-26
+
+> **Vela v0.8.7-rc.5 候选版（build 57）：修复华为平板 / 安卓端直连 AAudio 无声问题（华为/荣耀及 Android <12 跳过 MMAP `EXCLUSIVE` 静默硬件坑改走低延迟 `SHARED` `USAGE_MEDIA`，修复断线重连/切后台/开关静音后直连 Rust AAudio 永久卡静音的缺陷与异步 flush 竞态）**
+
+### 核心更新（简体中文）
+
+- **华为 / 荣耀与老版 Android AAudio 静默输出修复**
+  - 新增设备策略 `shouldAllowExclusiveAaudio` + JNI `nativeOpenEx`：对 `HUAWEI` / `HONOR`（鸿蒙/EMUI Histen 多扬声器链路在 MMAP `EXCLUSIVE` 模式下可静默无声）以及 `Android < 12 (API < 31)` 设备跳过 `AAUDIO_SHARING_MODE_EXCLUSIVE`，直接以 `AAUDIO_SHARING_MODE_SHARED` + `LOW_LATENCY`（`AAUDIO_USAGE_MEDIA`）打开 AudioFlinger FAST 低延迟通路；现代非华为 Android 12+ 机型继续保留 `EXCLUSIVE`。
+- **直连 Rust AAudio 重连/静音后永久卡静音修复**
+  - 修复 `pauseAndFlush()` 将 Rust `AaudioSharedState.muted` 置为 `true` 后，重连/切后台恢复/取消静音时 `syncDirectAaudioSinkBinding()` 直接绑定句柄绕过 Kotlin `ensurePlaying()` 导致整段会话静音的问题；新增 `VelaAudioPlayer.prepareDirectAaudioHandle()` 同步消费待处理 flush 并显式解静音，同时在 `setMuted(false)`、`handlePendingPauseAndFlushLocked()` 与 Rust `nativeBindDirectAaudioSink()` 三层兜底，彻底消除静音锁死与异步 worker 竞态。
+
+### Highlights (English)
+
+- **Fix Android / Huawei Tablet Silent AAudio Playback**: Added `shouldAllowExclusiveAaudio` + `nativeOpenEx` to skip `AAUDIO_SHARING_MODE_EXCLUSIVE` (known silent MMAP quirk on Huawei/Honor Histen DSP and Android < 12 / API < 31) and open low-latency `SHARED` (`USAGE_MEDIA`) directly while keeping `EXCLUSIVE` on modern Android 12+ non-Huawei devices; fixed direct Rust AAudio bind staying permanently muted after `pauseAndFlush()` / `resetStream()` / mute toggles via `VelaAudioPlayer.prepareDirectAaudioHandle()`, `setMuted(false)` unmute sync, worker flush guard, and Rust `nativeBindDirectAaudioSink` defense-in-depth `set_muted(false)`.
+
+---
+
 ## [0.8.7-rc.4] - 2026-12-26
 
 > **Vela v0.8.7-rc.4 候选版（build 56）：5G 蜂窝音频抗抖动与虚拟手柄端到端低延迟优化（Android AAudio 自适应抗抖动水位 + 受控 Opus PLC + `0x19` 突发丢包前帧恢复消除 5G 音频卡顿/断续；协议 `ext_v4` 虚拟手柄边沿 `0x15 + 0x05` 双通道零队头阻塞、FFI 摇杆实时合并、Android 零根重组绘制与非缓冲触控分发、Windows ViGEmBus 独立非阻塞工作线程与量化去重）**

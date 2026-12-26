@@ -877,6 +877,24 @@ class VelaAudioPlayer internal constructor(
         return pcmSink.currentNativeHandle()
     }
 
+    /**
+     * Prepares and returns the active native AAudio handle for direct Rust media binding.
+     *
+     * Because direct Rust routing bypasses Kotlin `enqueueFrame()` -> `pcmSink.ensurePlaying()`,
+     * this synchronously drains any pending `pauseAndFlushTrackRequested` flag (preventing a late
+     * worker wakeup from muting the newly bound direct sink) and explicitly calls `ensurePlaying()`
+     * to clear any prior `pauseAndFlush()` mute state on the lock-free native AAudio handle.
+     */
+    fun prepareDirectAaudioHandle(): Long {
+        val handle = currentDirectAaudioHandle()
+        if (handle <= 0L) return 0L
+        if (pauseAndFlushTrackRequested.getAndSet(false)) {
+            pcmSink.pauseAndFlush()
+        }
+        pcmSink.ensurePlaying()
+        return pcmSink.currentNativeHandle()
+    }
+
     /** Registers a callback fired whenever the underlying native AAudio handle opens, reopens, or closes. */
     fun setDirectAaudioHandleListener(listener: ((Long) -> Unit)?) {
         pcmSink.setNativeHandleChangedListener(listener)
@@ -951,6 +969,13 @@ class VelaAudioPlayer internal constructor(
                     bufferLock.unlock()
                 }
             }
+        } else if (!muted && prev && pcmSink.currentNativeHandle() > 0L) {
+            // Unmuting while a native AAudio handle is already open: drain any queued flush and
+            // clear native mute synchronously so direct Rust audio resumes immediately.
+            if (pauseAndFlushTrackRequested.getAndSet(false)) {
+                pcmSink.pauseAndFlush()
+            }
+            pcmSink.ensurePlaying()
         }
     }
 
@@ -1073,6 +1098,11 @@ class VelaAudioPlayer internal constructor(
         val alreadyUnblockFlushed = unblockFlushedGen.get() >= latestGen
         if (trackNeedsFlush && !alreadyUnblockFlushed) {
             pcmSink.pauseAndFlush()
+            if (!muted.get() && pcmSink.currentNativeHandle() > 0L) {
+                // `resetStream()` flushed stale audio while unmuted; immediately clear native mute
+                // so a concurrent direct Rust AAudio bind can never remain stuck silent.
+                pcmSink.ensurePlaying()
+            }
         }
         trackNeedsFlush = false
         plcConcealer.reset()
