@@ -756,7 +756,22 @@ impl GccController {
                         send_kbps == 0 || u64::from(acked) * 100 >= u64::from(send_kbps) * 80
                     })
             });
-        let currently_app_limited = is_app_limited || send_app_limited;
+        // On zero-loss WAN/cellular links (`loss <= 0.5%`, `Normal` delay, no sustained standing
+        // queue, empty pacer — or <= 25ms single-frame drain at <= 3.2 Mbps), an encoder emitting
+        // `< 45%` of target bitrate is still app-limited even during a transient 25–45ms cellular
+        // RTT jitter bump (`standing_queue_ms >= hold_ms`) or 1-RTT `acked/send` window skew
+        // (`60–75%`), preventing single-tick guillotines (`4.7–7.8 Mbps -> 2.0 Mbps`) and
+        // `2.0 Mbps / 30fps` recovery deadlocks without masking high-bitrate pacer bursts.
+        let pacer_uncongested_for_app_limit =
+            !pacer_busy || (self.current_kbps <= 8_000 && self.pacer_queue_delay_ms <= 25);
+        let zero_loss_app_limited = pacer_uncongested_for_app_limit
+            && self.usage == BandwidthUsage::Normal
+            && !sustained_standing_queue
+            && loss_rate <= 0.005
+            && actual_send_kbps.is_some_and(|send_kbps| {
+                u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 45
+            });
+        let currently_app_limited = is_app_limited || send_app_limited || zero_loss_app_limited;
         if self.was_app_limited
             && !currently_app_limited
             && actual_send_kbps.is_some_and(|send_kbps| send_kbps > 0)
@@ -940,6 +955,7 @@ impl GccController {
         if let Some(upper) = acked_upper_kbps
             && !is_app_limited
             && !send_app_limited
+            && !zero_loss_app_limited
             && !delivery_uncongested
             && !healthy_encoder_limited
             && self.current_kbps > upper
@@ -1049,9 +1065,15 @@ impl GccController {
         //   proven), never probe upward past `0.95 * acked` into shallow-policer tail-drop.
         const GCC_HEALTHY_IDLE_WAN_FLOOR_KBPS: u32 = 8_000;
         const GCC_HEALTHY_IDLE_LOW_RTT_WAN_FLOOR_KBPS: u32 = 16_000;
+        let low_rate_zero_loss = loss_rate == 0.0
+            && !sustained_standing_queue
+            && acked_receive_kbps.is_some()
+            && actual_send_kbps.is_some_and(|send_kbps| {
+                u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 45
+            });
         let healthy_idle_recovery = loss_rate <= 0.005
             && self.usage == BandwidthUsage::Normal
-            && !wire_bottlenecked
+            && (!wire_bottlenecked || low_rate_zero_loss)
             && self
                 .last_real_congestion_backoff_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10));
@@ -1064,7 +1086,10 @@ impl GccController {
         }
         .clamp(self.min_kbps, self.max_kbps);
         let effective_acked_upper = if healthy_idle_recovery
-            && (app_limited_idle || (self.current_fps <= ABR_MIN_FPS && healthy_encoder_limited))
+            && (app_limited_idle
+                || (self.current_fps <= ABR_MIN_FPS
+                    && (healthy_encoder_limited
+                        || (loss_rate == 0.0 && self.pacer_queue_delay_ms <= 25))))
         {
             acked_upper_kbps.map(|upper| upper.max(healthy_idle_floor))
         } else {
@@ -2587,6 +2612,56 @@ mod tests {
         assert!(
             last.target_bitrate_kbps >= 16_000 && last.target_fps == 60,
             "clean 28ms 0%-loss direct WAN idle recovery must reach >= 16 Mbps / 60fps, got {last:?}"
+        );
+    }
+
+    #[test]
+    fn gcc_cellular_zero_loss_jitter_never_guillotines_app_limited_stream_and_escapes_2mbps_with_single_frame_pacer_drain() {
+        // Reproduce live 2026-12-26 08:36:47Z moving-cellular GTA sawtooth:
+        // Baseline 75ms RTT with a single-tick 117ms cellular jitter bump (+42ms, 0% loss, Normal
+        // delay, empty pacer) while encoder is app-limited (send=823k < 45% * 4712k, acked=571k)
+        // must NOT guillotine bitrate from 4_712 kbps down to 2_000 kbps.
+        let mut gcc = GccController::new(4_712, 50_000, 60);
+        let t0 = Instant::now();
+        gcc.seed_rate(4_712, 30, t0);
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(1, 0.0, Vec::new()),
+            t0 + Duration::from_millis(250),
+            Duration::from_millis(75),
+            Some(924),
+            Some(569),
+        );
+        let after_jitter = gcc.on_feedback_with_rates(
+            &make_feedback(2, 0.0, Vec::new()),
+            t0 + Duration::from_millis(500),
+            Duration::from_millis(117),
+            Some(823),
+            Some(571),
+        );
+        assert!(
+            after_jitter.target_bitrate_kbps >= 4_500,
+            "zero-loss app-limited cellular jitter must not guillotine 4712 -> 2000 kbps, got {after_jitter:?}"
+        );
+
+        // Reproduce live 2026-12-26 08:21:20Z 2 Mbps / 30fps recovery deadlock:
+        // With 0% loss, flat 95ms RTT, low acked (77 kbps), and a single frame draining in pacer
+        // (18ms <= 25ms), GCC must still climb out of 2_000 kbps / 30fps back to >= 6_000 kbps / 60fps.
+        let mut stuck = GccController::new(2_000, 50_000, 60);
+        stuck.seed_rate(2_000, 30, t0);
+        stuck.set_pacer_queue_delay_ms(18);
+        let mut recovered = stuck.current_action();
+        for step in 1..=35u32 {
+            recovered = stuck.on_feedback_with_rates(
+                &make_feedback(step, 0.0, Vec::new()),
+                t0 + Duration::from_millis(u64::from(step) * 250),
+                Duration::from_millis(95),
+                Some(120),
+                Some(77),
+            );
+        }
+        assert!(
+            recovered.target_bitrate_kbps >= 6_000 && recovered.target_fps == 60,
+            "zero-loss 2Mbps stream with single-frame pacer drain (18ms) must recover to >= 6Mbps / 60fps, got {recovered:?}"
         );
     }
 }

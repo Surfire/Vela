@@ -1714,6 +1714,7 @@ class SessionActivity : FragmentActivity() {
     private var lastSentDisplayH: Int = 0
     private var lastSentPortrait: Boolean = true
     private var geometryResizeDebounce: Runnable? = null
+    private var pendingResumeGeometrySettle: Boolean = false
     private var lastBackPressMs: Long = 0L
 
     private val recordAudioPermissionLauncher = registerForActivityResult(
@@ -2129,10 +2130,17 @@ class SessionActivity : FragmentActivity() {
             }
         }
         maybeTriggerAutoBiometricUnlock()
+        if (hasWindowFocus()) {
+            val (cw, ch) = currentContainerSize()
+            scheduleGeometryResizeCheck(cw, ch)
+        }
     }
 
     override fun onPause() {
         activityForegroundForDirectAudio = false
+        pendingResumeGeometrySettle = true
+        geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
+        geometryResizeDebounce = null
         unbindDirectAaudioSink()
         val activeSlot = sessionHub.activeSlot
         if (sessionStore.current.isConnected && sessionStore.current.hasFirstFrame && !isMacLocked) {
@@ -2145,6 +2153,9 @@ class SessionActivity : FragmentActivity() {
 
     override fun onStop() {
         activityForegroundForDirectAudio = false
+        pendingResumeGeometrySettle = true
+        geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
+        geometryResizeDebounce = null
         unbindDirectAaudioSink()
         val nowMs = SystemClock.uptimeMillis()
         cancelResumeProbeTimeout()
@@ -4003,7 +4014,14 @@ class SessionActivity : FragmentActivity() {
         if (hasFocus) {
             applyVelaImmersiveFullscreen()
             maybeTriggerAutoBiometricUnlock()
+            if (activityForegroundForDirectAudio) {
+                val (cw, ch) = currentContainerSize()
+                scheduleGeometryResizeCheck(cw, ch)
+            }
         } else {
+            pendingResumeGeometrySettle = true
+            geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
+            geometryResizeDebounce = null
             gamepadRumbleEngine?.stopAll()
             flushActiveHostInputBeforeTransition()
             releaseMousePointerCapture()
@@ -5475,6 +5493,10 @@ class SessionActivity : FragmentActivity() {
         val wasPortrait = sessionStore.current.isPortrait
         sessionStore.setPortrait(portraitNow)
         if (portraitNow != wasPortrait &&
+            OrientationLayoutReconciler.canSyncHostGeometry(
+                isForeground = activityForegroundForDirectAudio,
+                hasWindowFocus = hasWindowFocus()
+            ) &&
             sessionStore.current.isConnected &&
             sessionStore.current.hasFirstFrame &&
             !isMacLocked &&
@@ -5551,6 +5573,13 @@ class SessionActivity : FragmentActivity() {
     private fun scheduleGeometryResizeCheck(newW: Int, newH: Int) {
         val snap = sessionStore.current
         if (!snap.isConnected || snap.orientationLocked || intentionalDisconnect || isDestroyed || isFinishing) return
+        if (!OrientationLayoutReconciler.canSyncHostGeometry(
+                isForeground = activityForegroundForDirectAudio,
+                hasWindowFocus = hasWindowFocus()
+            )
+        ) {
+            return
+        }
         if (newW <= 0 || newH <= 0) return
         if (isLikelyImeOnlyHeightChange(newW, newH)) return
         val trigger = orientationLayoutReconciler.shouldTriggerGeometrySync(
@@ -5561,20 +5590,30 @@ class SessionActivity : FragmentActivity() {
             candidateH = newH
         )
         if (trigger == GeometrySyncTrigger.NONE) {
+            pendingResumeGeometrySettle = false
             return
         }
 
-        val delayMs = if (trigger == GeometrySyncTrigger.ORIENTATION_FLIP) {
-            ORIENTATION_SYNC_DEBOUNCE_MS
-        } else {
-            GEOMETRY_RESIZE_DEBOUNCE_MS
-        }
+        val delayMs = OrientationLayoutReconciler.resolveGeometrySyncDebounceMs(
+            trigger = trigger,
+            orientationDebounceMs = ORIENTATION_SYNC_DEBOUNCE_MS,
+            resizeDebounceMs = GEOMETRY_RESIZE_DEBOUNCE_MS,
+            resumeSettleActive = pendingResumeGeometrySettle
+        )
         geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
         val task = Runnable {
             val latest = sessionStore.current
             if (!latest.isConnected || latest.orientationLocked || intentionalDisconnect || isDestroyed || isFinishing) {
                 return@Runnable
             }
+            if (!OrientationLayoutReconciler.canSyncHostGeometry(
+                    isForeground = activityForegroundForDirectAudio,
+                    hasWindowFocus = hasWindowFocus()
+                )
+            ) {
+                return@Runnable
+            }
+            pendingResumeGeometrySettle = false
             val (cw, ch) = currentContainerSize()
             if (cw <= 0 || ch <= 0 || isLikelyImeOnlyHeightChange(cw, ch)) return@Runnable
             val spec = currentTargetDisplaySpec()

@@ -457,6 +457,25 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return sinceLastEncodedNs < pacerBackpressureMaxSkipIntervalNs
     }
 
+    /// FPS-adaptive ingress backpressure gate (parity with Windows `should_skip_capture_ingress_for_pacer_for_fps`):
+    /// uses `38ms` threshold at 60+ fps and `75ms` at 30 fps so a single normal 2 Mbps WAN frame
+    /// draining in `40–60ms` never triggers self-inflicted frame skipping, while capping consecutive
+    /// skips at `67ms` (`>= 15 fps` floor instead of `8.3 fps`).
+    public static func shouldSkipIngressForPacerBackpressure(
+        queueDelayMs: UInt32,
+        forceKey: Bool,
+        sinceLastEncodedNs: UInt64,
+        targetFps: Int
+    ) -> Bool {
+        let clampedFps = UInt32(max(15, min(120, targetFps)))
+        let thresholdMs = max(pacerBackpressureSkipThresholdMs, 2_250 / clampedFps)
+        guard !forceKey, queueDelayMs > thresholdMs else {
+            return false
+        }
+        let maxSkipMs = UInt64(max(67, min(120, 2_000 / clampedFps)))
+        return sinceLastEncodedNs < (maxSkipMs * 1_000_000)
+    }
+
     /// Resolves the ScreenCaptureKit color space for the active codec & color mode.
     /// Uses Display P3 for 10-bit and 4:4:4 HEVC modes, and sRGB for standard 8-bit 4:2:0 / H.264.
     public static func colorSpaceName(for colorMode: VelaVideoColorMode, codec: VelaVideoCodec) -> CFString {
@@ -2267,7 +2286,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         if Self.shouldSkipIngressForPacerBackpressure(
             queueDelayMs: observedPacerQueueDelayMs,
             forceKey: forceKey,
-            sinceLastEncodedNs: sinceLastEncodedNs
+            sinceLastEncodedNs: sinceLastEncodedNs,
+            targetFps: governedFps
         ) {
             stateLock.unlock()
             telemetry?.recordDroppedFrame()

@@ -267,13 +267,35 @@ pub enum CaptureTargetEvent {
     },
 }
 
-/// Pacer queue delay threshold (`> 38ms`) above which raw capture frames are skipped BEFORE
-/// feeding Media Foundation encode (parity with macOS `CapturePipeline.swift:443-452`).
+/// Pacer queue delay threshold (`> 38ms` at 60+ fps) above which raw capture frames are skipped
+/// BEFORE feeding Media Foundation encode (parity with macOS `CapturePipeline.swift`).
 pub const PACER_BACKPRESSURE_SKIP_THRESHOLD_MS: u64 = 38;
-/// Maximum consecutive ingress skip window (`120ms`) so the remote stream never freezes even
-/// under sustained severe congestion.
+/// Legacy maximum consecutive ingress skip window (`120ms`).
 pub const PACER_BACKPRESSURE_MAX_SKIP_WINDOW: std::time::Duration =
     std::time::Duration::from_millis(120);
+/// Floor for adaptive ingress skip window (`67ms` => `~15 fps` minimum cadence under sustained
+/// pacer backlog instead of collapsing to `8.3 fps` at `120ms`).
+pub const PACER_BACKPRESSURE_ADAPTIVE_MIN_SKIP_WINDOW_MS: u64 = 67;
+
+/// Computes the FPS-adaptive pacer queue delay threshold:
+/// - `60/120 fps`: `38ms` (`~2.25` frame budgets, matching high-FPS LAN/WAN responsiveness)
+/// - `30 fps`: `75ms` (`2.25 * 33.3ms`, so a single normal 10–15 KB frame draining in `40–60ms`
+///   at `2 Mbps` never triggers self-inflicted frame skipping)
+pub fn pacer_backpressure_skip_threshold_ms(target_fps: u32) -> u64 {
+    let fps = u64::from(target_fps.clamp(15, 120));
+    (2_250 / fps).max(PACER_BACKPRESSURE_SKIP_THRESHOLD_MS)
+}
+
+/// Computes the FPS-adaptive maximum consecutive ingress skip window (`67ms` at `30..=120 fps`
+/// so sustained WAN congestion holds `>= 15 fps` instead of collapsing to `8.1 fps`).
+pub fn pacer_backpressure_max_skip_window(target_fps: u32) -> std::time::Duration {
+    let fps = u64::from(target_fps.clamp(15, 120));
+    let ms = (2_000 / fps).clamp(
+        PACER_BACKPRESSURE_ADAPTIVE_MIN_SKIP_WINDOW_MS,
+        PACER_BACKPRESSURE_MAX_SKIP_WINDOW.as_millis() as u64,
+    );
+    std::time::Duration::from_millis(ms)
+}
 
 /// Pure ingress backpressure predicate matching macOS `CapturePipeline.shouldSkipIngressForPacerBackpressure`:
 /// skips raw capture/encode BEFORE feeding MFT whenever `pacer_delay_ms > 38`, `!force_idr`,
@@ -287,6 +309,22 @@ pub fn should_skip_capture_ingress_for_pacer(
         return false;
     }
     since_last_encoded < PACER_BACKPRESSURE_MAX_SKIP_WINDOW
+}
+
+/// FPS-adaptive ingress backpressure predicate used by the live capture loop: scales the pacer
+/// delay threshold (`38ms` @ 60fps, `75ms` @ 30fps) so normal single-frame pacing at 2 Mbps never
+/// skips every other frame, and caps skip intervals at `67ms` (`>= 15 fps` floor).
+pub fn should_skip_capture_ingress_for_pacer_for_fps(
+    pacer_delay_ms: u64,
+    force_idr: bool,
+    since_last_encoded: std::time::Duration,
+    target_fps: u32,
+) -> bool {
+    let threshold_ms = pacer_backpressure_skip_threshold_ms(target_fps);
+    if force_idr || pacer_delay_ms <= threshold_ms {
+        return false;
+    }
+    since_last_encoded < pacer_backpressure_max_skip_window(target_fps)
 }
 
 static SESSION_WAN_HINT: AtomicBool = AtomicBool::new(false);
@@ -2169,7 +2207,12 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             let since_last_encoded = last_encoded_at.map_or(std::time::Duration::MAX, |prev| {
                 tick_now.saturating_duration_since(prev)
             });
-            if should_skip_capture_ingress_for_pacer(pacer_delay_ms, force_kf, since_last_encoded) {
+            if should_skip_capture_ingress_for_pacer_for_fps(
+                pacer_delay_ms,
+                force_kf,
+                since_last_encoded,
+                target_fps,
+            ) {
                 control.record_dropped_disposable();
                 info_dropped_disp += 1;
                 let skip_slice = frame_budget.min(std::time::Duration::from_millis(8));
@@ -5205,6 +5248,42 @@ mod tests {
             500,
             true,
             std::time::Duration::from_millis(5)
+        ));
+
+        // FPS-adaptive gate: at 30fps (2 Mbps WAN), a single-frame 60ms pacer drain must NOT
+        // skip capture ingress (threshold=75ms), while genuine backlog (>75ms) still skips and
+        // releases after 67ms (>= 15 fps floor instead of 8.1 fps).
+        assert_eq!(pacer_backpressure_skip_threshold_ms(60), 38);
+        assert_eq!(pacer_backpressure_skip_threshold_ms(30), 75);
+        assert!(!should_skip_capture_ingress_for_pacer_for_fps(
+            60,
+            false,
+            std::time::Duration::from_millis(33),
+            30
+        ));
+        assert!(should_skip_capture_ingress_for_pacer_for_fps(
+            80,
+            false,
+            std::time::Duration::from_millis(33),
+            30
+        ));
+        assert!(!should_skip_capture_ingress_for_pacer_for_fps(
+            80,
+            false,
+            std::time::Duration::from_millis(67),
+            30
+        ));
+        assert!(should_skip_capture_ingress_for_pacer_for_fps(
+            45,
+            false,
+            std::time::Duration::from_millis(16),
+            60
+        ));
+        assert!(!should_skip_capture_ingress_for_pacer_for_fps(
+            45,
+            false,
+            std::time::Duration::from_millis(67),
+            60
         ));
 
         // Live capture loop test: verify CaptureControl provider skips raw poll_encoded_frame calls
