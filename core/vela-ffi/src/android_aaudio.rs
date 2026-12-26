@@ -745,22 +745,20 @@ pub(crate) fn route_audio_frame_to_direct_state(
         AudioCodec::Pcm16 => {
             if (state.sample_rate != 0 && header.sample_rate as usize != state.sample_rate)
                 || header.channels as usize != state.channels
-                || payload.len() % 2 != 0
+                || !payload.len().is_multiple_of(2)
             {
                 -2
             } else {
-                let sample_count = payload.len() / 2;
+                let (chunks, _) = payload.as_chunks::<2>();
+                let sample_count = chunks.len();
                 if sample_count <= 2_048 {
                     let mut stack_buf = [0i16; 2_048];
-                    for (i, chunk) in payload.chunks_exact(2).enumerate() {
-                        stack_buf[i] = i16::from_le_bytes([chunk[0], chunk[1]]);
+                    for (dst, &chunk) in stack_buf.iter_mut().zip(chunks.iter()) {
+                        *dst = i16::from_le_bytes(chunk);
                     }
                     state.write_pcm16(&stack_buf[..sample_count])
                 } else {
-                    let pcm: Vec<i16> = payload
-                        .chunks_exact(2)
-                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                        .collect();
+                    let pcm: Vec<i16> = chunks.iter().map(|&c| i16::from_le_bytes(c)).collect();
                     state.write_pcm16(&pcm)
                 }
             }

@@ -5873,7 +5873,7 @@ impl VelaSession {
             return Ok(false);
         }
         if payload.is_empty()
-            || header.sample_rate % 1_000 != 0
+            || !header.sample_rate.is_multiple_of(1_000)
             || !(1..=2).contains(&header.channels)
         {
             clear_prev();
