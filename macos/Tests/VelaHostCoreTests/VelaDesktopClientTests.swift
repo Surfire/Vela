@@ -3688,4 +3688,92 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(atomicCombinedCount, 1)
         XCTAssertEqual(sdrOnlyCount, 1)
     }
+
+    func testHostDirectEndpointsDecodeIPv6CandidateFormattingAndPersistence() throws {
+        // 1. Decode `ControlMessage::HostDirectEndpoints` JSON emitted by core/vela-ffi
+        let json = """
+        {"HostDirectEndpoints":{"lan_ipv4":"192.168.1.42","tailscale_ip":"100.88.1.2","global_ipv6s":["240e:390::42","240e:390::42","240e:390::43"],"port":47890}}
+        """
+        let decoded = ProtocolCodec.decodeHostControl(Data(json.utf8))
+        XCTAssertEqual(
+            decoded,
+            .hostDirectEndpoints(
+                lanIpv4: "192.168.1.42",
+                tailscaleIp: "100.88.1.2",
+                globalIpv6s: ["240e:390::42", "240e:390::43"],
+                port: 47890
+            )
+        )
+
+        // 2. Bracketed and bare IPv6 formatting/splitting + WAN classification
+        XCTAssertEqual(VelaSavedHost.formatEndpoint(host: "240e:390::42", defaultPort: 47890), "[240e:390::42]:47890")
+        XCTAssertEqual(VelaSavedHost.formatEndpoint(host: "[240e:390::42]:47899", defaultPort: 47890), "[240e:390::42]:47899")
+        XCTAssertEqual(VelaSavedHost.formatEndpoint(host: "[240e:390::42]", defaultPort: 47890), "[240e:390::42]:47890")
+        XCTAssertEqual(VelaSavedHost.formatEndpoint(host: "192.168.1.42", defaultPort: 47890), "192.168.1.42:47890")
+
+        let bracketed = VelaSavedHost.splitHostPort("[240e:390::42]:47899")
+        XCTAssertEqual(bracketed.host, "240e:390::42")
+        XCTAssertEqual(bracketed.port, 47899)
+        XCTAssertTrue(bracketed.hasExplicitPort)
+
+        let bareV6 = VelaSavedHost.splitHostPort("240e:390::42")
+        XCTAssertEqual(bareV6.host, "240e:390::42")
+        XCTAssertEqual(bareV6.port, 47890)
+        XCTAssertFalse(bareV6.hasExplicitPort)
+
+        XCTAssertFalse(VelaSavedHost.isWanRemoteAddress("[::1]:47890"))
+        XCTAssertFalse(VelaSavedHost.isWanRemoteAddress("::1"))
+        XCTAssertFalse(VelaSavedHost.isWanRemoteAddress("[fe80::1]:47890"))
+        XCTAssertFalse(VelaSavedHost.isWanRemoteAddress("[fd00::1]:47890"))
+        XCTAssertTrue(VelaSavedHost.isWanRemoteAddress("[240e:390::42]:47890"))
+        XCTAssertTrue(VelaSavedHost.isWanRemoteAddress("240e:390::42"))
+        XCTAssertTrue(VelaSavedHost.isWanRemoteAddress("[fd7a:115c:a1e0::5]:47890"))
+
+        // 3. applyDirectEndpoints filters non-global IPv6 and persists globalIpv6s across reload
+        var host = VelaSavedHost(
+            id: "srv-1",
+            name: "SURFIRE-SERVER",
+            hostOs: "windows",
+            lanIp: "192.168.1.10",
+            tailscaleIp: "100.88.1.1",
+            port: 47890,
+            fingerprint: String(repeating: "ab", count: 32)
+        )
+        let changed = host.applyDirectEndpoints(
+            lanIpv4: "192.168.1.42",
+            tailscaleIp: "100.88.1.2",
+            globalIpv6s: ["fe80::1", "fd7a:115c:a1e0::5", "::1", "240e:390::42"],
+            port: 47895
+        )
+        XCTAssertTrue(changed)
+        XCTAssertEqual(host.globalIpv6s, ["240e:390::42"])
+        XCTAssertEqual(
+            host.candidatesCSV,
+            "192.168.1.42:47895,[240e:390::42]:47895,100.88.1.2:47895"
+        )
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-saved-host-ipv6-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent("saved-hosts.json")
+        let store = VelaSavedHostsStore(fileURL: storeURL)
+        _ = store.upsert(host)
+
+        let reloaded = VelaSavedHostsStore(fileURL: storeURL).list()
+        XCTAssertEqual(reloaded.count, 1)
+        XCTAssertEqual(reloaded[0].globalIpv6s, ["240e:390::42"])
+        XCTAssertEqual(reloaded[0].candidatesCSV, "192.168.1.42:47895,[240e:390::42]:47895,100.88.1.2:47895")
+
+        // 4. Bonjour discovered host safely brackets IPv6 addresses in `primaryAddress`
+        let bonjourV6 = VelaDiscoveredHost(
+            id: "v6-host",
+            name: "V6-Host",
+            hostOs: "windows",
+            lanIp: "",
+            tailscaleIp: "fd7a:115c:a1e0::5",
+            port: 47890,
+            fingerprint: ""
+        )
+        XCTAssertEqual(bonjourV6.primaryAddress, "[fd7a:115c:a1e0::5]:47890")
+    }
 }

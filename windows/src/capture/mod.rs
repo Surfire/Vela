@@ -542,6 +542,26 @@ pub fn should_enable_still_overlay(
     is_desktop_form_factor(form_factor) && !is_hdr && !video_paused && is_interactive
 }
 
+/// Runtime per-tick gate for automatic 250ms idle `StillFrame` (`0x04`) overlays inside the
+/// interactive capture loop.
+///
+/// Suppresses automatic unpaced 4K idle stills whenever the active path is classified as WAN
+/// (`is_wan == true`) or ABR target bitrate has dropped below
+/// [`still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS`] (`15 Mbps`), preventing 300-400 KB unpaced
+/// still bursts from blowing out shallow Tailscale/DERP/WAN queues on every mouse pause while
+/// preserving crisp LAN (`>= 15 Mbps`) desktop stills and separate Winlogon/UAC `SecurePrompt` stills.
+pub fn should_allow_idle_still_overlay(
+    still_overlay_enabled: bool,
+    is_hdr_pq: bool,
+    is_wan: bool,
+    target_bitrate_kbps: u32,
+) -> bool {
+    still_overlay_enabled
+        && !is_hdr_pq
+        && !is_wan
+        && target_bitrate_kbps >= still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS
+}
+
 /// Maximum duration a Phase 2 `D3D11_MAP_FLAG_DO_NOT_WAIT` staging readback may stay `Pending`
 /// before being cancelled so a wedged/stalled D3D11 UMD driver can never spin indefinitely.
 pub const STILL_READBACK_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
@@ -2064,8 +2084,12 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             pipeline.is_hardware_encoder(),
             pipeline.is_gpu_zero_copy(),
             still_tx.is_some()
-                && control.is_still_overlay_enabled()
-                && !pipeline.active_color_profile().is_hdr_pq(),
+                && should_allow_idle_still_overlay(
+                    control.is_still_overlay_enabled(),
+                    pipeline.active_color_profile().is_hdr_pq(),
+                    control.is_wan(),
+                    control.target_bitrate_kbps(),
+                ),
             control.target_fps()
         );
 
@@ -2232,8 +2256,12 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                     // Never clear `consecutive_errors` on an empty poll: otherwise an intermittent
                     // WGC ContentSize mismatch on a mostly-idle rotated display resets to 0 before
                     // hitting the recovery threshold and freezes permanently.
-                    let still_allowed = control.is_still_overlay_enabled()
-                        && !pipeline.active_color_profile().is_hdr_pq();
+                    let still_allowed = should_allow_idle_still_overlay(
+                        control.is_still_overlay_enabled(),
+                        pipeline.active_color_profile().is_hdr_pq(),
+                        control.is_wan(),
+                        control.target_bitrate_kbps(),
+                    );
                     if !still_allowed {
                         if pending_still_readback.take().is_some() {
                             pipeline.cancel_still_readback();
@@ -5366,6 +5394,171 @@ mod tests {
         assert!(!should_enable_still_overlay("desktop", true, false, true)); // HDR PQ -> OFF
         assert!(!should_enable_still_overlay("desktop", false, true, true)); // paused -> OFF
         assert!(!should_enable_still_overlay("desktop", false, false, false)); // lock/secure -> OFF
+    }
+
+    #[test]
+    fn still_overlay_suppressed_on_wan_or_low_bitrate_and_kept_on_lan_desktop() {
+        let threshold = still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS;
+        // LAN >= 15 Mbps desktop SDR -> ON
+        assert!(should_allow_idle_still_overlay(
+            true, false, false, threshold
+        ));
+        assert!(should_allow_idle_still_overlay(true, false, false, 35_000));
+        // WAN (even at high bitrate) -> strictly OFF
+        assert!(!should_allow_idle_still_overlay(true, false, true, 45_000));
+        assert!(!should_allow_idle_still_overlay(
+            true, false, true, threshold
+        ));
+        // LAN degraded below 15 Mbps -> strictly OFF
+        assert!(!should_allow_idle_still_overlay(
+            true,
+            false,
+            false,
+            threshold - 1
+        ));
+        assert!(!should_allow_idle_still_overlay(true, false, false, 8_000));
+        // Disabled or HDR PQ -> strictly OFF
+        assert!(!should_allow_idle_still_overlay(
+            false, false, false, 35_000
+        ));
+        assert!(!should_allow_idle_still_overlay(true, true, false, 35_000));
+    }
+
+    #[test]
+    fn capture_loop_suppresses_idle_still_overlay_on_wan_and_low_bitrate() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct IdleStillProbePipeline {
+            poll_count: usize,
+            begin_calls: Arc<AtomicUsize>,
+        }
+
+        impl CapturePipelineOps for IdleStillProbePipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (16, 8)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::Hevc
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_encoded_frame(
+                &mut self,
+                _force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                self.poll_count += 1;
+                if self.poll_count == 1 {
+                    return Ok(Some(EncodedVideoFrame {
+                        header: vela_protocol::VideoFrameHeader {
+                            gop_id: 1,
+                            frame_id: 1,
+                            width: 16,
+                            height: 8,
+                            codec: VideoCodec::Hevc,
+                            flags: 0x01,
+                            pts_us: 16_000,
+                        },
+                        payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
+                        encode_us: 100,
+                    }));
+                }
+                Ok(None)
+            }
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+            fn begin_still_readback(&mut self) -> Result<bool> {
+                self.begin_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+            fn poll_still_readback_into(
+                &mut self,
+                out_buf: &mut Vec<u8>,
+            ) -> Result<StillReadbackPoll> {
+                out_buf.resize(16 * 8 * 4, 0xCC);
+                Ok(StillReadbackPoll::Ready(
+                    16,
+                    8,
+                    16 * 4,
+                    still_worker::STILL_MAX_LONG_EDGE,
+                ))
+            }
+            fn cancel_still_readback(&mut self) {}
+        }
+
+        for (is_wan, bitrate_kbps, label) in [
+            (true, 45_000, "wan_high_bitrate"),
+            (
+                false,
+                still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS - 1,
+                "lan_sub_15mbps",
+            ),
+        ] {
+            let control = CaptureControl::new(60, bitrate_kbps, false);
+            control.set_is_wan(is_wan);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(8);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let b_c = Arc::clone(&begins);
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(IdleStillProbePipeline {
+                            poll_count: 0,
+                            begin_calls: Arc::clone(&b_c),
+                        })
+                    },
+                );
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            control.stop();
+            let _ = h.join();
+
+            assert_eq!(
+                begins.load(Ordering::Relaxed),
+                0,
+                "{label}: capture loop must never trigger still readback"
+            );
+            assert!(
+                s_rx.try_recv().is_err(),
+                "{label}: capture loop must never emit idle still frame"
+            );
+        }
     }
 
     #[test]

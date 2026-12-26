@@ -512,6 +512,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             hostOs: existing?.hostOs ?? "unknown",
             lanIp: info.lanIp,
             tailscaleIp: info.tailscaleIp,
+            globalIpv6s: info.ipv6.map { [$0] } ?? (existing?.globalIpv6s ?? []),
             port: info.port,
             fingerprint: info.fingerprint,
             p2pEndpointId: info.p2pEndpointId ?? "",
@@ -1429,7 +1430,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 return slot.isLikelyWanRoute
             }
             if let host {
-                let addr = host.lanIp.isEmpty ? host.tailscaleIp : host.lanIp
+                let addr = !host.lanIp.isEmpty
+                    ? host.lanIp
+                    : (host.globalIpv6s.first ?? host.tailscaleIp)
                 if !addr.isEmpty {
                     return Self.isWanRemoteAddress(addr)
                 }
@@ -1449,21 +1452,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     private static func isWanRemoteAddress(_ remote: String) -> Bool {
-        let trimmed = remote.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if trimmed.isEmpty { return false }
-        if trimmed.contains("p2p") { return true }
-        let ip = trimmed.split(separator: ":", maxSplits: 1).first.map(String.init) ?? trimmed
-        if ip.hasPrefix("127.") || ip.hasPrefix("192.168.") || ip.hasPrefix("10.") {
-            return false
-        }
-        if ip.hasPrefix("172.") {
-            let parts = ip.split(separator: ".")
-            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
-                return false
-            }
-        }
-        // Tailscale CGNAT (100.64.0.0/10) or public WAN IP -> treat as WAN route.
-        return true
+        VelaSavedHost.isWanRemoteAddress(remote)
     }
 
     // MARK: - Event Handling
@@ -1719,6 +1708,28 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                     _ = bridges[slotId]?.sendControlJSON(muteMsg)
                 }
                 connectedSlots = sessionPool.orderedSlots
+            }
+
+        case let .hostDirectEndpoints(lanIpv4, tailscaleIp, globalIpv6s, port):
+            let slotId = initialSlotId
+            var savedUpdate: VelaSavedHost?
+            sessionPool.updateSlot(slotId) { slot in
+                if slot.savedHost.applyDirectEndpoints(
+                    lanIpv4: lanIpv4,
+                    tailscaleIp: tailscaleIp,
+                    globalIpv6s: globalIpv6s,
+                    port: port
+                ), slot.isConnected {
+                    savedUpdate = slot.savedHost
+                }
+            }
+            if let savedUpdate {
+                _ = hostsStore.upsert(savedUpdate)
+                reloadSavedHosts()
+                VelaDiagnosticLog.log(
+                    "viewer",
+                    "Persisted HostDirectEndpoints host=\(savedUpdate.name) lan=\(savedUpdate.lanIp) ts=\(savedUpdate.tailscaleIp) ipv6=\(savedUpdate.globalIpv6s.joined(separator: ",")) port=\(savedUpdate.port)"
+                )
             }
 
         case let .hostDisplaysUpdate(displays, activeDisplayId, virtualSupported):
@@ -2282,24 +2293,31 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     private func buildDraftHostFromForm() -> VelaSavedHost {
         let trimmedAddr = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        let firstPart = trimmedAddr.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
-        let secondPart = trimmedAddr.split(separator: ",").dropFirst().first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
-
-        func splitHostPort(_ raw: String) -> (ip: String, port: UInt16) {
-            guard !raw.isEmpty else { return ("", 47890) }
-            let parts = raw.split(separator: ":", maxSplits: 1)
-            let ip = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let port = parts.count > 1 ? (UInt16(parts[1]) ?? 47890) : 47890
-            return (ip, port)
-        }
-
-        let primary = splitHostPort(firstPart)
-        let secondary = splitHostPort(secondPart)
+        let rawParts = trimmedAddr
+            .split(separator: ",")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
 
         var lanIp = ""
         var tsIp = ""
-        for ip in [primary.ip, secondary.ip] where !ip.isEmpty {
-            if ip.hasPrefix("100.") && tsIp.isEmpty {
+        var globalIpv6s: [String] = []
+        var chosenPort: UInt16 = 47890
+        var sawExplicitPort = false
+
+        for part in rawParts {
+            let parsed = VelaSavedHost.splitHostPort(part, defaultPort: chosenPort)
+            if !sawExplicitPort && parsed.hasExplicitPort {
+                chosenPort = parsed.port
+                sawExplicitPort = true
+            }
+            let ip = parsed.host
+            guard !ip.isEmpty else { continue }
+            if VelaPairingInfo.isGlobalUnicastIPv6(ip) {
+                let lowered = ip.lowercased()
+                if !globalIpv6s.contains(lowered) && globalIpv6s.count < 8 {
+                    globalIpv6s.append(lowered)
+                }
+            } else if (ip.hasPrefix("100.") || ip.lowercased().hasPrefix("fd7a:115c:a1e0:")) && tsIp.isEmpty {
                 tsIp = ip
             } else if lanIp.isEmpty {
                 lanIp = ip
@@ -2312,6 +2330,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             let explicit = hostNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
             if !explicit.isEmpty { return explicit }
             if !lanIp.isEmpty { return lanIp }
+            if let firstV6 = globalIpv6s.first { return firstV6 }
             if !tsIp.isEmpty { return tsIp }
             return "远程电脑"
         }()
@@ -2323,7 +2342,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             hostOs: existing?.hostOs ?? "unknown",
             lanIp: lanIp,
             tailscaleIp: tsIp,
-            port: primary.port,
+            globalIpv6s: globalIpv6s.isEmpty ? (existing?.globalIpv6s ?? []) : globalIpv6s,
+            port: chosenPort,
             fingerprint: pinnedFingerprint,
             p2pEndpointId: p2pEndpointId,
             pairingToken: pairingToken,
@@ -2350,20 +2370,24 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
         // Persist verified remote IP:port ONLY after mTLS handshake has succeeded.
         if !remoteAddr.isEmpty && !remoteAddr.contains("p2p") {
-            let trimmed = remoteAddr.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let lastColon = trimmed.lastIndex(of: ":") {
-                let rawIp = String(trimmed[..<lastColon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-                let rawPort = String(trimmed[trimmed.index(after: lastColon)...])
-                if !rawIp.isEmpty {
-                    if rawIp.hasPrefix("100.") {
-                        draft.tailscaleIp = rawIp
-                    } else {
-                        draft.lanIp = rawIp
+            let parsed = VelaSavedHost.splitHostPort(remoteAddr, defaultPort: draft.port)
+            if !parsed.host.isEmpty {
+                if VelaPairingInfo.isGlobalUnicastIPv6(parsed.host) {
+                    let lowered = parsed.host.lowercased()
+                    if !draft.globalIpv6s.contains(lowered) {
+                        draft.globalIpv6s.insert(lowered, at: 0)
+                        if draft.globalIpv6s.count > 8 {
+                            draft.globalIpv6s = Array(draft.globalIpv6s.prefix(8))
+                        }
                     }
+                } else if parsed.host.hasPrefix("100.") || parsed.host.lowercased().hasPrefix("fd7a:115c:a1e0:") {
+                    draft.tailscaleIp = parsed.host
+                } else {
+                    draft.lanIp = parsed.host
                 }
-                if let p = UInt16(rawPort), p > 0 {
-                    draft.port = p
-                }
+            }
+            if parsed.hasExplicitPort {
+                draft.port = parsed.port
             }
         }
         draft.lastConnectedAt = Date().timeIntervalSince1970

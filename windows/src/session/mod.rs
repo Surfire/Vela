@@ -2079,6 +2079,11 @@ pub async fn run_server_loop_with_control(
             }
         };
         let host_auth = server.as_ref().map(|srv| Arc::clone(srv.auth()));
+        let host_port = server
+            .as_ref()
+            .and_then(|srv| srv.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or(0);
         let session = Arc::new(session);
         control.set_active(Some(Arc::clone(&session)));
         let _active_guard = ActiveSessionGuard {
@@ -2086,7 +2091,7 @@ pub async fn run_server_loop_with_control(
             status_tx: status_tx.clone(),
         };
         let superseded = Arc::new(AtomicBool::new(false));
-        let mut sess_fut = Box::pin(handle_session_with_options(
+        let mut sess_fut = Box::pin(handle_session_with_endpoints(
             Arc::clone(&session),
             Arc::clone(&platform),
             status_tx.clone(),
@@ -2094,6 +2099,8 @@ pub async fn run_server_loop_with_control(
             Arc::clone(&superseded),
             from_supersede,
             host_auth,
+            host_port,
+            None,
         ));
         let res = loop {
             tokio::select! {
@@ -2160,6 +2167,61 @@ async fn handle_session_with_grace(
     .await
 }
 
+type DirectEndpointsProvider = Arc<dyn Fn(u16) -> Option<ControlMessage> + Send + Sync>;
+
+fn build_local_host_direct_endpoints(port: u16) -> Option<ControlMessage> {
+    if port == 0 {
+        return None;
+    }
+    let (lan_ipv4, tailscale_ip) = crate::pairing::detect_local_ipv4s();
+    let global_ipv6s = crate::pairing::detect_local_global_ipv6s();
+    if lan_ipv4.is_empty() && tailscale_ip.is_empty() && global_ipv6s.is_empty() {
+        return None;
+    }
+    Some(ControlMessage::HostDirectEndpoints {
+        lan_ipv4,
+        tailscale_ip,
+        global_ipv6s,
+        port,
+    })
+}
+
+async fn push_initial_direct_endpoints_if_capable(
+    session: &Arc<VelaSession>,
+    host_port: u16,
+    pushed: &Arc<AtomicBool>,
+    provider: &Option<DirectEndpointsProvider>,
+) {
+    if host_port == 0 || !session.is_rtc_peer_capable() {
+        return;
+    }
+    if pushed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let msg_opt = if let Some(custom) = provider {
+        custom(host_port)
+    } else {
+        tokio::task::spawn_blocking(move || build_local_host_direct_endpoints(host_port))
+            .await
+            .ok()
+            .flatten()
+    };
+    if let Some(msg) = msg_opt {
+        if let ControlMessage::HostDirectEndpoints {
+            ref lan_ipv4,
+            ref tailscale_ip,
+            ref global_ipv6s,
+            port,
+        } = msg
+        {
+            info!(
+                "Pushing HostDirectEndpoints to RTC-capable peer: lan={lan_ipv4} ts={tailscale_ip} ipv6s={global_ipv6s:?} port={port}"
+            );
+        }
+        let _ = session.send_control(&msg).await;
+    }
+}
+
 /// Selects the initial ABR bitrate (kbps) based on the remote peer's network class:
 /// - Loopback / USB ADB tunnel (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.1`): `45_000` kbps
 /// - RFC 1918 / link-local private LAN (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`,
@@ -2183,10 +2245,11 @@ pub fn initial_bitrate_kbps_for_ip(ip: std::net::IpAddr) -> u32 {
             if v6.is_loopback() {
                 45_000
             } else {
-                let seg0 = v6.segments()[0];
-                let is_ula = (seg0 & 0xfe00) == 0xfc00;
-                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                if is_ula || is_link_local {
+                let segs = v6.segments();
+                let is_tailscale_v6 = segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0;
+                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                if !is_tailscale_v6 && (is_ula || is_link_local) {
                     35_000
                 } else {
                     20_000
@@ -2212,6 +2275,32 @@ async fn handle_session_with_options(
     superseded_by_next: Arc<AtomicBool>,
     came_from_supersede: bool,
     host_auth: Option<Arc<HostAuthManager>>,
+) -> Result<()> {
+    handle_session_with_endpoints(
+        session,
+        platform,
+        status_tx,
+        warm_pause_grace,
+        superseded_by_next,
+        came_from_supersede,
+        host_auth,
+        0,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_session_with_endpoints(
+    session: Arc<VelaSession>,
+    platform: Arc<dyn HostPlatform>,
+    status_tx: watch::Sender<SessionStatusSnapshot>,
+    warm_pause_grace: Duration,
+    superseded_by_next: Arc<AtomicBool>,
+    came_from_supersede: bool,
+    host_auth: Option<Arc<HostAuthManager>>,
+    host_port: u16,
+    direct_endpoints_provider: Option<DirectEndpointsProvider>,
 ) -> Result<()> {
     // Keep Windows system timer resolution at 1ms for the entire connected streaming session so
     // `tokio::time::sleep_until` and the `vela-rtc` pacer wake at 1ms instead of 15.625ms.
@@ -2835,8 +2924,11 @@ async fn handle_session_with_options(
         latest_abr: &latest_abr,
         capture_target_tx: &capture_target_tx,
     };
+    let direct_endpoints_pushed = Arc::new(AtomicBool::new(false));
     let rtc_caps_task = {
         let sess_rtc = Arc::clone(&session);
+        let ep_pushed = Arc::clone(&direct_endpoints_pushed);
+        let ep_provider = direct_endpoints_provider.clone();
         tokio::spawn(async move {
             let mut replied_stream = false;
             while let Ok(caps) = sess_rtc.recv_rtc_capabilities().await {
@@ -2846,6 +2938,13 @@ async fn handle_session_with_options(
                         .await;
                     replied_stream = true;
                 }
+                push_initial_direct_endpoints_if_capable(
+                    &sess_rtc,
+                    host_port,
+                    &ep_pushed,
+                    &ep_provider,
+                )
+                .await;
                 info!(
                     "Negotiated peer RtcCapabilities (0x09): v{}, max_dgram={}B, fec=0x{:02x}, adaptive={}",
                     caps.version, caps.max_datagram_bytes, caps.fec_schemes, caps.adaptive_enabled
@@ -4483,6 +4582,13 @@ async fn handle_session_with_options(
                             .await?;
                         sent_rtc_caps = true;
                     }
+                    push_initial_direct_endpoints_if_capable(
+                        &session,
+                        host_port,
+                        &direct_endpoints_pushed,
+                        &direct_endpoints_provider,
+                    )
+                    .await;
                     info!(
                         "Negotiated peer RtcMediaCapabilities: v{}, max_dgram={}B, fec=0x{:02x}, adaptive={}",
                         version, max_datagram_bytes, fec_schemes, adaptive_enabled
@@ -11852,6 +11958,8 @@ mod tests {
             "8.8.8.8",
             "1.1.1.1",
             "2001:db8::1",
+            "240e:390::42",
+            "fd7a:115c:a1e0::1",
             "::ffff:8.8.8.8",
         ] {
             assert_eq!(
@@ -12364,6 +12472,114 @@ mod tests {
         assert!(
             matches!(after_second_caps, ControlMessage::Pong { ts_us: 890, .. }),
             "second client RtcMediaCapabilities must not emit duplicate host ack; got {after_second_caps:?}"
+        );
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        server.close();
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv_task).await;
+    }
+
+    #[tokio::test]
+    async fn windows_host_pushes_host_direct_endpoints_only_after_rtc_capability_negotiation() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let provider: DirectEndpointsProvider = Arc::new(|port| {
+            Some(ControlMessage::HostDirectEndpoints {
+                lan_ipv4: "192.168.1.42".into(),
+                tailscale_ip: "100.88.1.2".into(),
+                global_ipv6s: vec!["240e:390::42".into()],
+                port,
+            })
+        });
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session_with_endpoints(
+                sess,
+                plat_ref,
+                status_tx,
+                WARM_PAUSE_GRACE_DURATION,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                None,
+                addr.port(),
+                Some(provider),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Vela-IPv6-Client".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Drain 4-message greeting: legacy client receives ZERO unsolicited HostDirectEndpoints.
+        for _ in 0..4 {
+            let msg = tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!matches!(msg, ControlMessage::HostDirectEndpoints { .. }));
+        }
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 101 })
+            .await
+            .unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(pong, ControlMessage::Pong { ts_us: 101, .. }),
+            "legacy client before RTC negotiation must not receive HostDirectEndpoints; got {pong:?}"
+        );
+
+        // Now advertise 0x09 RtcCapabilities -> host replies on 0x09 AND pushes HostDirectEndpoints!
+        let local_hdr = VelaSession::local_rtc_capabilities_header();
+        client
+            .send_rtc_capabilities_stream(local_hdr)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), client.recv_rtc_capabilities())
+            .await
+            .expect("host 0x09 reply timeout")
+            .expect("host 0x09 reply");
+
+        let pushed = tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+            .await
+            .expect("HostDirectEndpoints timeout")
+            .expect("HostDirectEndpoints");
+        assert_eq!(
+            pushed,
+            ControlMessage::HostDirectEndpoints {
+                lan_ipv4: "192.168.1.42".into(),
+                tailscale_ip: "100.88.1.2".into(),
+                global_ipv6s: vec!["240e:390::42".into()],
+                port: addr.port(),
+            }
         );
 
         client

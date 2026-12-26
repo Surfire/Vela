@@ -769,6 +769,7 @@ mod tests {
             host_os: "windows".into(),
             lan_ip: "192.168.1.62".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: 47890,
             fingerprint: fp.into(),
             p2p_endpoint_id: String::new(),
