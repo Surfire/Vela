@@ -2616,7 +2616,8 @@ mod tests {
     }
 
     #[test]
-    fn gcc_cellular_zero_loss_jitter_never_guillotines_app_limited_stream_and_escapes_2mbps_with_single_frame_pacer_drain() {
+    fn gcc_cellular_zero_loss_jitter_never_guillotines_app_limited_stream_and_escapes_2mbps_with_single_frame_pacer_drain()
+     {
         // Reproduce live 2026-12-26 08:36:47Z moving-cellular GTA sawtooth:
         // Baseline 75ms RTT with a single-tick 117ms cellular jitter bump (+42ms, 0% loss, Normal
         // delay, empty pacer) while encoder is app-limited (send=823k < 45% * 4712k, acked=571k)

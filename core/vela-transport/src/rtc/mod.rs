@@ -3036,8 +3036,13 @@ mod tests {
         // staying throttled for 15+ feedbacks on stale EWMA `observed_loss_rate`, and FEC EWMA
         // must decay promptly from the burst spike.
         let t0 = Instant::now();
-        let mut sender =
-            RtcSenderEngine::new(4_500, 50_000, 60, RtcRoutingPolicy::ForceRtcIfNegotiated, t0);
+        let mut sender = RtcSenderEngine::new(
+            4_500,
+            50_000,
+            60,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
         sender.set_peer_capabilities(1, 1080, 0x03, true);
         let _ = sender.evaluate_mode(t0, Duration::from_millis(85), 0.0, Some(1080));
 
