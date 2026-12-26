@@ -1135,6 +1135,25 @@ const DIRECT_QUIC_MIN_RTT_BUCKET: Duration = Duration::from_millis(250);
 const DIRECT_QUIC_BLOAT_MIN_EXCESS: Duration = Duration::from_millis(50);
 /// Minimum cooldown between consecutive delay-driven congestion trims.
 const DIRECT_QUIC_DELAY_TRIM_MIN_COOLDOWN: Duration = Duration::from_millis(150);
+/// Catastrophic single-RTT burst loss threshold (`40 * MTU`, ~48 KiB at `>= 30%` loss ratio)
+/// that immediately engages WAN `loss_cap_bytes` backoff (e.g., an unpaced burst blowing out a
+/// shallow Tailscale/WireGuard/DERP queue with `lost=283/328`).
+const DIRECT_QUIC_CATASTROPHIC_LOSS_MTU_MULT: u64 = 40;
+const DIRECT_QUIC_CATASTROPHIC_LOSS_RATIO_PCT: u64 = 30;
+/// Catastrophic blowout threshold (`>= 80 * MTU`, ~96 KiB lost AND `>= 70%` loss while
+/// `cwnd >= 256 KiB`) where `loss_cap_bytes` also overrides a stale/inflated cooperative
+/// `rtc_cwnd_floor` (e.g., `lost=283/328` = 86% shallow WAN/DERP queue blowout at 1 MiB cwnd).
+/// Below this blackout regime, active `VelaRtc` sessions rely on GCC/TWCC's reordering-immune loss
+/// detector so QUIC's 3-packet reordering threshold on jittery 5G / 240ms WAN links never starves
+/// the media pacer.
+const DIRECT_QUIC_RTC_OVERRIDE_LOSS_MTU_MULT: u64 = 80;
+const DIRECT_QUIC_RTC_OVERRIDE_LOSS_RATIO_PCT: u64 = 70;
+const DIRECT_QUIC_RTC_OVERRIDE_MIN_CWND_BYTES: u64 = 256 * 1024;
+/// Sustained severe-loss threshold (`16 * MTU`, ~19.2 KiB at `>= 15%` loss ratio) requiring two
+/// consecutive severe-loss epochs so a single isolated 5G jitter reordering spike never triggers
+/// false backoff while persistent shallow-queue overflow still backs off smoothly.
+const DIRECT_QUIC_SUSTAINED_LOSS_MTU_MULT: u64 = 16;
+const DIRECT_QUIC_SUSTAINED_LOSS_RATIO_PCT: u64 = 15;
 
 /// Pure, transport-agnostic delay- and BDP-bounding state shared by BOTH Direct QUIC (`quinn`)
 /// and `iroh` P2P (`noq-proto`) CUBIC wrappers so direct UDP, VPN/TUN, and P2P hole-punch/relay
@@ -1162,11 +1181,19 @@ pub(crate) struct DelayBoundState {
     min_rtt: Option<Duration>,
     latest_srtt: Option<Duration>,
     delay_cap_bytes: u64,
+    loss_cap_bytes: u64,
+    loss_cap_overrides_rtc_floor: bool,
     consecutive_bloat_acks: u32,
     last_delay_trim_at: Option<Instant>,
     last_in_flight_bytes: u64,
     in_persistent_congestion: bool,
     seen_real_rtt_sample: bool,
+    loss_window_start: Option<Instant>,
+    loss_window_lost_bytes: u64,
+    loss_window_acked_bytes: u64,
+    prev_loss_window_acked_bytes: u64,
+    last_severe_loss_epoch_at: Option<Instant>,
+    last_loss_trim_at: Option<Instant>,
     rtc_cwnd_floor: Arc<AtomicU64>,
 }
 
@@ -1179,11 +1206,19 @@ impl DelayBoundState {
             min_rtt: None,
             latest_srtt: None,
             delay_cap_bytes: u64::MAX,
+            loss_cap_bytes: u64::MAX,
+            loss_cap_overrides_rtc_floor: false,
             consecutive_bloat_acks: 0,
             last_delay_trim_at: None,
             last_in_flight_bytes: 0,
             in_persistent_congestion: false,
             seen_real_rtt_sample: false,
+            loss_window_start: None,
+            loss_window_lost_bytes: 0,
+            loss_window_acked_bytes: 0,
+            prev_loss_window_acked_bytes: 0,
+            last_severe_loss_epoch_at: None,
+            last_loss_trim_at: None,
             rtc_cwnd_floor,
         }
     }
@@ -1270,11 +1305,22 @@ impl DelayBoundState {
         let floor = (2 * self.current_mtu).max(DIRECT_QUIC_MIN_WINDOW_BYTES);
         let raw = inner_window.min(self.path_max_cwnd());
         if self.in_persistent_congestion {
-            return (2 * self.current_mtu).min(raw).min(self.delay_cap_bytes);
+            return (2 * self.current_mtu)
+                .min(raw)
+                .min(self.delay_cap_bytes)
+                .min(self.loss_cap_bytes);
         }
         let rtc_floor = self.rtc_cwnd_floor.load(Ordering::Relaxed);
         let effective_floor = floor.max(rtc_floor).min(self.path_max_cwnd());
-        let backed = raw.max(effective_floor);
+        let mut backed = raw.max(effective_floor);
+        if self.loss_cap_bytes < u64::MAX {
+            let loss_floor = if self.loss_cap_overrides_rtc_floor {
+                floor
+            } else {
+                effective_floor
+            };
+            backed = backed.min(self.loss_cap_bytes).max(loss_floor);
+        }
         if self.delay_cap_bytes < u64::MAX {
             backed.min(self.delay_cap_bytes).max(floor)
         } else {
@@ -1315,6 +1361,9 @@ impl DelayBoundState {
     ) -> bool {
         self.in_persistent_congestion = false;
         let min_rtt = self.record_rtt_sample(now, srtt);
+        let rtt_window = srtt.max(Duration::from_millis(50));
+        self.roll_loss_window_if_expired(now, rtt_window);
+        self.loss_window_acked_bytes = self.loss_window_acked_bytes.saturating_add(bytes);
         let excess = srtt.saturating_sub(min_rtt);
         let bloat_threshold = (min_rtt / 2).max(DIRECT_QUIC_BLOAT_MIN_EXCESS);
         let recover_threshold = bloat_threshold / 2;
@@ -1353,20 +1402,183 @@ impl DelayBoundState {
                     self.delay_cap_bytes = next;
                 }
             }
+            let loss_cooldown = srtt.max(DIRECT_QUIC_DELAY_TRIM_MIN_COOLDOWN);
+            let loss_cooled_down = self
+                .last_loss_trim_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= loss_cooldown);
+            if excess <= recover_threshold && self.loss_cap_bytes < u64::MAX && loss_cooled_down {
+                // Gentle congestion-avoidance probe (~1/8 of acked bytes, i.e. ~+12.5% per clean
+                // RTT rather than +100% Slow Start) so shallow drop-tail WAN/DERP queues with low
+                // RTT excess do not snap straight back to 1 MiB in a single RTT after cooldown.
+                let step = (bytes / 8).max(1);
+                let next = self.loss_cap_bytes.saturating_add(step);
+                if next >= self.path_max_cwnd() {
+                    self.loss_cap_bytes = u64::MAX;
+                    self.loss_cap_overrides_rtc_floor = false;
+                } else {
+                    self.loss_cap_bytes = next;
+                    let rtc_floor = self.rtc_cwnd_floor.load(Ordering::Relaxed);
+                    if self.loss_cap_overrides_rtc_floor && rtc_floor > 0 && next >= rtc_floor {
+                        self.loss_cap_overrides_rtc_floor = false;
+                    }
+                }
+            }
         }
         false
     }
 
+    fn roll_loss_window_if_expired(&mut self, now: Instant, rtt_window: Duration) {
+        match self.loss_window_start {
+            None => {
+                self.loss_window_start = Some(now);
+                self.loss_window_lost_bytes = 0;
+                self.loss_window_acked_bytes = 0;
+                self.prev_loss_window_acked_bytes = 0;
+            }
+            Some(start) => {
+                let elapsed = now.saturating_duration_since(start);
+                if elapsed > rtt_window {
+                    // A clean full RTT with zero loss breaks any consecutive severe-loss streak so
+                    // periodic 5G radio jitter spikes (e.g. every 500ms) never accumulate across clean RTTs.
+                    if self.loss_window_lost_bytes == 0 && self.loss_window_acked_bytes > 0 {
+                        self.last_severe_loss_epoch_at = None;
+                    }
+                    self.prev_loss_window_acked_bytes = if elapsed <= rtt_window.saturating_mul(2) {
+                        self.loss_window_acked_bytes
+                    } else {
+                        0
+                    };
+                    self.loss_window_start = Some(now);
+                    self.loss_window_lost_bytes = 0;
+                    self.loss_window_acked_bytes = 0;
+                }
+            }
+        }
+    }
+
     pub(crate) fn on_congestion_event(
         &mut self,
+        now: Instant,
         inner_window: u64,
         is_persistent_congestion: bool,
+        lost_bytes: u64,
     ) {
         self.in_persistent_congestion = is_persistent_congestion;
         if self.delay_cap_bytes < u64::MAX {
             self.delay_cap_bytes = self
                 .delay_cap_bytes
                 .min(inner_window.max(DIRECT_QUIC_MIN_WINDOW_BYTES));
+        }
+        if is_persistent_congestion || lost_bytes == 0 {
+            return;
+        }
+        let Some(min_rtt) = self.min_rtt else {
+            return;
+        };
+        if min_rtt < Duration::from_millis(15) {
+            return;
+        }
+
+        let rtt_window = self
+            .latest_srtt
+            .unwrap_or(min_rtt)
+            .max(Duration::from_millis(50));
+        self.roll_loss_window_if_expired(now, rtt_window);
+        self.loss_window_lost_bytes = self.loss_window_lost_bytes.saturating_add(lost_bytes);
+
+        // Two-epoch delivery baseline prevents tumbling-window boundary spikes (e.g., 1ms after
+        // window rollover) from misclassifying 1%..3% random WAN loss as 100% loss.
+        let reference_acked = self
+            .loss_window_acked_bytes
+            .max(self.prev_loss_window_acked_bytes);
+        let window_total = reference_acked
+            .saturating_add(self.loss_window_lost_bytes)
+            .max(self.last_in_flight_bytes)
+            .max(1);
+        let loss_pct = self.loss_window_lost_bytes.saturating_mul(100) / window_total;
+
+        let catastrophic_burst = self.loss_window_lost_bytes
+            >= DIRECT_QUIC_CATASTROPHIC_LOSS_MTU_MULT.saturating_mul(self.current_mtu)
+            && loss_pct >= DIRECT_QUIC_CATASTROPHIC_LOSS_RATIO_PCT;
+        let sustained_severe = self.loss_window_lost_bytes
+            >= DIRECT_QUIC_SUSTAINED_LOSS_MTU_MULT.saturating_mul(self.current_mtu)
+            && loss_pct >= DIRECT_QUIC_SUSTAINED_LOSS_RATIO_PCT;
+
+        let cooldown = rtt_window.max(DIRECT_QUIC_DELAY_TRIM_MIN_COOLDOWN);
+        let cooldown_elapsed = self
+            .last_loss_trim_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= cooldown);
+
+        let should_trim = if catastrophic_burst {
+            true
+        } else if sustained_severe {
+            // Require a prior severe-loss epoch within back-to-back RTTs (at least 1 RTT apart,
+            // at most 3 RTTs apart, with no clean zero-loss RTT in between) so isolated 5G jitter
+            // spikes never trim cwnd, while persistent shallow-queue overflow backs off smoothly.
+            let min_gap = rtt_window;
+            let max_gap = rtt_window.saturating_mul(3);
+            match self.last_severe_loss_epoch_at {
+                Some(prev) => {
+                    let delta = now.saturating_duration_since(prev);
+                    if delta >= min_gap && delta <= max_gap {
+                        true
+                    } else if delta > max_gap {
+                        self.last_severe_loss_epoch_at = Some(now);
+                        false
+                    } else {
+                        false
+                    }
+                }
+                None => {
+                    self.last_severe_loss_epoch_at = Some(now);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        if should_trim {
+            let current = self.effective_window(inner_window);
+            let next_cap = ((current.saturating_mul(7)) / 10).max(DIRECT_QUIC_MIN_WINDOW_BYTES);
+            let rtc_floor = self.rtc_cwnd_floor.load(Ordering::Relaxed);
+            let catastrophic_override_rtc = rtc_floor > 0
+                && catastrophic_burst
+                && self.loss_window_lost_bytes
+                    >= DIRECT_QUIC_RTC_OVERRIDE_LOSS_MTU_MULT.saturating_mul(self.current_mtu)
+                && loss_pct >= DIRECT_QUIC_RTC_OVERRIDE_LOSS_RATIO_PCT
+                && current >= DIRECT_QUIC_RTC_OVERRIDE_MIN_CWND_BYTES;
+            // Allow immediate escalation from a non-override trim to a catastrophic RTC-floor
+            // override within the same burst (e.g. incremental `cong=28` loss reports crossing
+            // 48 KiB before crossing 96 KiB & 70%), while still rate-limiting repeated cuts.
+            let can_escalate_override =
+                catastrophic_override_rtc && !self.loss_cap_overrides_rtc_floor;
+            if cooldown_elapsed || can_escalate_override {
+                let target_cap = if rtc_floor == 0 || catastrophic_override_rtc {
+                    next_cap
+                } else {
+                    // Keep VelaRtc's GCC/TWCC-verified BDP floor intact against QUIC packet-threshold
+                    // reordering on jittery 5G links while still capping excess BBR cwnd above BDP.
+                    next_cap.max(rtc_floor.min(self.path_max_cwnd()))
+                };
+                // Only apply the trim, arm cooldown, and reset the loss window when the cap
+                // actually reduces `current` (or escalates to RTC-floor override). Otherwise an
+                // early 48 KiB threshold hit blocked by `rtc_floor` would wipe `loss_window_lost_bytes`
+                // and prevent incremental `cong=28` calls in the same burst from ever reaching the
+                // 96 KiB & 70% catastrophic override threshold!
+                if target_cap < current || can_escalate_override {
+                    if catastrophic_override_rtc {
+                        self.loss_cap_overrides_rtc_floor = true;
+                    }
+                    self.loss_cap_bytes = self.loss_cap_bytes.min(target_cap);
+                    self.last_loss_trim_at = Some(now);
+                    self.last_severe_loss_epoch_at = Some(now);
+                    self.loss_window_start = Some(now);
+                    self.loss_window_lost_bytes = 0;
+                    self.loss_window_acked_bytes = 0;
+                    self.prev_loss_window_acked_bytes = reference_acked;
+                }
+            }
         }
     }
 
@@ -1381,6 +1593,11 @@ impl DelayBoundState {
     #[cfg(test)]
     pub(crate) fn delay_cap_bytes(&self) -> u64 {
         self.delay_cap_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loss_cap_bytes(&self) -> u64 {
+        self.loss_cap_bytes
     }
 
     #[cfg(test)]
@@ -1514,8 +1731,12 @@ impl quinn::congestion::Controller for DelayBoundedBbr {
     ) {
         self.inner
             .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
-        self.state
-            .on_congestion_event(self.inner.window(), is_persistent_congestion);
+        self.state.on_congestion_event(
+            now,
+            self.inner.window(),
+            is_persistent_congestion,
+            lost_bytes,
+        );
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -13223,6 +13444,162 @@ mod tests {
         }
         // After 25s, the early 2ms bucket (>20s old) must have expired cleanly.
         assert_eq!(ctrl.state.min_rtt, Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn delay_bounded_bbr_preserves_full_throughput_under_3_percent_random_cellular_loss() {
+        use quinn::congestion::{Controller, ControllerFactory};
+
+        let t0 = Instant::now();
+        let rtc_floor_atomic = Arc::new(AtomicU64::new(0));
+        let factory = Arc::new(DelayBoundedBbrConfig::with_rtc_cwnd_floor(
+            rtc_floor_atomic.clone(),
+        ));
+        let mut ctrl = *factory
+            .build(t0, 1200)
+            .into_any()
+            .downcast::<DelayBoundedBbr>()
+            .expect("DelayBoundedBbr");
+
+        // Establish 50ms 5G cellular link with 20 Mbps RTC BDP floor (~168 KiB).
+        let floor = compute_rtc_cwnd_floor_bytes(20_000_000, Duration::from_millis(50));
+        rtc_floor_atomic.store(floor, Ordering::Relaxed);
+
+        let mut now = t0 + Duration::from_millis(50);
+        ctrl.handle_ack_rtt(now, t0, 125_000, false, Duration::from_millis(50));
+        assert_eq!(ctrl.effective_window(), floor);
+
+        // Simulate 12 consecutive RTTs of 3% random packet loss (3 packets = 3,600 B lost vs
+        // ~120,000 B acked per 50ms RTT = ~2.9% loss): `delay_cap_bytes` MUST remain uncapped!
+        for _ in 0..12 {
+            for tick in 0..3u64 {
+                now += Duration::from_millis(15);
+                ctrl.handle_ack_rtt(
+                    now,
+                    now - Duration::from_millis(50),
+                    40_000,
+                    false,
+                    Duration::from_millis(50),
+                );
+                ctrl.on_congestion_event(now, now - Duration::from_millis(50), false, 1_200);
+                let _ = tick;
+            }
+            assert_eq!(
+                ctrl.state.delay_cap_bytes(),
+                u64::MAX,
+                "3% random cellular loss must never engage WAN delay_cap"
+            );
+            assert_eq!(
+                ctrl.state.loss_cap_bytes(),
+                u64::MAX,
+                "3% random cellular loss must never engage WAN burst-loss loss_cap"
+            );
+            assert!(
+                ctrl.effective_window() >= floor,
+                "3% random cellular loss must preserve full RTC BDP throughput floor"
+            );
+        }
+    }
+
+    #[test]
+    fn delay_bounded_bbr_trims_wan_cwnd_and_caps_rtc_floor_on_severe_burst_loss() {
+        use quinn::congestion::{Controller, ControllerFactory};
+
+        let t0 = Instant::now();
+        let rtc_floor_atomic = Arc::new(AtomicU64::new(0));
+        let factory = Arc::new(DelayBoundedBbrConfig::with_rtc_cwnd_floor(
+            rtc_floor_atomic.clone(),
+        ));
+        let mut ctrl = *factory
+            .build(t0, 1200)
+            .into_any()
+            .downcast::<DelayBoundedBbr>()
+            .expect("DelayBoundedBbr");
+
+        // Establish 80ms Tailscale/WireGuard WAN link where ACK compression pushed cwnd to 1 MiB.
+        rtc_floor_atomic.store(DIRECT_QUIC_WAN_MAX_CWND_BYTES, Ordering::Relaxed);
+        let t1 = t0 + Duration::from_millis(80);
+        ctrl.handle_ack_rtt(t1, t0, 54_000, false, Duration::from_millis(80));
+        assert_eq!(ctrl.effective_window(), DIRECT_QUIC_WAN_MAX_CWND_BYTES);
+
+        // Shallow WAN router queue blows out (`lost=283/328` ~ 340 KB lost vs 54 KB acked = 86% loss):
+        // must immediately engage `delay_cap_bytes` at `0.70x` and override `rtc_cwnd_floor`!
+        let t2 = t1 + Duration::from_millis(20);
+        ctrl.on_congestion_event(t2, t1, false, 339_600);
+        let after_first_burst = ctrl.effective_window();
+        let expected_first = (DIRECT_QUIC_WAN_MAX_CWND_BYTES * 7) / 10;
+        assert_eq!(
+            after_first_burst, expected_first,
+            "severe 86% WAN burst loss must trim 1 MiB cwnd by 0.70x immediately"
+        );
+        assert!(ctrl.state.loss_cap_bytes() < DIRECT_QUIC_WAN_MAX_CWND_BYTES);
+
+        // A second severe burst after cooldown trims further (`0.70x` again), never pinned at 1 MiB.
+        let t3 = t2 + Duration::from_millis(200);
+        ctrl.on_congestion_event(t3, t2, false, 150_000);
+        let after_second_burst = ctrl.effective_window();
+        assert!(
+            after_second_burst < after_first_burst,
+            "repeated severe WAN burst loss must keep backing off: first={after_first_burst}, second={after_second_burst}"
+        );
+        assert!(after_second_burst >= DIRECT_QUIC_MIN_WINDOW_BYTES);
+
+        // Clean ACKs after cooldown smoothly relax `loss_cap_bytes` upward gently (not Slow-Start
+        // +100%/RTT back to 1 MiB in a single RTT on shallow drop-tail queues).
+        let t4 = t3 + Duration::from_millis(250);
+        ctrl.handle_ack_rtt(t4, t3, 24_000, false, Duration::from_millis(82));
+        assert!(ctrl.state.loss_cap_bytes() > after_second_burst);
+        assert!(
+            ctrl.state.loss_cap_bytes() < after_second_burst + 24_000,
+            "post-loss recovery must be gentle congestion avoidance, not 1:1 Slow Start"
+        );
+    }
+
+    #[test]
+    fn delay_bounded_bbr_overrides_rtc_floor_on_incremental_congestion_burst_events() {
+        use quinn::congestion::{Controller, ControllerFactory};
+
+        let t0 = Instant::now();
+        let rtc_floor_atomic = Arc::new(AtomicU64::new(0));
+        let factory = Arc::new(DelayBoundedBbrConfig::with_rtc_cwnd_floor(
+            rtc_floor_atomic.clone(),
+        ));
+        let mut ctrl = *factory
+            .build(t0, 1200)
+            .into_any()
+            .downcast::<DelayBoundedBbr>()
+            .expect("DelayBoundedBbr");
+
+        // 80ms WAN link pinned at 1 MiB cwnd via stale/inflated RTC floor.
+        rtc_floor_atomic.store(DIRECT_QUIC_WAN_MAX_CWND_BYTES, Ordering::Relaxed);
+        let t1 = t0 + Duration::from_millis(80);
+        ctrl.handle_ack_rtt(t1, t0, 36_000, false, Duration::from_millis(80));
+        assert_eq!(ctrl.effective_window(), DIRECT_QUIC_WAN_MAX_CWND_BYTES);
+
+        // Simulate real `quinn` incremental loss reporting (`cong=28`, 12 KiB lost per event over
+        // 56ms = 336 KiB lost): early 48 KiB threshold hit must NOT wipe the window or arm a
+        // blocking cooldown before incremental loss reaches the 96 KiB & 70% override regime.
+        let mut now = t1;
+        for _ in 0..28 {
+            now += Duration::from_millis(2);
+            ctrl.on_congestion_event(now, t1, false, 12_000);
+        }
+        let expected_first = (DIRECT_QUIC_WAN_MAX_CWND_BYTES * 7) / 10;
+        assert_eq!(
+            ctrl.effective_window(),
+            expected_first,
+            "incremental 28x12KiB WAN blowout must override 1 MiB rtc_cwnd_floor exactly once per RTT"
+        );
+
+        // Even a 300 KiB clean ACK burst after cooldown must not snap `loss_cap_bytes` straight
+        // back to `u64::MAX` in a single RTT on a shallow drop-tail queue.
+        let t_recover = now + Duration::from_millis(200);
+        ctrl.handle_ack_rtt(t_recover, now, 300_000, false, Duration::from_millis(82));
+        assert!(
+            ctrl.state.loss_cap_bytes() < DIRECT_QUIC_WAN_MAX_CWND_BYTES,
+            "shallow-queue recovery must stay bounded below 1 MiB after one RTT: got {}",
+            ctrl.state.loss_cap_bytes()
+        );
     }
 
     #[test]

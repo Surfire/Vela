@@ -87,6 +87,8 @@ impl PairingPayload {
             #[serde(default)]
             lan: Option<String>,
             #[serde(default)]
+            ipv6: Option<String>,
+            #[serde(default)]
             ts: Option<String>,
             #[serde(default)]
             p2p: Option<String>,
@@ -119,14 +121,17 @@ impl PairingPayload {
                 ips.push(raw_ip);
             }
         }
-        for candidate in [raw_parsed.lan, raw_parsed.ts].into_iter().flatten() {
+        for candidate in [raw_parsed.lan, raw_parsed.ipv6, raw_parsed.ts]
+            .into_iter()
+            .flatten()
+        {
             let trimmed_cand = candidate.trim();
             if trimmed_cand.is_empty() {
                 continue;
             }
             if candidate.chars().any(char::is_whitespace) {
                 return Err(DomainError::InvalidPairingPayload(
-                    "lan/ts entries must not contain whitespace".into(),
+                    "lan/ipv6/ts entries must not contain whitespace".into(),
                 ));
             }
             if !ips.iter().any(|existing| existing == trimmed_cand) {
@@ -202,14 +207,17 @@ mod tests {
         assert_eq!(parsed_legacy.fp, "ab".repeat(32));
         assert!(parsed_legacy.pairing_token.is_none());
 
-        // Live macOS/Windows QR JSON uses `v:1`, `name`, `lan`, `ts` instead of `host`/`ips`
+        // Live macOS/Windows QR JSON uses `v:1`, `name`, `lan`, optional `ipv6`, `ts`
         let live_qr = format!(
-            r#"{{"v":1,"name":"MacBook Pro","lan":"192.168.1.86","ts":"100.97.36.39","port":47890,"fp":"{}","os":"macos"}}"#,
+            r#"{{"v":1,"name":"MacBook Pro","lan":"192.168.1.86","ipv6":"240e:390::42","ts":"100.97.36.39","port":47890,"fp":"{}","os":"macos"}}"#,
             "CD".repeat(32)
         );
         let parsed_live = PairingPayload::from_json(&live_qr).unwrap();
         assert_eq!(parsed_live.host, "MacBook Pro");
-        assert_eq!(parsed_live.ips, vec!["192.168.1.86", "100.97.36.39"]);
+        assert_eq!(
+            parsed_live.ips,
+            vec!["192.168.1.86", "240e:390::42", "100.97.36.39"]
+        );
 
         // Reject invalid version, invalid port, bad fp, and whitespace in ips/p2p/pairing_token
         assert!(

@@ -271,8 +271,12 @@ impl Controller for P2pDelayBoundedCubic {
             lost_bytes,
             largest_lost_pn,
         );
-        self.state
-            .on_congestion_event(self.inner.window(), is_persistent_congestion);
+        self.state.on_congestion_event(
+            now,
+            self.inner.window(),
+            is_persistent_congestion,
+            if is_ecn { 0 } else { lost_bytes },
+        );
     }
 
     fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {

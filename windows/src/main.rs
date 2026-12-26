@@ -91,6 +91,7 @@ struct CliOptions {
     complete_service_update: bool,
     cleanup_old_exe: bool,
     trigger_update: bool,
+    trigger_update_prerelease: bool,
     session_agent: bool,
     no_vdd: bool,
     port_override: Option<u16>,
@@ -162,6 +163,8 @@ where
             opts.cleanup_old_exe = true;
         } else if arg == "--trigger-update" {
             opts.trigger_update = true;
+        } else if arg == "--prerelease" {
+            opts.trigger_update_prerelease = true;
         } else if arg == "--session-agent" {
             opts.session_agent = true;
         } else if arg == "--no-vdd" {
@@ -330,6 +333,99 @@ fn probe_local_hid_idle_secs() -> Option<u64> {
     {
         None
     }
+}
+
+/// Self-heals a stale per-user tray install (e.g. `%LOCALAPPDATA%\Programs\Vela\vela-win.exe`
+/// stuck on v0.8.5) when `VelaHostService` is running a strictly newer verified binary from
+/// `C:\Program Files\Vela\vela-win.exe`: validates reparse points & Authenticode, repoints
+/// `HKCU\...\Run\Vela` if it pointed to the stale per-user binary, and returns the target
+/// `Program Files` binary path to spawn before exiting this stale tray process.
+fn try_handoff_stale_per_user_tray_to_service_binary() -> Result<Option<PathBuf>> {
+    if service::query_service_scm_status() != health::ScmServiceStatus::Running {
+        return Ok(None);
+    }
+    let (svc_ver, svc_build) = if let Some(marker) = config::read_service_instance_marker()
+        && marker.service_pid != 0
+        && service::is_process_alive(marker.service_pid)
+        && !marker.service_version.trim().is_empty()
+    {
+        (
+            marker.service_version,
+            (!marker.service_build.trim().is_empty()).then_some(marker.service_build),
+        )
+    } else if let Some(state) = config::read_fresh_service_state(SERVICE_STATE_MAX_AGE_MS)
+        && !state.service_version.trim().is_empty()
+    {
+        (state.service_version, None)
+    } else {
+        return Ok(None);
+    };
+
+    let current_exe = std::env::current_exe().context("failed to resolve current tray exe")?;
+    let service_exe = service::staged_service_exe_path();
+    let decision = service::decide_stale_per_user_tray_handoff(
+        &current_exe,
+        &service_exe,
+        service_exe.is_file(),
+        &svc_ver,
+        svc_build.as_deref(),
+        APP_VERSION,
+        Some(APP_BUILD),
+    );
+    let service::StaleTrayHandoffDecision::HandoffToServiceBinary { target_exe } = decision else {
+        return Ok(None);
+    };
+
+    config::reject_if_reparse_point(&target_exe)?;
+    if let Some(parent) = target_exe.parent() {
+        config::reject_dir_and_parent_reparse_points(parent)?;
+    }
+    if matches!(
+        vela_win::updater::verify_authenticode_signature(&target_exe)?,
+        vela_win::updater::AuthenticodeStatus::Invalid { .. }
+    ) {
+        anyhow::bail!(
+            "refusing stale per-user tray handoff to invalid Authenticode service binary {}",
+            target_exe.display()
+        );
+    }
+
+    match config::repoint_hkcu_run_if_pointing_to(&current_exe, &target_exe) {
+        Ok(true) => info!(
+            "Updated HKCU Run\\Vela from stale per-user path {} to {}",
+            current_exe.display(),
+            target_exe.display()
+        ),
+        Ok(false) => {}
+        Err(err) => warn!("Failed to repoint HKCU Run\\Vela during tray handoff: {err:#}"),
+    }
+    let _ = vela_win::auto_update::update_hkcu_uninstall_display_version(&svc_ver);
+    Ok(Some(target_exe))
+}
+
+fn spawn_companion_handoff(
+    exe_path: &std::path::Path,
+    background: bool,
+    open_viewer: bool,
+) -> Result<()> {
+    config::reject_if_reparse_point(exe_path)?;
+    let mut cmd = std::process::Command::new(exe_path);
+    if background {
+        cmd.arg("--background");
+    }
+    if open_viewer {
+        cmd.arg("--viewer");
+    }
+    cmd.arg(service::CLEANUP_OLD_EXE_FLAG);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP.0);
+    }
+    cmd.spawn()
+        .with_context(|| format!("failed to launch companion handoff {}", exe_path.display()))?;
+    Ok(())
 }
 
 /// Stages a verified copy of `%ProgramFiles%\Vela\vela-win.exe` into `{localappdata}\Programs\Vela\vela-win.exe.new`
@@ -2276,13 +2372,21 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if opts.trigger_update {
-        if service::signal_service_trigger_update() {
-            println!("Triggered VelaHostService silent update check.");
+        let channel = if opts.trigger_update_prerelease {
+            config::UpdateChannel::Prerelease
+        } else {
+            config::UpdateChannel::Stable
+        };
+        if service::signal_service_trigger_update_for_channel(channel) {
+            println!(
+                "Triggered VelaHostService silent update check (channel={}).",
+                channel.as_str()
+            );
             return Ok(());
         }
         anyhow::bail!(
             "failed to signal VelaHostService silent update event ({})",
-            service::SERVICE_TRIGGER_UPDATE_EVENT_NAME
+            service::trigger_update_event_name_for_channel(channel)
         );
     }
     if opts.cleanup_old_exe
@@ -2393,6 +2497,26 @@ fn main() -> Result<()> {
     }
 
     let is_normal_gui = !is_service_agent && !opts.headless && !opts.service;
+
+    // Stale per-user tray self-heal: if launched from `%LOCALAPPDATA%\Programs\Vela\vela-win.exe`
+    // while `VelaHostService` is running a strictly newer verified binary from `Program Files`,
+    // repoint HKCU Run and hand off directly to the `Program Files` companion binary.
+    if is_normal_gui {
+        match try_handoff_stale_per_user_tray_to_service_binary() {
+            Ok(Some(service_exe)) => {
+                info!(
+                    "Stale per-user tray handing off to newer Program Files companion binary {}",
+                    service_exe.display()
+                );
+                spawn_companion_handoff(&service_exe, opts.start_hidden, opts.open_viewer)?;
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!("Stale per-user tray handoff skipped: {err:#}");
+            }
+        }
+    }
 
     // Zero-UAC Companion cold-start sync: if `VelaHostService` already silently upgraded in the
     // background to a strictly newer `(service_version, service_build)`, self-swap this user-mode
@@ -3784,7 +3908,21 @@ mod windows_shell {
                 exe_dir_writable,
             );
             if route == vela_win::auto_update::UserInstallUpdateRoute::SignalSilentService {
-                if service::signal_service_trigger_update() {
+                let configured_channel = self
+                    .config
+                    .read()
+                    .map(|c| c.update_channel)
+                    .unwrap_or(config::UpdateChannel::Stable);
+                let manifest_is_prerelease = vela_win::updater::parse_semver(&manifest.version)
+                    .is_ok_and(|v| !v.pre_release.is_empty());
+                let trigger_channel = if configured_channel == config::UpdateChannel::Prerelease
+                    || manifest_is_prerelease
+                {
+                    config::UpdateChannel::Prerelease
+                } else {
+                    config::UpdateChannel::Stable
+                };
+                if service::signal_service_trigger_update_for_channel(trigger_channel) {
                     in_flight.store(false, Ordering::SeqCst);
                     self.request_companion_refresh_async();
                     self.ui_window.send_to_ui(&HostToUi::Toast {
@@ -4365,6 +4503,7 @@ mod windows_shell {
                             host_os,
                             lan_ip,
                             tailscale_ip,
+                            global_ipv6s: Vec::new(),
                             port: if port == 0 { 47890 } else { port },
                             fingerprint,
                             p2p_endpoint_id: String::new(),
@@ -4850,10 +4989,9 @@ mod windows_shell {
                             APP_VERSION,
                             Some(APP_BUILD),
                         )
-                        && !self_sync_posted.swap(true, Ordering::AcqRel)
                     {
                         let hwnd_raw = hwnd_slot_bg.load(Ordering::Acquire);
-                        if hwnd_raw != 0 {
+                        if hwnd_raw != 0 && !self_sync_posted.swap(true, Ordering::AcqRel) {
                             let target = HWND(hwnd_raw as *mut core::ffi::c_void);
                             unsafe {
                                 let _ = PostMessageW(
@@ -4883,6 +5021,29 @@ mod windows_shell {
                     }
 
                     let (next_health, state_opt) = companion_health(scm_status, marker.as_ref());
+                    let state_service_newer = state_opt.as_ref().is_some_and(|st| {
+                        !st.service_version.trim().is_empty()
+                            && updater::is_newer_release(
+                                &st.service_version,
+                                None,
+                                APP_VERSION,
+                                Some(APP_BUILD),
+                            )
+                    });
+                    if scm_status == health::ScmServiceStatus::Running && state_service_newer {
+                        let hwnd_raw = hwnd_slot_bg.load(Ordering::Acquire);
+                        if hwnd_raw != 0 && !self_sync_posted.swap(true, Ordering::AcqRel) {
+                            let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(target),
+                                    WM_VELA_COMPANION_SELF_SYNC,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
                     if let Ok(mut hg) = svc_health_bg.write()
                         && *hg != next_health
                     {
@@ -5137,6 +5298,27 @@ mod windows_shell {
                 LRESULT(0)
             }
             WM_VELA_COMPANION_SELF_SYNC => {
+                match super::try_handoff_stale_per_user_tray_to_service_binary() {
+                    Ok(Some(service_exe)) => {
+                        tracing::info!(
+                            "Live Companion stale per-user tray handing off to {}",
+                            service_exe.display()
+                        );
+                        if let Err(err) = super::spawn_companion_handoff(&service_exe, true, false)
+                        {
+                            tracing::warn!("Live Companion handoff failed: {err:#}");
+                        } else {
+                            unsafe {
+                                PostQuitMessage(0);
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!("Live Companion stale per-user handoff skipped: {err:#}");
+                    }
+                }
                 match try_self_sync_companion_to_service_binary() {
                     Ok(Some(upgraded_exe)) => {
                         tracing::info!(
@@ -5460,6 +5642,14 @@ mod tests {
             parse_cli_args(args(&["--trigger-update"])).unwrap(),
             CliOptions {
                 trigger_update: true,
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--trigger-update", "--prerelease"])).unwrap(),
+            CliOptions {
+                trigger_update: true,
+                trigger_update_prerelease: true,
                 ..default_opts.clone()
             }
         );

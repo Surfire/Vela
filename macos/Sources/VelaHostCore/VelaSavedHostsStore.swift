@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Persisted remote Vela host entry for macOS Desktop Viewer one-click reconnection.
@@ -7,6 +8,7 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
     public var hostOs: String
     public var lanIp: String
     public var tailscaleIp: String
+    public var globalIpv6s: [String]
     public var port: UInt16
     public var fingerprint: String
     public var p2pEndpointId: String
@@ -16,6 +18,48 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
     public var audioEnabled: Bool
     public var preferredDisplayTarget: String?
     public var lastConnectedAt: TimeInterval
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, hostOs, lanIp, tailscaleIp, globalIpv6s, port, fingerprint
+        case p2pEndpointId, pairingToken, displayMode, preferredRefreshHz
+        case audioEnabled, preferredDisplayTarget, lastConnectedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        let name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        let hostOs = try c.decodeIfPresent(String.self, forKey: .hostOs) ?? "unknown"
+        let lanIp = try c.decodeIfPresent(String.self, forKey: .lanIp) ?? ""
+        let tailscaleIp = try c.decodeIfPresent(String.self, forKey: .tailscaleIp) ?? ""
+        let globalIpv6s = try c.decodeIfPresent([String].self, forKey: .globalIpv6s) ?? []
+        let port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? 47890
+        let fingerprint = try c.decodeIfPresent(String.self, forKey: .fingerprint) ?? ""
+        let p2pEndpointId = try c.decodeIfPresent(String.self, forKey: .p2pEndpointId) ?? ""
+        let pairingToken = try c.decodeIfPresent(String.self, forKey: .pairingToken) ?? ""
+        let displayMode = try c.decodeIfPresent(VelaViewerDisplayMode.self, forKey: .displayMode) ?? .auto
+        let preferredRefreshHz = try c.decodeIfPresent(UInt16.self, forKey: .preferredRefreshHz) ?? 0
+        let audioEnabled = try c.decodeIfPresent(Bool.self, forKey: .audioEnabled) ?? true
+        let preferredDisplayTarget = try c.decodeIfPresent(String.self, forKey: .preferredDisplayTarget)
+        let lastConnectedAt = try c.decodeIfPresent(TimeInterval.self, forKey: .lastConnectedAt) ?? 0
+        self.init(
+            id: id,
+            name: name,
+            hostOs: hostOs,
+            lanIp: lanIp,
+            tailscaleIp: tailscaleIp,
+            globalIpv6s: globalIpv6s,
+            port: port,
+            fingerprint: fingerprint,
+            p2pEndpointId: p2pEndpointId,
+            pairingToken: pairingToken,
+            displayMode: displayMode,
+            preferredRefreshHz: preferredRefreshHz,
+            audioEnabled: audioEnabled,
+            preferredDisplayTarget: preferredDisplayTarget,
+            lastConnectedAt: lastConnectedAt
+        )
+    }
 
     /// Explicit display target chosen by the user (`"primary"`, `"virtual"`, or `"physical:<id>"`),
     /// or `nil` when the user has not explicitly picked a display (meaning the viewer honors the
@@ -36,6 +80,7 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
         hostOs: String = "unknown",
         lanIp: String = "",
         tailscaleIp: String = "",
+        globalIpv6s: [String] = [],
         port: UInt16 = 47890,
         fingerprint: String = "",
         p2pEndpointId: String = "",
@@ -49,8 +94,28 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
         self.id = id
         self.name = name
         self.hostOs = hostOs.lowercased()
-        self.lanIp = lanIp.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.tailscaleIp = tailscaleIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleanLan = Self.stripIPBrackets(lanIp)
+        var cleanTs = Self.stripIPBrackets(tailscaleIp)
+        var cleanV6 = Self.sanitizeGlobalIPv6s(globalIpv6s)
+        if VelaPairingInfo.isGlobalUnicastIPv6(cleanLan) {
+            let lowered = cleanLan.lowercased()
+            if !cleanV6.contains(lowered) {
+                cleanV6.insert(lowered, at: 0)
+                if cleanV6.count > 8 { cleanV6 = Array(cleanV6.prefix(8)) }
+            }
+            cleanLan = ""
+        }
+        if VelaPairingInfo.isGlobalUnicastIPv6(cleanTs) {
+            let lowered = cleanTs.lowercased()
+            if !cleanV6.contains(lowered) {
+                cleanV6.append(lowered)
+                if cleanV6.count > 8 { cleanV6 = Array(cleanV6.prefix(8)) }
+            }
+            cleanTs = ""
+        }
+        self.lanIp = cleanLan
+        self.tailscaleIp = cleanTs
+        self.globalIpv6s = cleanV6
         self.port = port == 0 ? 47890 : port
         let sanitized = Self.sanitizeIdentityFields(fingerprint: fingerprint, p2pEndpointId: p2pEndpointId)
         self.fingerprint = sanitized.fingerprint
@@ -62,6 +127,155 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
         let trimmedTarget = preferredDisplayTarget?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.preferredDisplayTarget = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
         self.lastConnectedAt = lastConnectedAt
+    }
+
+    public static func stripIPBrackets(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+            return String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed
+    }
+
+    /// Splits `"ip:port"`, `"[ipv6]:port"`, `"[ipv6]"`, bare `"ipv6"`, or bare `"ip"` safely
+    /// without breaking IPv6 colons.
+    public static func splitHostPort(
+        _ raw: String,
+        defaultPort: UInt16 = 47890
+    ) -> (host: String, port: UInt16, hasExplicitPort: Bool) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackPort: UInt16 = defaultPort == 0 ? 47890 : defaultPort
+        guard !trimmed.isEmpty else { return ("", fallbackPort, false) }
+        if trimmed.hasPrefix("["), let closeIdx = trimmed.firstIndex(of: "]") {
+            let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let afterBracket = trimmed[trimmed.index(after: closeIdx)...]
+            if afterBracket.hasPrefix(":"),
+               let parsed = UInt16(afterBracket.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)),
+               parsed > 0 {
+                return (host, parsed, true)
+            }
+            return (host, fallbackPort, false)
+        }
+        let colonCount = trimmed.reduce(into: 0) { count, ch in
+            if ch == ":" { count += 1 }
+        }
+        if colonCount == 1, let colonIdx = trimmed.firstIndex(of: ":") {
+            let host = String(trimmed[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let portStr = String(trimmed[trimmed.index(after: colonIdx)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let parsed = UInt16(portStr), parsed > 0 {
+                return (host, parsed, true)
+            }
+        }
+        // Bare IPv6 (`colonCount >= 2`) or bare IPv4/hostname (`colonCount == 0`)
+        return (trimmed, fallbackPort, false)
+    }
+
+    /// Formats an IPv4/IPv6/hostname + port safely as `"ip:port"` or `"[ipv6]:port"`,
+    /// preserving any explicit port already present on `raw`.
+    public static func formatEndpoint(host raw: String, defaultPort: UInt16) -> String {
+        let parsed = splitHostPort(raw, defaultPort: defaultPort)
+        guard !parsed.host.isEmpty else { return "" }
+        if parsed.host.contains(":") {
+            return "[\(parsed.host)]:\(parsed.port)"
+        }
+        return "\(parsed.host):\(parsed.port)"
+    }
+
+    /// Filters and deduplicates a list of candidate IPv6 strings down to valid Global Unicast IPv6 literals.
+    public static func sanitizeGlobalIPv6s(_ rawList: [String]) -> [String] {
+        var out: [String] = []
+        for raw in rawList {
+            let clean = stripIPBrackets(raw).lowercased()
+            guard VelaPairingInfo.isGlobalUnicastIPv6(clean) else { continue }
+            if !out.contains(clean) {
+                out.append(clean)
+                if out.count >= 8 { break }
+            }
+        }
+        return out
+    }
+
+    /// Returns `true` when `remote` represents a WAN, Tailscale (`100.64.0.0/10` / `fd7a:115c:a1e0::`),
+    /// Global IPv6, or P2P route. Safely parses bracketed (`[240e::1]:47890`) and bare IPv6 literals.
+    public static func isWanRemoteAddress(_ remote: String) -> Bool {
+        let trimmed = remote.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty { return false }
+        if trimmed.contains("p2p") { return true }
+        let ip = splitHostPort(trimmed).host
+        if ip.isEmpty || ip == "localhost" { return false }
+        if ip.hasPrefix("127.") || ip.hasPrefix("192.168.") || ip.hasPrefix("10.") || ip.hasPrefix("169.254.") {
+            return false
+        }
+        if ip.hasPrefix("172.") {
+            let parts = ip.split(separator: ".")
+            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
+                return false
+            }
+        }
+        var in6 = in6_addr()
+        if ip.withCString({ inet_pton(AF_INET6, $0, &in6) }) == 1 {
+            let bytes = withUnsafeBytes(of: in6) { Array($0) }
+            if bytes.count == 16 {
+                // Loopback ::1
+                if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
+                    return false
+                }
+                // IPv4-mapped ::ffff:a.b.c.d
+                if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
+                    let mappedV4 = "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+                    return isWanRemoteAddress(mappedV4)
+                }
+                // Tailscale IPv6 ULA fd7a:115c:a1e0::/48 -> WAN
+                if bytes[0] == 0xfd && bytes[1] == 0x7a
+                    && bytes[2] == 0x11 && bytes[3] == 0x5c
+                    && bytes[4] == 0xa1 && bytes[5] == 0xe0 {
+                    return true
+                }
+                // Link-local fe80::/10 or private ULA fc00::/7 -> LAN
+                if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) || (bytes[0] & 0xfe) == 0xfc {
+                    return false
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    /// Applies live `ControlMessage::HostDirectEndpoints` updates onto this saved host record.
+    /// Returns `true` when any endpoint field changed.
+    @discardableResult
+    public mutating func applyDirectEndpoints(
+        lanIpv4: String,
+        tailscaleIp: String,
+        globalIpv6s: [String],
+        port: UInt16
+    ) -> Bool {
+        let prevLan = self.lanIp
+        let prevTs = self.tailscaleIp
+        let prevV6 = self.globalIpv6s
+        let prevPort = self.port
+
+        let cleanLan = Self.stripIPBrackets(lanIpv4)
+        if !cleanLan.isEmpty && !VelaPairingInfo.isGlobalUnicastIPv6(cleanLan) {
+            self.lanIp = cleanLan
+        }
+        let cleanTs = Self.stripIPBrackets(tailscaleIp)
+        if !cleanTs.isEmpty && !VelaPairingInfo.isGlobalUnicastIPv6(cleanTs) {
+            self.tailscaleIp = cleanTs
+        }
+        let cleanV6 = Self.sanitizeGlobalIPv6s(globalIpv6s)
+        if !cleanV6.isEmpty {
+            self.globalIpv6s = cleanV6
+        }
+        if port > 0 {
+            self.port = port
+        }
+        return prevLan != self.lanIp
+            || prevTs != self.tailscaleIp
+            || prevV6 != self.globalIpv6s
+            || prevPort != self.port
     }
 
     /// Returns `true` iff `raw` is a canonical 64-hex SHA-256 TLS certificate fingerprint
@@ -123,17 +337,23 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
         return copy
     }
 
-    /// Builds a comma-separated `"ip:port"` candidate string for `VelaClientBridge.connect`.
+    /// Builds a comma-separated `"ip:port"` / `"[ipv6]:port"` candidate string for `VelaClientBridge.connect`.
     public var candidatesCSV: String? {
         var parts: [String] = []
+        func appendCandidate(_ raw: String) {
+            let formatted = Self.formatEndpoint(host: raw, defaultPort: port)
+            if !formatted.isEmpty && !parts.contains(formatted) {
+                parts.append(formatted)
+            }
+        }
         if !lanIp.isEmpty {
-            parts.append(lanIp.contains(":") ? lanIp : "\(lanIp):\(port)")
+            appendCandidate(lanIp)
+        }
+        for ipv6 in globalIpv6s {
+            appendCandidate(ipv6)
         }
         if !tailscaleIp.isEmpty {
-            let ts = tailscaleIp.contains(":") ? tailscaleIp : "\(tailscaleIp):\(port)"
-            if !parts.contains(ts) {
-                parts.append(ts)
-            }
+            appendCandidate(tailscaleIp)
         }
         return parts.isEmpty ? nil : parts.joined(separator: ",")
     }
@@ -142,9 +362,11 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
     public var subtitle: String {
         var pieces: [String] = []
         if !lanIp.isEmpty {
-            pieces.append("\(lanIp):\(port)")
+            pieces.append(Self.formatEndpoint(host: lanIp, defaultPort: port))
+        } else if let firstV6 = globalIpv6s.first {
+            pieces.append(Self.formatEndpoint(host: firstV6, defaultPort: port))
         } else if !tailscaleIp.isEmpty {
-            pieces.append("\(tailscaleIp):\(port)")
+            pieces.append(Self.formatEndpoint(host: tailscaleIp, defaultPort: port))
         }
         if !p2pEndpointId.isEmpty {
             pieces.append("P2P")
@@ -237,6 +459,7 @@ public final class VelaSavedHostsStore: @unchecked Sendable {
                     hostOs: incoming.hostOs == "unknown" ? prev.hostOs : incoming.hostOs,
                     lanIp: incoming.lanIp.isEmpty ? prev.lanIp : incoming.lanIp,
                     tailscaleIp: incoming.tailscaleIp.isEmpty ? prev.tailscaleIp : incoming.tailscaleIp,
+                    globalIpv6s: incoming.globalIpv6s.isEmpty ? prev.globalIpv6s : incoming.globalIpv6s,
                     port: incoming.port == 0 ? prev.port : incoming.port,
                     fingerprint: incoming.fingerprint.isEmpty ? prev.fingerprint : incoming.fingerprint,
                     p2pEndpointId: incoming.p2pEndpointId.isEmpty ? prev.p2pEndpointId : incoming.p2pEndpointId,

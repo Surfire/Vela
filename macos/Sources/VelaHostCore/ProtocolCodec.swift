@@ -2535,6 +2535,27 @@ public enum ProtocolCodec {
                 adaptiveEnabled: adaptiveEnabled
             )
 
+        case "HostDirectEndpoints":
+            guard let o = val as? [String: Any] else { return nil }
+            let lanIpv4 = (o["lan_ipv4"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let tailscaleIp = (o["tailscale_ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawIpv6s = (o["global_ipv6s"] as? [String]) ?? []
+            var globalIpv6s: [String] = []
+            for raw in rawIpv6s {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && !globalIpv6s.contains(clean) {
+                    globalIpv6s.append(clean)
+                    if globalIpv6s.count >= 8 { break }
+                }
+            }
+            let port = clampedUInt16(o["port"])
+            return .hostDirectEndpoints(
+                lanIpv4: lanIpv4,
+                tailscaleIp: tailscaleIp,
+                globalIpv6s: globalIpv6s,
+                port: port
+            )
+
         case "DesktopStateV2":
             guard let o = val as? [String: Any] else { return nil }
             let state = VelaDesktopStateV2(
@@ -2679,6 +2700,12 @@ public enum VelaHostControlMessage: Sendable, Equatable {
         maxDatagramBytes: UInt16,
         fecSchemes: UInt8,
         adaptiveEnabled: Bool
+    )
+    case hostDirectEndpoints(
+        lanIpv4: String,
+        tailscaleIp: String,
+        globalIpv6s: [String],
+        port: UInt16
     )
     case desktopStateV2(VelaDesktopStateV2)
     case displayGeometryV2(

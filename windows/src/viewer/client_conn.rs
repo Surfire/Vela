@@ -283,7 +283,8 @@ pub fn ensure_client_identity_configured() -> PathBuf {
     .clone()
 }
 
-/// Returns `true` when `remote_label` looks like a WAN, Tailscale (`100.x`), or P2P route.
+/// Returns `true` when `remote_label` looks like a WAN, Tailscale (`100.x` / `fd7a:115c:a1e0::`),
+/// or P2P route. Properly handles bracketed (`[240e::1]:47890`) and bare IPv6 literals.
 pub fn is_likely_wan_remote(remote_label: &str) -> bool {
     let trimmed = remote_label.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
@@ -292,25 +293,33 @@ pub fn is_likely_wan_remote(remote_label: &str) -> bool {
     if trimmed.contains("p2p") {
         return true;
     }
-    let ip = trimmed
-        .split(':')
-        .next()
-        .unwrap_or(&trimmed)
-        .trim_matches(['[', ']']);
-    if ip == "localhost"
-        || ip == "::1"
-        || ip.starts_with("127.")
-        || ip.starts_with("192.168.")
-        || ip.starts_with("10.")
-    {
+    let (host, _) = crate::viewer::saved_hosts::split_host_port(&trimmed);
+    if host == "localhost" {
         return false;
     }
-    if let Some(rest) = ip.strip_prefix("172.")
-        && let Some(second_str) = rest.split('.').next()
-        && let Ok(second) = second_str.parse::<u8>()
-        && (16..=31).contains(&second)
-    {
-        return false;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                !(v4.is_loopback() || v4.is_private() || v4.is_link_local())
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return !(mapped.is_loopback()
+                        || mapped.is_private()
+                        || mapped.is_link_local());
+                }
+                if v6.is_loopback() {
+                    return false;
+                }
+                let segs = v6.segments();
+                if segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0 {
+                    return true;
+                }
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                !(is_link_local || is_ula)
+            }
+        };
     }
     true
 }
@@ -637,6 +646,12 @@ where
             supports_display_geometry_v2: true,
         };
         let _ = session.send_control(&ext_caps).await;
+        // Advertise vela-rtc over UniStreamKind::RtcCapabilities (0x09) so both macOS and Windows
+        // Hosts activate vela-rtc AND push live `HostDirectEndpoints` (Global IPv6 / LAN / Tailscale)
+        // while keeping legacy v0.6/v0.7 hosts 100% Stream-0 compatible.
+        let _ = session
+            .send_rtc_capabilities_stream(VelaSession::local_rtc_capabilities_header())
+            .await;
 
         // Flush any outbound commands buffered while waiting for `HelloAck` in FIFO order.
         while let Some(cmd) = pending_outbound.pop_front() {
@@ -909,6 +924,18 @@ where
         }
     });
 
+    let sess_rtc = Arc::clone(&session);
+    let cb_rtc = Arc::clone(cb);
+    let id_rtc = slot_id.clone();
+    let rtc_caps_task = tokio::spawn(async move {
+        while let Ok(caps) = sess_rtc.recv_rtc_capabilities().await {
+            cb_rtc(ClientSlotEvent::Control {
+                slot_id: id_rtc.clone(),
+                msg: caps.into_control_message(),
+            });
+        }
+    });
+
     let sess_file = Arc::clone(&session);
     let cb_file = Arc::clone(cb);
     let id_file = slot_id.clone();
@@ -1009,6 +1036,20 @@ where
                 ctrl_res = &mut recv_fut => {
                     match ctrl_res {
                         Ok(msg) => {
+                            if let ControlMessage::RtcMediaCapabilities {
+                                version,
+                                max_datagram_bytes,
+                                fec_schemes,
+                                adaptive_enabled,
+                            } = &msg
+                            {
+                                session.set_peer_rtc_capabilities(
+                                    *version,
+                                    *max_datagram_bytes,
+                                    *fec_schemes,
+                                    *adaptive_enabled,
+                                );
+                            }
                             if let ControlMessage::FileProgress { transfer_id, error, .. } = &msg
                                 && !error.is_empty()
                             {
@@ -1096,6 +1137,7 @@ where
     session.close();
     media_task.abort();
     cursor_task.abort();
+    rtc_caps_task.abort();
     file_accept_task.abort();
     (kind, reason)
 }
@@ -1115,6 +1157,13 @@ mod tests {
         assert!(is_likely_wan_remote("100.95.127.57:47890"));
         assert!(is_likely_wan_remote("p2p:abcdef123456"));
         assert!(is_likely_wan_remote("8.8.8.8:47890"));
+        assert!(!is_likely_wan_remote("[::1]:47890"));
+        assert!(!is_likely_wan_remote("::1"));
+        assert!(!is_likely_wan_remote("[fe80::1]:47890"));
+        assert!(!is_likely_wan_remote("[fd00::1]:47890"));
+        assert!(is_likely_wan_remote("[240e:390::1]:47890"));
+        assert!(is_likely_wan_remote("240e:390::1"));
+        assert!(is_likely_wan_remote("[fd7a:115c:a1e0::5]:47890"));
     }
 
     #[test]
@@ -1232,6 +1281,7 @@ mod tests {
             host_os: "windows".into(),
             lan_ip: "127.0.0.1".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: addr.port(),
             fingerprint: fp.clone(),
             p2p_endpoint_id: String::new(),
@@ -1289,6 +1339,7 @@ mod tests {
             host_os: "windows".into(),
             lan_ip: "127.0.0.1".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: addr.port(),
             fingerprint: fp,
             p2p_endpoint_id: String::new(),
@@ -1391,6 +1442,7 @@ mod tests {
             host_os: "windows".into(),
             lan_ip: "127.0.0.1".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: addr.port(),
             fingerprint: fp,
             p2p_endpoint_id: String::new(),
@@ -1513,6 +1565,7 @@ mod tests {
             host_os: "windows".into(),
             lan_ip: "127.0.0.1".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: addr.port(),
             fingerprint: fp,
             p2p_endpoint_id: String::new(),
@@ -1608,6 +1661,7 @@ mod tests {
             host_os: "windows".into(),
             lan_ip: "127.0.0.1".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: blackhole_port,
             fingerprint: String::new(),
             p2p_endpoint_id: String::new(),
@@ -1812,6 +1866,7 @@ mod tests {
             host_os: "windows".into(),
             lan_ip: "127.0.0.1".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port,
             fingerprint: fp,
             p2p_endpoint_id: String::new(),

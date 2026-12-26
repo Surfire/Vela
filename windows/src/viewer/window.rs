@@ -4212,16 +4212,33 @@ mod win32 {
             {
                 draft.p2p_endpoint_id = recovered_p2p;
             }
-            if draft.lan_ip.is_empty()
-                && !remote_label.is_empty()
+            if !remote_label.is_empty()
                 && !remote_label.contains("p2p")
                 && let Ok(sock) = remote_label.parse::<std::net::SocketAddr>()
             {
                 let ip = sock.ip().to_string();
-                if ip.starts_with("100.") {
-                    draft.tailscale_ip = ip;
-                } else {
-                    draft.lan_ip = ip;
+                match sock.ip() {
+                    std::net::IpAddr::V6(v6) if crate::pairing::is_global_unicast_ipv6(v6) => {
+                        if !draft.global_ipv6s.contains(&ip) {
+                            draft.global_ipv6s.insert(0, ip);
+                            draft.global_ipv6s.truncate(8);
+                        }
+                    }
+                    std::net::IpAddr::V6(v6)
+                        if v6.segments()[0] == 0xfd7a
+                            && v6.segments()[1] == 0x115c
+                            && v6.segments()[2] == 0xa1e0 =>
+                    {
+                        draft.tailscale_ip = ip;
+                    }
+                    _ if draft.lan_ip.is_empty() => {
+                        if ip.starts_with("100.") {
+                            draft.tailscale_ip = ip;
+                        } else {
+                            draft.lan_ip = ip;
+                        }
+                    }
+                    _ => {}
                 }
                 draft.port = sock.port();
             }
@@ -4349,6 +4366,28 @@ mod win32 {
                             self.apply_display_target_to_remote(false);
                         }
                         self.repaint_toolbar();
+                    }
+                    self.notify_slots_changed();
+                }
+                ControlMessage::HostDirectEndpoints {
+                    lan_ipv4,
+                    tailscale_ip,
+                    global_ipv6s,
+                    port,
+                } => {
+                    let mut saved_update = None;
+                    self.pool.update_slot(slot_id, |s| {
+                        if s.saved_host.apply_direct_endpoints(
+                            &lan_ipv4,
+                            &tailscale_ip,
+                            &global_ipv6s,
+                            port,
+                        ) {
+                            saved_update = Some(s.saved_host.clone());
+                        }
+                    });
+                    if let Some(su) = saved_update {
+                        let _ = self.saved_store.upsert(su);
                     }
                     self.notify_slots_changed();
                 }
@@ -7458,6 +7497,7 @@ mod cross_platform_tests {
             host_os: "windows".into(),
             lan_ip: "192.168.1.50".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: 47890,
             fingerprint: String::new(),
             p2p_endpoint_id: String::new(),
@@ -8305,6 +8345,7 @@ mod tests {
             host_os: "windows".to_string(),
             lan_ip: "127.0.0.1".to_string(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: addr.port(),
             fingerprint: fp,
             p2p_endpoint_id: String::new(),
@@ -8655,6 +8696,7 @@ mod tests {
             host_os: "windows".to_string(),
             lan_ip: "127.0.0.1".to_string(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: addr.port(),
             fingerprint: fp,
             p2p_endpoint_id: String::new(),
@@ -8798,6 +8840,7 @@ mod tests {
             host_os: "windows".to_string(),
             lan_ip: "127.0.0.1".to_string(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: addr.port(),
             fingerprint: fp,
             p2p_endpoint_id: String::new(),
@@ -9051,6 +9094,7 @@ mod host_tests {
                 host_os: "macos".into(),
                 lan_ip: "192.168.1.20".into(),
                 tailscale_ip: String::new(),
+                global_ipv6s: Vec::new(),
                 port: 47890,
                 fingerprint: fp.into(),
                 p2p_endpoint_id: String::new(),
@@ -9216,6 +9260,7 @@ mod host_tests {
             host_os: "windows".into(),
             lan_ip: "192.168.1.99".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: 47890,
             fingerprint: "ee".repeat(32),
             p2p_endpoint_id: String::new(),

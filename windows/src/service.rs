@@ -54,6 +54,13 @@ pub const CLEANUP_OLD_EXE_FLAG: &str = "--cleanup-old-exe";
 /// without passing any URLs, file paths, or bytes across the user -> `LocalSystem` boundary.
 pub const SERVICE_TRIGGER_UPDATE_EVENT_NAME: &str = r"Global\VelaServiceTriggerUpdate";
 
+/// Companion zero-data ACL-protected Win32 event (`Global\VelaServiceTriggerPrereleaseUpdate`)
+/// allowing the active interactive user's Companion UI (when switched to the Prerelease channel or
+/// invoked via `--trigger-update --prerelease`) to request an Ed25519-verified Prerelease feed
+/// check without passing any untrusted payload across the user -> `LocalSystem` boundary.
+pub const SERVICE_TRIGGER_PRERELEASE_UPDATE_EVENT_NAME: &str =
+    r"Global\VelaServiceTriggerPrereleaseUpdate";
+
 /// Sentinel returned by `WTSGetActiveConsoleSessionId` when no console session is attached.
 pub const INVALID_SESSION_ID: u32 = 0xFFFF_FFFF;
 
@@ -376,10 +383,33 @@ pub fn resolve_service_update_channel(
     has_explicit_system_config: bool,
     service_version: &str,
 ) -> crate::config::UpdateChannel {
+    resolve_service_update_channel_for_trigger(
+        configured_channel,
+        has_explicit_system_config,
+        service_version,
+        false,
+    )
+}
+
+/// Resolves the effective update channel for `LocalSystem` `VelaHostService`, taking into account
+/// whether the interactive user explicitly signaled [`SERVICE_TRIGGER_PRERELEASE_UPDATE_EVENT_NAME`].
+///
+/// - When `%ProgramData%\Vela\config.json` exists (`has_explicit_system_config == true`), strictly
+///   honors its administrator-pinned `configured_channel`.
+/// - Otherwise, if `trigger_requested_prerelease == true`, checks the signed Prerelease feed even
+///   when the currently running service binary is a Stable build.
+pub fn resolve_service_update_channel_for_trigger(
+    configured_channel: crate::config::UpdateChannel,
+    has_explicit_system_config: bool,
+    service_version: &str,
+    trigger_requested_prerelease: bool,
+) -> crate::config::UpdateChannel {
     if has_explicit_system_config {
         return configured_channel;
     }
-    if configured_channel == crate::config::UpdateChannel::Prerelease {
+    if trigger_requested_prerelease
+        || configured_channel == crate::config::UpdateChannel::Prerelease
+    {
         return crate::config::UpdateChannel::Prerelease;
     }
     if let Ok(ver) = crate::updater::parse_semver(service_version)
@@ -390,16 +420,80 @@ pub fn resolve_service_update_channel(
     configured_channel
 }
 
+/// Selects the zero-data Win32 service trigger event name for the requested update channel.
+pub fn trigger_update_event_name_for_channel(
+    channel: crate::config::UpdateChannel,
+) -> &'static str {
+    match channel {
+        crate::config::UpdateChannel::Stable => SERVICE_TRIGGER_UPDATE_EVENT_NAME,
+        crate::config::UpdateChannel::Prerelease => SERVICE_TRIGGER_PRERELEASE_UPDATE_EVENT_NAME,
+    }
+}
+
 /// Signals `VelaHostService` in Session 0 via the zero-data ACL-protected event
 /// `Global\VelaServiceTriggerUpdate` to run an immediate Ed25519-verified silent update check.
 pub fn signal_service_trigger_update() -> bool {
+    signal_service_trigger_update_for_channel(crate::config::UpdateChannel::Stable)
+}
+
+/// Signals `VelaHostService` in Session 0 via the channel-appropriate zero-data ACL-protected event
+/// (`Global\VelaServiceTriggerUpdate` for Stable, `Global\VelaServiceTriggerPrereleaseUpdate` for
+/// Prerelease).
+pub fn signal_service_trigger_update_for_channel(channel: crate::config::UpdateChannel) -> bool {
     #[cfg(windows)]
     {
-        windows_impl::signal_named_event_win32(SERVICE_TRIGGER_UPDATE_EVENT_NAME)
+        windows_impl::signal_named_event_win32(trigger_update_event_name_for_channel(channel))
     }
     #[cfg(not(windows))]
     {
+        let _ = channel;
         false
+    }
+}
+
+/// Decision for self-healing a stale per-user tray binary (`%LOCALAPPDATA%\Programs\Vela\vela-win.exe`)
+/// when `VelaHostService` is running a strictly newer release from `%ProgramFiles%\Vela\vela-win.exe`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StaleTrayHandoffDecision {
+    KeepCurrent,
+    HandoffToServiceBinary { target_exe: PathBuf },
+}
+
+/// Returns `true` when `path` is a per-user installed `vela-win.exe` (e.g.
+/// `%LOCALAPPDATA%\Programs\Vela\vela-win.exe` or `%LOCALAPPDATA%\Vela\vela-win.exe`).
+pub fn is_per_user_vela_exe_path(path: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    norm.ends_with("\\vela-win.exe")
+        && (norm.contains("\\appdata\\local\\programs\\vela\\")
+            || norm.contains("\\appdata\\local\\vela\\"))
+}
+
+/// Pure testable decision helper: determines whether a running interactive tray process launched
+/// from a stale per-user path should hand off to the verified `%ProgramFiles%\Vela\vela-win.exe`
+/// service binary and exit.
+pub fn decide_stale_per_user_tray_handoff(
+    current_exe: &Path,
+    service_exe: &Path,
+    service_exe_exists: bool,
+    service_version: &str,
+    service_build: Option<&str>,
+    app_version: &str,
+    app_build: Option<&str>,
+) -> StaleTrayHandoffDecision {
+    if !service_exe_exists || !is_safe_service_binary_path(service_exe) {
+        return StaleTrayHandoffDecision::KeepCurrent;
+    }
+    if is_safe_service_binary_path(current_exe) || !is_per_user_vela_exe_path(current_exe) {
+        return StaleTrayHandoffDecision::KeepCurrent;
+    }
+    if !crate::updater::is_newer_release(service_version, service_build, app_version, app_build) {
+        return StaleTrayHandoffDecision::KeepCurrent;
+    }
+    StaleTrayHandoffDecision::HandoffToServiceBinary {
+        target_exe: service_exe.to_path_buf(),
     }
 }
 
@@ -878,19 +972,19 @@ pub(crate) use windows_impl::enumerate_wts_sessions;
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        COMPLETE_SERVICE_UPDATE_FLAG, SERVICE_TRIGGER_UPDATE_EVENT_NAME,
-        SESSION_AGENT_GRACEFUL_SHUTDOWN_MS, SESSION_CRASH_THROTTLE_DELAY,
-        SESSION_CRASH_THROTTLE_WINDOW, SOFTWARE_SAS_GENERATION_ALL, SOFTWARE_SAS_POLICY_SUBKEY,
-        SOFTWARE_SAS_POLICY_VALUE, SecurityEventAclTracker, ServiceSessionDecision,
-        VELA_FIREWALL_RULE_NAME, VELA_SERVICE_APP_FIREWALL_RULE_NAME, VELA_SERVICE_DESCRIPTION,
-        VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME, WTS_SESSION_CHANGE_COALESCE_MAX_WAIT,
-        WTS_SESSION_CHANGE_COALESCE_WINDOW, WtsSessionCandidate, build_firewall_netsh_args,
-        build_service_command_line, build_service_program_firewall_netsh_args,
-        build_session_agent_command_line, decide_service_session_action,
-        is_safe_service_binary_path, resolve_service_update_channel,
-        select_target_interactive_session, session_agent_stop_event_name,
-        should_throttle_session_respawn, staged_service_dir, staged_service_exe_path,
-        system32_executable_path,
+        COMPLETE_SERVICE_UPDATE_FLAG, SERVICE_TRIGGER_PRERELEASE_UPDATE_EVENT_NAME,
+        SERVICE_TRIGGER_UPDATE_EVENT_NAME, SESSION_AGENT_GRACEFUL_SHUTDOWN_MS,
+        SESSION_CRASH_THROTTLE_DELAY, SESSION_CRASH_THROTTLE_WINDOW, SOFTWARE_SAS_GENERATION_ALL,
+        SOFTWARE_SAS_POLICY_SUBKEY, SOFTWARE_SAS_POLICY_VALUE, SecurityEventAclTracker,
+        ServiceSessionDecision, VELA_FIREWALL_RULE_NAME, VELA_SERVICE_APP_FIREWALL_RULE_NAME,
+        VELA_SERVICE_DESCRIPTION, VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME,
+        WTS_SESSION_CHANGE_COALESCE_MAX_WAIT, WTS_SESSION_CHANGE_COALESCE_WINDOW,
+        WtsSessionCandidate, build_firewall_netsh_args, build_service_command_line,
+        build_service_program_firewall_netsh_args, build_session_agent_command_line,
+        decide_service_session_action, is_safe_service_binary_path,
+        resolve_service_update_channel_for_trigger, select_target_interactive_session,
+        session_agent_stop_event_name, should_throttle_session_respawn, staged_service_dir,
+        staged_service_exe_path, system32_executable_path,
     };
     use crate::{auto_update, config, updater};
     use anyhow::{Context, Result, ensure};
@@ -2062,11 +2156,18 @@ mod windows_impl {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ServiceUpdateWake {
+        trigger: auto_update::AutoUpdateTrigger,
+        prerelease_requested: bool,
+    }
+
     fn wait_on_update_trigger_or_stop(
         trigger_raw: isize,
+        prerelease_trigger_raw: isize,
         duration: Duration,
         stop_flag: &AtomicBool,
-    ) -> Option<auto_update::AutoUpdateTrigger> {
+    ) -> Option<ServiceUpdateWake> {
         let deadline = Instant::now() + duration;
         loop {
             if stop_flag.load(Ordering::SeqCst) || SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -2074,16 +2175,53 @@ mod windows_impl {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Some(auto_update::AutoUpdateTrigger::BackgroundPoll);
+                return Some(ServiceUpdateWake {
+                    trigger: auto_update::AutoUpdateTrigger::BackgroundPoll,
+                    prerelease_requested: false,
+                });
             }
             let slice_ms = (deadline - now).as_millis().min(1_000) as u32;
-            if trigger_raw != 0 {
-                let h = HANDLE(trigger_raw as *mut c_void);
-                if unsafe { WaitForSingleObject(h, slice_ms) } == WAIT_OBJECT_0 {
-                    return Some(auto_update::AutoUpdateTrigger::UserRequested);
+            match (trigger_raw != 0, prerelease_trigger_raw != 0) {
+                (true, true) => {
+                    let handles = [
+                        HANDLE(trigger_raw as *mut c_void),
+                        HANDLE(prerelease_trigger_raw as *mut c_void),
+                    ];
+                    let wait = unsafe { WaitForMultipleObjects(&handles, false, slice_ms) };
+                    if wait == WAIT_OBJECT_0 {
+                        return Some(ServiceUpdateWake {
+                            trigger: auto_update::AutoUpdateTrigger::UserRequested,
+                            prerelease_requested: false,
+                        });
+                    }
+                    if wait.0 == WAIT_OBJECT_0.0 + 1 {
+                        return Some(ServiceUpdateWake {
+                            trigger: auto_update::AutoUpdateTrigger::UserRequested,
+                            prerelease_requested: true,
+                        });
+                    }
                 }
-            } else {
-                std::thread::sleep(Duration::from_millis(slice_ms as u64));
+                (true, false) => {
+                    let h = HANDLE(trigger_raw as *mut c_void);
+                    if unsafe { WaitForSingleObject(h, slice_ms) } == WAIT_OBJECT_0 {
+                        return Some(ServiceUpdateWake {
+                            trigger: auto_update::AutoUpdateTrigger::UserRequested,
+                            prerelease_requested: false,
+                        });
+                    }
+                }
+                (false, true) => {
+                    let h = HANDLE(prerelease_trigger_raw as *mut c_void);
+                    if unsafe { WaitForSingleObject(h, slice_ms) } == WAIT_OBJECT_0 {
+                        return Some(ServiceUpdateWake {
+                            trigger: auto_update::AutoUpdateTrigger::UserRequested,
+                            prerelease_requested: true,
+                        });
+                    }
+                }
+                (false, false) => {
+                    std::thread::sleep(Duration::from_millis(slice_ms as u64));
+                }
             }
         }
     }
@@ -2135,11 +2273,13 @@ mod windows_impl {
         Ok(verified_exe)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_service_auto_updater_loop(
         service_version: String,
         service_build: String,
         service_started_at: Instant,
         trigger_raw: isize,
+        prerelease_trigger_raw: isize,
         stop_flag: Arc<AtomicBool>,
         prepared_slot: Arc<Mutex<Option<PreparedServiceUpdate>>>,
         apply_ready_flag: Arc<AtomicBool>,
@@ -2157,10 +2297,16 @@ mod windows_impl {
                 auto_update::SERVICE_UPDATE_POLL_INTERVAL
             };
 
-            let Some(trigger) = wait_on_update_trigger_or_stop(trigger_raw, wait_dur, &stop_flag)
-            else {
+            let Some(wake) = wait_on_update_trigger_or_stop(
+                trigger_raw,
+                prerelease_trigger_raw,
+                wait_dur,
+                &stop_flag,
+            ) else {
                 break;
             };
+            let trigger = wake.trigger;
+            let prerelease_requested = wake.prerelease_requested;
 
             let cfg = config::HostConfig::load_for_service_agent();
             if trigger == auto_update::AutoUpdateTrigger::BackgroundPoll && !cfg.auto_update {
@@ -2180,6 +2326,10 @@ mod windows_impl {
                 continue;
             }
 
+            if prerelease_requested && let Some(prev) = cached_staged.take() {
+                let _ = std::fs::remove_file(&prev.staged_exe_path);
+            }
+
             if cached_staged.is_none() {
                 if trigger == auto_update::AutoUpdateTrigger::UserRequested {
                     let _ =
@@ -2194,10 +2344,11 @@ mod windows_impl {
                         });
                 }
 
-                let effective_channel = resolve_service_update_channel(
+                let effective_channel = resolve_service_update_channel_for_trigger(
                     cfg.update_channel,
                     config::system_service_config_path().is_file(),
                     &service_version,
+                    prerelease_requested,
                 );
                 match updater::check_for_updates_with_build(
                     &service_version,
@@ -2734,8 +2885,17 @@ mod windows_impl {
         let trigger_event_guard =
             create_acl_auto_reset_event(SERVICE_TRIGGER_UPDATE_EVENT_NAME, &initial_trigger_sddl)
                 .map(HandleGuard);
+        let prerelease_trigger_event_guard = create_acl_auto_reset_event(
+            SERVICE_TRIGGER_PRERELEASE_UPDATE_EVENT_NAME,
+            &initial_trigger_sddl,
+        )
+        .map(HandleGuard);
         let mut trigger_acl_tracker = SecurityEventAclTracker::new(initial_user_sid.as_deref());
         let trigger_raw = trigger_event_guard
+            .as_ref()
+            .map(|g| g.0.0 as isize)
+            .unwrap_or(0);
+        let prerelease_trigger_raw = prerelease_trigger_event_guard
             .as_ref()
             .map(|g| g.0.0 as isize)
             .unwrap_or(0);
@@ -2758,6 +2918,7 @@ mod windows_impl {
                         build_bg,
                         service_started_at,
                         trigger_raw,
+                        prerelease_trigger_raw,
                         stop_bg,
                         slot_bg,
                         ready_bg,
@@ -2807,13 +2968,22 @@ mod windows_impl {
         let mut last_spawn_by_session: Option<(u32, Instant)> = None;
 
         loop {
-            if let Some(ref trig) = trigger_event_guard {
+            if trigger_event_guard.is_some() || prerelease_trigger_event_guard.is_some() {
                 let cur_user_sid = config::active_interactive_user_sid();
                 let mut next_tracker = trigger_acl_tracker.clone();
-                if let Some(new_sddl) = next_tracker.poll_next_sddl(cur_user_sid.as_deref())
-                    && apply_kernel_object_dacl_from_sddl_win32(trig.0, &new_sddl).is_ok()
-                {
-                    trigger_acl_tracker = next_tracker;
+                if let Some(new_sddl) = next_tracker.poll_next_sddl(cur_user_sid.as_deref()) {
+                    let mut all_ok = true;
+                    if let Some(ref trig) = trigger_event_guard {
+                        all_ok &=
+                            apply_kernel_object_dacl_from_sddl_win32(trig.0, &new_sddl).is_ok();
+                    }
+                    if let Some(ref pre_trig) = prerelease_trigger_event_guard {
+                        all_ok &=
+                            apply_kernel_object_dacl_from_sddl_win32(pre_trig.0, &new_sddl).is_ok();
+                    }
+                    if all_ok {
+                        trigger_acl_tracker = next_tracker;
+                    }
                 }
             }
 
@@ -3392,6 +3562,99 @@ mod tests {
         assert_eq!(
             resolve_service_update_channel(UpdateChannel::Prerelease, true, "0.8.5"),
             UpdateChannel::Prerelease
+        );
+        // Zero-data prerelease trigger event lets Stable service binary check signed Prerelease
+        // feed when no %ProgramData%\Vela\config.json pins Stable.
+        assert_eq!(
+            resolve_service_update_channel_for_trigger(UpdateChannel::Stable, false, "0.8.6", true),
+            UpdateChannel::Prerelease
+        );
+        // Explicit %ProgramData%\Vela\config.json pinning Stable still overrides interactive trigger.
+        assert_eq!(
+            resolve_service_update_channel_for_trigger(UpdateChannel::Stable, true, "0.8.6", true),
+            UpdateChannel::Stable
+        );
+        assert_eq!(
+            trigger_update_event_name_for_channel(UpdateChannel::Stable),
+            r"Global\VelaServiceTriggerUpdate"
+        );
+        assert_eq!(
+            trigger_update_event_name_for_channel(UpdateChannel::Prerelease),
+            r"Global\VelaServiceTriggerPrereleaseUpdate"
+        );
+    }
+
+    #[test]
+    fn stale_per_user_tray_hands_off_only_to_newer_program_files_service_binary() {
+        let per_user = Path::new(r"C:\Users\Alice\AppData\Local\Programs\Vela\vela-win.exe");
+        let prog_files = Path::new(r"C:\Program Files\Vela\vela-win.exe");
+        let dev_build = Path::new(r"D:\src\vela\target\debug\vela-win.exe");
+
+        assert_eq!(
+            decide_stale_per_user_tray_handoff(
+                per_user,
+                prog_files,
+                true,
+                "0.8.7-rc.1",
+                Some("53"),
+                "0.8.5",
+                Some("48"),
+            ),
+            StaleTrayHandoffDecision::HandoffToServiceBinary {
+                target_exe: prog_files.to_path_buf()
+            }
+        );
+        // Same or older service version -> KeepCurrent
+        assert_eq!(
+            decide_stale_per_user_tray_handoff(
+                per_user,
+                prog_files,
+                true,
+                "0.8.5",
+                Some("48"),
+                "0.8.5",
+                Some("48"),
+            ),
+            StaleTrayHandoffDecision::KeepCurrent
+        );
+        // Already running from Program Files -> KeepCurrent
+        assert_eq!(
+            decide_stale_per_user_tray_handoff(
+                prog_files,
+                prog_files,
+                true,
+                "0.8.7-rc.1",
+                Some("53"),
+                "0.8.5",
+                Some("48"),
+            ),
+            StaleTrayHandoffDecision::KeepCurrent
+        );
+        // Dev build outside per-user install dir -> KeepCurrent
+        assert_eq!(
+            decide_stale_per_user_tray_handoff(
+                dev_build,
+                prog_files,
+                true,
+                "0.8.7-rc.1",
+                Some("53"),
+                "0.8.5",
+                Some("48"),
+            ),
+            StaleTrayHandoffDecision::KeepCurrent
+        );
+        // Missing Program Files binary -> KeepCurrent
+        assert_eq!(
+            decide_stale_per_user_tray_handoff(
+                per_user,
+                prog_files,
+                false,
+                "0.8.7-rc.1",
+                Some("53"),
+                "0.8.5",
+                Some("48"),
+            ),
+            StaleTrayHandoffDecision::KeepCurrent
         );
     }
 

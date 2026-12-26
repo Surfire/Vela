@@ -5,6 +5,27 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.7-rc.2] - 2026-12-26
+
+> **Vela v0.8.7-rc.2 候选版（build 54）：网络层与公网直连彻底加固（修复 `DelayBoundedBbr` 在 Tailscale/DERP 浅队列突发丢包下被 `1 MiB` 窗口锁死的问题、在 WAN/`<15 Mbps` 路径关闭未限速 4K 静帧爆灌、全端打通 Windows/macOS 公网 Global IPv6 直连 `HostDirectEndpoints` 绕过 VPN 双重封装与裸 IPv6 括号解析、修复 Windows `config.json` UTF-8 BOM 兼容、GUI 测试版通道直通 Session-0 服务静默升级及旧版用户态托盘自动切换）**
+
+### 核心更新（简体中文）
+
+- **公网 QUIC 突发丢包防护与 WAN 静帧防爆灌（#128）**
+  - **拥塞窗口突发丢包保护**：`DelayBoundState` 对连续突发丢包（如浅队列 `lost=283/328, cong=28`）新增累计统计与灾难级 `rtc_cwnd_floor` 退避覆盖（按 `0.70×` 收紧并采用温和拥塞避免恢复），同时保持 `<=3%` 蜂窝随机丢包零降速。
+  - **WAN / 低码率禁用自动 4K 静帧爆灌**：Windows 采集端在 `wan=true` 或 `<15 Mbps` 路径自动抑制 250ms 空闲 4K `0x04` 静帧叠加（保留锁屏/UAC 静帧与 LAN 高带宽清晰静帧），彻底消除公网 300–400KB 无节拍 UDP 突发导致的 `0.1–0.4 fps` 卡死。
+- **跨端公网 Global IPv6 直连闭环（#128）**
+  - **Windows Host 广播公网 IPv6**：新增 Win32 `GetAdaptersAddresses(AF_INET6)` 探测（自动过滤隧道/代理/虚拟网卡与回环/链路本地/ULA），向对端推送 `ControlMessage::HostDirectEndpoints`。
+  - **macOS / Windows Viewer 与域解析统一修复**：支持解码持久化 `HostDirectEndpoints` 与 QR `"ipv6"` 字段并纳入并行拨号竞速；统一按 `[ipv6]:port` 格式化并修正裸 IPv6 冒号拆分及 Tailscale IPv6 (`fd7a:115c:a1e0::`) 分类。
+- **Windows 配置与无感升级体验闭环（#128）**
+  - `config.json` 读取自动剥离 UTF-8 BOM（兼容 PowerShell 5.1 写入）；新增零数据 ACL 事件 `Global\VelaServiceTriggerPrereleaseUpdate` 使 GUI 测试版通道一键直通 Session-0 静默升级；旧版 `%LOCALAPPDATA%\Programs\Vela` 用户态托盘检测到更新版 `Program Files` 服务时自动拉起新版并退出。
+
+### Highlights (English)
+
+- **WAN Burst-Loss Hardening, Global IPv6 Direct Bypass & Windows Updater Hygiene (#128)**: Added incremental catastrophic burst-loss protection with congestion-avoidance recovery to `DelayBoundState` (preserving 3% cellular random-loss immunity), suppressed unpaced automatic 4K idle `StillFrame` bursts on WAN/`<15 Mbps` links, wired Global IPv6 discovery & `HostDirectEndpoints` across Windows Host and macOS/Windows Viewers with proper `[ipv6]:port` formatting and Tailscale IPv6 classification, stripped UTF-8 BOMs in Windows config parsing, added `Global\VelaServiceTriggerPrereleaseUpdate` for GUI prerelease silent updates, and added automatic stale per-user tray handoff to the upgraded `Program Files` companion binary.
+
+---
+
 ## [0.8.7-rc.1] - 2026-12-26
 
 > **Vela v0.8.7-rc.1 候选版（build 53）：第一性原理全链路低延迟音频/控制与游戏画质重构（`ext_v3` 10ms `RestrictedLowDelay` Opus + `0x19` 冗余音频 Datagram、Android Rust 直喂 `AAUDIO_USAGE_GAME` 单层环、修复 Rust NDK 硬解 `0ms` 低延迟直出 Split-Brain 与天玑/三星/麒麟扩展键、根治 LAN `stream <-> rtc` 横跳与 Windows `15.625ms` 定时器截断、新增手机 `NATIVE` 原生 1:1 点对点超清档位与 Windows 4K 低带宽自动 GPU 下采样、新增免 ADB 12 项端侧媒体遥测回传）**
