@@ -441,6 +441,35 @@ class OrientationLayoutReconciler {
 
     companion object {
         const val DUPLICATE_TOAST_SUPPRESS_WINDOW_MS: Long = 1_500L
+
+        /**
+         * Host virtual-display geometry (`SetOrientation`) must ONLY be synchronized while
+         * `SessionActivity` is in the foreground AND holds window focus.
+         *
+         * Switching out of a landscape fullscreen game to a portrait launcher/chat app dispatches
+         * `onConfigurationChanged(PORTRAIT)` while the activity is paused or unfocused; forwarding
+         * that transient background flip resizes the Windows virtual monitor (`2600x1200 ->
+         * 1200x2600 -> 2600x1200`) underneath the fullscreen game and permanently displaces its
+         * window/swapchain rect.
+         */
+        fun canSyncHostGeometry(isForeground: Boolean, hasWindowFocus: Boolean): Boolean =
+            isForeground && hasWindowFocus
+
+        /**
+         * Uses the full resize debounce window (`>= 250ms`) on the first geometry check after
+         * returning from background/unfocused state so brief OEM app-switch rotation animations
+         * settle back to landscape before deciding whether a host `SetOrientation` is needed.
+         */
+        fun resolveGeometrySyncDebounceMs(
+            trigger: GeometrySyncTrigger,
+            orientationDebounceMs: Long,
+            resizeDebounceMs: Long,
+            resumeSettleActive: Boolean
+        ): Long = when {
+            resumeSettleActive -> maxOf(orientationDebounceMs, resizeDebounceMs)
+            trigger == GeometrySyncTrigger.ORIENTATION_FLIP -> orientationDebounceMs
+            else -> resizeDebounceMs
+        }
     }
 }
 

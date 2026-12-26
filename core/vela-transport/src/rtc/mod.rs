@@ -847,8 +847,17 @@ impl RtcSenderEngine {
             ((f64::from(media_bitrate_kbps)) * (1.0 + fec_ratio) * wan_burst_mult)
                 .round()
                 .clamp(floor_kbps, 80_000.0) as u32;
-        if (self.observed_loss_rate > gcc::GCC_SEVERE_LOSS_THRESHOLD
-            || (allow_moderate_loss_cap && self.observed_loss_rate > 0.035)
+        // Gate `pacer_drain_cap` on live active loss (`recent_feedback_loss_rate` once real `0x18`
+        // feedback has arrived) rather than the sticky FEC EWMA `observed_loss_rate`: after a
+        // transient cellular handover burst (e.g. 65% loss -> 0% loss), clamping FramePacer down to
+        // 800 kbps while live loss is already 0% starves capture ingress into an 8fps death spiral.
+        let active_loss_rate = if self.feedback_received > 0 {
+            self.recent_feedback_loss_rate
+        } else {
+            self.observed_loss_rate
+        };
+        if (active_loss_rate > gcc::GCC_SEVERE_LOSS_THRESHOLD
+            || (allow_moderate_loss_cap && active_loss_rate > 0.035)
             || self.rate_ctrl.gcc().bandwidth_usage() == BandwidthUsage::Overusing)
             && let Some(acked_kbps) = effective_acked
             && acked_kbps > 0
@@ -1256,7 +1265,9 @@ impl RtcSenderEngine {
         } else if sample_loss >= self.observed_loss_rate {
             self.observed_loss_rate += (sample_loss - self.observed_loss_rate) * 0.45;
         } else {
-            let decay = if self.observed_loss_rate > 0.012 {
+            let decay = if self.observed_loss_rate > 0.022 {
+                0.35
+            } else if self.observed_loss_rate > 0.012 {
                 0.15
             } else {
                 0.03
@@ -3014,6 +3025,92 @@ mod tests {
                 .measured_ceiling_kbps()
                 .is_some(),
             "genuine congested VelaRtc exit must export proven bottleneck ceiling"
+        );
+    }
+
+    #[test]
+    fn cellular_burst_loss_recovery_releases_pacer_drain_cap_and_decays_fec_promptly() {
+        // Reproduce live 2026-12-26 08:20:50Z moving-hotspot burst loss (65% loss -> 0% loss):
+        // once live receiver feedback returns to 0% loss with Normal delay, FramePacer MUST
+        // immediately release its 800 kbps drain cap back to >= target_bitrate_kbps instead of
+        // staying throttled for 15+ feedbacks on stale EWMA `observed_loss_rate`, and FEC EWMA
+        // must decay promptly from the burst spike.
+        let t0 = Instant::now();
+        let mut sender = RtcSenderEngine::new(
+            4_500,
+            50_000,
+            60,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
+        sender.set_peer_capabilities(1, 1080, 0x03, true);
+        let _ = sender.evaluate_mode(t0, Duration::from_millis(85), 0.0, Some(1080));
+
+        // 1) Transient 65% cellular burst loss with low acked throughput (77 kbps).
+        sender.last_proven_acked_kbps = Some((t0, 77));
+        let burst_fb = VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: 1,
+            echo_send_ts_us: 100_000,
+            hold_time_us: 0,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: 1,
+            pli_gop_id: 0,
+            loss_rate_q16: ((0.65 * 65535.0) as u16),
+            twcc_samples: Vec::new(),
+            nack_entries: Vec::new(),
+        };
+        let _ = sender.on_feedback(
+            &burst_fb,
+            t0 + Duration::from_millis(250),
+            Duration::from_millis(300),
+        );
+        assert!(
+            sender.pacer_rate_bps() < 1_200_000,
+            "active 65% burst loss should engage pacer_drain_cap, got {} bps",
+            sender.pacer_rate_bps()
+        );
+
+        // 2) Live loss returns to 0% with Normal delay -> pacer_drain_cap must release IMMEDIATELY.
+        let clean_fb = VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: 2,
+            echo_send_ts_us: 200_000,
+            hold_time_us: 0,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: 2,
+            pli_gop_id: 0,
+            loss_rate_q16: 0,
+            twcc_samples: Vec::new(),
+            nack_entries: Vec::new(),
+        };
+        let _ = sender.on_feedback(
+            &clean_fb,
+            t0 + Duration::from_millis(500),
+            Duration::from_millis(90),
+        );
+        assert!(
+            sender.pacer_rate_bps() >= 2_000_000,
+            "0%-loss live feedback must immediately release pacer_drain_cap to >= 2 Mbps, got {} bps",
+            sender.pacer_rate_bps()
+        );
+
+        // 3) After 8 clean feedbacks, burst-spiked observed_loss_rate must decay below 1.5%.
+        for seq in 3..=9u32 {
+            let fb = VideoFeedbackDatagram {
+                feedback_seq: seq,
+                ..clean_fb.clone()
+            };
+            let _ = sender.on_feedback(
+                &fb,
+                t0 + Duration::from_millis(u64::from(seq) * 250),
+                Duration::from_millis(90),
+            );
+        }
+        assert!(
+            sender.observed_loss_rate < 0.015,
+            "observed_loss_rate should decay cleanly below 1.5% within 8 clean feedbacks, got {:.4}",
+            sender.observed_loss_rate
         );
     }
 }
