@@ -1,6 +1,31 @@
 package app.vela.android.audio
 
+import android.os.Build
+import java.util.Locale
 import kotlin.math.abs
+
+/**
+ * Device-quirk policy matching Google Oboe `QuirksManager`:
+ * - Huawei / Honor HarmonyOS & EMUI firmware frequently grants `AAUDIO_SHARING_MODE_EXCLUSIVE`
+ *   (MMAP) while outputting dead silence on built-in Histen quad-speaker pipelines.
+ * - Pre-Android 12 (`API < 31`) OEM MMAP Exclusive HALs also exhibit widespread silent/corrupt quirks.
+ *
+ * Returning `false` opens AAudio directly in `AAUDIO_SHARING_MODE_SHARED` + `LOW_LATENCY`
+ * (`USAGE_MEDIA`, AudioFlinger FAST mixer) while preserving `EXCLUSIVE` on Android 12+ non-Huawei devices.
+ */
+internal fun shouldAllowExclusiveAaudio(
+    manufacturer: String?,
+    brand: String?,
+    sdkInt: Int
+): Boolean {
+    if (sdkInt < 31) return false
+    val mfg = manufacturer?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    val br = brand?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    if (mfg.contains("huawei") || mfg.contains("honor") || br.contains("huawei") || br.contains("honor")) {
+        return false
+    }
+    return true
+}
 
 /**
  * Internal seam over `VelaNativeAudio` JNI methods so pure JVM tests can verify
@@ -9,6 +34,8 @@ import kotlin.math.abs
  */
 internal interface NativeAudioBridge {
     fun open(sampleRate: Int, channels: Int): Long
+    fun open(sampleRate: Int, channels: Int, allowExclusive: Boolean): Long =
+        open(sampleRate, channels)
     fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int
     fun writeOpus(handle: Long, opusBytes: ByteArray?, sampleRate: Int, channels: Int): Int = -2
     fun setMuted(handle: Long, muted: Boolean)
@@ -28,9 +55,16 @@ object VelaNativeAudio {
     }
 
     internal val jniBridge: NativeAudioBridge = object : NativeAudioBridge {
-        override fun open(sampleRate: Int, channels: Int): Long = try {
+        override fun open(sampleRate: Int, channels: Int): Long =
+            open(sampleRate, channels, allowExclusive = true)
+
+        override fun open(sampleRate: Int, channels: Int, allowExclusive: Boolean): Long = try {
             check(nativeLoaded)
-            nativeOpen(sampleRate, channels)
+            try {
+                nativeOpenEx(sampleRate, channels, allowExclusive)
+            } catch (_: UnsatisfiedLinkError) {
+                nativeOpen(sampleRate, channels)
+            }
         } catch (_: UnsatisfiedLinkError) {
             0L
         } catch (_: Throwable) {
@@ -90,6 +124,9 @@ object VelaNativeAudio {
     external fun nativeOpen(sampleRate: Int, channels: Int): Long
 
     @JvmStatic
+    external fun nativeOpenEx(sampleRate: Int, channels: Int, allowExclusive: Boolean): Long
+
+    @JvmStatic
     external fun nativeWritePcm16(handle: Long, pcm: ShortArray, count: Int): Int
 
     @JvmStatic
@@ -124,7 +161,12 @@ internal class AaudioPcmSink(
     private val sleepMs: (Long) -> Unit = { Thread.sleep(it) },
     private val maxRouteRetryAttempts: Int = DEFAULT_ROUTE_RETRY_ATTEMPTS,
     private val routeRetryIntervalMs: Long = DEFAULT_ROUTE_RETRY_INTERVAL_MS,
-    private val routeRetryWindowMs: Long = DEFAULT_ROUTE_RETRY_WINDOW_MS
+    private val routeRetryWindowMs: Long = DEFAULT_ROUTE_RETRY_WINDOW_MS,
+    private val allowExclusive: Boolean = shouldAllowExclusiveAaudio(
+        manufacturer = Build.MANUFACTURER,
+        brand = Build.BRAND,
+        sdkInt = Build.VERSION.SDK_INT
+    )
 ) : AudioPcmSink {
 
     private val nativeStateLock = Any()
@@ -284,7 +326,7 @@ internal class AaudioPcmSink(
             return false
         }
 
-        val handle = bridge.open(sampleRate, channels)
+        val handle = bridge.open(sampleRate, channels, allowExclusive)
         if (handle != 0L) {
             synchronized(nativeStateLock) {
                 nativeHandle = handle
@@ -611,7 +653,7 @@ internal class AaudioPcmSink(
 
     private fun tryReopenNativeAndWriteOpusLocked(opusBytes: ByteArray?): Boolean {
         if (configuredRate <= 0 || configuredChannels <= 0) return false
-        val reopened = bridge.open(configuredRate, configuredChannels)
+        val reopened = bridge.open(configuredRate, configuredChannels, allowExclusive)
         if (reopened == 0L) return false
         val retryWritten = bridge.writeOpus(reopened, opusBytes, configuredRate, configuredChannels)
         if (retryWritten >= 0) {
@@ -636,7 +678,7 @@ internal class AaudioPcmSink(
 
     private fun tryReopenNativeAndWriteLocked(sampleCount: Int): Boolean {
         if (configuredRate <= 0 || configuredChannels <= 0) return false
-        val reopened = bridge.open(configuredRate, configuredChannels)
+        val reopened = bridge.open(configuredRate, configuredChannels, allowExclusive)
         if (reopened == 0L) return false
         val retryWritten = bridge.writePcm16(reopened, shortScratch, sampleCount)
         if (retryWritten >= 0) {

@@ -2835,7 +2835,7 @@ class SessionActivity : FragmentActivity() {
             !player.isMuted() &&
             kotlin.math.abs(player.getPlaybackSpeed() - VelaAudioPlayer.DEFAULT_PLAYBACK_SPEED) <= 0.01f &&
             !player.isLiveSpeechActive()
-        val targetHandle = if (eligible) player.currentDirectAaudioHandle() else 0L
+        val targetHandle = if (eligible) player.prepareDirectAaudioHandle() else 0L
         if (!eligible || targetHandle <= 0L) {
             unbindDirectAaudioSink()
             return

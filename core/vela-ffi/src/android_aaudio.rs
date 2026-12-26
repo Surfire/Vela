@@ -45,6 +45,50 @@ const AAUDIO_ADAPTIVE_DECAY_CLEAN_PACKETS: u32 = 200;
 /// Target AAudio HAL buffer size in hardware bursts (2 bursts = lowest stable double-buffered HAL).
 pub(crate) const AAUDIO_HAL_BUFFER_BURSTS: i32 = 2;
 
+pub(crate) const AAUDIO_FORMAT_PCM_I16: i32 = 1;
+pub(crate) const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
+pub(crate) const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
+pub(crate) const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
+pub(crate) const AAUDIO_USAGE_MEDIA: i32 = 1;
+pub(crate) const AAUDIO_USAGE_GAME: i32 = 14;
+
+const AAUDIO_ATTEMPTS_WITH_EXCLUSIVE: [(i32, i32); 4] = [
+    (AAUDIO_SHARING_MODE_EXCLUSIVE, AAUDIO_FORMAT_PCM_I16),
+    (AAUDIO_SHARING_MODE_EXCLUSIVE, AAUDIO_FORMAT_PCM_FLOAT),
+    (AAUDIO_SHARING_MODE_SHARED, AAUDIO_FORMAT_PCM_I16),
+    (AAUDIO_SHARING_MODE_SHARED, AAUDIO_FORMAT_PCM_FLOAT),
+];
+
+const AAUDIO_ATTEMPTS_SHARED_ONLY: [(i32, i32); 2] = [
+    (AAUDIO_SHARING_MODE_SHARED, AAUDIO_FORMAT_PCM_I16),
+    (AAUDIO_SHARING_MODE_SHARED, AAUDIO_FORMAT_PCM_FLOAT),
+];
+
+/// Returns the ordered `(sharing_mode, pcm_format)` probe list for opening AAudio.
+///
+/// Devices with known MMAP Exclusive silent-output firmware quirks (e.g. Huawei/Honor HarmonyOS
+/// Histen DSP or Android < 12 / API < 31) pass `allow_exclusive = false` so AAudio opens directly
+/// on the low-latency `SHARED` FAST mixer path instead of opening a silent `EXCLUSIVE` MMAP stream.
+#[inline]
+pub(crate) fn aaudio_open_attempts(allow_exclusive: bool) -> &'static [(i32, i32)] {
+    if allow_exclusive {
+        &AAUDIO_ATTEMPTS_WITH_EXCLUSIVE
+    } else {
+        &AAUDIO_ATTEMPTS_SHARED_ONLY
+    }
+}
+
+/// Uses `AAUDIO_USAGE_MEDIA` on shared-only quirked devices (matching `AudioTrack` speaker/Histen
+/// routing) and `AAUDIO_USAGE_GAME` when low-latency exclusive mode is enabled.
+#[inline]
+pub(crate) fn aaudio_usage_for_exclusive(allow_exclusive: bool) -> i32 {
+    if allow_exclusive {
+        AAUDIO_USAGE_GAME
+    } else {
+        AAUDIO_USAGE_MEDIA
+    }
+}
+
 #[inline]
 fn monotonic_audio_now_us() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -1060,12 +1104,7 @@ mod imp {
     const RTLD_NOW: c_int = 2;
     const AAUDIO_OK: i32 = 0;
     const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
-    const AAUDIO_FORMAT_PCM_I16: i32 = 1;
-    const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
-    const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
-    const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
-    const AAUDIO_USAGE_GAME: i32 = 14;
     const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
     const AAUDIO_CALLBACK_RESULT_STOP: i32 = 1;
 
@@ -1268,22 +1307,23 @@ mod imp {
 
     impl AaudioPcmSink {
         pub(crate) fn open(sample_rate: i32, channels: i32) -> Option<Self> {
+            Self::open_with_options(sample_rate, channels, true)
+        }
+
+        pub(crate) fn open_with_options(
+            sample_rate: i32,
+            channels: i32,
+            allow_exclusive: bool,
+        ) -> Option<Self> {
             if !(8_000..=192_000).contains(&sample_rate) || !(1..=2).contains(&channels) {
                 return None;
             }
             let syms = symbols()?;
 
-            // Try low-latency PCM_I16 and PCM_FLOAT across EXCLUSIVE -> SHARED modes (modern
-            // Android 14-17 / Qualcomm / vivo MMAP fast-paths commonly prefer PCM_FLOAT).
-            // Allocate a fresh `AaudioSharedState` with 40ms pre-roll per attempt so a failed open
-            // can never poison the fallback stream's state.
-            let attempts = [
-                (AAUDIO_SHARING_MODE_EXCLUSIVE, AAUDIO_FORMAT_PCM_I16),
-                (AAUDIO_SHARING_MODE_EXCLUSIVE, AAUDIO_FORMAT_PCM_FLOAT),
-                (AAUDIO_SHARING_MODE_SHARED, AAUDIO_FORMAT_PCM_I16),
-                (AAUDIO_SHARING_MODE_SHARED, AAUDIO_FORMAT_PCM_FLOAT),
-            ];
-            for (sharing_mode, requested_format) in attempts {
+            // Try low-latency PCM_I16 and PCM_FLOAT across EXCLUSIVE -> SHARED (or SHARED-only on
+            // Huawei/Honor / Android <12 where MMAP EXCLUSIVE can open silently with zero output).
+            let usage = super::aaudio_usage_for_exclusive(allow_exclusive);
+            for &(sharing_mode, requested_format) in super::aaudio_open_attempts(allow_exclusive) {
                 let shared = Arc::new(AaudioSharedState::with_preroll(
                     channels as usize,
                     sample_rate as usize,
@@ -1295,6 +1335,7 @@ mod imp {
                     channels,
                     sharing_mode,
                     requested_format,
+                    usage,
                 ) {
                     return Some(Self {
                         syms,
@@ -1313,13 +1354,14 @@ mod imp {
             channels: i32,
             sharing_mode: i32,
             requested_format: i32,
+            usage: i32,
         ) -> Option<StreamResource> {
             let mut builder: *mut AAudioStreamBuilder = ptr::null_mut();
             if unsafe { (syms.create_builder)(&mut builder) } != AAUDIO_OK || builder.is_null() {
                 return None;
             }
 
-            let data_cb: FnDataCallback = if requested_format == AAUDIO_FORMAT_PCM_FLOAT {
+            let data_cb: FnDataCallback = if requested_format == super::AAUDIO_FORMAT_PCM_FLOAT {
                 aaudio_data_cb_f32
             } else {
                 aaudio_data_cb_i16
@@ -1333,7 +1375,7 @@ mod imp {
                 (syms.builder_set_sharing_mode)(builder, sharing_mode);
                 (syms.builder_set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
                 if let Some(set_usage) = syms.builder_set_usage {
-                    set_usage(builder, AAUDIO_USAGE_GAME);
+                    set_usage(builder, usage);
                 }
                 (syms.builder_set_data_callback)(builder, data_cb, raw_user_data as *mut c_void);
                 (syms.builder_set_error_callback)(
@@ -2111,6 +2153,55 @@ mod tests {
         assert!(
             m20 >= t20 + 1_920 + 192,
             "20ms Opus stream ceiling ({m20}) must exceed trim ({t20}) + 1 frame + 2ms"
+        );
+    }
+
+    #[test]
+    fn aaudio_open_attempts_skips_exclusive_when_disallowed_and_direct_unmute_restores_audio() {
+        let with_excl = super::aaudio_open_attempts(true);
+        assert_eq!(with_excl.len(), 4);
+        assert_eq!(with_excl[0].0, super::AAUDIO_SHARING_MODE_EXCLUSIVE);
+        assert_eq!(
+            super::aaudio_usage_for_exclusive(true),
+            super::AAUDIO_USAGE_GAME
+        );
+
+        let shared_only = super::aaudio_open_attempts(false);
+        assert_eq!(shared_only.len(), 2);
+        assert!(
+            shared_only
+                .iter()
+                .all(|&(mode, _)| mode == super::AAUDIO_SHARING_MODE_SHARED),
+            "shared-only probe list must NEVER attempt AAUDIO_SHARING_MODE_EXCLUSIVE"
+        );
+        assert_eq!(
+            super::aaudio_usage_for_exclusive(false),
+            super::AAUDIO_USAGE_MEDIA
+        );
+
+        // Regression: pauseAndFlush() sets muted=true + flush(); direct-bind MUST unmute
+        // (`set_muted(false)`) so subsequent audio callbacks emit real PCM instead of silent skip.
+        let state = AaudioSharedState::with_preroll(2, 48_000);
+        state.set_muted(true);
+        state.flush();
+
+        let loud = vec![12_000i16; 960];
+        assert_eq!(state.write_pcm16(&loud), 960);
+        let mut muted_out = vec![77i16; 384];
+        assert!(state.render_callback_buffer(&mut muted_out));
+        assert!(
+            muted_out.iter().all(|&s| s == 0),
+            "while muted=true, callback must output pure silence"
+        );
+
+        // Simulate direct-bind unmute (`nativeBindDirectAaudioSink` / `prepareDirectAaudioHandle`)
+        state.set_muted(false);
+        assert_eq!(state.write_pcm16(&loud), 960);
+        let mut live_out = vec![0i16; 384];
+        assert!(state.render_callback_buffer(&mut live_out));
+        assert!(
+            live_out.iter().all(|&s| s == 12_000),
+            "after direct-bind unmute, callback must immediately resume audible PCM"
         );
     }
 }

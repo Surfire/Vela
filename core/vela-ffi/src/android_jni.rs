@@ -993,7 +993,11 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeBi
         let Some(sink) = lookup_aaudio_handle(aaudio_handle) else {
             return JNI_FALSE;
         };
-        *slot = Some(sink.shared_state());
+        let shared = sink.shared_state();
+        // Defense-in-depth: a direct-bound AAudio sink bypasses Kotlin `VelaAudioPlayer::ensurePlaying()`,
+        // so explicitly clear any prior `pauseAndFlush()` mute flag before binding to prevent permanent silence.
+        shared.set_muted(false);
+        *slot = Some(shared);
         JNI_TRUE
     })
 }
@@ -2190,6 +2194,24 @@ pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeOpen(
 ) -> jlong {
     jni_guard(0, || {
         let Some(sink) = AaudioPcmSink::open(sample_rate, channels) else {
+            return 0;
+        };
+        register_aaudio_handle(Arc::new(sink))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeOpenEx(
+    _env: JNIEnv,
+    _cls: JClass,
+    sample_rate: jint,
+    channels: jint,
+    allow_exclusive: jboolean,
+) -> jlong {
+    jni_guard(0, || {
+        let Some(sink) =
+            AaudioPcmSink::open_with_options(sample_rate, channels, allow_exclusive != JNI_FALSE)
+        else {
             return 0;
         };
         register_aaudio_handle(Arc::new(sink))
