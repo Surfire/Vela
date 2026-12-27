@@ -5,6 +5,30 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.7] - 2026-12-27
+
+> **Vela v0.8.7 正式版（build 58）：第一性原理全链路超低延迟音视频与游戏串流大版本（`ext_v3`/`ext_v4` 协议升级：双端 10ms `RestrictedLowDelay` Opus + `0x19` 冗余音频与 5G AAudio 自适应抗抖动/受控 Opus PLC、华为/荣耀与老版 Android AAudio 静默坑与直连卡静音根治、虚拟手柄 `0x15 + 0x05` 双通道零 HOL 边沿 + Android 零重组绘制与非缓冲触控 + Windows ViGEmBus 独立非阻塞工作线程、公网突发丢包保护 + Global IPv6 直连 + 蜂窝高帧率稳态 + 全屏游戏切出防错位、手机 `NATIVE` 原生 1:1 点对点显示与 12 项免 ADB 端侧媒体遥测）**
+
+### 核心更新（简体中文）
+
+- **端到端超低延迟音频与 5G 抗抖动闭环（#126 / #130 / #131）**
+  - **10ms 纯 Rust Opus + `0x19` 冗余音频与受控 PLC**：Windows 与 macOS 统一切换纯 Rust `rusty-opus`（`RestrictedLowDelay`、`10ms` 帧长、深度 3 丢旧发送环），对 `ext_v3+` 对端启用 `0x19` 冗余音频数据报（覆盖单包与 `2..=64` 突发丢包的前帧恢复），剩余 `1–3` 帧缺口由已 `primed` 连续流的原生 Opus PLC 平滑补帧。
+  - **Android AAudio 原子自适应水位与全机型兼容**：将 `preroll / trim / max` 水位打包进单一 `AtomicU64` 供实时回调无锁读取，局域网保持 `8 / 14 / 26 ms` 零税基线，5G 蜂窝抖动时平滑扩充至最高 `36 / 48 / 72 ms` 并免疫 WASAPI 静音停顿与 20ms 自裁剪；新增 `shouldAllowExclusiveAaudio` + `nativeOpenEx` 为华为/荣耀及 `Android < 12` 跳过 MMAP `EXCLUSIVE` 静默坑改走低延迟 `SHARED`（`USAGE_MEDIA`）；新增 `prepareDirectAaudioHandle()` 与 Rust `nativeBindDirectAaudioSink` 解静音兜底，彻底根治重连/切后台/开关静音后直连 AAudio 永久静音。
+- **虚拟手柄全链路低延迟重构（`ext_v4` · #130）**
+  - **双通道零 HOL 按键/扳机边沿**：`ProtocolExtensionCapabilities` 升至 `v4`，按键按下/抬起、扳机与摇杆归零先以 `0x15` 不可靠数据报零队头阻塞即时投递并辅以 `0x05` 可靠流兜底，接收端采用无回绕 `u64` 代际状态机去重（防吞极速轻点且防旧流覆盖新摇杆），稳态摇杆不再溢出污染 `0x05`。
+  - **全栈消除输入滞后**：Rust `FastInputSender` 就地合并同槽位稳态摇杆；Android 虚拟手柄激活时启用 `requestUnbufferedDispatch` 非缓冲触控分发、先发帧再触发状态更新与触感、高频摇杆下沉至 `Canvas` Draw 阶段实现零根布局重组；Windows `VigemGamepadBackend` 增加 Xbox 360 / DS4 量化报告去重并将阻塞型 `GetOverlappedResult` 驱动调用卸载至独立 OS 工作线程。
+- **公网 / 5G 蜂窝高帧率稳态与游戏画质重构（#126 / #128 / #129）**
+  - **网络层全面加固**：`AdaptiveVideoRouter` 引入 `lan_proven` 锁态终结局域网 `stream <-> rtc` 横跳；`DelayBoundState` 补齐浅队列灾难突发丢包保护同时保留 `<=3%` 随机丢包免疫；`GccController` 与 `FramePacer` 消除零丢包蜂窝抖动单拍腰斩锯齿与 `800 kbps` 死锁；Windows/macOS 采集反压按帧率自适应并保底 `>=15 fps`；WAN / `<15 Mbps` 自动抑制未限速 4K 空闲静帧爆灌；全端打通 Windows/macOS 公网 Global IPv6 `HostDirectEndpoints` 直连。
+  - **高帧超清与体验细节**：Windows 启用会话级 `timeBeginPeriod(1)`、MFT `QualityVsSpeed=58` 及 4K 低带宽自动 GPU 下采样；Android 修复 NDK 硬解 `0ms` 低延迟直出 Split-Brain、新增 1:1 点对点 `NATIVE` 显示档位、限制 `SetOrientation` 仅在前台且持有焦点时同步以杜绝切出竖屏应用导致全屏游戏错位；新增 12 项 `ClientMediaTelemetry` 端侧遥测与 Windows `config.json` UTF-8 BOM 兼容及 Session-0 静默升级闭环。
+
+### Highlights (English)
+
+- **End-to-End Ultra-Low-Latency Audio & 5G Anti-Jitter (#126, #130, #131)**: Unified 10ms `RestrictedLowDelay` pure-Rust Opus + `0x19` redundant audio datagrams (with burst `prev_opus` recovery and guarded Opus PLC), tear-free `AtomicU64` adaptive AAudio watermarks (`8/14/26ms` zero-tax LAN expanding up to `36/48/72ms` on 5G jitter while immune to WASAPI silence pauses and 20ms self-trimming), Huawei/Honor & pre-Android 12 `SHARED`/`USAGE_MEDIA` quirk bypass via `nativeOpenEx`, and permanent fix for direct-bound AAudio staying muted after `pauseAndFlush()` / `resetStream()` / mute toggles.
+- **Full-Stack Virtual Gamepad Latency Optimization (`ext_v4`, #130)**: Dual-path speculative `0x15` + reliable `0x05` gamepad edge delivery with unwrapped `u64` generation deduplication, eager FFI analog coalescing, Android `requestUnbufferedDispatch` + send-before-haptics + draw-phase-only zero-recompose stick rendering, and Windows `ViGEmBus` quantized report deduplication on a dedicated non-Tokio OS worker thread.
+- **WAN / Cellular High-FPS Stability, Global IPv6 & Visual Quality (#126, #128, #129)**: `lan_proven` router latch, `DelayBoundState` burst-loss hardening, app-limited cellular GCC & live-loss `FramePacer` stability, FPS-adaptive capture backpressure (`>=15 fps` floor), WAN unpaced 4K `StillFrame` suppression, cross-platform Global IPv6 `HostDirectEndpoints` direct bypass, Android Rust NDK `0ms` interactive playout, `NATIVE` 1:1 display preset, foreground/focus-gated `SetOrientation` preventing fullscreen game displacement, and 12-field `ClientMediaTelemetry`.
+
+---
+
 ## [0.8.7-rc.5] - 2026-12-26
 
 > **Vela v0.8.7-rc.5 候选版（build 57）：修复华为平板 / 安卓端直连 AAudio 无声问题（华为/荣耀及 Android <12 跳过 MMAP `EXCLUSIVE` 静默硬件坑改走低延迟 `SHARED` `USAGE_MEDIA`，修复断线重连/切后台/开关静音后直连 Rust AAudio 永久卡静音的缺陷与异步 flush 竞态）**
