@@ -3377,6 +3377,35 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(flippedWan?.isLikelyWanRoute, true)
         XCTAssertEqual(flippedWan?.didChangeWanRoute, true)
         XCTAssertEqual(pool.slot(for: "win-ts")?.isLikelyWanRoute, true)
+
+        // Private RFC 1918 LAN socket: 15–28ms Wi-Fi jitter MUST NOT demote to WAN even across
+        // 6 consecutive pongs; only sustained >= 30ms for 6 consecutive pongs demotes.
+        let lanHost = VelaSavedHost(
+            id: "win-lan",
+            name: "LAN-PC",
+            hostOs: "windows",
+            lanIp: "192.168.1.42"
+        )
+        let lanOpen = pool.openSlot(for: lanHost)
+        _ = pool.markSlotTransportConnected(
+            epoch: lanOpen.connectionEpoch,
+            remote: "192.168.1.42:47890",
+            fingerprint: String(repeating: "f6", count: 32),
+            isLikelyWanRoute: false
+        )
+        for i in 0..<6 {
+            let p = pool.recordPong(epoch: lanOpen.connectionEpoch, measuredRttMs: 26, bitrateKbps: 48_000, screenMaxHz: 120, now: 200 + Double(i * 2))
+            XCTAssertEqual(p?.isLikelyWanRoute, false, "26ms private LAN Wi-Fi jitter must stay LAN")
+            XCTAssertEqual(p?.didChangeWanRoute, false)
+        }
+        for i in 0..<5 {
+            let p = pool.recordPong(epoch: lanOpen.connectionEpoch, measuredRttMs: 35, bitrateKbps: 20_000, screenMaxHz: 120, now: 220 + Double(i * 2))
+            XCTAssertEqual(p?.isLikelyWanRoute, false)
+            XCTAssertEqual(p?.didChangeWanRoute, false)
+        }
+        let lanDemoted = pool.recordPong(epoch: lanOpen.connectionEpoch, measuredRttMs: 35, bitrateKbps: 20_000, screenMaxHz: 120, now: 230)
+        XCTAssertEqual(lanDemoted?.isLikelyWanRoute, true)
+        XCTAssertEqual(lanDemoted?.didChangeWanRoute, true)
     }
 
     func testDisplayTargetHonorsHostVirtualWhenUnsetAndRespectsExplicitChoice() {

@@ -678,22 +678,29 @@ pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration
 
 /// Minimum relative bitrate delta (`8%`) that triggers an in-place dynamic encoder bitrate update.
 pub const DYNAMIC_BITRATE_UPDATE_MIN_PCT: u32 = 8;
-/// Minimum absolute bitrate delta (`250 kbps`) that triggers an in-place dynamic encoder bitrate
-/// update even at lower bitrates so NVENC tracks GCC recovery promptly from 2 Mbps upward.
-pub const DYNAMIC_BITRATE_UPDATE_MIN_KBPS: u32 = 250;
+/// Minimum absolute bitrate delta (`200 kbps`) floor for in-place dynamic encoder bitrate updates.
+pub const DYNAMIC_BITRATE_UPDATE_MIN_KBPS: u32 = 200;
 
-/// Returns `true` when `desired_kbps` differs enough from `last_kbps` (`>= 8%` or `>= 250 kbps`)
-/// to justify an in-place encoder bitrate update.
+/// Returns `true` when `desired_kbps` differs enough from `last_kbps` to justify an in-place
+/// `ICodecAPI` bitrate/VBV update without spamming NVENC reconfiguration on tiny high-bitrate
+/// oscillations:
+/// - Requires `delta_kbps >= max(200 kbps, 8% of last_kbps)` (so 2 Mbps tracks 200 kbps changes
+///   promptly while 35–50 Mbps ignores sub-3 Mbps `+1250 kbps` / FEC wobble), OR
+/// - Reaching either ABR boundary (`<= 2_000` or `>= 50_000` kbps) with `delta_kbps >= 1_000` (or
+///   `>= 200` at the 2 Mbps floor) so recovery cleanly converges to full 50 Mbps.
 pub fn should_apply_dynamic_bitrate_update(last_kbps: u32, desired_kbps: u32) -> bool {
     let delta_kbps = desired_kbps.abs_diff(last_kbps);
     if delta_kbps == 0 {
         return false;
     }
-    if delta_kbps >= DYNAMIC_BITRATE_UPDATE_MIN_KBPS {
+    if desired_kbps >= 50_000 && last_kbps < 50_000 && delta_kbps >= 1_000 {
         return true;
     }
-    let delta_pct = (delta_kbps * 100) / last_kbps.max(1);
-    delta_pct >= DYNAMIC_BITRATE_UPDATE_MIN_PCT
+    if desired_kbps <= 2_000 && last_kbps > 2_000 && delta_kbps >= DYNAMIC_BITRATE_UPDATE_MIN_KBPS {
+        return true;
+    }
+    let rel_threshold = (last_kbps.saturating_mul(DYNAMIC_BITRATE_UPDATE_MIN_PCT)) / 100;
+    delta_kbps >= rel_threshold.max(DYNAMIC_BITRATE_UPDATE_MIN_KBPS)
 }
 
 /// Pure encoder-only resolution hysteresis ladder (`base -> 1920 -> 1600 -> 1280`).
@@ -5433,15 +5440,22 @@ mod tests {
     #[test]
     fn dynamic_bitrate_update_triggers_at_8pct_or_250kbps() {
         assert!(!should_apply_dynamic_bitrate_update(2_000, 2_000));
-        // Small noise (<8% and <250 kbps) is ignored.
+        // Small noise (<200 kbps and <8%) is ignored.
         assert!(!should_apply_dynamic_bitrate_update(2_000, 2_100));
-        // 2000 -> 2200 (+10% >= 8%): previously ignored by 15% deadband, now applied immediately.
+        // 2000 -> 2200 (+200 kbps, +10% >= 8%): applied immediately for low-bitrate WAN recovery.
         assert!(should_apply_dynamic_bitrate_update(2_000, 2_200));
-        // 2100 -> 2400 (+300 kbps >= 250 kbps, +14.3%): previously ignored, now applied.
+        // 2100 -> 2400 (+300 kbps, +14.3%): applied immediately.
         assert!(should_apply_dynamic_bitrate_update(2_100, 2_400));
-        // Higher bitrates: 10_000 -> 10_250 (+250 kbps) triggers immediately.
-        assert!(should_apply_dynamic_bitrate_update(10_000, 10_250));
-        assert!(!should_apply_dynamic_bitrate_update(10_000, 10_200));
+        // Higher bitrates: tiny 0.5%–3.5% jitter/step noise MUST NOT spam NVENC VBV reconfig.
+        assert!(!should_apply_dynamic_bitrate_update(10_000, 10_250));
+        assert!(should_apply_dynamic_bitrate_update(10_000, 10_800));
+        assert!(!should_apply_dynamic_bitrate_update(35_000, 36_250));
+        assert!(!should_apply_dynamic_bitrate_update(50_000, 49_044));
+        assert!(should_apply_dynamic_bitrate_update(35_000, 38_000));
+        assert!(should_apply_dynamic_bitrate_update(50_000, 42_500));
+        // Reaching the 50 Mbps ceiling from 47.5 Mbps still converges cleanly.
+        assert!(should_apply_dynamic_bitrate_update(47_500, 50_000));
+        assert!(!should_apply_dynamic_bitrate_update(49_872, 50_000));
     }
 
     #[test]

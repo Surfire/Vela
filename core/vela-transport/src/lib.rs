@@ -4472,7 +4472,7 @@ pub struct VelaSession {
     rtc_quic_loss_state: std::sync::Mutex<(u64, u64, f64, Instant)>,
     path_epoch: Arc<AtomicU64>,
     last_path_identity: std::sync::Mutex<(PathIdentity, PathSwitchHysteresis)>,
-    pending_stream_roam_idr: AtomicBool,
+    pending_stream_roam_idr: Arc<AtomicBool>,
     demux_task: tokio::task::AbortHandle,
     dgram_task: tokio::task::AbortHandle,
     rtc_pacer_task: tokio::task::AbortHandle,
@@ -4520,6 +4520,7 @@ impl VelaSession {
         let (rtc_caps_tx, rtc_caps_rx) = mpsc::channel(8);
         let latest_video_gop = Arc::new(AtomicU32::new(0));
         let rtc_peer_capable = Arc::new(AtomicBool::new(false));
+        let pending_stream_roam_idr = Arc::new(AtomicBool::new(false));
         let rtc_epoch = Instant::now();
         let initial_path_identity = conn.path_identity(false, None);
         let path_epoch = Arc::new(AtomicU64::new(0));
@@ -4556,6 +4557,7 @@ impl VelaSession {
         let demux_latest_gop = latest_video_gop.clone();
         let demux_rtc_sender = rtc_sender.clone();
         let demux_rtc_peer_capable = rtc_peer_capable.clone();
+        let demux_pending_stream_roam_idr = pending_stream_roam_idr.clone();
         let uni_fast_input_tx = fast_input_tx.clone();
         let uni_cursor_tx = cursor_tx.clone();
         let uni_dgram_cursor_pos = last_dgram_cursor_pos.clone();
@@ -4589,6 +4591,7 @@ impl VelaSession {
                 let rtc_caps_tx = rtc_caps_tx.clone();
                 let demux_rtc_sender = demux_rtc_sender.clone();
                 let demux_rtc_peer_capable = demux_rtc_peer_capable.clone();
+                let demux_pending_stream_roam_idr = demux_pending_stream_roam_idr.clone();
                 let latest_gop = demux_latest_gop.clone();
                 let binary_asset_sem = binary_asset_sem.clone();
                 let heavy_asset_sem = heavy_asset_sem.clone();
@@ -4823,7 +4826,7 @@ impl VelaSession {
                                 uni.stop(0);
                                 return;
                             };
-                            let capable = {
+                            let (capable, exited_needs_idr) = {
                                 let mut sender =
                                     demux_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                                 sender.set_peer_capabilities(
@@ -4832,8 +4835,14 @@ impl VelaSession {
                                     caps.fec_schemes,
                                     caps.adaptive_enabled,
                                 );
-                                sender.router().is_peer_rtc_capable()
+                                (
+                                    sender.router().is_peer_rtc_capable(),
+                                    sender.take_pending_stream_exit_idr(),
+                                )
                             };
+                            if exited_needs_idr {
+                                demux_pending_stream_roam_idr.store(true, Ordering::Release);
+                            }
                             demux_rtc_peer_capable.store(capable, Ordering::Release);
                             let _ = rtc_caps_tx.try_send(caps);
                         }
@@ -5160,7 +5169,7 @@ impl VelaSession {
                 initial_path_identity,
                 PathSwitchHysteresis::default(),
             )),
-            pending_stream_roam_idr: AtomicBool::new(false),
+            pending_stream_roam_idr,
             demux_task: demux_handle.abort_handle(),
             dgram_task: dgram_handle.abort_handle(),
             rtc_pacer_task: rtc_pacer_handle.abort_handle(),
@@ -5437,6 +5446,9 @@ impl VelaSession {
     ) {
         let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
         sender.set_peer_capabilities(version, max_datagram_bytes, fec_schemes, adaptive_enabled);
+        if sender.take_pending_stream_exit_idr() {
+            self.pending_stream_roam_idr.store(true, Ordering::Release);
+        }
         self.rtc_peer_capable
             .store(sender.router().is_peer_rtc_capable(), Ordering::Release);
     }
@@ -5449,10 +5461,11 @@ impl VelaSession {
 
     /// Overrides the `vela-rtc` path routing policy (`Auto`, `ForceStream`, `ForceRtcIfNegotiated`).
     pub fn set_rtc_routing_policy(&self, policy: rtc::RtcRoutingPolicy) {
-        self.rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_routing_policy(policy);
+        let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+        sender.set_routing_policy(policy);
+        if sender.take_pending_stream_exit_idr() {
+            self.pending_stream_roam_idr.store(true, Ordering::Release);
+        }
     }
 
     /// Updates the unified maximum bitrate & frame-rate caps across BOTH `StreamPerFrame` and
@@ -5502,11 +5515,17 @@ impl VelaSession {
 
     /// Feeds a periodic QUIC stats sample into the unified rate controller.
     /// In `VelaRtc` mode this is a guaranteed no-op returning GCC's authoritative media action.
+    /// Synthetic `ref_stalled = true` calls while a clean mode-handoff / roam IDR fence is
+    /// already armed (`pending_stream_roam_idr`) also return the current action unchanged so
+    /// already-queued mid-GOP P-frames never cascade false `0.70^N` ABR collapses on clean LAN.
     pub fn on_stream_abr_sample(
         &self,
         sample: TransportStatsSample,
         ref_stalled: bool,
     ) -> AbrAction {
+        if ref_stalled && self.pending_stream_roam_idr.load(Ordering::Acquire) {
+            return self.current_abr_action();
+        }
         self.rtc_sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5520,6 +5539,9 @@ impl VelaSession {
         sample: TransportStatsSample,
         ref_stalled: bool,
     ) -> AbrAction {
+        if ref_stalled && self.pending_stream_roam_idr.load(Ordering::Acquire) {
+            return self.current_abr_action();
+        }
         self.rtc_sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5810,7 +5832,7 @@ impl VelaSession {
             };
             let conn_max_dgram = self.conn.max_datagram_size();
             let quic_loss_rate = self.sample_quic_loss_rate(now);
-            let (step, active_rtc, pacing_bps) = {
+            let (step, active_rtc, pacing_bps, exited_rtc_needs_idr) = {
                 let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                 let prev_mode = sender.video_transport_mode();
                 let mode =
@@ -5818,6 +5840,12 @@ impl VelaSession {
                 let entered_rtc = prev_mode == rtc::VideoTransportMode::StreamPerFrame
                     && mode == rtc::VideoTransportMode::VelaRtc;
                 let active = mode == rtc::VideoTransportMode::VelaRtc;
+                let exited_needs_idr = !active && sender.take_pending_stream_exit_idr();
+                if entered_rtc && !header.is_keyframe() {
+                    // Abort of prior in-flight StreamPerFrame streams means a mid-GOP P-frame on
+                    // VelaRtc would trigger a receiver reference-frame gap; fence on a clean IDR.
+                    sender.arm_handoff_idr();
+                }
                 let bps = sender.pacer_rate_bps();
                 let step = if active {
                     match sender.prepare_frame_snapshot(&header, payload.len(), now) {
@@ -5835,10 +5863,13 @@ impl VelaSession {
                 } else {
                     RtcSnapshotStep::UseStream
                 };
-                (step, active, bps)
+                (step, active, bps, exited_needs_idr)
             };
             self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
             self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+            if exited_rtc_needs_idr {
+                self.pending_stream_roam_idr.store(true, Ordering::Release);
+            }
 
             match step {
                 RtcSnapshotStep::UseStream => {
@@ -5905,11 +5936,21 @@ impl VelaSession {
 
                     let commit_now = Instant::now();
                     let commit_rtt = self.conn.rtt();
-                    let (outcome, pacer_delay_ms, cwnd_floor, active_rtc, pacing_bps) = {
+                    let (
+                        outcome,
+                        pacer_delay_ms,
+                        cwnd_floor,
+                        active_rtc,
+                        pacing_bps,
+                        exited_needs_idr,
+                    ) = {
                         let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                         let outcome = sender.commit_prepared_frame(prepared, commit_now);
                         let active =
                             sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc;
+                        let exited_needs_idr = !active
+                            && (sender.take_pending_stream_exit_idr()
+                                || (!outcome.is_committed() && !header.is_disposable()));
                         let bps = sender.pacer_rate_bps();
                         let floor = if active {
                             compute_rtc_cwnd_floor_bytes(bps, commit_rtt)
@@ -5921,15 +5962,18 @@ impl VelaSession {
                         } else {
                             0
                         };
-                        (outcome, delay_ms, floor, active, bps)
+                        (outcome, delay_ms, floor, active, bps, exited_needs_idr)
                     };
                     self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
                     self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
                     self.rtc_pacer_queue_delay_ms
                         .store(pacer_delay_ms, Ordering::Relaxed);
                     self.rtc_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
+                    if exited_needs_idr {
+                        self.pending_stream_roam_idr.store(true, Ordering::Release);
+                    }
 
-                    let mut needs_idr = outcome.needs_idr();
+                    let mut needs_idr = outcome.needs_idr() || exited_needs_idr;
                     if outcome.is_committed() {
                         if header.is_keyframe() {
                             self.pending_stream_roam_idr.store(false, Ordering::Release);
@@ -13007,6 +13051,100 @@ mod tests {
             .unwrap();
         assert_eq!(s2.video_transport_mode(), rtc::VideoTransportMode::VelaRtc);
         assert_eq!(c2.video_transport_mode(), rtc::VideoTransportMode::VelaRtc);
+
+        // Exiting an active VelaRtc stint back to StreamPerFrame MUST fence on a clean IDR so
+        // pacer/NACK teardown never emits an orphaned mid-GOP P-frame that stalls the viewer,
+        // and caller `ref_stalled = true` ABR notifications during that fence MUST NOT collapse bitrate.
+        s2.set_abr_caps(50_000, 60);
+        s2.seed_abr_rate(50_000, 60);
+        s2.set_rtc_routing_policy(rtc::RtcRoutingPolicy::ForceStream);
+        let p_after_exit = VideoFrameHeader {
+            gop_id: 1,
+            frame_id: 2,
+            pts_us: 33_334,
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::Hevc,
+            flags: 0,
+        };
+        let exit_needs_idr = s2
+            .send_video_frame(p_after_exit, Bytes::from_static(&[0, 0, 0, 1, 0x02]))
+            .await
+            .unwrap();
+        assert!(
+            exit_needs_idr,
+            "exiting active VelaRtc back to StreamPerFrame must request a clean IDR instead of emitting an orphaned P-frame"
+        );
+        let abr_during_fence = s2.on_stream_abr_sample(
+            TransportStatsSample {
+                rtt: Duration::from_millis(2),
+                ..TransportStatsSample::default()
+            },
+            true,
+        );
+        assert_eq!(
+            abr_during_fence.target_bitrate_kbps, 50_000,
+            "handoff IDR fence must not trigger false 0.70x ref_stalled ABR collapse on clean LAN"
+        );
+        let idr_after_exit = VideoFrameHeader {
+            gop_id: 2,
+            frame_id: 3,
+            pts_us: 50_000,
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::Hevc,
+            flags: VIDEO_FLAG_KEYFRAME,
+        };
+        let idr_cleared = s2
+            .send_video_frame(idr_after_exit, Bytes::from_static(&[0, 0, 0, 1, 0x26]))
+            .await
+            .unwrap();
+        assert!(
+            !idr_cleared,
+            "clean IDR must clear StreamPerFrame exit fence"
+        );
+
+        // Re-entering VelaRtc on a non-keyframe P-frame MUST also fence on a clean IDR instead of
+        // emitting an orphaned P-frame after abort_all_for_rtc_handoff(), and bouncing back to
+        // StreamPerFrame before any RTC frame commits must preserve the StreamPerFrame IDR fence.
+        s2.set_rtc_routing_policy(rtc::RtcRoutingPolicy::ForceRtcIfNegotiated);
+        let p_on_enter = VideoFrameHeader {
+            gop_id: 2,
+            frame_id: 4,
+            pts_us: 66_667,
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::Hevc,
+            flags: 0,
+        };
+        let enter_needs_idr = s2
+            .send_video_frame(p_on_enter, Bytes::from_static(&[0, 0, 0, 1, 0x02]))
+            .await
+            .unwrap();
+        assert!(
+            enter_needs_idr,
+            "entering VelaRtc on a mid-GOP P-frame must request a clean IDR instead of emitting an orphaned P-frame"
+        );
+        s2.set_rtc_routing_policy(rtc::RtcRoutingPolicy::ForceStream);
+        let bounce_needs_idr = s2
+            .send_video_frame(
+                VideoFrameHeader {
+                    gop_id: 2,
+                    frame_id: 5,
+                    pts_us: 83_334,
+                    width: 1280,
+                    height: 720,
+                    codec: VideoCodec::Hevc,
+                    flags: 0,
+                },
+                Bytes::from_static(&[0, 0, 0, 1, 0x02]),
+            )
+            .await
+            .unwrap();
+        assert!(
+            bounce_needs_idr,
+            "bouncing VelaRtc -> StreamPerFrame before first RTC commit must preserve StreamPerFrame IDR fence"
+        );
         c2.close();
         s2.close();
     }

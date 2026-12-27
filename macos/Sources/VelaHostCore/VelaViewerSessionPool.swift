@@ -1004,10 +1004,14 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
 
     /// Schmitt-trigger RTT thresholds for classifying `isLikelyWanRoute` from live measured `Pong`
     /// RTT instead of static IP prefix alone (`< 10ms` sustained -> LAN, `>= 15ms` sustained -> WAN,
-    /// `10..<15ms` deadband preserves current classification).
+    /// `10..<15ms` deadband preserves current classification). For verified private RFC 1918 / ULA
+    /// LAN sockets, require stronger sustained high-RTT (`>= 30ms` for 6 consecutive pongs) before
+    /// demoting to WAN so home Wi-Fi 15–28ms jitter never triggers windowed resolution resets.
     public static let wanRouteLanRttThresholdMs: Int = 10
     public static let wanRouteWanRttThresholdMs: Int = 15
     public static let wanRouteRequiredConsecutivePongs: Int = 3
+    public static let privateLanWanDemoteRttThresholdMs: Int = 30
+    public static let privateLanWanDemoteConsecutivePongs: Int = 6
 
     /// Atomically records heartbeat `Pong` telemetry and computes any auto refresh-rate adjustment
     /// under a single lock acquisition (eliminating `updateSlot` -> `activeSlot` lock re-entrancy),
@@ -1028,23 +1032,31 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             var didChangeWanRoute = false
             if let measuredRttMs {
                 entry.liveRttMs = measuredRttMs
+                let isPrivateLanSocket = !entry.remoteAddress.isEmpty
+                    && !VelaSavedHost.isWanRemoteAddress(entry.remoteAddress)
+                let wanThresholdMs = isPrivateLanSocket
+                    ? Self.privateLanWanDemoteRttThresholdMs
+                    : Self.wanRouteWanRttThresholdMs
                 let candidateIsWan: Bool?
                 if measuredRttMs < Self.wanRouteLanRttThresholdMs {
                     candidateIsWan = false
-                } else if measuredRttMs >= Self.wanRouteWanRttThresholdMs {
+                } else if measuredRttMs >= wanThresholdMs {
                     candidateIsWan = true
                 } else {
                     candidateIsWan = nil
                 }
 
                 if let candidateIsWan, candidateIsWan != entry.isLikelyWanRoute {
+                    let requiredStreak = (candidateIsWan && isPrivateLanSocket)
+                        ? Self.privateLanWanDemoteConsecutivePongs
+                        : Self.wanRouteRequiredConsecutivePongs
                     if entry.wanRouteCandidate == candidateIsWan {
                         entry.wanRouteCandidateStreak += 1
                     } else {
                         entry.wanRouteCandidate = candidateIsWan
                         entry.wanRouteCandidateStreak = 1
                     }
-                    if entry.wanRouteCandidateStreak >= Self.wanRouteRequiredConsecutivePongs {
+                    if entry.wanRouteCandidateStreak >= requiredStreak {
                         entry.isLikelyWanRoute = candidateIsWan
                         entry.wanRouteCandidate = nil
                         entry.wanRouteCandidateStreak = 0
