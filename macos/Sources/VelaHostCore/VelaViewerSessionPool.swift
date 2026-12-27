@@ -2316,6 +2316,10 @@ internal struct StillOverlayStabilityGate: Sendable {
             lastIdleStillPresentedAt = nil
             return
         }
+        if suppressIdleStillsUntil > 0 && now >= suppressIdleStillsUntil {
+            suppressIdleStillsUntil = 0
+            rapidDismissCount = 0
+        }
         lastIdleStillPresentedAt = now
     }
 

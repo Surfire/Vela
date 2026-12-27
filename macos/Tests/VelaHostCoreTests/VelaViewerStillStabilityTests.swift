@@ -398,8 +398,10 @@ final class VelaViewerStillStabilityTests: XCTestCase {
         XCTAssertFalse(gate.shouldAllowStill(gopId: 1, now: 14.9))
         XCTAssertTrue(gate.shouldAllowStill(gopId: 1, now: 15.0))
 
-        // Recovery: still presented at 15.0 survives >= 2.0s undisturbed -> resets rapidDismissCount = 0!
+        // Recovery: after cooldown expires at 15.0, presenting a new idle still clears expired cooldown
+        // and resets rapidDismissCount so a single rapid dismiss requires 2 cycles again.
         gate.recordStillPresented(gopId: 1, now: 15.0)
+        XCTAssertEqual(gate.rapidDismissCount, 0)
         gate.recordLiveVideoFrame(dismissedActiveIdleStill: true, now: 17.1)
         XCTAssertEqual(gate.rapidDismissCount, 0)
         XCTAssertTrue(gate.shouldAllowStill(gopId: 1, now: 17.5))
