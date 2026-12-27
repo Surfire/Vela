@@ -89,16 +89,96 @@ impl Default for PathIdentity {
     }
 }
 
+/// Sustained high-RTT threshold (`>= 30ms`) required before demoting the SAME direct IP
+/// endpoint from `LanDirect -> WanDirect` (prevents `14–25ms` Wi-Fi jitter spikes on `192.168.x.x`
+/// or local Tailscale from triggering fake `50,000 -> 5,000 kbps` roam resets).
+pub const SAME_ENDPOINT_WAN_DEMOTE_MIN_RTT: Duration = Duration::from_millis(30);
+/// Consecutive high-RTT polls (`8 * ~250ms = ~2.0s`) required to demote the same direct endpoint
+/// from `LanDirect -> WanDirect` (e.g. genuine Tailscale LAN -> 5G roam).
+pub const SAME_ENDPOINT_WAN_DEMOTE_POLLS: u8 = 8;
+/// Consecutive low-RTT polls (`2 * ~250ms = ~0.5s`) required to promote the same direct endpoint
+/// from `WanDirect -> LanDirect` without ping-ponging.
+pub const SAME_ENDPOINT_LAN_PROMOTE_POLLS: u8 = 2;
+
 impl PathIdentity {
+    /// Returns `true` when both identities refer to the exact same underlying transport endpoint
+    /// (same bridge/P2P/direct-IP class and remote IP `opaque_key`), ignoring RTT-driven
+    /// `LanDirect <-> WanDirect` jitter on that same IP.
+    pub fn is_same_endpoint_as(self, other: Self) -> bool {
+        self.is_usb_bridge == other.is_usb_bridge
+            && self.is_p2p == other.is_p2p
+            && self.is_direct_ip == other.is_direct_ip
+            && self.opaque_key == other.opaque_key
+    }
+
     /// Returns `true` only when the underlying transport path genuinely switched (USB <-> LAN <->
     /// WAN <-> Relay, or selected remote endpoint changed). Single-tick RTT jitter on the same
     /// path returns `false`.
     pub fn is_path_switch_from(self, prev: Self) -> bool {
-        self.kind != prev.kind
-            || self.is_usb_bridge != prev.is_usb_bridge
-            || self.is_p2p != prev.is_p2p
-            || self.is_direct_ip != prev.is_direct_ip
-            || self.opaque_key != prev.opaque_key
+        self.kind != prev.kind || !self.is_same_endpoint_as(prev)
+    }
+}
+
+/// Hysteresis gate for [`crate::VelaSession::poll_path_change_and_reset`] preventing transient
+/// Wi-Fi RTT jitter on the exact same remote IP from triggering fake `LanDirect <-> WanDirect`
+/// roam resets while keeping true endpoint switches (`IP change`, `Relay <-> Direct`, `USB <-> LAN`,
+/// `Unknown -> *`) instantaneous with zero delay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PathSwitchHysteresis {
+    high_rtt_demote_streak: u8,
+    low_rtt_promote_streak: u8,
+}
+
+impl PathSwitchHysteresis {
+    pub fn reset(&mut self) {
+        self.high_rtt_demote_streak = 0;
+        self.low_rtt_promote_streak = 0;
+    }
+
+    /// Returns `true` when transitioning from `prev` to `current` (given `observed_rtt`) is a
+    /// confirmed path switch that should execute a full roam reset.
+    pub fn evaluate(
+        &mut self,
+        prev: PathIdentity,
+        current: PathIdentity,
+        observed_rtt: Option<Duration>,
+    ) -> bool {
+        if !current.is_path_switch_from(prev) {
+            self.reset();
+            return false;
+        }
+        if !current.is_same_endpoint_as(prev) {
+            self.reset();
+            return true;
+        }
+        match (prev.kind, current.kind) {
+            (TransportPathKind::LanDirect, TransportPathKind::WanDirect) => {
+                self.low_rtt_promote_streak = 0;
+                if observed_rtt.is_some_and(|rtt| rtt >= SAME_ENDPOINT_WAN_DEMOTE_MIN_RTT) {
+                    self.high_rtt_demote_streak = self.high_rtt_demote_streak.saturating_add(1);
+                    if self.high_rtt_demote_streak >= SAME_ENDPOINT_WAN_DEMOTE_POLLS {
+                        self.reset();
+                        return true;
+                    }
+                } else {
+                    self.high_rtt_demote_streak = 0;
+                }
+                false
+            }
+            (TransportPathKind::WanDirect, TransportPathKind::LanDirect) => {
+                self.high_rtt_demote_streak = 0;
+                self.low_rtt_promote_streak = self.low_rtt_promote_streak.saturating_add(1);
+                if self.low_rtt_promote_streak >= SAME_ENDPOINT_LAN_PROMOTE_POLLS {
+                    self.reset();
+                    return true;
+                }
+                false
+            }
+            _ => {
+                self.reset();
+                true
+            }
+        }
     }
 }
 

@@ -606,6 +606,7 @@ impl AbrController {
             // count) on non-LAN paths do not exercise QUIC cwnd; exempt them from the hard cwnd
             // cliff so an isolated 1/13 or 2/14 audio drop never slams 60fps down to 2 Mbps / 30fps.
             let skip_idle_cwnd_cap = (app_limited_non_lan && zero_loss && inflation < 15.0)
+                || (!non_lan_path && is_app_limited && zero_loss && inflation < 20.0)
                 || is_keepalive_idle_non_lan
                 || is_idle_audio_or_keepalive_non_lan
                 || (is_zero_send_idle && !self.awaiting_media);
@@ -639,7 +640,15 @@ impl AbrController {
                     sample.cwnd_bytes
                 };
 
-                let effective_rtt_ms = self.ewma_rtt_ms.max(self.baseline_rtt_ms).max(0.5);
+                // On zero-loss LAN (`!non_lan_path`), a tiny 1ms-BDP cwnd (16–24 KB) divided by a
+                // transient 14–16ms Wi-Fi jitter `ewma_rtt_ms` underestimates link capacity by 10x
+                // (`50,000 -> 5,000 kbps`). Anchor zero-loss LAN CWND pacing to `baseline_rtt_ms`
+                // while inflation stays below 25ms, keeping lossy/high-bloat/WAN paths untouched.
+                let effective_rtt_ms = if !non_lan_path && zero_loss && inflation < 25.0 {
+                    self.baseline_rtt_ms.max(1.0)
+                } else {
+                    self.ewma_rtt_ms.max(self.baseline_rtt_ms).max(0.5)
+                };
                 let rtt_sec = (effective_rtt_ms / 1000.0).max(0.0005);
                 let cwnd_pacing_kbps = ((effective_cwnd_bytes as f64) * 8.0 / rtt_sec) / 1000.0;
                 let cwnd_cap_kbps = (cwnd_pacing_kbps * ABR_CWND_VIDEO_HEADROOM_RATIO)
@@ -2107,6 +2116,77 @@ mod tests {
         assert_eq!(
             resumed.target_bitrate_kbps, 35_000,
             "resuming active video at 6ms after idle power-save pings must hold 35 Mbps"
+        );
+    }
+
+    #[test]
+    fn zero_loss_lan_50mbps_survives_wifi_jitter_with_small_1ms_bdp_cwnd() {
+        let mut abr = AbrController::with_caps(50_000, 50_000, 120);
+        let t0 = Instant::now();
+
+        // Establish 1ms LAN baseline at 50 Mbps / 120fps.
+        let mut t = t0;
+        let seeded = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(1),
+                sent_packets_delta: 600,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 24 * 1024,
+                actual_send_kbps: Some(42_000),
+            },
+            false,
+        );
+        assert_eq!(seeded.target_bitrate_kbps, 50_000);
+
+        // Transient 14–16ms zero-loss Wi-Fi jitter with 1ms-BDP cwnd (16–24 KB) on BOTH active
+        // high-motion (42 Mbps) and app-limited (8 Mbps) LAN ticks MUST hold 50,000 kbps
+        // (never crashing to ~5,000 kbps)!
+        for &(ms, cwnd_kb, send_kbps) in &[
+            (14u64, 16u64, 42_000u32),
+            (16, 20, 40_000),
+            (15, 16, 8_000),
+            (16, 18, 45_000),
+            (14, 24, 38_000),
+        ] {
+            t += Duration::from_millis(250);
+            let act = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(ms),
+                    sent_packets_delta: 400,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: cwnd_kb * 1024,
+                    actual_send_kbps: Some(send_kbps),
+                },
+                false,
+            );
+            assert_eq!(
+                act.target_bitrate_kbps, 50_000,
+                "zero-loss LAN {ms}ms Wi-Fi jitter with {cwnd_kb} KB cwnd (send={send_kbps}) must not crash 50 Mbps"
+            );
+        }
+
+        // Genuine packet loss on the same 16ms / 16 KB cwnd MUST still back off & enforce CWND cap!
+        t += Duration::from_millis(250);
+        let lossy = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(16),
+                sent_packets_delta: 200,
+                lost_packets_delta: 10,
+                congestion_events_delta: 2,
+                cwnd_bytes: 16 * 1024,
+                actual_send_kbps: Some(40_000),
+            },
+            false,
+        );
+        assert!(
+            lossy.target_bitrate_kbps < 35_000,
+            "genuine loss on LAN must still back off bitrate, got {}",
+            lossy.target_bitrate_kbps
         );
     }
 }

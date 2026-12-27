@@ -47,9 +47,11 @@ pub use abr::{
 pub use p2p::VELA_P2P_ALPN;
 pub use rate_control::{
     DIRECT_MEASURED_LAN_MAX_RTT, InitialVideoCapabilities, InitialVideoPolicy, PathIdentity,
-    STARTUP_AUDIO_RESERVE_KBPS, STARTUP_GOOD_WAN_MAX_RTT, STARTUP_HIGH_RTT_THRESHOLD,
-    STARTUP_LAN_KBPS, STARTUP_RELAY_OR_UNKNOWN_KBPS, STARTUP_USB_KBPS, STARTUP_WAN_DEFAULT_KBPS,
-    STARTUP_WAN_GOOD_KBPS, TransportPathKind, UnifiedRateController, initial_video_policy,
+    PathSwitchHysteresis, SAME_ENDPOINT_LAN_PROMOTE_POLLS, SAME_ENDPOINT_WAN_DEMOTE_MIN_RTT,
+    SAME_ENDPOINT_WAN_DEMOTE_POLLS, STARTUP_AUDIO_RESERVE_KBPS, STARTUP_GOOD_WAN_MAX_RTT,
+    STARTUP_HIGH_RTT_THRESHOLD, STARTUP_LAN_KBPS, STARTUP_RELAY_OR_UNKNOWN_KBPS, STARTUP_USB_KBPS,
+    STARTUP_WAN_DEFAULT_KBPS, STARTUP_WAN_GOOD_KBPS, TransportPathKind, UnifiedRateController,
+    initial_video_policy,
 };
 pub use tls::{
     AuthorizedClientRecord, AuthorizedClientsStore, ClientIdentity, ClientPermissionTier,
@@ -4469,7 +4471,7 @@ pub struct VelaSession {
     rtc_last_shard_at: Arc<std::sync::Mutex<Option<Instant>>>,
     rtc_quic_loss_state: std::sync::Mutex<(u64, u64, f64, Instant)>,
     path_epoch: Arc<AtomicU64>,
-    last_path_identity: std::sync::Mutex<PathIdentity>,
+    last_path_identity: std::sync::Mutex<(PathIdentity, PathSwitchHysteresis)>,
     pending_stream_roam_idr: AtomicBool,
     demux_task: tokio::task::AbortHandle,
     dgram_task: tokio::task::AbortHandle,
@@ -5154,7 +5156,10 @@ impl VelaSession {
             rtc_last_shard_at,
             rtc_quic_loss_state: std::sync::Mutex::new((0, 0, 0.0, Instant::now())),
             path_epoch,
-            last_path_identity: std::sync::Mutex::new(initial_path_identity),
+            last_path_identity: std::sync::Mutex::new((
+                initial_path_identity,
+                PathSwitchHysteresis::default(),
+            )),
             pending_stream_roam_idr: AtomicBool::new(false),
             demux_task: demux_handle.abort_handle(),
             dgram_task: dgram_handle.abort_handle(),
@@ -5285,7 +5290,7 @@ impl VelaSession {
         *self
             .last_path_identity
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = identity;
+            .unwrap_or_else(|e| e.into_inner()) = (identity, PathSwitchHysteresis::default());
         let pacing_bps = {
             let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
             sender.seed_cold_start(kbps, fps, now);
@@ -5307,7 +5312,7 @@ impl VelaSession {
         *self
             .last_path_identity
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = new_identity;
+            .unwrap_or_else(|e| e.into_inner()) = (new_identity, PathSwitchHysteresis::default());
         let (reset, active_rtc, pacing_bps) = {
             let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
             let reset = sender.on_path_changed(
@@ -5340,22 +5345,29 @@ impl VelaSession {
         Some(new_epoch)
     }
 
-    /// Checks whether the live [`PathIdentity`] switched since the last observation (ignoring
-    /// single-tick RTT jitter spikes on the same path) and, if so, runs [`Self::on_path_changed`].
+    /// Checks whether the live [`PathIdentity`] switched since the last observation (with
+    /// same-endpoint `LanDirect <-> WanDirect` hysteresis so transient Wi-Fi RTT jitter on the
+    /// exact same IP never triggers fake roam resets) and, if so, runs [`Self::on_path_changed`].
     pub fn poll_path_change_and_reset(
         &self,
         capabilities: InitialVideoCapabilities,
     ) -> Option<(u64, PathIdentity, InitialVideoPolicy, AbrAction)> {
-        let current = self.path_identity();
-        let prev = *self
-            .last_path_identity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !current.is_path_switch_from(prev) {
-            return None;
-        }
         let raw_rtt = self.conn.rtt();
         let observed_rtt = (raw_rtt != QUIC_INITIAL_RTT && !raw_rtt.is_zero()).then_some(raw_rtt);
+        let current = self
+            .conn
+            .path_identity(self.is_via_usb_bridge(), observed_rtt);
+        let should_switch = {
+            let mut guard = self
+                .last_path_identity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = guard.0;
+            guard.1.evaluate(prev, current, observed_rtt)
+        };
+        if !should_switch {
+            return None;
+        }
         let policy = initial_video_policy(current.kind, observed_rtt, capabilities);
         let new_epoch = self.on_path_changed(current, policy)?;
         let action = self.current_abr_action();
@@ -5623,7 +5635,7 @@ impl VelaSession {
         *self
             .last_path_identity
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = identity;
+            .unwrap_or_else(|e| e.into_inner()) = (identity, PathSwitchHysteresis::default());
         let (max_kbps, max_fps) = self.abr_caps();
         let raw_rtt = self.conn.rtt();
         let observed_rtt = (raw_rtt != QUIC_INITIAL_RTT && !raw_rtt.is_zero()).then_some(raw_rtt);
@@ -11688,6 +11700,84 @@ mod tests {
             Some(Duration::from_millis(15)),
         );
         assert_eq!(rfc1918_wan.kind, TransportPathKind::WanDirect);
+    }
+
+    #[test]
+    fn path_switch_hysteresis_absorbs_same_ip_wifi_jitter_and_triggers_sustained_roam_or_ip_change()
+    {
+        let mut hyst = PathSwitchHysteresis::default();
+        let lan_addr: SocketAddr = "192.168.1.42:47890".parse().unwrap();
+        let ts_addr: SocketAddr = "100.97.36.39:47890".parse().unwrap();
+        let other_addr: SocketAddr = "198.51.100.7:47890".parse().unwrap();
+
+        // 1. Same RFC 1918 IP spiking 1ms -> 14..25ms Wi-Fi jitter produces ZERO roam resets!
+        let prev_lan = path_identity_for_direct_socket(lan_addr, Some(Duration::from_millis(1)));
+        assert_eq!(prev_lan.kind, TransportPathKind::LanDirect);
+        for ms in [14u64, 15, 16, 18, 22, 25, 29, 16, 15, 20] {
+            let rtt = Some(Duration::from_millis(ms));
+            let cur = path_identity_for_direct_socket(lan_addr, rtt);
+            assert!(cur.is_same_endpoint_as(prev_lan));
+            assert!(
+                !hyst.evaluate(prev_lan, cur, rtt),
+                "same-IP {ms}ms Wi-Fi jitter must never trigger fake LanDirect -> WanDirect roam"
+            );
+        }
+
+        // 2. Same Tailscale IP spiking 3ms -> 14–16ms Wi-Fi jitter produces ZERO roam resets!
+        let prev_ts_lan = path_identity_for_direct_socket(ts_addr, Some(Duration::from_millis(3)));
+        assert_eq!(prev_ts_lan.kind, TransportPathKind::LanDirect);
+        for ms in [10u64, 14, 16, 20, 28, 12] {
+            let rtt = Some(Duration::from_millis(ms));
+            let cur = path_identity_for_direct_socket(ts_addr, rtt);
+            assert!(
+                !hyst.evaluate(prev_ts_lan, cur, rtt),
+                "same-IP Tailscale {ms}ms jitter must never trigger fake roam reset"
+            );
+        }
+
+        // 3. Interrupted high-RTT burst (< 8 consecutive >= 30ms polls) resets streak immediately!
+        for _ in 0..(SAME_ENDPOINT_WAN_DEMOTE_POLLS - 1) {
+            let rtt = Some(Duration::from_millis(55));
+            let cur = path_identity_for_direct_socket(ts_addr, rtt);
+            assert!(!hyst.evaluate(prev_ts_lan, cur, rtt));
+        }
+        // Single < 30ms sample clears streak so next poll starts from 1 again.
+        let brief_drop_rtt = Some(Duration::from_millis(24));
+        let brief_drop_cur = path_identity_for_direct_socket(ts_addr, brief_drop_rtt);
+        assert!(!hyst.evaluate(prev_ts_lan, brief_drop_cur, brief_drop_rtt));
+
+        // 4. Genuine Tailscale LAN -> 5G roam: >= 8 consecutive polls at 55ms triggers cleanly on poll #8!
+        let mut fired_on_poll = None;
+        for poll in 1..=SAME_ENDPOINT_WAN_DEMOTE_POLLS {
+            let rtt = Some(Duration::from_millis(55));
+            let cur = path_identity_for_direct_socket(ts_addr, rtt);
+            if hyst.evaluate(prev_ts_lan, cur, rtt) {
+                fired_on_poll = Some(poll);
+            }
+        }
+        assert_eq!(fired_on_poll, Some(SAME_ENDPOINT_WAN_DEMOTE_POLLS));
+
+        // 5. Same-endpoint WanDirect -> LanDirect requires 2 consecutive low-RTT polls (no ping-pong).
+        let prev_ts_wan = path_identity_for_direct_socket(ts_addr, Some(Duration::from_millis(55)));
+        let cur_low = path_identity_for_direct_socket(ts_addr, Some(Duration::from_millis(4)));
+        assert!(!hyst.evaluate(prev_ts_wan, cur_low, Some(Duration::from_millis(4))));
+        // Ping-pong back to WanDirect clears promotion streak.
+        assert!(!hyst.evaluate(prev_ts_wan, prev_ts_wan, Some(Duration::from_millis(40))));
+        // Two consecutive low-RTT polls promote cleanly.
+        assert!(!hyst.evaluate(prev_ts_wan, cur_low, Some(Duration::from_millis(4))));
+        assert!(hyst.evaluate(prev_ts_wan, cur_low, Some(Duration::from_millis(4))));
+
+        // 6. True endpoint switches (different IP, Relay <-> Direct, USB <-> LAN, Unknown -> *)
+        //    MUST trigger immediately with 0 delay!
+        let other_ip_wan =
+            path_identity_for_direct_socket(other_addr, Some(Duration::from_millis(20)));
+        assert!(!other_ip_wan.is_same_endpoint_as(prev_lan));
+        assert!(hyst.evaluate(prev_lan, other_ip_wan, Some(Duration::from_millis(20))));
+        let unknown_same_ip = PathIdentity {
+            kind: TransportPathKind::Unknown,
+            ..prev_lan
+        };
+        assert!(hyst.evaluate(unknown_same_ip, prev_lan, Some(Duration::from_millis(2))));
     }
 
     #[tokio::test]
