@@ -1133,6 +1133,10 @@ pub struct TraySelfHandoffInput<'a> {
     /// Current live process image path (preferring Win32 `QueryFullProcessImageNameW` so
     /// in-place NTFS renames to `.old` / `.old.<digits>` are observed immediately).
     pub current_image_path: &'a Path,
+    /// `true` when `current_image_path` came from live NTFS kernel state
+    /// (`QueryFullProcessImageNameW`), proving whether `canonical_exe_path` is physically the
+    /// exact active `SEC_IMAGE` file on disk.
+    pub current_image_is_live_ntfs_path: bool,
     /// Canonical `vela-win.exe` path expected on disk.
     pub canonical_exe_path: &'a Path,
     /// Whether `canonical_exe_path` currently exists as a non-empty file on disk.
@@ -1141,12 +1145,50 @@ pub struct TraySelfHandoffInput<'a> {
     pub running_version: &'a str,
     /// Compiled build number of this running tray process.
     pub running_build: Option<&'a str>,
-    /// Latest `update-status.json` record (if any).
+    /// Latest relevant `update-status.json` record for `canonical_exe_path` (if any).
     pub update_status: Option<&'a UpdateStatusRecord>,
     /// Live `VelaHostService` `(version, build)` from `service-instance.json` / `service-state.json`.
     pub running_service_release: Option<(&'a str, Option<&'a str>)>,
     /// Inherited value of [`TRAY_HANDOFF_GUARD_ENV`] from a prior handoff (if any).
     pub handoff_guard_env: Option<&'a str>,
+}
+
+/// Returns `true` when an interactive tray process must defer self-handoff to avoid dropping an
+/// active outgoing Viewer connection, an active Standalone Host session, or an in-flight update
+/// install. Deferring never blocks consecutive service swaps because `swap_running_executable`
+/// rotates locked `.old -> .old.<unix_ms>`.
+pub fn should_defer_interactive_tray_handoff(
+    active_viewer_count: usize,
+    update_install_in_flight: bool,
+    is_standalone_host_connected: bool,
+) -> bool {
+    active_viewer_count > 0 || update_install_in_flight || is_standalone_host_connected
+}
+
+/// Reads the `update-status.json` scoped to `canonical_exe` from explicit system/user paths:
+/// - Protected service binaries (`%ProgramFiles%\Vela\vela-win.exe`) read `system_status_path`.
+/// - Standalone / per-user binaries read ONLY `user_status_path`, strictly ignoring leftover
+///   `%ProgramData%\Vela\update-status.json` after service uninstall.
+pub fn read_update_status_for_tray_target_from(
+    canonical_exe: &Path,
+    system_status_path: &Path,
+    user_status_path: &Path,
+) -> Option<UpdateStatusRecord> {
+    if crate::service::is_safe_service_binary_path(canonical_exe) {
+        read_update_status_from(system_status_path)
+    } else {
+        read_update_status_from(user_status_path)
+    }
+}
+
+/// Reads the `update-status.json` scoped strictly to `canonical_exe` (`%ProgramData%` for
+/// protected service binaries, `%APPDATA%\Vela\updates` for standalone / per-user binaries).
+pub fn read_update_status_for_tray_target(canonical_exe: &Path) -> Option<UpdateStatusRecord> {
+    read_update_status_for_tray_target_from(
+        canonical_exe,
+        &config::program_data_update_status_path(),
+        &config::user_update_status_path(),
+    )
 }
 
 fn normalize_compare_path(path: &Path) -> String {
@@ -1221,9 +1263,19 @@ pub fn decide_interactive_tray_self_handoff(
         return TraySelfHandoffDecision::KeepCurrent;
     }
     // Canonical target must be a `.exe` binary (never another `.old*` backup).
+    let current_norm = normalize_compare_path(input.current_image_path);
+    let canonical_norm = normalize_compare_path(input.canonical_exe_path);
     if canonical_exe_path_from_retired_image(input.canonical_exe_path).is_some()
-        || !normalize_compare_path(input.canonical_exe_path).ends_with(".exe")
+        || !canonical_norm.ends_with(".exe")
     {
+        return TraySelfHandoffDecision::KeepCurrent;
+    }
+
+    // On Windows NTFS, an active `SEC_IMAGE` executable cannot be overwritten in-place without
+    // renaming it (which immediately updates `QueryFullProcessImageNameW` to `.old` / `.old.*`).
+    // If the live NTFS image path still equals `canonical_exe_path`, disk and memory are the
+    // exact same binary — never trigger a bogus same-file self-relaunch on stale status files.
+    if input.current_image_is_live_ntfs_path && current_norm == canonical_norm {
         return TraySelfHandoffDecision::KeepCurrent;
     }
 
@@ -1241,8 +1293,7 @@ pub fn decide_interactive_tray_self_handoff(
     }
 
     if canonical_exe_path_from_retired_image(input.current_image_path).is_some()
-        && normalize_compare_path(input.current_image_path)
-            != normalize_compare_path(input.canonical_exe_path)
+        && current_norm != canonical_norm
     {
         return TraySelfHandoffDecision::Handoff {
             target_exe: input.canonical_exe_path.to_path_buf(),
@@ -1251,23 +1302,25 @@ pub fn decide_interactive_tray_self_handoff(
         };
     }
 
-    let status_reports_newer = input.update_status.is_some_and(|st| {
-        st.phase == UpdateStatusPhase::Succeeded
-            && !st.current_version.trim().is_empty()
-            && updater::is_newer_release(
-                &st.current_version,
-                (!st.current_build.trim().is_empty()).then_some(st.current_build.as_str()),
-                input.running_version,
-                input.running_build,
-            )
-    });
-
-    let service_reports_newer = input.running_service_release.is_some_and(|(ver, build)| {
+    // When live `VelaHostService` release metadata is available, treat it as authoritative so a
+    // stale `update-status.json` from before a reinstall/downgrade never overrides live OS truth.
+    let newer_installed = if let Some((ver, build)) = input.running_service_release {
         !ver.trim().is_empty()
             && updater::is_newer_release(ver, build, input.running_version, input.running_build)
-    });
+    } else {
+        input.update_status.is_some_and(|st| {
+            st.phase == UpdateStatusPhase::Succeeded
+                && !st.current_version.trim().is_empty()
+                && updater::is_newer_release(
+                    &st.current_version,
+                    (!st.current_build.trim().is_empty()).then_some(st.current_build.as_str()),
+                    input.running_version,
+                    input.running_build,
+                )
+        })
+    };
 
-    if status_reports_newer || service_reports_newer {
+    if newer_installed {
         return TraySelfHandoffDecision::Handoff {
             target_exe: input.canonical_exe_path.to_path_buf(),
             reason: TrayHandoffReason::NewerInstalledVersion,
@@ -2538,9 +2591,11 @@ mod tests {
             None
         );
 
-        // 1. Running image is `.old` or `.old.<ts>` while canonical `vela-win.exe` exists -> Handoff!
+        // 1. Running image is `.old` or `.old.<ts>` (even with live NTFS path = true!) while
+        //    canonical `vela-win.exe` exists -> Handoff!
         let retired_decision = decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
             current_image_path: prog_retired,
+            current_image_is_live_ntfs_path: true,
             canonical_exe_path: prog_exe,
             canonical_exe_exists: true,
             running_version: "0.8.7",
@@ -2562,7 +2617,8 @@ mod tests {
             other => panic!("expected RetiredProcessImage handoff, got {other:?}"),
         };
 
-        // 2. `update-status.json` (`Succeeded`) reports strictly newer version or build -> Handoff!
+        // 2. `update-status.json` (`Succeeded`) reports strictly newer version or build when
+        //    fallback `current_exe` is used (`live_ntfs = false`) -> Handoff!
         let succeeded_newer_build = UpdateStatusRecord {
             phase: UpdateStatusPhase::Succeeded,
             current_version: "0.8.7".into(),
@@ -2574,6 +2630,7 @@ mod tests {
         };
         let status_decision = decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
             current_image_path: prog_exe,
+            current_image_is_live_ntfs_path: false,
             canonical_exe_path: prog_exe,
             canonical_exe_exists: true,
             running_version: "0.8.7",
@@ -2590,11 +2647,72 @@ mod tests {
             }
         ));
 
+        // 2b. Live NTFS same-file guard: when `QueryFullProcessImageNameW` (`live_ntfs = true`)
+        //     confirms the process is STILL running the exact canonical `vela-win.exe` on disk,
+        //     NEVER trigger a bogus same-file self-relaunch even if `update-status.json` is stale!
+        assert_eq!(
+            decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+                current_image_path: prog_exe,
+                current_image_is_live_ntfs_path: true,
+                canonical_exe_path: prog_exe,
+                canonical_exe_exists: true,
+                running_version: "0.8.7",
+                running_build: Some("58"),
+                update_status: Some(&succeeded_newer_build),
+                running_service_release: Some(("0.8.8", Some("60"))),
+                handoff_guard_env: None,
+            }),
+            TraySelfHandoffDecision::KeepCurrent
+        );
+
+        // 2c. Live NTFS path differs (per-user tray -> Program Files service binary) AND
+        //     authoritative `running_service_release` overrides stale `update-status.json`!
+        let stale_status_v88 = UpdateStatusRecord {
+            phase: UpdateStatusPhase::Succeeded,
+            current_version: "0.8.8".into(),
+            current_build: "60".into(),
+            ..succeeded_newer_build.clone()
+        };
+        assert_eq!(
+            decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+                current_image_path: per_user,
+                current_image_is_live_ntfs_path: true,
+                canonical_exe_path: prog_exe,
+                canonical_exe_exists: true,
+                running_version: "0.8.7",
+                running_build: Some("58"),
+                update_status: Some(&stale_status_v88),
+                running_service_release: Some(("0.8.7", Some("58"))),
+                handoff_guard_env: None,
+            }),
+            TraySelfHandoffDecision::KeepCurrent,
+            "authoritative running_service_release (0.8.7) must override stale update-status.json (0.8.8)"
+        );
+        // When live `running_service_release` IS newer than per-user tray, handoff fires even with live_ntfs=true!
+        assert!(matches!(
+            decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+                current_image_path: per_user,
+                current_image_is_live_ntfs_path: true,
+                canonical_exe_path: prog_exe,
+                canonical_exe_exists: true,
+                running_version: "0.8.7",
+                running_build: Some("58"),
+                update_status: None,
+                running_service_release: Some(("0.8.8", Some("60"))),
+                handoff_guard_env: None,
+            }),
+            TraySelfHandoffDecision::Handoff {
+                reason: TrayHandoffReason::NewerInstalledVersion,
+                ..
+            }
+        ));
+
         // 3. Anti-loop guard: if the spawned process somehow STILL runs the same `(version, build)`
         //    targeting the same exe, guard MUST return `KeepCurrent` (max 1 handoff attempt)!
         assert_eq!(
             decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
                 current_image_path: prog_exe,
+                current_image_is_live_ntfs_path: false,
                 canonical_exe_path: prog_exe,
                 canonical_exe_exists: true,
                 running_version: "0.8.7",
@@ -2617,6 +2735,7 @@ mod tests {
         assert!(matches!(
             decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
                 current_image_path: prog_exe,
+                current_image_is_live_ntfs_path: false,
                 canonical_exe_path: prog_exe,
                 canonical_exe_exists: true,
                 running_version: "0.8.7",
@@ -2662,6 +2781,7 @@ mod tests {
             assert_eq!(
                 decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
                     current_image_path: prog_exe,
+                    current_image_is_live_ntfs_path: false,
                     canonical_exe_path: prog_exe,
                     canonical_exe_exists: true,
                     running_version: "0.8.8",
@@ -2686,6 +2806,7 @@ mod tests {
         assert_eq!(
             decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
                 current_image_path: prog_old,
+                current_image_is_live_ntfs_path: true,
                 canonical_exe_path: prog_exe,
                 canonical_exe_exists: true,
                 running_version: "0.8.7",
@@ -2701,6 +2822,7 @@ mod tests {
         assert_eq!(
             decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
                 current_image_path: prog_old,
+                current_image_is_live_ntfs_path: true,
                 canonical_exe_path: prog_exe,
                 canonical_exe_exists: false,
                 running_version: "0.8.7",
@@ -2711,5 +2833,36 @@ mod tests {
             }),
             TraySelfHandoffDecision::KeepCurrent
         );
+
+        // 6. Active session deferral: MUST defer while Viewer slots, install, or standalone host
+        //    connection is active, and allow immediately once all three are idle!
+        assert!(should_defer_interactive_tray_handoff(1, false, false));
+        assert!(should_defer_interactive_tray_handoff(0, true, false));
+        assert!(should_defer_interactive_tray_handoff(0, false, true));
+        assert!(!should_defer_interactive_tray_handoff(0, false, false));
+
+        // 7. Scoped `update-status.json` lookup: standalone per-user binary MUST ignore leftover
+        //    `%ProgramData%\Vela\update-status.json` when user status is absent!
+        let scope_dir = temp_test_dir("tray-status-scope");
+        let sys_status_path = scope_dir.join("programdata-update-status.json");
+        let usr_status_path = scope_dir.join("appdata-update-status.json");
+        write_update_status_to(&sys_status_path, &stale_status_v88, None).unwrap();
+        assert_eq!(
+            read_update_status_for_tray_target_from(per_user, &sys_status_path, &usr_status_path),
+            None,
+            "standalone per-user target must ignore leftover ProgramData service update-status.json"
+        );
+        assert_eq!(
+            read_update_status_for_tray_target_from(prog_exe, &sys_status_path, &usr_status_path),
+            Some(stale_status_v88.clone()),
+            "Program Files service target reads ProgramData update-status.json"
+        );
+        write_update_status_to(&usr_status_path, &succeeded_newer_build, None).unwrap();
+        assert_eq!(
+            read_update_status_for_tray_target_from(per_user, &sys_status_path, &usr_status_path),
+            Some(succeeded_newer_build),
+            "standalone per-user target reads user update-status.json"
+        );
+        let _ = fs::remove_dir_all(&scope_dir);
     }
 }
