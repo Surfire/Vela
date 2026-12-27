@@ -969,6 +969,295 @@ pub fn signal_session0_sas_request() -> bool {
 #[cfg(windows)]
 pub(crate) use windows_impl::enumerate_wts_sessions;
 
+/// Wake signal delivered to `vela-service-updater` by either a zero-data Win32 trigger event
+/// (`Global\VelaServiceTriggerUpdate` / `Global\VelaServiceTriggerPrereleaseUpdate`) or a
+/// periodic background poll timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceUpdateWake {
+    pub trigger: crate::auto_update::AutoUpdateTrigger,
+    pub prerelease_requested: bool,
+}
+
+/// Supervisor outcome reported back to `vela-service-updater` after a prepared update handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceUpdateHandoffOutcome {
+    /// Supervisor swapped the binary cleanly and spawned `--complete-service-update`; updater exits.
+    Applied,
+    /// Supervisor apply/swap failed; `apply_ready_flag` and `prepared` are reset and updater stays alive.
+    Failed,
+    /// Service shutdown requested while awaiting supervisor handoff; updater exits cleanly.
+    Stopped,
+}
+
+struct ServiceUpdateHandoffState<T> {
+    prepared: Option<T>,
+    in_flight: bool,
+    last_outcome: Option<ServiceUpdateHandoffOutcome>,
+    stopped: bool,
+}
+
+/// Thread-safe handoff bridge between `vela-service-updater` and the `VelaHostService` supervisor.
+///
+/// Prevents the updater thread from exiting permanently before `apply_prepared_service_update_and_handoff`
+/// actually succeeds, resets `apply_ready_flag` and `prepared` deterministically on failure, and
+/// wakes promptly on service shutdown so `thread::join()` never deadlocks.
+pub struct ServiceUpdateHandoffBridge<T> {
+    apply_ready_flag: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<ServiceUpdateHandoffState<T>>,
+    cv: std::sync::Condvar,
+}
+
+impl<T> Default for ServiceUpdateHandoffBridge<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> ServiceUpdateHandoffBridge<T> {
+    pub fn new() -> Self {
+        Self {
+            apply_ready_flag: std::sync::atomic::AtomicBool::new(false),
+            state: std::sync::Mutex::new(ServiceUpdateHandoffState {
+                prepared: None,
+                in_flight: false,
+                last_outcome: None,
+                stopped: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    pub fn is_apply_ready(&self) -> bool {
+        self.apply_ready_flag
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn has_prepared(&self) -> bool {
+        let guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.prepared.is_some()
+    }
+
+    /// Submits `prepared` to the supervisor, invokes `wake_supervisor()`, and waits until the
+    /// supervisor confirms [`ServiceUpdateHandoffOutcome::Applied`], reports
+    /// [`ServiceUpdateHandoffOutcome::Failed`], or signals shutdown.
+    pub fn submit_and_wait(
+        &self,
+        prepared: T,
+        stop_flag: &std::sync::atomic::AtomicBool,
+        wake_supervisor: impl FnOnce(),
+    ) -> ServiceUpdateHandoffOutcome {
+        use std::sync::atomic::Ordering;
+
+        {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if guard.stopped || stop_flag.load(Ordering::SeqCst) {
+                return ServiceUpdateHandoffOutcome::Stopped;
+            }
+            guard.prepared = Some(prepared);
+            guard.in_flight = true;
+            guard.last_outcome = None;
+            self.apply_ready_flag.store(true, Ordering::SeqCst);
+        }
+        wake_supervisor();
+
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if let Some(outcome) = guard.last_outcome.take() {
+                guard.in_flight = false;
+                return outcome;
+            }
+            if guard.stopped || stop_flag.load(Ordering::SeqCst) {
+                guard.prepared = None;
+                guard.in_flight = false;
+                self.apply_ready_flag.store(false, Ordering::SeqCst);
+                return ServiceUpdateHandoffOutcome::Stopped;
+            }
+            let (next_guard, _) = match self
+                .cv
+                .wait_timeout(guard, std::time::Duration::from_millis(200))
+            {
+                Ok(res) => res,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next_guard;
+        }
+    }
+
+    /// Fast-path check (`AtomicBool` only when idle) used by the supervisor loop to take a
+    /// pending prepared update and atomically clear `apply_ready_flag`.
+    pub fn take_pending(&self) -> Option<T> {
+        use std::sync::atomic::Ordering;
+
+        if !self.apply_ready_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.apply_ready_flag.store(false, Ordering::SeqCst);
+        guard.prepared.take()
+    }
+
+    /// Records the supervisor's apply result (`succeeded == true` -> `Applied`, `false` -> `Failed`),
+    /// guarantees `apply_ready_flag` and `prepared` are reset, and wakes the waiting updater thread.
+    pub fn complete_handoff(&self, succeeded: bool) {
+        use std::sync::atomic::Ordering;
+
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.prepared = None;
+        guard.in_flight = false;
+        self.apply_ready_flag.store(false, Ordering::SeqCst);
+        guard.last_outcome = Some(if succeeded {
+            ServiceUpdateHandoffOutcome::Applied
+        } else {
+            ServiceUpdateHandoffOutcome::Failed
+        });
+        self.cv.notify_all();
+    }
+
+    /// Cancels any pending/in-flight handoff during service shutdown and wakes the updater thread.
+    pub fn cancel_and_stop(&self) {
+        use std::sync::atomic::Ordering;
+
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.stopped = true;
+        guard.prepared = None;
+        guard.in_flight = false;
+        self.apply_ready_flag.store(false, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+}
+
+/// Cross-platform core driver for `vela-service-updater` coordinating with the supervisor via
+/// [`ServiceUpdateHandoffBridge`].
+///
+/// Guarantees that a failed `apply_prepared_service_update_and_handoff` never kills the updater
+/// thread: the loop stays alive and immediately resumes waiting for subsequent trigger events and
+/// periodic background polls.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_service_auto_updater_loop<
+    T,
+    WaitFn,
+    AutoUpdateFn,
+    PrepareFn,
+    ActivityFn,
+    PendingIdleFn,
+    WakeSupFn,
+    CleanupFn,
+>(
+    handoff: std::sync::Arc<ServiceUpdateHandoffBridge<T>>,
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    initial_delay: std::time::Duration,
+    pending_idle_retry: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut wait_next_wake: WaitFn,
+    mut is_auto_update_enabled: AutoUpdateFn,
+    mut prepare_update: PrepareFn,
+    mut query_activity: ActivityFn,
+    mut on_wait_for_idle: PendingIdleFn,
+    mut wake_supervisor: WakeSupFn,
+    mut cleanup_staged: CleanupFn,
+) where
+    WaitFn: FnMut(std::time::Duration, &std::sync::atomic::AtomicBool) -> Option<ServiceUpdateWake>,
+    AutoUpdateFn: FnMut() -> bool,
+    PrepareFn: FnMut(ServiceUpdateWake) -> Option<T>,
+    ActivityFn: FnMut() -> (usize, u64),
+    PendingIdleFn: FnMut(&T),
+    WakeSupFn: FnMut(),
+    CleanupFn: FnMut(T, bool),
+{
+    let mut first_wait = true;
+    let mut cached_staged: Option<T> = None;
+
+    loop {
+        let wait_dur = if first_wait {
+            first_wait = false;
+            initial_delay
+        } else if cached_staged.is_some() {
+            pending_idle_retry
+        } else {
+            poll_interval
+        };
+
+        let Some(wake) = wait_next_wake(wait_dur, &stop_flag) else {
+            break;
+        };
+
+        let auto_update_enabled = is_auto_update_enabled();
+        if wake.trigger == crate::auto_update::AutoUpdateTrigger::BackgroundPoll
+            && !auto_update_enabled
+        {
+            if let Some(prev) = cached_staged.take() {
+                cleanup_staged(prev, true);
+            }
+            continue;
+        }
+
+        if wake.prerelease_requested
+            && let Some(prev) = cached_staged.take()
+        {
+            cleanup_staged(prev, false);
+        }
+
+        if cached_staged.is_none() {
+            match prepare_update(wake) {
+                Some(prepared) => cached_staged = Some(prepared),
+                None => continue,
+            }
+        }
+
+        if let Some(ref prepared) = cached_staged {
+            let (active_clients, idle_secs) = query_activity();
+            let decision = crate::auto_update::decide_service_auto_update_action(
+                wake.trigger,
+                auto_update_enabled,
+                active_clients,
+                idle_secs,
+                true,
+                true,
+            );
+            match decision {
+                crate::auto_update::AutoUpdateDecision::WaitForIdle => {
+                    on_wait_for_idle(prepared);
+                }
+                crate::auto_update::AutoUpdateDecision::ApplySilentPortable => {
+                    if let Some(to_apply) = cached_staged.take() {
+                        match handoff.submit_and_wait(to_apply, &stop_flag, &mut wake_supervisor) {
+                            ServiceUpdateHandoffOutcome::Applied
+                            | ServiceUpdateHandoffOutcome::Stopped => break,
+                            ServiceUpdateHandoffOutcome::Failed => {
+                                // Supervisor reset `apply_ready_flag` and `prepared`; remain alive
+                                // so subsequent trigger events and periodic polls work cleanly.
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(leftover) = cached_staged.take() {
+        cleanup_staged(leftover, false);
+    }
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use super::{
@@ -976,12 +1265,13 @@ mod windows_impl {
         SERVICE_TRIGGER_UPDATE_EVENT_NAME, SESSION_AGENT_GRACEFUL_SHUTDOWN_MS,
         SESSION_CRASH_THROTTLE_DELAY, SESSION_CRASH_THROTTLE_WINDOW, SOFTWARE_SAS_GENERATION_ALL,
         SOFTWARE_SAS_POLICY_SUBKEY, SOFTWARE_SAS_POLICY_VALUE, SecurityEventAclTracker,
-        ServiceSessionDecision, VELA_FIREWALL_RULE_NAME, VELA_SERVICE_APP_FIREWALL_RULE_NAME,
-        VELA_SERVICE_DESCRIPTION, VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME,
-        WTS_SESSION_CHANGE_COALESCE_MAX_WAIT, WTS_SESSION_CHANGE_COALESCE_WINDOW,
-        WtsSessionCandidate, build_firewall_netsh_args, build_service_command_line,
-        build_service_program_firewall_netsh_args, build_session_agent_command_line,
-        decide_service_session_action, is_safe_service_binary_path,
+        ServiceSessionDecision, ServiceUpdateHandoffBridge, ServiceUpdateWake,
+        VELA_FIREWALL_RULE_NAME, VELA_SERVICE_APP_FIREWALL_RULE_NAME, VELA_SERVICE_DESCRIPTION,
+        VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME, WTS_SESSION_CHANGE_COALESCE_MAX_WAIT,
+        WTS_SESSION_CHANGE_COALESCE_WINDOW, WtsSessionCandidate, build_firewall_netsh_args,
+        build_service_command_line, build_service_program_firewall_netsh_args,
+        build_session_agent_command_line, decide_service_session_action,
+        drive_service_auto_updater_loop, is_safe_service_binary_path,
         resolve_service_update_channel_for_trigger, select_target_interactive_session,
         session_agent_stop_event_name, should_throttle_session_respawn, staged_service_dir,
         staged_service_exe_path, system32_executable_path,
@@ -993,8 +1283,8 @@ mod windows_impl {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tracing::{error, info, warn};
     use vela_protocol::DEFAULT_PORT;
@@ -2156,12 +2446,6 @@ mod windows_impl {
         }
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct ServiceUpdateWake {
-        trigger: auto_update::AutoUpdateTrigger,
-        prerelease_requested: bool,
-    }
-
     fn wait_on_update_trigger_or_stop(
         trigger_raw: isize,
         prerelease_trigger_raw: isize,
@@ -2275,63 +2559,35 @@ mod windows_impl {
 
     #[allow(clippy::too_many_arguments)]
     fn run_service_auto_updater_loop(
+        exe_path: PathBuf,
         service_version: String,
         service_build: String,
         service_started_at: Instant,
         trigger_raw: isize,
         prerelease_trigger_raw: isize,
         stop_flag: Arc<AtomicBool>,
-        prepared_slot: Arc<Mutex<Option<PreparedServiceUpdate>>>,
-        apply_ready_flag: Arc<AtomicBool>,
+        handoff: Arc<ServiceUpdateHandoffBridge<PreparedServiceUpdate>>,
     ) {
-        let mut first_wait = true;
-        let mut cached_staged: Option<PreparedServiceUpdate> = None;
-
-        loop {
-            let wait_dur = if first_wait {
-                first_wait = false;
-                auto_update::SERVICE_UPDATE_INITIAL_DELAY
-            } else if cached_staged.is_some() {
-                auto_update::SERVICE_UPDATE_PENDING_IDLE_RETRY
-            } else {
-                auto_update::SERVICE_UPDATE_POLL_INTERVAL
-            };
-
-            let Some(wake) = wait_on_update_trigger_or_stop(
-                trigger_raw,
-                prerelease_trigger_raw,
-                wait_dur,
-                &stop_flag,
-            ) else {
-                break;
-            };
-            let trigger = wake.trigger;
-            let prerelease_requested = wake.prerelease_requested;
-
-            let cfg = config::HostConfig::load_for_service_agent();
-            if trigger == auto_update::AutoUpdateTrigger::BackgroundPoll && !cfg.auto_update {
-                if let Some(prev) = cached_staged.take() {
-                    let _ = std::fs::remove_file(&prev.staged_exe_path);
-                    let _ =
-                        auto_update::write_system_update_status(&auto_update::UpdateStatusRecord {
-                            phase: auto_update::UpdateStatusPhase::Idle,
-                            current_version: service_version.clone(),
-                            current_build: service_build.clone(),
-                            target_version: None,
-                            target_build: None,
-                            message: String::new(),
-                            updated_unix_ms: config::current_unix_ms(),
-                        });
+        let last_channel = std::cell::Cell::new(config::UpdateChannel::Stable);
+        drive_service_auto_updater_loop(
+            handoff,
+            stop_flag,
+            auto_update::SERVICE_UPDATE_INITIAL_DELAY,
+            auto_update::SERVICE_UPDATE_PENDING_IDLE_RETRY,
+            auto_update::SERVICE_UPDATE_POLL_INTERVAL,
+            |wait_dur, stop| {
+                wait_on_update_trigger_or_stop(trigger_raw, prerelease_trigger_raw, wait_dur, stop)
+            },
+            || {
+                if auto_update::read_system_update_pending().is_none() {
+                    let _ = auto_update::prune_retired_backup_executables(&exe_path);
                 }
-                continue;
-            }
-
-            if prerelease_requested && let Some(prev) = cached_staged.take() {
-                let _ = std::fs::remove_file(&prev.staged_exe_path);
-            }
-
-            if cached_staged.is_none() {
-                if trigger == auto_update::AutoUpdateTrigger::UserRequested {
+                let cfg = config::HostConfig::load_for_service_agent();
+                last_channel.set(cfg.update_channel);
+                cfg.auto_update
+            },
+            |wake| {
+                if wake.trigger == auto_update::AutoUpdateTrigger::UserRequested {
                     let _ =
                         auto_update::write_system_update_status(&auto_update::UpdateStatusRecord {
                             phase: auto_update::UpdateStatusPhase::Checking,
@@ -2345,10 +2601,10 @@ mod windows_impl {
                 }
 
                 let effective_channel = resolve_service_update_channel_for_trigger(
-                    cfg.update_channel,
+                    last_channel.get(),
                     config::system_service_config_path().is_file(),
                     &service_version,
-                    prerelease_requested,
+                    wake.prerelease_requested,
                 );
                 match updater::check_for_updates_with_build(
                     &service_version,
@@ -2356,7 +2612,7 @@ mod windows_impl {
                     effective_channel,
                 ) {
                     updater::UpdateCheckOutcome::UpToDate { .. } => {
-                        if trigger == auto_update::AutoUpdateTrigger::UserRequested {
+                        if wake.trigger == auto_update::AutoUpdateTrigger::UserRequested {
                             let _ = auto_update::write_system_update_status(
                                 &auto_update::UpdateStatusRecord {
                                     phase: auto_update::UpdateStatusPhase::Idle,
@@ -2369,11 +2625,11 @@ mod windows_impl {
                                 },
                             );
                         }
-                        continue;
+                        None
                     }
                     updater::UpdateCheckOutcome::Error { message } => {
                         warn!("Service background update check failed: {message}");
-                        if trigger == auto_update::AutoUpdateTrigger::UserRequested {
+                        if wake.trigger == auto_update::AutoUpdateTrigger::UserRequested {
                             let _ = auto_update::write_system_update_status(
                                 &auto_update::UpdateStatusRecord {
                                     phase: auto_update::UpdateStatusPhase::Error,
@@ -2386,7 +2642,7 @@ mod windows_impl {
                                 },
                             );
                         }
-                        continue;
+                        None
                     }
                     updater::UpdateCheckOutcome::Available { manifest } => {
                         let cand_build =
@@ -2397,26 +2653,24 @@ mod windows_impl {
                             &service_version,
                             Some(&service_build),
                         ) {
-                            continue;
+                            return None;
                         }
                         if !manifest.has_verified_portable_payload() {
                             info!(
                                 "Update v{} lacks portable silent payload; deferring to interactive installer",
                                 manifest.version
                             );
-                            continue;
+                            return None;
                         }
                         match stage_and_extract_portable_service_update(
                             &manifest,
                             &service_version,
                             &service_build,
                         ) {
-                            Ok(staged_exe_path) => {
-                                cached_staged = Some(PreparedServiceUpdate {
-                                    manifest,
-                                    staged_exe_path,
-                                });
-                            }
+                            Ok(staged_exe_path) => Some(PreparedServiceUpdate {
+                                manifest,
+                                staged_exe_path,
+                            }),
                             Err(err) => {
                                 warn!("Service portable update download/extract failed: {err:#}");
                                 let _ = auto_update::write_system_update_status(
@@ -2431,53 +2685,45 @@ mod windows_impl {
                                         updated_unix_ms: config::current_unix_ms(),
                                     },
                                 );
-                                continue;
+                                None
                             }
                         }
                     }
                 }
-            }
-
-            if let Some(ref prepared) = cached_staged {
-                let (active_clients, idle_secs) =
-                    query_service_activity_for_update(service_started_at);
-                let decision = auto_update::decide_service_auto_update_action(
-                    trigger,
-                    cfg.auto_update,
-                    active_clients,
-                    idle_secs,
-                    true,
-                    true,
-                );
-                match decision {
-                    auto_update::AutoUpdateDecision::WaitForIdle => {
-                        let _ = auto_update::write_system_update_status(
-                            &auto_update::UpdateStatusRecord {
-                                phase: auto_update::UpdateStatusPhase::ReadyPendingIdle,
-                                current_version: service_version.clone(),
-                                current_build: service_build.clone(),
-                                target_version: Some(prepared.manifest.version.clone()),
-                                target_build: (!prepared.manifest.build.trim().is_empty())
-                                    .then(|| prepared.manifest.build.clone()),
-                                message: format!(
-                                    "新版本 v{} 已就绪，将在无远程连接且空闲满 60 秒后自动无感升级",
-                                    prepared.manifest.version
-                                ),
-                                updated_unix_ms: config::current_unix_ms(),
-                            },
-                        );
-                    }
-                    auto_update::AutoUpdateDecision::ApplySilentPortable => {
-                        if let Ok(mut guard) = prepared_slot.lock() {
-                            *guard = cached_staged.take();
-                            apply_ready_flag.store(true, Ordering::SeqCst);
-                            break;
-                        }
-                    }
-                    _ => {}
+            },
+            || query_service_activity_for_update(service_started_at),
+            |prepared| {
+                let _ = auto_update::write_system_update_status(&auto_update::UpdateStatusRecord {
+                    phase: auto_update::UpdateStatusPhase::ReadyPendingIdle,
+                    current_version: service_version.clone(),
+                    current_build: service_build.clone(),
+                    target_version: Some(prepared.manifest.version.clone()),
+                    target_build: (!prepared.manifest.build.trim().is_empty())
+                        .then(|| prepared.manifest.build.clone()),
+                    message: format!(
+                        "新版本 v{} 已就绪，将在无远程连接且空闲满 60 秒后自动无感升级",
+                        prepared.manifest.version
+                    ),
+                    updated_unix_ms: config::current_unix_ms(),
+                });
+            },
+            signal_supervisor_wake_event,
+            |prev, reset_status| {
+                let _ = std::fs::remove_file(&prev.staged_exe_path);
+                if reset_status {
+                    let _ =
+                        auto_update::write_system_update_status(&auto_update::UpdateStatusRecord {
+                            phase: auto_update::UpdateStatusPhase::Idle,
+                            current_version: service_version.clone(),
+                            current_build: service_build.clone(),
+                            target_version: None,
+                            target_build: None,
+                            message: String::new(),
+                            updated_unix_ms: config::current_unix_ms(),
+                        });
                 }
-            }
-        }
+            },
+        );
     }
 
     fn apply_prepared_service_update_and_handoff(
@@ -2552,6 +2798,9 @@ mod windows_impl {
 
         // Stop `--session-agent` cleanly before swapping `%ProgramFiles%\Vela\vela-win.exe`.
         terminate_child(running_child);
+
+        // Best-effort prune any unlocked stale `.old` / `.old.<ts>` files prior to swap rotation.
+        let _ = auto_update::prune_retired_backup_executables(exe_path);
 
         if let Err(err) =
             auto_update::swap_running_executable(exe_path, &pf_staged_path, &backup_exe)
@@ -2633,6 +2882,7 @@ mod windows_impl {
 
         let target_ver = pending.target_version.clone();
         let target_build = pending.target_build.clone();
+        let service_exe_for_cleanup = service_exe.clone();
 
         auto_update::complete_service_update_with_ops(
             &pending,
@@ -2702,6 +2952,7 @@ mod windows_impl {
             |old| {
                 let _ =
                     auto_update::cleanup_old_executable_with_retries(old, Duration::from_secs(3));
+                let _ = auto_update::prune_retired_backup_executables(&service_exe_for_cleanup);
             },
             config::current_unix_ms,
         )
@@ -2807,7 +3058,7 @@ mod windows_impl {
         let _ = config::ensure_program_data_certs_hardened();
         let _ = config::ensure_program_data_update_staging_hardened();
 
-        // Clean up any leftover `vela-win.exe.old` from a prior completed self-upgrade.
+        // Clean up any leftover `vela-win.exe.old` and retired `.old.<ts>` backups from prior upgrades.
         let stale_old_exe = auto_update::backup_old_exe_path(&exe_path);
         if stale_old_exe.exists() {
             let _ = auto_update::cleanup_old_executable_with_retries(
@@ -2815,6 +3066,7 @@ mod windows_impl {
                 Duration::from_secs(2),
             );
         }
+        let _ = auto_update::prune_retired_backup_executables(&exe_path);
 
         let service_pid = std::process::id();
         let service_started_at = Instant::now();
@@ -2900,28 +3152,35 @@ mod windows_impl {
             .map(|g| g.0.0 as isize)
             .unwrap_or(0);
 
+        let supervisor_wake_guard = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+            .ok()
+            .map(HandleGuard);
+        let supervisor_wake_raw = supervisor_wake_guard
+            .as_ref()
+            .map(|g| g.0.0 as isize)
+            .unwrap_or(0);
+        SERVICE_SUPERVISOR_WAKE_EVENT_RAW.store(supervisor_wake_raw, Ordering::Release);
+
         let updater_stop = Arc::new(AtomicBool::new(false));
-        let prepared_update_slot: Arc<Mutex<Option<PreparedServiceUpdate>>> =
-            Arc::new(Mutex::new(None));
-        let apply_update_ready = Arc::new(AtomicBool::new(false));
+        let handoff_bridge = Arc::new(ServiceUpdateHandoffBridge::<PreparedServiceUpdate>::new());
         let updater_thread = {
+            let exe_bg = exe_path.clone();
             let ver_bg = service_version.clone();
             let build_bg = service_build.clone();
             let stop_bg = Arc::clone(&updater_stop);
-            let slot_bg = Arc::clone(&prepared_update_slot);
-            let ready_bg = Arc::clone(&apply_update_ready);
+            let handoff_bg = Arc::clone(&handoff_bridge);
             std::thread::Builder::new()
                 .name("vela-service-updater".to_string())
                 .spawn(move || {
                     run_service_auto_updater_loop(
+                        exe_bg,
                         ver_bg,
                         build_bg,
                         service_started_at,
                         trigger_raw,
                         prerelease_trigger_raw,
                         stop_bg,
-                        slot_bg,
-                        ready_bg,
+                        handoff_bg,
                     );
                 })
                 .ok()
@@ -2955,15 +3214,6 @@ mod windows_impl {
                 .ok()
         });
 
-        let supervisor_wake_guard = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
-            .ok()
-            .map(HandleGuard);
-        let supervisor_wake_raw = supervisor_wake_guard
-            .as_ref()
-            .map(|g| g.0.0 as isize)
-            .unwrap_or(0);
-        SERVICE_SUPERVISOR_WAKE_EVENT_RAW.store(supervisor_wake_raw, Ordering::Release);
-
         let mut running_child: Option<(u32, HandleGuard, HandleGuard)> = None;
         let mut last_spawn_by_session: Option<(u32, Instant)> = None;
 
@@ -2987,9 +3237,7 @@ mod windows_impl {
                 }
             }
 
-            if apply_update_ready.swap(false, Ordering::SeqCst)
-                && let Some(prepared) = prepared_update_slot.lock().ok().and_then(|mut g| g.take())
-            {
+            if let Some(prepared) = handoff_bridge.take_pending() {
                 match apply_prepared_service_update_and_handoff(
                     &exe_path,
                     &service_version,
@@ -2998,14 +3246,16 @@ mod windows_impl {
                     &mut running_child,
                 ) {
                     Ok(()) => {
+                        handoff_bridge.complete_handoff(true);
                         info!(
                             "Service binary swapped cleanly; exiting old VelaHostService supervisor for restart"
                         );
                         break;
                     }
                     Err(err) => {
+                        handoff_bridge.complete_handoff(false);
                         error!(
-                            "Silent service update handoff aborted ({err:#}); continuing existing VelaHostService"
+                            "Silent service update handoff aborted ({err:#}); continuing existing VelaHostService with updater loop active"
                         );
                     }
                 }
@@ -3111,15 +3361,22 @@ mod windows_impl {
         drop(sas_event_guard);
 
         updater_stop.store(true, Ordering::SeqCst);
+        handoff_bridge.cancel_and_stop();
         if let Some(ref trig) = trigger_event_guard {
             unsafe {
                 let _ = SetEvent(trig.0);
+            }
+        }
+        if let Some(ref pre_trig) = prerelease_trigger_event_guard {
+            unsafe {
+                let _ = SetEvent(pre_trig.0);
             }
         }
         if let Some(handle) = updater_thread {
             let _ = handle.join();
         }
         drop(trigger_event_guard);
+        drop(prerelease_trigger_event_guard);
 
         config::remove_service_instance_marker();
         SERVICE_STATUS_HANDLE_RAW.store(0, Ordering::SeqCst);
@@ -3672,5 +3929,163 @@ mod tests {
         assert_eq!(guard_clamped_low.period_ms(), 1);
         let guard_clamped_high = HighResolutionTimerGuard::new(50);
         assert_eq!(guard_clamped_high.period_ms(), 16);
+    }
+
+    #[test]
+    fn service_updater_loop_stays_alive_after_failed_handoff_and_applies_next_trigger() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let handoff = Arc::new(ServiceUpdateHandoffBridge::<String>::new());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (trigger_tx, trigger_rx) = mpsc::channel::<ServiceUpdateWake>();
+        let (sup_wake_tx, sup_wake_rx) = mpsc::channel::<()>();
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+
+        let handoff_bg = Arc::clone(&handoff);
+        let stop_bg = Arc::clone(&stop_flag);
+        let prepare_bg = Arc::clone(&prepare_calls);
+        let updater_handle = std::thread::spawn(move || {
+            drive_service_auto_updater_loop(
+                handoff_bg,
+                stop_bg,
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+                |_wait_dur, stop| {
+                    while !stop.load(Ordering::SeqCst) {
+                        match trigger_rx.recv_timeout(Duration::from_millis(20)) {
+                            Ok(wake) => return Some(wake),
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                        }
+                    }
+                    None
+                },
+                || true,
+                |wake| {
+                    let n = prepare_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    Some(format!(
+                        "prepared-attempt-{n}-pre={}",
+                        wake.prerelease_requested
+                    ))
+                },
+                || (0, 120),
+                |_| {},
+                || {
+                    let _ = sup_wake_tx.send(());
+                },
+                |_, _| {},
+            );
+        });
+
+        // Trigger #1 (Stable): supervisor simulates `apply_prepared_service_update_and_handoff`
+        // returning `Err(...)` (e.g. locked binary or transient failure).
+        trigger_tx
+            .send(ServiceUpdateWake {
+                trigger: crate::auto_update::AutoUpdateTrigger::UserRequested,
+                prerelease_requested: false,
+            })
+            .unwrap();
+        sup_wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("updater must wake supervisor for trigger #1");
+        assert!(handoff.is_apply_ready());
+        assert!(handoff.has_prepared());
+        let attempt1 = handoff
+            .take_pending()
+            .expect("supervisor must receive attempt #1");
+        assert_eq!(attempt1, "prepared-attempt-1-pre=false");
+
+        // Report failure back to updater: flag & slot MUST be cleanly reset and updater MUST stay alive!
+        handoff.complete_handoff(false);
+        assert!(!handoff.is_apply_ready());
+        assert!(!handoff.has_prepared());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !updater_handle.is_finished(),
+            "vela-service-updater MUST stay alive after failed handoff"
+        );
+
+        // Trigger #2 (periodic BackgroundPoll after failure): updater MUST also remain responsive
+        // to background polls without restarting VelaHostService! Simulate a 2nd failure here too.
+        trigger_tx
+            .send(ServiceUpdateWake {
+                trigger: crate::auto_update::AutoUpdateTrigger::BackgroundPoll,
+                prerelease_requested: false,
+            })
+            .unwrap();
+        sup_wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("updater must remain responsive to periodic background polls after failure");
+        let attempt2 = handoff
+            .take_pending()
+            .expect("supervisor must receive attempt #2");
+        assert_eq!(attempt2, "prepared-attempt-2-pre=false");
+        handoff.complete_handoff(false);
+        assert!(!handoff.is_apply_ready());
+        assert!(!handoff.has_prepared());
+        assert!(
+            !updater_handle.is_finished(),
+            "vela-service-updater MUST stay alive after repeated handoff failures"
+        );
+
+        // Trigger #3 (Prerelease event): updater MUST immediately respond without restarting service
+        // and this time supervisor succeeds!
+        trigger_tx
+            .send(ServiceUpdateWake {
+                trigger: crate::auto_update::AutoUpdateTrigger::UserRequested,
+                prerelease_requested: true,
+            })
+            .unwrap();
+        sup_wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("updater must remain responsive and wake supervisor for trigger #3");
+        let attempt3 = handoff
+            .take_pending()
+            .expect("supervisor must receive attempt #3");
+        assert_eq!(attempt3, "prepared-attempt-3-pre=true");
+        handoff.complete_handoff(true);
+
+        updater_handle
+            .join()
+            .expect("updater thread must exit cleanly once handoff succeeds");
+        assert_eq!(prepare_calls.load(Ordering::SeqCst), 3);
+        assert!(!handoff.is_apply_ready());
+        assert!(!handoff.has_prepared());
+    }
+
+    #[test]
+    fn service_updater_handoff_bridge_cancels_cleanly_on_service_stop() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let handoff = Arc::new(ServiceUpdateHandoffBridge::<String>::new());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (submitted_tx, submitted_rx) = std::sync::mpsc::channel();
+
+        let handoff_bg = Arc::clone(&handoff);
+        let stop_bg = Arc::clone(&stop_flag);
+        let t = std::thread::spawn(move || {
+            handoff_bg.submit_and_wait("pending-v2".to_string(), &stop_bg, || {
+                let _ = submitted_tx.send(());
+            })
+        });
+
+        submitted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("updater must submit pending update");
+        assert!(handoff.is_apply_ready());
+        assert!(handoff.has_prepared());
+
+        handoff.cancel_and_stop();
+        let outcome = t
+            .join()
+            .expect("waiting updater must wake cleanly on cancel_and_stop");
+        assert_eq!(outcome, ServiceUpdateHandoffOutcome::Stopped);
+        assert!(!handoff.is_apply_ready());
+        assert!(!handoff.has_prepared());
     }
 }

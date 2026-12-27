@@ -401,7 +401,104 @@ final class VelaDesktopClientTests: XCTestCase {
         }
     }
 
-    private static func encodeTestOpusPackets(chunks: [[Float]]) -> [Data] {
+    func testViewerAudioPlayerDecodes10msAnd20msOpusAndSurvivesMidStreamCadenceSwitch() {
+        let frames10ms = 480
+        let frames20ms = 960
+
+        func makeSine(frameCount: Int, startFrame: Int = 0) -> [Float] {
+            var buf = [Float](repeating: 0, count: frameCount * 2)
+            for i in 0..<frameCount {
+                let v = sinf(Float(startFrame + i) * 2.0 * .pi * 440.0 / 48_000.0) * 0.45
+                buf[i * 2] = v
+                buf[i * 2 + 1] = v
+            }
+            return buf
+        }
+
+        // Encode real 10ms (480-frame, Windows ext_v4) and 20ms (960-frame) Opus packets via Apple AudioToolbox.
+        let opus10ms = Self.encodeTestOpusPackets(
+            chunks: [
+                makeSine(frameCount: frames10ms, startFrame: 0),
+                makeSine(frameCount: frames10ms, startFrame: frames10ms),
+                makeSine(frameCount: frames10ms, startFrame: frames10ms * 2),
+            ],
+            framesPerPacket: UInt32(frames10ms)
+        )
+        let opus20ms = Self.encodeTestOpusPackets(
+            chunks: [
+                makeSine(frameCount: frames20ms, startFrame: 0),
+                makeSine(frameCount: frames20ms, startFrame: frames20ms),
+            ],
+            framesPerPacket: UInt32(frames20ms)
+        )
+        XCTAssertEqual(opus10ms.count, 3, "AudioToolbox encoder must emit 480-frame (10ms) Opus packets")
+        XCTAssertEqual(opus20ms.count, 2, "AudioToolbox encoder must emit 960-frame (20ms) Opus packets")
+
+        // 1. Fresh player decoding 10ms (480-frame) Opus directly MUST produce non-zero 480-frame stereo PCM
+        //    (fails with 0 frames under hardcoded mFramesPerPacket: 960; packet #0 trims Opus 120-frame priming).
+        let player10ms = VelaViewerAudioPlayer()
+        var decoded10msPeaks: [Float] = []
+        for (idx, pkt) in opus10ms.enumerated() {
+            let pcm = player10ms.decodeToInterleavedFloat32(
+                VelaDecodedAudioFrame(
+                    seq: UInt32(idx + 1),
+                    ptsUs: UInt64(idx) * 10_000,
+                    sampleRate: 48_000,
+                    channels: 2,
+                    codec: VelaAudioCodec.opus.rawValue,
+                    payload: pkt
+                )
+            )
+            if idx == 0 {
+                XCTAssertGreaterThan(pcm?.count ?? 0, 0, "Initial 10ms Opus packet must decode non-empty PCM")
+                XCTAssertEqual((pcm?.count ?? 1) % 2, 0)
+            } else {
+                XCTAssertEqual(pcm?.count, frames10ms * 2, "Steady-state 10ms Opus packet #\(idx) must decode 480 stereo frames")
+            }
+            decoded10msPeaks.append(pcm?.map { abs($0) }.max() ?? 0)
+        }
+        XCTAssertGreaterThan(decoded10msPeaks.last ?? 0, 0.1, "10ms Opus PCM must preserve non-zero audio energy")
+
+        // 2. Single player instance surviving mid-stream 20ms -> 10ms cadence switch with zero reset/drop!
+        let mixedPlayer = VelaViewerAudioPlayer()
+        for (idx, pkt) in opus20ms.enumerated() {
+            let pcm = mixedPlayer.decodeToInterleavedFloat32(
+                VelaDecodedAudioFrame(
+                    seq: UInt32(idx + 1),
+                    ptsUs: UInt64(idx) * 20_000,
+                    sampleRate: 48_000,
+                    channels: 2,
+                    codec: VelaAudioCodec.opus.rawValue,
+                    payload: pkt
+                )
+            )
+            if idx == 0 {
+                XCTAssertGreaterThan(pcm?.count ?? 0, 0, "Initial 20ms Opus packet must decode non-empty PCM")
+                XCTAssertEqual((pcm?.count ?? 1) % 2, 0)
+            } else {
+                XCTAssertEqual(pcm?.count, frames20ms * 2, "Steady-state 20ms Opus packet #\(idx) must decode 960 stereo frames")
+                XCTAssertGreaterThan(pcm?.map { abs($0) }.max() ?? 0, 0.1)
+            }
+        }
+        for (idx, pkt) in opus10ms.enumerated() {
+            let pcm = mixedPlayer.decodeToInterleavedFloat32(
+                VelaDecodedAudioFrame(
+                    seq: UInt32(10 + idx),
+                    ptsUs: UInt64(40_000 + idx * 10_000),
+                    sampleRate: 48_000,
+                    channels: 2,
+                    codec: VelaAudioCodec.opus.rawValue,
+                    payload: pkt
+                )
+            )
+            XCTAssertEqual(pcm?.count, frames10ms * 2, "Post-switch 10ms Opus packet #\(idx) must decode 480 stereo frames")
+            if idx == opus10ms.count - 1 {
+                XCTAssertGreaterThan(pcm?.map { abs($0) }.max() ?? 0, 0.1)
+            }
+        }
+    }
+
+    private static func encodeTestOpusPackets(chunks: [[Float]], framesPerPacket: UInt32 = 960) -> [Data] {
         var inDesc = AudioStreamBasicDescription(
             mSampleRate: 48_000,
             mFormatID: kAudioFormatLinearPCM,
@@ -418,7 +515,7 @@ final class VelaDesktopClientTests: XCTestCase {
             mFormatID: kAudioFormatOpus,
             mFormatFlags: 0,
             mBytesPerPacket: 0,
-            mFramesPerPacket: 960,
+            mFramesPerPacket: framesPerPacket,
             mBytesPerFrame: 0,
             mChannelsPerFrame: 2,
             mBitsPerChannel: 0,
@@ -433,6 +530,7 @@ final class VelaDesktopClientTests: XCTestCase {
         struct TestCtx {
             var data: UnsafeMutableRawPointer
             var byteSize: UInt32
+            var framesPerPacket: UInt32
             var consumed: Bool
         }
         var results: [Data] = []
@@ -445,6 +543,7 @@ final class VelaDesktopClientTests: XCTestCase {
                 var ctx = TestCtx(
                     data: UnsafeMutableRawPointer(mutating: base),
                     byteSize: UInt32(inRaw.count),
+                    framesPerPacket: framesPerPacket,
                     consumed: false
                 )
                 return outBuf.withUnsafeMutableBytes { outRaw in
@@ -468,7 +567,7 @@ final class VelaDesktopClientTests: XCTestCase {
                                 return 0x5645_4C41
                             }
                             c.pointee.consumed = true
-                            ioNumPackets.pointee = 960
+                            ioNumPackets.pointee = c.pointee.framesPerPacket
                             ioData.pointee.mNumberBuffers = 1
                             ioData.pointee.mBuffers.mNumberChannels = 2
                             ioData.pointee.mBuffers.mDataByteSize = c.pointee.byteSize
@@ -3278,6 +3377,35 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(flippedWan?.isLikelyWanRoute, true)
         XCTAssertEqual(flippedWan?.didChangeWanRoute, true)
         XCTAssertEqual(pool.slot(for: "win-ts")?.isLikelyWanRoute, true)
+
+        // Private RFC 1918 LAN socket: 15–28ms Wi-Fi jitter MUST NOT demote to WAN even across
+        // 6 consecutive pongs; only sustained >= 30ms for 6 consecutive pongs demotes.
+        let lanHost = VelaSavedHost(
+            id: "win-lan",
+            name: "LAN-PC",
+            hostOs: "windows",
+            lanIp: "192.168.1.42"
+        )
+        let lanOpen = pool.openSlot(for: lanHost)
+        _ = pool.markSlotTransportConnected(
+            epoch: lanOpen.connectionEpoch,
+            remote: "192.168.1.42:47890",
+            fingerprint: String(repeating: "f6", count: 32),
+            isLikelyWanRoute: false
+        )
+        for i in 0..<6 {
+            let p = pool.recordPong(epoch: lanOpen.connectionEpoch, measuredRttMs: 26, bitrateKbps: 48_000, screenMaxHz: 120, now: 200 + Double(i * 2))
+            XCTAssertEqual(p?.isLikelyWanRoute, false, "26ms private LAN Wi-Fi jitter must stay LAN")
+            XCTAssertEqual(p?.didChangeWanRoute, false)
+        }
+        for i in 0..<5 {
+            let p = pool.recordPong(epoch: lanOpen.connectionEpoch, measuredRttMs: 35, bitrateKbps: 20_000, screenMaxHz: 120, now: 220 + Double(i * 2))
+            XCTAssertEqual(p?.isLikelyWanRoute, false)
+            XCTAssertEqual(p?.didChangeWanRoute, false)
+        }
+        let lanDemoted = pool.recordPong(epoch: lanOpen.connectionEpoch, measuredRttMs: 35, bitrateKbps: 20_000, screenMaxHz: 120, now: 230)
+        XCTAssertEqual(lanDemoted?.isLikelyWanRoute, true)
+        XCTAssertEqual(lanDemoted?.didChangeWanRoute, true)
     }
 
     func testDisplayTargetHonorsHostVirtualWhenUnsetAndRespectsExplicitChoice() {

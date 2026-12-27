@@ -48,10 +48,17 @@ pub const ROUTER_LAN_RETURN_HOLD: Duration = Duration::from_secs(5);
 pub const ROUTER_LAN_PROVEN_RTT_MAX: Duration = Duration::from_millis(12);
 /// Sustained clean LAN duration (`>= 1.0s`) required to latch `lan_proven = true`.
 pub const ROUTER_LAN_PROVEN_HOLD: Duration = Duration::from_secs(1);
-/// RTT threshold (`>= 25ms`) required to leave a proven LAN into `VelaRtc` under `AutoPreferRtcOnWan`.
-pub const ROUTER_PROVEN_LAN_WAN_RTT_TRIGGER: Duration = Duration::from_millis(25);
-/// Sustained duration (`>= 1.0s`) at `rtt >= 25ms` required to leave a proven LAN into `VelaRtc`.
-pub const ROUTER_PROVEN_LAN_WAN_HOLD: Duration = Duration::from_secs(1);
+/// RTT threshold (`>= 40ms`) required to leave a proven LAN into `VelaRtc` under
+/// `AutoPreferRtcOnWan`, absorbing 15–35ms home Wi-Fi interference spikes without flapping.
+pub const ROUTER_PROVEN_LAN_WAN_RTT_TRIGGER: Duration = Duration::from_millis(40);
+/// Sustained duration (`>= 2.0s`) at `rtt >= 40ms` required to leave a proven LAN into `VelaRtc`.
+pub const ROUTER_PROVEN_LAN_WAN_HOLD: Duration = Duration::from_secs(2);
+/// Rule 1B elevated RTT floor (`>= 30ms`) for leaving a proven LAN on packet loss.
+pub const ROUTER_PROVEN_LAN_HOL_LOSS_MIN_RTT: Duration = Duration::from_millis(30);
+/// Rule 1B elevated sustained loss floor (`>= 2.5%`) for leaving a proven LAN on packet loss.
+pub const ROUTER_PROVEN_LAN_HOL_LOSS_TRIGGER: f64 = 0.025;
+/// Rule 1B elevated sustained duration (`>= 1.0s`) before leaving a proven LAN on packet loss.
+pub const ROUTER_PROVEN_LAN_HOL_LOSS_HOLD: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoTransportMode {
@@ -234,8 +241,8 @@ impl AdaptiveVideoRouter {
                 // Latch `lan_proven` once clean LAN/USB (`rtt < 12ms && loss == 0.0`) holds for
                 // `>= 1.0s`. While `!lan_proven`, preserve immediate `AutoPreferRtcOnWan` WAN
                 // cold-start (`rtt >= 15ms`) so initial 4K IDRs never blast unpaced into finite
-                // WAN/5G pipes; once `lan_proven == true`, suppress transient 15-24ms Wi-Fi jitter
-                // spikes and require sustained `rtt >= 25ms` for `>= 1.0s` (or Rule 1A/1B).
+                // WAN/5G pipes; once `lan_proven == true`, suppress transient Wi-Fi jitter
+                // spikes and require sustained `rtt >= 40ms` for `>= 2.0s` (or Rule 1A/1B).
                 if rtt < ROUTER_LAN_PROVEN_RTT_MAX && loss == 0.0 {
                     let start = *self.lan_prove_since.get_or_insert(now);
                     if now.saturating_duration_since(start) >= ROUTER_LAN_PROVEN_HOLD {
@@ -273,15 +280,29 @@ impl AdaptiveVideoRouter {
 
                 // Rule 1B (Non-LAN HOL-Stall Cost): keep zero-loss LAN/USB/5G 100% on zero-tax
                 // `StreamPerFrame`, and enter `VelaRtc` when sustained real loss (`>= 1.0%`) on a
-                // non-LAN path (`rtt >= 20ms`) persists for `>= 0.5s`.
-                let enter_for_hol_loss =
-                    if rtt >= ROUTER_HOL_LOSS_MIN_RTT && loss >= ROUTER_HOL_LOSS_TRIGGER {
-                        let start = *self.loss_hol_since.get_or_insert(now);
-                        now.saturating_duration_since(start) >= ROUTER_HOL_LOSS_HOLD
-                    } else {
-                        self.loss_hol_since = None;
-                        false
-                    };
+                // non-LAN path (`rtt >= 20ms`) persists for `>= 0.5s`. Once `lan_proven == true`,
+                // require stronger sustained loss/RTT (`>= 30ms && >= 2.5%` for `>= 1.0s`) so
+                // brief Wi-Fi interference bursts never flap a local LAN into `VelaRtc`.
+                let (hol_min_rtt, hol_loss_trigger, hol_hold) = if self.lan_proven {
+                    (
+                        ROUTER_PROVEN_LAN_HOL_LOSS_MIN_RTT,
+                        ROUTER_PROVEN_LAN_HOL_LOSS_TRIGGER,
+                        ROUTER_PROVEN_LAN_HOL_LOSS_HOLD,
+                    )
+                } else {
+                    (
+                        ROUTER_HOL_LOSS_MIN_RTT,
+                        ROUTER_HOL_LOSS_TRIGGER,
+                        ROUTER_HOL_LOSS_HOLD,
+                    )
+                };
+                let enter_for_hol_loss = if rtt >= hol_min_rtt && loss >= hol_loss_trigger {
+                    let start = *self.loss_hol_since.get_or_insert(now);
+                    now.saturating_duration_since(start) >= hol_hold
+                } else {
+                    self.loss_hol_since = None;
+                    false
+                };
 
                 if enter_for_wan_cold_start || enter_for_wan_rtt || enter_for_hol_loss {
                     self.wan_rtt_since = None;
@@ -1001,42 +1022,59 @@ mod tests {
         }
         assert_eq!(router.mode_switches(), 0);
 
-        // Brief 600ms bump to 28ms (< 1.0s) also stays on StreamPerFrame.
+        // Home Wi-Fi interference bursts (26–35ms for 2s, or 24ms with 1.5% loss for 1s) MUST
+        // stay on zero-tax StreamPerFrame once `lan_proven == true`.
         let t2 = t1 + Duration::from_secs(4);
-        assert_eq!(
-            router.evaluate(t2, Duration::from_millis(28), 0.0, Some(1150)),
-            VideoTransportMode::StreamPerFrame
-        );
+        for step in 0..=8u64 {
+            assert_eq!(
+                router.evaluate(
+                    t2 + Duration::from_millis(step * 250),
+                    Duration::from_millis(28),
+                    0.0,
+                    Some(1150),
+                ),
+                VideoTransportMode::StreamPerFrame
+            );
+        }
         assert_eq!(
             router.evaluate(
-                t2 + Duration::from_millis(600),
-                Duration::from_millis(28),
-                0.0,
+                t2 + Duration::from_secs(3),
+                Duration::from_millis(24),
+                0.015,
                 Some(1150),
             ),
             VideoTransportMode::StreamPerFrame
         );
         assert_eq!(
             router.evaluate(
-                t2 + Duration::from_millis(800),
-                Duration::from_millis(7),
-                0.0,
+                t2 + Duration::from_secs(4),
+                Duration::from_millis(24),
+                0.015,
                 Some(1150),
             ),
             VideoTransportMode::StreamPerFrame
         );
         assert_eq!(router.mode_switches(), 0);
 
-        // Sustained >= 25ms for >= 1.0s DOES transition cleanly into VelaRtc.
-        let t3 = t2 + Duration::from_secs(2);
+        // Sustained >= 40ms for >= 2.0s DOES transition cleanly into VelaRtc (e.g. Tailscale LAN -> 5G).
+        let t3 = t2 + Duration::from_secs(5);
         assert_eq!(
-            router.evaluate(t3, Duration::from_millis(28), 0.0, Some(1150)),
+            router.evaluate(t3, Duration::from_millis(45), 0.0, Some(1150)),
             VideoTransportMode::StreamPerFrame
         );
         assert_eq!(
             router.evaluate(
-                t3 + Duration::from_secs(1),
-                Duration::from_millis(28),
+                t3 + Duration::from_millis(1500),
+                Duration::from_millis(45),
+                0.0,
+                Some(1150),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+        assert_eq!(
+            router.evaluate(
+                t3 + Duration::from_secs(2),
+                Duration::from_millis(45),
                 0.0,
                 Some(1150),
             ),

@@ -1004,10 +1004,14 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
 
     /// Schmitt-trigger RTT thresholds for classifying `isLikelyWanRoute` from live measured `Pong`
     /// RTT instead of static IP prefix alone (`< 10ms` sustained -> LAN, `>= 15ms` sustained -> WAN,
-    /// `10..<15ms` deadband preserves current classification).
+    /// `10..<15ms` deadband preserves current classification). For verified private RFC 1918 / ULA
+    /// LAN sockets, require stronger sustained high-RTT (`>= 30ms` for 6 consecutive pongs) before
+    /// demoting to WAN so home Wi-Fi 15–28ms jitter never triggers windowed resolution resets.
     public static let wanRouteLanRttThresholdMs: Int = 10
     public static let wanRouteWanRttThresholdMs: Int = 15
     public static let wanRouteRequiredConsecutivePongs: Int = 3
+    public static let privateLanWanDemoteRttThresholdMs: Int = 30
+    public static let privateLanWanDemoteConsecutivePongs: Int = 6
 
     /// Atomically records heartbeat `Pong` telemetry and computes any auto refresh-rate adjustment
     /// under a single lock acquisition (eliminating `updateSlot` -> `activeSlot` lock re-entrancy),
@@ -1028,23 +1032,31 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             var didChangeWanRoute = false
             if let measuredRttMs {
                 entry.liveRttMs = measuredRttMs
+                let isPrivateLanSocket = !entry.remoteAddress.isEmpty
+                    && !VelaSavedHost.isWanRemoteAddress(entry.remoteAddress)
+                let wanThresholdMs = isPrivateLanSocket
+                    ? Self.privateLanWanDemoteRttThresholdMs
+                    : Self.wanRouteWanRttThresholdMs
                 let candidateIsWan: Bool?
                 if measuredRttMs < Self.wanRouteLanRttThresholdMs {
                     candidateIsWan = false
-                } else if measuredRttMs >= Self.wanRouteWanRttThresholdMs {
+                } else if measuredRttMs >= wanThresholdMs {
                     candidateIsWan = true
                 } else {
                     candidateIsWan = nil
                 }
 
                 if let candidateIsWan, candidateIsWan != entry.isLikelyWanRoute {
+                    let requiredStreak = (candidateIsWan && isPrivateLanSocket)
+                        ? Self.privateLanWanDemoteConsecutivePongs
+                        : Self.wanRouteRequiredConsecutivePongs
                     if entry.wanRouteCandidate == candidateIsWan {
                         entry.wanRouteCandidateStreak += 1
                     } else {
                         entry.wanRouteCandidate = candidateIsWan
                         entry.wanRouteCandidateStreak = 1
                     }
-                    if entry.wanRouteCandidateStreak >= Self.wanRouteRequiredConsecutivePongs {
+                    if entry.wanRouteCandidateStreak >= requiredStreak {
                         entry.isLikelyWanRoute = candidateIsWan
                         entry.wanRouteCandidate = nil
                         entry.wanRouteCandidateStreak = 0
@@ -2271,6 +2283,73 @@ private final class LatestDecodedFrameSlot: @unchecked Sendable {
     }
 }
 
+/// Anti-strobe stability gate for idle `StillFrame` overlays inside `VelaViewerVideoPipeline`.
+///
+/// Protects macOS viewers immediately (including against already-deployed `v0.8.7` Windows hosts)
+/// when blinking carets or 1–3 Hz UI animations repeatedly interrupt idle stills: once `>= 2`
+/// idle stills are dismissed by live motion within `< 1.0s`, suppresses further idle stills for a
+/// rolling `3.0s` cooldown refreshed by incoming motion frames while NEVER gating lock-screen /
+/// Winlogon / RFB preview stills (`gopId == 0` or `lockScreenStillGopId`).
+internal struct StillOverlayStabilityGate: Sendable {
+    static let rapidDismissWindowSec: CFAbsoluteTime = 1.0
+    static let survivalResetWindowSec: CFAbsoluteTime = 2.0
+    static let suppressionCooldownSec: CFAbsoluteTime = 3.0
+    static let rapidDismissTriggerCount: Int = 2
+
+    private(set) var lastIdleStillPresentedAt: CFAbsoluteTime?
+    private(set) var rapidDismissCount: Int = 0
+    private(set) var suppressIdleStillsUntil: CFAbsoluteTime = 0
+
+    static func isLockScreenOrPreviewStill(gopId: UInt32) -> Bool {
+        gopId == 0 || gopId == HostSessionController.lockScreenStillGopId
+    }
+
+    func shouldAllowStill(gopId: UInt32, now: CFAbsoluteTime) -> Bool {
+        if Self.isLockScreenOrPreviewStill(gopId: gopId) {
+            return true
+        }
+        return now >= suppressIdleStillsUntil
+    }
+
+    mutating func recordStillPresented(gopId: UInt32, now: CFAbsoluteTime) {
+        guard !Self.isLockScreenOrPreviewStill(gopId: gopId) else {
+            lastIdleStillPresentedAt = nil
+            return
+        }
+        if suppressIdleStillsUntil > 0 && now >= suppressIdleStillsUntil {
+            suppressIdleStillsUntil = 0
+            rapidDismissCount = 0
+        }
+        lastIdleStillPresentedAt = now
+    }
+
+    mutating func recordLiveVideoFrame(dismissedActiveIdleStill: Bool, now: CFAbsoluteTime) {
+        if dismissedActiveIdleStill, let presentedAt = lastIdleStillPresentedAt {
+            lastIdleStillPresentedAt = nil
+            let lifetime = now - presentedAt
+            if lifetime < Self.rapidDismissWindowSec {
+                rapidDismissCount += 1
+                if rapidDismissCount >= Self.rapidDismissTriggerCount {
+                    suppressIdleStillsUntil = max(
+                        suppressIdleStillsUntil,
+                        now + Self.suppressionCooldownSec
+                    )
+                }
+            } else if lifetime >= Self.survivalResetWindowSec {
+                rapidDismissCount = 0
+            }
+        } else if now < suppressIdleStillsUntil {
+            suppressIdleStillsUntil = now + Self.suppressionCooldownSec
+        }
+    }
+
+    mutating func reset() {
+        lastIdleStillPresentedAt = nil
+        rapidDismissCount = 0
+        suppressIdleStillsUntil = 0
+    }
+}
+
 /// Zero-copy, strict-FIFO off-MainActor hardware video pipeline powered directly by
 /// `VelaHardwareVideoDecoder` (`VTDecompressionSession`) with monotonic `pipelineGeneration`
 /// fencing across `videoQueue`, `stillQueue`, and MainActor presentation/stats callbacks.
@@ -2278,6 +2357,7 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
     private static let maxInFlightBeforeDisposableDrop: Int = 4
     private static let keyframeRequestCooldownSec: CFAbsoluteTime = 0.28
     private static let statsEmitIntervalSec: CFAbsoluteTime = 0.50
+    private static let srgbColorSpace: CGColorSpace? = CGColorSpace(name: CGColorSpace.sRGB)
 
     private let videoQueue = DispatchQueue(label: "app.vela.viewer.video", qos: .userInteractive)
     private let stillQueue = DispatchQueue(label: "app.vela.viewer.still", qos: .utility)
@@ -2286,6 +2366,8 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         var latestGopId: UInt32 = 0
         var latestFrameId: UInt32 = 0
         var stillOverlayActive: Bool = false
+        var activeStillIsLockOrPreview: Bool = false
+        var stabilityGate = StillOverlayStabilityGate()
     }
 
     private let decoder = VelaHardwareVideoDecoder()
@@ -2360,6 +2442,7 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
                 // incoming session's stills & keyframes paint cleanly.
                 state.latestGopId = 0
                 state.latestFrameId = 0
+                state.stabilityGate.reset()
             }
         }
         latestSdrFrame.clear()
@@ -2408,45 +2491,89 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         }
     }
 
+    private static func isWideOrHdrColorSpace(_ colorSpace: CGColorSpace) -> Bool {
+        if CGColorSpaceUsesITUR_2100TF(colorSpace) || colorSpace.isWideGamutRGB {
+            return true
+        }
+        guard let name = colorSpace.name else { return false }
+        return name == CGColorSpace.displayP3
+            || name == CGColorSpace.extendedSRGB
+            || name == CGColorSpace.extendedLinearSRGB
+            || name == CGColorSpace.extendedDisplayP3
+            || name == CGColorSpace.displayP3_PQ
+            || name == CGColorSpace.displayP3_HLG
+            || name == CGColorSpace.itur_2100_PQ
+            || name == CGColorSpace.itur_2100_HLG
+            || name == CGColorSpace.itur_2020
+    }
+
+    /// Normalizes untagged / `DeviceRGB` / non-sRGB SDR still images (including PNGs from
+    /// pre-sRGB `v0.8.7` Windows hosts) onto explicit `CGColorSpace.sRGB` while preserving
+    /// wide-gamut (`Display P3`) and HDR (`PQ`/`HLG`/`Rec.2020`) stills untouched.
+    internal static func normalizeSdrStillImageColorSpace(_ image: CGImage) -> CGImage {
+        guard let srgb = srgbColorSpace else { return image }
+        guard let cs = image.colorSpace else {
+            return image.copy(colorSpace: srgb) ?? image
+        }
+        guard cs.model == .rgb else {
+            return image
+        }
+        if cs.name == CGColorSpace.sRGB || isWideOrHdrColorSpace(cs) {
+            return image
+        }
+        return image.copy(colorSpace: srgb) ?? image
+    }
+
     private static func isStillSuperseded(gopId: UInt32, frameId: UInt32, by state: StillSyncState) -> Bool {
         // Lock-screen / pre-logon RFB & Winlogon preview stills (`gopId == 0` or `lockScreenStillGopId`)
         // are emitted while live video is stopped and must NEVER be suppressed by a prior video GOP.
-        if gopId == 0 || gopId == HostSessionController.lockScreenStillGopId {
+        if StillOverlayStabilityGate.isLockScreenOrPreviewStill(gopId: gopId) {
             return false
         }
         return state.latestGopId > gopId || (state.latestGopId == gopId && state.latestFrameId > frameId)
     }
 
     /// Decodes a crisp 4:4:4 idle `StillFrame` off-MainActor and delivers it only if the
-    /// `pipelineGeneration` is still current and no newer live motion frame superseded `(gopId, frameId)`
+    /// `pipelineGeneration` is still current, no newer live motion frame superseded `(gopId, frameId)`,
+    /// and the anti-strobe `StillOverlayStabilityGate` allows idle presentation
     /// (re-verified atomically inside MainActor so `stillQueue` vs `videoQueue` can never race).
     public func enqueueStillFrame(_ still: VelaDecodedStillFrame) {
         guard !still.payload.isEmpty else { return }
         let capturedGen = currentPipelineGeneration
         stillQueue.async { [weak self] in
             guard let self, self.isGenerationCurrent(capturedGen) else { return }
-            let preState = self.stillSyncLock.withLock { $0 }
-            if Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: preState) {
-                return
+            let preNow = CFAbsoluteTimeGetCurrent()
+            let preAllowed = self.stillSyncLock.withLock { state -> Bool in
+                !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state)
+                    && state.stabilityGate.shouldAllowStill(gopId: still.gopId, now: preNow)
             }
+            guard preAllowed else { return }
             guard let source = CGImageSourceCreateWithData(still.payload as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+                  let rawImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
             else { return }
+            let image = Self.normalizeSdrStillImageColorSpace(rawImage)
             guard self.isGenerationCurrent(capturedGen) else { return }
-            let postState = self.stillSyncLock.withLock { $0 }
-            if Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: postState) {
-                return
+            let postNow = CFAbsoluteTimeGetCurrent()
+            let postAllowed = self.stillSyncLock.withLock { state -> Bool in
+                !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state)
+                    && state.stabilityGate.shouldAllowStill(gopId: still.gopId, now: postNow)
             }
+            guard postAllowed else { return }
             if let hook = self.testHookLock.withLock({ $0 }) {
                 hook()
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isGenerationCurrent(capturedGen) else { return }
+                let presentNow = CFAbsoluteTimeGetCurrent()
                 let shouldPresent: Bool = self.stillSyncLock.withLock { state in
-                    guard !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state) else {
+                    guard !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state),
+                          state.stabilityGate.shouldAllowStill(gopId: still.gopId, now: presentNow) else {
                         return false
                     }
                     state.stillOverlayActive = true
+                    state.activeStillIsLockOrPreview =
+                        StillOverlayStabilityGate.isLockScreenOrPreviewStill(gopId: still.gopId)
+                    state.stabilityGate.recordStillPresented(gopId: still.gopId, now: presentNow)
                     return true
                 }
                 guard shouldPresent else { return }
@@ -2492,12 +2619,21 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
             // Update GOP/frame anchor and determine whether an active still overlay must be
             // cleared atomically with this live frame (zero 120Hz churn when no still is active).
             guard isGenerationCurrent(generation) else { return }
+            let dismissNow = CFAbsoluteTimeGetCurrent()
             let shouldClearStill: Bool = stillSyncLock.withLock { state in
                 state.latestGopId = frame.gopId
                 state.latestFrameId = frame.frameId
-                guard state.stillOverlayActive else { return false }
-                state.stillOverlayActive = false
-                return true
+                let wasActive = state.stillOverlayActive
+                let dismissedIdleStill = wasActive && !state.activeStillIsLockOrPreview
+                if wasActive {
+                    state.stillOverlayActive = false
+                    state.activeStillIsLockOrPreview = false
+                }
+                state.stabilityGate.recordLiveVideoFrame(
+                    dismissedActiveIdleStill: dismissedIdleStill,
+                    now: dismissNow
+                )
+                return wasActive
             }
 
             if isTenBit {

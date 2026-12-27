@@ -1638,6 +1638,20 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             let stillActive = sessionPool.isSlotActive(finalSlotId)
             ensureSessionSidecarsRunning()
 
+            // Negotiate v0.9+ ext_v4 capabilities (DesktopStateV2 / DisplayGeometryV2 / 10ms audio
+            // datagram / binary input / dual-path gamepad) BEFORE sending AudioControl so the host
+            // starts directly in 10ms audio mode without a redundant 20ms -> 10ms teardown/restart.
+            if let extCaps = ProtocolCodec.protocolExtensionCapabilitiesJSON(
+                version: 4,
+                supportsDesktopStateV2: true,
+                supportsDisplayGeometryV2: true
+            ) {
+                _ = bridges[finalSlotId]?.sendControlJSON(extCaps)
+            }
+            if let hzMsg = ProtocolCodec.refreshRateControl(targetHz: outcome.targetRefreshHz) {
+                _ = bridges[finalSlotId]?.sendControlJSON(hzMsg)
+            }
+
             if stillActive {
                 if displayWidth > 0 && displayHeight > 0 {
                     canvasView.remoteVideoSize = CGSize(width: Int(displayWidth), height: Int(displayHeight))
@@ -1656,17 +1670,6 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 executeSlotCommands(rekeyedCmds)
             }
 
-            if let hzMsg = ProtocolCodec.refreshRateControl(targetHz: outcome.targetRefreshHz) {
-                _ = bridges[finalSlotId]?.sendControlJSON(hzMsg)
-            }
-            // Negotiate v0.9+ ext_v4 capabilities (DesktopStateV2 / DisplayGeometryV2 / 10ms audio datagram / binary input / dual-path gamepad) right after HelloAck.
-            if let extCaps = ProtocolCodec.protocolExtensionCapabilitiesJSON(
-                version: 4,
-                supportsDesktopStateV2: true,
-                supportsDisplayGeometryV2: true
-            ) {
-                _ = bridges[finalSlotId]?.sendControlJSON(extCaps)
-            }
             maybeAutoCorrectOversizedDpi(slotId: finalSlotId, width: displayWidth, height: displayHeight, scale: scale)
             if stillActive {
                 syncPublishedFromPool()

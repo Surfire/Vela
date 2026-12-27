@@ -3131,8 +3131,11 @@ mod tests {
         assert_eq!(png[24], 8);
         assert_eq!(png[25], 6);
 
-        // Extract IDAT chunk and verify zlib stream decompresses cleanly to 32 * (1 + 32*4) bytes.
-        let idat_offset = 8 + 4 + 4 + 13 + 4;
+        // Verify standard 13-byte sRGB chunk precedes IDAT, then verify zlib stream decompresses
+        // cleanly to 32 * (1 + 32*4) bytes.
+        let srgb_offset = 8 + 4 + 4 + 13 + 4;
+        assert_eq!(&png[srgb_offset + 4..srgb_offset + 8], b"sRGB");
+        let idat_offset = srgb_offset + 4 + 4 + 1 + 4;
         let idat_len =
             u32::from_be_bytes(png[idat_offset..idat_offset + 4].try_into().unwrap()) as usize;
         assert_eq!(&png[idat_offset + 4..idat_offset + 8], b"IDAT");
@@ -3397,7 +3400,10 @@ mod tests {
         #[cfg(not(windows))]
         {
             assert_eq!(&decoded[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-            let idat_offset = 8 + 4 + 4 + 13 + 4;
+            let srgb_offset = 8 + 4 + 4 + 13 + 4;
+            assert_eq!(&decoded[srgb_offset + 4..srgb_offset + 8], b"sRGB");
+            let idat_offset = srgb_offset + 4 + 4 + 1 + 4;
+            assert_eq!(&decoded[idat_offset + 4..idat_offset + 8], b"IDAT");
             let idat_len =
                 u32::from_be_bytes(decoded[idat_offset..idat_offset + 4].try_into().unwrap())
                     as usize;

@@ -1,6 +1,8 @@
+import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import IOSurface
 import os
 import VideoToolbox
 
@@ -31,6 +33,38 @@ public enum VelaVideoDecodeOutcome {
 ///    `FigVideoQueue` / `IQ-CA` buffering or frame eviction.
 public final class VelaHardwareVideoDecoder {
     private static let logger = Logger(subsystem: "app.vela.host", category: "viewer-video")
+    private static let srgbColorSpace: CGColorSpace? = CGColorSpace(name: CGColorSpace.sRGB)
+
+    /// Aligns 8-bit SDR `32BGRA` decoded `CVPixelBuffer` / `IOSurface` buffers to `sRGB`
+    /// (`ITU_R_709_2` primaries + `sRGB` transfer) so macOS ColorSync renders live SDR video
+    /// through the exact same `sRGB -> Display P3` pipeline as lossless `StillFrame` overlays
+    /// (avoiding the ~1.96 vs 2.2 gamma/brightness jump on BT.709 VUI tagged Windows streams).
+    /// NEVER called on 10-bit HDR PQ (`P010`) buffers.
+    internal static func normalizeSdrPixelBufferColorSpace(_ pixelBuffer: CVPixelBuffer) {
+        if let srgb = srgbColorSpace {
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferCGColorSpaceKey,
+                srgb,
+                .shouldPropagate
+            )
+        }
+        CVBufferSetAttachment(
+            pixelBuffer,
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_709_2,
+            .shouldPropagate
+        )
+        CVBufferSetAttachment(
+            pixelBuffer,
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_sRGB,
+            .shouldPropagate
+        )
+        if let ioSurface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() {
+            IOSurfaceSetValue(ioSurface, kIOSurfaceColorSpace, CGColorSpace.sRGB)
+        }
+    }
 
     private var formatDescription: CMVideoFormatDescription?
     private var decompressionSession: VTDecompressionSession?
@@ -283,6 +317,10 @@ public final class VelaHardwareVideoDecoder {
                 invalidateSession()
             }
             return .decodeError(finalStatus, reason: "vt-decode-\(finalStatus)")
+        }
+
+        if !frame.isTenBit {
+            Self.normalizeSdrPixelBufferColorSpace(pixelBuffer)
         }
 
         decodedFrameCount &+= 1

@@ -309,6 +309,8 @@ pub struct RtcSenderEngine {
     pli_pending_gop: Option<u32>,
     last_pli_handled_gop: Option<u32>,
     pending_roam_idr: bool,
+    pending_stream_exit_idr: bool,
+    had_rtc_frames_this_stint: bool,
     pacer_overflow_needs_idr: bool,
     frames_enqueued: u64,
     shards_enqueued: u64,
@@ -364,6 +366,8 @@ impl RtcSenderEngine {
             pli_pending_gop: None,
             last_pli_handled_gop: None,
             pending_roam_idr: false,
+            pending_stream_exit_idr: false,
+            had_rtc_frames_this_stint: false,
             pacer_overflow_needs_idr: false,
             frames_enqueued: 0,
             shards_enqueued: 0,
@@ -778,6 +782,8 @@ impl RtcSenderEngine {
         self.pli_pending_gop = None;
         self.last_pli_handled_gop = None;
         self.pending_roam_idr = true;
+        self.pending_stream_exit_idr = false;
+        self.had_rtc_frames_this_stint = false;
         self.pacer_overflow_needs_idr = false;
         self.active_idr_gop_id = None;
         self.active_idr_enqueued_at = None;
@@ -800,6 +806,18 @@ impl RtcSenderEngine {
 
     pub fn has_pending_roam_idr(&self) -> bool {
         self.pending_roam_idr
+    }
+
+    /// Arms a fresh GOP IDR fence on `StreamPerFrame -> VelaRtc` mode handoff so an orphaned
+    /// mid-GOP P-frame is never transmitted after `abort_all_for_rtc_handoff()` resets prior streams.
+    pub fn arm_handoff_idr(&mut self) {
+        self.pending_roam_idr = true;
+    }
+
+    /// Consumes the pending IDR fence raised when exiting an active `VelaRtc` stint back to
+    /// `StreamPerFrame` (where pacer/NACK ring teardown may drop in-flight datagram frames).
+    pub fn take_pending_stream_exit_idr(&mut self) -> bool {
+        std::mem::take(&mut self.pending_stream_exit_idr)
     }
 
     /// Smooth, monotonic effective loss rate passed to the FEC parity allocator: preserves 99.8%+
@@ -943,6 +961,8 @@ impl RtcSenderEngine {
         if prev_mode == VideoTransportMode::StreamPerFrame
             && next_mode == VideoTransportMode::VelaRtc
         {
+            self.pending_stream_exit_idr = false;
+            self.had_rtc_frames_this_stint = false;
             // Never seed `observed_loss_rate` from pre-RTC `StreamPerFrame` QUIC burst loss (which
             // immediately injects 40% FEC into a policed pipe before any real `0x18` feedback
             // arrives). Start cleanly at 0% FEC and let real `0x18` feedback converge in 1 RTT.
@@ -972,6 +992,11 @@ impl RtcSenderEngine {
             && next_mode == VideoTransportMode::StreamPerFrame
         {
             self.preparation_epoch = self.preparation_epoch.wrapping_add(1);
+            if self.had_rtc_frames_this_stint || self.pending_roam_idr {
+                self.pending_stream_exit_idr = true;
+                self.had_rtc_frames_this_stint = false;
+                self.pending_roam_idr = false;
+            }
             // Export a bottleneck ceiling into `StreamPerFrame` ONLY when genuine wire congestion
             // was observed during the `VelaRtc` stint — zero-loss static/app-limited desktop
             // traffic must NEVER pollute `StreamPerFrame`'s 120s bottleneck ceiling. Prefer the
@@ -1158,6 +1183,7 @@ impl RtcSenderEngine {
         }
 
         self.frames_enqueued = self.frames_enqueued.saturating_add(1);
+        self.had_rtc_frames_this_stint = true;
         self.shards_enqueued = self
             .shards_enqueued
             .saturating_add(prepared.shards.len() as u64);
@@ -1406,6 +1432,8 @@ impl RtcSenderEngine {
         self.pli_pending_gop = None;
         self.last_pli_handled_gop = None;
         self.pending_roam_idr = true;
+        self.pending_stream_exit_idr = false;
+        self.had_rtc_frames_this_stint = false;
         self.pacer_overflow_needs_idr = false;
         self.active_idr_gop_id = None;
         self.active_idr_enqueued_at = None;
