@@ -1,6 +1,5 @@
 package app.vela.android.video
 
-import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaCodec
@@ -1071,6 +1070,11 @@ internal class FrameSurfacePresenter(
         private const val NDK_STILL_EVICT_FRAMES = 120
         private const val NDK_STILL_EVICT_MS = 15_000L
         private const val LTPO_IDLE_RELEASE_MS = 1_500L
+        // Numeric equivalent of ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW (10), deprecated in
+        // API 34 in favor of TRIM_MEMORY_UI_HIDDEN (20) / TRIM_MEMORY_BACKGROUND (40). Retaining
+        // threshold 10 preserves foreground low-memory trimming on Android <= 13 while also
+        // handling API 34+ TRIM_MEMORY_UI_HIDDEN / TRIM_MEMORY_BACKGROUND without -Werror deprecation.
+        private const val TRIM_MEMORY_PRESSURE_THRESHOLD = 10
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1188,7 +1192,7 @@ internal class FrameSurfacePresenter(
     }
 
     fun onTrimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= TRIM_MEMORY_PRESSURE_THRESHOLD) {
             trimStillMemory()
         }
     }

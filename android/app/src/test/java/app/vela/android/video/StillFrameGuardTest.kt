@@ -355,21 +355,22 @@ class StillFrameGuardTest {
         val seq1 = pool.commitDecodedPending(s1.slotIndex, "bmp1")
         assertTrue(pool.tryMarkDisplayed(seq1, "bmp1"))
 
+        // Decode bmp2 as pending without marking it displayed yet, then supersede it with bmp3
+        // while bmp1 is still displayed so all 3 triple-buffer slots are genuinely occupied.
         val s2 = pool.selectSlotForDecode { true }
-        val seq2 = pool.commitDecodedPending(s2.slotIndex, "bmp2")
-        assertTrue(pool.tryMarkDisplayed(seq2, "bmp2"))
+        pool.commitDecodedPending(s2.slotIndex, "bmp2")
 
         val s3 = pool.selectSlotForDecode { true }
         val seq3 = pool.commitDecodedPending(s3.slotIndex, "bmp3")
-        // Now: bmp2 = displayed, bmp3 = pending, bmp1 = unused
+        // Now: bmp1 = displayed, bmp3 = pending, bmp2 = superseded/unused
         org.junit.Assert.assertEquals(3, pool.pooledCount())
 
-        // evictUnused() drops ONLY idle bmp1, keeping displayed bmp2 and pending bmp3 intact.
+        // evictUnused() drops ONLY idle bmp2, keeping displayed bmp1 and pending bmp3 intact.
         org.junit.Assert.assertEquals(1, pool.evictUnused())
         org.junit.Assert.assertEquals(2, pool.pooledCount())
 
         // When still overlay is hidden (stillVisible = false), evictAllIfNotDisplayed drops old
-        // displayed bmp2 too while still preserving in-flight pending bmp3.
+        // displayed bmp1 too while still preserving in-flight pending bmp3.
         org.junit.Assert.assertEquals(1, pool.evictAllIfNotDisplayed(stillVisible = false))
         org.junit.Assert.assertEquals(1, pool.pooledCount())
 

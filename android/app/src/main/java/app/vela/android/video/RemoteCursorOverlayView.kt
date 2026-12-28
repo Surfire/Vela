@@ -848,7 +848,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
     private fun computeCurrentCursorRectInto(out: Rect, w: Int, h: Int): Boolean {
         if (!overlayEnabled || !cursorVisible || w <= 0 || h <= 0) return false
         val cached = if (activeShapeHash != 0L) shapeCache[activeShapeHash] else null
-        val useBitmap = cached != null && !cached.bitmap.isRecycled
+        val usableShape = cached?.takeUnless { it.bitmap.isRecycled }
         val safeDensity = if (density.isFinite()) density.coerceIn(1f, 4f) else 1f
         val px = cursorXNorm.coerceIn(0f, 1f) * w.toFloat()
         val py = cursorYNorm.coerceIn(0f, 1f) * h.toFloat()
@@ -858,12 +858,12 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         val rawTop: Float
         val rawRight: Float
         val rawBottom: Float
-        if (useBitmap && cached != null) {
-            val scale = computeCursorDrawScale(cached.width, cached.height, safeDensity)
-            rawLeft = px - cached.hotX * scale
-            rawTop = py - cached.hotY * scale
-            rawRight = rawLeft + cached.width * scale
-            rawBottom = rawTop + cached.height * scale
+        if (usableShape != null) {
+            val scale = computeCursorDrawScale(usableShape.width, usableShape.height, safeDensity)
+            rawLeft = px - usableShape.hotX * scale
+            rawTop = py - usableShape.hotY * scale
+            rawRight = rawLeft + usableShape.width * scale
+            rawBottom = rawTop + usableShape.height * scale
         } else {
             rawLeft = px
             rawTop = py
